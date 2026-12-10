@@ -11,7 +11,7 @@ OUT="$CACHE/out"
 PINT_VERSION="1.0.5"
 mkdir -p "$CACHE"
 
-fetch() { [ -f "$CACHE/$2" ] || curl -fsSL -o "$CACHE/$2" "$1"; }
+fetch() { [ -f "$CACHE/$2" ] || curl -fsSL --retry 5 -o "$CACHE/$2" "$1"; }
 fetch "https://repo1.maven.org/maven2/net/sf/saxon/Saxon-HE/10.9/Saxon-HE-10.9.jar" saxon.jar
 fetch "https://docs.peppol.eu/poac/ae/v$PINT_VERSION/pint-ae/resources.zip" pint-ae.zip
 fetch "https://docs.oasis-open.org/ubl/os-UBL-2.1/UBL-2.1.zip" ubl.zip

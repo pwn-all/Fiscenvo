@@ -199,6 +199,8 @@ async fn catalogue_ai_and_inventory() {
     let cn = ceo.ok("POST", &format!("{base}/invoices/{}/credit-note", inv["id"].as_str().unwrap()), None).await;
     let mut cn_input = cn.clone();
     cn_input["lines"][0]["quantity"] = json!("1");
+    // A fixed date: the draft defaults to today, which would tie with the adjustment below.
+    cn_input["issue_date"] = json!("2026-12-05");
     ceo.ok("PUT", &format!("{base}/invoices/{}", cn["id"].as_str().unwrap()), Some(cn_input)).await;
     ceo.ok("POST", &format!("{base}/invoices/{}/issue", cn["id"].as_str().unwrap()), None).await;
     let (status, err) =

@@ -573,13 +573,13 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     // Page footer: who and which document, and page numbers.
     let pages = l.pages.len();
     let label = format!("{title_en} {}", d.number);
-    for p in 0..pages {
+    for (p, page) in l.pages.iter_mut().enumerate() {
         let mut footer = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
         footer.rect(M, H - 40.0, content, 0.6, RULE);
         footer.text(M, H - 26.0, 7.5, false, MUTED, &format!("{} · {}", s.display_name(), label.trim()));
         footer.right(W - M, H - 26.0, 7.5, false, MUTED, &format!("{} / {pages}", p + 1));
         let ops = footer.pages.pop().unwrap_or_default();
-        l.pages[p].extend(ops);
+        page.extend(ops);
     }
     finish(&l, &format!("{title_en} {}", d.number))
 }
