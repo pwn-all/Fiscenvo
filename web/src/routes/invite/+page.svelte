@@ -1,0 +1,98 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { post } from '#lib/api.ts';
+	import { logout } from '#lib/auth.ts';
+	import { app, errorText, loadMe, toast } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date } from '#lib/format.ts';
+	import AuthShell from '#lib/components/AuthShell.svelte';
+	import type { Role } from '#lib/types.ts';
+
+	type Preview = { company_name: string; email: string; role: Role; invited_by: string; expires_at: string };
+
+	let token = $state('');
+	let preview = $state<Preview | null>(null);
+	let phase = $state<'loading' | 'missing' | 'invalid' | 'ready'>('loading');
+	let busy = $state(false);
+	let error = $state('');
+
+	onMount(async () => {
+		// The token travels in the URL fragment, so it never reaches server logs or Referer headers.
+		const fromHash = location.hash.slice(1);
+		if (fromHash) {
+			sessionStorage.setItem('invite_token', fromHash);
+			history.replaceState(history.state, '', '/invite');
+		}
+		token = fromHash || sessionStorage.getItem('invite_token') || '';
+		if (!token) return (phase = 'missing');
+		try {
+			preview = await post<Preview>('/api/invitations/preview', { token });
+			phase = 'ready';
+		} catch {
+			sessionStorage.removeItem('invite_token');
+			return (phase = 'invalid');
+		}
+		try {
+			await loadMe();
+		} catch {
+			/* not signed in: offer sign-in / registration below */
+		}
+	});
+
+	const sameUser = $derived(!!app.me && !!preview && app.me.user.email.toLowerCase() === preview.email.toLowerCase());
+
+	async function accept() {
+		busy = true;
+		error = '';
+		try {
+			const { company_id } = await post<{ company_id: string }>('/api/invitations/accept', { token });
+			sessionStorage.removeItem('invite_token');
+			await loadMe();
+			toast(t('invp.accepted', { company: preview!.company_name }));
+			await goto(`/c/${company_id}`, { replaceState: true });
+		} catch (e) {
+			error = errorText(e);
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<svelte:head><title>{t('invp.title')} · {t('app.name')}</title></svelte:head>
+
+<AuthShell title={t('invp.title')}>
+	<div class="stack" aria-live="polite">
+		{#if phase === 'loading'}
+			<p class="muted">{t('common.loading')}</p>
+		{:else if phase === 'missing'}
+			<div class="alert warn">{t('invp.missing')}</div>
+		{:else if phase === 'invalid'}
+			<div class="alert danger">{t('invp.invalid')}</div>
+		{:else if preview}
+			<p>
+				{t('invp.body', {
+					inviter: preview.invited_by,
+					email: preview.email,
+					company: preview.company_name,
+					role: tc('role', preview.role)
+				})}
+			</p>
+			<p class="small muted">{t('invp.expires', { date: date(preview.expires_at) })}</p>
+			{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+
+			{#if sameUser}
+				<button class="btn primary block" onclick={accept} disabled={busy}>{t('invp.accept')}</button>
+			{:else if app.me}
+				<div class="alert warn">{t('invp.wrong_account', { current: app.me.user.email, email: preview.email })}</div>
+				<button class="btn block" onclick={logout}>{t('nav.logout')}</button>
+			{:else}
+				<p class="muted">{t('invp.login_first', { email: preview.email })}</p>
+				<div class="grid c2">
+					<a class="btn primary" href="/register">{t('auth.create_account')}</a>
+					<a class="btn" href="/login">{t('auth.sign_in')}</a>
+				</div>
+			{/if}
+		{/if}
+	</div>
+</AuthShell>

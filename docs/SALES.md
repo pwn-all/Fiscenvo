@@ -1,0 +1,137 @@
+# Sales: quotes, recurring invoices, customer email, share links, reminders
+
+All amounts and documents follow the invoice rules (`InvoiceInput`, see [API.md](API.md)). Everything
+below is encrypted with the company key like the rest of the books; plaintext columns hold only what
+queries need (status, dates, ids).
+
+## Quotes
+
+A quote is a document with the shape of an invoice (`kind: "quote"`), numbered `QUO-00001` from its
+own counter. It never counts as revenue or VAT. `due_date` is the date it is valid until.
+
+| Status | Meaning |
+| ------ | ------- |
+| `draft` | being prepared (no watermark on the customer copy: a quote is not a tax document) |
+| `sent` | emailed or marked as sent; the buyer is frozen at this point |
+| `expired` | computed: `sent` and past `due_date` |
+| `accepted` / `declined` | the customer's answer |
+| `converted` | turned into an invoice draft (`invoice_id`); the invoice shows "From quote QUO-…" |
+
+| Method | Path | Body | Returns |
+| ------ | ---- | ---- | ------- |
+| GET | `/api/companies/:cid/quotes` | – | `QuoteSummary[]` |
+| POST | `/api/companies/:cid/quotes` | `InvoiceInput` (`kind` ignored) | `Quote` (201) |
+| GET/PUT | `/api/companies/:cid/quotes/:id` | `InvoiceInput` | `Quote`; PUT only while `draft`/`sent` |
+| POST | `/api/companies/:cid/quotes/:id/status` | `{ status: "draft"\|"sent"\|"accepted"\|"declined" }` | `Quote` |
+| POST | `/api/companies/:cid/quotes/:id/convert` | – | `{ quote, invoice_id }`; 409 when not open. Claimed first, so a double click never creates two invoices |
+
+## Customer links (zero-knowledge sharing)
+
+`POST /api/companies/:cid/{invoices|quotes}/:id/share` creates the document's link, or refreshes the
+active one with the current document (same key, new nonce, expiry extended to 90 days from now).
+Invoices must be issued. The link is `PUBLIC_URL/s/{id}#{key}`.
+
+- The snapshot (document, seller, logo, pay-online URL) is encrypted with a random 256-bit key using
+  AES-256-GCM with AAD `share:{id}`, so a snapshot cannot be moved to another link.
+- The key exists only in the URL fragment, which browsers never send to servers, and sealed with the
+  company key in `shares.key_enc`. A database copy or the public endpoint alone reveals nothing.
+- `GET /api/share/:id` (public, rate-limited 120/hour per IP, `Cache-Control: no-store`,
+  `X-Robots-Tag: noindex`) returns `{ kind, nonce, data, expires_at }`, ciphertext only. 410 when
+  expired or revoked. The public page `/s/:id` decrypts in the browser with WebCrypto.
+- `DELETE /api/companies/:cid/shares/:sid` revokes. A revoked or expired link is never reused.
+- Every view increments a counter shown to members.
+
+**Design note.** The server creates the snapshot and the key during a member's (or API token's)
+request, when it already holds the decrypted document; the key is then kept only sealed with the
+company key. This is what lets automation (recurring sends, reminders) include a working link, and
+lets members copy the same link again later. The trust level is the same as any decrypted request: the
+server sees the document while serving a member, never at rest.
+
+## Email to customers
+
+`POST /api/companies/:cid/{invoices|quotes}/:id/email`
+
+```ts
+{ to?: string[]; cc?: string[];          // default: the customer's email; at most 10 recipients
+  subject?: string; message?: string;     // default subject: "Invoice INV-00004 from Falcon / فاتورة …"
+  language?: "both" | "en" | "ar";        // default both (English, then Arabic)
+  attach_xml?: boolean }                  // invoices: attach the PINT AE XML (default true)
+```
+
+The email carries the customer link, a **PDF copy** of the document (reminders too) and, when active,
+the Stripe pay-online link. The sender name is
+the company; replies go to the company email (or the member's). Requires `SMTP_URL`: `409
+email_disabled` otherwise. An SMTP failure is logged and returns `424 email_failed`. Sending a draft
+quote marks it `sent`.
+
+`GET /api/companies/:cid/{invoices|quotes}/:id/sales` returns the sidebar card:
+`{ share, emails: EmailLog[], origin: { quote } | { recurring } | null, email_enabled }`. The log keeps
+recipients, subject, origin (`manual`, `recurring`, `reminder`), result and attachments.
+
+## PDF copies
+
+`GET /api/companies/:cid/{invoices|quotes}/:id/pdf` returns `application/pdf` (`Content-Disposition:
+attachment; filename="INV-00004.pdf"`), any member. Draft invoices render with a DRAFT label. The PDF
+is rendered on the server from the decrypted document while serving the request (`backend/src/pdf.rs`,
+A4, English and Arabic labels like the printed view) and is never stored. The font is IBM Plex Sans
+Arabic (Latin and Arabic glyphs, SIL OFL 1.1), embedded in the binary from `backend/assets/fonts/`.
+
+## Recurring invoices
+
+```ts
+RecurringIn = { name?: string; template: InvoiceInput; frequency: "weekly"|"monthly"|"quarterly"|"yearly";
+  interval: number /* 1–52 */; start_date: string; end_date?: string; max_runs?: number;
+  due_days?: number /* default: payment terms */; auto_issue: boolean; auto_send: boolean /* needs auto_issue */;
+  send_to: string[]; message?: string }
+```
+
+| Method | Path | |
+| ------ | ---- | - |
+| GET/POST | `/api/companies/:cid/recurring` | list / create |
+| GET/PUT/DELETE | `/api/companies/:cid/recurring/:id` | detail with `upcoming` (next 5 dates) and `history`; DELETE keeps created invoices |
+| POST | `/api/companies/:cid/recurring/:id/pause` | `{ paused: boolean }`; resuming clears the last error |
+
+Dates are counted from the start, so month ends never drift (31 Jan → 28/29 Feb → 31 Mar).
+Each run creates an invoice dated on its run date, due after `due_days`, issued and emailed when
+enabled.
+
+## Automation without server-held keys
+
+The server never holds a company key on its own, so due work runs inside
+`POST /api/companies/:cid/automation/run`, which the app calls when an accountant, admin or owner opens
+the company (and which an API token or an external scheduler can call). Sales automation does:
+
+1. **Recurring runs**, catching up missed dates (up to 36 per schedule per call). Each run is claimed
+   under a row lock (`FOR UPDATE SKIP LOCKED`) with a unique `(schedule, date)` row before the invoice
+   exists, so concurrent callers never bill twice. If the draft cannot be created, the claim is
+   released and the schedule is paused with the reason; if issuing fails, the draft stays linked and
+   the schedule is paused.
+2. **Payment reminders** for overdue issued invoices with a customer email.
+
+## Payment reminders
+
+`GET/PUT /api/companies/:cid/sales/settings` (PUT: owner or admin)
+
+```ts
+{ reminders: { enabled: boolean; offsets: number[] /* days after due, 1–365, at most 6 */; message?: string } }
+```
+
+Only the latest stage an invoice has reached is sent (an invoice found 40 days late gets the 30-day
+reminder, not three emails), and each stage at most once: the stage is claimed in the email log
+(unique per invoice) before sending. A failed send stays in the log and is not retried.
+
+## Assistant and MCP tools
+
+| Tool | Access |
+| ---- | ------ |
+| `list_quotes`, `list_recurring` | Read |
+| `create_quote`, `convert_quote_to_invoice`, `create_recurring_invoice`, `pause_recurring` | Write |
+| `send_invoice_email`, `send_quote_email` | Critical (sends to customers) |
+
+## Limitations
+
+- Quotes are never deleted; decline them instead.
+- Emails are plain text (bilingual) with the PDF (and, for invoices, XML) attached.
+- PDFs carry no company logo yet; the printed view and the share link show it.
+- Automation runs only when a member (or an API token) triggers it; there is no background run while
+  everyone is offline.

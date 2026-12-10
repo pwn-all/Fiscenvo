@@ -1,0 +1,754 @@
+//! UAE Corporate Tax computation for one Tax Period, as a pure function of the period's figures.
+//!
+//! The rules and their sources are in docs/CORPORATE-TAX.md. In short (Federal Decree-Law 47/2022,
+//! "CTL"):
+//! - Taxable income starts from accounting income on the accrual basis (IFRS / IFRS for SMEs) or, when
+//!   revenue on the cash basis is at most AED 3m (or the FTA approved it), on the cash basis
+//!   (Ministerial Decision 114/2023). Prepayments are therefore deductible over the service period
+//!   (accrual) or when paid (cash).
+//! - Add-backs: 50% of client entertainment (Art. 32); fines, non-qualifying donations, bribes,
+//!   distributions, Corporate Tax, foreign tax, owner drawings (Art. 33); private use; connected-person
+//!   excess over market value (Art. 36).
+//! - Small Business Relief (Art. 21; MD 73/2023 as amended by MD 131/2026): revenue at most AED 3m in
+//!   this and every earlier Tax Period, periods from 1 June 2023 to 31 December 2029; taxable income is
+//!   deemed nil and losses are neither used nor created.
+//! - Losses (Art. 37-39): mandatory use, capped at 75% of taxable income before relief, kept only with
+//!   ownership continuity (or the same business); natural persons are not tested.
+//! - Rate (Cabinet Decision 116/2022): 0% up to AED 375,000 per Tax Period, never pro-rated; 9% above.
+use std::collections::BTreeMap;
+
+use axum::extract::State;
+use axum::{Json, Router, routing::get};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::{Date, Month};
+
+use crate::AppState;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::AppResult;
+use crate::ledger::{self, ProfitAndLoss};
+use crate::registry::Rotated;
+use crate::validate::{Errors, Input as Body};
+
+pub const ZERO_RATE_BAND: i64 = 375_000;
+pub const SMALL_BUSINESS_LIMIT: i64 = 3_000_000;
+pub const CASH_BASIS_LIMIT: i64 = 3_000_000;
+pub const IFRS_FOR_SMES_LIMIT: i64 = 50_000_000;
+pub const NATURAL_PERSON_THRESHOLD: i64 = 1_000_000;
+pub const INTEREST_DE_MINIMIS: i64 = 12_000_000;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    #[default]
+    Accrual,
+    Cash,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Entity {
+    #[default]
+    Juridical,
+    NaturalPerson,
+}
+
+/// Amounts to add back to accounting income, all positive AED.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct AddBacks {
+    /// Full cost of entertaining customers, shareholders, suppliers or business partners (incl.
+    /// irrecoverable VAT); half of it is added back.
+    pub client_entertainment: Decimal,
+    /// Fines and penalties, except compensation for damages or breach of contract.
+    pub fines: Decimal,
+    pub donations_non_qualifying: Decimal,
+    pub bribes: Decimal,
+    pub distributions: Decimal,
+    pub corporate_tax: Decimal,
+    pub foreign_tax: Decimal,
+    /// Natural-person owner's own "salary" or drawings booked as expense.
+    pub owner_drawings: Decimal,
+    /// Pension contributions above 15% of remuneration or not yet paid.
+    pub pension_excess: Decimal,
+    /// Owner's private share of mixed-use costs.
+    pub private_use: Decimal,
+    /// Payments to connected persons above market value (user assessment).
+    pub connected_excess: Decimal,
+    /// Costs of earning exempt income.
+    pub exempt_income_costs: Decimal,
+    /// Other add-backs entered by the user.
+    pub other: Decimal,
+}
+
+impl AddBacks {
+    pub fn total(&self) -> Decimal {
+        round2(
+            self.client_entertainment / Decimal::TWO
+                + self.fines
+                + self.donations_non_qualifying
+                + self.bribes
+                + self.distributions
+                + self.corporate_tax
+                + self.foreign_tax
+                + self.owner_drawings
+                + self.pension_excess
+                + self.private_use
+                + self.connected_excess
+                + self.exempt_income_costs
+                + self.other,
+        )
+    }
+}
+
+/// The period's figures on one accounting basis.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BasisFigures {
+    /// Revenue as defined for the thresholds: gross income of every kind, net of VAT.
+    pub revenue: Decimal,
+    /// Net profit (negative for a loss) in the financial statements on this basis.
+    pub accounting_income: Decimal,
+    pub add_backs: AddBacks,
+    /// Exempt income (e.g. UAE dividends) that is included in `accounting_income`.
+    pub exempt_income: Decimal,
+    /// Other deductions entered by the user.
+    pub other_deductions: Decimal,
+    /// Net interest expenditure and EBITDA, for the interest limitation warning.
+    pub net_interest: Decimal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PriorPeriod {
+    pub start: Date,
+    pub end: Date,
+    pub revenue: Decimal,
+}
+
+/// Unused tax losses carried forward, by the period they arose in.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LossBlock {
+    pub origin_end: Date,
+    pub amount: Decimal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Input {
+    pub start: Date,
+    pub end: Date,
+    pub entity: Entity,
+    /// This is the person's first Tax Period (may be 6 to 18 months).
+    pub first_period: bool,
+    pub resident: bool,
+    pub qualifying_free_zone: bool,
+    pub mne_member: bool,
+    /// Natural persons: business turnover in the calendar year (wages and personal investment income
+    /// excluded).
+    pub turnover: Option<Decimal>,
+    /// Basis the business wants to use.
+    pub basis: Basis,
+    /// The FTA approved the cash basis despite revenue above AED 3m.
+    pub cash_basis_approved: bool,
+    pub accrual: BasisFigures,
+    /// Figures on the cash basis, when the books can produce them.
+    pub cash: Option<BasisFigures>,
+    pub sbr_elected: bool,
+    pub prior_periods: Vec<PriorPeriod>,
+    pub losses: Vec<LossBlock>,
+    /// At least 50% of ownership unchanged, or the same or a similar business carried on (Art. 39).
+    pub loss_continuity: bool,
+    pub foreign_tax_credit: Decimal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Result {
+    /// False when no Corporate Tax applies (period before 1 June 2023, natural person under AED 1m).
+    pub taxable_person: bool,
+    pub basis: Basis,
+    pub revenue: Decimal,
+    pub accounting_income: Decimal,
+    pub add_backs: Decimal,
+    pub exempt_income: Decimal,
+    pub other_deductions: Decimal,
+    pub income_before_losses: Decimal,
+    pub sbr_eligible: bool,
+    pub sbr_applied: bool,
+    /// Codes explaining why SBR is not available.
+    pub sbr_blockers: Vec<String>,
+    pub losses_available: Decimal,
+    pub losses_used: Decimal,
+    pub loss_created: Decimal,
+    pub losses_forfeited: Decimal,
+    /// Pool to carry into the next period.
+    pub losses_after: Vec<LossBlock>,
+    pub taxable_income: Decimal,
+    pub zero_rate_band: Decimal,
+    pub tax: Decimal,
+    pub foreign_tax_credit: Decimal,
+    pub payable: Decimal,
+    /// What tax would be without the SBR election (to compare), when SBR applies.
+    pub tax_without_sbr: Option<Decimal>,
+    /// Warning codes for the user (accountant to review).
+    pub warnings: Vec<String>,
+}
+
+fn date(y: i32, m: Month, d: u8) -> Date {
+    Date::from_calendar_date(y, m, d).expect("valid date")
+}
+
+/// First and last day that Small Business Relief can cover (MD 73/2023 Art. 2 as amended by MD 131/2026).
+pub fn sbr_window() -> (Date, Date) {
+    (date(2023, Month::June, 1), date(2029, Month::December, 31))
+}
+
+/// Length of a period in whole months (inclusive).
+fn months(start: Date, end: Date) -> i32 {
+    (end.year() - start.year()) * 12 + (end.month() as i32 - start.month() as i32) + 1
+}
+
+pub fn compute(inp: &Input) -> Result {
+    let zero = round2(Decimal::ZERO);
+    let mut out = Result {
+        zero_rate_band: round2(Decimal::from(ZERO_RATE_BAND)),
+        losses_after: inp.losses.clone(),
+        foreign_tax_credit: zero,
+        ..Default::default()
+    };
+    let w = &mut out.warnings;
+
+    // 1. Is this a Tax Period of a taxable person at all?
+    if inp.start < sbr_window().0 {
+        w.push("period_before_ct".into());
+        return out;
+    }
+    let len = months(inp.start, inp.end);
+    if inp.first_period && !(6..=18).contains(&len) {
+        w.push("first_period_length".into());
+    } else if !inp.first_period && len != 12 {
+        w.push("period_not_12_months".into());
+    }
+    if inp.entity == Entity::NaturalPerson {
+        if inp.turnover.is_some_and(|t| t <= Decimal::from(NATURAL_PERSON_THRESHOLD)) {
+            w.push("natural_person_below_threshold".into());
+            return out;
+        }
+        if inp.turnover.is_none() {
+            w.push("natural_person_turnover_missing".into());
+        }
+    }
+    out.taxable_person = true;
+
+    // 2. Basis: cash only within the limit (or with FTA approval) and only if the books produced it.
+    let cash_allowed =
+        inp.cash.as_ref().is_some_and(|c| c.revenue <= Decimal::from(CASH_BASIS_LIMIT) || inp.cash_basis_approved);
+    let (basis, f) = match (&inp.basis, &inp.cash) {
+        (Basis::Cash, Some(c)) if cash_allowed => (Basis::Cash, c),
+        (Basis::Cash, _) => {
+            w.push("cash_basis_not_allowed".into());
+            (Basis::Accrual, &inp.accrual)
+        }
+        _ => (Basis::Accrual, &inp.accrual),
+    };
+    out.basis = basis;
+    if inp.accrual.revenue > Decimal::from(IFRS_FOR_SMES_LIMIT) {
+        w.push("full_ifrs_and_audit_required".into());
+    }
+    let days = Decimal::from((inp.end - inp.start).whole_days() + 1);
+    let de_minimis = Decimal::from(INTEREST_DE_MINIMIS) * days / Decimal::from(365);
+    if inp.entity == Entity::Juridical && f.net_interest > de_minimis {
+        w.push("interest_limitation_applies".into());
+    }
+
+    // 3. Taxable income before losses.
+    out.revenue = round2(f.revenue);
+    out.accounting_income = round2(f.accounting_income);
+    out.add_backs = f.add_backs.total();
+    out.exempt_income = round2(f.exempt_income.max(Decimal::ZERO));
+    out.other_deductions = round2(f.other_deductions.max(Decimal::ZERO));
+    let before = round2(out.accounting_income + out.add_backs - out.exempt_income - out.other_deductions);
+    out.income_before_losses = before;
+
+    // 4. Small Business Relief.
+    let (from, to) = sbr_window();
+    let limit = Decimal::from(SMALL_BUSINESS_LIMIT);
+    let blockers = &mut out.sbr_blockers;
+    if !inp.resident {
+        blockers.push("non_resident".into());
+    }
+    if inp.qualifying_free_zone {
+        blockers.push("qualifying_free_zone_person".into());
+    }
+    if inp.mne_member {
+        blockers.push("mne_group_member".into());
+    }
+    if out.revenue > limit {
+        blockers.push("revenue_above_limit".into());
+    }
+    // Earlier Tax Periods count; financial years before CT started are not Tax Periods.
+    if inp.prior_periods.iter().any(|p| p.start >= from && p.end < inp.start && p.revenue > limit) {
+        blockers.push("earlier_period_above_limit".into());
+    }
+    if inp.start < from || inp.end > to {
+        blockers.push("outside_relief_window".into());
+    }
+    out.sbr_eligible = blockers.is_empty();
+    out.sbr_applied = out.sbr_eligible && inp.sbr_elected;
+    if inp.sbr_elected && !out.sbr_eligible {
+        w.push("sbr_elected_but_not_eligible".into());
+    }
+
+    let pool: Decimal = inp.losses.iter().map(|l| l.amount).sum();
+    out.losses_available = round2(pool);
+    let band = out.zero_rate_band;
+    let tax_on = |ti: Decimal| round2((ti - band).max(Decimal::ZERO) * Decimal::new(9, 2));
+
+    // 5. Losses and tax.
+    let (taxable, used, created, forfeited, after) = apply_losses(inp, before);
+    if out.sbr_applied {
+        // Deemed nil taxable income; losses neither used nor created (MD 73/2023 Art. 4).
+        out.tax_without_sbr = Some(tax_on(taxable));
+        if before < Decimal::ZERO {
+            w.push("sbr_forfeits_loss".into());
+        }
+        out.taxable_income = zero;
+        out.losses_used = zero;
+        out.loss_created = zero;
+        out.losses_forfeited = zero;
+        out.losses_after = inp.losses.clone();
+        out.tax = zero;
+    } else {
+        out.taxable_income = taxable;
+        out.losses_used = used;
+        out.loss_created = created;
+        out.losses_forfeited = forfeited;
+        out.losses_after = after;
+        out.tax = tax_on(taxable);
+    }
+    if out.losses_forfeited > Decimal::ZERO {
+        w.push("losses_forfeited_continuity".into());
+    }
+    out.foreign_tax_credit = round2(inp.foreign_tax_credit.max(Decimal::ZERO).min(out.tax));
+    out.payable = out.tax - out.foreign_tax_credit;
+    if !out.sbr_applied && out.sbr_eligible && out.tax > Decimal::ZERO {
+        w.push("sbr_available".into());
+    }
+    out
+}
+
+/// Art. 37-39: a loss joins the pool; otherwise the pool must be used (oldest first) up to 75% of
+/// taxable income, provided continuity holds (natural persons are not tested).
+/// Returns (taxable income, used, created, forfeited, pool after).
+fn apply_losses(inp: &Input, before: Decimal) -> (Decimal, Decimal, Decimal, Decimal, Vec<LossBlock>) {
+    let zero = round2(Decimal::ZERO);
+    let mut pool = inp.losses.clone();
+    pool.sort_by_key(|l| l.origin_end);
+    let continuity = inp.loss_continuity || inp.entity == Entity::NaturalPerson;
+    let forfeited = if continuity { zero } else { round2(pool.iter().map(|l| l.amount).sum()) };
+    if !continuity {
+        pool.clear();
+    }
+    if before <= Decimal::ZERO {
+        let created = round2(-before);
+        if created > Decimal::ZERO {
+            pool.push(LossBlock { origin_end: inp.end, amount: created });
+        }
+        return (zero, zero, created, forfeited, pool);
+    }
+    let mut room = round2(before * Decimal::new(75, 2));
+    let mut used = zero;
+    for block in pool.iter_mut() {
+        let take = block.amount.min(room);
+        block.amount -= take;
+        room -= take;
+        used += take;
+    }
+    pool.retain(|l| l.amount > Decimal::ZERO);
+    (round2(before - used), round2(used), zero, forfeited, pool)
+}
+
+// ---------------------------------------------------------------------------
+// Company profile and per-period inputs
+// ---------------------------------------------------------------------------
+
+/// Company facts the computation needs that the books cannot know, encrypted with the company key.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Profile {
+    pub entity: Entity,
+    pub resident: bool,
+    pub qualifying_free_zone: bool,
+    pub mne_member: bool,
+    /// Basis used unless a period chooses otherwise.
+    pub basis: Basis,
+    /// Unused tax losses from before the books in this app.
+    pub opening_losses: Vec<LossBlock>,
+    /// Revenue of earlier Tax Periods not kept in this app (for the relief test).
+    pub history: Vec<PriorPeriod>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            entity: Entity::Juridical,
+            resident: true,
+            qualifying_free_zone: false,
+            mne_member: false,
+            basis: Basis::Accrual,
+            opening_losses: vec![],
+            history: vec![],
+        }
+    }
+}
+
+/// Choices made in one period's return.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct PeriodInputs {
+    pub basis: Option<Basis>,
+    pub cash_basis_approved: bool,
+    /// Art. 39 continuity; assumed true unless the user says otherwise.
+    pub loss_continuity: Option<bool>,
+    /// Natural persons: business turnover of the calendar year.
+    pub turnover: Option<Decimal>,
+}
+
+/// Manual adjustments a CT return accepts (all positive AED).
+pub const ADJUSTMENTS: [&str; 6] =
+    ["exempt_income", "other_addbacks", "other_deductions", "connected_excess", "pension_excess", "foreign_tax_credit"];
+
+pub const ROTATED: &[Rotated] = &[Rotated {
+    column: "ct_profiles.data",
+    aad: "ct-profiles",
+    select: "SELECT company_id AS id, data FROM ct_profiles WHERE company_id = $1",
+    update: "UPDATE ct_profiles SET data = $2, updated_at = now() WHERE company_id = $1",
+}];
+
+pub async fn load_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
+    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM ct_profiles WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    data.map(|d| open_doc(&ctx.dek, "ct-profiles", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/companies/{cid}/ct-profile", get(get_profile).put(put_profile))
+}
+
+async fn get_profile(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Profile>> {
+    Ok(Json(load_profile(&st, &ctx).await?))
+}
+
+async fn put_profile(State(st): State<AppState>, ctx: CompanyCtx, Body(p): Body<Profile>) -> AppResult<Json<Profile>> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    let max = Decimal::from(1_000_000_000_000i64);
+    if p.opening_losses.len() > 20 {
+        e.add("opening_losses", "too_many");
+    }
+    for (i, l) in p.opening_losses.iter().enumerate() {
+        e.decimal(&format!("opening_losses.{i}.amount"), l.amount, Decimal::ZERO, max, 2);
+    }
+    if p.history.len() > 20 {
+        e.add("history", "too_many");
+    }
+    for (i, h) in p.history.iter().enumerate() {
+        if h.end < h.start {
+            e.add(format!("history.{i}.end"), "before_start");
+        }
+        e.decimal(&format!("history.{i}.revenue"), h.revenue, Decimal::ZERO, max, 2);
+    }
+    e.finish()?;
+    let enc = seal_doc(&ctx.dek, "ct-profiles", ctx.id, &p);
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO ct_profiles (company_id, data) VALUES ($1, $2)          ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(enc)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "tax.ct_profile_updated", json!({})).await;
+    Ok(Json(p))
+}
+
+/// Add-backs derived from the expense tags in the P&L, plus the manual ones.
+pub fn add_backs(pl: &ProfitAndLoss, adj: &BTreeMap<String, Decimal>) -> AddBacks {
+    let tag = |k: &str| pl.tax.by_deductibility.get(k).copied().unwrap_or_default();
+    let manual = |k: &str| adj.get(k).copied().unwrap_or_default();
+    AddBacks {
+        client_entertainment: tag("client_entertainment"),
+        fines: tag("fine_penalty"),
+        donations_non_qualifying: tag("donation_non_qualifying"),
+        bribes: tag("bribe"),
+        distributions: tag("distribution"),
+        corporate_tax: tag("corporate_tax"),
+        foreign_tax: tag("foreign_tax"),
+        owner_drawings: tag("owner_drawings"),
+        pension_excess: manual("pension_excess"),
+        private_use: pl.tax.private_use,
+        connected_excess: manual("connected_excess"),
+        exempt_income_costs: Decimal::ZERO,
+        other: manual("other_addbacks"),
+    }
+}
+
+/// The period's figures on one basis, from the ledger.
+pub fn basis_figures(pl: &ProfitAndLoss, adj: &BTreeMap<String, Decimal>) -> BasisFigures {
+    let revenue = match pl.basis {
+        ledger::Basis::Cash => pl.income_cash_basis,
+        ledger::Basis::Accrual => pl.income_accrual_basis,
+    } + pl.disposal_proceeds;
+    BasisFigures {
+        revenue,
+        accounting_income: pl.profit_before_tax,
+        add_backs: add_backs(pl, adj),
+        // Exempt income only counts when it is part of accounting income.
+        exempt_income: adj.get("exempt_income").copied().unwrap_or_default().min(pl.other_income.max(Decimal::ZERO)),
+        other_deductions: adj.get("other_deductions").copied().unwrap_or_default(),
+        net_interest: Decimal::ZERO,
+    }
+}
+
+/// Everything the computation needs for one period.
+#[allow(clippy::too_many_arguments)]
+pub fn period_input(
+    books: &ledger::Books,
+    profile: &Profile,
+    start: Date,
+    end: Date,
+    first_period: bool,
+    period: &PeriodInputs,
+    adj: &BTreeMap<String, Decimal>,
+    sbr_elected: bool,
+    losses: Vec<LossBlock>,
+    prior_periods: Vec<PriorPeriod>,
+) -> (Input, ProfitAndLoss) {
+    let basis = period.basis.unwrap_or(profile.basis);
+    let accrual = books.profit_and_loss(start, end, ledger::Basis::Accrual);
+    let cash = books.profit_and_loss(start, end, ledger::Basis::Cash);
+    let input = Input {
+        start,
+        end,
+        entity: profile.entity,
+        first_period,
+        resident: profile.resident,
+        qualifying_free_zone: profile.qualifying_free_zone,
+        mne_member: profile.mne_member,
+        turnover: period.turnover,
+        basis,
+        cash_basis_approved: period.cash_basis_approved,
+        accrual: basis_figures(&accrual, adj),
+        cash: Some(basis_figures(&cash, adj)),
+        sbr_elected,
+        prior_periods,
+        losses,
+        loss_continuity: period.loss_continuity.unwrap_or(true),
+        foreign_tax_credit: adj.get("foreign_tax_credit").copied().unwrap_or_default(),
+    };
+    let shown = if compute_basis(&input) == Basis::Cash { cash } else { accrual };
+    (input, shown)
+}
+
+/// The basis `compute` will actually use for this input.
+pub fn compute_basis(inp: &Input) -> Basis {
+    let cash_ok =
+        inp.cash.as_ref().is_some_and(|c| c.revenue <= Decimal::from(CASH_BASIS_LIMIT) || inp.cash_basis_approved);
+    if inp.basis == Basis::Cash && cash_ok { Basis::Cash } else { Basis::Accrual }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn input(start: Date, end: Date, accrual_profit: &str, revenue: &str) -> Input {
+        Input {
+            start,
+            end,
+            entity: Entity::Juridical,
+            first_period: false,
+            resident: true,
+            qualifying_free_zone: false,
+            mne_member: false,
+            turnover: None,
+            basis: Basis::Accrual,
+            cash_basis_approved: false,
+            accrual: BasisFigures { revenue: d(revenue), accounting_income: d(accrual_profit), ..Default::default() },
+            cash: None,
+            sbr_elected: false,
+            prior_periods: vec![],
+            losses: vec![],
+            loss_continuity: true,
+            foreign_tax_credit: Decimal::ZERO,
+        }
+    }
+
+    fn year(y: i32) -> (Date, Date) {
+        (date(y, Month::January, 1), date(y, Month::December, 31))
+    }
+
+    /// Research worked example: AED 120,000 rent for 2027 paid on 20 Dec 2026.
+    #[test]
+    fn prepaid_rent_accrual_vs_cash() {
+        let (s26, e26) = year(2026);
+        let (s27, e27) = year(2027);
+        // Scenario 1: profit before rent 900k in both years; revenue above the cash/SBR limit is not
+        // needed for the arithmetic, so keep revenue at 3.5m (no SBR, accrual) and test cash with 2.9m.
+        let acc26 = compute(&input(s26, e26, "900000", "3500000"));
+        let acc27 = compute(&input(s27, e27, "780000", "3500000"));
+        assert_eq!((acc26.taxable_income, acc26.tax), (d("900000.00"), d("47250.00")));
+        assert_eq!((acc27.taxable_income, acc27.tax), (d("780000.00"), d("36450.00")));
+
+        let cash = |s, e, profit: &str| {
+            let mut i = input(s, e, "0", "2900000");
+            i.basis = Basis::Cash;
+            i.cash = Some(BasisFigures { revenue: d("2900000"), accounting_income: d(profit), ..Default::default() });
+            compute(&i)
+        };
+        let c26 = cash(s26, e26, "780000");
+        let c27 = cash(s27, e27, "900000");
+        assert_eq!(c26.basis, Basis::Cash);
+        assert_eq!((c26.tax, c27.tax), (d("36450.00"), d("47250.00")));
+        assert_eq!(acc26.tax + acc27.tax, c26.tax + c27.tax, "scenario 1: timing only");
+
+        // Scenario 2: profit 400k in 2026 → accrual total 38,700; cash wastes the band → 47,250.
+        let a = compute(&input(s26, e26, "400000", "3500000")).tax + acc27.tax;
+        let c = cash(s26, e26, "280000").tax + c27.tax;
+        assert_eq!((a, c), (d("38700.00"), d("47250.00")));
+    }
+
+    #[test]
+    fn cash_basis_needs_revenue_within_limit_or_approval() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "500000", "3200000");
+        i.basis = Basis::Cash;
+        i.cash = Some(BasisFigures { revenue: d("3100000"), accounting_income: d("100000"), ..Default::default() });
+        let r = compute(&i);
+        assert_eq!(r.basis, Basis::Accrual);
+        assert!(r.warnings.contains(&"cash_basis_not_allowed".to_string()));
+        assert_eq!(r.taxable_income, d("500000.00"));
+        i.cash_basis_approved = true;
+        assert_eq!(compute(&i).basis, Basis::Cash);
+    }
+
+    #[test]
+    fn add_backs_half_client_entertainment_and_full_fines() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "400000", "3500000");
+        i.accrual.add_backs = AddBacks { client_entertainment: d("10000"), fines: d("2000"), ..Default::default() };
+        i.accrual.exempt_income = d("5000");
+        let r = compute(&i);
+        assert_eq!(r.add_backs, d("7000.00"));
+        assert_eq!(r.taxable_income, d("402000.00"));
+        assert_eq!(r.tax, d("2430.00"));
+    }
+
+    #[test]
+    fn small_business_relief_rules() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "600000", "2000000");
+        i.sbr_elected = true;
+        let r = compute(&i);
+        assert!(r.sbr_applied);
+        assert_eq!(
+            (r.taxable_income, r.tax, r.tax_without_sbr),
+            (Decimal::ZERO.round_dp(2), d("0.00"), Some(d("20250.00")))
+        );
+        // An earlier Tax Period above AED 3m blocks the relief for good.
+        i.prior_periods = vec![PriorPeriod {
+            start: date(2024, Month::January, 1),
+            end: date(2024, Month::December, 31),
+            revenue: d("3000000.01"),
+        }];
+        let r = compute(&i);
+        assert!(!r.sbr_applied && r.sbr_blockers == ["earlier_period_above_limit"]);
+        assert!(r.warnings.contains(&"sbr_elected_but_not_eligible".to_string()));
+        // Financial years before CT started are not Tax Periods.
+        i.prior_periods = vec![PriorPeriod {
+            start: date(2022, Month::January, 1),
+            end: date(2022, Month::December, 31),
+            revenue: d("9000000"),
+        }];
+        assert!(compute(&i).sbr_applied);
+        // The window ends on 31 Dec 2029 (MD 131/2026).
+        let mut late = input(date(2030, Month::January, 1), date(2030, Month::December, 31), "600000", "2000000");
+        late.sbr_elected = true;
+        assert_eq!(compute(&late).sbr_blockers, ["outside_relief_window"]);
+        // Free zone persons and MNE members are excluded.
+        let mut fz = input(s, e, "600000", "2000000");
+        fz.qualifying_free_zone = true;
+        fz.mne_member = true;
+        assert_eq!(compute(&fz).sbr_blockers, ["qualifying_free_zone_person", "mne_group_member"]);
+    }
+
+    #[test]
+    fn sbr_year_neither_uses_nor_creates_losses() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "-50000", "2000000");
+        i.sbr_elected = true;
+        i.losses = vec![LossBlock { origin_end: date(2024, Month::December, 31), amount: d("100000") }];
+        let r = compute(&i);
+        assert_eq!((r.loss_created, r.losses_used), (d("0.00"), d("0.00")));
+        assert_eq!(r.losses_after, i.losses, "earlier losses are kept");
+        assert!(r.warnings.contains(&"sbr_forfeits_loss".to_string()));
+    }
+
+    #[test]
+    fn losses_are_mandatory_capped_at_75_percent_oldest_first() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "1000000", "5000000");
+        i.losses = vec![
+            LossBlock { origin_end: date(2025, Month::December, 31), amount: d("500000") },
+            LossBlock { origin_end: date(2024, Month::December, 31), amount: d("400000") },
+        ];
+        let r = compute(&i);
+        assert_eq!((r.losses_used, r.taxable_income), (d("750000.00"), d("250000.00")));
+        assert_eq!(r.tax, d("0.00"), "below the band after relief");
+        assert_eq!(
+            r.losses_after,
+            vec![LossBlock { origin_end: date(2025, Month::December, 31), amount: d("150000") }]
+        );
+        // A loss year adds to the pool instead of vanishing.
+        let r = compute(&input(s, e, "-80000", "5000000"));
+        assert_eq!((r.taxable_income, r.loss_created), (d("0.00"), d("80000.00")));
+        assert_eq!(r.losses_after.last().unwrap().amount, d("80000.00"));
+        // Without continuity the pool is forfeited.
+        i.loss_continuity = false;
+        let r = compute(&i);
+        assert_eq!((r.losses_used, r.losses_forfeited, r.taxable_income), (d("0.00"), d("900000.00"), d("1000000.00")));
+    }
+
+    #[test]
+    fn who_and_when_is_taxable() {
+        let r = compute(&input(date(2023, Month::January, 1), date(2023, Month::December, 31), "900000", "1"));
+        assert!(!r.taxable_person && r.warnings == ["period_before_ct"]);
+        let mut np = input(date(2026, Month::January, 1), date(2026, Month::December, 31), "900000", "900000");
+        np.entity = Entity::NaturalPerson;
+        np.turnover = Some(d("950000"));
+        assert!(!compute(&np).taxable_person);
+        np.turnover = Some(d("1000000.01"));
+        assert!(compute(&np).taxable_person);
+        // A first period of 18 months is fine; 20 months is not.
+        let mut first = input(date(2025, Month::July, 1), date(2026, Month::December, 31), "1", "1");
+        first.first_period = true;
+        assert!(compute(&first).warnings.is_empty());
+        first.start = date(2025, Month::May, 1);
+        assert!(compute(&first).warnings.contains(&"first_period_length".to_string()));
+    }
+
+    #[test]
+    fn foreign_tax_credit_capped_at_tax() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "475000", "5000000");
+        i.foreign_tax_credit = d("50000");
+        let r = compute(&i);
+        assert_eq!((r.tax, r.foreign_tax_credit, r.payable), (d("9000.00"), d("9000.00"), d("0.00")));
+    }
+}

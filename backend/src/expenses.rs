@@ -1,0 +1,793 @@
+//! Expenses (purchases): the input side of the VAT return and the cost side of Corporate Tax.
+//! Encrypted documents; only the tax date is plaintext (needed for period queries and locks).
+
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post, routing::put};
+use base64::Engine;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::Date;
+use uuid::Uuid;
+
+use crate::ai::{self, Part, nullable};
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, crypto, filings, purchasing, rfc3339};
+
+pub const PAYMENT_METHODS: [&str; 5] = ["bank_transfer", "card", "credit_card", "cheque", "cash"];
+/// Corporate Tax treatment of a cost (CT Law Art. 28-33). The ledger stays accounting-only; the CT
+/// computation adds back what these tags make non-deductible.
+pub const DEDUCTIBILITY: [&str; 12] = [
+    "normal",
+    "client_entertainment",
+    "staff_entertainment",
+    "fine_penalty",
+    "donation_non_qualifying",
+    "donation_qualifying",
+    "bribe",
+    "distribution",
+    "corporate_tax",
+    "foreign_tax",
+    "owner_drawings",
+    "pension",
+];
+pub const TREATMENTS: [&str; 6] = ["standard", "zero", "exempt", "out_of_scope", "reverse_charge", "import_goods"];
+pub const CATEGORIES: [&str; 13] = [
+    "cost_of_sales",
+    "rent",
+    "utilities",
+    "salaries",
+    "travel",
+    "entertainment",
+    "vehicles",
+    "professional_fees",
+    "software",
+    "marketing",
+    "office",
+    "bank_charges",
+    "other",
+];
+const FILE_MAX: usize = 5 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct ExpenseData {
+    pub date: String,
+    pub supplier_name: String,
+    pub supplier_trn: Option<String>,
+    pub supplier_country: String,
+    pub document_number: Option<String>,
+    pub description: String,
+    pub category: String,
+    pub currency: String,
+    pub exchange_rate: Option<Decimal>,
+    pub net_amount: Decimal,
+    pub vat_amount: Decimal,
+    pub treatment: String,
+    pub recoverable_percent: Decimal,
+    pub notes: Option<String>,
+    /// Period the cost covers. On the accrual basis the cost is spread over it by days: paid ahead it
+    /// waits in prepaid expenses, incurred before payment it is accrued.
+    pub service_start: Option<String>,
+    pub service_end: Option<String>,
+    /// A capital purchase: booked as a fixed asset and depreciated over `useful_life_months`.
+    pub capitalize: bool,
+    pub useful_life_months: Option<u32>,
+    /// When the money left (cash basis uses it): the transfer date, the day a cheque cleared or the
+    /// day the credit card bill was settled. Defaults to `date`.
+    pub paid_at: Option<String>,
+    pub payment_method: Option<String>,
+    /// Corporate Tax tag; `None` means the default for the category (see `deductibility()`).
+    pub deductibility: Option<String>,
+    /// Share of private use by the owner (not deductible), 0-100.
+    pub private_percent: Decimal,
+    /// Paid to a connected person (owner, director, their relatives): deductible only at market value.
+    pub connected_person: bool,
+    /// A supplier credit note: amounts are entered as printed (positive) and count negative everywhere.
+    pub credit_note: bool,
+    /// Project the cost belongs to (project profitability, re-billing).
+    pub project_id: Option<Uuid>,
+}
+
+impl Default for ExpenseData {
+    fn default() -> Self {
+        Self {
+            date: String::new(),
+            supplier_name: String::new(),
+            supplier_trn: None,
+            supplier_country: "AE".into(),
+            document_number: None,
+            description: String::new(),
+            category: "other".into(),
+            currency: "AED".into(),
+            exchange_rate: None,
+            net_amount: Decimal::ZERO,
+            vat_amount: Decimal::ZERO,
+            treatment: "standard".into(),
+            recoverable_percent: Decimal::ONE_HUNDRED,
+            notes: None,
+            service_start: None,
+            service_end: None,
+            capitalize: false,
+            useful_life_months: None,
+            paid_at: None,
+            payment_method: None,
+            deductibility: None,
+            private_percent: Decimal::ZERO,
+            connected_person: false,
+            credit_note: false,
+            project_id: None,
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ExpenseTotals {
+    pub net_aed: Decimal,
+    pub vat_aed: Decimal,
+    pub recoverable_vat_aed: Decimal,
+    pub total_aed: Decimal,
+}
+
+impl ExpenseData {
+    pub fn fx(&self) -> Decimal {
+        if self.currency == "AED" { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
+    }
+
+    /// Input VAT that can be claimed: only on taxable purchases, scaled by the recoverable share.
+    pub fn claims_vat(&self) -> bool {
+        matches!(self.treatment.as_str(), "standard" | "reverse_charge" | "import_goods")
+    }
+
+    pub fn totals(&self) -> ExpenseTotals {
+        let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+        let net_aed = sign * round2(self.net_amount * self.fx());
+        let vat_aed = sign * round2(self.vat_amount * self.fx());
+        let recoverable_vat_aed = if self.claims_vat() {
+            round2(vat_aed * self.recoverable_percent / Decimal::ONE_HUNDRED)
+        } else {
+            round2(Decimal::ZERO)
+        };
+        // Self-assessed VAT (reverse charge, imports) is not paid to the supplier.
+        let total_aed = if self.treatment == "standard" { net_aed + vat_aed } else { net_aed };
+        ExpenseTotals { net_aed, vat_aed, recoverable_vat_aed, total_aed }
+    }
+
+    pub fn normalize(&mut self) {
+        self.supplier_trn = self.supplier_trn.take().map(|t| v::compact_upper(&t)).filter(|t| !t.is_empty());
+        self.supplier_country = self.supplier_country.to_ascii_uppercase();
+        self.currency = self.currency.to_ascii_uppercase();
+        if self.currency == "AED" {
+            self.exchange_rate = None;
+        }
+        if !self.capitalize {
+            self.useful_life_months = None;
+        }
+    }
+
+    /// The day the expense was paid: `paid_at`, else its date.
+    pub fn paid_date(&self) -> Option<Date> {
+        self.paid_at.as_deref().and_then(v::parse_date).or_else(|| v::parse_date(&self.date))
+    }
+
+    /// The Corporate Tax tag in force: client entertainment is the default for entertainment.
+    pub fn deductibility(&self) -> &str {
+        match self.deductibility.as_deref() {
+            Some(d) => d,
+            None if self.category == "entertainment" => "client_entertainment",
+            None => "normal",
+        }
+    }
+
+    /// The service period, when both ends are valid dates.
+    pub fn service_period(&self) -> Option<(Date, Date)> {
+        Some((v::parse_date(self.service_start.as_deref()?)?, v::parse_date(self.service_end.as_deref()?)?))
+    }
+
+    pub fn validate(&self) -> AppResult<Date> {
+        let mut e = Errors::default();
+        let date = v::parse_date(&self.date);
+        if date.is_none() {
+            e.add("date", if self.date.is_empty() { "required" } else { "invalid_date" });
+        }
+        e.text("supplier_name", &self.supplier_name, 1, 200);
+        e.opt("supplier_trn", &self.supplier_trn, v::is_trn, "invalid_trn");
+        if !v::is_country(&self.supplier_country) {
+            e.add("supplier_country", "invalid");
+        }
+        e.opt_text("document_number", &self.document_number, 100);
+        e.text("description", &self.description, 1, 500);
+        if !CATEGORIES.contains(&self.category.as_str()) {
+            e.add("category", "invalid");
+        }
+        if !TREATMENTS.contains(&self.treatment.as_str()) {
+            e.add("treatment", "invalid");
+        }
+        if !v::is_currency(&self.currency) {
+            e.add("currency", "invalid");
+        }
+        match self.exchange_rate {
+            None if self.currency != "AED" => e.add("exchange_rate", "required"),
+            Some(r) => e.decimal("exchange_rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6),
+            None => {}
+        }
+        let max = Decimal::from(1_000_000_000);
+        e.decimal("net_amount", self.net_amount, Decimal::ZERO, max, 2);
+        e.decimal("vat_amount", self.vat_amount, Decimal::ZERO, max, 2);
+        if !self.claims_vat() && !self.vat_amount.is_zero() {
+            e.add("vat_amount", "out_of_range"); // zero-rated, exempt and out-of-scope purchases carry no VAT
+        }
+        e.decimal("recoverable_percent", self.recoverable_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+        e.opt_text("notes", &self.notes, 2000);
+        let (start, end) = (self.service_start.as_deref(), self.service_end.as_deref());
+        match (start.map(v::parse_date), end.map(v::parse_date)) {
+            (None, None) => {}
+            (Some(Some(s)), Some(Some(en))) if en < s || (en - s).whole_days() > 366 * 5 => {
+                e.add("service_end", "out_of_range")
+            }
+            (Some(Some(_)), Some(Some(_))) => {}
+            (s, en) => {
+                if !matches!(s, Some(Some(_))) {
+                    e.add("service_start", if s.is_none() { "required" } else { "invalid_date" });
+                }
+                if !matches!(en, Some(Some(_))) {
+                    e.add("service_end", if en.is_none() { "required" } else { "invalid_date" });
+                }
+            }
+        }
+        if let Some(p) = &self.paid_at {
+            match (v::parse_date(p), date) {
+                (None, _) => e.add("paid_at", "invalid_date"),
+                (Some(p), Some(d)) if (p - d).whole_days().abs() > 366 * 5 => e.add("paid_at", "out_of_range"),
+                _ => {}
+            }
+        }
+        if self.payment_method.as_deref().is_some_and(|m| !PAYMENT_METHODS.contains(&m)) {
+            e.add("payment_method", "invalid");
+        }
+        if self.deductibility.as_deref().is_some_and(|d| !DEDUCTIBILITY.contains(&d)) {
+            e.add("deductibility", "invalid");
+        }
+        e.decimal("private_percent", self.private_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+        if self.capitalize && self.credit_note {
+            e.add("capitalize", "invalid"); // a supplier credit note reduces costs; it is never an asset
+        }
+        if self.capitalize {
+            match self.useful_life_months {
+                None => e.add("useful_life_months", "required"),
+                Some(m) if !(1..=600).contains(&m) => e.add("useful_life_months", "out_of_range"),
+                _ => {}
+            }
+            if start.is_some() {
+                e.add("service_start", "invalid"); // an asset is depreciated, not spread as a prepayment
+            }
+        }
+        e.finish()?;
+        Ok(date.expect("validated"))
+    }
+}
+
+pub struct StoredExpense {
+    pub id: Uuid,
+    pub data: ExpenseData,
+    pub attachment_type: Option<String>,
+    /// `None` when approved (or approvals are off); "pending" or "rejected" keep it out of the books.
+    pub approval: Option<String>,
+    /// Who submitted it and the last decision (see `purchasing::Decision`), when approvals apply.
+    pub submitted_by: Option<Uuid>,
+    pub decision: Option<Value>,
+    pub created_at: time::OffsetDateTime,
+    pub updated_at: time::OffsetDateTime,
+}
+
+fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<StoredExpense> {
+    let id: Uuid = r.get("id");
+    Ok(StoredExpense {
+        id,
+        data: open_doc(&ctx.dek, "expenses", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        attachment_type: r.get("attachment_type"),
+        approval: r.get("approval"),
+        submitted_by: r.get("submitted_by"),
+        decision: r
+            .get::<Option<Vec<u8>>, _>("approval_enc")
+            .map(|b| open_doc(&ctx.dek, "expenses-approval", id, &b))
+            .transpose()?,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+/// Booked expenses (approved, or approvals off) whose tax date falls inside `[from, to]` (both
+/// optional): what the VAT return, the ledger, Corporate Tax and reports use.
+pub async fn load_range(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Option<Date>,
+    to: Option<Date>,
+) -> AppResult<Vec<StoredExpense>> {
+    load(st, ctx, from, to, false).await
+}
+
+/// Every expense, including those pending approval or rejected (lists, backups).
+pub async fn load_range_all(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Option<Date>,
+    to: Option<Date>,
+) -> AppResult<Vec<StoredExpense>> {
+    load(st, ctx, from, to, true).await
+}
+
+async fn load(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Option<Date>,
+    to: Option<Date>,
+    all: bool,
+) -> AppResult<Vec<StoredExpense>> {
+    let rows = sqlx::query(
+        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND ($4 OR approval IS NULL) \
+         AND ($2::date IS NULL OR date >= $2) AND ($3::date IS NULL OR date <= $3) ORDER BY date DESC, created_at DESC"
+    )
+    .bind(ctx.id)
+    .bind(from)
+    .bind(to)
+    .bind(all)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode(ctx, r)).collect()
+}
+
+/// Expenses waiting for approval or rejected, newest first (the approval queue).
+pub async fn awaiting(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredExpense>> {
+    let rows = sqlx::query(
+        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NOT NULL \
+         ORDER BY date DESC, created_at DESC LIMIT 500"
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode(ctx, r)).collect()
+}
+
+/// Ids of expenses dated in `[from, to]` that wait for approval (a filing check).
+pub async fn pending_ids(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval = 'pending' \
+         AND date >= $2 AND date <= $3 ORDER BY date",
+    )
+    .bind(ctx.id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&st.db)
+    .await?)
+}
+
+fn out(e: &StoredExpense, locked: bool) -> Value {
+    let mut v = serde_json::to_value(&e.data).expect("expense serialises");
+    let o = v.as_object_mut().expect("object");
+    o.insert("id".into(), json!(e.id));
+    o.insert("has_attachment".into(), json!(e.attachment_type.is_some()));
+    o.insert("attachment_type".into(), json!(e.attachment_type));
+    o.insert("totals".into(), json!(e.data.totals()));
+    o.insert("locked".into(), json!(locked));
+    o.insert("approval".into(), json!(e.approval));
+    o.insert("submitted_by".into(), json!(e.submitted_by));
+    o.insert("decision".into(), json!(e.decision));
+    o.insert("created_at".into(), json!(rfc3339(e.created_at)));
+    o.insert("updated_at".into(), json!(rfc3339(e.updated_at)));
+    v
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/expenses", get(list).post(create))
+        .route("/api/companies/{cid}/expenses/extract", post(extract))
+        .route("/api/companies/{cid}/expenses/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/expenses/{id}/attachment", put(put_attachment).get(get_attachment))
+}
+
+#[derive(Deserialize)]
+struct Range {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range>) -> AppResult<Json<Vec<Value>>> {
+    let parse = |s: &Option<String>, f: &'static str| {
+        s.as_deref().map(|d| v::parse_date(d).ok_or_else(|| AppError::field(f, "invalid_date"))).transpose()
+    };
+    let (from, to) = (parse(&q.from, "from")?, parse(&q.to, "to")?);
+    let locked_until = filings::locked_until(&st.db, ctx.id).await?;
+    let all = load_range_all(&st, &ctx, from, to).await?;
+    Ok(Json(
+        all.iter()
+            .map(|e| out(e, locked_until.is_some_and(|l| v::parse_date(&e.data.date).is_some_and(|d| d <= l))))
+            .collect(),
+    ))
+}
+
+pub async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<StoredExpense> {
+    let r = sqlx::query(
+        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, created_at, updated_at FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL"
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let e = load_one(&st, &ctx, id).await?;
+    let locked = filings::is_locked(&st.db, ctx.id, v::parse_date(&e.data.date)).await?;
+    Ok(Json(out(&e, locked)))
+}
+
+/// Stores a validated expense, optionally with its source file (receipt photo or PDF) as attachment.
+pub async fn insert(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    data: ExpenseData,
+    date: Date,
+    file: Option<(&[u8], &str)>,
+) -> AppResult<StoredExpense> {
+    filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+    let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let r = sqlx::query(
+        "INSERT INTO expenses (id, company_id, date, data, attachment_enc, attachment_type, approval, submitted_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING created_at, updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(date)
+    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .bind(file.map(|(b, _)| crypto::encrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), b)))
+    .bind(file.map(|(_, m)| m.to_string()))
+    .bind(&approval)
+    .bind(ctx.auth.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.created", json!({ "expense_id": id, "approval": approval })).await;
+    let e = StoredExpense {
+        id,
+        data,
+        attachment_type: file.map(|(_, m)| m.to_string()),
+        approval,
+        submitted_by: Some(ctx.auth.user_id),
+        decision: None,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    };
+    if e.approval.is_some() {
+        purchasing::notify_submitted(st, ctx, &e).await;
+    }
+    Ok(e)
+}
+
+pub fn to_json(e: &StoredExpense) -> Value {
+    out(e, false)
+}
+
+async fn create(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut data): Input<ExpenseData>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    data.normalize();
+    let date = data.validate()?;
+    let e = insert(&st, &ctx, data, date, None).await?;
+    Ok((StatusCode::CREATED, Json(out(&e, false))).into_response())
+}
+
+pub async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut data): Input<ExpenseData>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    data.normalize();
+    let date = data.validate()?;
+    let mut e = load_one(&st, &ctx, id).await?;
+    // Neither the old nor the new date may sit in a filed period.
+    filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&e.data.date).unwrap_or(date)).await?;
+    filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+    // A change that would need approval sends the expense (back) to the approvers; a rejected one is resubmitted.
+    let resubmit = purchasing::approval_needed(&st, &ctx, &data).await?;
+    let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
+    let mut tx = ctx.begin(&st.db).await?;
+    let updated: time::OffsetDateTime = sqlx::query_scalar(
+        "UPDATE expenses SET date = $3, data = $4, approval = $5, \
+         submitted_by = CASE WHEN $6 THEN $7 ELSE submitted_by END, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(date)
+    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .bind(&approval)
+    .bind(resubmit)
+    .bind(ctx.auth.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.updated", json!({ "expense_id": id, "approval": approval })).await;
+    let was_pending = e.approval.as_deref() == Some("pending");
+    e.data = data;
+    e.updated_at = updated;
+    e.approval = approval;
+    if resubmit {
+        e.submitted_by = Some(ctx.auth.user_id);
+        if !was_pending {
+            purchasing::notify_submitted(&st, &ctx, &e).await;
+        }
+    }
+    Ok(Json(out(&e, false)))
+}
+
+pub async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let e = load_one(&st, &ctx, id).await?;
+    if let Some(d) = v::parse_date(&e.data.date) {
+        filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+    }
+    crate::trash::move_to_trash(&st, &ctx, "expense", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sniffs PNG/JPEG/WebP/PDF from magic bytes; anything else (including SVG) is refused.
+pub fn file_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"%PDF-") {
+        Some("application/pdf")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub fn parse_file(data_url: &str) -> AppResult<(Vec<u8>, &'static str)> {
+    let bytes = data_url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .and_then(|(_, d)| base64::engine::general_purpose::STANDARD.decode(d).ok())
+        .ok_or_else(|| AppError::field("file", "invalid"))?;
+    if bytes.len() > FILE_MAX {
+        return Err(AppError::field("file", "image_too_large"));
+    }
+    let mime = file_type(&bytes).ok_or_else(|| AppError::field("file", "invalid_image"))?;
+    Ok((bytes, mime))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FileIn {
+    file: Option<String>,
+}
+
+async fn put_attachment(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<FileIn>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let e = load_one(&st, &ctx, id).await?;
+    if let Some(d) = v::parse_date(&e.data.date) {
+        filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+    }
+    let file = req.file.as_deref().map(parse_file).transpose()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE expenses SET attachment_enc = $3, attachment_type = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(file.as_ref().map(|(b, _)| crypto::encrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), b)))
+        .bind(file.as_ref().map(|(_, m)| *m))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.attachment_updated", json!({ "expense_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_attachment(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let r = sqlx::query(
+        "SELECT attachment_enc, attachment_type FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let (Some(enc), Some(mime)) =
+        (r.get::<Option<Vec<u8>>, _>("attachment_enc"), r.get::<Option<String>, _>("attachment_type"))
+    else {
+        return Err(AppError::not_found());
+    };
+    let bytes = crypto::decrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), &enc)?.to_vec();
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, "inline".into()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// JSON schema for the AI receipt reader; every field is required (null when not on the document).
+fn extract_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["supplier_name", "supplier_trn", "supplier_country", "document_number", "date", "description",
+                     "currency", "net_amount", "vat_amount", "total_amount", "treatment", "category", "confidence", "notes"],
+        "properties": {
+            "supplier_name": nullable("Seller's legal or trade name as printed"),
+            "supplier_trn": nullable("Seller's UAE TRN: 15 digits, starts with 1, ends with 03. Null if absent"),
+            "supplier_country": nullable("Seller country, ISO 3166 alpha-2"),
+            "document_number": nullable("Invoice or receipt number"),
+            "date": nullable("Invoice date as YYYY-MM-DD"),
+            "description": nullable("Short description of what was bought (max 120 characters)"),
+            "currency": nullable("ISO 4217 code"),
+            "net_amount": nullable("Total excluding VAT as a plain decimal like 1234.50"),
+            "vat_amount": nullable("VAT amount shown on the document as a plain decimal; 0.00 if none"),
+            "total_amount": nullable("Total including VAT as a plain decimal"),
+            "treatment": { "type": "string", "enum": TREATMENTS },
+            "category": { "type": "string", "enum": CATEGORIES },
+            "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+            "notes": nullable("Anything the accountant should double-check (unreadable fields, not a tax invoice, etc.)"),
+        }
+    })
+}
+
+const EXTRACT_SYSTEM: &str = "You read purchase invoices and receipts for a UAE business so an accountant can record them for VAT. \
+Copy values exactly as printed; never guess a TRN or an amount you cannot read (use null). \
+Treatment: 'standard' when a UAE supplier charges 5% VAT on a tax invoice; 'zero', 'exempt' or 'out_of_scope' when no VAT applies; \
+'reverse_charge' for services bought from a supplier outside the UAE (or domestic reverse-charge goods such as gold or mobile phones \
+sold to a VAT-registered buyer); 'import_goods' for goods cleared through UAE customs. \
+Category 'entertainment' covers hospitality for clients or staff (meals, events), whose input VAT is usually blocked. \
+Set confidence low if the image is blurry, partial, or not an invoice.";
+
+async fn extract(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<FileIn>) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let (bytes, mime) = parse_file(req.file.as_deref().ok_or_else(|| AppError::field("file", "required"))?)?;
+    Ok(Json(suggest(&st, &ctx, bytes, mime).await?))
+}
+
+/// Reads a purchase document with the company's AI provider and returns a validated suggestion.
+pub async fn suggest(st: &AppState, ctx: &CompanyCtx, bytes: Vec<u8>, mime: &str) -> AppResult<Value> {
+    let settings = ai::load(st, ctx).await?;
+    let part =
+        if mime == "application/pdf" { Part::Pdf(bytes) } else { Part::Image { mime: mime.into(), data: bytes } };
+    let prompt = Part::Text("Extract the purchase document fields.".into());
+    let raw =
+        ai::json_call(st, ctx, &settings, "expense_extract", EXTRACT_SYSTEM, vec![part, prompt], extract_schema())
+            .await?;
+    Ok(sanitize(&raw))
+}
+
+/// Keeps only values that pass our own validators. AI and on-device readers produce suggestions,
+/// never trusted input; this is the shared trust boundary for both.
+pub fn sanitize(raw: &Value) -> Value {
+    let s = |k: &str| raw[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    let dec = |k: &str| {
+        s(k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok()).filter(|d| *d >= Decimal::ZERO).map(round2)
+    };
+    let mut suggestion = serde_json::Map::new();
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            suggestion.insert(k.into(), v);
+        }
+    };
+    put("supplier_name", s("supplier_name").map(|x| json!(x.chars().take(200).collect::<String>())));
+    put("supplier_trn", s("supplier_trn").map(|x| v::compact_upper(&x)).filter(|x| v::is_trn(x)).map(|x| json!(x)));
+    put(
+        "supplier_country",
+        s("supplier_country").map(|x| x.to_ascii_uppercase()).filter(|x| v::is_country(x)).map(|x| json!(x)),
+    );
+    put("document_number", s("document_number").map(|x| json!(x.chars().take(100).collect::<String>())));
+    put("date", s("date").filter(|x| v::parse_date(x).is_some()).map(|x| json!(x)));
+    put("description", s("description").map(|x| json!(x.chars().take(500).collect::<String>())));
+    put("currency", s("currency").map(|x| x.to_ascii_uppercase()).filter(|x| v::is_currency(x)).map(|x| json!(x)));
+    let (net, vat, total) = (dec("net_amount"), dec("vat_amount"), dec("total_amount"));
+    let net = net.or_else(|| total.zip(vat).map(|(t, v)| t - v));
+    put("net_amount", net.map(|x| json!(x)));
+    put("vat_amount", vat.map(|x| json!(x)));
+    put("treatment", s("treatment").filter(|x| TREATMENTS.contains(&x.as_str())).map(|x| json!(x)));
+    let category = s("category").filter(|x| CATEGORIES.contains(&x.as_str()));
+    if matches!(category.as_deref(), Some("entertainment" | "vehicles")) {
+        put("recoverable_percent", Some(json!("0"))); // blocked input tax by default; the accountant can change it
+    }
+    put("category", category.map(|x| json!(x)));
+    let confidence = s("confidence").filter(|c| ["high", "medium", "low"].contains(&c.as_str()));
+    json!({
+        "suggestion": suggestion,
+        "confidence": confidence.unwrap_or_else(|| "low".into()),
+        "notes": s("notes").map(|n| n.chars().take(1000).collect::<String>()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn totals_by_treatment() {
+        let mut e = ExpenseData { net_amount: d("1000"), vat_amount: d("50"), ..Default::default() };
+        assert_eq!(
+            e.totals(),
+            ExpenseTotals {
+                net_aed: d("1000.00"),
+                vat_aed: d("50.00"),
+                recoverable_vat_aed: d("50.00"),
+                total_aed: d("1050.00")
+            }
+        );
+        e.recoverable_percent = d("0");
+        assert_eq!(e.totals().recoverable_vat_aed, d("0.00"));
+        e.recoverable_percent = d("100");
+        e.treatment = "reverse_charge".into();
+        e.currency = "USD".into();
+        e.exchange_rate = Some(d("3.6725"));
+        let t = e.totals();
+        assert_eq!((t.net_aed, t.vat_aed, t.total_aed), (d("3672.50"), d("183.63"), d("3672.50")));
+    }
+
+    #[test]
+    fn validation() {
+        let base = ExpenseData {
+            date: "2026-11-02".into(),
+            supplier_name: "DEWA".into(),
+            description: "Electricity".into(),
+            net_amount: d("100"),
+            vat_amount: d("5"),
+            ..Default::default()
+        };
+        assert!(base.validate().is_ok());
+        let exempt = ExpenseData { treatment: "exempt".into(), ..base.clone() };
+        assert!(exempt.validate().is_err(), "exempt purchases cannot carry VAT");
+        let fx = ExpenseData { currency: "USD".into(), ..base };
+        assert!(fx.validate().is_err(), "foreign currency needs a rate");
+    }
+
+    #[test]
+    fn sniffing() {
+        assert_eq!(file_type(b"%PDF-1.7 ..."), Some("application/pdf"));
+        assert_eq!(file_type(b"<svg/>"), None);
+    }
+}

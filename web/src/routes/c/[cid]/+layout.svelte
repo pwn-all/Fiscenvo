@@ -1,0 +1,742 @@
+<script lang="ts">
+	import { untrack, type Snippet } from 'svelte';
+	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
+	import { ApiError, get, logoUrl, post } from '#lib/api.ts';
+	import { logout } from '#lib/auth.ts';
+	import { app, errorText, loadMe, toast } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { applyTheme, ui } from '#lib/theme.svelte.ts';
+	import type { Company } from '#lib/types.ts';
+	import Icon, { type IconName } from '#lib/components/Icon.svelte';
+	import Mark from '#lib/components/Mark.svelte';
+	import LangSwitch from '#lib/components/LangSwitch.svelte';
+	import Assistant from '#lib/components/Assistant.svelte';
+
+	let { children }: { children: Snippet } = $props();
+
+	const cid = $derived(page.params.cid!);
+	let status = $state<'loading' | 'ready' | 'nokey' | 'error'>('loading');
+	let error = $state('');
+	let logo = $state<string | null>(null);
+	// Expenses this member can approve, plus their own rejected ones (shown on the Approvals entry).
+	let approvalCount = $state(0);
+	let sheet: HTMLDialogElement;
+	let companyMenu: HTMLElement;
+	let accountMenu: HTMLElement;
+
+	$effect(() => {
+		const id = cid;
+		untrack(() => load(id));
+	});
+
+	async function load(id: string) {
+		status = 'loading';
+		logo = null;
+		try {
+			if (!app.me) await loadMe();
+			app.company = await get<Company>(`/api/companies/${id}`);
+			localStorage.setItem('last_company', id);
+			status = 'ready';
+			// Due automation (recurring invoices, bank rules…) needs the company key, so it runs while a member is here.
+			if (app.company.role !== 'viewer') post(`/api/companies/${id}/automation/run`).catch(() => {});
+			refreshApprovals(id);
+			if (app.me?.companies.find((c) => c.id === id)?.has_logo) logo = await logoUrl(id);
+		} catch (e) {
+			if (e instanceof ApiError && e.error === 'no_key_access') status = 'nokey';
+			else if (e instanceof ApiError && e.status === 401) return;
+			else if (e instanceof ApiError && e.status === 404) {
+				// Membership was revoked (or never existed): forget it and go back to the company picker.
+				if (localStorage.getItem('last_company') === id) localStorage.removeItem('last_company');
+				await loadMe();
+				toast(t('err.no_access'), 'err');
+				goto('/', { replaceState: true });
+			}
+			else {
+				error = errorText(e);
+				status = 'error';
+			}
+		}
+	}
+
+	function refreshApprovals(id: string) {
+		if (app.company?.role === 'viewer') return void (approvalCount = 0);
+		get<{ pending: number; rejected: number }>(`/api/companies/${id}/expense-approvals/count`).then(
+			(c) => (approvalCount = c.pending + c.rejected),
+			() => {}
+		);
+	}
+
+	type NavItem = { href: string; label: string; icon: IconName; exact?: boolean; badge?: number };
+	type NavGroup = { key: string; label: string; icon: IconName; items: NavItem[] };
+	const link = (path: string, label: string, icon: IconName): NavItem => ({ href: `/c/${cid}${path}`, label, icon });
+	const home = $derived<NavItem>({ href: `/c/${cid}`, label: t('nav.dashboard'), icon: 'home', exact: true });
+	const invoices = $derived(link('/invoices', t('nav.invoices'), 'file'));
+	const documents = $derived(link('/documents', t('nav.documents'), 'upload'));
+	const customers = $derived(link('/customers', t('nav.customers'), 'users'));
+	const nav = $derived<(NavItem | NavGroup)[]>([
+		home,
+		{
+			key: 'sales',
+			label: t('nav.sales'),
+			icon: 'file',
+			items: [invoices, link('/quotes', t('nav.quotes'), 'clipboard'), link('/recurring', t('nav.recurring'), 'repeat'), customers, link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
+		},
+		{
+			key: 'purchases',
+			label: t('nav.purchases'),
+			icon: 'receipt',
+			items: [
+				link('/expenses', t('nav.expenses'), 'receipt'),
+				documents,
+				link('/purchases', t('nav.incoming'), 'inbox'),
+				link('/purchase-orders', t('nav.purchase_orders'), 'cart'),
+				{ ...link('/approvals', t('nav.approvals'), 'approve'), badge: approvalCount }
+			]
+		},
+		link('/bank', t('nav.bank'), 'bank'),
+		link('/tax', t('nav.tax'), 'chart'),
+		link('/accounting', t('nav.accounting'), 'book'),
+		link('/payroll', t('nav.payroll'), 'wallet')
+	]);
+	const settings = $derived(link('/settings', t('nav.settings'), 'sliders'));
+	const team = $derived(link('/team', t('nav.team'), 'shield'));
+	const trash = $derived(link('/trash', t('nav.trash'), 'trash'));
+	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), team, settings, trash]);
+	const active = (item: NavItem) =>
+		item.exact ? page.url.pathname === item.href : page.url.pathname.startsWith(item.href);
+	const openIn = (g: NavGroup) => g.items.find(active);
+
+	/** Group menus are popovers in the top layer: place each under its pill (works in RTL too). */
+	function place(e: ToggleEvent) {
+		const menu = e.currentTarget as HTMLElement;
+		if (e.newState !== 'open') return;
+		const r = document.querySelector(`[popovertarget="${menu.id}"]`)!.getBoundingClientRect();
+		menu.style.top = `${r.bottom + 8}px`;
+		menu.style.insetInlineStart = `${document.dir === 'rtl' ? innerWidth - r.right : r.left}px`;
+	}
+
+	// Phone tab bar: four destinations plus "More"; More takes over the pill on any other section.
+	const tabs = $derived([{ ...home, label: t('nav.home') }, invoices, documents, customers]);
+	const elsewhere = $derived(pages.find((i) => active(i) && !tabs.some((x) => x.href === i.href)));
+
+	const name = $derived(app.company?.profile.trade_name || app.company?.profile.legal_name || app.me?.companies.find((c) => c.id === cid)?.name || '');
+	const others = $derived(app.me?.companies.filter((c) => c.id !== cid) ?? []);
+	const initials = $derived(
+		(app.me?.user.name ?? '')
+			.split(/\s+/)
+			.filter(Boolean)
+			.slice(0, 2)
+			.map((w) => w[0]!.toUpperCase())
+			.join('')
+	);
+
+	// Refresh the approvals badge after each navigation, once the company is loaded.
+	$effect(() => {
+		page.url.pathname;
+		if (status === 'ready') untrack(() => refreshApprovals(cid));
+	});
+
+	// Close menus and the sheet whenever navigation happens (only then: not when loading finishes).
+	$effect(() => {
+		page.url.pathname;
+		if (sheet?.open) sheet.close();
+		companyMenu?.hidePopover?.();
+		accountMenu?.hidePopover?.();
+		document.querySelectorAll<HTMLElement>('.nav-menu').forEach((m) => m.hidePopover?.());
+	});
+
+	const toggleTheme = () => applyTheme(ui.theme === 'dark' ? 'light' : 'dark');
+</script>
+
+{#snippet brandMark()}
+	{#if logo}<img src={logo} alt="" class="logo" />{:else}<Mark size={36} />{/if}
+{/snippet}
+
+{#snippet themeButton()}
+	<button type="button" class="menu-item" onclick={toggleTheme}>
+		<Icon name={ui.theme === 'dark' ? 'sun' : 'moon'} /><span>{ui.theme === 'dark' ? t('theme.light') : t('theme.dark')}</span>
+	</button>
+{/snippet}
+
+<div class="shell">
+	<header class="top no-print">
+		<button type="button" class="company" popovertarget="company-menu" aria-label={t('nav.switch_company')}>
+			{@render brandMark()}
+			<span class="cname">{name}</span>
+			<Icon name="down" size={16} />
+		</button>
+
+		<nav class="pills" aria-label={t('nav.menu')}>
+			{#each nav as entry ('items' in entry ? entry.key : entry.href)}
+				{#if 'items' in entry}
+					{@const current = openIn(entry)}
+					<button type="button" class="pill" class:on={!!current} popovertarget="nav-{entry.key}" title={entry.label} style:view-transition-name={current ? 'nav-pill' : undefined}>
+						<Icon name={current?.icon ?? entry.icon} size={19} /><span class="txt">{current?.label ?? entry.label}</span><Icon name="down" size={14} />
+						{#if entry.items.some((i) => i.badge)}<span class="dot" aria-hidden="true"></span>{/if}
+					</button>
+				{:else}
+					{@const on = active(entry)}
+					<a href={entry.href} class="pill" aria-current={on ? 'page' : undefined} title={entry.label} style:view-transition-name={on ? 'nav-pill' : undefined}>
+						<Icon name={entry.icon} size={19} /><span class="txt">{entry.label}</span>
+					</a>
+				{/if}
+			{/each}
+		</nav>
+		{#each nav as entry ('items' in entry ? entry.key : entry.href)}
+			{#if 'items' in entry}
+				<div popover id="nav-{entry.key}" class="menu nav-menu" ontoggle={place}>
+					{#each entry.items as item (item.href)}
+						<a class="menu-item" href={item.href} aria-current={active(item) ? 'page' : undefined}>
+							<Icon name={item.icon} /><span class="grow">{item.label}</span>{#if item.badge}<span class="badge warn">{item.badge}</span>{/if}
+						</a>
+					{/each}
+				</div>
+			{/if}
+		{/each}
+
+		<div class="actions">
+			<button type="button" class="avatar" popovertarget="account-menu" aria-label={app.me?.user.name ?? t('nav.account')}>{initials}</button>
+		</div>
+	</header>
+
+	<div popover id="company-menu" class="menu start" bind:this={companyMenu}>
+		<div class="menu-head">
+			{@render brandMark()}
+			<div class="grow">
+				<div class="strong ellipsis">{name}</div>
+				{#if app.company}<div class="small muted">{tc('role', app.company.role)}</div>{/if}
+			</div>
+		</div>
+		{#if others.length}
+			<p class="menu-label">{t('nav.switch_company')}</p>
+			{#each others as c (c.id)}
+				<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
+			{/each}
+		{/if}
+		<a class="menu-item" href="/onboarding"><Icon name="plus" />{t('nav.create_company')}</a>
+	</div>
+
+	<div popover id="account-menu" class="menu end" bind:this={accountMenu}>
+		{#if app.me}
+			<div class="menu-head">
+				<span class="avatar static">{initials}</span>
+				<div class="grow">
+					<div class="strong ellipsis">{app.me.user.name}</div>
+					<div class="small muted ellipsis">{app.me.user.email}</div>
+				</div>
+			</div>
+		{/if}
+		<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>
+		<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>
+		<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>
+		{#if (app.me?.companies.filter((c) => c.role !== 'viewer' && c.has_key).length ?? 0) >= 2}
+			<a class="menu-item" href="/c/{cid}/group"><Icon name="chart" />{t('grp.menu')}</a>
+		{/if}
+		{@render themeButton()}
+		<div class="menu-item plain"><LangSwitch /></div>
+		<button type="button" class="menu-item" onclick={logout}><Icon name="logout" />{t('nav.logout')}</button>
+	</div>
+
+	<main class="main">
+		{#if status === 'loading'}
+			<div class="page stack" aria-busy="true" aria-live="polite">
+				<span class="sr-only">{t('common.loading')}</span>
+				<div class="skeleton" style="height: 40px; width: 40%"></div>
+				<div class="grid c4">
+					{#each [1, 2, 3, 4] as i (i)}<div class="skeleton" style="height: 120px"></div>{/each}
+				</div>
+				<div class="skeleton" style="height: 280px"></div>
+			</div>
+		{:else if status === 'nokey'}
+			<div class="page narrow">
+				<div class="card stack">
+					<div class="row"><Icon name="lock" size={22} /><h1>{t('nokey.title')}</h1></div>
+					<p>{t('nokey.body')}</p>
+					<div class="row">
+						<button class="btn" onclick={() => load(cid)}>{t('common.retry')}</button>
+						<button class="btn ghost" onclick={() => goto('/')}>{t('nav.switch_company')}</button>
+					</div>
+				</div>
+			</div>
+		{:else if status === 'error'}
+			<div class="page narrow">
+				<div class="alert danger" role="alert">{error}</div>
+				<button class="btn" style="margin-top: 16px" onclick={() => load(cid)}>{t('common.retry')}</button>
+			</div>
+		{:else}
+			{@render children()}
+		{/if}
+	</main>
+
+	{#if status === 'ready'}{#key cid}<Assistant {cid} />{/key}{/if}
+
+	<nav class="tabbar no-print" aria-label={t('nav.menu')}>
+		{#each tabs as item (item.href)}
+			{@const on = active(item)}
+			<a href={item.href} class="tab" aria-current={on ? 'page' : undefined} aria-label={item.label} style:view-transition-name={on ? 'tab-pill' : undefined}>
+				<Icon name={item.icon} /><span class="txt">{item.label}</span>
+			</a>
+		{/each}
+		<button
+			type="button"
+			class="tab"
+			aria-current={elsewhere ? 'page' : undefined}
+			aria-label={elsewhere?.label ?? t('nav.more')}
+			style:view-transition-name={elsewhere ? 'tab-pill' : undefined}
+			onclick={() => sheet.showModal()}
+		>
+			<Icon name={elsewhere?.icon ?? 'more'} /><span class="txt">{elsewhere?.label ?? t('nav.more')}</span>
+		</button>
+	</nav>
+
+	<dialog class="sheet" bind:this={sheet} aria-label={t('nav.menu')}>
+		<div class="grabber" aria-hidden="true"></div>
+		<div class="tiles">
+			{#each pages as item (item.href)}
+				<a href={item.href} class="tile" aria-current={active(item) ? 'page' : undefined}>
+					<span class="tile-icon"><Icon name={item.icon} />{#if item.badge}<span class="dot" aria-hidden="true"></span>{/if}</span>{item.label}{#if item.badge}<span class="sr-only"> ({item.badge})</span>{/if}
+				</a>
+			{/each}
+		</div>
+		<div class="sheet-list">
+			{#each others as c (c.id)}
+				<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
+			{/each}
+			<a class="menu-item" href="/onboarding"><Icon name="plus" />{t('nav.create_company')}</a>
+			<div class="menu-item plain"><LangSwitch /></div>
+			{@render themeButton()}
+			<button type="button" class="menu-item" onclick={logout}><Icon name="logout" />{t('nav.logout')}</button>
+			{#if app.me}<p class="small muted me">{app.me.user.name} · {app.me.user.email}</p>{/if}
+		</div>
+		<button type="button" class="btn block" onclick={() => sheet.close()}>{t('common.close')}</button>
+	</dialog>
+</div>
+
+<style>
+	.shell {
+		min-height: 100dvh;
+	}
+	.logo {
+		width: 36px;
+		height: 36px;
+		object-fit: contain;
+		border-radius: 12px;
+		background: white;
+		flex: none;
+	}
+	.ellipsis {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	/* Top bar ------------------------------------------------------------------------ */
+	.top {
+		position: sticky;
+		top: 0;
+		z-index: 20;
+		display: flex;
+		align-items: center;
+		gap: var(--s2);
+		max-width: 1440px;
+		margin-inline: auto;
+		padding: 14px var(--s3);
+		padding-block-start: calc(14px + env(safe-area-inset-top));
+		background: color-mix(in srgb, var(--bg) 78%, transparent);
+		backdrop-filter: blur(18px) saturate(1.4);
+	}
+	.company {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-width: 0;
+		max-width: 260px;
+		padding: 4px 10px 4px 4px;
+		border: 0;
+		border-radius: 999px;
+		background: none;
+		color: var(--text);
+		font: inherit;
+		font-size: 1.15rem;
+		font-weight: 500;
+		cursor: pointer;
+		transition: background 0.2s var(--ease);
+	}
+	:global([dir='rtl']) .company {
+		padding: 4px 4px 4px 10px;
+	}
+	.company:hover {
+		background: var(--surface);
+	}
+	.cname {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.pills {
+		display: flex;
+		gap: 2px;
+		margin-inline: auto;
+		padding: 5px;
+		border-radius: 999px;
+		background: var(--surface);
+		border: 1px solid var(--border);
+	}
+	.pill {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		height: 46px;
+		padding: 0 18px;
+		border-radius: 999px;
+		color: var(--text);
+		font-size: 1rem;
+		font-weight: 450;
+		white-space: nowrap;
+		text-decoration: none;
+		transition:
+			background 0.25s var(--ease),
+			color 0.25s var(--ease);
+	}
+	.pill:hover {
+		background: var(--surface-2);
+		text-decoration: none;
+	}
+	.pill {
+		border: 0;
+		background: none;
+		font: inherit;
+		cursor: pointer;
+	}
+	.pill[aria-current='page'],
+	.pill.on {
+		background: var(--pill);
+		color: var(--pill-text);
+	}
+	.menu-item[aria-current='page'] {
+		background: var(--surface-2);
+		font-weight: 500;
+	}
+	.nav-menu {
+		width: 260px;
+	}
+	.actions {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+	.avatar {
+		display: grid;
+		place-items: center;
+		width: 50px;
+		height: 50px;
+		border-radius: 50%;
+		border: 1px solid var(--border);
+		background: var(--surface);
+		color: var(--text);
+		cursor: pointer;
+		transition:
+			background 0.2s var(--ease),
+			transform 0.2s var(--spring);
+	}
+	.avatar:active {
+		transform: scale(0.94);
+	}
+	.avatar {
+		border: 0;
+		background: linear-gradient(140deg, #d9eeff, #8ec5f7);
+		color: var(--ink);
+		font: inherit;
+		font-weight: 600;
+		letter-spacing: 0.02em;
+	}
+	.avatar.static {
+		width: 44px;
+		height: 44px;
+		flex: none;
+		cursor: default;
+	}
+
+	/* Below 1280px the inactive pills keep only their icon; the active one keeps its label. */
+	@media (max-width: 1279px) {
+		.pill:not([aria-current='page']):not(.on) {
+			padding: 0 14px;
+		}
+		.pill:not([aria-current='page']):not(.on) .txt {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip: rect(0 0 0 0);
+		}
+	}
+	@media (max-width: 1023px) {
+		.cname,
+		.company :global(svg) {
+			display: none;
+		}
+		.top {
+			padding-inline: var(--s2);
+		}
+	}
+
+	/* Menus (popovers) ---------------------------------------------------------------- */
+	.menu {
+		position: fixed;
+		inset: auto;
+		top: calc(80px + env(safe-area-inset-top));
+		margin: 0;
+		width: min(320px, calc(100vw - 24px));
+		padding: 8px;
+		border: 1px solid var(--border);
+		border-radius: 24px;
+		background: var(--surface);
+		color: var(--text);
+		box-shadow: 0 30px 60px -20px rgb(0 0 0 / 0.6);
+	}
+	.menu:popover-open {
+		animation: pop 0.28s var(--spring);
+	}
+	.menu.start {
+		inset-inline-start: 16px;
+	}
+	.menu.end {
+		inset-inline-end: 16px;
+	}
+	.menu-head {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		padding: 10px 10px 14px;
+		margin-block-end: 6px;
+		border-block-end: 1px solid var(--border);
+	}
+	.menu-label {
+		padding: 8px 12px 4px;
+		font-size: 0.78rem;
+		color: var(--muted);
+	}
+	.menu-item {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		width: 100%;
+		min-height: 46px;
+		padding: 0 12px;
+		border: 0;
+		border-radius: 14px;
+		background: none;
+		color: var(--text);
+		font: inherit;
+		text-align: start;
+		text-decoration: none;
+		cursor: pointer;
+		transition: background 0.15s var(--ease);
+	}
+	.menu-item:hover {
+		background: var(--surface-2);
+		text-decoration: none;
+	}
+	.menu-item.plain {
+		cursor: default;
+		padding-inline: 0;
+	}
+	.menu-item.plain:hover {
+		background: none;
+	}
+	.menu-item.plain :global(.btn) {
+		width: 100%;
+		justify-content: flex-start;
+		padding: 0 12px;
+		gap: 12px;
+		background: none;
+		border-radius: 14px;
+		font-weight: 400;
+	}
+	.menu-item.plain :global(.btn:hover) {
+		background: var(--surface-2);
+	}
+
+	.main {
+		padding-block-end: calc(104px + env(safe-area-inset-bottom));
+	}
+
+	/* Phone ---------------------------------------------------------------------------- */
+	.tabbar,
+	.sheet {
+		display: none;
+	}
+	@media (max-width: 639px) {
+		.pills {
+			display: none;
+		}
+		.cname,
+		.company :global(svg) {
+			display: initial;
+		}
+		.company {
+			font-size: 1.05rem;
+		}
+		.avatar {
+			width: 44px;
+			height: 44px;
+		}
+		.top {
+			justify-content: space-between;
+			padding: 10px var(--s2);
+			padding-block-start: calc(10px + env(safe-area-inset-top));
+		}
+		.tabbar {
+			position: fixed;
+			inset-inline: 0;
+			inset-block-end: 0;
+			z-index: 30;
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: 8px;
+			padding: 12px var(--s2) calc(12px + env(safe-area-inset-bottom));
+			background: var(--bg);
+			border-start-start-radius: 28px;
+			border-start-end-radius: 28px;
+			box-shadow: 0 -1px 0 var(--border);
+		}
+		.tab {
+			display: grid;
+			place-items: center;
+			flex: none;
+			width: 50px;
+			height: 50px;
+			padding: 0;
+			border: 0;
+			border-radius: 999px;
+			background: var(--surface);
+			color: var(--text);
+			font: inherit;
+			font-weight: 500;
+			text-decoration: none;
+			cursor: pointer;
+			transition: transform 0.2s var(--spring);
+		}
+		.tab:active {
+			transform: scale(0.94);
+		}
+		.tab .txt {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip: rect(0 0 0 0);
+		}
+		.tab[aria-current='page'] {
+			display: flex;
+			gap: 6px;
+			flex: 1;
+			width: auto;
+			min-width: 0;
+			padding: 0 14px;
+			font-size: 0.92rem;
+			background: var(--pill);
+			color: var(--pill-text);
+		}
+		.tab[aria-current='page'] .txt {
+			position: static;
+			width: auto;
+			height: auto;
+			clip: auto;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+		}
+		.sheet[open] {
+			display: flex;
+			flex-direction: column;
+			gap: var(--s2);
+			margin: auto 0 0;
+			width: 100vw;
+			max-width: 100vw;
+			max-height: 88dvh;
+			padding: 10px var(--s2) calc(var(--s2) + env(safe-area-inset-bottom));
+			border: 0;
+			border-start-start-radius: 28px;
+			border-start-end-radius: 28px;
+			background: var(--surface);
+			color: var(--text);
+			overflow-y: auto;
+			animation: sheet-up 0.38s var(--ease);
+		}
+		.sheet::backdrop {
+			background: rgb(5 3 2 / 0.6);
+			backdrop-filter: blur(4px);
+		}
+	}
+	@keyframes sheet-up {
+		from {
+			transform: translateY(100%);
+		}
+	}
+	.grabber {
+		width: 40px;
+		height: 5px;
+		margin: 0 auto 4px;
+		border-radius: 3px;
+		background: var(--surface-3);
+	}
+	.tiles {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 6px;
+	}
+	.tile {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 6px;
+		padding: 10px 4px;
+		border-radius: 20px;
+		background: var(--surface-2);
+		color: var(--text);
+		font-size: 0.86rem;
+		text-align: center;
+		text-decoration: none;
+	}
+	.tile[aria-current='page'] {
+		background: var(--pill);
+		color: var(--pill-text);
+	}
+	.tile-icon {
+		position: relative;
+		display: grid;
+		place-items: center;
+		width: 40px;
+		height: 40px;
+	}
+	/* Something waits for this member (approvals). */
+	.dot {
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: var(--warn);
+		flex: none;
+	}
+	.tile-icon .dot {
+		position: absolute;
+		top: 4px;
+		inset-inline-end: 4px;
+	}
+	.sheet-list {
+		display: flex;
+		flex-direction: column;
+	}
+	.me {
+		padding: 8px 12px 0;
+		overflow-wrap: anywhere;
+	}
+
+	@media print {
+		.main {
+			padding: 0 !important;
+		}
+	}
+</style>

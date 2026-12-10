@@ -1,0 +1,90 @@
+<script lang="ts">
+	// Labelled input with hint and translated error. Covers text-like inputs and selects.
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+
+	type Option = { value: string | number; label: string };
+	let {
+		id,
+		label,
+		value = $bindable(),
+		type = 'text',
+		options,
+		error,
+		hint,
+		optional = false,
+		placeholder,
+		autocomplete,
+		inputmode,
+		maxlength,
+		dir,
+		readonly = false,
+		disabled = false,
+		rows,
+		step,
+		min,
+		max,
+		oninput,
+		onblur
+	}: {
+		id: string;
+		label: string;
+		value: any;
+		type?: string;
+		options?: Option[];
+		error?: string | null;
+		hint?: string;
+		optional?: boolean;
+		placeholder?: string;
+		autocomplete?: any;
+		inputmode?: any;
+		maxlength?: number;
+		dir?: 'ltr' | 'rtl' | 'auto';
+		readonly?: boolean;
+		disabled?: boolean;
+		rows?: number;
+		step?: string;
+		min?: string;
+		max?: string;
+		oninput?: () => void;
+		onblur?: () => void;
+	} = $props();
+
+	const describedBy = $derived([error ? `${id}-err` : '', hint ? `${id}-hint` : ''].filter(Boolean).join(' ') || undefined);
+</script>
+
+<div class="field">
+	<label for={id}>
+		{label}
+		{#if optional}<span class="opt">({t('common.optional')})</span>{/if}
+	</label>
+	{#if options}
+		<select {id} bind:value aria-invalid={!!error} aria-describedby={describedBy} {disabled} onchange={oninput}>
+			{#if placeholder}<option value="" disabled>{placeholder}</option>{/if}
+			{#each options as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
+		</select>
+	{:else if type === 'textarea'}
+		<textarea {id} bind:value aria-invalid={!!error} aria-describedby={describedBy} {placeholder} {maxlength} {readonly} {disabled} {dir} rows={rows ?? 3} {oninput} {onblur}></textarea>
+	{:else}
+		<input
+			{id}
+			{type}
+			bind:value
+			aria-invalid={!!error}
+			aria-describedby={describedBy}
+			{placeholder}
+			{autocomplete}
+			{inputmode}
+			{maxlength}
+			{readonly}
+			{disabled}
+			{dir}
+			{step}
+			{min}
+			{max}
+			{oninput}
+			{onblur}
+		/>
+	{/if}
+	{#if error}<span class="err" id="{id}-err" role="alert">{tc('v', error)}</span>{/if}
+	{#if hint && !error}<span class="hint" id="{id}-hint">{hint}</span>{/if}
+</div>

@@ -1,0 +1,242 @@
+# Security model
+
+This document describes how Fiscenvo protects company data and sessions, and what it
+deliberately does **not** protect against. If you find a gap, please follow [SECURITY.md](../SECURITY.md).
+
+## Goals
+
+1. A stolen database (dump, backup, replica, leaked volume) reveals no business data.
+2. Stolen server secrets plus a stolen database still reveal no business data: there is no master key.
+3. Access to a company is cryptographic. Removing a member removes their ability to decrypt.
+4. A stolen session cookie is useless on another device.
+5. Every security-relevant action leaves an audit record.
+
+## Non-goals (read this before deploying)
+
+- **This is not end-to-end encryption.** Decryption happens on the server while a member's
+  authenticated request is in flight, because the server must compute totals, build PINT AE XML
+  and talk to the e-invoicing provider. An attacker who controls the running server process can
+  observe data of users who log in during that time.
+- **Metadata is plaintext:** user emails and display names, row counts, timestamps, invoice numbers,
+  draft/issued status, membership roles, expense dates, document file types and sizes, trash timestamps,
+  the tax calendar (VAT period length, period start, financial year end) and filing statuses. Reminders
+  need the calendar while nobody is logged in. Everything a customer, line item, amount, address,
+  identifier, note, receipt, logo, tax figure or credential contains is encrypted.
+- Browser fingerprinting is a weak signal on its own. It is one layer among several (see below).
+
+## Primitives
+
+| Purpose | Algorithm | Crate |
+| ------- | --------- | ----- |
+| Password stretching | Argon2id (default 64 MiB, t=3, p=1; per-user parameters) | `argon2` |
+| Key derivation | HKDF-SHA256 with domain-separated `info` labels | `hkdf`, `sha2` |
+| Symmetric encryption | XChaCha20-Poly1305 with random 192-bit nonces | `chacha20poly1305` |
+| Public-key sealing | X25519 ECDH → HKDF-SHA256 → XChaCha20-Poly1305 (ephemeral sender key, contributory check) | `x25519-dalek` |
+| Request signatures | ECDSA P-256 / SHA-256 (WebCrypto, non-extractable key) | `p256` |
+| Two-factor | TOTP (RFC 6238, SHA-1, 6 digits, ±1 step, each step usable once) | `totp-rs` |
+
+Every ciphertext carries **associated data** that binds it to its place, for example `invoices:<id>` or
+`dek:<company>:<user>:<key version>`. A ciphertext copied into another row or another member's slot
+fails authentication instead of decrypting.
+
+All implementations are in [`backend/src/crypto.rs`](../backend/src/crypto.rs) (under 300 lines, unit tested).
+
+## Key hierarchy
+
+```mermaid
+flowchart TD
+    P[Password] -->|Argon2id + salt| M[Master key]
+    M -->|HKDF 'auth'| A[Auth key<br/><i>only SHA-256 stored</i>]
+    M -->|HKDF 'kek'| K[KEK]
+    K -->|encrypts| U[User X25519 secret key]
+    K -->|encrypts| T[TOTP secret]
+    D[Company key DEK<br/><i>random, per company, versioned</i>] -->|sealed to| U
+    D -->|sealed to| R[Recovery key pair<br/><i>seed shown once to the owner</i>]
+    D -->|encrypts| X[Company profile, logo, ASP credentials,<br/>customers, invoices, payments]
+    S[Session key<br/><i>lives only in the cookie</i>] -->|encrypts| U2[Copy of user secret key<br/>in the session row]
+```
+
+### What happens when…
+
+| Event | Effect |
+| ----- | ------ |
+| **A company is created** | A random 256-bit DEK and a recovery key are generated. The DEK is sealed to the owner's public key and to the recovery public key. The recovery seed is shown once (as `XXXX-XXXX-…`) and never stored. |
+| **Login** | Argon2id runs once; HKDF splits the result into the auth key (compared in constant time with the stored hash) and the KEK, which decrypts the user's X25519 secret. A session row stores that secret encrypted with a fresh session key that only the cookie holds. |
+| **An authenticated request** | The cookie's session key decrypts the user secret; it opens the member's sealed DEK; the DEK decrypts the records the request touches. Keys are zeroised when dropped. |
+| **A member is invited** | The DEK is encrypted with a key derived from a random 256-bit token. Only `SHA-256(token)` is stored. The token travels in the link's URL fragment (`/invite#token`), so it never appears in server logs or `Referer` headers. It is single-use and expires after 7 days. Accepting requires being signed in with the invited email address. |
+| **A member is revoked** | Their sealed DEK is deleted **and the company key is rotated in the same transaction**: a new DEK re-encrypts every record, is sealed to the remaining members and the recovery key, and pending invitations are dropped. A copy of the old DEK, for example from an old backup, no longer matches current data. |
+| **Key rotation races** | Writers lock the company row `FOR KEY SHARE` and verify the key version; rotation locks it `FOR UPDATE`. A request that unwrapped the old key gets `409 key_rotated` and retries. |
+| **Password change** | The user secret and TOTP secret are re-encrypted under the new KEK; other sessions are revoked. |
+| **Forgotten password** | The owner uses the company recovery key: a new password and key pair are created, and the recovered companies are re-sealed. Every other membership of that user is marked *waiting for re-grant* until an owner or admin of that company re-grants it. |
+
+## Session protection (cookie theft)
+
+A session must pass **all** of these checks on every request:
+
+1. **Cookie:** `__Host-einv_sid`, `HttpOnly`, `Secure`, `SameSite=Strict`, path `/`. It contains the
+   session id (stored only as a hash) and the session key (never stored).
+2. **Device-bound signature:** at login the browser creates a **non-extractable** ECDSA P-256 key with
+   WebCrypto and registers its public key with the session. Every request is signed over
+   `timestamp, method, path+query, SHA-256(body)`. JavaScript, an extension or malware that copies the
+   cookie cannot copy the private key out of the browser's key store.
+3. **Freshness and replay:** timestamps must be within ±5 minutes. Each signature (normalised to
+   low-S, so a malleated copy is caught) is accepted only once.
+4. **Binding:** the browser fingerprint (hash of stable traits), the exact `User-Agent` and the client
+   network (`SESSION_IP_BINDING`: `strict` = same IP, `subnet` = same /24 or /48, `off`) recorded at login.
+5. **Lifetime:** absolute TTL (`SESSION_TTL_HOURS`, default 12) and idle timeout
+   (`SESSION_IDLE_MINUTES`, default 60).
+
+A binding mismatch or an invalid signature **revokes the session immediately** and writes an audit
+event, so a thief also locks themselves out. A request without any device headers (for example an
+address-bar visit to an API URL) is refused without revoking. Users can list and revoke their sessions.
+
+CSRF is impossible by construction: the cookie is `SameSite=Strict`, and every API call needs custom
+signed headers that a cross-site page cannot set.
+
+## Other controls
+
+- **Brute force:** per-IP and per-account rate limits on login, registration, recovery, TOTP and
+  password confirmation. Argon2id runs on a bounded blocking pool. Unknown emails still cost one KDF
+  run, so timing does not reveal which accounts exist.
+- **Re-authentication** (password) for TOTP changes and for issuing a new recovery key.
+- **Input validation at the trust boundary:** every write is validated server-side, including TRN, TIN,
+  LEI (ISO 7064 MOD 97-10), DUNS, IBAN (MOD 97), emails, phones, dates, decimals and sizes. The client
+  repeats the checks only for instant feedback.
+- **Uploads:** logos are limited to 512 KiB, the type is sniffed from magic bytes (PNG/JPEG/WebP only;
+  SVG is refused), and they are encrypted like any other data. The client re-encodes images through a
+  canvas, which also strips metadata.
+- **SSRF:** admin-configured e-invoicing endpoints must be public `https` URLs. The outgoing client
+  resolves DNS through a filter that drops private, loopback, link-local, CGNAT and multicast
+  addresses, so DNS rebinding cannot reach internal services. Redirects are disabled.
+- **HTTP headers:** a strict CSP (the SPA bootstrap script is allowed by SHA-256 hash, computed at
+  start-up), `frame-ancestors 'none'`, HSTS, `nosniff`, `Referrer-Policy: no-referrer`, COOP/CORP,
+  a restrictive `Permissions-Policy`, and `Cache-Control: no-store` on every API response.
+- **The service worker never caches `/api`**: no business data is persisted in the browser.
+- **Audit log:** logins, failed logins, suspicious-session revocations, company/profile changes,
+  invitations, joins, revocations, re-grants, key rotations, recovery, issued documents, payments and
+  e-invoice submissions. Each entry records the actor, IP and time; owners and admins can read it.
+
+## Email, AI and data export
+
+- **Email** (optional, SMTP) carries only dates, roles and links, never business data. Invitation and
+  password-reset tokens sit in the link's URL fragment. Reset links expire after 1 hour and work once.
+- **Password reset by email cannot unlock company data.** The old private key is gone, so every
+  membership of that user is paused until an owner or admin uses *Restore access*. Those owners and
+  admins get an email telling them to verify the person out of band first: this human check is the
+  security boundary. TOTP is switched off by a reset.
+- **Receipt reading runs on the user's device by default.** The open-source OCR engine Tesseract.js
+  (WebAssembly in a Web Worker, models served from our own origin) reads the photo. Chrome's built-in
+  model (Gemini Nano) structures the result when it is already installed, and a rule-based parser
+  handles it otherwise. The photo is uploaded only when the user saves the expense, and the result is
+  re-validated by the server. The CSP allows `'wasm-unsafe-eval'`, which permits WebAssembly
+  compilation only, not JavaScript `eval`.
+- **AI assistant** (Claude, ChatGPT, Grok or Gemini) is off by default, per company. An admin must give explicit
+  consent, because decrypted content leaves the server:
+  - a receipt image or PDF when reading an expense;
+  - the figures plus an anonymised document list when reviewing a return (no counterparty names or
+    addresses).
+
+  With Gemini the app uses the stateless `generateContent` API, not the Interactions API (which stores
+  conversations by default); what Google keeps for abuse monitoring follows the Gemini API terms of the
+  company's own Google account and its billing tier.
+  API keys are stored encrypted with the company key. Every call is audited (`ai.request`). AI output is
+  treated as untrusted: every suggested field passes the same validators as manual input, and nothing is
+  saved until a person confirms it.
+- **Chat agent** uses the same provider and consent. What it reads through its tools (customers,
+  invoices, expenses, VAT figures) is sent to the provider, as the chat panel says.
+  - It acts with the permissions of the user chatting: viewers get read-only tools. It cannot issue,
+    delete, file, change settings or manage the team; those actions have no tool.
+  - Every tool input goes through the same validation as the HTTP API. Every conversation turn is
+    audited (`ai.agent`), and records it creates appear in the normal audit trail.
+  - Chats belong to one user (other members, owners included, cannot read them). They are encrypted
+    with the company key, re-encrypted on key rotation, and purged 90 days after the last message.
+  - Prompt injection: text inside customer names or receipts could try to steer the model. The blast
+    radius is limited to the write tools: new customers, invoice drafts and expenses, recorded payments
+    and payment links. Each appears as an action card in the chat and in the audit trail, and none can
+    issue an invoice or delete anything.
+- **Online payments (Stripe)**: the company's Stripe key is stored encrypted with the company key. A
+  restricted key is recommended, with only *Prices: write*, *Payment Links: write* and
+  *Checkout Sessions: read*. There are no webhooks, so no inbound endpoint and no webhook secret: the app
+  polls Stripe for completed checkout sessions when invoices are opened (at most once a minute per
+  invoice). A payment is recorded once per Stripe payment intent. Stripe sees your company name, the invoice
+  number and UUID, and the amount; never the customer's details.
+- **Upstream errors** from AI, Stripe, the ASP or the integrator return `424` with the provider's message
+  (for example "credit balance is too low"), not `502`, which reverse proxies such as Cloudflare replace
+  with their own page.
+- **Full backup export** decrypts everything, so it requires an owner or admin and their password, and
+  it is audited. Store backups like the data they contain.
+- **Trash:** deleted records stay encrypted for 30 days, are re-encrypted on key rotation like live
+  data, and are then purged automatically. There is no immediate hard delete, so an attacker with a
+  stolen session cannot silently destroy data. Issued invoices can never be deleted.
+
+## Feature modules (December 2026)
+
+None of these gives the server a way to read company data on its own:
+
+- **Passkeys** ([PASSKEYS.md](PASSKEYS.md)).
+  - The WebAuthn PRF output unwraps the user's X25519 secret, just as the password does. The server
+    never stores the PRF output or the key derived from it.
+  - Authenticators without PRF are refused.
+  - A password reset deletes passkeys, because they wrap the old key.
+- **Email verification.** When SMTP is configured, an unverified account cannot create a company or
+  accept an invitation.
+- **Group consolidation** ([CONSOLIDATION.md](CONSOLIDATION.md)).
+  - A group is sealed with a key derived from its user's own secret; each report opens every member
+    company with that user's membership key and needs the Accountant role there.
+  - Budgets ([BUDGETS.md](BUDGETS.md)) are company data under the company key, like journals.
+- **API tokens and OAuth** ([INTEGRATIONS.md](INTEGRATIONS.md)).
+  - A token is a "headless session": the user's secret key is encrypted under a key derived from the
+    token secret, and only a hash of the secret is stored.
+  - Tokens are bound to one company and a scope:
+    - read: GET only;
+    - write: no critical actions;
+    - full: what the role allows.
+  - Account, team and key endpoints are never reachable with a token.
+  - Key rotation keeps tokens working, and removing a member kills them.
+  - OAuth access-token secrets are kept only under the one-time code until it is exchanged, and PKCE S256
+    is required.
+  - OAuth access tokens last one hour. A refresh token renews them: it wraps the user's key under its own
+    secret (only a hash is stored), is bound to its client, works once and is replaced on every use.
+    Replaying a used refresh token revokes the whole grant (a same-client retry within 60 seconds is
+    only refused). Grants end after a year at most.
+  - Tokens are only issued for this server (RFC 8707 `resource` is checked on authorization and token
+    requests), so another server's metadata cannot obtain a token here and replay it.
+- **MCP.** AI assistants act through the same registry of tools and the same validation, permissions and
+  audit as the app. Critical tools need the full scope; in the in-app chat they also need a click on
+  Confirm, unless an admin chose "act without asking".
+- **Automation** (recurring invoices, reminders, bank rules) runs only while a member is signed in, or
+  when an API token calls it. There is no background decryption.
+- **Share links** ([SALES.md](SALES.md)).
+  - The document snapshot is encrypted with a random AES-256-GCM key. That key is stored sealed with the
+    company key, so recurring emails and reminders can reuse the link.
+  - In plain form the key exists only in the link's `#fragment`, and the public endpoint serves only
+    ciphertext.
+- **Sealed inbox for incoming e-invoices** ([INBOUND.md](INBOUND.md)).
+  - Providers deliver to a secret URL. Each delivery is sealed to an inbox X25519 public key whose
+    private key is encrypted with the company key, so the server cannot read deliveries until a member
+    opens the inbox.
+- **Voice** ([VOICE.md](VOICE.md)).
+  - Audio is relayed to the company's provider under the same AI consent and is never stored.
+  - Browser speech recognition, used when no key is set, may send audio to the browser vendor. It can be
+    switched off per device.
+  - The microphone permission is limited to the app's own origin.
+- **Payroll.** Salary data is visible only to owners and admins, in the API, tools and UI.
+- **Projects and time** ([PROJECTS.md](PROJECTS.md)). Project details and time entries are encrypted like
+  other records; the plaintext links (project, member, billing invoice, timer start) reveal who logged
+  time on which project, not what or how much. Viewers may write only their own time entries.
+
+## Operational guidance
+
+- Run behind a TLS-terminating reverse proxy and set `TRUST_PROXY=true` so the client IP is correct.
+- Keep `COOKIE_SECURE=true` in production. WebCrypto requires a secure context: HTTPS, or `localhost`.
+- Back up PostgreSQL normally: backups are already encrypted at the data level. **Without a member's
+  password or the recovery key, nobody, including you as the operator, can restore a company's data.**
+- Rate limits and the replay cache are in-process. Run a single instance, or move them to a shared
+  store before scaling horizontally.
+
+## Known limitations and roadmap
+
+- No email verification at registration yet.
+- Passkeys/WebAuthn (including PRF-based key unwrapping) are planned to replace passwords.
+- Device Bound Session Credentials (DBSC) can replace the custom request signatures once broadly supported.
+- A self-hosted operator can modify the server. Choose an operator you trust, or host it yourself.

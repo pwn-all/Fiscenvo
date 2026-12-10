@@ -1,0 +1,382 @@
+//! Online payments for issued invoices through Stripe Payment Links.
+//!
+//! The company's Stripe key is encrypted with the company key, so it is only usable inside a member's
+//! session. Instead of webhooks (which would need a server-readable secret), paid Checkout Sessions are
+//! pulled and recorded whenever a member opens the invoice, the invoice list or the dashboard.
+
+use std::collections::HashSet;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::invoices::{self, Payment, Stored};
+use crate::validate::{Errors, Input};
+use crate::{AppState, rfc3339};
+
+/// Stored on the invoice document (encrypted with it).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct OnlinePayment {
+    pub provider: String,
+    pub link_id: String,
+    pub url: String,
+    pub amount: Decimal,
+    pub currency: String,
+    pub active: bool,
+    pub created_at: String,
+    pub last_checked_at: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct PaymentSettings {
+    pub provider: String,
+    pub secret_key: Option<String>,
+}
+
+impl Default for PaymentSettings {
+    fn default() -> Self {
+        Self { provider: "none".into(), secret_key: None }
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/payment-settings", get(get_settings).put(put_settings))
+        .route("/api/companies/{cid}/invoices/{id}/payment-link", post(create_link).delete(remove_link))
+        .route("/api/companies/{cid}/payments/sync", post(sync_all))
+}
+
+pub async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<PaymentSettings> {
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT payments_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    enc.map(|d| open_doc(&ctx.dek, "companies-payments", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+}
+
+fn mode(key: &Option<String>) -> Option<&'static str> {
+    key.as_deref().map(|k| if k.starts_with("sk_test_") || k.starts_with("rk_test_") { "test" } else { "live" })
+}
+
+fn settings_out(s: &PaymentSettings) -> Value {
+    json!({ "provider": s.provider, "has_secret_key": s.secret_key.is_some(), "mode": mode(&s.secret_key) })
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(settings_out(&load_settings(&st, &ctx).await?)))
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<PaymentSettings>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut current = load_settings(&st, &ctx).await?;
+    let mut e = Errors::default();
+    if !["none", "stripe"].contains(&req.provider.as_str()) {
+        e.add("provider", "invalid");
+    }
+    if let Some(k) = &req.secret_key {
+        let ok = ["sk_test_", "sk_live_", "rk_test_", "rk_live_"].iter().any(|p| k.starts_with(p)) && k.len() < 300;
+        if !ok {
+            e.add("secret_key", "invalid");
+        }
+    }
+    if req.provider == "stripe" && req.secret_key.is_none() && current.secret_key.is_none() {
+        e.add("secret_key", "required");
+    }
+    e.finish()?;
+    current.provider = req.provider;
+    if req.secret_key.is_some() {
+        current.secret_key = req.secret_key;
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE companies SET payments_enc = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "companies-payments", ctx.id, &current))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "payments.settings_updated",
+        json!({ "provider": current.provider, "mode": mode(&current.secret_key) }),
+    )
+    .await;
+    Ok(Json(settings_out(&current)))
+}
+
+// ---------------------------------------------------------------------------
+// Stripe API (form-encoded requests)
+// ---------------------------------------------------------------------------
+
+fn stripe_error(message: impl Into<String>) -> AppError {
+    AppError::new(StatusCode::FAILED_DEPENDENCY, "payment_error", message)
+}
+
+async fn stripe(
+    st: &AppState,
+    key: &str,
+    method: reqwest::Method,
+    path: &str,
+    form: &[(&str, String)],
+) -> AppResult<Value> {
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
+        .finish();
+    let get = method == reqwest::Method::GET;
+    let url = if get {
+        format!("{}{path}?{encoded}", st.cfg.stripe_api_url)
+    } else {
+        format!("{}{path}", st.cfg.stripe_api_url)
+    };
+    let mut req = st.http.request(method, url).bearer_auth(key).timeout(std::time::Duration::from_secs(30));
+    if !get {
+        req = req.header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(encoded);
+    }
+    let res = req.send().await.map_err(|e| stripe_error(format!("Stripe unreachable: {e}")))?;
+    let status = res.status();
+    let v: Value = res.json().await.map_err(|e| stripe_error(format!("Stripe sent invalid JSON: {e}")))?;
+    if !status.is_success() {
+        return Err(stripe_error(v["error"]["message"].as_str().unwrap_or("Stripe request failed").to_string()));
+    }
+    Ok(v)
+}
+
+/// Currencies Stripe treats with two decimals; zero-decimal ones (JPY, KRW…) are refused for simplicity.
+fn minor_units(amount: Decimal, currency: &str) -> AppResult<i64> {
+    const ZERO_DECIMAL: [&str; 16] = [
+        "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
+    ];
+    if ZERO_DECIMAL.contains(&currency) {
+        return Err(AppError::conflict("conflict", "Online payment is not available for this currency"));
+    }
+    (round2(amount) * Decimal::ONE_HUNDRED)
+        .trunc()
+        .to_string()
+        .parse()
+        .map_err(|_| AppError::internal("amount overflow"))
+}
+
+fn require_stripe(s: &PaymentSettings) -> AppResult<&str> {
+    match (&s.provider[..], &s.secret_key) {
+        ("stripe", Some(k)) => Ok(k),
+        _ => Err(AppError::conflict("payments_not_configured", "Set up online payments in Settings → Payments")),
+    }
+}
+
+async fn deactivate(st: &AppState, key: &str, link_id: &str) {
+    let path = format!("/v1/payment_links/{link_id}");
+    if let Err(e) = stripe(st, key, reqwest::Method::POST, &path, &[("active", "false".into())]).await {
+        tracing::warn!("could not deactivate Stripe payment link {link_id}: {e:?}");
+    }
+}
+
+/// Creates a Stripe payment link for the amount currently due (replacing any previous link).
+pub async fn create_for(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    let settings = load_settings(st, ctx).await?;
+    let key = require_stripe(&settings)?;
+    let mut s = invoices::load(st, ctx, id).await?;
+    if !s.issued() || s.kind != "invoice" {
+        return Err(AppError::conflict("conflict", "Only issued invoices can be paid online"));
+    }
+    let due = s.doc.totals().due;
+    if due <= Decimal::ZERO {
+        return Err(AppError::conflict("conflict", "Nothing is due on this invoice"));
+    }
+    let currency = s.doc.input.currency.to_ascii_lowercase();
+    let cents = minor_units(due, &s.doc.input.currency)?;
+    if let Some(old) = s.doc.online_payment.as_ref().filter(|o| o.active) {
+        deactivate(st, key, &old.link_id).await;
+    }
+    let seller = s.doc.seller.as_ref().map(|p| p.display_name().to_string()).unwrap_or_default();
+    let number = s.number.clone().unwrap_or_default();
+    let price = stripe(
+        st,
+        key,
+        reqwest::Method::POST,
+        "/v1/prices",
+        &[
+            ("currency", currency.clone()),
+            ("unit_amount", cents.to_string()),
+            ("product_data[name]", format!("Invoice {number} — {seller}").chars().take(250).collect()),
+        ],
+    )
+    .await?;
+    let price_id = price["id"].as_str().ok_or_else(|| stripe_error("Stripe returned no price id"))?;
+    let link = stripe(
+        st,
+        key,
+        reqwest::Method::POST,
+        "/v1/payment_links",
+        &[
+            ("line_items[0][price]", price_id.to_string()),
+            ("line_items[0][quantity]", "1".into()),
+            ("restrictions[completed_sessions][limit]", "1".into()),
+            ("metadata[invoice_number]", number.clone()),
+            ("metadata[invoice_uuid]", s.doc.uuid.map(|u| u.to_string()).unwrap_or_default()),
+            ("after_completion[type]", "hosted_confirmation".into()),
+            (
+                "after_completion[hosted_confirmation][custom_message]",
+                format!("Thank you. Payment for invoice {number} was received."),
+            ),
+        ],
+    )
+    .await?;
+    let (link_id, url) = (link["id"].as_str(), link["url"].as_str());
+    let (Some(link_id), Some(url)) = (link_id, url) else {
+        return Err(stripe_error("Stripe returned no payment link"));
+    };
+    s.doc.online_payment = Some(OnlinePayment {
+        provider: "stripe".into(),
+        link_id: link_id.into(),
+        url: url.into(),
+        amount: due,
+        currency: s.doc.input.currency.clone(),
+        active: true,
+        created_at: rfc3339(OffsetDateTime::now_utc()),
+        last_checked_at: None,
+    });
+    invoices::save(st, ctx, &s).await?;
+    ctx.audit(&st.db, "payments.link_created", json!({ "invoice_id": id, "amount": due })).await;
+    Ok(s)
+}
+
+async fn create_link(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(create_for(&st, &ctx, id).await?.to_json(None)))
+}
+
+async fn remove_link(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut s = invoices::load(&st, &ctx, id).await?;
+    let Some(link) = s.doc.online_payment.as_mut().filter(|o| o.active) else { return Ok(Json(s.to_json(None))) };
+    link.active = false;
+    let link_id = link.link_id.clone();
+    if let Ok(key) = require_stripe(&load_settings(&st, &ctx).await?) {
+        deactivate(&st, key, &link_id).await;
+    }
+    invoices::save(&st, &ctx, &s).await?;
+    ctx.audit(&st.db, "payments.link_deactivated", json!({ "invoice_id": id })).await;
+    Ok(Json(s.to_json(None)))
+}
+
+/// Records paid Checkout Sessions of the invoice's active link. Returns how many payments were added.
+/// `force = false` checks at most once a minute per invoice.
+pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bool) -> AppResult<usize> {
+    let Some(link) = s.doc.online_payment.clone().filter(|o| o.active) else { return Ok(0) };
+    let recent = link
+        .last_checked_at
+        .as_deref()
+        .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+        .is_some_and(|t| (OffsetDateTime::now_utc() - t).whole_seconds() < 60);
+    if recent && !force {
+        return Ok(0);
+    }
+    let settings = load_settings(st, ctx).await?;
+    let Ok(key) = require_stripe(&settings) else { return Ok(0) };
+    let sessions = stripe(
+        st,
+        key,
+        reqwest::Method::GET,
+        "/v1/checkout/sessions",
+        &[("payment_link", link.link_id.clone()), ("status", "complete".into()), ("limit", "100".into())],
+    )
+    .await?;
+    let known: HashSet<String> = s.doc.payments.iter().filter_map(|p| p.reference.clone()).collect();
+    let mut added = 0;
+    for session in sessions["data"].as_array().into_iter().flatten() {
+        if session["payment_status"] != "paid" {
+            continue;
+        }
+        let reference = session["payment_intent"].as_str().or(session["id"].as_str()).unwrap_or_default().to_string();
+        if reference.is_empty() || known.contains(&reference) {
+            continue;
+        }
+        let cents = session["amount_total"].as_i64().unwrap_or(0);
+        let paid_at = session["created"]
+            .as_i64()
+            .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+            .map(|t| t.to_offset(time::macros::offset!(+4)).date().to_string())
+            .unwrap_or_else(|| invoices::today().to_string());
+        s.doc.payments.push(Payment {
+            id: Uuid::now_v7(),
+            date: paid_at,
+            amount: Decimal::new(cents, 2),
+            method: "54".into(),
+            reference: Some(reference),
+            online: true,
+            applied_with: None,
+        });
+        added += 1;
+    }
+    let paid_in_full = s.doc.totals().due <= Decimal::ZERO;
+    if let Some(l) = s.doc.online_payment.as_mut() {
+        l.last_checked_at = Some(rfc3339(OffsetDateTime::now_utc()));
+        if added > 0 || paid_in_full {
+            l.active = false; // a link accepts exactly one payment
+        }
+    }
+    invoices::save(st, ctx, s).await?;
+    if added > 0 {
+        ctx.audit(&st.db, "payments.online_recorded", json!({ "invoice_id": s.id, "count": added })).await;
+    }
+    Ok(added)
+}
+
+async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let mut recorded = 0;
+    for mut s in invoices::load_all(&st, &ctx).await? {
+        if s.doc.online_payment.as_ref().is_some_and(|o| o.active) {
+            recorded += sync_one(&st, &ctx, &mut s, false).await.unwrap_or_else(|e| {
+                tracing::warn!("payment sync failed for invoice {}: {e:?}", s.id);
+                0
+            });
+        }
+    }
+    Ok(Json(json!({ "recorded": recorded })))
+}
+
+/// After a manual payment the link amount no longer matches what is due: switch it off.
+pub async fn after_manual_payment(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) {
+    let due = s.doc.totals().due;
+    let Some(link) = s.doc.online_payment.as_mut().filter(|o| o.active && o.amount != due) else { return };
+    link.active = false;
+    let link_id = link.link_id.clone();
+    if let Ok(settings) = load_settings(st, ctx).await {
+        if let Ok(key) = require_stripe(&settings) {
+            deactivate(st, key, &link_id).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn amounts_in_minor_units() {
+        assert_eq!(minor_units(Decimal::from_str("1050.5").unwrap(), "AED").unwrap(), 105050);
+        assert!(minor_units(Decimal::ONE, "JPY").is_err());
+        assert_eq!(mode(&Some("rk_test_x".into())), Some("test"));
+        assert_eq!(mode(&Some("sk_live_x".into())), Some("live"));
+    }
+}

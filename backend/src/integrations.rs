@@ -1,0 +1,1127 @@
+//! API tokens, OAuth 2.1 for AI connectors and the MCP server.
+//!
+//! A token is a headless session: the user's X25519 secret is wrapped under a key derived from the
+//! token secret, which only the holder has (the server keeps a hash). Presenting the token unlocks the
+//! user's key for that request, then the normal membership check unwraps the company key — so key
+//! rotation keeps working and removing the member cuts the token off. A token is limited to one company
+//! and a scope: `read` (GET only), `write` (no critical actions) or `full` (everything the role allows).
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Form, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::delete, routing::get, routing::post};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::auth::{Auth, ReqMeta, Session};
+use crate::company::{CompanyCtx, Role};
+use crate::crypto::{self, Secret32};
+use crate::error::{AppError, AppResult};
+use crate::registry::{self, Access, Rotated};
+use crate::validate::Input;
+use crate::{AppState, audit, rfc3339};
+
+/// Nothing here is encrypted with a company key (tokens wrap the user's key, not the company's).
+pub const ROTATED: &[Rotated] = &[];
+
+const PREFIX: &str = "einv_";
+const REFRESH_PREFIX: &str = "einvr_";
+/// OAuth access tokens are short-lived; connectors renew them with a refresh token.
+const ACCESS_SECS: i32 = 3600;
+/// Each refresh token lasts 90 days and is replaced on use, so an active connector stays connected...
+const REFRESH_DAYS: i32 = 90;
+/// ...for at most a year, then the user approves it again.
+const GRANT_DAYS: i32 = 365;
+/// A used refresh token presented again by the same client this soon after its use is a concurrent
+/// refresh or a retry after a lost response: refused, but the grant survives.
+const REUSE_GRACE_SECS: i32 = 60;
+const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    Read,
+    Write,
+    Full,
+}
+
+impl Scope {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Full => "full",
+        }
+    }
+    /// Highest tool access the scope grants.
+    pub fn max_access(self) -> Access {
+        match self {
+            Self::Read => Access::Read,
+            Self::Write => Access::Write,
+            Self::Full => Access::Critical,
+        }
+    }
+}
+
+/// The token behind a headless session.
+#[derive(Clone, Debug)]
+pub struct TokenInfo {
+    pub id: Uuid,
+    pub name: String,
+    pub company: Uuid,
+    pub scope: Scope,
+}
+
+// ---------------------------------------------------------------------------
+// Token secrets
+// ---------------------------------------------------------------------------
+
+/// `einv_<id>_<secret>` for access and API tokens, `einvr_<id>_<secret>` for refresh tokens.
+fn token_string(prefix: &str, id: Uuid, secret: &[u8]) -> String {
+    format!("{prefix}{}_{}", id.simple(), crypto::b64u(secret))
+}
+
+fn parse_token(prefix: &str, raw: &str) -> Option<(Uuid, Secret32)> {
+    let (id, secret) = raw.strip_prefix(prefix)?.split_once('_')?;
+    let secret: [u8; 32] = crypto::b64u_decode(secret)?.try_into().ok()?;
+    Some((Uuid::parse_str(id).ok()?, zeroize::Zeroizing::new(secret)))
+}
+
+/// The token in an Authorization header: `Bearer einv_…`, or the bare token (some API connectors
+/// pass their `authorization` value through without the scheme).
+fn header_token(value: &str) -> Option<&str> {
+    value.strip_prefix("Bearer ").or_else(|| value.starts_with(PREFIX).then_some(value)).map(str::trim)
+}
+
+fn token_key(secret: &[u8], id: Uuid) -> Secret32 {
+    crypto::hkdf32(secret, id.as_bytes(), b"einv api token key")
+}
+fn token_hash(secret: &[u8], id: Uuid) -> Secret32 {
+    crypto::hkdf32(secret, id.as_bytes(), b"einv api token hash")
+}
+fn token_aad(id: Uuid, user: Uuid) -> Vec<u8> {
+    format!("api-token:{id}:{user}").into_bytes()
+}
+fn code_key(code: &[u8], token: Uuid) -> Secret32 {
+    crypto::hkdf32(code, token.as_bytes(), b"einv oauth code key")
+}
+fn code_aad(token: Uuid) -> Vec<u8> {
+    format!("oauth-code:{token}").into_bytes()
+}
+fn refresh_key(secret: &[u8], id: Uuid) -> Secret32 {
+    crypto::hkdf32(secret, id.as_bytes(), b"einv oauth refresh key")
+}
+fn refresh_hash(secret: &[u8], id: Uuid) -> Secret32 {
+    crypto::hkdf32(secret, id.as_bytes(), b"einv oauth refresh hash")
+}
+fn refresh_aad(id: Uuid, token: Uuid) -> Vec<u8> {
+    format!("oauth-refresh:{id}:{token}").into_bytes()
+}
+
+/// Creates a token for the signed-in user; returns its id and secret (shown once, never stored).
+#[allow(clippy::too_many_arguments)]
+async fn insert_token(
+    st: &AppState,
+    user: &Session,
+    company: Uuid,
+    name: &str,
+    scope: Scope,
+    days: Option<i32>,
+    client: Option<Uuid>,
+    active: bool,
+) -> AppResult<(Uuid, Secret32)> {
+    let id = Uuid::now_v7();
+    let secret = crypto::random_key();
+    sqlx::query(
+        "INSERT INTO api_tokens (id, user_id, company_id, client_id, name, scope, secret_hash, wrapped_user_secret, active, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(days => $10))",
+    )
+    .bind(id)
+    .bind(user.user_id)
+    .bind(company)
+    .bind(client)
+    .bind(name)
+    .bind(scope.as_str())
+    .bind(token_hash(secret.as_slice(), id).as_slice())
+    .bind(crypto::encrypt(&token_key(secret.as_slice(), id), &token_aad(id, user.user_id), user.secret.as_slice()))
+    .bind(active)
+    .bind(days)
+    .execute(&st.db)
+    .await?;
+    Ok((id, secret))
+}
+
+/// Unlocks the session behind a token, or `invalid_token`.
+pub async fn token_session(st: &AppState, raw: &str, ip: &str) -> AppResult<Session> {
+    let invalid = || AppError::unauthorized("invalid_token");
+    let (id, secret) = parse_token(PREFIX, raw).ok_or_else(invalid)?;
+    let row = sqlx::query(
+        "SELECT t.user_id, t.company_id, t.name, t.scope, t.secret_hash, t.wrapped_user_secret, t.last_used_at, \
+                u.email, u.name AS user_name, u.public_key \
+         FROM api_tokens t JOIN users u ON u.id = t.user_id \
+         WHERE t.id = $1 AND t.active AND (t.expires_at IS NULL OR t.expires_at > now())",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(invalid)?;
+    if !crypto::ct_eq(token_hash(secret.as_slice(), id).as_slice(), &row.get::<Vec<u8>, _>("secret_hash")) {
+        return Err(invalid());
+    }
+    let user_id: Uuid = row.get("user_id");
+    let user_secret = crypto::decrypt_key(
+        &token_key(secret.as_slice(), id),
+        &token_aad(id, user_id),
+        &row.get::<Vec<u8>, _>("wrapped_user_secret"),
+    )
+    .map_err(|_| invalid())?;
+    st.guard.hit(&format!("token:{id}"), 600, 60)?;
+    let last: Option<OffsetDateTime> = row.get("last_used_at");
+    if last.is_none_or(|t| (OffsetDateTime::now_utc() - t).whole_seconds() > 60) {
+        sqlx::query("UPDATE api_tokens SET last_used_at = now(), last_used_ip = $2 WHERE id = $1")
+            .bind(id)
+            .bind(ip)
+            .execute(&st.db)
+            .await?;
+    }
+    let public_key: Vec<u8> = row.get("public_key");
+    let scope = Scope::parse(row.get("scope")).ok_or_else(|| AppError::internal("unknown token scope"))?;
+    Ok(Session {
+        user_id,
+        email: row.get("email"),
+        name: row.get("user_name"),
+        public_key: public_key.try_into().map_err(|_| AppError::internal("bad public key length"))?,
+        secret: user_secret,
+        id_hash: crypto::sha256(id.as_bytes()).to_vec(),
+        ip: ip.to_string(),
+        token: Some(TokenInfo { id, name: row.get("name"), company: row.get("company_id"), scope }),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP API access rules for tokens
+// ---------------------------------------------------------------------------
+
+/// Company paths a token never reaches: team, keys, tokens, and the in-app chat (whose
+/// confirmations are meant for a person).
+const SESSION_ONLY: &[&str] = &["members", "invitations", "rotate-key", "recovery-key", "tokens", "chats"];
+/// Settings, changed with PUT, need the full scope.
+const SETTINGS: &[&str] = &["", "logo", "einvoicing", "tax-settings", "filing-provider", "ai", "payment-settings"];
+/// Last path segments of critical POSTs (irreversible or with an external effect).
+const CRITICAL_VERBS: &[&str] =
+    &["issue", "submit", "send", "approve", "reopen", "mark-filed", "file", "finalize", "pay"];
+
+fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
+    let read = *method == Method::GET || *method == Method::HEAD;
+    let denied = || AppError::new(StatusCode::FORBIDDEN, "token_not_allowed", "API tokens cannot use this endpoint");
+    if path == "/api/me" {
+        return if read { Ok(()) } else { Err(denied()) };
+    }
+    let rest = path.strip_prefix("/api/companies/").ok_or_else(denied)?;
+    let (cid, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    if cid.parse::<Uuid>().ok() != Some(t.company) {
+        return Err(AppError::not_found());
+    }
+    let first = tail.split('/').next().unwrap_or("");
+    if SESSION_ONLY.contains(&first) || tail == "import/backup" || (tail == "export" && !read) {
+        return Err(denied());
+    }
+    let critical = *method == Method::DELETE
+        || (*method == Method::POST && CRITICAL_VERBS.contains(&tail.rsplit('/').next().unwrap_or("")))
+        || ((*method == Method::PUT || *method == Method::PATCH) && SETTINGS.contains(&first));
+    let insufficient = || {
+        AppError::new(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            format!("The token's scope ({}) does not allow this", t.scope.as_str()),
+        )
+    };
+    match t.scope {
+        Scope::Read if !read => Err(insufficient()),
+        Scope::Write if critical => Err(insufficient()),
+        _ => Ok(()),
+    }
+}
+
+/// `Authorization: Bearer` on /api/*: the token replaces cookie, device signature and binding.
+pub async fn bearer_session(st: &AppState, parts: &Parts, ip: &str) -> AppResult<Option<Session>> {
+    let Some(value) = parts.headers.get(header::AUTHORIZATION) else { return Ok(None) };
+    let raw = value.to_str().ok().and_then(header_token).ok_or_else(|| AppError::unauthorized("invalid_token"))?;
+    let session = token_session(st, raw, ip).await?;
+    http_access(session.token.as_ref().expect("token session"), &parts.method, parts.uri.path())?;
+    Ok(Some(session))
+}
+
+// ---------------------------------------------------------------------------
+// Token management (session only)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TokenIn {
+    name: String,
+    scope: String,
+    expires_days: Option<i32>,
+}
+
+async fn create_token(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<TokenIn>) -> AppResult<Response> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(AppError::field("name", "required"));
+    }
+    if name.chars().count() > 80 {
+        return Err(AppError::field("name", "too_long"));
+    }
+    let scope = Scope::parse(&req.scope).ok_or_else(|| AppError::field("scope", "invalid"))?;
+    if req.expires_days.is_some_and(|d| ![30, 90, 365].contains(&d)) {
+        return Err(AppError::field("expires_days", "invalid"));
+    }
+    st.guard.hit(&format!("token-create:{}", ctx.auth.user_id), 20, 3600)?;
+    let (id, secret) = insert_token(&st, &ctx.auth, ctx.id, name, scope, req.expires_days, None, true).await?;
+    ctx.audit(&st.db, "token.created", json!({ "token_id": id, "name": name, "scope": scope.as_str() })).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "id": id, "name": name, "scope": scope.as_str(), "token": token_string(PREFIX, id, secret.as_slice()) })),
+    )
+        .into_response())
+}
+
+/// Own tokens; admins see every token in the company (and can revoke them).
+async fn list_tokens(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT t.id, t.name, t.scope, t.user_id, u.name AS user_name, c.name AS client_name, t.created_at, \
+                COALESCE(r.until, t.expires_at) AS expires_at, t.last_used_at, t.last_used_ip, \
+                COALESCE(COALESCE(r.until, t.expires_at) <= now(), false) AS expired \
+         FROM api_tokens t JOIN users u ON u.id = t.user_id LEFT JOIN oauth_clients c ON c.id = t.client_id \
+         LEFT JOIN LATERAL (SELECT max(expires_at) AS until FROM oauth_refresh_tokens \
+                            WHERE token_id = t.id AND used_at IS NULL) r ON true \
+         WHERE t.company_id = $1 AND t.active AND (t.user_id = $2 OR $3) ORDER BY t.created_at DESC",
+    )
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .bind(ctx.role >= Role::Admin)
+    .fetch_all(&st.db)
+    .await?;
+    let time = |r: &sqlx::postgres::PgRow, c: &str| r.get::<Option<OffsetDateTime>, _>(c).map(rfc3339);
+    Ok(Json(
+        rows.iter()
+            .map(|r| {
+                json!({
+                    "id": r.get::<Uuid, _>("id"), "name": r.get::<String, _>("name"), "scope": r.get::<String, _>("scope"),
+                    "mine": r.get::<Uuid, _>("user_id") == ctx.auth.user_id, "user_name": r.get::<String, _>("user_name"),
+                    "client": r.get::<Option<String>, _>("client_name"), "created_at": rfc3339(r.get("created_at")),
+                    "expires_at": time(r, "expires_at"), "last_used_at": time(r, "last_used_at"),
+                    "last_used_ip": r.get::<Option<String>, _>("last_used_ip"), "expired": r.get::<bool, _>("expired"),
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn revoke_token(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    let name: Option<String> = sqlx::query_scalar(
+        "DELETE FROM api_tokens WHERE id = $1 AND company_id = $2 AND (user_id = $3 OR $4) RETURNING name",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .bind(ctx.role >= Role::Admin)
+    .fetch_optional(&st.db)
+    .await?;
+    let name = name.ok_or_else(AppError::not_found)?;
+    ctx.audit(&st.db, "token.revoked", json!({ "token_id": id, "name": name })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Assistant autonomy (in-app chat)
+// ---------------------------------------------------------------------------
+
+pub const AUTONOMY: &[&str] = &["prepare", "ask", "auto"];
+
+async fn get_autonomy(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let v: String =
+        sqlx::query_scalar("SELECT ai_autonomy FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    Ok(Json(json!({ "autonomy": v })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AutonomyIn {
+    autonomy: String,
+}
+
+async fn put_autonomy(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<AutonomyIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    if !AUTONOMY.contains(&req.autonomy.as_str()) {
+        return Err(AppError::field("autonomy", "invalid"));
+    }
+    sqlx::query("UPDATE companies SET ai_autonomy = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(&req.autonomy)
+        .execute(&st.db)
+        .await?;
+    ctx.audit(&st.db, "ai.autonomy_changed", json!({ "autonomy": req.autonomy })).await;
+    Ok(Json(json!({ "autonomy": req.autonomy })))
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.1 (authorization code + PKCE, dynamic client registration)
+// ---------------------------------------------------------------------------
+
+fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "error": error, "error_description": description })))
+        .into_response()
+}
+
+async fn as_metadata(State(st): State<AppState>) -> Json<Value> {
+    let base = &st.cfg.public_url;
+    Json(json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "token_endpoint": format!("{base}/oauth/token"),
+        "registration_endpoint": format!("{base}/oauth/register"),
+        "revocation_endpoint": format!("{base}/oauth/revoke"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "revocation_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ["read", "write", "full"],
+        "authorization_response_iss_parameter_supported": true,
+    }))
+}
+
+async fn resource_metadata(State(st): State<AppState>) -> Json<Value> {
+    let base = &st.cfg.public_url;
+    Json(json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": [base],
+        "scopes_supported": ["read", "write", "full"],
+        "bearer_methods_supported": ["header"],
+        "resource_name": "Fiscenvo",
+    }))
+}
+
+/// RFC 8707: tokens are only issued for this server (its MCP endpoint or its origin), so a client
+/// sent here by another server's metadata cannot obtain a token it would hand to that server.
+fn resource_ok(base: &str, resource: &str) -> bool {
+    let canonical = |s: &str| {
+        url::Url::parse(s).ok().filter(|u| u.fragment().is_none()).map(|u| u.as_str().trim_end_matches('/').to_string())
+    };
+    let r = canonical(resource);
+    r.is_some() && [format!("{base}/mcp"), base.to_string()].iter().any(|ok| canonical(ok) == r)
+}
+
+/// HTTPS anywhere, or plain HTTP on the loopback interface (desktop apps, CLIs).
+fn redirect_ok(uri: &str) -> bool {
+    let Ok(url) = url::Url::parse(uri) else { return false };
+    uri.len() <= 2000
+        && url.fragment().is_none()
+        && match url.scheme() {
+            "https" => url.host_str().is_some(),
+            "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+            _ => false,
+        }
+}
+
+/// Exact match, except that a loopback redirect may use any port (OAuth 2.1 §8.4.2: desktop apps and
+/// CLIs listen on whatever port is free at the time).
+fn redirect_registered(registered: &[String], uri: &str) -> bool {
+    let portless = |s: &str| {
+        let mut u = url::Url::parse(s).ok().filter(|u| u.scheme() == "http")?;
+        matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")).then_some(())?;
+        u.set_port(None).ok()?;
+        Some(u)
+    };
+    registered.iter().any(|r| r == uri)
+        || portless(uri).is_some_and(|u| registered.iter().any(|r| portless(r).as_ref() == Some(&u)))
+}
+
+/// RFC 7591. Public clients only: PKCE protects the code, no client secret is issued.
+async fn register(State(st): State<AppState>, meta: ReqMeta, body: Bytes) -> Response {
+    if let Err(e) = st.guard.hit(&format!("oauth-register:{}", meta.ip), 20, 3600) {
+        return e.into_response();
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let uris: Vec<String> =
+        body["redirect_uris"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(str::to_string)).collect();
+    if uris.is_empty() || uris.len() > 10 || !uris.iter().all(|u| redirect_ok(u)) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_redirect_uri",
+            "Redirect URIs must be https, or http on localhost",
+        );
+    }
+    let name: String = body["client_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("AI connector")
+        .chars()
+        .take(100)
+        .collect();
+    let id = Uuid::now_v7();
+    let inserted =
+        sqlx::query("INSERT INTO oauth_clients (id, name, redirect_uris) VALUES ($1, $2, $3) RETURNING created_at")
+            .bind(id)
+            .bind(&name)
+            .bind(&uris)
+            .fetch_one(&st.db)
+            .await;
+    let created: OffsetDateTime = match inserted {
+        Ok(r) => r.get("created_at"),
+        Err(e) => return AppError::from(e).into_response(),
+    };
+    (
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "client_id": id, "client_id_issued_at": created.unix_timestamp(), "client_name": name,
+            "redirect_uris": uris, "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ClientQuery {
+    client_id: Uuid,
+    redirect_uri: String,
+    resource: Option<String>,
+}
+
+/// For the consent screen: who is asking, is the redirect registered, is the resource this server.
+async fn client_info(State(st): State<AppState>, Query(q): Query<ClientQuery>) -> AppResult<Json<Value>> {
+    let row = sqlx::query("SELECT name, redirect_uris FROM oauth_clients WHERE id = $1")
+        .bind(q.client_id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let uris: Vec<String> = row.get("redirect_uris");
+    Ok(Json(json!({
+        "client_name": row.get::<String, _>("name"), "redirect_ok": redirect_registered(&uris, &q.redirect_uri),
+        "resource_ok": q.resource.as_deref().is_none_or(|r| resource_ok(&st.cfg.public_url, r)), "issuer": st.cfg.public_url,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AuthorizeIn {
+    client_id: Option<Uuid>,
+    company_id: Option<Uuid>,
+    redirect_uri: String,
+    code_challenge: String,
+    code_challenge_method: String,
+    scope: String,
+    state: Option<String>,
+    resource: Option<String>,
+}
+
+fn pkce_ok(s: &str) -> bool {
+    (43..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+}
+
+/// The signed-in user approves a connector for one company and scope. The new token stays inactive
+/// and its secret is kept only encrypted under the one-time code until the code is exchanged.
+async fn authorize(State(st): State<AppState>, auth: Auth, Input(req): Input<AuthorizeIn>) -> AppResult<Json<Value>> {
+    let client_id = req.client_id.ok_or_else(|| AppError::field("client_id", "required"))?;
+    let row = sqlx::query("SELECT name, redirect_uris FROM oauth_clients WHERE id = $1")
+        .bind(client_id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(|| AppError::field("client_id", "invalid"))?;
+    let client_name: String = row.get("name");
+    if !redirect_registered(&row.get::<Vec<String>, _>("redirect_uris"), &req.redirect_uri) {
+        return Err(AppError::field("redirect_uri", "invalid"));
+    }
+    if req.code_challenge_method != "S256" || !pkce_ok(&req.code_challenge) {
+        return Err(AppError::field("code_challenge", "invalid"));
+    }
+    if req.resource.as_deref().is_some_and(|r| !resource_ok(&st.cfg.public_url, r)) {
+        return Err(AppError::field("resource", "invalid"));
+    }
+    let scope = Scope::parse(&req.scope).ok_or_else(|| AppError::field("scope", "invalid"))?;
+    if req.state.as_ref().is_some_and(|s| s.len() > 1000) {
+        return Err(AppError::field("state", "too_long"));
+    }
+    let company = req.company_id.ok_or_else(|| AppError::field("company_id", "required"))?;
+    let ctx = CompanyCtx::load(&st, auth.clone(), company).await?;
+    st.guard.hit(&format!("oauth-authorize:{}", auth.user_id), 30, 3600)?;
+    // Abandoned approvals are cleaned up here rather than by a timer.
+    sqlx::query("DELETE FROM api_tokens WHERE NOT active AND created_at < now() - interval '1 day'")
+        .execute(&st.db)
+        .await?;
+
+    let (token_id, secret) =
+        insert_token(&st, &auth, ctx.id, &client_name, scope, Some(1), Some(client_id), false).await?;
+    let code: [u8; 32] = crypto::random_bytes();
+    sqlx::query(
+        "INSERT INTO oauth_codes (code_hash, token_id, client_id, redirect_uri, code_challenge, wrapped_token_secret, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, now() + interval '10 minutes')",
+    )
+    .bind(crypto::sha256(&code).as_slice())
+    .bind(token_id)
+    .bind(client_id)
+    .bind(&req.redirect_uri)
+    .bind(&req.code_challenge)
+    .bind(crypto::encrypt(&code_key(&code, token_id), &code_aad(token_id), secret.as_slice()))
+    .execute(&st.db)
+    .await?;
+    ctx.audit(
+        &st.db,
+        "oauth.authorized",
+        json!({ "client": client_name, "scope": scope.as_str(), "token_id": token_id }),
+    )
+    .await;
+    let mut url = url::Url::parse(&req.redirect_uri).map_err(|_| AppError::field("redirect_uri", "invalid"))?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("code", &crypto::b64u(&code)).append_pair("iss", &st.cfg.public_url);
+        if let Some(s) = &req.state {
+            q.append_pair("state", s);
+        }
+    }
+    Ok(Json(json!({ "redirect_to": url.to_string() })))
+}
+
+/// Token endpoint: code exchange (RFC 6749 §4.1.3 with PKCE) and refresh (§6, rotated every time).
+async fn token(State(st): State<AppState>, meta: ReqMeta, Form(f): Form<HashMap<String, String>>) -> Response {
+    if let Err(e) = st.guard.hit(&format!("oauth-token:{}", meta.ip), 60, 60) {
+        return e.into_response();
+    }
+    let result = if f.get("resource").is_some_and(|r| !resource_ok(&st.cfg.public_url, r)) {
+        Err(("invalid_target", "Tokens are only issued for this server's MCP endpoint"))
+    } else {
+        match f.get("grant_type").map(String::as_str) {
+            Some("authorization_code") => exchange(&st, &meta, &f).await,
+            Some("refresh_token") => refresh(&st, &meta, &f).await,
+            _ => Err(("unsupported_grant_type", "Use authorization_code or refresh_token")),
+        }
+    };
+    match result {
+        Ok(v) => ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+        Err((error, description)) => oauth_error(StatusCode::BAD_REQUEST, error, description),
+    }
+}
+
+type OAuthResult<T> = Result<T, (&'static str, &'static str)>;
+const SERVER_ERROR: (&str, &str) = ("server_error", "Try again");
+
+/// Gives a grant a fresh access secret (valid `ACCESS_SECS`) and a new refresh token, both wrapping the
+/// user's key, and returns the token response. Runs inside the caller's transaction.
+async fn issue(
+    db: &mut sqlx::PgConnection,
+    token_id: Uuid,
+    user_id: Uuid,
+    user_secret: &[u8],
+    scope: &str,
+) -> OAuthResult<Value> {
+    let (access, refresh_id, refresh) = (crypto::random_key(), Uuid::now_v7(), crypto::random_key());
+    sqlx::query(
+        "UPDATE api_tokens SET active = true, secret_hash = $2, wrapped_user_secret = $3, \
+                expires_at = now() + make_interval(secs => $4), \
+                refresh_until = COALESCE(refresh_until, now() + make_interval(days => $5)) \
+         WHERE id = $1",
+    )
+    .bind(token_id)
+    .bind(token_hash(access.as_slice(), token_id).as_slice())
+    .bind(crypto::encrypt(&token_key(access.as_slice(), token_id), &token_aad(token_id, user_id), user_secret))
+    .bind(f64::from(ACCESS_SECS))
+    .bind(GRANT_DAYS)
+    .execute(&mut *db)
+    .await
+    .map_err(|_| SERVER_ERROR)?;
+    let refresh_expires: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO oauth_refresh_tokens (id, token_id, secret_hash, wrapped_user_secret, expires_at) \
+         SELECT $1, $2, $3, $4, LEAST(now() + make_interval(days => $5), refresh_until) FROM api_tokens WHERE id = $2 \
+         RETURNING expires_at",
+    )
+    .bind(refresh_id)
+    .bind(token_id)
+    .bind(refresh_hash(refresh.as_slice(), refresh_id).as_slice())
+    .bind(crypto::encrypt(
+        &refresh_key(refresh.as_slice(), refresh_id),
+        &refresh_aad(refresh_id, token_id),
+        user_secret,
+    ))
+    .bind(REFRESH_DAYS)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(|_| SERVER_ERROR)?;
+    Ok(json!({
+        "access_token": token_string(PREFIX, token_id, access.as_slice()), "token_type": "Bearer",
+        "expires_in": ACCESS_SECS, "refresh_token": token_string(REFRESH_PREFIX, refresh_id, refresh.as_slice()),
+        "refresh_token_expires_in": (refresh_expires - OffsetDateTime::now_utc()).whole_seconds().max(0),
+        "scope": scope,
+    }))
+}
+
+fn field<'a>(f: &'a HashMap<String, String>, k: &str) -> Option<&'a str> {
+    f.get(k).map(String::as_str).filter(|v| !v.is_empty())
+}
+
+async fn exchange(st: &AppState, meta: &ReqMeta, f: &HashMap<String, String>) -> OAuthResult<Value> {
+    let server = |_| SERVER_ERROR;
+    let (Some(code), Some(verifier), Some(redirect), Some(client)) =
+        (field(f, "code"), field(f, "code_verifier"), field(f, "redirect_uri"), field(f, "client_id"))
+    else {
+        return Err(("invalid_request", "code, code_verifier, redirect_uri and client_id are required"));
+    };
+    let bad = ("invalid_grant", "The code is invalid, expired or does not match");
+    let code: [u8; 32] = crypto::b64u_decode(code).and_then(|c| c.try_into().ok()).ok_or(bad)?;
+    let mut tx = st.db.begin().await.map_err(server)?;
+    let row = sqlx::query(
+        "SELECT token_id, client_id, redirect_uri, code_challenge, wrapped_token_secret, \
+                expires_at < now() AS expired, used_at IS NOT NULL AS used \
+         FROM oauth_codes WHERE code_hash = $1 FOR UPDATE",
+    )
+    .bind(crypto::sha256(&code).as_slice())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(server)?
+    .ok_or(bad)?;
+    let token_id: Uuid = row.get("token_id");
+    if row.get::<bool, _>("used") {
+        sqlx::query("DELETE FROM api_tokens WHERE id = $1").bind(token_id).execute(&mut *tx).await.map_err(server)?;
+        tx.commit().await.map_err(server)?;
+        return Err(("invalid_grant", "The code was already used; the token it issued is revoked"));
+    }
+    let challenge = crypto::b64u(&crypto::sha256(verifier.as_bytes()));
+    if row.get::<bool, _>("expired")
+        || client.parse::<Uuid>().ok() != Some(row.get("client_id"))
+        || redirect != row.get::<String, _>("redirect_uri")
+        || !pkce_ok(verifier)
+        || !crypto::ct_eq(challenge.as_bytes(), row.get::<String, _>("code_challenge").as_bytes())
+    {
+        return Err(bad);
+    }
+    let secret = crypto::decrypt_key(
+        &code_key(&code, token_id),
+        &code_aad(token_id),
+        &row.get::<Vec<u8>, _>("wrapped_token_secret"),
+    )
+    .map_err(|_| bad)?;
+    sqlx::query("UPDATE oauth_codes SET used_at = now() WHERE code_hash = $1")
+        .bind(crypto::sha256(&code).as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(server)?;
+    let t = sqlx::query(
+        "SELECT scope, user_id, company_id, name, wrapped_user_secret FROM api_tokens WHERE id = $1 FOR UPDATE",
+    )
+    .bind(token_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(server)?
+    .ok_or(bad)?;
+    let user_id: Uuid = t.get("user_id");
+    let user_secret = crypto::decrypt_key(
+        &token_key(secret.as_slice(), token_id),
+        &token_aad(token_id, user_id),
+        &t.get::<Vec<u8>, _>("wrapped_user_secret"),
+    )
+    .map_err(|_| bad)?;
+    let scope: String = t.get("scope");
+    let out = issue(&mut tx, token_id, user_id, user_secret.as_slice(), &scope).await?;
+    tx.commit().await.map_err(server)?;
+    audit(
+        &st.db,
+        Some(t.get("company_id")),
+        Some(user_id),
+        "oauth.token_issued",
+        json!({ "token_id": token_id, "client": t.get::<String, _>("name"), "scope": scope }),
+        &meta.ip,
+    )
+    .await;
+    Ok(out)
+}
+
+/// Refresh (RFC 6749 §6). Refresh tokens are single-use: each refresh returns a new pair, and
+/// presenting a used one again revokes the grant, since either the client or an attacker holds a copy.
+async fn refresh(st: &AppState, meta: &ReqMeta, f: &HashMap<String, String>) -> OAuthResult<Value> {
+    let server = |_| SERVER_ERROR;
+    let (Some(raw), Some(client)) = (field(f, "refresh_token"), field(f, "client_id")) else {
+        return Err(("invalid_request", "refresh_token and client_id are required"));
+    };
+    let bad = ("invalid_grant", "The refresh token is invalid, expired or revoked");
+    let (id, secret) = parse_token(REFRESH_PREFIX, raw).ok_or(bad)?;
+    let mut tx = st.db.begin().await.map_err(server)?;
+    let row = sqlx::query(
+        "SELECT r.token_id, r.secret_hash, r.wrapped_user_secret, r.expires_at < now() AS expired, \
+                r.used_at IS NOT NULL AS used, COALESCE(r.used_at > now() - make_interval(secs => $2), false) AS in_grace, \
+                t.client_id, t.user_id, t.company_id, t.scope, t.name, t.active \
+         FROM oauth_refresh_tokens r JOIN api_tokens t ON t.id = r.token_id WHERE r.id = $1 FOR UPDATE OF r",
+    )
+    .bind(id)
+    .bind(f64::from(REUSE_GRACE_SECS))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(server)?
+    .ok_or(bad)?;
+    if !crypto::ct_eq(refresh_hash(secret.as_slice(), id).as_slice(), &row.get::<Vec<u8>, _>("secret_hash")) {
+        return Err(bad);
+    }
+    let (token_id, user_id): (Uuid, Uuid) = (row.get("token_id"), row.get("user_id"));
+    let same_client = client.parse::<Uuid>().ok() == row.get::<Option<Uuid>, _>("client_id");
+    if row.get::<bool, _>("used") && row.get::<bool, _>("in_grace") && same_client {
+        return Err(("invalid_grant", "The refresh token was just used; use the newest one"));
+    }
+    if row.get::<bool, _>("used") {
+        sqlx::query("DELETE FROM api_tokens WHERE id = $1").bind(token_id).execute(&mut *tx).await.map_err(server)?;
+        tx.commit().await.map_err(server)?;
+        audit(
+            &st.db,
+            Some(row.get("company_id")),
+            Some(user_id),
+            "oauth.refresh_reused",
+            json!({ "token_id": token_id, "client": row.get::<String, _>("name") }),
+            &meta.ip,
+        )
+        .await;
+        return Err(("invalid_grant", "The refresh token was already used; the connection is revoked"));
+    }
+    if row.get::<bool, _>("expired") || !row.get::<bool, _>("active") || !same_client {
+        return Err(bad);
+    }
+    let wrapped: Vec<u8> = row.get::<Option<Vec<u8>>, _>("wrapped_user_secret").ok_or(bad)?;
+    let user_secret = crypto::decrypt_key(&refresh_key(secret.as_slice(), id), &refresh_aad(id, token_id), &wrapped)
+        .map_err(|_| bad)?;
+    sqlx::query("UPDATE oauth_refresh_tokens SET used_at = now(), wrapped_user_secret = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(server)?;
+    let out = issue(&mut tx, token_id, user_id, user_secret.as_slice(), row.get("scope")).await?;
+    tx.commit().await.map_err(server)?;
+    Ok(out)
+}
+
+/// RFC 7009. Revoking either token of a grant ends the whole grant; unknown tokens are not an error.
+async fn revoke(State(st): State<AppState>, meta: ReqMeta, Form(f): Form<HashMap<String, String>>) -> Response {
+    if let Err(e) = st.guard.hit(&format!("oauth-token:{}", meta.ip), 60, 60) {
+        return e.into_response();
+    }
+    let Some(raw) = field(&f, "token") else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "token is required");
+    };
+    let grant: Result<Option<Uuid>, sqlx::Error> = async {
+        if let Some((id, secret)) = parse_token(PREFIX, raw) {
+            let hash: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT secret_hash FROM api_tokens WHERE id = $1 AND client_id IS NOT NULL")
+                    .bind(id)
+                    .fetch_optional(&st.db)
+                    .await?;
+            Ok(hash.filter(|h| crypto::ct_eq(token_hash(secret.as_slice(), id).as_slice(), h)).map(|_| id))
+        } else if let Some((id, secret)) = parse_token(REFRESH_PREFIX, raw) {
+            let row = sqlx::query("SELECT token_id, secret_hash FROM oauth_refresh_tokens WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&st.db)
+                .await?;
+            Ok(row
+                .filter(|r| {
+                    crypto::ct_eq(refresh_hash(secret.as_slice(), id).as_slice(), &r.get::<Vec<u8>, _>("secret_hash"))
+                })
+                .map(|r| r.get("token_id")))
+        } else {
+            Ok(None)
+        }
+    }
+    .await;
+    match grant {
+        Ok(Some(token_id)) => {
+            if let Err(e) = sqlx::query("DELETE FROM api_tokens WHERE id = $1").bind(token_id).execute(&st.db).await {
+                return AppError::from(e).into_response();
+            }
+            StatusCode::OK.into_response()
+        }
+        Ok(None) => StatusCode::OK.into_response(),
+        Err(e) => AppError::from(e).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP server (Streamable HTTP, JSON responses, stateless)
+// ---------------------------------------------------------------------------
+
+const INSTRUCTIONS: &str = "Fiscenvo is an accounting and UAE e-invoicing app (PINT AE, VAT, Corporate Tax). \
+This connection acts for one person in one company, with that person's role and the token's scope. \
+Look data up with the tools before acting; never invent customers, amounts or dates. Amounts are AED unless a \
+currency is given; send them as decimal strings. UAE VAT is 5% (category S); Z zero-rated, E exempt, O out of scope. \
+Tools marked destructive are irreversible or reach outside the app (an issued invoice gets a legal number and can \
+only be corrected with a credit note): confirm with the user before calling them. Deleted records go to a 30-day trash.";
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn unauthorized(st: &AppState, error: Option<&str>) -> Response {
+    let mut challenge =
+        format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"", st.cfg.public_url);
+    if let Some(e) = error {
+        challenge += &format!(", error=\"{e}\"");
+    }
+    (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)], Json(json!({ "error": "unauthorized" })))
+        .into_response()
+}
+
+fn title(name: &str) -> String {
+    let s = name.replace('_', " ");
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+pub fn mcp_tools(ctx: &CompanyCtx, scope: Scope) -> Vec<Value> {
+    registry::tools_for(ctx, scope.max_access())
+        .into_iter()
+        .map(|t| {
+            json!({
+                "name": t.name, "title": title(t.name), "description": t.description, "inputSchema": (t.schema)(),
+                "annotations": {
+                    "title": title(t.name), "readOnlyHint": t.access == Access::Read,
+                    "destructiveHint": t.access == Access::Critical, "idempotentHint": t.access == Access::Read,
+                    "openWorldHint": false,
+                },
+            })
+        })
+        .collect()
+}
+
+fn tool_error(message: &str) -> Value {
+    json!({ "content": [{ "type": "text", "text": message }], "isError": true })
+}
+
+async fn tools_call(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    token: &TokenInfo,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
+    let name = params["name"].as_str().ok_or((-32602, "Missing tool name".to_string()))?;
+    let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
+    let tool = registry::find(name).ok_or_else(|| (-32602, format!("Unknown tool: {name}")))?;
+    if ctx.role < tool.min_role {
+        return Ok(tool_error(&format!("Your role ({}) cannot use {name}", ctx.role.as_str())));
+    }
+    if tool.access > token.scope.max_access() {
+        return Ok(tool_error(&format!(
+            "This connection's scope ({}) does not allow {name}; reconnect with the full scope to allow critical actions",
+            token.scope.as_str()
+        )));
+    }
+    if st.guard.hit(&format!("mcp:{}", token.id), 120, 60).is_err() {
+        return Ok(tool_error("Too many tool calls; wait a minute"));
+    }
+    let (value, is_error) = match registry::call(st, ctx, name, &args).await {
+        Ok((v, _)) => {
+            let failed = v.get("error").is_some();
+            (v, failed)
+        }
+        Err(e) => (crate::agent::failure(e), true),
+    };
+    if tool.access >= Access::Write {
+        ctx.audit(&st.db, "mcp.tool", json!({ "tool": name, "ok": !is_error })).await;
+    }
+    let structured = if value.is_object() { value.clone() } else { json!({ "result": value }) };
+    Ok(
+        json!({ "content": [{ "type": "text", "text": value.to_string() }], "structuredContent": structured, "isError": is_error }),
+    )
+}
+
+/// One JSON-RPC message; `None` for notifications and responses (nothing to answer).
+async fn handle(st: &AppState, ctx: &CompanyCtx, token: &TokenInfo, msg: &Value) -> Option<Value> {
+    let id = msg.get("id")?.clone();
+    let method = msg["method"].as_str()?;
+    let params = &msg["params"];
+    let result = match method {
+        "initialize" => {
+            let asked = params["protocolVersion"].as_str().unwrap_or_default();
+            let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).unwrap_or(&PROTOCOL_VERSIONS[0]);
+            Ok(json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "fiscenvo", "title": "Fiscenvo", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": INSTRUCTIONS,
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": mcp_tools(ctx, token.scope) })),
+        "tools/call" => tools_call(st, ctx, token, params).await,
+        _ => Err((-32601, format!("Method not found: {method}"))),
+    };
+    Some(match result {
+        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+        Err((code, message)) => rpc_error(id, code, &message),
+    })
+}
+
+async fn mcp(State(st): State<AppState>, meta: ReqMeta, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(header_token) else {
+        return unauthorized(&st, None);
+    };
+    let session = match token_session(&st, raw, &meta.ip).await {
+        Ok(s) => s,
+        Err(AppError::Api { status: StatusCode::UNAUTHORIZED, .. }) => return unauthorized(&st, Some("invalid_token")),
+        Err(e) => return e.into_response(),
+    };
+    let token = session.token.clone().expect("token session");
+    let ctx = match CompanyCtx::load(&st, Auth(Arc::new(session)), token.company).await {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        return Json(rpc_error(Value::Null, -32700, "Parse error")).into_response();
+    };
+    let reply = match msg.as_array() {
+        Some(batch) => {
+            let mut out = Vec::new();
+            for m in batch {
+                out.extend(handle(&st, &ctx, &token, m).await);
+            }
+            (!out.is_empty()).then_some(Value::Array(out))
+        }
+        None => handle(&st, &ctx, &token, &msg).await,
+    };
+    match reply {
+        Some(v) => Json(v).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+/// No server-initiated stream: the server only answers POSTs.
+async fn mcp_other() -> Response {
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/tokens", get(list_tokens).post(create_token))
+        .route("/api/companies/{cid}/tokens/{id}", delete(revoke_token))
+        .route("/api/companies/{cid}/ai/autonomy", get(get_autonomy).put(put_autonomy))
+        .route("/api/oauth/authorize", post(authorize))
+}
+
+pub fn public_routes() -> Router<AppState> {
+    Router::new()
+        .route("/.well-known/oauth-authorization-server", get(as_metadata))
+        .route("/.well-known/openid-configuration", get(as_metadata))
+        .route("/.well-known/oauth-protected-resource", get(resource_metadata))
+        .route("/.well-known/oauth-protected-resource/mcp", get(resource_metadata))
+        .route("/oauth/register", post(register))
+        .route("/oauth/token", post(token))
+        .route("/oauth/revoke", post(revoke))
+        .route("/api/oauth/client", get(client_info))
+        .route("/mcp", post(mcp).get(mcp_other).delete(mcp_other))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tok(scope: Scope) -> TokenInfo {
+        TokenInfo { id: Uuid::nil(), name: "t".into(), company: Uuid::from_u128(7), scope }
+    }
+
+    #[test]
+    fn token_strings_round_trip() {
+        let id = Uuid::now_v7();
+        let secret = crypto::random_key();
+        let (pid, psecret) = parse_token(PREFIX, &token_string(PREFIX, id, secret.as_slice())).unwrap();
+        assert_eq!((pid, psecret.as_slice()), (id, secret.as_slice()));
+        assert!(parse_token(PREFIX, "einv_nope").is_none());
+        let refresh = token_string(REFRESH_PREFIX, id, secret.as_slice());
+        assert!(parse_token(PREFIX, &refresh).is_none(), "a refresh token is not an access token");
+        assert_eq!(parse_token(REFRESH_PREFIX, &refresh).unwrap().0, id);
+    }
+
+    #[test]
+    fn http_rules_follow_scope_and_company() {
+        let c = Uuid::from_u128(7);
+        let p = |tail: &str| format!("/api/companies/{c}{tail}");
+        let ok = |s, m: Method, path: &str| http_access(&tok(s), &m, path).is_ok();
+        assert!(ok(Scope::Read, Method::GET, &p("/invoices")));
+        assert!(!ok(Scope::Read, Method::POST, &p("/invoices")));
+        assert!(ok(Scope::Write, Method::POST, &p("/invoices")));
+        assert!(!ok(Scope::Write, Method::POST, &p("/invoices/x/issue")));
+        assert!(!ok(Scope::Write, Method::DELETE, &p("/expenses/x")));
+        assert!(!ok(Scope::Write, Method::PUT, &p("")));
+        assert!(ok(Scope::Write, Method::PUT, &p("/customers/x")));
+        assert!(ok(Scope::Full, Method::POST, &p("/invoices/x/issue")));
+        assert!(!ok(Scope::Full, Method::POST, &p("/members/x/regrant")));
+        assert!(!ok(Scope::Full, Method::GET, &p("/tokens")));
+        assert!(!ok(Scope::Full, Method::POST, &p("/chats")));
+        assert!(!ok(Scope::Full, Method::GET, &format!("/api/companies/{}/invoices", Uuid::from_u128(8))));
+        assert!(!ok(Scope::Full, Method::POST, "/api/companies"));
+        assert!(!ok(Scope::Full, Method::POST, "/api/auth/password"));
+        assert!(ok(Scope::Read, Method::GET, "/api/me"));
+    }
+
+    #[test]
+    fn header_tokens() {
+        assert_eq!(header_token("Bearer einv_a_b"), Some("einv_a_b"));
+        assert_eq!(header_token("einv_a_b"), Some("einv_a_b"));
+        assert_eq!(header_token("Basic dXNlcg=="), None);
+    }
+
+    #[test]
+    fn redirect_uris() {
+        assert!(redirect_ok("https://claude.ai/api/mcp/auth_callback"));
+        assert!(redirect_ok("http://localhost:33418/callback"));
+        assert!(redirect_ok("http://127.0.0.1:8000/cb"));
+        assert!(!redirect_ok("http://evil.example/cb"));
+        assert!(!redirect_ok("https://x.example/cb#frag"));
+        assert!(!redirect_ok("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn resources_must_be_this_server() {
+        let base = "https://books.test";
+        for ok in ["https://books.test/mcp", "https://books.test/mcp/", "HTTPS://Books.Test/mcp", "https://books.test"]
+        {
+            assert!(resource_ok(base, ok), "{ok}");
+        }
+        for bad in
+            ["https://evil.example/mcp", "https://books.test/other", "https://books.test/mcp#x", "books.test/mcp"]
+        {
+            assert!(!resource_ok(base, bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn loopback_redirects_may_change_port() {
+        let reg =
+            vec!["http://127.0.0.1:33418/callback".to_string(), "https://claude.ai/api/mcp/auth_callback".to_string()];
+        assert!(redirect_registered(&reg, "http://127.0.0.1:51000/callback"));
+        assert!(redirect_registered(&reg, "https://claude.ai/api/mcp/auth_callback"));
+        assert!(!redirect_registered(&reg, "http://127.0.0.1:51000/other"));
+        assert!(!redirect_registered(&reg, "http://localhost:33418/callback"), "the host must match");
+        assert!(!redirect_registered(&reg, "https://claude.ai:8443/api/mcp/auth_callback"), "only loopback ports vary");
+    }
+}

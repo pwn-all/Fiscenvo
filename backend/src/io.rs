@@ -1,0 +1,644 @@
+//! Import and export.
+//!
+//! * Export: a full JSON backup in our own format (decrypted, so it needs the admin's password),
+//!   plus CSV exports for spreadsheets.
+//! * Import: our JSON backup, and rows from other apps (Zoho Books, QuickBooks, Xero, any CSV).
+//!   CSV files are parsed and mapped in the browser; here every row is validated exactly like a
+//!   manual entry, duplicates are skipped and nothing lands in a filed VAT period.
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, Role, seal_doc};
+use crate::customers::{self, Customer, CustomerData};
+use crate::error::{AppError, AppResult};
+use crate::expenses::{self, ExpenseData};
+use crate::filings::{self, csv_cell};
+use crate::invoices::{self, InvoiceDoc};
+use crate::validate::{self as v, Input};
+use crate::{AppState, auth, rfc3339};
+
+const MAX_ROWS: usize = 5000;
+pub const BACKUP_FORMAT: &str = "fiscenvo/backup";
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/export", post(export_backup))
+        .route("/api/companies/{cid}/export/{file}", get(export_csv))
+        .route("/api/companies/{cid}/import/customers", post(import_customers))
+        .route("/api/companies/{cid}/import/expenses", post(import_expenses))
+        .route("/api/companies/{cid}/import/backup", post(import_backup))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PasswordIn {
+    password: String,
+}
+
+fn download(content_type: &str, filename: String, body: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn export_backup(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<PasswordIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    auth::confirm_password(&st, ctx.auth.user_id, &req.password).await?;
+    let profile = ctx.profile(&st.db).await?;
+    let tax = filings::settings(&st.db, ctx.id).await?;
+    let customers = customers::load_all(&st.db, &ctx).await?;
+    let invoices: Vec<Value> = invoices::load_all(&st, &ctx)
+        .await?
+        .into_iter()
+        .map(|s| json!({ "id": s.id, "kind": s.kind, "status": s.status, "number": s.number, "doc": s.doc }))
+        .collect();
+    let expenses: Vec<Value> = expenses::load_range_all(&st, &ctx, None, None)
+        .await?
+        .into_iter()
+        .map(|e| {
+            let mut v = serde_json::to_value(&e.data).expect("serialises");
+            v["id"] = json!(e.id);
+            v["approval"] = json!(e.approval);
+            v
+        })
+        .collect();
+    // Every other encrypted document the modules keep (ledger, items, quotes, bank, payroll, …), by
+    // table. Chats stay out: they belong to their author, not to the company.
+    let mut modules = serde_json::Map::new();
+    for r in crate::registry::rotated() {
+        let Some(table) = r.column.strip_suffix(".data") else { continue };
+        if ["customers", "invoices", "expenses", "chats"].contains(&table) {
+            continue;
+        }
+        let mut docs = Vec::new();
+        for row in sqlx::query(r.select).bind(ctx.id).fetch_all(&st.db).await? {
+            let id: uuid::Uuid = sqlx::Row::get(&row, "id");
+            let data: Vec<u8> = sqlx::Row::get(&row, "data");
+            let plain = crate::crypto::decrypt(&ctx.dek, format!("{}:{id}", r.aad).as_bytes(), &data)
+                .map_err(|_| AppError::internal(format!("cannot decrypt {}:{id}", r.aad)))?;
+            let doc = serde_json::from_slice::<Value>(&plain)
+                .unwrap_or_else(|_| json!({ "base64": crate::crypto::b64u(&plain) }));
+            docs.push(json!({ "id": id, "data": doc }));
+        }
+        modules.insert(table.to_string(), Value::Array(docs));
+    }
+    let backup = json!({
+        "format": BACKUP_FORMAT, "version": 1,
+        "modules": modules,
+        "exported_at": rfc3339(OffsetDateTime::now_utc()),
+        "generator": concat!("Fiscenvo ", env!("CARGO_PKG_VERSION")),
+        "company": { "profile": profile, "tax_settings": tax.map(|t| json!({
+            "vat_period_months": t.vat_months, "vat_first_period_start": t.vat_anchor.to_string(),
+            "ct_year_end_month": t.ct_year_end_month, "reminders": t.reminders,
+        })) },
+        "customers": customers, "invoices": invoices, "expenses": expenses,
+    });
+    ctx.audit(&st.db, "data.exported", json!({ "format": "backup" })).await;
+    let name = format!("fiscenvo-backup-{}.json", filings::today());
+    Ok(download("application/json", name, serde_json::to_string_pretty(&backup).expect("serialises")))
+}
+
+fn csv(header: &[&str], rows: impl Iterator<Item = Vec<Value>>) -> String {
+    // The BOM makes Excel open UTF-8 (Arabic names) correctly.
+    let mut out = String::from("\u{feff}");
+    out += &header.join(",");
+    out += "\n";
+    for r in rows {
+        out += &r.iter().map(csv_cell).collect::<Vec<_>>().join(",");
+        out += "\n";
+    }
+    out
+}
+
+async fn export_csv(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, file)): Path<(Uuid, String)>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let body = match file.as_str() {
+        "customers.csv" => {
+            let rows = customers::load_all(&st.db, &ctx).await?;
+            csv(
+                &[
+                    "name",
+                    "legal_name",
+                    "kind",
+                    "trn",
+                    "email",
+                    "phone",
+                    "street",
+                    "city",
+                    "emirate",
+                    "region",
+                    "country",
+                    "postal_code",
+                ],
+                rows.into_iter().map(|c| {
+                    let d = c.data;
+                    let a = d.address;
+                    vec![
+                        json!(d.name),
+                        json!(d.legal_name),
+                        json!(d.kind),
+                        json!(d.trn),
+                        json!(d.email),
+                        json!(d.phone),
+                        json!(a.street),
+                        json!(a.city),
+                        json!(a.emirate),
+                        json!(a.region),
+                        json!(a.country),
+                        json!(a.postal_code),
+                    ]
+                }),
+            )
+        }
+        "invoices.csv" => {
+            let customers: HashMap<Uuid, String> =
+                customers::load_all(&st.db, &ctx).await?.into_iter().map(|c| (c.id, c.data.name)).collect();
+            let rows = invoices::load_all(&st, &ctx).await?;
+            csv(
+                &[
+                    "number",
+                    "kind",
+                    "status",
+                    "issue_date",
+                    "due_date",
+                    "customer",
+                    "currency",
+                    "net",
+                    "vat",
+                    "total",
+                    "total_aed",
+                    "paid",
+                    "due",
+                    "einvoice_status",
+                ],
+                rows.into_iter().map(|s| {
+                    let t = s.doc.totals();
+                    let customer = s
+                        .doc
+                        .customer
+                        .as_ref()
+                        .map(|c| c.data.name.clone())
+                        .or_else(|| s.doc.input.customer_id.and_then(|id| customers.get(&id).cloned()));
+                    vec![
+                        json!(s.number),
+                        json!(s.kind),
+                        json!(s.status),
+                        json!(s.doc.input.issue_date),
+                        json!(s.doc.input.due_date),
+                        json!(customer),
+                        json!(s.doc.input.currency),
+                        json!(t.tax_exclusive),
+                        json!(t.tax_total),
+                        json!(t.tax_inclusive),
+                        json!(t.tax_inclusive_aed),
+                        json!(t.paid),
+                        json!(t.due),
+                        json!(s.doc.einvoice.status),
+                    ]
+                }),
+            )
+        }
+        "expenses.csv" => {
+            let rows = expenses::load_range(&st, &ctx, None, None).await?;
+            csv(
+                &[
+                    "date",
+                    "supplier_name",
+                    "supplier_trn",
+                    "supplier_country",
+                    "document_number",
+                    "description",
+                    "category",
+                    "treatment",
+                    "currency",
+                    "net_amount",
+                    "vat_amount",
+                    "recoverable_percent",
+                    "net_aed",
+                    "recoverable_vat_aed",
+                    "total_aed",
+                ],
+                rows.into_iter().map(|e| {
+                    let t = e.data.totals();
+                    let d = e.data;
+                    vec![
+                        json!(d.date),
+                        json!(d.supplier_name),
+                        json!(d.supplier_trn),
+                        json!(d.supplier_country),
+                        json!(d.document_number),
+                        json!(d.description),
+                        json!(d.category),
+                        json!(d.treatment),
+                        json!(d.currency),
+                        json!(d.net_amount),
+                        json!(d.vat_amount),
+                        json!(d.recoverable_percent),
+                        json!(t.net_aed),
+                        json!(t.recoverable_vat_aed),
+                        json!(t.total_aed),
+                    ]
+                }),
+            )
+        }
+        _ => return Err(AppError::not_found()),
+    };
+    ctx.audit(&st.db, "data.exported", json!({ "format": file })).await;
+    Ok(download("text/csv; charset=utf-8", file, body))
+}
+
+// ---------------------------------------------------------------------------
+// Imports
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Report {
+    errors: Vec<Value>,
+    skipped: usize,
+}
+
+impl Report {
+    fn error(&mut self, section: &str, row: usize, err: AppError) {
+        let fields: serde_json::Map<String, Value> = match err {
+            AppError::Validation(f) => f.into_iter().map(|(k, c)| (k, json!(c))).collect(),
+            AppError::Api { code, .. } => [("_".to_string(), json!(code))].into_iter().collect(),
+            AppError::Internal(_) => [("_".to_string(), json!("invalid"))].into_iter().collect(),
+        };
+        self.errors.push(json!({ "section": section, "row": row, "fields": fields }));
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RowsIn {
+    rows: Vec<Value>,
+    dry_run: bool,
+}
+
+fn too_many(rows: usize) -> AppResult<()> {
+    if rows > MAX_ROWS { Err(AppError::field("rows", "too_long")) } else { Ok(()) }
+}
+
+struct CustomerIndex {
+    trns: HashMap<String, Uuid>,
+    names: HashMap<String, Uuid>,
+}
+
+impl CustomerIndex {
+    fn new(existing: &[Customer]) -> Self {
+        let mut idx = Self { trns: HashMap::new(), names: HashMap::new() };
+        for c in existing {
+            idx.add(&c.data, c.id);
+        }
+        idx
+    }
+    fn add(&mut self, d: &CustomerData, id: Uuid) {
+        if let Some(t) = &d.trn {
+            self.trns.insert(t.clone(), id);
+        }
+        self.names.insert(d.name.to_lowercase(), id);
+    }
+    fn find(&self, d: &CustomerData) -> Option<Uuid> {
+        d.trn.as_ref().and_then(|t| self.trns.get(t)).or_else(|| self.names.get(&d.name.to_lowercase())).copied()
+    }
+}
+
+/// Parses, normalises and validates one customer row.
+fn customer_row(row: Value) -> AppResult<CustomerData> {
+    let mut d: CustomerData = serde_json::from_value(row).map_err(|_| AppError::field("_", "invalid"))?;
+    d.normalize();
+    d.validate()?;
+    Ok(d)
+}
+
+fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Date)> {
+    let mut d: ExpenseData = serde_json::from_value(row).map_err(|_| AppError::field("_", "invalid"))?;
+    d.normalize();
+    let date = d.validate()?;
+    if filed.iter().any(|(s, e)| *s <= date && date <= *e) {
+        return Err(AppError::field("date", "period_locked"));
+    }
+    Ok((d, date))
+}
+
+fn expense_key(d: &ExpenseData) -> (String, String, String) {
+    (
+        d.supplier_trn.clone().unwrap_or_else(|| d.supplier_name.to_lowercase()),
+        d.document_number.clone().unwrap_or_default().to_lowercase(),
+        d.date.clone(),
+    )
+}
+
+async fn insert_customers(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    rows: &[(Uuid, CustomerData)],
+    tx: &mut sqlx::PgConnection,
+) -> AppResult<()> {
+    for (id, d) in rows {
+        sqlx::query("INSERT INTO customers (id, company_id, data) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "customers", *id, d))
+            .execute(&mut *tx)
+            .await?;
+    }
+    let _ = st;
+    Ok(())
+}
+
+async fn insert_expenses(ctx: &CompanyCtx, rows: &[(ExpenseData, Date)], tx: &mut sqlx::PgConnection) -> AppResult<()> {
+    for (d, date) in rows {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO expenses (id, company_id, date, data) VALUES ($1, $2, $3, $4)")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(date)
+            .bind(seal_doc(&ctx.dek, "expenses", id, d))
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn import_customers(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<RowsIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    too_many(req.rows.len())?;
+    let mut index = CustomerIndex::new(&customers::load_all(&st.db, &ctx).await?);
+    let mut report = Report::default();
+    let mut valid = Vec::new();
+    for (i, row) in req.rows.into_iter().enumerate() {
+        match customer_row(row) {
+            Err(e) => report.error("customers", i, e),
+            Ok(d) if index.find(&d).is_some() => report.skipped += 1,
+            Ok(d) => {
+                let id = Uuid::now_v7();
+                index.add(&d, id);
+                valid.push((id, d));
+            }
+        }
+    }
+    if !req.dry_run && !valid.is_empty() {
+        let mut tx = ctx.begin(&st.db).await?;
+        insert_customers(&st, &ctx, &valid, &mut tx).await?;
+        tx.commit().await?;
+        ctx.audit(&st.db, "data.imported", json!({ "customers": valid.len() })).await;
+    }
+    Ok(Json(
+        json!({ "dry_run": req.dry_run, "created": { "customers": valid.len() }, "skipped": report.skipped, "errors": report.errors }),
+    ))
+}
+
+async fn import_expenses(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<RowsIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    too_many(req.rows.len())?;
+    let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
+    let mut seen: HashSet<(String, String, String)> =
+        expenses::load_range(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
+    let mut report = Report::default();
+    let mut valid = Vec::new();
+    for (i, row) in req.rows.into_iter().enumerate() {
+        match expense_row(row, &filed) {
+            Err(e) => report.error("expenses", i, e),
+            Ok((d, date)) => {
+                if seen.insert(expense_key(&d)) {
+                    valid.push((d, date));
+                } else {
+                    report.skipped += 1;
+                }
+            }
+        }
+    }
+    if !req.dry_run && !valid.is_empty() {
+        let mut tx = ctx.begin(&st.db).await?;
+        insert_expenses(&ctx, &valid, &mut tx).await?;
+        tx.commit().await?;
+        ctx.audit(&st.db, "data.imported", json!({ "expenses": valid.len() })).await;
+    }
+    Ok(Json(
+        json!({ "dry_run": req.dry_run, "created": { "expenses": valid.len() }, "skipped": report.skipped, "errors": report.errors }),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BackupIn {
+    backup: Value,
+    dry_run: bool,
+}
+
+/// Highest numeric suffix among `numbers` that start with `prefix` (e.g. INV-00042 → 42).
+fn max_sequence<'a>(numbers: impl Iterator<Item = &'a str>, prefix: &str) -> i64 {
+    numbers.filter_map(|n| n.strip_prefix(prefix)?.parse::<i64>().ok()).max().unwrap_or(0)
+}
+
+async fn import_backup(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<BackupIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let b = req.backup;
+    if b["format"] != BACKUP_FORMAT || b["version"] != 1 {
+        return Err(AppError::field("backup", "invalid"));
+    }
+    let list = |k: &str| b[k].as_array().cloned().unwrap_or_default();
+    let (raw_customers, raw_invoices, raw_expenses) = (list("customers"), list("invoices"), list("expenses"));
+    too_many(raw_customers.len().max(raw_invoices.len()).max(raw_expenses.len()))?;
+    let mut report = Report::default();
+
+    // Customers: map the backup's ids to new (or already existing) customers.
+    let mut index = CustomerIndex::new(&customers::load_all(&st.db, &ctx).await?);
+    let mut id_map: HashMap<Uuid, Uuid> = HashMap::new();
+    let mut new_customers = Vec::new();
+    for (i, row) in raw_customers.into_iter().enumerate() {
+        let old: Option<Uuid> = row["id"].as_str().and_then(|s| s.parse().ok());
+        match customer_row(row) {
+            Err(e) => report.error("customers", i, e),
+            Ok(d) => {
+                let id = match index.find(&d) {
+                    Some(existing) => {
+                        report.skipped += 1;
+                        existing
+                    }
+                    None => {
+                        let id = Uuid::now_v7();
+                        index.add(&d, id);
+                        new_customers.push((id, d));
+                        id
+                    }
+                };
+                if let Some(old) = old {
+                    id_map.insert(old, id);
+                }
+            }
+        }
+    }
+
+    // Invoices: drafts become drafts; issued documents keep their number, UUID and snapshots.
+    let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
+    let mut numbers: HashSet<String> =
+        invoices::load_all(&st, &ctx).await?.into_iter().filter_map(|s| s.number).collect();
+    let mut new_invoices: Vec<(Uuid, String, String, Option<String>, InvoiceDoc)> = Vec::new();
+    for (i, row) in raw_invoices.into_iter().enumerate() {
+        let kind = row["kind"].as_str().unwrap_or_default().to_string();
+        let status = row["status"].as_str().unwrap_or_default().to_string();
+        let number = row["number"].as_str().map(str::to_string);
+        let parsed: Result<InvoiceDoc, _> = serde_json::from_value(row["doc"].clone());
+        let result: AppResult<Option<InvoiceDoc>> = (|| {
+            let mut doc = parsed.map_err(|_| AppError::field("doc", "invalid"))?;
+            if !["invoice", "credit_note"].contains(&kind.as_str()) || !["draft", "issued"].contains(&status.as_str()) {
+                return Err(AppError::field("status", "invalid"));
+            }
+            doc.input.customer_id = doc.input.customer_id.and_then(|c| id_map.get(&c).copied());
+            if status == "draft" && doc.input.customer_id.is_none() {
+                return Err(AppError::field("customer_id", "invalid"));
+            }
+            invoices::normalize(&mut doc.input);
+            invoices::validate(&doc.input)?;
+            if status == "issued" {
+                let n = number.clone().ok_or_else(|| AppError::field("number", "required"))?;
+                if doc.uuid.is_none() || doc.customer.is_none() || doc.seller.is_none() {
+                    return Err(AppError::field("doc", "invalid"));
+                }
+                let tax_date = v::parse_date(doc.input.supply_date.as_deref().unwrap_or(&doc.input.issue_date));
+                if tax_date.is_some_and(|d| filed.iter().any(|(s, e)| *s <= d && d <= *e)) {
+                    return Err(AppError::field("issue_date", "period_locked"));
+                }
+                if !numbers.insert(n) {
+                    return Ok(None); // already present: skip
+                }
+            }
+            Ok(Some(doc))
+        })();
+        match result {
+            Err(e) => report.error("invoices", i, e),
+            Ok(None) => report.skipped += 1,
+            Ok(Some(doc)) => {
+                new_invoices.push((Uuid::now_v7(), kind, status.clone(), number.filter(|_| status == "issued"), doc))
+            }
+        }
+    }
+
+    // Expenses.
+    let mut seen: HashSet<(String, String, String)> =
+        expenses::load_range(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
+    let mut new_expenses = Vec::new();
+    for (i, row) in raw_expenses.into_iter().enumerate() {
+        match expense_row(row, &filed) {
+            Err(e) => report.error("expenses", i, e),
+            Ok((d, date)) if seen.insert(expense_key(&d)) => new_expenses.push((d, date)),
+            Ok(_) => report.skipped += 1,
+        }
+    }
+
+    if !req.dry_run {
+        let profile = ctx.profile(&st.db).await?;
+        let mut tx = ctx.begin(&st.db).await?;
+        insert_customers(&st, &ctx, &new_customers, &mut tx).await?;
+        for (id, kind, status, number, doc) in &new_invoices {
+            sqlx::query(
+                "INSERT INTO invoices (id, company_id, kind, status, number, data) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(id)
+            .bind(ctx.id)
+            .bind(kind)
+            .bind(status)
+            .bind(number)
+            .bind(seal_doc(&ctx.dek, "invoices", *id, doc))
+            .execute(&mut *tx)
+            .await?;
+        }
+        insert_expenses(&ctx, &new_expenses, &mut tx).await?;
+        // Continue numbering after the highest imported number so new documents never collide.
+        let issued = || new_invoices.iter().filter_map(|(_, k, _, n, _)| n.as_deref().map(|n| (k.as_str(), n)));
+        let inv_max = max_sequence(issued().filter(|(k, _)| *k == "invoice").map(|(_, n)| n), &profile.invoice_prefix);
+        let cn_max =
+            max_sequence(issued().filter(|(k, _)| *k == "credit_note").map(|(_, n)| n), &profile.credit_note_prefix);
+        sqlx::query(
+            "UPDATE companies SET invoice_seq = GREATEST(invoice_seq, $2), credit_note_seq = GREATEST(credit_note_seq, $3) WHERE id = $1",
+        )
+        .bind(ctx.id)
+        .bind(inv_max)
+        .bind(cn_max)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        // Tax calendar: only when this company has none yet.
+        let t = &b["company"]["tax_settings"];
+        if filings::settings(&st.db, ctx.id).await?.is_none() && t.is_object() {
+            let anchor = t["vat_first_period_start"].as_str().and_then(v::parse_date).filter(|d| d.day() == 1);
+            let months = t["vat_period_months"].as_i64().filter(|m| [1, 3].contains(m));
+            let ct = t["ct_year_end_month"].as_i64().filter(|m| (1..=12).contains(m));
+            if let (Some(a), Some(m), Some(c)) = (anchor, months, ct) {
+                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4 WHERE id = $1")
+                    .bind(ctx.id)
+                    .bind(m as i32)
+                    .bind(a)
+                    .bind(c as i32)
+                    .execute(&st.db)
+                    .await?;
+            }
+        }
+        ctx.audit(
+            &st.db,
+            "data.imported",
+            json!({ "format": "backup", "customers": new_customers.len(), "invoices": new_invoices.len(), "expenses": new_expenses.len() }),
+        )
+        .await;
+    }
+    Ok(Json(json!({
+        "dry_run": req.dry_run,
+        "created": { "customers": new_customers.len(), "invoices": new_invoices.len(), "expenses": new_expenses.len() },
+        "skipped": report.skipped,
+        "errors": report.errors,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_after_import() {
+        assert_eq!(max_sequence(["INV-00007", "INV-00042", "CN-00003", "X"].into_iter(), "INV-"), 42);
+        assert_eq!(max_sequence(std::iter::empty(), "INV-"), 0);
+    }
+
+    #[test]
+    fn csv_has_bom_and_quotes() {
+        let out = csv(&["a"], vec![vec![json!("x,\"y\"")]].into_iter());
+        assert!(out.starts_with('\u{feff}'));
+        assert!(out.contains("\"x,\"\"y\"\"\""));
+    }
+}

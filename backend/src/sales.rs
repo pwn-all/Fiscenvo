@@ -1,0 +1,2317 @@
+//! Sales: quotes, recurring invoices, emailing documents to customers with share links, and
+//! automatic payment reminders.
+//!
+//! Share links: the customer-facing snapshot of a document is encrypted with a fresh 256-bit key
+//! (AES-256-GCM, which the customer's browser decrypts with WebCrypto). The key travels only in the
+//! link's URL fragment (`/s/{id}#{key}`, which browsers never send to servers) and, sealed with the
+//! company key like every business record, in `shares.key_enc`, so members and automation can send
+//! the same link again. The public endpoint serves ciphertext only.
+//!
+//! Automation (recurring runs, payment reminders) needs the company key, so it runs in `automate()`
+//! when a member opens the app or an API token calls it.
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::delete, routing::get, routing::post};
+use base64::Engine;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, Month, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::auth::ReqMeta;
+use crate::calc::{self, Totals};
+use crate::company::{CompanyCtx, CompanyProfile, Role, open_doc, seal_doc};
+use crate::customers::{self, Customer};
+use crate::error::{AppError, AppResult};
+use crate::invoices::{self, InvoiceInput, Stored};
+use crate::mail::Outgoing;
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, crypto, pdf, pint_ae, rfc3339};
+
+const SHARE_DAYS: i64 = 90;
+const MAX_RECIPIENTS: usize = 10;
+/// At most this many runs of one schedule are caught up per call.
+const CATCH_UP_LIMIT: usize = 36;
+const FREQUENCIES: [&str; 4] = ["weekly", "monthly", "quarterly", "yearly"];
+const QUOTE_STATUSES: [&str; 4] = ["draft", "sent", "accepted", "declined"];
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "quotes.data",
+        aad: "quotes",
+        select: "SELECT id, data FROM quotes WHERE company_id = $1",
+        update: "UPDATE quotes SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "recurring.data",
+        aad: "recurring",
+        select: "SELECT id, data FROM recurring WHERE company_id = $1",
+        update: "UPDATE recurring SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "sales_emails.data",
+        aad: "sales_emails",
+        select: "SELECT id, data FROM sales_emails WHERE company_id = $1",
+        update: "UPDATE sales_emails SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "shares.key_enc",
+        aad: "shares-key",
+        select: "SELECT id, key_enc AS data FROM shares WHERE company_id = $1",
+        update: "UPDATE shares SET key_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "sales_settings.data",
+        aad: "sales_settings",
+        select: "SELECT company_id AS id, data FROM sales_settings WHERE company_id = $1",
+        update: "UPDATE sales_settings SET data = $2 WHERE company_id = $1",
+    },
+];
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/quotes", get(list_quotes).post(create_quote))
+        .route("/api/companies/{cid}/quotes/{id}", get(read_quote).put(update_quote))
+        .route("/api/companies/{cid}/quotes/{id}/status", post(set_quote_status))
+        .route("/api/companies/{cid}/quotes/{id}/convert", post(convert_quote))
+        .route("/api/companies/{cid}/quotes/{id}/sales", get(quote_card))
+        .route("/api/companies/{cid}/quotes/{id}/share", post(share_quote))
+        .route("/api/companies/{cid}/quotes/{id}/email", post(email_quote))
+        .route("/api/companies/{cid}/quotes/{id}/pdf", get(quote_pdf))
+        .route("/api/companies/{cid}/invoices/{id}/sales", get(invoice_card))
+        .route("/api/companies/{cid}/invoices/{id}/share", post(share_invoice))
+        .route("/api/companies/{cid}/invoices/{id}/email", post(email_invoice))
+        .route("/api/companies/{cid}/invoices/{id}/pdf", get(invoice_pdf))
+        .route("/api/companies/{cid}/shares/{id}", delete(revoke_share))
+        .route("/api/companies/{cid}/recurring", get(list_recurring).post(create_recurring))
+        .route(
+            "/api/companies/{cid}/recurring/{id}",
+            get(read_recurring).put(update_recurring).delete(delete_recurring),
+        )
+        .route("/api/companies/{cid}/recurring/{id}/pause", post(pause_recurring))
+        .route("/api/companies/{cid}/sales/settings", get(get_settings).put(put_settings))
+}
+
+pub fn public_routes() -> Router<AppState> {
+    Router::new().route("/api/share/{id}", get(public_share))
+}
+
+fn now() -> String {
+    rfc3339(OffsetDateTime::now_utc())
+}
+
+fn email_off() -> AppError {
+    AppError::conflict("email_disabled", "Email is not configured on this server (SMTP_URL)")
+}
+
+// ---------------------------------------------------------------------------
+// Quotes
+// ---------------------------------------------------------------------------
+
+/// The encrypted document in `quotes.data`. `input.kind` is always "invoice" so the invoice rules
+/// validate the lines; `input.due_date` is the date the quote is valid until.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct QuoteDoc {
+    #[serde(flatten)]
+    input: InvoiceInput,
+    /// Buyer frozen when the quote is first sent.
+    customer: Option<Customer>,
+    created_by: Option<Uuid>,
+    sent_at: Option<String>,
+    accepted_at: Option<String>,
+    declined_at: Option<String>,
+    converted_at: Option<String>,
+}
+
+struct Quote {
+    id: Uuid,
+    number: String,
+    status: String,
+    invoice_id: Option<Uuid>,
+    doc: QuoteDoc,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+impl Quote {
+    fn totals(&self) -> Totals {
+        let i = &self.doc.input;
+        let fx = if i.currency == "AED" { Decimal::ONE } else { i.exchange_rate.unwrap_or(Decimal::ONE) };
+        calc::compute(&i.lines, &[], fx)
+    }
+
+    /// `sent` quotes past their validity date read as `expired`.
+    fn state(&self, today: Date) -> String {
+        let lapsed = self.doc.input.due_date.as_deref().and_then(v::parse_date).is_some_and(|d| d < today);
+        if self.status == "sent" && lapsed { "expired".into() } else { self.status.clone() }
+    }
+
+    /// Same shape as an invoice, so the document view renders both.
+    fn to_json(&self, live: Option<&Customer>, today: Date) -> Value {
+        let mut out = serde_json::to_value(&self.doc).expect("quote serialises");
+        let o = out.as_object_mut().expect("quote is an object");
+        o.remove("created_by");
+        o.insert("id".into(), json!(self.id));
+        o.insert("kind".into(), json!("quote"));
+        o.insert("status".into(), json!(self.state(today)));
+        o.insert("number".into(), json!(self.number));
+        o.insert("invoice_id".into(), json!(self.invoice_id));
+        if self.doc.customer.is_none() {
+            o.insert("customer".into(), json!(live));
+        }
+        o.insert("totals".into(), json!(self.totals()));
+        o.insert("payments".into(), json!([]));
+        o.insert("einvoice".into(), json!({ "status": "not_sent" }));
+        o.insert("created_at".into(), json!(rfc3339(self.created_at)));
+        o.insert("updated_at".into(), json!(rfc3339(self.updated_at)));
+        out
+    }
+
+    fn summary(&self, customer: &str, today: Date) -> Value {
+        let t = self.totals();
+        json!({
+            "id": self.id, "number": self.number, "status": self.state(today), "issue_date": self.doc.input.issue_date,
+            "valid_until": self.doc.input.due_date, "currency": self.doc.input.currency, "customer_name": customer,
+            "total": t.tax_inclusive, "total_aed": t.tax_inclusive_aed, "invoice_id": self.invoice_id,
+        })
+    }
+
+    fn customer_name<'a>(&'a self, customers: &'a HashMap<Uuid, Customer>) -> &'a str {
+        self.doc
+            .customer
+            .as_ref()
+            .or_else(|| self.doc.input.customer_id.and_then(|id| customers.get(&id)))
+            .map(|c| c.data.name.as_str())
+            .unwrap_or("")
+    }
+}
+
+fn decode_quote(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Quote> {
+    let id: Uuid = r.get("id");
+    Ok(Quote {
+        id,
+        number: r.get("number"),
+        status: r.get("status"),
+        invoice_id: r.get("invoice_id"),
+        doc: open_doc(&ctx.dek, "quotes", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+async fn load_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Quote> {
+    let r = sqlx::query(
+        "SELECT id, number, status, invoice_id, data, created_at, updated_at FROM quotes WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode_quote(ctx, &r)
+}
+
+async fn load_quotes(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Quote>> {
+    let rows = sqlx::query(
+        "SELECT id, number, status, invoice_id, data, created_at, updated_at FROM quotes WHERE company_id = $1 \
+         ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode_quote(ctx, r)).collect()
+}
+
+async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "UPDATE quotes SET status = $3, invoice_id = $4, data = $5, updated_at = now() WHERE id = $1 AND company_id = $2",
+    )
+    .bind(q.id)
+    .bind(ctx.id)
+    .bind(&q.status)
+    .bind(q.invoice_id)
+    .bind(seal_doc(&ctx.dek, "quotes", q.id, &q.doc))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Quote lines follow the invoice rules; the quote itself is never a tax document.
+async fn checked_quote_input(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput) -> AppResult<InvoiceInput> {
+    input.kind = "invoice".into();
+    input.credit_note = None;
+    invoices::normalize(&mut input);
+    invoices::validate(&input)?;
+    customers::load(&st.db, ctx, input.customer_id.unwrap())
+        .await
+        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    Ok(input)
+}
+
+pub async fn insert_quote(st: &AppState, ctx: &CompanyCtx, input: InvoiceInput) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let input = checked_quote_input(st, ctx, input).await?;
+    let id = Uuid::now_v7();
+    let doc = QuoteDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
+    let mut tx = ctx.begin(&st.db).await?;
+    let seq: i64 =
+        sqlx::query_scalar("UPDATE companies SET quote_seq = quote_seq + 1 WHERE id = $1 RETURNING quote_seq")
+            .bind(ctx.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let number = format!("QUO-{seq:05}");
+    let r = sqlx::query(
+        "INSERT INTO quotes (id, company_id, number, status, data) VALUES ($1, $2, $3, 'draft', $4) \
+         RETURNING created_at, updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&number)
+    .bind(seal_doc(&ctx.dek, "quotes", id, &doc))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "quote.created", json!({ "quote_id": id, "number": number })).await;
+    let q = Quote {
+        id,
+        number,
+        status: "draft".into(),
+        invoice_id: None,
+        doc,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    };
+    quote_json(st, ctx, &q).await
+}
+
+async fn quote_json(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<Value> {
+    let live = match (&q.doc.customer, q.doc.input.customer_id) {
+        (None, Some(c)) => customers::load(&st.db, ctx, c).await.ok(),
+        _ => None,
+    };
+    Ok(q.to_json(live.as_ref(), invoices::today()))
+}
+
+async fn list_quotes(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let (all, customers, today) =
+        (load_quotes(&st, &ctx).await?, invoices::customer_map(&st, &ctx).await?, invoices::today());
+    Ok(Json(all.iter().map(|q| q.summary(q.customer_name(&customers), today)).collect()))
+}
+
+async fn create_quote(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(input): Input<InvoiceInput>,
+) -> AppResult<Response> {
+    Ok((StatusCode::CREATED, Json(insert_quote(&st, &ctx, input).await?)).into_response())
+}
+
+async fn read_quote(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let q = load_quote(&st, &ctx, id).await?;
+    Ok(Json(quote_json(&st, &ctx, &q).await?))
+}
+
+async fn update_quote(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(input): Input<InvoiceInput>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut q = load_quote(&st, &ctx, id).await?;
+    if !["draft", "sent"].contains(&q.status.as_str()) {
+        return Err(AppError::conflict("conflict", "Accepted, declined and converted quotes cannot be edited"));
+    }
+    q.doc.input = checked_quote_input(&st, &ctx, input).await?;
+    q.doc.customer = None; // re-frozen on the next send
+    save_quote(&st, &ctx, &q).await?;
+    ctx.audit(&st.db, "quote.updated", json!({ "quote_id": id })).await;
+    q.updated_at = OffsetDateTime::now_utc();
+    Ok(Json(quote_json(&st, &ctx, &q).await?))
+}
+
+#[derive(Deserialize)]
+struct StatusIn {
+    status: String,
+}
+
+async fn freeze_customer(st: &AppState, ctx: &CompanyCtx, q: &mut Quote) {
+    if q.doc.customer.is_none() {
+        if let Some(c) = q.doc.input.customer_id {
+            q.doc.customer = customers::load(&st.db, ctx, c).await.ok();
+        }
+    }
+}
+
+async fn set_quote_status(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<StatusIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    if !QUOTE_STATUSES.contains(&req.status.as_str()) {
+        return Err(AppError::field("status", "invalid"));
+    }
+    let mut q = load_quote(&st, &ctx, id).await?;
+    if q.status == "converted" {
+        return Err(AppError::conflict("conflict", "A converted quote cannot change"));
+    }
+    match req.status.as_str() {
+        "sent" => {
+            q.doc.sent_at.get_or_insert_with(now);
+            freeze_customer(&st, &ctx, &mut q).await;
+        }
+        "accepted" => q.doc.accepted_at = Some(now()),
+        "declined" => q.doc.declined_at = Some(now()),
+        _ => {}
+    }
+    q.status = req.status;
+    save_quote(&st, &ctx, &q).await?;
+    ctx.audit(&st.db, "quote.status", json!({ "quote_id": id, "status": q.status })).await;
+    Ok(Json(quote_json(&st, &ctx, &q).await?))
+}
+
+/// Turns a quote into an invoice draft (issue date today) and links the two.
+pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Value, Stored)> {
+    ctx.require(Role::Accountant)?;
+    let mut q = load_quote(st, ctx, id).await?;
+    // Claim first, so two clicks never create two invoices.
+    let claimed = sqlx::query(
+        "UPDATE quotes SET status = 'converted' WHERE id = $1 AND company_id = $2 AND status IN ('draft', 'sent', 'accepted')",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .execute(&st.db)
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        return Err(AppError::conflict("conflict", "Only open quotes can be converted"));
+    }
+    let mut input = q.doc.input.clone();
+    input.issue_date = invoices::today().to_string();
+    input.due_date = None; // payment terms apply when the invoice is issued
+    let (inv, _) = match invoices::insert_draft(st, ctx, input).await {
+        Ok(r) => r,
+        Err(e) => {
+            sqlx::query("UPDATE quotes SET status = $3 WHERE id = $1 AND company_id = $2")
+                .bind(id)
+                .bind(ctx.id)
+                .bind(&q.status)
+                .execute(&st.db)
+                .await?;
+            return Err(e);
+        }
+    };
+    q.status = "converted".into();
+    q.invoice_id = Some(inv.id);
+    q.doc.converted_at = Some(now());
+    save_quote(st, ctx, &q).await?;
+    ctx.audit(&st.db, "quote.converted", json!({ "quote_id": id, "invoice_id": inv.id })).await;
+    Ok((quote_json(st, ctx, &q).await?, inv))
+}
+
+async fn convert_quote(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let (quote, inv) = convert(&st, &ctx, id).await?;
+    Ok(Json(json!({ "quote": quote, "invoice_id": inv.id })))
+}
+
+// ---------------------------------------------------------------------------
+// Documents as the customer sees them
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DocKind {
+    Invoice,
+    Quote,
+}
+
+impl DocKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            DocKind::Invoice => "invoice",
+            DocKind::Quote => "quote",
+        }
+    }
+}
+
+/// What sharing and emailing need from an issued invoice or a quote.
+struct DocView {
+    kind: DocKind,
+    id: Uuid,
+    number: String,
+    json: Value,
+    seller: CompanyProfile,
+    customer_email: Option<String>,
+    currency: String,
+    total: Decimal,
+    /// Balance still due (invoices).
+    balance: Option<Decimal>,
+    /// Due date (invoices) or valid-until date (quotes).
+    date: Option<String>,
+    pay_url: Option<String>,
+    xml: Option<String>,
+    print: pdf::Doc,
+}
+
+/// The printable form of an invoice or credit note (drafts too, for the download button).
+async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<pdf::Doc> {
+    let totals = s.doc.totals();
+    let seller = match s.doc.seller.clone() {
+        Some(p) => p,
+        None => ctx.profile(&st.db).await?,
+    };
+    let buyer = match (&s.doc.customer, s.doc.input.customer_id) {
+        (Some(c), _) => Some(c.clone()),
+        (None, Some(c)) => customers::load(&st.db, ctx, c).await.ok(),
+        _ => None,
+    };
+    Ok(pdf::Doc {
+        kind: s.kind.clone(),
+        draft: !s.issued(),
+        number: s.number.clone().unwrap_or_default(),
+        type_code: s.doc.type_code.clone(),
+        input: s.doc.input.clone(),
+        seller,
+        buyer,
+        pay_url: s
+            .doc
+            .online_payment
+            .as_ref()
+            .filter(|o| o.active && totals.due > Decimal::ZERO)
+            .map(|o| o.url.clone()),
+        totals,
+        uuid: s.doc.uuid,
+    })
+}
+
+async fn quote_print(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<pdf::Doc> {
+    let buyer = match (&q.doc.customer, q.doc.input.customer_id) {
+        (Some(c), _) => Some(c.clone()),
+        (None, Some(c)) => customers::load(&st.db, ctx, c).await.ok(),
+        _ => None,
+    };
+    Ok(pdf::Doc {
+        kind: "quote".into(),
+        draft: false,
+        number: q.number.clone(),
+        type_code: None,
+        input: q.doc.input.clone(),
+        seller: ctx.profile(&st.db).await?,
+        buyer,
+        totals: q.totals(),
+        pay_url: None,
+        uuid: None,
+    })
+}
+
+/// Renders off the async workers: shaping a long document takes a while.
+pub(crate) async fn render_pdf(doc: pdf::Doc) -> AppResult<Vec<u8>> {
+    tokio::task::spawn_blocking(move || pdf::render(&doc))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+        .map_err(AppError::internal)
+}
+
+pub(crate) async fn pdf_response(doc: pdf::Doc) -> AppResult<Response> {
+    let filename = format!("attachment; filename=\"{}\"", doc.filename());
+    let bytes = render_pdf(doc).await?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf".to_string()), (header::CONTENT_DISPOSITION, filename)], bytes)
+        .into_response())
+}
+
+async fn invoice_pdf(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let s = invoices::load(&st, &ctx, id).await?;
+    pdf_response(invoice_print(&st, &ctx, &s).await?).await
+}
+
+async fn quote_pdf(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let q = load_quote(&st, &ctx, id).await?;
+    pdf_response(quote_print(&st, &ctx, &q).await?).await
+}
+
+async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<DocView> {
+    match kind {
+        DocKind::Invoice => {
+            let s = invoices::load(st, ctx, id).await?;
+            if !s.issued() {
+                return Err(AppError::conflict("not_issued", "Issue the document before sending or sharing it"));
+            }
+            let t = s.doc.totals();
+            let number = s.number.clone().unwrap_or_default();
+            let print = invoice_print(st, ctx, &s).await?;
+            let mut json = s.to_json(None);
+            json.as_object_mut().expect("object").remove("created_by");
+            Ok(DocView {
+                kind,
+                id,
+                xml: Some(pint_ae::to_xml(&number, &s.doc)?),
+                number,
+                json,
+                seller: print.seller.clone(),
+                customer_email: s.doc.customer.as_ref().and_then(|c| c.data.email.clone()),
+                currency: s.doc.input.currency.clone(),
+                total: t.tax_inclusive,
+                balance: (s.kind == "invoice").then_some(t.due),
+                date: s.doc.input.due_date.clone(),
+                pay_url: print.pay_url.clone(),
+                print,
+            })
+        }
+        DocKind::Quote => {
+            let q = load_quote(st, ctx, id).await?;
+            let print = quote_print(st, ctx, &q).await?;
+            let customer = print.buyer.clone();
+            Ok(DocView {
+                kind,
+                id,
+                number: q.number.clone(),
+                json: q.to_json(customer.as_ref(), invoices::today()),
+                seller: print.seller.clone(),
+                customer_email: customer.and_then(|c| c.data.email),
+                currency: q.doc.input.currency.clone(),
+                total: q.totals().tax_inclusive,
+                balance: None,
+                date: q.doc.input.due_date.clone(),
+                pay_url: None,
+                xml: None,
+                print,
+            })
+        }
+    }
+}
+
+async fn company_logo(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<String>> {
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT logo_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    let Some(enc) = enc else { return Ok(None) };
+    let bytes = crypto::decrypt(&ctx.dek, format!("companies-logo:{}", ctx.id).as_bytes(), &enc)?;
+    let mime = if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&*bytes))))
+}
+
+// ---------------------------------------------------------------------------
+// Share links
+// ---------------------------------------------------------------------------
+
+/// AES-256-GCM, output `ciphertext || tag`, exactly what WebCrypto's `decrypt` expects.
+fn seal_share(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("32-byte key"));
+    let mut buf = plain.to_vec();
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), &mut buf)
+        .expect("AES-GCM sealing of an in-memory buffer");
+    buf
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct ShareOut {
+    id: Uuid,
+    url: String,
+    expires_at: String,
+    views: i32,
+    last_viewed_at: Option<String>,
+    created_at: String,
+}
+
+fn share_url(st: &AppState, id: Uuid, key: &[u8; 32]) -> String {
+    format!("{}/s/{id}#{}", st.cfg.public_url.trim_end_matches('/'), crypto::b64u(key))
+}
+
+/// The document's active link, with a fresh snapshot (same key, new nonce), or a new link.
+async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResult<ShareOut> {
+    let snapshot = json!({
+        "v": 1, "kind": doc.kind.as_str(), "doc": doc.json, "seller": doc.seller,
+        "logo": company_logo(st, ctx).await?, "pay_url": doc.pay_url, "created_at": now(),
+    });
+    let plain = zeroize::Zeroizing::new(serde_json::to_vec(&snapshot).expect("snapshot serialises"));
+    let existing = sqlx::query(
+        "SELECT id, key_enc FROM shares WHERE company_id = $1 AND doc_id = $2 AND revoked_at IS NULL AND expires_at > now() \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(ctx.id)
+    .bind(doc.id)
+    .fetch_optional(&st.db)
+    .await?;
+    let nonce: [u8; 12] = crypto::random_bytes();
+    let expires = OffsetDateTime::now_utc() + Duration::days(SHARE_DAYS);
+    let mut tx = ctx.begin(&st.db).await?;
+    let (id, key, row) = match existing {
+        Some(r) => {
+            let id: Uuid = r.get("id");
+            let key =
+                crypto::decrypt_key(&ctx.dek, format!("shares-key:{id}").as_bytes(), &r.get::<Vec<u8>, _>("key_enc"))?;
+            let blob = seal_share(&key, &nonce, format!("share:{id}").as_bytes(), &plain);
+            let row = sqlx::query(
+                "UPDATE shares SET nonce = $2, blob = $3, expires_at = GREATEST(expires_at, $4), updated_at = now() \
+                 WHERE id = $1 RETURNING expires_at, views, last_viewed_at, created_at",
+            )
+            .bind(id)
+            .bind(nonce.as_slice())
+            .bind(blob)
+            .bind(expires)
+            .fetch_one(&mut *tx)
+            .await?;
+            (id, key, row)
+        }
+        None => {
+            let id = Uuid::new_v4();
+            let key = crypto::random_key();
+            let blob = seal_share(&key, &nonce, format!("share:{id}").as_bytes(), &plain);
+            let row = sqlx::query(
+                "INSERT INTO shares (id, company_id, doc_kind, doc_id, nonce, blob, key_enc, expires_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING expires_at, views, last_viewed_at, created_at",
+            )
+            .bind(id)
+            .bind(ctx.id)
+            .bind(doc.kind.as_str())
+            .bind(doc.id)
+            .bind(nonce.as_slice())
+            .bind(blob)
+            .bind(crypto::encrypt(&ctx.dek, format!("shares-key:{id}").as_bytes(), key.as_ref()))
+            .bind(expires)
+            .fetch_one(&mut *tx)
+            .await?;
+            ctx.audit(
+                &st.db,
+                "share.created",
+                json!({ "share_id": id, "doc_kind": doc.kind.as_str(), "doc_id": doc.id }),
+            )
+            .await;
+            (id, key, row)
+        }
+    };
+    tx.commit().await?;
+    Ok(ShareOut {
+        id,
+        url: share_url(st, id, &key),
+        expires_at: rfc3339(row.get("expires_at")),
+        views: row.get("views"),
+        last_viewed_at: row.get::<Option<OffsetDateTime>, _>("last_viewed_at").map(rfc3339),
+        created_at: rfc3339(row.get("created_at")),
+    })
+}
+
+async fn current_share(st: &AppState, ctx: &CompanyCtx, doc_id: Uuid) -> AppResult<Option<ShareOut>> {
+    let Some(r) = sqlx::query(
+        "SELECT id, key_enc, expires_at, views, last_viewed_at, created_at FROM shares WHERE company_id = $1 \
+         AND doc_id = $2 AND revoked_at IS NULL AND expires_at > now() ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(ctx.id)
+    .bind(doc_id)
+    .fetch_optional(&st.db)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let id: Uuid = r.get("id");
+    let key = crypto::decrypt_key(&ctx.dek, format!("shares-key:{id}").as_bytes(), &r.get::<Vec<u8>, _>("key_enc"))?;
+    Ok(Some(ShareOut {
+        id,
+        url: share_url(st, id, &key),
+        expires_at: rfc3339(r.get("expires_at")),
+        views: r.get("views"),
+        last_viewed_at: r.get::<Option<OffsetDateTime>, _>("last_viewed_at").map(rfc3339),
+        created_at: rfc3339(r.get("created_at")),
+    }))
+}
+
+async fn share(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<Json<ShareOut>> {
+    ctx.require(Role::Accountant)?;
+    let doc = load_doc(st, ctx, kind, id).await?;
+    Ok(Json(ensure_share(st, ctx, &doc).await?))
+}
+
+async fn share_invoice(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<ShareOut>> {
+    share(&st, &ctx, DocKind::Invoice, id).await
+}
+
+async fn share_quote(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<ShareOut>> {
+    share(&st, &ctx, DocKind::Quote, id).await
+}
+
+async fn revoke_share(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let done =
+        sqlx::query("UPDATE shares SET revoked_at = now() WHERE id = $1 AND company_id = $2 AND revoked_at IS NULL")
+            .bind(id)
+            .bind(ctx.id)
+            .execute(&st.db)
+            .await?
+            .rows_affected();
+    if done == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, "share.revoked", json!({ "share_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Public: the encrypted snapshot behind a share link. Without the key from the URL fragment it is
+/// unreadable, so this needs no authentication.
+async fn public_share(State(st): State<AppState>, meta: ReqMeta, Path(id): Path<Uuid>) -> AppResult<Response> {
+    st.guard.hit(&format!("share:{}", meta.ip), 120, 3600)?;
+    let r = sqlx::query("SELECT doc_kind, nonce, blob, expires_at, revoked_at FROM shares WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let expires: OffsetDateTime = r.get("expires_at");
+    if r.get::<Option<OffsetDateTime>, _>("revoked_at").is_some() || expires <= OffsetDateTime::now_utc() {
+        return Err(AppError::new(StatusCode::GONE, "share_gone", "This link has expired or was revoked"));
+    }
+    sqlx::query("UPDATE shares SET views = views + 1, last_viewed_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&st.db)
+        .await?;
+    let body = json!({
+        "kind": r.get::<String, _>("doc_kind"),
+        "nonce": crypto::b64u(&r.get::<Vec<u8>, _>("nonce")),
+        "data": crypto::b64u(&r.get::<Vec<u8>, _>("blob")),
+        "expires_at": rfc3339(expires),
+    });
+    Ok((
+        [(header::CACHE_CONTROL, "no-store"), (header::HeaderName::from_static("x-robots-tag"), "noindex")],
+        Json(body),
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Email to customers
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct SendReq {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: Option<String>,
+    pub message: Option<String>,
+    /// "en", "ar" or "both" (default).
+    pub language: Option<String>,
+    /// Attach the PINT AE XML of an issued invoice (default true).
+    pub attach_xml: Option<bool>,
+}
+
+impl SendReq {
+    fn validate(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        if self.to.len() + self.cc.len() > MAX_RECIPIENTS {
+            e.add("to", "too_long");
+        }
+        for (field, list) in [("to", &self.to), ("cc", &self.cc)] {
+            for (i, a) in list.iter().enumerate() {
+                if !v::is_email(a) {
+                    e.add(format!("{field}.{i}"), "invalid_email");
+                }
+            }
+        }
+        e.opt_text("subject", &self.subject, 200);
+        e.opt_text("message", &self.message, 4000);
+        if self.language.as_deref().is_some_and(|l| !["en", "ar", "both"].contains(&l)) {
+            e.add("language", "invalid");
+        }
+        e.finish()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct EmailLog {
+    to: Vec<String>,
+    cc: Vec<String>,
+    subject: String,
+    /// "manual", "recurring" or "reminder".
+    origin: String,
+    ok: bool,
+    error: Option<String>,
+    by: Option<String>,
+    share_id: Option<Uuid>,
+    attachments: Vec<String>,
+    at: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Purpose {
+    Document,
+    Reminder,
+}
+
+/// What a customer email says, in English and Arabic.
+struct Facts<'a> {
+    kind: DocKind,
+    purpose: Purpose,
+    company: &'a str,
+    number: &'a str,
+    currency: &'a str,
+    total: Decimal,
+    balance: Option<Decimal>,
+    date: Option<String>,
+    days_late: i64,
+    url: &'a str,
+    pay_url: Option<&'a str>,
+    xml: bool,
+    pdf: bool,
+}
+
+/// `1234567.8` → `1,234,567.80`.
+pub(crate) fn grouped(d: Decimal) -> String {
+    let s = format!("{:.2}", calc::round2(d).abs());
+    let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
+    let mut out = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{}{out}.{frac}", if d.is_sign_negative() && !d.is_zero() { "-" } else { "" })
+}
+
+fn human_date(s: &str) -> String {
+    v::parse_date(s)
+        .and_then(|d| d.format(time::macros::format_description!("[day padding:none] [month repr:short] [year]")).ok())
+        .unwrap_or_else(|| s.to_string())
+}
+
+fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
+    let (c, n, cur) = (f.company, f.number, f.currency);
+    let total = format!("{cur} {}", grouped(f.total));
+    let date = f.date.as_deref().map(human_date);
+    let balance = f.balance.map(|b| format!("{cur} {}", grouped(b)));
+
+    let subject_en = match (f.kind, f.purpose) {
+        (DocKind::Quote, _) => format!("Quotation {n} from {c}"),
+        (DocKind::Invoice, Purpose::Document) => format!("Invoice {n} from {c}"),
+        (DocKind::Invoice, Purpose::Reminder) => format!("Reminder: invoice {n} from {c} is overdue"),
+    };
+    let subject_ar = match (f.kind, f.purpose) {
+        (DocKind::Quote, _) => format!("عرض سعر {n} من {c}"),
+        (DocKind::Invoice, Purpose::Document) => format!("فاتورة {n} من {c}"),
+        (DocKind::Invoice, Purpose::Reminder) => format!("تذكير: الفاتورة {n} من {c} متأخرة"),
+    };
+
+    let mut en = Vec::new();
+    let mut ar = Vec::new();
+    match (f.kind, f.purpose) {
+        (DocKind::Quote, _) => {
+            en.push(format!("{c} has sent you quotation {n} for {total}."));
+            ar.push(format!("أرسلت إليكم {c} عرض السعر {n} بمبلغ {total}."));
+            if let Some(d) = &date {
+                en.push(format!("It is valid until {d}."));
+                ar.push(format!("العرض صالح حتى {d}."));
+            }
+        }
+        (DocKind::Invoice, Purpose::Document) => {
+            en.push(format!("{c} has sent you invoice {n} for {total}."));
+            ar.push(format!("أرسلت إليكم {c} الفاتورة {n} بمبلغ {total}."));
+            if let Some(d) = &date {
+                en.push(format!("It is due on {d}."));
+                ar.push(format!("تاريخ الاستحقاق: {d}."));
+            }
+            if let (Some(b), Some(raw)) = (&balance, f.balance) {
+                if raw > Decimal::ZERO && raw < f.total {
+                    en.push(format!("Balance due: {b}."));
+                    ar.push(format!("الرصيد المستحق: {b}."));
+                }
+            }
+        }
+        (DocKind::Invoice, Purpose::Reminder) => {
+            let d = date.clone().unwrap_or_default();
+            let b = balance.clone().unwrap_or_else(|| total.clone());
+            en.push(format!(
+                "This is a friendly reminder that invoice {n} for {total} was due on {d} ({} days ago). The balance due is {b}.",
+                f.days_late
+            ));
+            en.push("If you have already paid, please ignore this message.".into());
+            ar.push(format!(
+                "نذكّركم بأن الفاتورة {n} بمبلغ {total} كانت مستحقة في {d} (قبل {} يومًا). الرصيد المستحق {b}.",
+                f.days_late
+            ));
+            ar.push("إذا كنتم قد سددتم المبلغ، يرجى تجاهل هذه الرسالة.".into());
+        }
+    }
+    en.push(format!("\nView, print or download: {}", f.url));
+    ar.push(format!("\nللعرض أو الطباعة أو التنزيل: {}", f.url));
+    if let Some(p) = f.pay_url {
+        en.push(format!("Pay online: {p}"));
+        ar.push(format!("الدفع عبر الإنترنت: {p}"));
+    }
+    if f.pdf {
+        en.push("A PDF copy is attached.".into());
+        ar.push("نسخة PDF مرفقة.".into());
+    }
+    if f.xml {
+        en.push("The e-invoice (PINT AE XML) is attached.".into());
+        ar.push("الفاتورة الإلكترونية (PINT AE XML) مرفقة.".into());
+    }
+    let lead = message.map(|m| format!("{m}\n\n")).unwrap_or_default();
+    let sign = format!("\n\n{c}");
+    let en = format!("{lead}{}{sign}", en.join("\n"));
+    let ar = format!("{lead}{}{sign}", ar.join("\n"));
+    match lang {
+        "en" => (subject_en, en),
+        "ar" => (subject_ar, ar),
+        _ => (format!("{subject_en} / {subject_ar}"), format!("{en}\n\n———\n\n{ar}")),
+    }
+}
+
+/// Builds and sends one customer email; SMTP failures come back in the log (`ok: false`), not as
+/// errors, so callers always record what happened.
+async fn deliver(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: DocKind,
+    id: Uuid,
+    req: &SendReq,
+    purpose: Purpose,
+    origin: &str,
+) -> AppResult<EmailLog> {
+    req.validate()?;
+    let mailer = st.mailer.clone().ok_or_else(email_off)?;
+    let doc = load_doc(st, ctx, kind, id).await?;
+    let to = if req.to.is_empty() { doc.customer_email.clone().into_iter().collect() } else { req.to.clone() };
+    if to.is_empty() {
+        return Err(AppError::field("to", "required"));
+    }
+    let link = ensure_share(st, ctx, &doc).await?;
+    let attach = purpose == Purpose::Document && req.attach_xml.unwrap_or(true);
+    let xml = doc.xml.as_ref().filter(|_| attach);
+    let days_late =
+        doc.date.as_deref().and_then(v::parse_date).map(|d| (invoices::today() - d).whole_days()).unwrap_or_default();
+    let facts = Facts {
+        kind,
+        purpose,
+        company: doc.seller.display_name(),
+        number: &doc.number,
+        currency: &doc.currency,
+        total: doc.total,
+        balance: doc.balance,
+        date: doc.date.clone(),
+        days_late,
+        url: &link.url,
+        pay_url: doc.pay_url.as_deref(),
+        xml: xml.is_some(),
+        pdf: true,
+    };
+    let (subject, body) = compose(&facts, req.language.as_deref().unwrap_or("both"), req.message.as_deref());
+    let subject = req.subject.clone().unwrap_or(subject);
+    let mut attachments: Vec<(String, String, Vec<u8>)> =
+        vec![(doc.print.filename(), "application/pdf".into(), render_pdf(doc.print.clone()).await?)];
+    if let Some(x) = xml {
+        let name = format!("{}.xml", doc.number.replace(['"', '\\', '/'], ""));
+        attachments.push((name, "application/xml".into(), x.clone().into_bytes()));
+    }
+    let out = Outgoing {
+        to: to.clone(),
+        cc: req.cc.clone(),
+        reply_to: doc.seller.email.clone().or_else(|| Some(ctx.auth.email.clone())),
+        from_name: Some(doc.seller.display_name().to_string()),
+        subject: subject.clone(),
+        body,
+        attachments: attachments.clone(),
+    };
+    let sent = mailer.send_full(&out).await;
+    if let Err(e) = &sent {
+        tracing::warn!("customer email for {} {id} failed: {e}", kind.as_str());
+    }
+    if sent.is_ok() && kind == DocKind::Quote {
+        let mut q = load_quote(st, ctx, id).await?;
+        if q.status == "draft" {
+            q.status = "sent".into();
+        }
+        q.doc.sent_at.get_or_insert_with(now);
+        freeze_customer(st, ctx, &mut q).await;
+        save_quote(st, ctx, &q).await?;
+    }
+    ctx.audit(
+        &st.db,
+        "sales.email",
+        json!({ "doc_kind": kind.as_str(), "doc_id": id, "origin": origin, "ok": sent.is_ok(), "recipients": to.len() + req.cc.len() }),
+    )
+    .await;
+    Ok(EmailLog {
+        to,
+        cc: req.cc.clone(),
+        subject,
+        origin: origin.into(),
+        ok: sent.is_ok(),
+        error: sent.err(),
+        by: Some(ctx.auth.name.clone()),
+        share_id: Some(link.id),
+        attachments: attachments.into_iter().map(|a| a.0).collect(),
+        at: now(),
+    })
+}
+
+async fn insert_log(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: DocKind,
+    doc_id: Uuid,
+    stage: Option<&str>,
+    log: &EmailLog,
+) -> AppResult<Option<Uuid>> {
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let done = sqlx::query(
+        "INSERT INTO sales_emails (id, company_id, doc_kind, doc_id, stage, data) VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(kind.as_str())
+    .bind(doc_id)
+    .bind(stage)
+    .bind(seal_doc(&ctx.dek, "sales_emails", id, log))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok((done == 1).then_some(id))
+}
+
+async fn update_log(st: &AppState, ctx: &CompanyCtx, id: Uuid, log: &EmailLog) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE sales_emails SET data = $2 WHERE id = $1")
+        .bind(id)
+        .bind(seal_doc(&ctx.dek, "sales_emails", id, log))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Sends a document on request and records it; an SMTP failure becomes a 424 after logging.
+pub async fn send_document(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: DocKind,
+    id: Uuid,
+    req: &SendReq,
+) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600)?;
+    let log = deliver(st, ctx, kind, id, req, Purpose::Document, "manual").await?;
+    insert_log(st, ctx, kind, id, None, &log).await?;
+    if let Some(e) = &log.error {
+        return Err(AppError::new(
+            StatusCode::FAILED_DEPENDENCY,
+            "email_failed",
+            format!("The email was not sent: {e}"),
+        ));
+    }
+    Ok(json!(log))
+}
+
+async fn email_invoice(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<SendReq>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(send_document(&st, &ctx, DocKind::Invoice, id, &req).await?))
+}
+
+async fn email_quote(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<SendReq>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(send_document(&st, &ctx, DocKind::Quote, id, &req).await?))
+}
+
+/// Share link, email history and origin of one document, for its sidebar card.
+async fn card(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<Json<Value>> {
+    let rows = sqlx::query(
+        "SELECT id, stage, data FROM sales_emails WHERE company_id = $1 AND doc_id = $2 ORDER BY created_at DESC LIMIT 50",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut emails = Vec::new();
+    for r in rows {
+        let lid: Uuid = r.get("id");
+        let mut log =
+            serde_json::to_value(open_doc::<EmailLog>(&ctx.dek, "sales_emails", lid, &r.get::<Vec<u8>, _>("data"))?)
+                .expect("log serialises");
+        log["stage"] = json!(r.get::<Option<String>, _>("stage"));
+        emails.push(log);
+    }
+    let origin = if kind == DocKind::Invoice {
+        let quote = sqlx::query("SELECT id, number FROM quotes WHERE company_id = $1 AND invoice_id = $2")
+            .bind(ctx.id)
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?
+            .map(|r| json!({ "quote": { "id": r.get::<Uuid, _>("id"), "number": r.get::<String, _>("number") } }));
+        let recurring = sqlx::query(
+            "SELECT r.id, r.data, rr.run_date FROM recurring_runs rr JOIN recurring r ON r.id = rr.recurring_id \
+             WHERE r.company_id = $1 AND rr.invoice_id = $2",
+        )
+        .bind(ctx.id)
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?;
+        match (quote, recurring) {
+            (Some(q), _) => Some(q),
+            (None, Some(r)) => {
+                let rid: Uuid = r.get("id");
+                let data: RecurringData = open_doc(&ctx.dek, "recurring", rid, &r.get::<Vec<u8>, _>("data"))?;
+                Some(
+                    json!({ "recurring": { "id": rid, "name": data.name, "run_date": r.get::<Date, _>("run_date").to_string() } }),
+                )
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "share": current_share(st, ctx, id).await?,
+        "emails": emails,
+        "origin": origin,
+        "email_enabled": st.mailer.is_some(),
+    })))
+}
+
+async fn invoice_card(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    invoices::load(&st, &ctx, id).await?; // 404 for other companies' ids
+    card(&st, &ctx, DocKind::Invoice, id).await
+}
+
+async fn quote_card(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    load_quote(&st, &ctx, id).await?;
+    card(&st, &ctx, DocKind::Quote, id).await
+}
+
+// ---------------------------------------------------------------------------
+// Recurring invoices
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct RecurringData {
+    pub name: String,
+    /// Lines, customer and currency; issue and due dates are set per run.
+    pub template: InvoiceInput,
+    pub frequency: String,
+    pub interval: u32,
+    pub start_date: String,
+    pub end_date: Option<String>,
+    pub max_runs: Option<u32>,
+    /// Days to pay; the company's payment terms when empty.
+    pub due_days: Option<u32>,
+    pub auto_issue: bool,
+    pub auto_send: bool,
+    /// Recipients when sending; the customer's email when empty.
+    pub send_to: Vec<String>,
+    pub message: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for RecurringData {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            template: InvoiceInput::default(),
+            frequency: "monthly".into(),
+            interval: 1,
+            start_date: String::new(),
+            end_date: None,
+            max_runs: None,
+            due_days: None,
+            auto_issue: false,
+            auto_send: false,
+            send_to: Vec::new(),
+            message: None,
+            last_error: None,
+        }
+    }
+}
+
+/// Calendar date `months` after `d`, clamped to the month's last day (31 Jan + 1 month = 28/29 Feb).
+fn add_months(d: Date, months: u32) -> Option<Date> {
+    let total = d.year() * 12 + (u8::from(d.month()) as i32 - 1) + months as i32;
+    let month = Month::try_from((total.rem_euclid(12) + 1) as u8).ok()?;
+    let year = total.div_euclid(12);
+    Date::from_calendar_date(year, month, d.day().min(time::util::days_in_month(month, year))).ok()
+}
+
+/// The `n`-th scheduled date, counted from the start so months never drift (31st stays the 31st).
+fn run_date(start: Date, frequency: &str, interval: u32, n: u32) -> Option<Date> {
+    let step = interval.max(1).checked_mul(n)?;
+    match frequency {
+        "weekly" => start.checked_add(Duration::weeks(step as i64)),
+        "monthly" => add_months(start, step),
+        "quarterly" => add_months(start, step.checked_mul(3)?),
+        "yearly" => add_months(start, step.checked_mul(12)?),
+        _ => None,
+    }
+}
+
+/// First scheduled date after `after` (or the start), unless the schedule has ended.
+fn next_after(d: &RecurringData, after: Option<Date>, runs_done: u32) -> Option<Date> {
+    if d.max_runs.is_some_and(|m| runs_done >= m) {
+        return None;
+    }
+    let start = v::parse_date(&d.start_date)?;
+    let end = d.end_date.as_deref().and_then(v::parse_date);
+    (0..10_000)
+        .map_while(|n| run_date(start, &d.frequency, d.interval, n))
+        .find(|r| after.is_none_or(|a| *r > a))
+        .filter(|r| end.is_none_or(|e| *r <= e))
+}
+
+fn upcoming(d: &RecurringData, next: Option<Date>, runs_done: u32, count: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = next;
+    let mut done = runs_done;
+    while let Some(date) = at {
+        if out.len() == count {
+            break;
+        }
+        out.push(date.to_string());
+        done += 1;
+        at = next_after(d, Some(date), done);
+    }
+    out
+}
+
+async fn checked_recurring(st: &AppState, ctx: &CompanyCtx, mut d: RecurringData) -> AppResult<RecurringData> {
+    let mut e = Errors::default();
+    e.text("name", &d.name, 0, 120);
+    if !FREQUENCIES.contains(&d.frequency.as_str()) {
+        e.add("frequency", "invalid");
+    }
+    if !(1..=52).contains(&d.interval) {
+        e.add("interval", "out_of_range");
+    }
+    let start = v::parse_date(&d.start_date);
+    if start.is_none() {
+        e.add("start_date", if d.start_date.is_empty() { "required" } else { "invalid_date" });
+    }
+    match (d.end_date.as_deref().map(v::parse_date), start) {
+        (Some(None), _) => e.add("end_date", "invalid_date"),
+        (Some(Some(end)), Some(s)) if end < s => e.add("end_date", "out_of_range"),
+        _ => {}
+    }
+    if d.max_runs.is_some_and(|m| !(1..=1000).contains(&m)) {
+        e.add("max_runs", "out_of_range");
+    }
+    if d.due_days.is_some_and(|x| x > 365) {
+        e.add("due_days", "out_of_range");
+    }
+    if d.auto_send && !d.auto_issue {
+        e.add("auto_send", "requires_auto_issue");
+    }
+    if d.send_to.len() > MAX_RECIPIENTS {
+        e.add("send_to", "too_long");
+    }
+    for (i, a) in d.send_to.iter().enumerate() {
+        if !v::is_email(a) {
+            e.add(format!("send_to.{i}"), "invalid_email");
+        }
+    }
+    e.opt_text("message", &d.message, 4000);
+    e.finish()?;
+    // The template follows the invoice rules, dated at the first run.
+    d.template.kind = "invoice".into();
+    d.template.credit_note = None;
+    d.template.issue_date = d.start_date.clone();
+    d.template.due_date = None;
+    d.template.supply_date = None;
+    invoices::normalize(&mut d.template);
+    invoices::validate(&d.template)?;
+    let customer = customers::load(&st.db, ctx, d.template.customer_id.unwrap())
+        .await
+        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    if d.name.trim().is_empty() {
+        d.name = customer.data.name;
+    }
+    d.last_error = None;
+    Ok(d)
+}
+
+async fn runs_done(st: &AppState, rid: Uuid) -> AppResult<u32> {
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM recurring_runs WHERE recurring_id = $1")
+        .bind(rid)
+        .fetch_one(&st.db)
+        .await?;
+    Ok(n as u32)
+}
+
+struct RecurringRow {
+    id: Uuid,
+    next_run: Option<Date>,
+    paused: bool,
+    data: RecurringData,
+    created_at: OffsetDateTime,
+}
+
+async fn load_recurring(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<Vec<RecurringRow>> {
+    let rows = sqlx::query(
+        "SELECT id, next_run, paused, data, created_at FROM recurring WHERE company_id = $1 AND ($2::uuid IS NULL OR id = $2) \
+         ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(RecurringRow {
+                id,
+                next_run: r.get("next_run"),
+                paused: r.get("paused"),
+                data: open_doc(&ctx.dek, "recurring", id, &r.get::<Vec<u8>, _>("data"))?,
+                created_at: r.get("created_at"),
+            })
+        })
+        .collect()
+}
+
+fn recurring_summary(r: &RecurringRow, customer: &str, runs: u32) -> Value {
+    let fx = if r.data.template.currency == "AED" {
+        Decimal::ONE
+    } else {
+        r.data.template.exchange_rate.unwrap_or(Decimal::ONE)
+    };
+    let t = calc::compute(&r.data.template.lines, &[], fx);
+    json!({
+        "id": r.id, "name": r.data.name, "customer_name": customer, "frequency": r.data.frequency, "interval": r.data.interval,
+        "next_run": r.next_run.map(|d| d.to_string()), "paused": r.paused, "runs": runs, "currency": r.data.template.currency,
+        "total": t.tax_inclusive, "auto_issue": r.data.auto_issue, "auto_send": r.data.auto_send,
+        "last_error": r.data.last_error, "created_at": rfc3339(r.created_at),
+    })
+}
+
+async fn recurring_detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    let r = load_recurring(st, ctx, Some(id)).await?.pop().ok_or_else(AppError::not_found)?;
+    let rows = sqlx::query(
+        "SELECT run_date, invoice_id, created_at FROM recurring_runs WHERE recurring_id = $1 ORDER BY run_date DESC LIMIT 100",
+    )
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut history = Vec::new();
+    for row in &rows {
+        let invoice_id: Option<Uuid> = row.get("invoice_id");
+        let inv = match invoice_id {
+            Some(i) => invoices::load(st, ctx, i).await.ok(),
+            None => None,
+        };
+        history.push(json!({
+            "run_date": row.get::<Date, _>("run_date").to_string(), "invoice_id": invoice_id,
+            "number": inv.as_ref().and_then(|s| s.number.clone()), "status": inv.as_ref().map(|s| s.status.clone()),
+            "created_at": rfc3339(row.get("created_at")),
+        }));
+    }
+    let runs = rows.len() as u32;
+    let customer = match r.data.template.customer_id {
+        Some(c) => customers::load(&st.db, ctx, c).await.map(|c| c.data.name).unwrap_or_default(),
+        None => String::new(),
+    };
+    let mut out = recurring_summary(&r, &customer, runs);
+    out["template"] = json!(r.data.template);
+    for k in ["start_date", "end_date", "max_runs", "due_days", "send_to", "message"] {
+        out[k] = serde_json::to_value(&r.data).expect("serialises")[k].clone();
+    }
+    out["upcoming"] = json!(upcoming(&r.data, r.next_run, runs, 5));
+    out["history"] = json!(history);
+    Ok(out)
+}
+
+async fn list_recurring(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let customers = invoices::customer_map(&st, &ctx).await?;
+    let mut out = Vec::new();
+    for r in load_recurring(&st, &ctx, None).await? {
+        let name =
+            r.data.template.customer_id.and_then(|c| customers.get(&c)).map(|c| c.data.name.as_str()).unwrap_or("");
+        out.push(recurring_summary(&r, name, runs_done(&st, r.id).await?));
+    }
+    Ok(Json(out))
+}
+
+pub async fn insert_recurring(st: &AppState, ctx: &CompanyCtx, data: RecurringData) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let data = checked_recurring(st, ctx, data).await?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO recurring (id, company_id, next_run, data) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(next_after(&data, None, 0))
+        .bind(seal_doc(&ctx.dek, "recurring", id, &data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "recurring.created", json!({ "recurring_id": id })).await;
+    recurring_detail(st, ctx, id).await
+}
+
+async fn create_recurring(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(data): Input<RecurringData>,
+) -> AppResult<Response> {
+    Ok((StatusCode::CREATED, Json(insert_recurring(&st, &ctx, data).await?)).into_response())
+}
+
+async fn read_recurring(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(recurring_detail(&st, &ctx, id).await?))
+}
+
+async fn update_recurring(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(data): Input<RecurringData>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    load_recurring(&st, &ctx, Some(id)).await?.pop().ok_or_else(AppError::not_found)?;
+    let data = checked_recurring(&st, &ctx, data).await?;
+    let last: Option<Date> = sqlx::query_scalar("SELECT max(run_date) FROM recurring_runs WHERE recurring_id = $1")
+        .bind(id)
+        .fetch_one(&st.db)
+        .await?;
+    let next = next_after(&data, last, runs_done(&st, id).await?);
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE recurring SET next_run = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(next)
+        .bind(seal_doc(&ctx.dek, "recurring", id, &data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "recurring.updated", json!({ "recurring_id": id })).await;
+    Ok(Json(recurring_detail(&st, &ctx, id).await?))
+}
+
+#[derive(Deserialize)]
+struct PauseIn {
+    paused: bool,
+}
+
+pub async fn set_paused(st: &AppState, ctx: &CompanyCtx, id: Uuid, paused: bool) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let mut r = load_recurring(st, ctx, Some(id)).await?.pop().ok_or_else(AppError::not_found)?;
+    if !paused {
+        r.data.last_error = None;
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE recurring SET paused = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(paused)
+        .bind(seal_doc(&ctx.dek, "recurring", id, &r.data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, if paused { "recurring.paused" } else { "recurring.resumed" }, json!({ "recurring_id": id }))
+        .await;
+    recurring_detail(st, ctx, id).await
+}
+
+async fn pause_recurring(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<PauseIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(set_paused(&st, &ctx, id, req.paused).await?))
+}
+
+/// Deletes the schedule only; invoices it created stay.
+async fn delete_recurring(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let done = sqlx::query("DELETE FROM recurring WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?
+        .rows_affected();
+    if done == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, "recurring.deleted", json!({ "recurring_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn describe(e: &AppError) -> String {
+    match e {
+        AppError::Validation(fields) => {
+            format!(
+                "Invalid template: {}",
+                fields.iter().map(|(f, c)| format!("{f} {c}")).collect::<Vec<_>>().join(", ")
+            )
+        }
+        AppError::Api { message, .. } => message.clone(),
+        AppError::Internal(_) => "internal error".into(),
+    }
+}
+
+enum RunOutcome {
+    /// Nothing due (or another caller holds the schedule).
+    Idle,
+    /// The date was already done; move on.
+    Skipped,
+    Created {
+        invoice: Uuid,
+        issued: bool,
+        send: Option<SendReq>,
+    },
+    Failed,
+}
+
+async fn save_recurring_state(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    next: Option<Date>,
+    paused: bool,
+    data: &RecurringData,
+) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE recurring SET next_run = $2, paused = $3, data = $4, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(next)
+        .bind(paused)
+        .bind(seal_doc(&ctx.dek, "recurring", id, data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Creates the next due invoice of one schedule. The run is claimed (row lock + unique run date)
+/// before the invoice exists, so concurrent callers never bill a customer twice.
+async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms: u32) -> AppResult<RunOutcome> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let Some(row) = sqlx::query(
+        "SELECT next_run, paused, data FROM recurring WHERE id = $1 AND company_id = $2 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(rid)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(RunOutcome::Idle);
+    };
+    let next: Option<Date> = row.get("next_run");
+    let Some(date) = next.filter(|d| *d <= today && !row.get::<bool, _>("paused")) else {
+        return Ok(RunOutcome::Idle);
+    };
+    let mut data: RecurringData = open_doc(&ctx.dek, "recurring", rid, &row.get::<Vec<u8>, _>("data"))?;
+    let claimed =
+        sqlx::query("INSERT INTO recurring_runs (recurring_id, run_date) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(rid)
+            .bind(date)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM recurring_runs WHERE recurring_id = $1")
+        .bind(rid)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE recurring SET next_run = $2, updated_at = now() WHERE id = $1")
+        .bind(rid)
+        .bind(next_after(&data, Some(date), runs as u32))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if !claimed {
+        return Ok(RunOutcome::Skipped);
+    }
+
+    let mut input = data.template.clone();
+    input.issue_date = date.to_string();
+    input.due_date = Some((date + Duration::days(data.due_days.unwrap_or(terms).into())).to_string());
+    let inv = match invoices::insert_draft(st, ctx, input).await {
+        Ok((inv, _)) => inv,
+        Err(e) => {
+            // Release the date and pause with the reason, so a fix + resume retries it.
+            sqlx::query("DELETE FROM recurring_runs WHERE recurring_id = $1 AND run_date = $2")
+                .bind(rid)
+                .bind(date)
+                .execute(&st.db)
+                .await?;
+            data.last_error = Some(format!("{date}: {}", describe(&e)));
+            save_recurring_state(st, ctx, rid, Some(date), true, &data).await?;
+            ctx.audit(&st.db, "recurring.failed", json!({ "recurring_id": rid, "run_date": date.to_string() })).await;
+            return Ok(RunOutcome::Failed);
+        }
+    };
+    sqlx::query("UPDATE recurring_runs SET invoice_id = $3 WHERE recurring_id = $1 AND run_date = $2")
+        .bind(rid)
+        .bind(date)
+        .bind(inv.id)
+        .execute(&st.db)
+        .await?;
+    ctx.audit(
+        &st.db,
+        "recurring.invoice_created",
+        json!({ "recurring_id": rid, "invoice_id": inv.id, "run_date": date.to_string() }),
+    )
+    .await;
+    if data.auto_issue {
+        if let Err(e) = invoices::issue_one(st, ctx, inv.id).await {
+            // The draft stays (linked to this run); pause so someone fixes and issues it.
+            let next: Option<Date> =
+                sqlx::query_scalar("SELECT next_run FROM recurring WHERE id = $1").bind(rid).fetch_one(&st.db).await?;
+            data.last_error = Some(format!("{date}: issuing failed: {}", describe(&e)));
+            save_recurring_state(st, ctx, rid, next, true, &data).await?;
+            return Ok(RunOutcome::Failed);
+        }
+    }
+    let send = (data.auto_issue && data.auto_send).then(|| SendReq {
+        to: data.send_to.clone(),
+        message: data.message.clone(),
+        ..Default::default()
+    });
+    Ok(RunOutcome::Created { invoice: inv.id, issued: data.auto_issue, send })
+}
+
+async fn run_recurring(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let today = invoices::today();
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM recurring WHERE company_id = $1 AND NOT paused AND next_run IS NOT NULL AND next_run <= $2",
+    )
+    .bind(ctx.id)
+    .bind(today)
+    .fetch_all(&st.db)
+    .await?;
+    let (mut created, mut issued, mut sent, mut failed) = (0, 0, 0, 0);
+    if due.is_empty() {
+        return Ok(json!({ "created": 0, "issued": 0, "sent": 0, "failed": 0 }));
+    }
+    let terms = ctx.profile(&st.db).await?.payment_terms_days;
+    for rid in due {
+        for _ in 0..CATCH_UP_LIMIT {
+            match run_once(st, ctx, rid, today, terms).await? {
+                RunOutcome::Idle => break,
+                RunOutcome::Skipped => {}
+                RunOutcome::Failed => {
+                    failed += 1;
+                    break;
+                }
+                RunOutcome::Created { invoice, issued: was_issued, send } => {
+                    created += 1;
+                    issued += u32::from(was_issued);
+                    if let Some(req) = send {
+                        let outcome =
+                            match deliver(st, ctx, DocKind::Invoice, invoice, &req, Purpose::Document, "recurring")
+                                .await
+                            {
+                                Ok(log) => {
+                                    insert_log(st, ctx, DocKind::Invoice, invoice, None, &log).await?;
+                                    log.error
+                                }
+                                Err(e) => Some(describe(&e)),
+                            };
+                        match outcome {
+                            None => sent += 1,
+                            Some(err) => {
+                                failed += 1;
+                                // Keep running; just tell the owner why this invoice was not emailed.
+                                if let Some(mut r) = load_recurring(st, ctx, Some(rid)).await?.pop() {
+                                    r.data.last_error = Some(format!("Invoice created but not emailed: {err}"));
+                                    save_recurring_state(st, ctx, rid, r.next_run, r.paused, &r.data).await?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({ "created": created, "issued": issued, "sent": sent, "failed": failed }))
+}
+
+// ---------------------------------------------------------------------------
+// Payment reminders
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Reminders {
+    pub enabled: bool,
+    /// Days after the due date; each one is sent at most once per invoice.
+    pub offsets: Vec<u32>,
+    pub message: Option<String>,
+}
+
+impl Default for Reminders {
+    fn default() -> Self {
+        Self { enabled: false, offsets: vec![3, 14, 30], message: None }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct SalesSettings {
+    pub reminders: Reminders,
+}
+
+async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<SalesSettings> {
+    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM sales_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    Ok(match data {
+        Some(d) => open_doc(&ctx.dek, "sales_settings", ctx.id, &d)?,
+        None => SalesSettings::default(),
+    })
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let s = load_settings(&st, &ctx).await?;
+    Ok(Json(json!({ "reminders": s.reminders, "email_enabled": st.mailer.is_some() })))
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut s): Input<SalesSettings>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    s.reminders.offsets.sort_unstable();
+    s.reminders.offsets.dedup();
+    if s.reminders.offsets.len() > 6 {
+        e.add("reminders.offsets", "too_long");
+    }
+    if s.reminders.offsets.iter().any(|d| !(1..=365).contains(d)) {
+        e.add("reminders.offsets", "out_of_range");
+    }
+    if s.reminders.enabled && s.reminders.offsets.is_empty() {
+        e.add("reminders.offsets", "required");
+    }
+    e.opt_text("reminders.message", &s.reminders.message, 2000);
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO sales_settings (company_id, data) VALUES ($1, $2) \
+         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "sales_settings", ctx.id, &s))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "sales.settings_updated", json!({ "reminders": s.reminders.enabled })).await;
+    Ok(Json(json!({ "reminders": s.reminders, "email_enabled": st.mailer.is_some() })))
+}
+
+/// The latest reminder stage an invoice has reached, if any (`offsets` sorted ascending).
+fn reminder_stage(offsets: &[u32], days_late: i64) -> Option<u32> {
+    offsets.iter().rev().copied().find(|o| days_late >= i64::from(*o))
+}
+
+/// Emails overdue customers. Only the latest reached stage is sent (no burst of three emails for
+/// an invoice found 40 days late), and each stage at most once: the stage is claimed in the log first.
+async fn run_reminders(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let settings = load_settings(st, ctx).await?.reminders;
+    if !settings.enabled || st.mailer.is_none() {
+        return Ok(json!({ "sent": 0, "failed": 0 }));
+    }
+    let today = invoices::today();
+    let (mut sent, mut failed) = (0, 0);
+    for s in invoices::load_all(st, ctx).await? {
+        if s.kind != "invoice" || !s.issued() {
+            continue;
+        }
+        let t = s.doc.totals();
+        let (Some(due), Some(email)) = (
+            s.doc.input.due_date.as_deref().and_then(v::parse_date),
+            s.doc.customer.as_ref().and_then(|c| c.data.email.clone()),
+        ) else {
+            continue;
+        };
+        let Some(stage) = reminder_stage(&settings.offsets, (today - due).whole_days()) else { continue };
+        if t.due <= Decimal::ZERO {
+            continue;
+        }
+        let pending = EmailLog { to: vec![email.clone()], origin: "reminder".into(), at: now(), ..Default::default() };
+        let stage = format!("overdue_{stage}");
+        let Some(log_id) = insert_log(st, ctx, DocKind::Invoice, s.id, Some(&stage), &pending).await? else { continue };
+        let req = SendReq { to: vec![email], message: settings.message.clone(), ..Default::default() };
+        let log = match deliver(st, ctx, DocKind::Invoice, s.id, &req, Purpose::Reminder, "reminder").await {
+            Ok(log) => log,
+            Err(e) => EmailLog { error: Some(describe(&e)), ..pending },
+        };
+        if log.ok {
+            sent += 1
+        } else {
+            failed += 1
+        }
+        update_log(st, ctx, log_id, &log).await?;
+    }
+    Ok(json!({ "sent": sent, "failed": failed }))
+}
+
+/// Due work for this company: recurring invoices first (so new invoices can be emailed), then
+/// payment reminders.
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    if ctx.role < Role::Accountant {
+        return Ok(json!({}));
+    }
+    Ok(json!({ "recurring": run_recurring(st, ctx).await?, "reminders": run_reminders(st, ctx).await? }))
+}
+
+// ---------------------------------------------------------------------------
+// Tools for the assistant and MCP
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+fn lines_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": obj(json!({
+            "description": { "type": "string" },
+            "quantity": { "type": "string", "description": "decimal, default 1" },
+            "unit_price": { "type": "string", "description": "decimal excluding VAT" },
+            "unit_code": { "type": "string", "description": "UN/ECE unit, default C62 (piece)" },
+            "tax_category": { "type": "string", "description": "S (5%, default when VAT registered), Z, E, O" },
+            "item_type": { "type": "string", "description": "S service (default), G goods, B both" },
+            "hs_code": { "type": "string", "description": "customs code, required for goods" },
+            "discount_percent": { "type": "string" }
+        }), &["description", "unit_price"])
+    })
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_quotes",
+        description: "List quotes (estimates) with number, status (draft, sent, accepted, declined, expired, converted), customer and total.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "status": { "type": "string" } }), &[]),
+    },
+    Tool {
+        name: "create_quote",
+        description: "Create a draft quote for a customer (find the customer id with search_customers). Quotes are not tax documents.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "customer_id": { "type": "string" },
+                    "lines": lines_schema(),
+                    "valid_until": { "type": "string", "description": "YYYY-MM-DD, default in 30 days" },
+                    "currency": { "type": "string" },
+                    "exchange_rate": { "type": "string" },
+                    "notes": { "type": "string" },
+                    "terms": { "type": "string" }
+                }),
+                &["customer_id", "lines"],
+            )
+        },
+    },
+    Tool {
+        name: "convert_quote_to_invoice",
+        description: "Turn a quote into an invoice draft dated today (by quote id or number, e.g. QUO-00003).",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "quote": { "type": "string" } }), &["quote"]),
+    },
+    Tool {
+        name: "send_invoice_email",
+        description: "Email an issued invoice to the customer with a secure view-and-pay link and the e-invoice XML attached.",
+        access: Access::Critical,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "invoice": { "type": "string", "description": "id or number, e.g. INV-00004" },
+                    "to": { "type": "array", "items": { "type": "string" }, "description": "default: the customer's email" },
+                    "message": { "type": "string" }
+                }),
+                &["invoice"],
+            )
+        },
+    },
+    Tool {
+        name: "send_quote_email",
+        description: "Email a quote to the customer with a secure view link; marks it as sent.",
+        access: Access::Critical,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "quote": { "type": "string" },
+                    "to": { "type": "array", "items": { "type": "string" } },
+                    "message": { "type": "string" }
+                }),
+                &["quote"],
+            )
+        },
+    },
+    Tool {
+        name: "list_recurring",
+        description: "List recurring invoice schedules: customer, frequency, next run date, paused, totals.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "create_recurring_invoice",
+        description: "Schedule an invoice that repeats (weekly, monthly, quarterly, yearly). Runs are created when the app is opened. \
+                      auto_issue issues each invoice; auto_send (needs auto_issue) emails it to the customer.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "customer_id": { "type": "string" },
+                    "lines": lines_schema(),
+                    "frequency": { "type": "string", "enum": FREQUENCIES },
+                    "interval": { "type": "integer", "description": "every N periods, default 1" },
+                    "start_date": { "type": "string", "description": "first invoice date YYYY-MM-DD, default today" },
+                    "end_date": { "type": "string" },
+                    "max_runs": { "type": "integer" },
+                    "auto_issue": { "type": "boolean" },
+                    "auto_send": { "type": "boolean" },
+                    "name": { "type": "string" },
+                    "currency": { "type": "string" }
+                }),
+                &["customer_id", "lines", "frequency"],
+            )
+        },
+    },
+    Tool {
+        name: "pause_recurring",
+        description: "Pause or resume a recurring invoice schedule by id.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(json!({ "recurring": { "type": "string" }, "paused": { "type": "boolean" } }), &["recurring", "paused"])
+        },
+    },
+];
+
+fn text(input: &Value, key: &str) -> Option<String> {
+    match &input[key] {
+        Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn strings(input: &Value, key: &str) -> Vec<String> {
+    match &input[key] {
+        Value::String(s) => s.split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        Value::Array(a) => a.iter().filter_map(|x| x.as_str()).map(|x| x.trim().to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Invoice input from a model's loose JSON: defaults for unit, VAT and item type, numbers as decimals.
+async fn input_from_tool(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<InvoiceInput> {
+    let vat = ctx.profile(&st.db).await?.vat_registered;
+    let dec = |l: &Value, k: &str| text(l, k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
+    let lines = input["lines"]
+        .as_array()
+        .map(|ls| {
+            ls.iter()
+                .map(|l| invoices::Line {
+                    description: text(l, "description").unwrap_or_default(),
+                    item_type: text(l, "item_type").unwrap_or_else(|| "S".into()),
+                    hs_code: text(l, "hs_code"),
+                    quantity: dec(l, "quantity").unwrap_or(Decimal::ONE),
+                    unit_code: text(l, "unit_code").unwrap_or_else(|| "C62".into()),
+                    unit_price: dec(l, "unit_price").unwrap_or_default(),
+                    discount_percent: dec(l, "discount_percent"),
+                    tax_category: text(l, "tax_category").unwrap_or_else(|| if vat { "S".into() } else { "O".into() }),
+                    ..Default::default()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(InvoiceInput {
+        customer_id: text(input, "customer_id").and_then(|c| c.parse().ok()),
+        issue_date: invoices::today().to_string(),
+        currency: text(input, "currency").unwrap_or_else(|| "AED".into()).to_ascii_uppercase(),
+        exchange_rate: text(input, "exchange_rate").and_then(|r| r.parse().ok()),
+        notes: text(input, "notes"),
+        terms: text(input, "terms"),
+        lines,
+        ..Default::default()
+    })
+}
+
+async fn find_quote(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Quote> {
+    if let Ok(id) = key.parse::<Uuid>() {
+        return load_quote(st, ctx, id).await;
+    }
+    load_quotes(st, ctx)
+        .await?
+        .into_iter()
+        .find(|q| q.number.eq_ignore_ascii_case(key.trim()))
+        .ok_or_else(AppError::not_found)
+}
+
+async fn find_invoice_id(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid> {
+    if let Ok(id) = key.parse::<Uuid>() {
+        return Ok(id);
+    }
+    invoices::load_all(st, ctx)
+        .await?
+        .into_iter()
+        .find(|s| s.number.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(key.trim())))
+        .map(|s| s.id)
+        .ok_or_else(AppError::not_found)
+}
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let base = format!("/c/{}", ctx.id);
+    let card =
+        |summary: String, link: String| Some(ChatAction { tool: name.into(), ok: true, summary, link: Some(link) });
+    let result: AppResult<ToolOutput> = async {
+        let today = invoices::today();
+        match name {
+            "list_quotes" => {
+                let customers = invoices::customer_map(st, ctx).await?;
+                let status = text(input, "status");
+                let list: Vec<Value> = load_quotes(st, ctx)
+                    .await?
+                    .iter()
+                    .map(|q| q.summary(q.customer_name(&customers), today))
+                    .filter(|x| status.as_deref().is_none_or(|s| x["status"] == s))
+                    .take(50)
+                    .collect();
+                Ok((json!({ "quotes": list }), None))
+            }
+            "create_quote" => {
+                let mut inv = input_from_tool(st, ctx, input).await?;
+                inv.due_date = Some(text(input, "valid_until").unwrap_or_else(|| (today + Duration::days(30)).to_string()));
+                let q = insert_quote(st, ctx, inv).await?;
+                let summary = format!("Quote {} · {} {}", q["number"].as_str().unwrap_or(""), q["currency"].as_str().unwrap_or(""),
+                    q["totals"]["tax_inclusive"].as_str().unwrap_or(""));
+                let link = format!("{base}/quotes/{}", q["id"].as_str().unwrap_or(""));
+                Ok((json!({ "created": { "id": q["id"], "number": q["number"], "total": q["totals"]["tax_inclusive"] } }), card(summary, link)))
+            }
+            "convert_quote_to_invoice" => {
+                let q = find_quote(st, ctx, &text(input, "quote").unwrap_or_default()).await?;
+                let (_, inv) = convert(st, ctx, q.id).await?;
+                Ok((
+                    json!({ "invoice_draft": { "id": inv.id, "from_quote": q.number } }),
+                    card(format!("Invoice draft from quote {}", q.number), format!("{base}/invoices/{}", inv.id)),
+                ))
+            }
+            "send_invoice_email" | "send_quote_email" => {
+                let (kind, id, path) = if name == "send_invoice_email" {
+                    let id = find_invoice_id(st, ctx, &text(input, "invoice").unwrap_or_default()).await?;
+                    (DocKind::Invoice, id, "invoices")
+                } else {
+                    let q = find_quote(st, ctx, &text(input, "quote").unwrap_or_default()).await?;
+                    (DocKind::Quote, q.id, "quotes")
+                };
+                let req = SendReq { to: strings(input, "to"), message: text(input, "message"), ..Default::default() };
+                let log = send_document(st, ctx, kind, id, &req).await?;
+                let to = log["to"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                Ok((json!({ "sent": true, "to": log["to"] }), card(format!("Emailed to {to}"), format!("{base}/{path}/{id}"))))
+            }
+            "list_recurring" => {
+                let customers = invoices::customer_map(st, ctx).await?;
+                let mut list = Vec::new();
+                for r in load_recurring(st, ctx, None).await? {
+                    let n = r.data.template.customer_id.and_then(|c| customers.get(&c)).map(|c| c.data.name.as_str()).unwrap_or("");
+                    list.push(recurring_summary(&r, n, runs_done(st, r.id).await?));
+                }
+                Ok((json!({ "recurring": list }), None))
+            }
+            "create_recurring_invoice" => {
+                let template = input_from_tool(st, ctx, input).await?;
+                let data = RecurringData {
+                    name: text(input, "name").unwrap_or_default(),
+                    start_date: text(input, "start_date").unwrap_or_else(|| today.to_string()),
+                    template,
+                    frequency: text(input, "frequency").unwrap_or_else(|| "monthly".into()),
+                    interval: input["interval"].as_u64().map(|i| i as u32).unwrap_or(1),
+                    end_date: text(input, "end_date"),
+                    max_runs: input["max_runs"].as_u64().map(|i| i as u32),
+                    auto_issue: input["auto_issue"] == true,
+                    auto_send: input["auto_send"] == true,
+                    ..Default::default()
+                };
+                let r = insert_recurring(st, ctx, data).await?;
+                let summary = format!("Recurring {} invoice for {} from {}", r["frequency"].as_str().unwrap_or(""),
+                    r["customer_name"].as_str().unwrap_or(""), r["next_run"].as_str().unwrap_or("-"));
+                Ok((json!({ "created": { "id": r["id"], "next_run": r["next_run"], "upcoming": r["upcoming"] } }),
+                    card(summary, format!("{base}/recurring/{}", r["id"].as_str().unwrap_or("")))))
+            }
+            "pause_recurring" => {
+                let id: Uuid = text(input, "recurring").and_then(|x| x.parse().ok()).ok_or_else(|| AppError::field("recurring", "invalid"))?;
+                let paused = input["paused"] != false;
+                let r = set_paused(st, ctx, id, paused).await?;
+                let summary = format!("{} {}", if paused { "Paused" } else { "Resumed" }, r["name"].as_str().unwrap_or(""));
+                Ok((json!({ "paused": paused, "next_run": r["next_run"] }), card(summary, format!("{base}/recurring/{id}"))))
+            }
+            _ => Ok((json!({ "error": "unknown tool" }), None)),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::date;
+
+    fn schedule(freq: &str, start: &str) -> RecurringData {
+        RecurringData { frequency: freq.into(), start_date: start.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn schedules_count_from_the_start_and_clamp_month_ends() {
+        let d = schedule("monthly", "2026-01-31");
+        let dates = upcoming(&d, next_after(&d, None, 0), 0, 4);
+        assert_eq!(dates, ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"]);
+        let q = RecurringData { interval: 2, ..schedule("quarterly", "2026-11-15") };
+        assert_eq!(upcoming(&q, next_after(&q, None, 0), 0, 2), ["2026-11-15", "2027-05-15"]);
+        let w = schedule("weekly", "2026-12-28");
+        assert_eq!(next_after(&w, Some(date!(2026 - 12 - 28)), 1), Some(date!(2027 - 01 - 04)));
+        let y = schedule("yearly", "2024-02-29");
+        assert_eq!(next_after(&y, Some(date!(2024 - 02 - 29)), 1), Some(date!(2025 - 02 - 28)));
+    }
+
+    #[test]
+    fn schedules_end_by_date_or_count() {
+        let d = RecurringData { end_date: Some("2026-03-15".into()), ..schedule("monthly", "2026-01-15") };
+        assert_eq!(upcoming(&d, next_after(&d, None, 0), 0, 10), ["2026-01-15", "2026-02-15", "2026-03-15"]);
+        let c = RecurringData { max_runs: Some(2), ..schedule("monthly", "2026-01-15") };
+        assert_eq!(next_after(&c, Some(date!(2026 - 02 - 15)), 2), None);
+        assert_eq!(upcoming(&c, next_after(&c, None, 0), 0, 10).len(), 2);
+    }
+
+    #[test]
+    fn reminder_stage_is_the_latest_reached() {
+        assert_eq!(reminder_stage(&[3, 14, 30], 2), None);
+        assert_eq!(reminder_stage(&[3, 14, 30], 3), Some(3));
+        assert_eq!(reminder_stage(&[3, 14, 30], 40), Some(30));
+    }
+
+    #[test]
+    fn share_ciphertext_opens_with_the_link_key_only() {
+        use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+        let (key, nonce) = ([7u8; 32], [9u8; 12]);
+        let blob = seal_share(&key, &nonce, b"share:x", b"{\"number\":\"INV-1\"}");
+        let open = |k: [u8; 32], aad: &[u8]| {
+            let mut buf = blob.clone();
+            LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &k).unwrap())
+                .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf)
+                .map(|p| p.to_vec())
+        };
+        assert_eq!(open(key, b"share:x").unwrap(), b"{\"number\":\"INV-1\"}");
+        assert!(open([8u8; 32], b"share:x").is_err());
+        assert!(open(key, b"share:y").is_err(), "a snapshot cannot be moved to another link");
+    }
+
+    #[test]
+    fn emails_are_bilingual_and_money_is_grouped() {
+        assert_eq!(grouped(Decimal::new(123456789, 2)), "1,234,567.89");
+        assert_eq!(grouped(Decimal::new(-5, 1)), "-0.50");
+        let f = Facts {
+            kind: DocKind::Invoice,
+            purpose: Purpose::Reminder,
+            company: "Falcon",
+            number: "INV-00007",
+            currency: "AED",
+            total: Decimal::new(105000, 2),
+            balance: Some(Decimal::new(50000, 2)),
+            date: Some("2026-11-01".into()),
+            days_late: 14,
+            url: "https://x/s/1#k",
+            pay_url: Some("https://pay"),
+            xml: false,
+            pdf: true,
+        };
+        let (subject, body) = compose(&f, "both", Some("Thank you"));
+        assert!(subject.starts_with("Reminder: invoice INV-00007") && subject.contains("تذكير"));
+        assert!(body.starts_with("Thank you") && body.contains("AED 500.00") && body.contains("1 Nov 2026"));
+        assert!(
+            body.contains("https://x/s/1#k")
+                && body.contains("Pay online: https://pay")
+                && body.contains("قبل 14 يومًا")
+        );
+        let (subject, body) = compose(&Facts { kind: DocKind::Quote, purpose: Purpose::Document, ..f }, "en", None);
+        assert_eq!(subject, "Quotation INV-00007 from Falcon");
+        assert!(!body.contains("قبل") && body.contains("A PDF copy is attached."));
+    }
+}

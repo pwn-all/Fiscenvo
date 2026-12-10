@@ -1,0 +1,452 @@
+<div align="center">
+
+**English** · [Русский](README.ru.md) · [العربية](README.ar.md)
+
+<img src="web/static/icon.svg" width="88" height="88" alt="Fiscenvo logo">
+
+# Fiscenvo
+
+**Open-source invoicing and VAT for UAE businesses, ready for the e-invoicing mandate.**
+
+PINT AE e-invoices validated against the official rules · per-company encryption with member-held keys ·
+English & Arabic · installable on phone, tablet and desktop
+
+[![CI](https://github.com/pwn-all/Fiscenvo/actions/workflows/ci.yml/badge.svg)](https://github.com/pwn-all/Fiscenvo/actions/workflows/ci.yml)
+[![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+[![PINT AE 1.0.5](https://img.shields.io/badge/PINT%20AE-1.0.5-0e7c66.svg)](docs/E-INVOICING.md)
+[![Rust](https://img.shields.io/badge/server-Rust-orange.svg)](backend)
+[![SvelteKit](https://img.shields.io/badge/web-SvelteKit%20PWA-ff3e00.svg)](web)
+
+[Features](#features) · [Quick start](#quick-start) · [Security](#security) · [E-invoicing](#uae-e-invoicing) ·
+[Architecture](#architecture) · [Roadmap](#roadmap) · [Contributing](#contributing) · [Disclaimer](#disclaimer)
+
+</div>
+
+---
+
+> [!IMPORTANT]
+> UAE e-invoicing becomes mandatory on **1 January 2027** for businesses with revenue of AED 50 M or
+> more, and on **1 July 2027** for everyone else, who must appoint an Accredited Service Provider by
+> 31 March 2027. Fiscenvo generates the required PINT AE documents and connects to an ASP of
+> your choice. [Details →](docs/E-INVOICING.md)
+
+## Why
+
+UAE businesses pay per tier, per user and now per e-invoice for tools that host their data abroad,
+handle Arabic badly or are not ready for the mandate ([market research](docs/MARKET-RESEARCH.md)).
+Fiscenvo is the opposite:
+
+|  | Fiscenvo | Zoho Books | QuickBooks | Xero | Odoo | Wafeq |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Open source, self-hostable | ✅ | – | – | – | Community edition | – |
+| Choose any ASP, no per-invoice markup | ✅ | Own ASP, packs of 100 | Not yet | Via Casim | Partners | Own ASP |
+| PINT AE output validated against the official Schematron | ✅ in CI | ✅ | – | ✅ | Partial | ✅ |
+| Arabic UI + bilingual invoices | ✅ | ✅ | – | – | ✅ | ✅ |
+| Data in your jurisdiction | ✅ anywhere | UAE | US* | ?* | KSA | KSA |
+| Unlimited users and currencies | ✅ | Tiered | Tiered | Tiered | Per user | ✅ |
+| Per-company encryption, cryptographic revocation | ✅ | – | – | – | – | – |
+| Device-bound sessions (stolen cookies are useless) | ✅ | – | – | – | – | – |
+
+<sub>*Unverified. Sources and dates are in [docs/MARKET-RESEARCH.md](docs/MARKET-RESEARCH.md).</sub>
+
+## Features
+
+**Invoicing and VAT**
+
+- Tax invoices and credit notes with gapless numbering per company and document type.
+- A draft → issued workflow. Issued documents are immutable, with frozen seller and buyer snapshots.
+- Correct UAE VAT: standard 5%, zero-rated, exempt (with FTA reason codes), out of scope, and domestic
+  reverse charge. `Decimal` arithmetic with per-line and per-category rounding.
+- Foreign-currency invoices with AED tax totals and an exchange rate of up to 6 decimals.
+- Line discounts, goods vs services, HS codes, units, purchase-order and buyer references.
+- Transaction types: free zone, deemed supply, summary, continuous supply, e-commerce, export.
+- Partial payments, receivables, overdue tracking, a 12-month revenue chart.
+- Credit notes applied to an open invoice or refunded to the customer; supplier credit notes reverse
+  the purchase.
+- A VAT 201 helper for output-tax boxes for any period.
+- A print-ready **bilingual A4 tax invoice** ("Tax Invoice / فاتورة ضريبية") with your logo.
+
+**UAE e-invoicing**
+
+- **PINT AE 1.0.5 / UBL 2.1** XML for invoices and credit notes, checked by the official
+  OpenPeppol Schematron and the OASIS XSD in CI.
+- A pre-issue compliance check that points at the exact field to fix.
+- An ASP connector: a built-in sandbox, plus a [vendor-neutral HTTP bridge](docs/E-INVOICING.md#bridge-protocol-http-provider)
+  with idempotent retries.
+
+**Purchases, VAT returns and Corporate Tax**
+
+- **Expenses** with the correct input-VAT treatment: standard, zero, exempt, out of scope, reverse charge
+  and imports. Blocked input tax (entertainment, private vehicles) defaults to 0% recoverable.
+- **Receipt scanning on the device.** A photo of a receipt fills the expense form: supplier, TRN, date, number,
+  net amount, VAT, category and VAT treatment, with 5% and net + VAT = total checks.
+  - Open-source OCR (Tesseract.js) runs in the browser, plus Chrome's built-in AI when it is available.
+  - Nothing is uploaded and no API key is needed; it works offline after the first use.
+  - Cloud AI (Claude, ChatGPT, Grok or Gemini) is optional.
+- **Purchase orders** emailed to suppliers, partial receipts into stock, and one-click billing into a
+  purchase. Supplier e-invoices are matched to open orders ([details](docs/PURCHASING.md)).
+- **Expense approvals** (optional): accountants' expenses, and admins' above a threshold, wait for an admin
+  or the owner. Until approved they stay out of the VAT return, the books and Corporate Tax.
+- A **document inbox**: upload photos (straight from the phone camera) or PDFs of receipts and supplier
+  invoices. Photos are read on the device, or by your AI provider. You review them and save them as
+  expenses, with the original attached.
+- A **VAT 201 return prefilled** in EmaraTax box order (1a–14), with adjustments, automatic data checks and an
+  **accountant checklist**. "Request review" emails the team asking them to confirm everything is in place;
+  approval freezes a snapshot; *Mark as filed* locks the period. JSON and CSV exports.
+- A **Corporate Tax computation** built on the ledger ([rules and sources](docs/CORPORATE-TAX.md)):
+  - Accrual or cash basis per return. Prepayments are deducted over the period they cover (accrual) or when
+    paid (cash, revenue up to AED 3M).
+  - Add-backs derived from expense tags: client entertainment 50% (staff 100% deductible), fines,
+    donations, private use, connected persons.
+  - A loss pool replayed across Tax Periods: mandatory use, 75% cap, ownership-continuity test.
+  - Small Business Relief: checks this and every earlier period, the exclusions and the window to
+    31 Dec 2029, and shows the tax without the relief for comparison.
+  - The 0%/9% bands, a first Tax Period of 6–18 months, and natural persons above AED 1M.
+- **Email reminders** before VAT and CT deadlines, plus notices for e-invoicing and VAT-refund
+  deadlines.
+- An **automatic EmaraTax submission bridge** for FTA-approved integrators. There is no public FTA API, so the
+  default is a guided manual filing ([why](docs/TAX-FILING.md)).
+- An optional **AI assistant (Claude, ChatGPT, Grok or Gemini)** with your own API key and explicit consent: it reads
+  receipts and reviews returns before approval.
+- A **chat agent** (the button at the bottom of every page) that answers questions about your data and does
+  routine work: drafts invoices, adds customers and expenses, records payments and creates payment links.
+  It never issues, deletes or files anything; that stays a human click. Chats are private to each user,
+  encrypted, and deleted 90 days after the last message.
+- **Economy models by default** (Claude Haiku, GPT Luna, Grok 4.3, Gemini Flash-Lite) so the AI bill stays small; stronger models
+  are one click away in Settings, with their price per million tokens and a cost warning.
+
+**Sales**
+
+- A **product and service catalogue** with stock, moving-average cost and cost of sales. Items can be
+  **added with AI** from text, a photo, a PDF or a price list ([details](docs/ITEMS.md)).
+- **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
+  sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
+  **payment reminders** ([details](docs/SALES.md)).
+- **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running
+  on the server, a weekly timesheet, expenses tagged to projects, one-click invoicing of unbilled work
+  and project profitability with budget burn ([details](docs/PROJECTS.md)).
+
+**Accounting, bank and payroll**
+
+- A **double-entry ledger** derived from your documents ([details](docs/LEDGER.md)):
+  - chart of accounts and journals;
+  - prepaid expenses, accruals and deferred revenue by service period;
+  - fixed assets with depreciation;
+  - profit and loss, balance sheet, trial balance and general ledger, on the accrual or cash basis.
+- **Budgets** by account and month, drafted from last year's figures, with budget against actual
+  by month, quarter or year to date ([details](docs/BUDGETS.md)).
+- **Group consolidation** of your companies: profit and loss, balance sheet and trial balance with
+  the trade between them eliminated by TRN ([details](docs/CONSOLIDATION.md)).
+- **Bank** ([details](docs/BANK.md)):
+  - statement import: CSV with mapping, MT940, CAMT.053;
+  - reconciliation suggestions, one-click payment recording, AI categorisation, rules and bulk
+    acceptance.
+- **Payroll** ([details](docs/PAYROLL.md)):
+  - employees and monthly runs;
+  - **WPS salary files (SIF)**;
+  - end-of-service gratuity (Art. 51), with ledger postings.
+- **Incoming supplier e-invoices** ([details](docs/INBOUND.md)):
+  - UBL / PINT AE import with arithmetic checks and duplicate detection;
+  - a **sealed inbox** for providers that the server cannot read until a member opens it.
+
+**AI everywhere, with full control**
+
+- An **MCP server** with OAuth 2.1 and API tokens, so **ChatGPT, Claude, Grok and Gemini CLI** can work in the app with
+  read, write or full scope ([connection guides](docs/INTEGRATIONS.md)).
+- Critical actions (issue, send, delete, approve) ask for confirmation in the in-app chat. The autonomy
+  level is a setting.
+- **Voice control** in the assistant: speak, hear the answer, or use the hands-free conversation mode.
+  Speech recognition runs on OpenAI, xAI or Google, with the browser as a fallback ([details](docs/VOICE.md)).
+
+**Payments**
+
+- **Online card payments through Stripe**: one click creates a payment link for the amount due (card,
+  Apple Pay, Google Pay), printed on the invoice as *Pay online*. Payments are recorded automatically,
+  without webhooks: the app checks Stripe when invoices are opened. A link accepts one payment and is
+  switched off when a manual payment (for example a bank transfer) changes the amount due.
+
+**Data management**
+
+- A **mandatory 30-day trash** for customers, drafts, expenses and documents: restore anytime, purged
+  automatically.
+- **Import/export:** full encrypted-at-rest backup to JSON (password confirmation), CSV exports, and
+  import of customers and expenses from **Zoho Books, QuickBooks, Xero** or any spreadsheet, with column
+  mapping and a dry run.
+
+**Company setup and teams**
+
+- A step-by-step company wizard: legal identity, licence authority, TRN/TIN, corporate tax TRN, LEI
+  (checksum **and** live GLEIF lookup), D-U-N-S, address with emirate, bank (IBAN check), logo and
+  branding.
+- Roles: owner, admin, accountant, viewer. Invite by link; revoke instantly.
+- **Passkeys** (Face ID, Touch ID, security keys) that also unlock your encryption keys through the WebAuthn
+  PRF extension, plus email verification ([details](docs/PASSKEYS.md)).
+- An audit log of every sensitive action.
+
+**Experience**
+
+- A soft, modern PWA: installable, with a bento dashboard (receivable, revenue vs expenses, receivables by
+  age, VAT estimate, deadlines, recent activity), pill navigation, and a phone layout with quick actions and a
+  bottom tab bar. Dark by default with a light theme, smooth page transitions and animated figures that turn
+  off when the system asks for reduced motion.
+- Full **Arabic RTL** interface and English, switchable at any time.
+- No business data is ever cached on the device.
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/dashboard.png" width="64%" alt="Dashboard on desktop">
+  <img src="docs/screenshots/mobile-invoice.png" width="24%" alt="Invoice on a phone (Arabic)">
+</p>
+<p align="center">
+  <img src="docs/screenshots/vat201.png" width="64%" alt="VAT 201 return prefilled, with checklist and approval">
+  <img src="docs/screenshots/mobile-documents-ar.png" width="24%" alt="Document inbox on a phone (Arabic)">
+</p>
+<p align="center">
+  <img src="docs/screenshots/wizard.png" width="44%" alt="Company setup wizard">
+  <img src="docs/screenshots/invoice-print.png" width="44%" alt="Bilingual tax invoice">
+</p>
+<p align="center">
+  <img src="docs/screenshots/import-mapping.png" width="64%" alt="Import from Zoho Books CSV with column mapping">
+</p>
+
+## Quick start
+
+Requires Docker with Compose.
+
+```bash
+git clone https://github.com/pwn-all/Fiscenvo.git
+cd Fiscenvo
+cp .env.example .env            # set POSTGRES_PASSWORD
+docker compose up -d --build
+```
+
+Open **http://localhost:8080**, create your account and follow the company wizard.
+
+> [!WARNING]
+> At the end of the wizard you get a **recovery key**. Store it offline. Company data is encrypted
+> with keys that only members hold. If every owner loses their password **and** the recovery key,
+> the data cannot be recovered by anyone, including the server operator.
+
+### Deployment
+
+1. Put a TLS reverse proxy in front (Caddy, nginx, Traefik). WebCrypto and `Secure` cookies require
+   HTTPS everywhere except `localhost`. Caddy example:
+   ```
+   books.example.ae {
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+2. Set `TRUST_PROXY=true` and keep `COOKIE_SECURE=true`.
+3. Back up the PostgreSQL volume. Backups contain only ciphertext for business data.
+4. Run **one** application instance: rate limits and the replay cache are in-process (see the roadmap).
+
+## Configuration
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `DATABASE_URL` | – (required) | PostgreSQL connection string. Migrations run at start-up. |
+| `BIND_ADDR` | `0.0.0.0:8080` | Listen address. |
+| `WEB_DIR` | `../web/build` | Built PWA served at `/`. |
+| `COOKIE_SECURE` | `true` | `Secure` + `__Host-` session cookie. Disable only for plain-http development. |
+| `TRUST_PROXY` | `false` | Take the client IP from the last `X-Forwarded-For` hop. |
+| `SESSION_IP_BINDING` | `subnet` | `strict` (same IP), `subnet` (same /24 or /48) or `off`. |
+| `SESSION_TTL_HOURS` | `12` | Absolute session lifetime. |
+| `SESSION_IDLE_MINUTES` | `60` | Idle timeout. |
+| `ARGON2_MEMORY_KIB` / `ARGON2_ITERATIONS` / `ARGON2_PARALLELISM` | `65536` / `3` / `1` | Argon2id cost for new passwords. |
+| `ALLOW_INSECURE_ASP` | `false` | Allow `http://` and private-network ASP endpoints (development only). |
+| `PUBLIC_URL` | `http://localhost:8080` | Base URL used in email links. |
+| `SMTP_URL` | – (email off) | `smtp://user:pass@host:587?tls=required` or `smtps://…:465`. Enables invitations, password reset and reminders by email. |
+| `MAIL_FROM` | `Fiscenvo <no-reply@localhost>` | Sender address. |
+| `AI_ANTHROPIC_URL` / `AI_OPENAI_URL` / `AI_XAI_URL` / `AI_GOOGLE_URL` | official APIs | Override only for an API gateway; API keys are configured per company in the app. |
+| `STRIPE_API_URL` | `https://api.stripe.com` | Override only for testing; the Stripe key is configured per company in the app. |
+| `RUST_LOG` | `info` | Log filter. |
+
+## Security
+
+The full design is in [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). In short:
+
+- **Encryption with keys generated per company.** Creating a company generates a random 256-bit company
+  key. It encrypts the profile, logo, ASP credentials, customers, invoices and payments with
+  XChaCha20-Poly1305; each ciphertext is bound to its row.
+- **Member-held keys.** The company key is sealed (X25519) to each member's public key. Each member's
+  private key is protected by their password (Argon2id). **There is no server master key**: a stolen
+  database plus the server's configuration reveal nothing.
+- **Cryptographic revocation.** Revoking a member deletes their sealed key and rotates the company key,
+  re-encrypting all data in one transaction.
+- **Recovery** with a key shown once to the owner, rather than a backdoor.
+- **Cookie theft protection:**
+  - every request is signed by a **non-extractable WebCrypto device key**;
+  - sessions are bound to the fingerprint, `User-Agent` and network;
+  - signatures cannot be replayed;
+  - a mismatch burns the session immediately.
+- **More:** TOTP 2FA (with replay protection); rate limiting and timing-safe login; a strict CSP with
+  hashed bootstrap; HSTS; SSRF-safe outgoing requests; `no-store` API responses; an audit trail.
+
+Found a vulnerability? See [SECURITY.md](SECURITY.md).
+
+## UAE e-invoicing
+
+| You do | Fiscenvo does | Your ASP does |
+| ------ | ------------------- | ------------- |
+| Create and issue invoices | Calculates, numbers, validates and renders PINT AE 1.0.5 XML | Exchanges it over Peppol and reports to the FTA |
+
+```bash
+./scripts/validate-pint-ae.sh   # official XSD + Schematron on every supported scenario
+```
+
+Supported scenarios, the ASP bridge protocol and the field mapping are in
+[docs/E-INVOICING.md](docs/E-INVOICING.md). VAT 201, Corporate Tax and the filing workflow are described
+in [docs/TAX-FILING.md](docs/TAX-FILING.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Browser["Browser · SvelteKit PWA"]
+        UI[UI · EN/AR · RTL] --> DK[Device key<br/>non-extractable P-256]
+        SW[Service worker<br/>app shell only]
+    end
+    subgraph Server["Rust · axum"]
+        MW[Session middleware<br/>signature · binding · replay] --> H[Handlers]
+        H --> CR[Crypto<br/>Argon2id · X25519 · XChaCha20]
+        H --> PA[PINT AE generator]
+        PA --> ASP[ASP connector<br/>SSRF-safe]
+    end
+    Browser -- "signed JSON over HTTPS" --> MW
+    H --> DB[(PostgreSQL<br/>ciphertext + metadata)]
+    ASP --> C2[Accredited Service Provider] --> FTA[(FTA)]
+```
+
+```
+backend/          Rust server (axum, sqlx, RustCrypto)
+  src/auth.rs, passkeys.rs            accounts, sessions, device signatures, TOTP, passkeys
+  src/crypto.rs                       key hierarchy and primitives
+  src/company.rs                      company profile, validation, per-request key context
+  src/team.rs                         invitations, revocation, key rotation, recovery, audit
+  src/registry.rs                     extension points: agent/MCP tools, key rotation, ledger postings, routes
+  src/invoices.rs                     drafts, issuing, payments, credit notes and refunds, dashboard
+  src/sales.rs                        quotes, recurring invoices, email with PDF, share links, reminders
+  src/pdf.rs                          bilingual PDF documents
+  src/expenses.rs                     purchases, input VAT, receipt attachments, approvals
+  src/purchasing.rs                   purchase orders and receipts into stock
+  src/inbound.rs                      incoming supplier e-invoices, sealed provider inbox
+  src/documents.rs                    document inbox (photos/PDF → expenses)
+  src/items.rs                        catalogue, stock, moving-average cost
+  src/ledger.rs                       double-entry books, accruals, fixed assets, reports
+  src/bank.rs                         statement import, reconciliation, rules
+  src/payroll.rs                      payroll runs, WPS files, gratuity
+  src/projects.rs                     projects, time tracking, timesheets
+  src/budgets.rs, consolidation.rs    budgets, group consolidation
+  src/filings.rs                      tax calendar, VAT 201 prefill, review workflow, reminders
+  src/corporate_tax.rs                Corporate Tax computation
+  src/ai.rs, agent.rs, voice.rs       AI providers, chat agent, voice
+  src/integrations.rs                 MCP server, OAuth 2.1, API tokens
+  src/payments.rs                     Stripe payment links and automatic payment sync
+  src/pint_ae.rs                      PINT AE / UBL 2.1 generation and compliance check
+  src/asp.rs                          e-invoicing provider connectors
+  src/mail.rs, trash.rs, io.rs        email, 30-day trash, backup and imports
+  migrations/                         PostgreSQL schema
+  tests/                              end-to-end API tests (real database)
+web/              SvelteKit PWA (Svelte 5, TypeScript, no UI framework)
+docs/             API, security model, e-invoicing, tax, module guides, market research
+scripts/          validation tooling
+```
+
+The HTTP API is documented in [docs/API.md](docs/API.md).
+
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full setup. Short version:
+
+```bash
+createdb einv && createdb einv_test
+(cd backend && DATABASE_URL=postgres://localhost/einv COOKIE_SECURE=false cargo run)
+(cd web && npm install && npm run dev)       # http://localhost:5173
+```
+
+Tests:
+
+```bash
+cd backend && DATABASE_URL_TEST=postgres://localhost/einv_test cargo test   # unit + end-to-end
+cd web && npm run check && npm test
+./scripts/validate-pint-ae.sh
+```
+
+The end-to-end test drives the real API with signed requests through the whole lifecycle:
+1. register, create a company, issue, credit and pay;
+2. invite, revoke with key rotation;
+3. a stolen cookie, a copied fingerprint, replay, brute force;
+4. recovery, TOTP.
+
+## Roadmap
+
+- [x] Expenses and input VAT → complete VAT 201 prefill with review workflow; Corporate Tax pack
+- [x] SMTP email: invitations, password reset, deadline reminders, review requests
+- [x] AI assistant (Claude / ChatGPT / Grok / Gemini): receipt reading and pre-filing review
+- [x] Document inbox, 30-day trash, import from Zoho Books / QuickBooks / Xero CSV, backups
+- [x] Online payments (Stripe payment links), chat agent with 90-day history, economy AI models by default
+- [x] Inbound e-invoices (accounts payable) with a sealed provider inbox
+- [x] Quotes, recurring invoices, item catalogue with AI, emailing invoices to customers, payment reminders
+- [x] Double-entry ledger, accruals and prepayments, fixed assets, bank statement import and reconciliation
+- [x] Payroll with WPS files and gratuity; Corporate Tax computation on the accrual or cash basis
+- [x] Passkeys (WebAuthn PRF) and email verification; MCP server, OAuth and API tokens; voice control
+- [x] Purchase orders with receipts into stock; expense approvals
+- [x] Projects, time tracking and timesheets with invoicing of unbilled work and profitability
+- [ ] Native adapters for popular ASPs
+- [ ] Direct EmaraTax filing once the FTA publishes an integrator API
+- [ ] DBSC device-bound sessions; live bank feeds
+- [ ] Shared rate-limit/replay store for multi-instance deployments
+- [ ] Margin scheme, disclosed agent and self-billing PINT AE scenarios
+- [ ] Historical invoice import from other apps; Tally import
+
+## Contributing
+
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[Code of Conduct](CODE_OF_CONDUCT.md). Security reports go through [SECURITY.md](SECURITY.md).
+
+## Third-party components
+
+| Component | Use | Licence |
+| --------- | --- | ------- |
+| [Tesseract.js](https://github.com/naptha/tesseract.js) and [tesseract.js-core](https://github.com/naptha/tesseract.js-core) | On-device OCR (WebAssembly) | Apache-2.0 |
+| [tessdata `eng` model](https://github.com/tesseract-ocr/tessdata) via [@tesseract.js-data/eng](https://www.npmjs.com/package/@tesseract.js-data/eng) | OCR language model | Apache-2.0 (model), MIT (packaging) |
+| [Google Sans Flex](https://github.com/googlefonts/google-sans-flex) via [@fontsource-variable/google-sans-flex](https://fontsource.org/fonts/google-sans-flex) | Interface typeface, self-hosted | SIL OFL 1.1 |
+| [IBM Plex Sans Arabic](https://github.com/google/fonts/tree/main/ofl/ibmplexsansarabic) | Typeface of PDF invoices, embedded in the server | SIL OFL 1.1 |
+| [krilla](https://github.com/LaurenzV/krilla) with [rustybuzz](https://github.com/harfbuzz/rustybuzz) and [unicode-bidi](https://github.com/servo/unicode-bidi) | PDF writing, Arabic shaping and bidirectional text | MIT / Apache-2.0 |
+| [OpenPeppol PINT AE](https://docs.peppol.eu/poac/ae/) artefacts and [OASIS UBL 2.1](https://docs.oasis-open.org/ubl/os-UBL-2.1/) | Validation in CI (downloaded, not redistributed) | OpenPeppol / OASIS terms |
+
+Rust crates and npm packages are listed in `backend/Cargo.lock` and `web/package-lock.json`.
+
+## License
+
+[GNU Affero General Public License v3.0 or later](LICENSE). You may use, modify and self-host it
+freely. If you offer a modified version as a network service, you must publish your changes under
+the same licence.
+
+## Disclaimer
+
+> [!CAUTION]
+> **Fiscenvo is provided "as is", without warranty of any kind.** Everything it produces must be
+> reviewed by a qualified accountant or tax adviser before you rely on it.
+
+- **No warranty.** The software is provided "as is" and "as available", without warranties of any
+  kind, express or implied, including merchantability, fitness for a particular purpose, accuracy and
+  non-infringement. See sections 15 and 16 of the [licence](LICENSE).
+- **No liability.** To the maximum extent permitted by law, the authors and contributors are not liable
+  for any loss or damage arising from its use, including tax assessments, penalties, interest, lost data
+  or lost profits.
+- **An accountant reviews everything.** Invoices, e-invoices, ledger entries, VAT returns, Corporate Tax
+  computations, payroll and WPS files, and anything prepared by the AI assistant must be checked by a
+  qualified accountant or tax adviser before they are issued, filed or paid. You remain responsible for
+  your records and filings.
+- **Not advice.** Fiscenvo is a tool, not tax, accounting or legal advice. Tax rules, rates and
+  deadlines change; the rules built into it reflect the authors' reading of public sources on the dates
+  given in the documentation and may be incomplete or out of date.
+- **Not accredited.** Fiscenvo is not an Accredited Service Provider (ASP) and not FTA-accredited tax
+  accounting software. Confirm your setup with your ASP and your tax adviser.
+- **AI can be wrong.** Receipt reading, categorisation and the assistant's answers are suggestions to
+  review, not decisions.
+- **Third-party services** (ASPs, Stripe, AI providers, banks, GLEIF) are governed by their own terms.
+- **Your keys.** If every owner loses both their password and the recovery key, nobody can recover the
+  encrypted data. Keep the recovery key and backups safe.

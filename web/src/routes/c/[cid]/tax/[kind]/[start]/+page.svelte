@@ -1,0 +1,556 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, dateTime, money, today } from '#lib/format.ts';
+	import { isDate, isDecimal } from '#lib/validators.ts';
+	import CtComputation from '#lib/components/CtComputation.svelte';
+	import {
+		FTA_PREFILLED_BOXES,
+		NON_POSITIVE_ADJUSTMENT_BOXES,
+		type AiSettings,
+		type CtInputs,
+		type Filing,
+		type FilingProvider,
+		type VatBox,
+		type VatBoxId
+	} from '#lib/types.ts';
+	import Field from '#lib/components/Field.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+
+	const cid = $derived(page.params.cid!);
+	const kind = $derived(page.params.kind === 'ct' ? 'ct' : 'vat');
+	const start = $derived(page.params.start!);
+	const base = $derived(`/api/companies/${cid}/filings/${kind}/${start}`);
+
+	let f = $state<Filing | null>(null);
+	let error = $state('');
+	let busy = $state<string | false>(false);
+	let adj = $state<Record<string, string>>({});
+	let adjErrors = $state<Record<string, string>>({});
+	let notes = $state('');
+	let sbr = $state(false);
+	let ctIn = $state<CtInputs>({ basis: 'accrual', cash_basis_approved: false, loss_continuity: true, turnover: '' });
+	let refund = $state(false);
+	let aiEnabled = $state(false);
+	let provider = $state<FilingProvider['provider']>('manual');
+
+	let confirming = $state<string | null>(null);
+	let confirmNote = $state('');
+	let filedOpen = $state(false);
+	let filed = $state({ reference: '', filed_at: today(), paid_at: '' });
+	let filedErrors = $state<Record<string, string>>({});
+
+	function apply(next: Filing) {
+		f = next;
+		const a: Record<string, string> = { ...next.adjustments };
+		for (const b of next.vat?.boxes ?? []) if (b.adjustment !== null) a[b.box] ??= b.adjustment;
+		adj = a;
+		notes = next.notes ?? '';
+		sbr = next.ct?.sbr_elected ?? false;
+		if (next.ct)
+			ctIn = {
+				basis: next.ct.inputs.basis ?? next.ct.basis_requested,
+				cash_basis_approved: !!next.ct.inputs.cash_basis_approved,
+				loss_continuity: next.ct.inputs.loss_continuity ?? true,
+				turnover: next.ct.inputs.turnover ?? ''
+			};
+		refund = next.vat?.refund_requested ?? false;
+	}
+
+	$effect(() => {
+		const path = base;
+		untrack(async () => {
+			f = null;
+			error = '';
+			try {
+				apply(await get<Filing>(path));
+			} catch (e) {
+				error = errorText(e);
+			}
+			// Optional context: hide AI / integrator actions when these can't be read.
+			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.provider !== 'none'), () => {});
+			get<FilingProvider>(`/api/companies/${cid}/filing-provider`).then((s) => (provider = s.provider), () => {});
+		});
+	});
+
+	const editable = $derived(!!f && canWrite() && (f.status === 'open' || f.status === 'in_review'));
+	const allConfirmed = $derived(!!f && f.checklist.every((c) => c.confirmed_by));
+	const steps = ['open', 'in_review', 'approved', 'filed'] as const;
+	const stepIdx = $derived(!f ? 0 : f.status === 'submitted' ? 3 : steps.indexOf(f.status as (typeof steps)[number]));
+	const boxes = $derived(new Map<VatBoxId, VatBox>((f?.vat?.boxes ?? []).map((b) => [b.box, b])));
+	const groups: { title: Parameters<typeof t>[0]; ids: VatBoxId[] }[] = [
+		{ title: 'fw.group_out', ids: ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7', '8'] },
+		{ title: 'fw.group_in', ids: ['9', '10', '11'] },
+		{ title: 'fw.group_net', ids: ['12', '13', '14'] }
+	];
+	const payable = $derived(Number(f?.vat?.payable ?? 0));
+
+	async function act(name: string, fn: () => Promise<Filing | void>, msg?: string) {
+		busy = name;
+		try {
+			const next = await fn();
+			if (next) apply(next);
+			if (msg) toast(msg);
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function validateAdj() {
+		const errs: Record<string, string> = {};
+		for (const [k, v] of Object.entries(adj)) {
+			if (!v?.trim()) continue;
+			if (!isDecimal(v, 2, kind === 'vat')) errs[k] = 'invalid_decimal';
+			else if (NON_POSITIVE_ADJUSTMENT_BOXES.includes(k as VatBoxId) && Number(v) > 0) errs[k] = 'max_zero';
+		}
+		return errs;
+	}
+
+	async function save() {
+		adjErrors = validateAdj();
+		if (Object.keys(adjErrors).length) return toast(t('common.fix_errors'), 'err');
+		const adjustments = Object.fromEntries(Object.entries(adj).map(([k, v]) => [k, v?.trim() || '0']));
+		const body: Record<string, unknown> = { adjustments, notes: notes.trim() || undefined };
+		if (kind === 'ct') {
+			body.sbr_elected = sbr;
+			body.ct = { ...ctIn, turnover: ctIn.turnover?.trim() || null };
+		}
+		if (kind === 'vat' && payable < 0) body.refund_requested = refund;
+		busy = 'save';
+		try {
+			apply(await put<Filing>(base, body));
+			toast(t('common.saved'));
+		} catch (e) {
+			adjErrors = Object.fromEntries(Object.entries(fieldErrors(e)).map(([k, v]) => [k.replace(/^adjustments\./, ''), v]));
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function openConfirm(item: string) {
+		confirming = item;
+		confirmNote = '';
+	}
+
+	async function setConfirmed(item: string, confirmed: boolean, note?: string) {
+		await act('confirm', () => post<Filing>(`${base}/confirm`, { item, confirmed, note: note?.trim() || undefined }));
+		confirming = null;
+	}
+
+	async function approve() {
+		if (!(await ask({ title: t('fw.approve_title'), body: t('fw.approve_body'), confirm: t('fw.approve') }))) return;
+		await act('approve', () => post<Filing>(`${base}/approve`), t('fw.approved_toast'));
+	}
+
+	async function markFiled(e: SubmitEvent) {
+		e.preventDefault();
+		filedErrors = {};
+		if (!filed.reference.trim()) filedErrors.reference = 'required';
+		if (!isDate(filed.filed_at)) filedErrors.filed_at = 'invalid_date';
+		if (filed.paid_at && !isDate(filed.paid_at)) filedErrors.paid_at = 'invalid_date';
+		if (Object.keys(filedErrors).length) return;
+		await act(
+			'filed',
+			() =>
+				post<Filing>(`${base}/mark-filed`, {
+					reference: filed.reference.trim(),
+					filed_at: filed.filed_at,
+					paid_at: filed.paid_at || undefined
+				}),
+			t('fw.filed_toast')
+		);
+		filedOpen = false;
+	}
+
+	async function exportAs(format: 'json' | 'csv') {
+		try {
+			downloadBlob(await getBlob(`${base}/export?format=${format}`), `${kind}-${start}.${format}`);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	// Check references point at expenses or invoices depending on the check.
+	const refHref = (code: string, id: string) =>
+		code.startsWith('expense_') || code === 'blocked_input_claimed' ? `/c/${cid}/expenses?open=${id}` : `/c/${cid}/invoices/${id}`;
+	const sevTone = { info: 'info', warning: 'warn', error: 'danger' } as const;
+	const show = (v: string | null | undefined) => (v === null || v === undefined ? '—' : money(v));
+</script>
+
+<svelte:head><title>{kind === 'vat' ? t('tx.vat_return') : t('tx.ct_return')} · {t('app.name')}</title></svelte:head>
+
+<div class="page">
+	<a class="small back" href="/c/{cid}/tax">← {t('nav.tax')}</a>
+
+	{#if error}
+		<div class="alert danger" role="alert">{error}</div>
+	{:else if !f}
+		<div class="stack">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 140px"></div>{/each}</div>
+	{:else}
+		<div class="stack loose">
+			<div class="page-head">
+				<div class="stack tight">
+					<h1>{kind === 'vat' ? t('tx.vat_return') : t('tx.ct_return')}</h1>
+					<p class="muted">
+						{t('tx.period', { from: date(f.period_start), to: date(f.period_end) })} · {t('tx.due', { date: date(f.due_date) })}
+					</p>
+				</div>
+				<span class="badge {f.status === 'filed' ? 'ok' : 'accent'}">{tc('fstatus', f.status)}</span>
+			</div>
+
+			<ol class="stepper" aria-label={t('common.actions')}>
+				{#each steps as s, i (s)}
+					<li class:done={i < stepIdx || f.status === 'filed'} class:current={i === stepIdx && f.status !== 'filed'}>
+						<span class="dot">{#if i < stepIdx || f.status === 'filed'}<Icon name="check" size={14} />{:else}{i + 1}{/if}</span>
+						<span>{tc('fstatus', i === 3 && f.status === 'submitted' ? 'submitted' : s)}</span>
+					</li>
+				{/each}
+			</ol>
+
+			{#if f.changed_since_approval}<div class="alert warn" role="alert"><Icon name="alert" size={18} /> {t('fw.changed')}</div>{/if}
+			{#if f.approved}<div class="alert">{t('fw.approved_by', { name: f.approved.by, date: dateTime(f.approved.at) })}</div>{/if}
+			{#if f.filing?.filed_at}
+				<div class="alert ok">
+					{t('fw.filed_info', { date: date(f.filing.filed_at), ref: f.filing.reference ?? '—' })}
+					{#if f.filing.paid_at} · {t('fw.paid_info', { date: date(f.filing.paid_at) })}{/if}
+				</div>
+			{/if}
+			{#if f.filing?.message}<div class="alert">{f.filing.message}</div>{/if}
+
+			{#if f.vat}
+				<section class="card stack">
+					<div class="row between">
+						<div class="stack tight">
+							<span class="muted small">{payable < 0 ? t('fw.refundable') : t('fw.payable')}</span>
+							<span class="big">{money(String(Math.abs(payable)))}</span>
+						</div>
+						<span class="small muted">{t('fw.documents', { invoices: f.vat.documents.invoices, credit_notes: f.vat.documents.credit_notes, expenses: f.vat.documents.expenses })}</span>
+					</div>
+					{#if Number(f.vat.reverse_charge_sales) > 0}<p class="small muted">{t('fw.rc_sales', { amount: money(f.vat.reverse_charge_sales) })}</p>{/if}
+					<p class="small muted">{t('fw.disclaimer_vat')}</p>
+				</section>
+
+				<section class="card flush">
+					<div class="table-wrap">
+						<table class="table vat">
+							<thead>
+								<tr>
+									<th>{t('fw.col_box')}</th>
+									<th class="num">{t('fw.col_amount')}</th>
+									<th class="num">{t('fw.col_vat')}</th>
+									<th class="num">{t('fw.col_adjustment')}</th>
+								</tr>
+							</thead>
+							{#each groups as g (g.title)}
+								<tbody>
+									<tr class="group"><th colspan="4">{t(g.title)}</th></tr>
+									{#each g.ids as id (id)}
+										{@const b = boxes.get(id)}
+										<tr class:total={id === '8' || id === '11' || id === '14'}>
+											<td>
+												<span class="boxno">{id}</span>
+												{tc('box', id)}
+												{#if FTA_PREFILLED_BOXES.includes(id)}<span class="hint block">{t('fw.fta_prefilled')}</span>{/if}
+											</td>
+											<td class="num">{show(b?.amount)}</td>
+											<td class="num">{show(b?.vat)}</td>
+											<td class="num">
+												{#if !b || b.adjustment === null}
+													—
+												{:else if editable}
+													<input
+														class="adj"
+														aria-label="{t('fw.col_adjustment')} {id}"
+														inputmode="decimal"
+														dir="ltr"
+														bind:value={adj[id]}
+														aria-invalid={!!adjErrors[id]}
+													/>
+													{#if adjErrors[id]}<span class="err block">{tc('v', adjErrors[id])}</span>{/if}
+												{:else}
+													{money(adj[id] ?? b.adjustment)}
+												{/if}
+											</td>
+										</tr>
+									{/each}
+								</tbody>
+							{/each}
+							{#if payable < 0}
+								<tbody>
+									<tr>
+										<td colspan="3"><span class="boxno">15</span>{t('box.15')}</td>
+										<td class="num">
+											<span class="row yn">
+												<label class="check"><input type="radio" name="refund" value={true} bind:group={refund} disabled={!editable} /><span>{t('common.yes')}</span></label>
+												<label class="check"><input type="radio" name="refund" value={false} bind:group={refund} disabled={!editable} /><span>{t('common.no')}</span></label>
+											</span>
+										</td>
+									</tr>
+								</tbody>
+							{/if}
+						</table>
+					</div>
+				</section>
+			{/if}
+
+			{#if f.ct}
+				<CtComputation {cid} ct={f.ct} {editable} bind:adj {adjErrors} bind:inputs={ctIn} bind:sbr onchange={save} />
+			{/if}
+
+			{#if editable || notes}
+				<section class="card stack">
+					<Field id="fw-notes" label={t('fw.notes')} type="textarea" rows={3} bind:value={notes} readonly={!editable} />
+					{#if editable}<div class="row end"><button class="btn primary" onclick={save} disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('fw.save')}</button></div>{/if}
+				</section>
+			{/if}
+
+			<section class="card stack">
+				<h2>{t('fw.checks')}</h2>
+				{#if f.checks.length}
+					<ul class="list">
+						{#each f.checks as c (c.code)}
+							<li class="stack tight check-row">
+								<span class="row"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
+								{#if c.refs.length && !c.code.startsWith('ct_')}
+									<span class="row refs">
+										{#each c.refs.slice(0, 10) as id, i (id)}<a class="small" href={refHref(c.code, id)}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
+									</span>
+								{/if}
+							</li>
+						{/each}
+					</ul>
+				{:else}
+					<p class="muted">{t('fw.checks_ok')}</p>
+				{/if}
+			</section>
+
+			<section class="card stack">
+				<div class="stack tight">
+					<h2>{t('fw.checklist')}</h2>
+					<p class="small muted">{t('fw.checklist_sub')}</p>
+				</div>
+				<ul class="list">
+					{#each f.checklist as c (c.item)}
+						<li class="row between check-row">
+							<span class="stack tight grow">
+								<span class:strong={!c.confirmed_by}>{#if c.confirmed_by}<span class="ok-mark">✓</span> {/if}{tc('cl', `${kind}.${c.item}`)}</span>
+								{#if c.confirmed_by}<span class="small muted">{t('fw.confirmed_by', { name: c.confirmed_by, date: dateTime(c.confirmed_at) })}</span>{/if}
+								{#if c.note}<span class="small">{c.note}</span>{/if}
+							</span>
+							{#if canWrite() && (f.status === 'open' || f.status === 'in_review')}
+								{#if c.confirmed_by}
+									<button class="btn sm ghost" onclick={() => setConfirmed(c.item, false)} disabled={!!busy}>{t('fw.unconfirm')}</button>
+								{:else}
+									<button class="btn sm" onclick={() => openConfirm(c.item)} disabled={!!busy}><Icon name="check" size={16} />{t('common.confirm')}</button>
+								{/if}
+							{/if}
+						</li>
+					{/each}
+				</ul>
+				{#if canWrite() && (f.status === 'open' || f.status === 'in_review')}
+					<div>
+						<button class="btn" onclick={() => act('review', () => post<Filing>(`${base}/request-review`), t('fw.review_requested'))} disabled={!!busy}>
+							<Icon name="send" size={18} />{t('fw.request_review')}
+						</button>
+					</div>
+				{/if}
+			</section>
+
+			<section class="card stack">
+				<div class="row between">
+					<h2>{t('fw.ai')}</h2>
+					{#if aiEnabled && canWrite()}
+						<button class="btn" onclick={() => act('ai', () => post<Filing>(`${base}/ai-review`))} disabled={!!busy}>
+							{busy === 'ai' ? t('common.loading') : t('fw.ai_run')}
+						</button>
+					{/if}
+				</div>
+				{#if f.ai_review}
+					<p class="small muted">{f.ai_review.provider} · {f.ai_review.model} · {dateTime(f.ai_review.at)}</p>
+					{#if f.ai_review.findings.length}
+						<ul class="list">
+							{#each f.ai_review.findings as x, i (i)}
+								<li class="stack tight check-row">
+									<span class="row"><span class="badge {sevTone[x.severity]}">{tc('sev', x.severity)}</span><span class="strong">{x.title}</span></span>
+									<span class="small">{x.detail}</span>
+								</li>
+							{/each}
+						</ul>
+					{:else}
+						<p class="muted">{t('fw.ai_none')}</p>
+					{/if}
+				{/if}
+				{#if aiEnabled}
+					<p class="small muted">{t('fw.ai_privacy')}</p>
+				{:else}
+					<p class="small muted">{t('fw.ai_setup')} {#if isAdmin()}<a href="/c/{cid}/settings?tab=ai">{t('set.tab_ai')}</a>{/if}</p>
+				{/if}
+			</section>
+
+			<section class="card stack">
+				<div class="row">
+					{#if isAdmin() && (f.status === 'open' || f.status === 'in_review')}
+						<button class="btn primary" onclick={approve} disabled={!!busy || !allConfirmed} aria-describedby="approve-hint">
+							<Icon name="check" size={18} />{t('fw.approve')}
+						</button>
+					{/if}
+					{#if isAdmin() && f.status === 'approved' && provider === 'http'}
+						<button class="btn primary" onclick={() => act('submit', () => post<Filing>(`${base}/submit`), t('fw.submitted_toast'))} disabled={!!busy}>
+							<Icon name="send" size={18} />{t('fw.submit')}
+						</button>
+					{/if}
+					{#if isAdmin() && (f.status === 'approved' || f.status === 'submitted')}
+						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => (filedOpen = true)} disabled={!!busy}>{t('fw.mark_filed')}</button>
+					{/if}
+					{#if isAdmin() && (f.status === 'in_review' || f.status === 'approved' || f.status === 'submitted')}
+						<button class="btn ghost" onclick={() => act('reopen', () => post<Filing>(`${base}/reopen`), t('fw.reopened'))} disabled={!!busy}>{t('fw.reopen')}</button>
+					{/if}
+					<button class="btn ghost" onclick={() => exportAs('json')}><Icon name="download" size={18} />{t('fw.export_json')}</button>
+					<button class="btn ghost" onclick={() => exportAs('csv')}><Icon name="download" size={18} />{t('fw.export_csv')}</button>
+				</div>
+				{#if isAdmin() && (f.status === 'open' || f.status === 'in_review') && !allConfirmed}
+					<p class="hint" id="approve-hint">{t('fw.approve_hint')}</p>
+				{/if}
+				{#if f.status === 'approved' && provider === 'manual'}<p class="small muted">{t('fw.manual_hint')}</p>{/if}
+			</section>
+		</div>
+	{/if}
+</div>
+
+<Modal open={!!confirming} onclose={() => (confirming = null)} title={confirming ? tc('cl', `${kind}.${confirming}`) : ''}>
+	<form
+		class="stack"
+		onsubmit={(e) => {
+			e.preventDefault();
+			if (confirming) setConfirmed(confirming, true, confirmNote);
+		}}
+	>
+		<Field id="confirm-note" label={t('fw.note_optional')} type="textarea" rows={2} bind:value={confirmNote} maxlength={500} />
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (confirming = null)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={!!busy}>{t('common.confirm')}</button>
+		</div>
+	</form>
+</Modal>
+
+<Modal bind:open={filedOpen} title={t('fw.mark_filed')}>
+	<form class="stack" onsubmit={markFiled} novalidate>
+		<Field id="filed-ref" label={t('fw.reference')} bind:value={filed.reference} dir="ltr" error={filedErrors.reference} />
+		<div class="grid c2">
+			<Field id="filed-at" label={t('fw.filed_at')} type="date" bind:value={filed.filed_at} error={filedErrors.filed_at} />
+			<Field id="paid-at" label={t('fw.paid_at')} type="date" bind:value={filed.paid_at} optional error={filedErrors.paid_at} />
+		</div>
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (filedOpen = false)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={!!busy}>{t('fw.mark_filed')}</button>
+		</div>
+	</form>
+</Modal>
+
+<style>
+	.back {
+		display: inline-block;
+		margin-block-end: var(--s2);
+	}
+	.big {
+		font-size: 1.6rem;
+		font-weight: 700;
+		font-variant-numeric: tabular-nums;
+	}
+	.stepper {
+		display: flex;
+		gap: var(--s1);
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		overflow-x: auto;
+	}
+	.stepper li {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex: 1;
+		min-width: max-content;
+		padding: 8px 12px;
+		border-radius: var(--radius);
+		background: var(--surface-2);
+		color: var(--muted);
+		font-weight: 550;
+		font-size: 0.875rem;
+	}
+	.stepper .dot {
+		display: inline-grid;
+		place-items: center;
+		width: 22px;
+		height: 22px;
+		border-radius: 50%;
+		border: 1.5px solid currentColor;
+		font-size: 0.75rem;
+	}
+	.stepper .done {
+		color: var(--ok);
+	}
+	.stepper .current {
+		background: var(--accent-soft);
+		color: var(--accent);
+	}
+	/* Keep labels readable on phones: the table scrolls inside .table-wrap instead of squeezing. */
+	.vat {
+		min-width: 640px;
+	}
+	.vat td:first-child {
+		min-width: 260px;
+	}
+	.vat td,
+	.vat th {
+		vertical-align: top;
+	}
+	.vat .group th {
+		background: var(--surface-2);
+		font-weight: 650;
+		text-transform: none;
+		letter-spacing: 0;
+	}
+	.vat .total td {
+		font-weight: 650;
+	}
+	.boxno {
+		display: inline-block;
+		min-width: 2.4em;
+		font-weight: 650;
+		color: var(--muted);
+		font-variant-numeric: tabular-nums;
+	}
+	.adj {
+		width: 9em;
+		min-height: 36px;
+		text-align: end;
+	}
+	.block {
+		display: block;
+	}
+	.yn {
+		justify-content: flex-end;
+		gap: var(--s2);
+		flex-wrap: nowrap;
+	}
+	.check-row {
+		padding-block: 10px;
+		gap: var(--s1);
+	}
+	.refs {
+		gap: var(--s1) var(--s2);
+	}
+	.ok-mark {
+		color: var(--ok);
+		font-weight: 700;
+	}
+</style>

@@ -1,0 +1,88 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { get } from '#lib/api.ts';
+	import { errorText } from '#lib/state.svelte.ts';
+	import { t } from '#lib/i18n/index.svelte.ts';
+	import type { FilingsOverview } from '#lib/types.ts';
+	import FilingRow from '#lib/components/FilingRow.svelte';
+	import Notices from '#lib/components/Notices.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+
+	const cid = $derived(page.params.cid!);
+	let data = $state<FilingsOverview | null>(null);
+	let error = $state('');
+
+	$effect(() => {
+		const id = cid;
+		untrack(async () => {
+			data = null;
+			error = '';
+			try {
+				data = await get<FilingsOverview>(`/api/companies/${id}/filings`);
+			} catch (e) {
+				error = errorText(e);
+			}
+		});
+	});
+</script>
+
+<svelte:head><title>{t('tx.title')} · {t('app.name')}</title></svelte:head>
+
+<div class="page">
+	<div class="page-head">
+		<div class="stack tight">
+			<h1>{t('tx.title')}</h1>
+			<p class="muted small">{t('tx.sub')}</p>
+		</div>
+		<a class="btn" href="/c/{cid}/reports/vat"><Icon name="chart" size={18} />{t('tx.vat_summary')}</a>
+	</div>
+
+	{#if error}
+		<div class="alert danger" role="alert">{error}</div>
+	{:else if !data}
+		<div class="stack">{#each [1, 2] as i (i)}<div class="skeleton" style="height: 160px"></div>{/each}</div>
+	{:else}
+		<div class="stack loose">
+			<Notices notices={data.notices ?? []} {cid} />
+			{#if !data.configured}
+				<section class="card stack">
+					<div class="row"><Icon name="settings" size={22} /><h2>{t('tx.setup_title')}</h2></div>
+					<p>{t('tx.setup_body')}</p>
+					<div><a class="btn primary" href="/c/{cid}/settings?tab=tax">{t('tx.setup_cta')}</a></div>
+				</section>
+			{:else}
+				{#each [{ title: t('tx.vat_returns'), items: data.vat }, { title: t('tx.ct_returns'), items: data.ct }] as s (s.title)}
+					<section class="card flush">
+						<div class="card-title pad"><h2>{s.title}</h2></div>
+						{#if s.items.length}
+							<ul class="list">
+								{#each s.items as f (f.kind + f.period_start)}<li><FilingRow {cid} {f} /></li>{/each}
+							</ul>
+						{:else}
+							<p class="muted pad-b">{t('tx.none')}</p>
+						{/if}
+					</section>
+				{/each}
+			{/if}
+		</div>
+	{/if}
+</div>
+
+<style>
+	.pad {
+		padding: var(--s2) var(--s2) 0;
+		margin-block-end: var(--s1);
+	}
+	.pad-b {
+		padding: 0 var(--s2) var(--s2);
+	}
+	@media (min-width: 640px) {
+		.pad {
+			padding: var(--s3) var(--s3) 0;
+		}
+		.pad-b {
+			padding: 0 var(--s3) var(--s3);
+		}
+	}
+</style>

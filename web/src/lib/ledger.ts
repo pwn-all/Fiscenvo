@@ -1,0 +1,109 @@
+// Ledger API types (docs/LEDGER.md) and small helpers for the accounting pages.
+import { t } from '#lib/i18n/index.svelte.ts';
+import type { Key } from '#lib/i18n/index.svelte.ts';
+
+export type Basis = 'accrual' | 'cash';
+export type AccountType = 'asset' | 'liability' | 'equity' | 'income' | 'expense';
+export type Account = { code: string; name: string; type: AccountType; custom: boolean; balance?: string };
+export type LedgerSettings = { basis: Basis; accounts: Account[]; cash_basis_limit: number };
+
+export type PostLine = { account: string; debit: string; credit: string };
+export type Posting = { date: string; source: string; source_id: string | null; reference: string; memo: string; lines: PostLine[] };
+
+export type JournalLine = { account: string; debit: string; credit: string };
+export type Journal = {
+	id: string;
+	date: string;
+	reference?: string;
+	memo: string;
+	lines: JournalLine[];
+	reverses?: string;
+	reversed: boolean;
+	created_at: string;
+};
+
+export type TrialBalance = {
+	as_of: string;
+	basis: Basis;
+	rows: { code: string; name: string; type: AccountType; debit: string; credit: string }[];
+	total_debit: string;
+	total_credit: string;
+};
+
+export type PlGroup = 'revenue' | 'other_income' | 'cost_of_sales' | 'operating_expenses' | 'tax';
+export type ProfitAndLoss = {
+	from: string;
+	to: string;
+	basis: Basis;
+	lines: { code: string; name: string; group: PlGroup; amount: string }[];
+	revenue: string;
+	cost_of_sales: string;
+	gross_profit: string;
+	operating_expenses: string;
+	other_income: string;
+	profit_before_tax: string;
+	corporate_tax: string;
+	net_profit: string;
+	income_accrual_basis: string;
+	income_cash_basis: string;
+	disposal_proceeds: string;
+	tax: { by_deductibility: Record<string, string>; private_use: string; connected_persons: string };
+};
+
+export type BsLine = { code: string; name: string; amount: string };
+export type BalanceSheet = {
+	as_of: string;
+	basis: Basis;
+	year_start: string;
+	assets: BsLine[];
+	liabilities: BsLine[];
+	equity: BsLine[];
+	prior_years_earnings: string;
+	current_year_earnings: string;
+	total_assets: string;
+	total_liabilities: string;
+	total_equity: string;
+};
+
+export type GeneralLedger = {
+	account: Account;
+	from: string;
+	to: string;
+	opening: string;
+	closing: string;
+	lines: { date: string; source: string; source_id: string | null; reference: string; memo: string; debit: string; credit: string; balance: string }[];
+};
+
+export type FixedAsset = {
+	id: string;
+	source: 'manual' | 'expense';
+	name: string;
+	acquired: string;
+	cost: string;
+	residual: string;
+	useful_life_months: number;
+	paid_from: string | null;
+	disposed: string | null;
+	proceeds: string;
+	notes?: string | null;
+	accumulated_depreciation: string;
+	net_book_value: string;
+	monthly_depreciation: string;
+	schedule: { date: string; amount: string }[];
+};
+
+/** Account name in the current language: default accounts are translated, custom ones kept. */
+export function accountName(a: { code: string; name: string }): string {
+	const key = `lg.acct.${a.code}` as Key;
+	const s = t(key);
+	return s === key ? a.name : s;
+}
+
+/** RFC 4180 CSV with a BOM so spreadsheet apps open UTF-8 (Arabic) correctly. */
+export function toCsv(rows: (string | number | null | undefined)[][]): Blob {
+	const cell = (v: string | number | null | undefined) => {
+		const s = v == null ? '' : String(v);
+		return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+	};
+	return new Blob(['﻿' + rows.map((r) => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+}

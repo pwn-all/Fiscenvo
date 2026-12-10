@@ -1,0 +1,141 @@
+// Types and helpers for quotes, recurring invoices, customer email and share links.
+import type { CompanyProfile, Invoice, InvoiceInput } from './types.ts';
+
+export type QuoteStatus = 'draft' | 'sent' | 'accepted' | 'declined' | 'expired' | 'converted';
+
+/** A quote has the shape of an invoice (the document view renders both); `due_date` is "valid until". */
+export type Quote = Omit<Invoice, 'kind' | 'status'> & { kind: 'quote'; status: QuoteStatus; invoice_id: string | null };
+
+export type QuoteSummary = {
+	id: string;
+	number: string;
+	status: QuoteStatus;
+	issue_date: string;
+	valid_until?: string;
+	currency: string;
+	customer_name: string;
+	total: string;
+	total_aed: string;
+	invoice_id: string | null;
+};
+
+export type Frequency = 'weekly' | 'monthly' | 'quarterly' | 'yearly';
+export const FREQUENCIES: Frequency[] = ['weekly', 'monthly', 'quarterly', 'yearly'];
+
+export type RecurringIn = {
+	name?: string;
+	template: InvoiceInput;
+	frequency: Frequency;
+	interval: number;
+	start_date: string;
+	end_date?: string;
+	max_runs?: number;
+	due_days?: number;
+	auto_issue: boolean;
+	auto_send: boolean;
+	send_to: string[];
+	message?: string;
+};
+
+export type RecurringSummary = {
+	id: string;
+	name: string;
+	customer_name: string;
+	frequency: Frequency;
+	interval: number;
+	next_run: string | null;
+	paused: boolean;
+	runs: number;
+	currency: string;
+	total: string;
+	auto_issue: boolean;
+	auto_send: boolean;
+	last_error?: string | null;
+	created_at: string;
+};
+
+export type Recurring = RecurringSummary & {
+	template: InvoiceInput;
+	start_date: string;
+	end_date?: string | null;
+	max_runs?: number | null;
+	due_days?: number | null;
+	send_to: string[];
+	message?: string | null;
+	upcoming: string[];
+	history: { run_date: string; invoice_id: string | null; number: string | null; status: string | null; created_at: string }[];
+};
+
+export type Share = { id: string; url: string; expires_at: string; views: number; last_viewed_at?: string | null; created_at: string };
+
+export type EmailLog = {
+	to: string[];
+	cc: string[];
+	subject: string;
+	origin: 'manual' | 'recurring' | 'reminder';
+	ok: boolean;
+	error?: string | null;
+	by?: string | null;
+	attachments: string[];
+	at: string;
+	stage?: string | null;
+};
+
+export type SalesCard = {
+	share: Share | null;
+	emails: EmailLog[];
+	origin: { quote?: { id: string; number: string }; recurring?: { id: string; name: string; run_date: string } } | null;
+	email_enabled: boolean;
+};
+
+export type SalesSettings = { reminders: { enabled: boolean; offsets: number[]; message?: string | null }; email_enabled: boolean };
+
+/** What a share link decrypts to. */
+export type Snapshot = {
+	v: number;
+	kind: 'invoice' | 'quote';
+	doc: Invoice;
+	seller: CompanyProfile;
+	logo: string | null;
+	pay_url: string | null;
+	created_at: string;
+};
+
+export class ShareError extends Error {
+	constructor(public code: 'gone' | 'bad') {
+		super(code);
+	}
+}
+
+function b64uDecode(s: string): Uint8Array<ArrayBuffer> {
+	const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4));
+	return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+/** Fetches a share link's ciphertext and decrypts it with the key from the URL fragment (AES-256-GCM). */
+export async function openShare(id: string, key: string): Promise<Snapshot> {
+	const res = await fetch(`/api/share/${encodeURIComponent(id)}`, { credentials: 'omit' });
+	if (res.status === 404 || res.status === 410) throw new ShareError('gone');
+	if (!res.ok) throw new Error(`HTTP ${res.status}`);
+	const body = (await res.json()) as { nonce: string; data: string };
+	try {
+		const raw = b64uDecode(key);
+		if (raw.length !== 32) throw new Error('key length');
+		const k = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+		const plain = await crypto.subtle.decrypt(
+			{ name: 'AES-GCM', iv: b64uDecode(body.nonce), additionalData: new TextEncoder().encode(`share:${id}`) },
+			k,
+			b64uDecode(body.data)
+		);
+		return JSON.parse(new TextDecoder().decode(plain)) as Snapshot;
+	} catch {
+		throw new ShareError('bad');
+	}
+}
+
+/** "a@x.ae, b@y.ae; c@z.ae" → list. */
+export const splitEmails = (s: string) =>
+	s
+		.split(/[,;\s]+/)
+		.map((x) => x.trim())
+		.filter(Boolean);

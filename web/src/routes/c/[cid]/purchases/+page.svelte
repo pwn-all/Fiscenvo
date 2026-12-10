@@ -1,0 +1,368 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, dateTime, money } from '#lib/format.ts';
+	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
+	import type { InboundDetail, InboundSummary } from '#lib/inbound.ts';
+	import Field from '#lib/components/Field.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+
+	const cid = $derived(page.params.cid!);
+	const base = $derived(`/api/companies/${cid}`);
+	let items = $state<InboundSummary[] | null>(null);
+	let error = $state('');
+	let busy = $state('');
+	let picker = $state<HTMLInputElement>();
+
+	async function load() {
+		try {
+			items = await get<InboundSummary[]>(`${base}/inbound`);
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+
+	$effect(() => {
+		cid;
+		untrack(() => {
+			items = null;
+			load();
+			if (isAdmin()) loadInbox();
+		});
+	});
+
+	async function upload(e: Event) {
+		const files = Array.from((e.currentTarget as HTMLInputElement).files ?? []);
+		(e.currentTarget as HTMLInputElement).value = '';
+		busy = 'upload';
+		try {
+			let last: InboundDetail | null = null;
+			for (const f of files) last = await post<InboundDetail>(`${base}/inbound`, { xml: await f.text(), filename: f.name });
+			await load();
+			toast(t('inb.uploaded'));
+			if (files.length === 1 && last) show(last);
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
+	// --- Detail and conversion ----------------------------------------------------------------------
+	let detail = $state<InboundDetail | null>(null);
+	let open = $state(false);
+	let conv = $state({ category: 'other', treatment: 'standard', exchange_rate: '', allow_duplicate: false, bill_po: true });
+
+	function show(d: InboundDetail) {
+		detail = d;
+		conv = {
+			category: d.suggestion?.category ?? 'other',
+			treatment: d.suggestion?.treatment ?? 'standard',
+			exchange_rate: d.parsed?.exchange_rate ?? '',
+			allow_duplicate: false,
+			bill_po: true
+		};
+		open = true;
+	}
+
+	async function openItem(id: string) {
+		try {
+			show(await get<InboundDetail>(`${base}/inbound/${id}`));
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	async function convert() {
+		if (!detail) return;
+		busy = 'convert';
+		try {
+			const body: Record<string, unknown> = { category: conv.category, treatment: conv.treatment, allow_duplicate: conv.allow_duplicate };
+			if (detail.parsed && detail.parsed.currency !== 'AED' && conv.exchange_rate) body.exchange_rate = conv.exchange_rate;
+			if (detail.purchase_order && conv.bill_po) body.purchase_order_id = detail.purchase_order.id;
+			const r = await post<{ inbound: InboundDetail; expense: { id: string } }>(`${base}/inbound/${detail.id}/convert`, body);
+			detail = { ...detail, ...r.inbound, parsed: detail.parsed, suggestion: detail.suggestion };
+			toast(t('inb.converted_toast'));
+			await load();
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function dismiss() {
+		if (!detail) return;
+		try {
+			await post(`${base}/inbound/${detail.id}/dismiss`);
+			open = false;
+			toast(t('inb.dismissed'));
+			await load();
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	async function downloadXml() {
+		if (!detail) return;
+		try {
+			downloadBlob(await getBlob(`${base}/inbound/${detail.id}/xml`), `${detail.number ?? detail.id}.xml`);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	// --- Inbox ---------------------------------------------------------------------------------------
+	let inbox = $state<{ enabled: boolean; created_at?: string } | null>(null);
+	let inboxUrl = $state('');
+
+	async function loadInbox() {
+		try {
+			inbox = await get(`${base}/inbox`);
+		} catch {
+			inbox = null;
+		}
+	}
+
+	async function createInbox() {
+		if (inbox?.enabled && !(await ask({ title: t('inb.inbox_replace_title'), body: t('inb.inbox_replace_body'), confirm: t('inb.inbox_replace') }))) return;
+		try {
+			inboxUrl = (await post<{ url: string }>(`${base}/inbox`)).url;
+			await loadInbox();
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	async function disableInbox() {
+		if (!(await ask({ title: t('inb.inbox_disable_title'), body: t('inb.inbox_disable_body'), confirm: t('inb.inbox_disable'), danger: true }))) return;
+		try {
+			await del(`${base}/inbox`);
+			inboxUrl = '';
+			await Promise.all([loadInbox(), load()]);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	async function copy() {
+		await navigator.clipboard.writeText(inboxUrl);
+		toast(t('inb.copied'));
+	}
+
+	const tone = { ready: 'info', invalid: 'danger', converted: 'ok', dismissed: '' } as const;
+	const dupText = (d: InboundSummary) => (d.duplicate_of?.kind === 'expense' ? t('inb.duplicate_expense') : t('inb.duplicate_inbound'));
+</script>
+
+<svelte:head><title>{t('inb.title')} · {t('app.name')}</title></svelte:head>
+
+<div class="page">
+	<div class="page-head">
+		<div class="stack tight">
+			<h1>{t('inb.title')}</h1>
+			<p class="muted small">{t('inb.intro')}</p>
+		</div>
+		{#if canWrite()}
+			<input bind:this={picker} type="file" accept=".xml,application/xml,text/xml" multiple hidden onchange={upload} />
+			<button class="btn primary" onclick={() => picker?.click()} disabled={!!busy}><Icon name="upload" size={18} />{t('inb.upload')}</button>
+		{/if}
+	</div>
+
+	<div class="stack loose">
+		<section class="card flush" aria-live="polite">
+			{#if error}
+				<div class="alert danger" role="alert">{error}</div>
+			{:else if !items}
+				<div class="stack pad">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 52px"></div>{/each}</div>
+			{:else if !items.length}
+				<div class="empty"><h3>{t('inb.empty')}</h3><p>{t('inb.empty_sub')}</p></div>
+			{:else}
+				<ul class="list">
+					{#each items as d (d.id)}
+						<li>
+							<button type="button" class="list-item item" onclick={() => openItem(d.id)}>
+								<span class="doc" aria-hidden="true"><Icon name="file" /></span>
+								<span class="grow stack tight">
+									<span class="strong">{d.supplier_name ?? d.filename ?? t('inbst.invalid')}</span>
+									<span class="small muted">
+										{#if d.number}<span class="mono">{d.number}</span>{' · '}{/if}{d.issue_date ? date(d.issue_date) : dateTime(d.received_at)}{' · '}{d.source === 'inbox' ? t('inb.source_inbox') : t('inb.source_upload')}
+									</span>
+									<span class="row tight-row">
+										<span class="badge {tone[d.status]}">{tc('inbst', d.status)}</span>
+										{#if d.kind === 'credit_note'}<span class="badge">{t('inb.credit_note')}</span>{/if}
+										{#if d.duplicate_of && d.status === 'ready'}<span class="badge warn">{t('inb.duplicate')}</span>{/if}
+										{#if d.checks?.length}<span class="badge danger">{t('inb.checks_issues', { n: d.checks.length })}</span>{/if}
+									</span>
+								</span>
+								{#if d.total}<span class="strong num">{money(d.total, d.currency ?? 'AED')}</span>{/if}
+								<Icon name="chevron" size={18} />
+							</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</section>
+
+		{#if isAdmin() && inbox}
+			<section class="card stack">
+				<h2>{t('inb.inbox_title')}</h2>
+				<p class="small muted">{t('inb.inbox_intro')}</p>
+				<p class="small">{inbox.enabled ? t('inb.inbox_on', { date: dateTime(inbox.created_at) }) : t('inb.inbox_off')}</p>
+				{#if inboxUrl}
+					<div class="stack tight">
+						<div class="row">
+							<input class="mono grow url" readonly value={inboxUrl} dir="ltr" aria-label={t('inb.inbox_title')} onfocus={(e) => e.currentTarget.select()} />
+							<button class="btn" onclick={copy}><Icon name="copy" size={18} />{t('inb.copy')}</button>
+						</div>
+						<p class="small muted">{t('inb.inbox_url_once')}</p>
+					</div>
+				{/if}
+				<div class="row">
+					<button class="btn {inbox.enabled ? '' : 'primary'}" onclick={createInbox}>{inbox.enabled ? t('inb.inbox_replace') : t('inb.inbox_create')}</button>
+					{#if inbox.enabled}<button class="btn ghost danger" onclick={disableInbox}>{t('inb.inbox_disable')}</button>{/if}
+				</div>
+			</section>
+		{/if}
+	</div>
+</div>
+
+<Modal bind:open title={detail?.number ? `${detail.supplier_name} · ${detail.number}` : t('inb.title')} wide>
+	{#if detail}
+		{@const p = detail.parsed}
+		<div class="stack">
+			<div class="row">
+				<span class="badge {tone[detail.status]}">{tc('inbst', detail.status)}</span>
+				{#if p}
+					{#if p.checks.length}<span class="badge danger">{t('inb.checks_issues', { n: p.checks.length })}</span>{:else}<span class="badge ok">{t('inb.checks_ok')}</span>{/if}
+				{/if}
+			</div>
+			{#if detail.error}<div class="alert danger" role="alert">{detail.error}</div>{/if}
+			{#if detail.duplicate_of && detail.status === 'ready'}<div class="alert warn" role="status">{dupText(detail)}</div>{/if}
+			{#if p}
+				{#if p.checks.length}
+					<ul class="alert danger checks">{#each p.checks as c (c)}<li>{tc('inbchk', c)}</li>{/each}</ul>
+				{/if}
+				<div class="grid c2 facts">
+					<div><span class="label">{t('inb.supplier')}</span><p class="strong">{p.supplier.name}</p>{#if p.supplier.trn}<p class="small mono">TRN {p.supplier.trn}</p>{/if}</div>
+					<div><span class="label">{t('inb.buyer')}</span><p>{p.buyer.name}</p>{#if p.buyer.trn}<p class="small mono">TRN {p.buyer.trn}</p>{/if}</div>
+					<div><span class="label">{t('inb.issue_date')}</span><p>{date(p.issue_date)}</p></div>
+					{#if p.due_date}<div><span class="label">{t('inb.due_date')}</span><p>{date(p.due_date)}</p></div>{/if}
+				</div>
+				<div class="table-wrap">
+					<table class="table">
+						<thead><tr><th>{t('inb.description')}</th><th class="num">{t('inb.qty')}</th><th class="num">{t('inb.price')}</th><th class="num">{t('inb.vat')}</th><th class="num">{t('inb.net')}</th></tr></thead>
+						<tbody>
+							{#each p.lines as l, i (i)}
+								<tr>
+									<td>{l.description}</td>
+									<td class="num">{l.quantity}{#if l.unit_code}&nbsp;<span class="muted small">{tc('unit', l.unit_code)}</span>{/if}</td>
+									<td class="num">{l.unit_price ? money(l.unit_price, p.currency) : '—'}</td>
+									<td class="num">{l.tax_category ?? ''} {l.tax_percent ? `${l.tax_percent}%` : ''}</td>
+									<td class="num">{money(l.net, p.currency)}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+				<dl class="totals">
+					<dt>{t('inb.total_excl')}</dt><dd class="num">{money(p.tax_exclusive, p.currency)}</dd>
+					<dt>{t('inb.vat')}</dt><dd class="num">{money(p.tax, p.currency)}</dd>
+					{#if p.tax_aed && p.currency !== 'AED'}<dt>{t('inb.vat_aed')}</dt><dd class="num">{money(p.tax_aed)}</dd>{/if}
+					<dt>{t('inb.total_incl')}</dt><dd class="num">{money(p.tax_inclusive, p.currency)}</dd>
+					<dt class="strong">{t('inb.payable')}</dt><dd class="num strong">{money(p.payable, p.currency)}</dd>
+				</dl>
+
+				{#if detail.status === 'ready' && canWrite()}
+					{#if p.kind === 'credit_note'}<p class="alert">{t('inb.credit_note_hint')}</p>{/if}
+					<section class="stack convert">
+							<span class="section-title">{t('inb.convert_title')}</span>
+							<div class="grid c2">
+								<Field id="inb-cat" label={t('exp.category')} bind:value={conv.category} options={EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) }))} />
+								<Field id="inb-treat" label={t('exp.treatment')} bind:value={conv.treatment} options={EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) }))} />
+								{#if p.currency !== 'AED'}<Field id="inb-fx" label={t('inb.exchange_rate')} bind:value={conv.exchange_rate} inputmode="decimal" dir="ltr" />{/if}
+							</div>
+							{#if detail.duplicate_of}
+								<label class="check"><input type="checkbox" bind:checked={conv.allow_duplicate} /><span>{t('inb.allow_duplicate')}</span></label>
+							{/if}
+							{#if detail.purchase_order}
+								<label class="check">
+									<input type="checkbox" bind:checked={conv.bill_po} />
+									<span>{t('po.match', { number: detail.purchase_order.number })} · <a href="/c/{cid}/purchase-orders/{detail.purchase_order.id}">{money(detail.purchase_order.total, p.currency)}</a></span>
+								</label>
+								<p class="small muted">{t('po.match_hint')}</p>
+							{/if}
+						</section>
+				{/if}
+			{/if}
+			<div class="row between">
+				<span class="row">
+					{#if detail.status !== 'invalid' || detail.error}<button class="btn ghost" onclick={downloadXml}><Icon name="download" size={18} />{t('inb.download')}</button>{/if}
+					{#if (detail.status === 'ready' || detail.status === 'invalid') && canWrite()}<button class="btn ghost" onclick={dismiss}>{t('inb.dismiss')}</button>{/if}
+				</span>
+				{#if detail.status === 'converted' && detail.expense_id}
+					<a class="btn primary" href="/c/{cid}/expenses?open={detail.expense_id}">{t('inb.open_expense')}</a>
+				{:else if detail.status === 'ready' && p && canWrite()}
+					<button class="btn primary" onclick={convert} disabled={!!busy || (!!detail.duplicate_of && !conv.allow_duplicate)}><Icon name="receipt" size={18} />{t('inb.convert')}</button>
+				{/if}
+			</div>
+		</div>
+	{/if}
+</Modal>
+
+<style>
+	.pad {
+		padding: var(--s2);
+	}
+	.item {
+		width: 100%;
+		border: 0;
+		background: none;
+		font: inherit;
+		color: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.doc {
+		display: grid;
+		place-items: center;
+		width: 44px;
+		height: 44px;
+		flex: none;
+		border-radius: 14px;
+		background: var(--surface-2);
+		color: var(--muted);
+	}
+	.tight-row {
+		gap: 6px;
+	}
+	.facts p {
+		margin-block-start: 4px;
+	}
+	.checks {
+		margin: 0;
+		padding-inline-start: 32px;
+	}
+	.totals {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		gap: 6px 24px;
+		margin: 0;
+		margin-inline-start: auto;
+		min-width: min(320px, 100%);
+	}
+	.totals dd {
+		margin: 0;
+	}
+	.url {
+		min-width: 0;
+		font-size: 0.85rem;
+	}
+	.convert {
+		padding-block-start: var(--s1);
+	}
+</style>

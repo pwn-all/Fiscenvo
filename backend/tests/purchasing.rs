@@ -1,0 +1,283 @@
+//! Purchasing end to end: a purchase order emailed to the supplier, partly received into stock and
+//! billed; expense approvals keeping pending and rejected expenses out of the VAT return until an
+//! admin approves them. `DATABASE_URL_TEST=postgres://… cargo test --test purchasing`.
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, fake_smtp, test_config, verify_email, wait_mail};
+use fiscenvo::{AppState, app};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+fn num(v: &Value) -> Decimal {
+    v.as_str().map(|s| s.parse().unwrap()).unwrap_or_default()
+}
+
+fn amount(lines: &Value, code: &str) -> Decimal {
+    lines.as_array().unwrap().iter().find(|l| l["code"] == code).map(|l| num(&l["amount"])).unwrap_or_default()
+}
+
+fn box9(filing: &Value) -> Value {
+    filing["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "9").unwrap()["vat"].clone()
+}
+
+fn has_check(filing: &Value, code: &str) -> bool {
+    filing["checks"].as_array().unwrap().iter().any(|c| c["code"] == code)
+}
+
+#[tokio::test]
+async fn purchase_orders_and_approvals() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let ceo_email = format!("ceo-{run}@falcon.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &ceo_email, pw).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    let laptop = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Laptop 14", "item_type": "G", "unit_code": "H87", "price": "4500",
+                          "hs_code": "847130", "cost": "1900", "track_stock": true })),
+        )
+        .await;
+    let laptop_id = laptop["id"].as_str().unwrap().to_string();
+
+    // --- Purchase order: draft, validation, email -------------------------------------------------
+    let pos = format!("{base}/purchase-orders");
+    let supplier_email = format!("sales-{run}@gulfoffice.ae");
+    let mut order = json!({
+        "supplier": { "name": "Gulf Office Supplies", "trn": "100222333444003", "email": supplier_email },
+        "issue_date": "2026-05-01", "expected_date": "2026-05-10", "currency": "AED",
+        "lines": [
+            { "item_id": laptop_id, "description": "Laptop 14", "quantity": "10", "unit_code": "H87", "unit_price": "2000", "tax_category": "S" },
+            { "description": "Installation", "quantity": "1", "unit_code": "C62", "unit_price": "500", "tax_category": "X" }
+        ],
+        "notes": "Deliver to the Dubai warehouse"
+    });
+    let (status, err) = ceo.call("POST", &pos, Some(order.clone())).await;
+    assert_eq!(
+        (status, err["fields"]["lines.1.tax_category"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    order["lines"][1]["tax_category"] = json!("S");
+    let po = ceo.ok("POST", &pos, Some(order.clone())).await;
+    let po_id = po["id"].as_str().unwrap().to_string();
+    let po_url = format!("{pos}/{po_id}");
+    assert_eq!((po["number"].as_str(), po["status"].as_str()), (Some("PO-00001"), Some("draft")));
+    assert_eq!((po["totals"]["net"].as_str(), po["totals"]["total"].as_str()), (Some("20500.00"), Some("21525.00")));
+    assert_eq!(
+        ceo.call("POST", &format!("{po_url}/receive"), Some(json!({}))).await.0,
+        StatusCode::CONFLICT,
+        "send first"
+    );
+    let suppliers = ceo.ok("GET", &format!("{pos}/suppliers"), None).await;
+    assert_eq!(suppliers[0]["email"], supplier_email.as_str());
+
+    let sent = ceo.ok("POST", &format!("{po_url}/email"), Some(json!({ "message": "Please confirm" }))).await;
+    assert_eq!((sent["status"].as_str(), sent["sent_to"][0].as_str()), (Some("sent"), Some(supplier_email.as_str())));
+    let mail = wait_mail(&inbox, "Purchase order PO-00001 from Falcon Trading LLC").await;
+    assert!(mail.contains("Total: AED 21,525.00") && mail.contains("Deliver to the Dubai warehouse"), "{mail}");
+    let raw = inbox.lock().unwrap().iter().rev().find(|m| m.contains(&supplier_email)).cloned().unwrap();
+    assert!(raw.contains("filename=\"PO-00001.pdf\"") && raw.contains("application/pdf"), "the order goes as a PDF");
+    let res =
+        tower::ServiceExt::oneshot(app.clone(), ceo.request("GET", &format!("{po_url}/pdf"), "", true)).await.unwrap();
+    assert_eq!((res.status(), res.headers()["content-type"].to_str().unwrap()), (StatusCode::OK, "application/pdf"));
+    assert_eq!(ceo.call("PUT", &po_url, Some(order)).await.0, StatusCode::CONFLICT, "only drafts are editable");
+
+    // --- Partial receipt: stock arrives, owed to the supplier ----------------------------------------
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{po_url}/receive"),
+            Some(json!({ "date": "2026-05-05", "lines": [{ "line": 0, "quantity": "11" }] })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["lines.0.quantity"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let got = ceo
+        .ok(
+            "POST",
+            &format!("{po_url}/receive"),
+            Some(json!({ "date": "2026-05-05", "lines": [{ "line": 0, "quantity": "4" }] })),
+        )
+        .await;
+    assert_eq!((got["status"].as_str(), got["lines"][0]["received"].as_str()), (Some("partially_received"), Some("4")));
+    let item = ceo.ok("GET", &format!("{base}/items/{laptop_id}"), None).await;
+    assert_eq!((item["stock"]["on_hand"].as_str(), item["stock"]["average"].as_str()), (Some("4"), Some("2000")));
+    let l = format!("{base}/ledger/reports");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-05-06"), None).await;
+    assert_eq!(
+        (amount(&bs["assets"], "1200"), amount(&bs["liabilities"], "2000")),
+        (Decimal::from(8000), Decimal::from(8000))
+    );
+    assert_eq!(ceo.call("POST", &format!("{po_url}/cancel"), None).await.0, StatusCode::CONFLICT, "goods arrived");
+
+    // --- Bill: the purchase covers what arrived; the receipt now sits on it -------------------------
+    let billed = ceo
+        .ok("POST", &format!("{po_url}/bill"), Some(json!({ "date": "2026-05-20", "document_number": "INV-77" })))
+        .await;
+    let expense = &billed["expense"];
+    assert_eq!(
+        (expense["net_amount"].as_str(), expense["vat_amount"].as_str(), expense["category"].as_str()),
+        (Some("8000.00"), Some("400.00"), Some("cost_of_sales"))
+    );
+    assert_eq!((expense["document_number"].as_str(), expense["approval"].as_str()), (Some("INV-77"), None));
+    assert_eq!(billed["purchase_order"]["status"], "billed");
+    assert_eq!(billed["purchase_order"]["expense_id"], expense["id"]);
+    assert_eq!(ceo.call("POST", &format!("{po_url}/bill"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-05-31"), None).await;
+    assert_eq!(
+        (amount(&bs["assets"], "1200"), amount(&bs["liabilities"], "2000")),
+        (Decimal::from(8000), Decimal::ZERO),
+        "stock stays, nothing is owed twice"
+    );
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-05-01&to=2026-05-31"), None).await;
+    assert_eq!(num(&pl["net_profit"]), Decimal::ZERO, "goods in stock are not a cost yet: {pl}");
+    let vat = format!("{base}/filings/vat/2026-04-01");
+    assert_eq!(box9(&ceo.ok("GET", &vat, None).await), "400.00");
+
+    // --- Expense approvals ----------------------------------------------------------------------------
+    let acc_email = format!("acc-{run}@falcon.ae");
+    let invite =
+        ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": acc_email, "role": "accountant" }))).await;
+    let mut acc = Browser::new(&app);
+    acc.register("Omar", &acc_email, pw).await;
+    verify_email(&mut acc, &inbox, &acc_email).await;
+    acc.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+
+    let settings = format!("{base}/expense-approvals/settings");
+    let rules = json!({ "enabled": true, "threshold_aed": "10000" });
+    assert_eq!(acc.call("PUT", &settings, Some(rules.clone())).await.0, StatusCode::FORBIDDEN);
+    ceo.ok("PUT", &settings, Some(rules)).await;
+
+    let expense = |net: &str, vat: &str, supplier: &str| {
+        json!({ "date": "2026-05-12", "supplier_name": supplier, "supplier_trn": "100111222333003", "description": "Office chairs",
+                "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard",
+                "recoverable_percent": "100" })
+    };
+    let chairs = acc.ok("POST", &format!("{base}/expenses"), Some(expense("1000", "50", "Chair World"))).await;
+    let chairs_id = chairs["id"].as_str().unwrap().to_string();
+    assert_eq!(chairs["approval"], "pending");
+    let mail = wait_mail(&inbox, "submitted an expense for approval: Chair World").await;
+    assert!(mail.contains(&format!("/c/{cid}/approvals")));
+    let f = ceo.ok("GET", &vat, None).await;
+    assert_eq!(box9(&f), "400.00", "pending expenses are not claimed");
+    assert!(has_check(&f, "expense_pending_approval"));
+    assert_eq!(ceo.ok("GET", &format!("{base}/expense-approvals/count"), None).await["pending"], 1);
+    assert_eq!(acc.ok("GET", &format!("{base}/expense-approvals/count"), None).await["pending"], 0);
+    let listed = acc.ok("GET", &format!("{base}/expenses"), None).await;
+    assert!(listed.as_array().unwrap().iter().any(|e| e["id"] == chairs_id.as_str()), "the submitter sees it");
+
+    assert_eq!(
+        acc.call("POST", &format!("{base}/expenses/{chairs_id}/approve"), Some(json!({}))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let ok = ceo.ok("POST", &format!("{base}/expenses/{chairs_id}/approve"), Some(json!({ "comment": "Fine" }))).await;
+    assert_eq!((ok["approval"].as_str(), ok["decision"]["status"].as_str()), (None, Some("approved")));
+    wait_mail(&inbox, "approved your expense Chair World").await;
+    let f = ceo.ok("GET", &vat, None).await;
+    assert_eq!(box9(&f), "450.00");
+    assert!(!has_check(&f, "expense_pending_approval"));
+    assert_eq!(
+        ceo.call("POST", &format!("{base}/expenses/{chairs_id}/approve"), Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
+
+    // Rejection needs a reason; editing the rejected expense submits it again.
+    let desk = acc.ok("POST", &format!("{base}/expenses"), Some(expense("2000", "100", "Desk Co"))).await;
+    let desk_id = desk["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo.call("POST", &format!("{base}/expenses/{desk_id}/reject"), Some(json!({}))).await;
+    assert_eq!((status, err["fields"]["comment"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let rejected =
+        ceo.ok("POST", &format!("{base}/expenses/{desk_id}/reject"), Some(json!({ "comment": "No receipt" }))).await;
+    assert_eq!(rejected["approval"], "rejected");
+    let mail = wait_mail(&inbox, "rejected your expense Desk Co").await;
+    assert!(mail.contains("No receipt"));
+    assert_eq!(box9(&ceo.ok("GET", &vat, None).await), "450.00", "rejected expenses stay out");
+    let queue = acc.ok("GET", &format!("{base}/expense-approvals"), None).await;
+    assert_eq!(queue["rejected"][0]["decision"]["comment"], "No receipt");
+    assert_eq!(queue["rejected"][0]["submitted_by_name"], "Omar");
+    assert_eq!(acc.ok("GET", &format!("{base}/expense-approvals/count"), None).await["rejected"], 1);
+    let again = acc.ok("PUT", &format!("{base}/expenses/{desk_id}"), Some(expense("1900", "95", "Desk Co"))).await;
+    assert_eq!(again["approval"], "pending", "resubmitted");
+
+    // Admins below the threshold and the owner book directly; nobody but the owner approves their own.
+    let own = ceo.ok("POST", &format!("{base}/expenses"), Some(expense("50000", "2500", "Big Supplier"))).await;
+    assert_eq!(own["approval"], Value::Null, "the owner's expenses are booked");
+    let queue = ceo.ok("GET", &format!("{base}/expense-approvals"), None).await;
+    assert_eq!(
+        (queue["pending"].as_array().unwrap().len(), queue["pending"][0]["can_decide"].as_bool()),
+        (1, Some(true))
+    );
+
+    // --- A supplier e-invoice bills the matching open order ------------------------------------------
+    let supplier_profile = json!({
+        "legal_name": "Gulf Office Supplies LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100222333444003",
+        "address": { "street": "Al Quoz", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let sup = ceo.ok("POST", "/api/companies", Some(json!({ "profile": supplier_profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sup = format!("/api/companies/{sup}");
+    let us = ceo
+        .ok("POST", &format!("{sup}/customers"), Some(json!({ "kind": "business", "name": "Falcon", "legal_name": "Falcon Trading LLC",
+             "trn": "100123456700003", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } })))
+        .await;
+    let inv = ceo
+        .ok("POST", &format!("{sup}/invoices"), Some(json!({ "kind": "invoice", "customer_id": us["id"], "issue_date": "2026-05-25",
+             "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+             "lines": [{ "description": "Toner", "item_type": "G", "hs_code": "844399", "quantity": "12", "unit_code": "H87",
+                         "unit_price": "100", "tax_category": "S" }] })))
+        .await;
+    let inv_id = inv["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{sup}/invoices/{inv_id}/issue"), None).await;
+    let xml = ceo.ok("GET", &format!("{sup}/invoices/{inv_id}/xml"), None).await.as_str().unwrap().to_string();
+    let toner = ceo
+        .ok("POST", &pos, Some(json!({ "supplier": { "name": "Gulf Office Supplies", "trn": "100222333444003" }, "issue_date": "2026-05-20",
+             "currency": "AED", "lines": [{ "description": "Toner", "quantity": "12", "unit_code": "H87", "unit_price": "100", "tax_category": "S" }] })))
+        .await;
+    let toner_id = toner["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{pos}/{toner_id}/mark-sent"), None).await;
+    let uploaded = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
+    let inbound_id = uploaded["id"].as_str().unwrap();
+    let detail = ceo.ok("GET", &format!("{base}/inbound/{inbound_id}"), None).await;
+    assert_eq!(detail["purchase_order"]["id"], toner_id.as_str(), "{detail}");
+    let converted = ceo
+        .ok("POST", &format!("{base}/inbound/{inbound_id}/convert"), Some(json!({ "purchase_order_id": toner_id })))
+        .await;
+    let billed = ceo.ok("GET", &format!("{pos}/{toner_id}"), None).await;
+    assert_eq!((billed["status"].as_str(), &billed["expense_id"]), (Some("billed"), &converted["expense"]["id"]));
+}

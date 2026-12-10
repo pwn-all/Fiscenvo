@@ -1,0 +1,150 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
+	import { downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
+	import { app, canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { money } from '#lib/format.ts';
+	import type { Invoice } from '#lib/types.ts';
+	import type { Quote } from '#lib/sales.ts';
+	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
+	import SendShare from '#lib/components/SendShare.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+
+	const cid = $derived(page.params.cid!);
+	const id = $derived(page.params.id!);
+	const base = $derived(`/api/companies/${cid}/quotes/${id}`);
+	let quote = $state<Quote | null>(null);
+	let error = $state('');
+	let busy = $state<string | null>(null);
+	let logo = $state<string | null>(null);
+
+	async function load() {
+		try {
+			quote = await get<Quote>(base);
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+
+	$effect(() => {
+		base;
+		const company = cid;
+		untrack(async () => {
+			quote = null;
+			error = '';
+			await load();
+			if (app.me?.companies.find((c) => c.id === company)?.has_logo) logo = await logoUrl(company);
+		});
+	});
+
+	async function setStatus(status: 'sent' | 'accepted' | 'declined') {
+		busy = status;
+		try {
+			quote = await post<Quote>(`${base}/status`, { status });
+			toast(t('sq.updated'));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
+	async function pdf() {
+		busy = 'pdf';
+		try {
+			downloadBlob(await getBlob(`${base}/pdf`), `${quote?.number ?? 'quote'}.pdf`);
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
+	async function convert() {
+		busy = 'convert';
+		try {
+			const r = await post<{ invoice_id: string }>(`${base}/convert`);
+			toast(t('sq.converted_toast'));
+			await goto(`/c/${cid}/invoices/${r.invoice_id}`);
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
+	const badge: Record<string, string> = { draft: '', sent: 'info', accepted: 'ok', expired: 'warn', declined: 'danger', converted: 'accent' };
+	const open = $derived(!!quote && ['draft', 'sent', 'expired', 'accepted'].includes(quote.status));
+	const editable = $derived(!!quote && ['draft', 'sent', 'expired'].includes(quote.status));
+</script>
+
+<svelte:head><title>{quote?.number ?? t('sq.title')} · {t('app.name')}</title></svelte:head>
+
+<div class="page">
+	{#if error}
+		<div class="alert danger" role="alert">{error}</div>
+	{:else if !quote || !app.company}
+		<div class="stack"><div class="skeleton" style="height: 40px; width: 40%"></div><div class="skeleton" style="height: 480px"></div></div>
+	{:else}
+		<div class="page-head no-print">
+			<div class="stack tight">
+				<a href="/c/{cid}/quotes" class="small">← {t('sq.title')}</a>
+				<div class="row">
+					<h1 class="mono">{quote.number}</h1>
+					<span class="badge {badge[quote.status]}">{tc('sqs', quote.status)}</span>
+				</div>
+				<p class="muted small">{quote.customer?.name ?? ''} · {money(quote.totals.tax_inclusive, quote.currency)}</p>
+			</div>
+			<div class="row actions">
+				<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
+				<button class="btn" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
+				{#if canWrite()}
+					{#if editable}<a class="btn" href="/c/{cid}/quotes/{quote.id}/edit"><Icon name="edit" size={18} />{t('common.edit')}</a>{/if}
+					{#if quote.status === 'draft'}
+						<button class="btn" onclick={() => setStatus('sent')} disabled={!!busy}>{t('sq.mark_sent')}</button>
+					{/if}
+					{#if ['draft', 'sent', 'expired'].includes(quote.status)}
+						<button class="btn" onclick={() => setStatus('accepted')} disabled={!!busy}><Icon name="check" size={18} />{t('sq.accept')}</button>
+						<button class="btn ghost danger" onclick={() => setStatus('declined')} disabled={!!busy}>{t('sq.decline')}</button>
+					{/if}
+					{#if open}
+						<button class="btn primary" onclick={convert} disabled={!!busy}>
+							<Icon name="file" size={18} />{busy === 'convert' ? t('common.loading') : t('sq.convert')}
+						</button>
+					{/if}
+				{/if}
+				{#if quote.invoice_id}
+					<a class="btn primary" href="/c/{cid}/invoices/{quote.invoice_id}"><Icon name="file" size={18} />{t('sq.open_invoice')}</a>
+				{/if}
+			</div>
+		</div>
+
+		<div class="layout">
+			<InvoiceDocument invoice={quote as unknown as Invoice} seller={app.company.profile} {logo} />
+			<aside class="stack no-print">
+				<SendShare {cid} kind="quote" id={quote.id} number={quote.number ?? ''} customerEmail={quote.customer?.email ?? null} onsent={load} />
+			</aside>
+		</div>
+	{/if}
+</div>
+
+<style>
+	.layout {
+		display: grid;
+		gap: var(--s3);
+		grid-template-columns: minmax(0, 1fr);
+		align-items: start;
+	}
+	@media (min-width: 1100px) {
+		.layout {
+			grid-template-columns: minmax(0, 1fr) 320px;
+		}
+	}
+	@media print {
+		.layout {
+			display: block;
+		}
+	}
+</style>

@@ -1,0 +1,366 @@
+<script lang="ts">
+	// Bilingual (EN + AR) tax invoice / credit note, styled for A4 print.
+	import { bi, tc, type Key } from '#lib/i18n/index.svelte.ts';
+	import type { Address, CompanyProfile, Invoice } from '#lib/types.ts';
+	import { en } from '#lib/i18n/en.ts';
+	import { ar } from '#lib/i18n/ar.ts';
+
+	let { invoice, seller, logo = null }: { invoice: Invoice; seller: CompanyProfile; logo?: string | null } = $props();
+
+	const n2 = new Intl.NumberFormat('en-AE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+	const nq = new Intl.NumberFormat('en-AE', { maximumFractionDigits: 4 });
+	const amt = (v?: string | null) => n2.format(Number(v ?? 0));
+	const day = (v?: string | null) => (v ? v.split('-').reverse().join('/') : '');
+	const emirateBoth = (code?: string) => (code ? `${en[`emirate.${code}` as keyof typeof en] ?? code} / ${ar[`emirate.${code}` as keyof typeof en] ?? code}` : '');
+
+	// Quotes (sales) reuse this view with their own title and a "valid until" date.
+	const isQuote = $derived((invoice.kind as string) === 'quote');
+	const title = $derived(
+		isQuote
+			? bi('p.quote')
+			: invoice.kind === 'credit_note'
+				? bi('p.credit_note')
+				: invoice.type_code === '480'
+					? bi('p.invoice_out_of_scope')
+					: bi('p.tax_invoice')
+	);
+	const buyer = $derived(invoice.customer);
+	const foreign = $derived(invoice.currency !== 'AED');
+	const addr = (a?: Address) =>
+		a ? [a.building, a.street, a.additional, a.city, a.region, a.po_box ? `P.O. Box ${a.po_box}` : '', a.country !== 'AE' ? a.country : ''].filter(Boolean).join(', ') : '';
+	const rateLabel = (c: string) => (c === 'S' || c === 'AE' ? '5%' : c === 'Z' ? '0%' : tc('tax', c));
+</script>
+
+{#snippet L(key: Key)}
+	{@const b = bi(key)}
+	<span class="bi"><span>{b.en}</span><span lang="ar" dir="rtl">{b.ar}</span></span>
+{/snippet}
+
+<article class="paper" dir="ltr" lang="en" style="--accent: {seller.brand_color || '#0e7c66'}">
+	{#if invoice.status === 'draft' && !isQuote}<div class="watermark" aria-hidden="true">{bi('p.draft').en} · {bi('p.draft').ar}</div>{/if}
+
+	<header class="head">
+		<div class="seller">
+			{#if logo}<img src={logo} alt="" class="logo" />{/if}
+			<div>
+				<div class="sname">{seller.legal_name}</div>
+				{#if seller.legal_name_ar}<div class="sname" lang="ar" dir="rtl">{seller.legal_name_ar}</div>{/if}
+				<div class="muted">{addr(seller.address)}</div>
+				<div class="muted">{emirateBoth(seller.address.emirate)}</div>
+				{#if seller.trn}<div>{@render L('p.trn')}: <strong class="mono">{seller.trn}</strong></div>{/if}
+				{#if seller.phone || seller.email}<div class="muted">{[seller.phone, seller.email].filter(Boolean).join(' · ')}</div>{/if}
+			</div>
+		</div>
+		<div class="title">
+			<h1>{title.en}</h1>
+			<h1 lang="ar" dir="rtl">{title.ar}</h1>
+		</div>
+	</header>
+
+	<section class="meta">
+		<div class="box">
+			<div class="cap">{@render L('p.buyer')}</div>
+			{#if buyer}
+				<div class="strong">{buyer.legal_name || buyer.name}</div>
+				{#if buyer.legal_name_ar}<div lang="ar" dir="rtl">{buyer.legal_name_ar}</div>{/if}
+				<div class="muted">{addr(buyer.address)}</div>
+				{#if buyer.address?.emirate}<div class="muted">{emirateBoth(buyer.address.emirate)}</div>{/if}
+				{#if buyer.trn}<div>{@render L('p.trn')}: <strong class="mono">{buyer.trn}</strong></div>{/if}
+			{/if}
+		</div>
+		<dl class="box facts">
+			<dt>{@render L('p.number')}</dt><dd class="mono strong">{invoice.number ?? '—'}</dd>
+			<dt>{@render L('p.date')}</dt><dd>{day(invoice.issue_date)}</dd>
+			{#if invoice.due_date}<dt>{@render L(isQuote ? 'p.valid_until' : 'p.due_date')}</dt><dd>{day(invoice.due_date)}</dd>{/if}
+			{#if invoice.supply_date}<dt>{@render L('p.supply_date')}</dt><dd>{day(invoice.supply_date)}</dd>{/if}
+			{#if invoice.purchase_order}<dt>{@render L('p.po')}</dt><dd class="mono">{invoice.purchase_order}</dd>{/if}
+			{#if invoice.credit_note?.original_number}
+				<dt>{@render L('p.original_invoice')}</dt>
+				<dd class="mono">{invoice.credit_note.original_number} {day(invoice.credit_note.original_issue_date)}</dd>
+			{/if}
+			{#if invoice.credit_note}
+				<dt>{@render L('p.reason')}</dt>
+				<dd>{en[`cr.${invoice.credit_note.reason_code}` as keyof typeof en]} / <span lang="ar">{ar[`cr.${invoice.credit_note.reason_code}` as keyof typeof en]}</span>{#if invoice.credit_note.reason}<br />{invoice.credit_note.reason}{/if}</dd>
+			{/if}
+			{#if foreign}<dt>{@render L('p.exchange_rate')}</dt><dd class="mono">1 {invoice.currency} = {invoice.exchange_rate} AED</dd>{/if}
+		</dl>
+	</section>
+
+	<table class="lines">
+		<thead>
+			<tr>
+				<th>#</th>
+				<th class="desc">{@render L('p.description')}</th>
+				<th class="n">{@render L('p.qty')}</th>
+				<th class="n">{@render L('p.unit_price')}</th>
+				<th class="n">{@render L('p.discount')}</th>
+				<th class="n">{@render L('p.vat_rate')}</th>
+				<th class="n">{@render L('p.net')} ({invoice.currency})</th>
+			</tr>
+		</thead>
+		<tbody>
+			{#each invoice.lines as l, i (i)}
+				<tr>
+					<td>{i + 1}</td>
+					<td class="desc">
+						{l.description}
+						{#if l.hs_code}<div class="muted small">HS {l.hs_code}</div>{/if}
+					</td>
+					<td class="n">{nq.format(Number(l.quantity))} {en[`unit.${l.unit_code}` as keyof typeof en] ?? l.unit_code}</td>
+					<td class="n">{amt(l.unit_price)}</td>
+					<td class="n">{l.discount_percent ? `${l.discount_percent}%` : '—'}</td>
+					<td class="n">{rateLabel(l.tax_category)}</td>
+					<td class="n">{amt(invoice.totals.lines[i]?.net)}</td>
+				</tr>
+			{/each}
+		</tbody>
+	</table>
+
+	<section class="bottom">
+		<div class="notes">
+			{#if seller.bank?.iban}
+				<div class="cap">{@render L('p.bank')}</div>
+				<div>{seller.bank.bank_name ?? ''} {seller.bank.account_name ? `· ${seller.bank.account_name}` : ''}</div>
+				<div class="mono">IBAN {seller.bank.iban}{seller.bank.swift ? ` · SWIFT ${seller.bank.swift}` : ''}</div>
+			{/if}
+			{#if invoice.notes}
+				<div class="cap" style="margin-top: 10px">{@render L('p.notes')}</div>
+				<div class="pre">{invoice.notes}</div>
+			{/if}
+			{#if invoice.terms}<div class="pre" style="margin-top: 6px">{invoice.terms}</div>{/if}
+			{#if invoice.online_payment?.active && Number(invoice.totals.due) > 0}
+				<div class="cap" style="margin-top: 10px">{@render L('p.pay_online')}</div>
+				<div class="mono link">{invoice.online_payment.url}</div>
+			{/if}
+		</div>
+		<dl class="sums">
+			<dt>{@render L('p.subtotal')}</dt><dd>{amt(invoice.totals.tax_exclusive)}</dd>
+			{#each invoice.totals.breakdown as b (b.category + b.rate)}
+				<dt class="muted small">{tc('tax', b.category)} · {amt(b.taxable)}</dt><dd class="muted small">{amt(b.tax)}</dd>
+			{/each}
+			<dt>{@render L('p.vat')}</dt><dd>{amt(invoice.totals.tax_total)}</dd>
+			<dt class="grand">{@render L('p.total')}</dt><dd class="grand">{invoice.currency} {amt(invoice.totals.tax_inclusive)}</dd>
+			{#if foreign}
+				<dt>{@render L('p.vat_aed')}</dt><dd>AED {amt(invoice.totals.tax_total_aed)}</dd>
+				<dt>{@render L('p.total_aed')}</dt><dd>AED {amt(invoice.totals.tax_inclusive_aed)}</dd>
+			{/if}
+			{#if invoice.kind === 'invoice' && Number(invoice.totals.paid) > 0}
+				<dt>{@render L('p.paid')}</dt><dd>{amt(invoice.totals.paid)}</dd>
+				<dt class="strong">{@render L('p.due')}</dt><dd class="strong">{amt(invoice.totals.due)}</dd>
+			{/if}
+		</dl>
+	</section>
+
+	<footer class="foot">
+		{#if seller.invoice_footer}<p class="pre">{seller.invoice_footer}</p>{/if}
+		{#if invoice.uuid}<p class="mono small muted">UUID {invoice.uuid}</p>{/if}
+	</footer>
+</article>
+
+<style>
+	.link {
+		overflow-wrap: anywhere;
+	}
+	.paper {
+		position: relative;
+		background: white;
+		color: #18181b;
+		border-radius: var(--radius-lg);
+		padding: clamp(16px, 4vw, 40px);
+		font-size: 12.5px;
+		line-height: 1.45;
+		overflow: hidden;
+		font-family: var(--font), var(--font-ar);
+	}
+	.muted {
+		color: #71717a;
+	}
+	.small {
+		font-size: 11px;
+	}
+	.strong {
+		font-weight: 650;
+	}
+	.mono {
+		font-family: var(--mono);
+	}
+	.pre {
+		white-space: pre-wrap;
+	}
+	.watermark {
+		position: absolute;
+		top: 38%;
+		left: -10%;
+		right: -10%;
+		text-align: center;
+		transform: rotate(-24deg);
+		font-size: 64px;
+		font-weight: 800;
+		color: rgb(220 38 38 / 0.08);
+		pointer-events: none;
+		white-space: nowrap;
+	}
+	.head {
+		display: flex;
+		justify-content: space-between;
+		gap: 24px;
+		flex-wrap: wrap;
+		padding-bottom: 16px;
+		border-bottom: 2px solid var(--accent);
+	}
+	.seller {
+		display: flex;
+		gap: 14px;
+		align-items: flex-start;
+	}
+	.logo {
+		max-width: 96px;
+		max-height: 72px;
+		object-fit: contain;
+	}
+	.sname {
+		font-size: 15px;
+		font-weight: 700;
+	}
+	.title {
+		text-align: right;
+	}
+	.title h1 {
+		font-size: 20px;
+		color: var(--accent);
+		letter-spacing: 0.02em;
+	}
+	.meta {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 16px;
+		margin: 18px 0;
+	}
+	@media (max-width: 560px) {
+		.meta {
+			grid-template-columns: 1fr;
+		}
+	}
+	.box {
+		border: 1px solid #e4e4e7;
+		border-radius: 8px;
+		padding: 10px 12px;
+	}
+	.cap {
+		font-size: 10.5px;
+		font-weight: 700;
+		color: #52525b;
+		margin-bottom: 4px;
+	}
+	.bi {
+		display: inline-flex;
+		gap: 6px;
+		flex-wrap: wrap;
+	}
+	.bi > span[lang='ar'] {
+		font-family: var(--font-ar);
+	}
+	.facts {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 4px 12px;
+		margin: 0;
+	}
+	.facts dt {
+		color: #52525b;
+		font-size: 11px;
+	}
+	.facts dd {
+		margin: 0;
+		text-align: right;
+	}
+	.lines {
+		width: 100%;
+		border-collapse: collapse;
+	}
+	.lines th {
+		background: #f4f4f5;
+		font-size: 10.5px;
+		font-weight: 650;
+		color: #3f3f46;
+		text-align: left;
+		padding: 6px 8px;
+	}
+	.lines th .bi {
+		flex-direction: column;
+		gap: 0;
+	}
+	.lines td {
+		padding: 8px;
+		border-bottom: 1px solid #e4e4e7;
+		vertical-align: top;
+	}
+	.n {
+		text-align: right !important;
+		white-space: nowrap;
+		font-variant-numeric: tabular-nums;
+	}
+	.desc {
+		width: 40%;
+	}
+	.bottom {
+		display: grid;
+		grid-template-columns: 1fr minmax(240px, 0.9fr);
+		gap: 24px;
+		margin-top: 16px;
+	}
+	@media (max-width: 560px) {
+		.bottom {
+			grid-template-columns: 1fr;
+		}
+		.lines th:nth-child(5),
+		.lines td:nth-child(5) {
+			display: none;
+		}
+	}
+	.sums {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		gap: 4px 12px;
+		margin: 0;
+	}
+	.sums dd {
+		margin: 0;
+		text-align: right;
+		font-variant-numeric: tabular-nums;
+	}
+	.grand .bi {
+		flex-direction: column;
+		gap: 0;
+	}
+	.grand {
+		font-size: 14px;
+		font-weight: 750;
+		border-top: 1px solid #18181b;
+		padding-top: 6px;
+	}
+	.foot {
+		margin-top: 24px;
+		padding-top: 10px;
+		border-top: 1px solid #e4e4e7;
+		text-align: center;
+		color: #52525b;
+	}
+	@media print {
+		@page {
+			size: A4;
+			margin: 14mm;
+		}
+		.paper {
+			border: 0;
+			border-radius: 0;
+			padding: 0;
+			font-size: 11px;
+			-webkit-print-color-adjust: exact;
+			print-color-adjust: exact;
+		}
+		.lines tr {
+			break-inside: avoid;
+		}
+	}
+</style>

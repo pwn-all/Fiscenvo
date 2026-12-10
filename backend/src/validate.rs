@@ -1,0 +1,236 @@
+//! Input validation: identifier checks (TRN, TIN, LEI, DUNS, IBAN …), a field-error collector,
+//! and a JSON extractor that normalises input before deserialising it.
+
+use axum::extract::{FromRequest, Request};
+use rust_decimal::Decimal;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use time::Date;
+use time::macros::format_description;
+
+use crate::error::{AppError, AppResult};
+
+pub const EMIRATES: [&str; 7] = ["AUH", "DXB", "SHJ", "AJM", "UAQ", "RAK", "FUJ"];
+pub const LEGAL_ID_TYPES: [&str; 4] = ["TL", "EID", "PAS", "CD"];
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// UAE VAT TRN as enforced by PINT AE rule ibr-132-ae: 15 digits, starts with 1, ends with 03.
+pub fn is_trn(s: &str) -> bool {
+    s.len() == 15 && digits(s) && s.starts_with('1') && s.ends_with("03")
+}
+
+/// UAE TIN (Peppol endpoint scheme 0235): 10 digits starting with 1 (first 10 digits of the TRN).
+pub fn is_tin(s: &str) -> bool {
+    s.len() == 10 && digits(s) && s.starts_with('1')
+}
+
+/// ISO 7064 MOD 97-10 over an alphanumeric string (letters A–Z count as 10–35).
+fn mod97(s: &str) -> Option<u32> {
+    let mut rem: u32 = 0;
+    for c in s.chars() {
+        let v = c.to_digit(36)?;
+        rem = if v < 10 { (rem * 10 + v) % 97 } else { (rem * 100 + v) % 97 };
+    }
+    Some(rem)
+}
+
+/// Legal Entity Identifier (ISO 17442): 20 uppercase alphanumerics with MOD 97-10 check digits.
+pub fn is_lei(s: &str) -> bool {
+    s.len() == 20
+        && s.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        && s[18..].bytes().all(|b| b.is_ascii_digit())
+        && mod97(s) == Some(1)
+}
+
+/// D-U-N-S number: 9 digits. D&B dropped the check digit in 2006, so only the format is checked.
+pub fn is_duns(s: &str) -> bool {
+    s.len() == 9 && digits(s)
+}
+
+/// IBAN (ISO 13616) with MOD 97 check; UAE IBANs are exactly 23 characters.
+pub fn is_iban(s: &str) -> bool {
+    let len_ok = (15..=34).contains(&s.len()) && (!s.starts_with("AE") || s.len() == 23);
+    len_ok
+        && s.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        && s.as_bytes()[..2].iter().all(u8::is_ascii_uppercase)
+        && s.as_bytes()[2..4].iter().all(u8::is_ascii_digit)
+        && mod97(&format!("{}{}", &s[4..], &s[..4])) == Some(1)
+}
+
+pub fn is_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else { return false };
+    s.len() <= 254
+        && !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !s.chars().any(|c| c.is_whitespace() || c == '<' || c == '>' || c == '"')
+        && !domain.contains('@')
+}
+
+/// E.164: "+" followed by 7–15 digits, no leading zero.
+pub fn is_phone(s: &str) -> bool {
+    s.len() >= 8 && s.len() <= 16 && s.starts_with('+') && digits(&s[1..]) && !s[1..].starts_with('0')
+}
+
+pub fn is_https_url(s: &str) -> bool {
+    s.len() <= 200 && s.starts_with("https://") && s.len() > 8 && !s.chars().any(char::is_whitespace)
+}
+
+pub fn parse_date(s: &str) -> Option<Date> {
+    Date::parse(s, format_description!("[year]-[month]-[day]")).ok()
+}
+
+pub fn is_country(s: &str) -> bool {
+    s.len() == 2 && s.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+pub fn is_currency(s: &str) -> bool {
+    s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+pub fn is_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Strips spaces and upper-cases identifiers users like to type with separators.
+pub fn compact_upper(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace() && *c != '-').map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// Collects field errors so a form gets every problem at once.
+#[derive(Default)]
+pub struct Errors(pub Vec<(String, &'static str)>);
+
+impl Errors {
+    pub fn add(&mut self, field: impl Into<String>, code: &'static str) {
+        self.0.push((field.into(), code));
+    }
+
+    /// Required text with length bounds (in characters).
+    pub fn text(&mut self, field: &str, value: &str, min: usize, max: usize) {
+        let n = value.chars().count();
+        if n == 0 && min > 0 {
+            self.add(field, "required");
+        } else if n < min {
+            self.add(field, "too_short");
+        } else if n > max {
+            self.add(field, "too_long");
+        }
+    }
+
+    pub fn opt_text(&mut self, field: &str, value: &Option<String>, max: usize) {
+        if let Some(v) = value {
+            self.text(field, v, 0, max);
+        }
+    }
+
+    /// Optional value that must satisfy `check` when present.
+    pub fn opt(&mut self, field: &str, value: &Option<String>, check: fn(&str) -> bool, code: &'static str) {
+        if let Some(v) = value {
+            if !check(v) {
+                self.add(field, code);
+            }
+        }
+    }
+
+    pub fn decimal(&mut self, field: &str, v: Decimal, min: Decimal, max: Decimal, max_scale: u32) {
+        if v < min || v > max {
+            self.add(field, "out_of_range");
+        } else if v.normalize().scale() > max_scale {
+            self.add(field, "invalid_decimal");
+        }
+    }
+
+    pub fn finish(self) -> AppResult<()> {
+        if self.0.is_empty() { Ok(()) } else { Err(AppError::Validation(self.0)) }
+    }
+}
+
+/// Trims strings and removes empty ones (and nulls) from objects so `#[serde(default)]` applies.
+/// Password fields are left untouched: whitespace can be part of a passphrase.
+fn clean(v: Value) -> Value {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() { Value::Null } else { Value::String(t.to_string()) }
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(clean).collect()),
+        Value::Object(o) => Value::Object(
+            o.into_iter()
+                .map(|(k, v)| {
+                    let v = if k.contains("password") { v } else { clean(v) };
+                    (k, v)
+                })
+                .filter(|(_, v)| !v.is_null())
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// JSON body extractor that normalises whitespace before deserialising.
+pub struct Input<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Input<T> {
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|_| AppError::bad_request("Request body too large or unreadable"))?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|e| AppError::bad_request(format!("Invalid JSON: {e}")))?;
+        serde_json::from_value(clean(value))
+            .map(Input)
+            .map_err(|e| AppError::bad_request(format!("Invalid request: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers() {
+        assert!(is_trn("100123456700003"));
+        assert!(!is_trn("100123456700004"), "must end with 03");
+        assert!(!is_trn("200123456700003"), "must start with 1");
+        assert!(!is_trn("10012345670003"));
+        assert!(is_tin("1001234567"));
+        assert!(!is_tin("0001234567"));
+        // Real LEIs from the GLEIF register.
+        assert!(is_lei("5493001KJTIIGC8Y1R12"));
+        assert!(is_lei("HWUPKR0MPOU8FGXBT394"));
+        assert!(!is_lei("5493001KJTIIGC8Y1R13"));
+        assert!(!is_lei("5493001kjtiigc8y1r12"));
+        assert!(is_duns("150483782"));
+        assert!(!is_duns("15048378"));
+        assert!(is_iban("AE070331234567890123456"));
+        assert!(!is_iban("AE070331234567890123457"));
+        assert!(is_iban("GB82WEST12345698765432"));
+        assert!(!is_iban("AE07033123456789012345"), "UAE IBAN must be 23 chars");
+    }
+
+    #[test]
+    fn contact_formats() {
+        assert!(is_email("cfo@example.ae"));
+        assert!(!is_email("cfo@example"));
+        assert!(!is_email("c fo@example.ae"));
+        assert!(is_phone("+97143001234"));
+        assert!(!is_phone("043001234"));
+        assert!(is_https_url("https://example.ae"));
+        assert!(!is_https_url("http://example.ae"));
+        assert!(parse_date("2026-02-29").is_none());
+        assert!(parse_date("2028-02-29").is_some());
+    }
+
+    #[test]
+    fn clean_trims_and_nulls() {
+        let v = clean(serde_json::json!({"a": "  x ", "b": "   ", "c": [" y", ""], "password": " p "}));
+        assert_eq!(v, serde_json::json!({"a": "x", "c": ["y", null], "password": " p "}));
+    }
+}

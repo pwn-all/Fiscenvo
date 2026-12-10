@@ -1,0 +1,578 @@
+<script lang="ts">
+	import { onMount, untrack, type Snippet } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { get, post, put } from '#lib/api.ts';
+	import { computeTotals, parseDec } from '#lib/calc.ts';
+	import { addDays, money, today } from '#lib/format.ts';
+	import { app, errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { clean, isDate, isDecimal, type Code } from '#lib/validators.ts';
+	import {
+		CREDIT_REASONS,
+		CURRENCIES,
+		EXEMPTION_CODES,
+		ITEM_TYPES,
+		PAYMENT_MEANS,
+		RC_GOODS_TYPES,
+		TAX_CATEGORIES,
+		TX_FLAGS,
+		UNIT_CODES,
+		type Customer,
+		type Invoice,
+		type InvoiceInput,
+		type Line
+	} from '#lib/types.ts';
+	import Field from './Field.svelte';
+	import Modal from './Modal.svelte';
+	import CustomerForm from './CustomerForm.svelte';
+	import Icon from './Icon.svelte';
+	import type { Item } from '#lib/items.ts';
+	import type { ProjectList } from '#lib/projects.ts';
+
+	// `mode`: the same editor writes quotes and recurring-invoice templates; `onsave` then replaces
+	// the invoice API call and `extra` adds a section (e.g. the schedule) under the dates.
+	let {
+		cid,
+		invoice = null,
+		kind = 'invoice',
+		mode = 'invoice',
+		onsave,
+		extra
+	}: {
+		cid: string;
+		invoice?: Invoice | null;
+		kind?: 'invoice' | 'credit_note';
+		mode?: 'invoice' | 'quote' | 'template';
+		onsave?: (input: InvoiceInput) => Promise<void>;
+		extra?: Snippet;
+	} = $props();
+
+	const emptyLine = (): Line => ({
+		description: '',
+		item_type: 'S',
+		quantity: '1',
+		unit_code: 'C62',
+		unit_price: '',
+		tax_category: 'S'
+	});
+
+	function initial(): InvoiceInput {
+		if (invoice) {
+			const keys: (keyof InvoiceInput)[] = [
+				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
+				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
+				'payment_means', 'credit_note', 'lines', 'notes', 'terms'
+			];
+			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
+			return $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as InvoiceInput;
+		}
+		const issue = today();
+		const terms = app.company?.profile.payment_terms_days ?? 30;
+		return {
+			kind,
+			customer_id: new URLSearchParams(location.search).get('customer') ?? '', // dashboard "top customers"
+			issue_date: issue,
+			due_date: kind === 'invoice' ? addDays(issue, terms) : undefined,
+			currency: 'AED',
+			transaction_flags: '00000000',
+			payment_means: '30',
+			credit_note: kind === 'credit_note' ? { reason_code: 'DL8.61.1.C' } : undefined,
+			lines: [emptyLine()]
+		};
+	}
+
+	let inv = $state<InvoiceInput>(initial());
+	let customers = $state<Customer[]>([]);
+	let catalogue = $state<Item[]>([]);
+	let projects = $state<{ id: string; name: string; active: boolean }[]>([]);
+	let errors = $state<Record<string, string>>({});
+	let error = $state('');
+	let busy = $state(false);
+	let newCustomerOpen = $state(false);
+	let dueAuto = untrack(() => !invoice);
+	const isCredit = $derived(inv.kind === 'credit_note');
+
+	onMount(async () => {
+		get<Item[]>(`/api/companies/${cid}/items`).then((list) => (catalogue = list), () => {}); // the picker is optional
+		get<ProjectList>(`/api/companies/${cid}/projects`).then(
+			(r) => (projects = r.projects.map((p) => ({ id: p.id, name: p.name, active: p.status === 'active' }))),
+			() => {}
+		);
+		try {
+			customers = (await get<Customer[]>(`/api/companies/${cid}/customers`)).sort((a, b) => a.name.localeCompare(b.name));
+		} catch (e) {
+			error = errorText(e);
+		}
+	});
+
+	/** Fills a line from a catalogue item; the price only when the currencies match. */
+	function pickItem(line: Line, id: string) {
+		const item = catalogue.find((x) => x.id === id);
+		if (!item) {
+			line.item_id = undefined;
+			return;
+		}
+		line.item_id = item.id;
+		line.name = item.name;
+		line.description = item.description || item.name;
+		line.item_type = item.item_type;
+		line.unit_code = item.unit_code;
+		line.tax_category = item.tax_category;
+		line.hs_code = item.item_type === 'S' ? undefined : item.hs_code;
+		if (item.currency === inv.currency) line.unit_price = item.price;
+		onCategory(line);
+	}
+
+	const totals = $derived(computeTotals(inv.lines, [], inv.exchange_rate, inv.currency));
+	const flags = $derived(inv.transaction_flags.split('').map((c) => c === '1'));
+
+	function setFlag(i: number, on: boolean) {
+		const f = inv.transaction_flags.padEnd(8, '0').split('');
+		f[i] = on ? '1' : '0';
+		inv.transaction_flags = f.join('');
+	}
+
+	function onIssueDate() {
+		if (dueAuto && !isCredit && isDate(inv.issue_date)) {
+			inv.due_date = addDays(inv.issue_date, app.company?.profile.payment_terms_days ?? 30);
+		}
+	}
+
+	function onCategory(line: Line) {
+		if (line.tax_category !== 'E') line.exemption_code = undefined;
+		else line.exemption_code ??= 'DL8.46.1';
+		if (line.tax_category !== 'AE') {
+			line.rc_goods_type = undefined;
+			line.gtin = undefined;
+		} else line.rc_goods_type ??= 'DL8.48.8.2';
+	}
+
+	const decimal = (v: string | undefined, dp: number, req = true): Code =>
+		!v?.trim() ? (req ? 'required' : null) : isDecimal(v, dp) ? null : 'invalid_decimal';
+
+	function validate(): Record<string, string> {
+		const e: Record<string, Code> = {
+			customer_id: inv.customer_id ? null : 'required',
+			issue_date: isDate(inv.issue_date) ? null : 'invalid_date',
+			due_date: inv.due_date && !isDate(inv.due_date) ? 'invalid_date' : null,
+			supply_date:
+				inv.supply_date && (!isDate(inv.supply_date) || inv.supply_date >= inv.issue_date) ? 'invalid_date' : null,
+			currency: /^[A-Z]{3}$/.test(inv.currency) ? null : 'invalid',
+			exchange_rate: inv.currency !== 'AED' ? decimal(inv.exchange_rate, 6) : null,
+			period_start: flags[3] && !inv.period_start ? 'required' : null,
+			period_end: flags[3] && !inv.period_end ? 'required' : null,
+			lines: inv.lines.length ? null : 'min_one_line'
+		};
+		if (isCredit && inv.credit_note) {
+			e['credit_note.original_number'] =
+				inv.credit_note.reason_code !== 'VD' && !inv.credit_note.original_number?.trim() ? 'required' : null;
+		}
+		inv.lines.forEach((l, i) => {
+			const p = `lines.${i}.`;
+			e[p + 'description'] = l.description.trim() ? null : 'required';
+			e[p + 'quantity'] = decimal(l.quantity, 4) ?? (parseDec(l.quantity)!.v > 0n ? null : 'out_of_range');
+			e[p + 'unit_price'] = decimal(l.unit_price, 4);
+			e[p + 'discount_percent'] =
+				decimal(l.discount_percent, 4, false) ?? (Number(l.discount_percent ?? 0) > 100 ? 'out_of_range' : null);
+			e[p + 'hs_code'] = l.item_type !== 'S' && !l.hs_code?.trim() ? 'required' : null;
+			e[p + 'exemption_code'] = l.tax_category === 'E' && !l.exemption_code ? 'required' : null;
+			e[p + 'rc_goods_type'] = l.tax_category === 'AE' && !l.rc_goods_type ? 'required' : null;
+			e[p + 'gtin'] = l.tax_category === 'AE' && !/^\d{8,14}$/.test(l.gtin ?? '') ? (l.gtin ? 'invalid' : 'required') : null;
+		});
+		return clean(e);
+	}
+
+	const opt = (v?: string) => (v && v.trim() ? v.trim() : undefined);
+
+	function payload(): InvoiceInput {
+		return {
+			...inv,
+			due_date: opt(inv.due_date),
+			supply_date: opt(inv.supply_date),
+			exchange_rate: inv.currency === 'AED' ? undefined : opt(inv.exchange_rate),
+			purchase_order: opt(inv.purchase_order),
+			buyer_reference: opt(inv.buyer_reference),
+			period_start: opt(inv.period_start),
+			period_end: opt(inv.period_end),
+			notes: opt(inv.notes),
+			terms: opt(inv.terms),
+			credit_note: isCredit && inv.credit_note
+				? { ...inv.credit_note, original_number: opt(inv.credit_note.original_number), original_issue_date: opt(inv.credit_note.original_issue_date), reason: opt(inv.credit_note.reason) }
+				: undefined,
+			lines: inv.lines.map((l) => ({
+				...l,
+				description: l.description.trim(),
+				name: opt(l.name),
+				hs_code: l.item_type === 'S' ? undefined : opt(l.hs_code),
+				quantity: l.quantity.trim(),
+				unit_price: l.unit_price.trim(),
+				discount_percent: opt(l.discount_percent),
+				gtin: opt(l.gtin)
+			}))
+		};
+	}
+
+	async function save(e: SubmitEvent) {
+		e.preventDefault();
+		errors = validate();
+		if (Object.keys(errors).length) {
+			error = t('common.fix_errors');
+			return;
+		}
+		busy = true;
+		error = '';
+		try {
+			if (onsave) await onsave(payload());
+			else {
+				const saved = invoice
+					? await put<Invoice>(`/api/companies/${cid}/invoices/${invoice.id}`, payload())
+					: await post<Invoice>(`/api/companies/${cid}/invoices`, payload());
+				toast(t('ed.saved'));
+				await goto(`/c/${cid}/invoices/${saved.id}`);
+			}
+		} catch (err) {
+			error = errorText(err);
+			errors = fieldErrors(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function customerCreated(c: Customer) {
+		customers = [...customers, c].sort((a, b) => a.name.localeCompare(b.name));
+		inv.customer_id = c.id;
+		newCustomerOpen = false;
+	}
+
+	const opts = <T extends string>(values: readonly T[], prefix: string) => values.map((v) => ({ value: v, label: tc(prefix, v) }));
+	const currencyOpts = CURRENCIES.map((c) => ({ value: c, label: c }));
+	const lineErr = (i: number, f: string) => errors[`lines.${i}.${f}`];
+</script>
+
+<form class="editor" onsubmit={save} novalidate>
+	<div class="main stack loose">
+		{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+
+		<section class="card stack">
+			<div class="cust">
+				<div class="grow">
+					<Field
+						id="inv-customer"
+						label={t('ed.customer')}
+						bind:value={inv.customer_id}
+						options={customers.map((c) => ({ value: c.id, label: c.trn ? `${c.name} · ${c.trn}` : c.name }))}
+						placeholder={t('ed.choose_customer')}
+						error={errors.customer_id}
+					/>
+				</div>
+				<button type="button" class="btn" onclick={() => (newCustomerOpen = true)}><Icon name="plus" size={18} />{t('ed.new_customer')}</button>
+			</div>
+
+			<div class="grid c3">
+				<Field id="inv-issue" label={mode === 'template' ? t('rec.start') : t('ed.issue_date')} type="date" bind:value={inv.issue_date} error={errors.issue_date} oninput={onIssueDate} />
+				{#if !isCredit && mode !== 'template'}
+					<Field id="inv-due" label={mode === 'quote' ? t('sq.valid_until') : t('ed.due_date')} type="date" bind:value={inv.due_date} error={errors.due_date} oninput={() => (dueAuto = false)} />
+				{/if}
+				{#if mode === 'invoice'}
+					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional hint={t('ed.supply_hint')} error={errors.supply_date} />
+				{/if}
+				<Field id="inv-currency" label={t('ed.currency')} bind:value={inv.currency} options={currencyOpts} error={errors.currency} />
+				{#if inv.currency !== 'AED'}
+					<Field id="inv-fx" label={t('ed.exchange_rate')} bind:value={inv.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: inv.currency })} error={errors.exchange_rate} />
+				{/if}
+				<Field id="inv-pm" label={t('ed.payment_means')} bind:value={inv.payment_means} options={opts(PAYMENT_MEANS, 'pm')} />
+			</div>
+		</section>
+
+		{#if extra}{@render extra()}{/if}
+
+		{#if isCredit && inv.credit_note}
+			<section class="card stack">
+				<h2>{t('cn.section')}</h2>
+				<div class="grid c3">
+					<Field id="cn-reason" label={t('cn.reason_code')} bind:value={inv.credit_note.reason_code} options={opts(CREDIT_REASONS, 'cr')} />
+					<Field
+						id="cn-number"
+						label={t('cn.original_number')}
+						bind:value={inv.credit_note.original_number}
+						optional={inv.credit_note.reason_code === 'VD'}
+						dir="ltr"
+						error={errors['credit_note.original_number']}
+					/>
+					<Field id="cn-date" label={t('cn.original_date')} type="date" bind:value={inv.credit_note.original_issue_date} optional error={errors['credit_note.original_issue_date']} />
+				</div>
+				<Field id="cn-text" label={t('cn.reason')} bind:value={inv.credit_note.reason} optional />
+			</section>
+		{/if}
+
+		<section class="card stack">
+			<h2>{t('ed.lines')}</h2>
+			{#if errors.lines}<p class="err" role="alert">{tc('v', errors.lines)}</p>{/if}
+			<ol class="lines">
+				{#each inv.lines as line, i (i)}
+					<li class="line">
+						<div class="line-head row between">
+							<span class="small muted strong">{t('ed.line_n', { n: i + 1 })}</span>
+							<span class="row">
+								<span class="num strong">{money(totals.lines[i]?.net, inv.currency)}</span>
+								<button
+									type="button"
+									class="btn ghost icon sm"
+									aria-label={t('ed.remove_line', { n: i + 1 })}
+									disabled={inv.lines.length === 1}
+									onclick={() => inv.lines.splice(i, 1)}
+								>
+									<Icon name="trash" size={18} />
+								</button>
+							</span>
+						</div>
+						<div class="line-grid">
+							{#if catalogue.length || line.item_id}
+								<div class="field desc">
+									<label for="l{i}-item">{t('items.pick')}</label>
+									<select id="l{i}-item" value={line.item_id ?? ''} onchange={(e) => pickItem(line, e.currentTarget.value)}>
+										<option value="">{t('items.free_text')}</option>
+										{#each catalogue as it (it.id)}<option value={it.id}>{it.name}{it.sku ? ` · ${it.sku}` : ''}</option>{/each}
+									</select>
+								</div>
+							{/if}
+							<div class="field desc">
+								<label for="l{i}-desc">{t('line.description')}</label>
+								<input id="l{i}-desc" bind:value={line.description} aria-invalid={!!lineErr(i, 'description')} />
+								{#if lineErr(i, 'description')}<span class="err">{tc('v', lineErr(i, 'description'))}</span>{/if}
+							</div>
+							<div class="field">
+								<label for="l{i}-qty">{t('line.quantity')}</label>
+								<input id="l{i}-qty" bind:value={line.quantity} inputmode="decimal" dir="ltr" aria-invalid={!!lineErr(i, 'quantity')} />
+								{#if lineErr(i, 'quantity')}<span class="err">{tc('v', lineErr(i, 'quantity'))}</span>{/if}
+							</div>
+							<div class="field">
+								<label for="l{i}-unit">{t('line.unit')}</label>
+								<select id="l{i}-unit" bind:value={line.unit_code}>
+									{#each UNIT_CODES as u (u)}<option value={u}>{tc('unit', u)}</option>{/each}
+								</select>
+							</div>
+							<div class="field">
+								<label for="l{i}-price">{t('line.unit_price')}</label>
+								<input id="l{i}-price" bind:value={line.unit_price} inputmode="decimal" dir="ltr" placeholder="0.00" aria-invalid={!!lineErr(i, 'unit_price')} />
+								{#if lineErr(i, 'unit_price')}<span class="err">{tc('v', lineErr(i, 'unit_price'))}</span>{/if}
+							</div>
+							<div class="field">
+								<label for="l{i}-disc">{t('line.discount')}</label>
+								<input id="l{i}-disc" bind:value={line.discount_percent} inputmode="decimal" dir="ltr" placeholder="0" aria-invalid={!!lineErr(i, 'discount_percent')} />
+								{#if lineErr(i, 'discount_percent')}<span class="err">{tc('v', lineErr(i, 'discount_percent'))}</span>{/if}
+							</div>
+							<div class="field">
+								<label for="l{i}-tax">{t('line.tax')}</label>
+								<select id="l{i}-tax" bind:value={line.tax_category} onchange={() => onCategory(line)}>
+									{#each TAX_CATEGORIES as c (c)}<option value={c}>{tc('tax', c)}</option>{/each}
+								</select>
+							</div>
+							<div class="field">
+								<label for="l{i}-type">{t('line.item_type')}</label>
+								<select id="l{i}-type" bind:value={line.item_type}>
+									{#each ITEM_TYPES as it (it)}<option value={it}>{tc('item', it)}</option>{/each}
+								</select>
+							</div>
+							{#if projects.length || line.project_id}
+								<div class="field">
+									<label for="l{i}-project">{t('pj.project')}</label>
+									<select id="l{i}-project" bind:value={line.project_id}>
+										<option value={null}>{t('pj.none')}</option>
+										{#each projects.filter((p) => p.active || p.id === line.project_id) as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
+									</select>
+								</div>
+							{/if}
+							{#if line.item_type !== 'S'}
+								<div class="field">
+									<label for="l{i}-hs">{t('line.hs_code')}</label>
+									<input id="l{i}-hs" bind:value={line.hs_code} inputmode="numeric" dir="ltr" aria-invalid={!!lineErr(i, 'hs_code')} />
+									{#if lineErr(i, 'hs_code')}<span class="err">{tc('v', lineErr(i, 'hs_code'))}</span>{/if}
+								</div>
+							{/if}
+							{#if line.tax_category === 'E'}
+								<div class="field wide">
+									<label for="l{i}-ex">{t('line.exemption')}</label>
+									<select id="l{i}-ex" bind:value={line.exemption_code} aria-invalid={!!lineErr(i, 'exemption_code')}>
+										{#each EXEMPTION_CODES as c (c)}<option value={c}>{tc('ex', c)}</option>{/each}
+									</select>
+								</div>
+							{/if}
+							{#if line.tax_category === 'AE'}
+								<div class="field wide">
+									<label for="l{i}-rc">{t('line.rc_goods_type')}</label>
+									<select id="l{i}-rc" bind:value={line.rc_goods_type} aria-invalid={!!lineErr(i, 'rc_goods_type')}>
+										{#each RC_GOODS_TYPES as c (c)}<option value={c}>{tc('rc', c)}</option>{/each}
+									</select>
+								</div>
+								<div class="field">
+									<label for="l{i}-gtin">{t('line.gtin')}</label>
+									<input id="l{i}-gtin" bind:value={line.gtin} inputmode="numeric" dir="ltr" maxlength={14} aria-invalid={!!lineErr(i, 'gtin')} />
+									{#if lineErr(i, 'gtin')}<span class="err">{tc('v', lineErr(i, 'gtin'))}</span>{/if}
+								</div>
+							{/if}
+						</div>
+					</li>
+				{/each}
+			</ol>
+			<div>
+				<button type="button" class="btn" onclick={() => inv.lines.push(emptyLine())}><Icon name="plus" size={18} />{t('ed.add_line')}</button>
+			</div>
+		</section>
+
+		<details class="card more">
+			<summary class="strong">{t('ed.more_options')}</summary>
+			<div class="stack" style="margin-top: 16px">
+				<fieldset class="stack tight">
+					<legend class="label">{t('ed.flags')}</legend>
+					<p class="hint">{t('ed.flags_hint')}</p>
+					<div class="flags">
+						{#each TX_FLAGS as f, i (f)}
+							<label class="check">
+								<input type="checkbox" checked={flags[i]} onchange={(e) => setFlag(i, e.currentTarget.checked)} />
+								<span>{tc('flag', f)}</span>
+							</label>
+						{/each}
+					</div>
+				</fieldset>
+				{#if flags[3]}
+					<div class="grid c2">
+						<Field id="inv-ps" label={t('ed.period_start')} type="date" bind:value={inv.period_start} error={errors.period_start} />
+						<Field id="inv-pe" label={t('ed.period_end')} type="date" bind:value={inv.period_end} error={errors.period_end} />
+					</div>
+				{/if}
+				<div class="grid c2">
+					<Field id="inv-po" label={t('ed.po')} bind:value={inv.purchase_order} optional dir="ltr" />
+					<Field id="inv-br" label={t('ed.buyer_ref')} bind:value={inv.buyer_reference} optional dir="ltr" />
+				</div>
+				<Field id="inv-terms" label={t('ed.terms')} bind:value={inv.terms} optional />
+				<Field id="inv-notes" label={t('ed.notes')} type="textarea" bind:value={inv.notes} optional rows={3} />
+			</div>
+		</details>
+	</div>
+
+	<aside class="side">
+		<div class="card totals stack tight" aria-live="polite">
+			<div class="row between detail"><span class="muted">{t('tot.subtotal')}</span><span class="num">{money(totals.tax_exclusive, inv.currency)}</span></div>
+			{#each totals.breakdown as b (b.category + b.rate)}
+				<div class="row between small detail">
+					<span class="muted">{t('tot.vat_line', { label: tc('tax', b.category), amount: money(b.taxable, inv.currency) })}</span>
+					<span class="num">{money(b.tax, inv.currency)}</span>
+				</div>
+			{/each}
+			<div class="row between"><span class="muted">{t('tot.vat')}</span><span class="num">{money(totals.tax_total, inv.currency)}</span></div>
+			<hr class="divider detail" style="margin: 4px 0" />
+			<div class="row between total"><span>{t('tot.total')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
+			{#if inv.currency !== 'AED'}
+				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{money(totals.tax_total_aed)}</span></div>
+				<div class="row between small"><span class="muted">{t('tot.aed_total')}</span><span class="num">{money(totals.tax_inclusive_aed)}</span></div>
+			{/if}
+			<button type="submit" class="btn primary block" style="margin-top: 8px" disabled={busy}>{busy ? t('common.loading') : mode === 'quote' ? t('sq.save') : mode === 'template' ? t('common.save') : t('ed.save_draft')}</button>
+		</div>
+	</aside>
+</form>
+
+<Modal bind:open={newCustomerOpen} title={t('ed.new_customer')} wide>
+	{#if newCustomerOpen}<CustomerForm {cid} onsaved={customerCreated} oncancel={() => (newCustomerOpen = false)} />{/if}
+</Modal>
+
+<style>
+	.editor {
+		display: grid;
+		gap: var(--s3);
+		grid-template-columns: minmax(0, 1fr);
+	}
+	@media (min-width: 1100px) {
+		.editor {
+			grid-template-columns: minmax(0, 1fr) 320px;
+			align-items: start;
+		}
+		.side {
+			position: sticky;
+			top: var(--s3);
+		}
+	}
+	/* On phones/tablets the totals stick to the bottom like a checkout bar. */
+	@media (max-width: 1099px) {
+		.side {
+			position: sticky;
+			bottom: calc(72px + env(safe-area-inset-bottom));
+			z-index: 5;
+		}
+		.totals {
+			box-shadow: 0 -8px 24px rgb(0 0 0 / 0.08);
+			padding: 12px var(--s2);
+		}
+		.detail {
+			display: none;
+		}
+	}
+	@media (min-width: 640px) and (max-width: 1099px) {
+		.side {
+			bottom: var(--s2);
+		}
+	}
+	.total {
+		font-size: 1.15rem;
+		font-weight: 650;
+	}
+	.cust {
+		display: flex;
+		gap: var(--s1);
+		align-items: flex-end;
+		flex-wrap: wrap;
+	}
+	.lines {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: var(--s2);
+	}
+	.line {
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		padding: 12px;
+		background: transparent;
+	}
+	.line-head {
+		margin-block-end: 8px;
+	}
+	.line-grid {
+		display: grid;
+		gap: 10px;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+	.line-grid .desc,
+	.line-grid .wide {
+		grid-column: 1 / -1;
+	}
+	.line-grid label {
+		font-size: 0.75rem;
+		color: var(--muted);
+		font-weight: 550;
+	}
+	@media (min-width: 720px) {
+		.line-grid {
+			grid-template-columns: 1fr 1fr 1.2fr 0.8fr 1.4fr;
+		}
+		.line-grid .wide {
+			grid-column: span 2;
+		}
+	}
+	.flags {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+		gap: 0 var(--s2);
+	}
+	.more summary {
+		cursor: pointer;
+		min-height: 24px;
+	}
+	fieldset {
+		border: 0;
+		padding: 0;
+		margin: 0;
+	}
+</style>

@@ -1,0 +1,331 @@
+// Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { computeTotals, lineNet, fmtCents, percentOf, sumAmounts, suggestVat } from './calc.ts';
+import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl } from './validators.ts';
+import { autoMap, emirateCode, mapCustomer, mapExpense, normDate, normDecimal, parseCsv } from './importers.ts';
+import { countryCode, countryOptions, flag } from './countries.ts';
+import { addMonths, licenceNotice } from './notices.ts';
+import { formatDuration, parseDuration } from './projects.ts';
+import type { Line } from './types.ts';
+
+const line = (p: Partial<Line>): Line => ({
+	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
+});
+
+test('rounding is half away from zero on line nets', () => {
+	assert.equal(fmtCents(lineNet({ quantity: '3', unit_price: '0.335' })), '1.01'); // 1.005 → 1.01
+	assert.equal(fmtCents(lineNet({ quantity: '1', unit_price: '100', discount_percent: '12.5' })), '87.50');
+	assert.equal(fmtCents(lineNet({ quantity: '2', unit_price: '0.0025' })), '0.01'); // 0.005 → 0.01
+});
+
+test('totals: breakdown per category, VAT on group, AED conversion', () => {
+	const t = computeTotals(
+		[
+			line({ quantity: '100', unit_price: '10' }), // 1000 S
+			line({ quantity: '1', unit_price: '0.10' }), // 0.10 S → group 1000.10 → VAT 50.01 (50.005 rounds up)
+			line({ quantity: '1', unit_price: '200', tax_category: 'Z' }),
+			line({ quantity: '1', unit_price: '300', tax_category: 'AE' }),
+			line({ quantity: '1', unit_price: '50', tax_category: 'E', exemption_code: 'DL8.46.1' })
+		],
+		[{ amount: '100' }],
+		'3.6725',
+		'USD'
+	);
+	assert.equal(t.tax_exclusive, '1550.10');
+	assert.equal(t.tax_total, '50.01');
+	assert.equal(t.tax_inclusive, '1600.11');
+	assert.equal(t.paid, '100.00');
+	assert.equal(t.due, '1500.11');
+	assert.deepEqual(
+		t.breakdown.map((b) => [b.category, b.rate, b.taxable, b.tax]),
+		[['S', '5', '1000.10', '50.01'], ['Z', '0', '200.00', '0.00'], ['AE', '5', '300.00', '0.00'], ['E', null, '50.00', '0.00']]
+	);
+	assert.equal(t.tax_total_aed, '183.66'); // 50.01 × 3.6725 = 183.661725
+	assert.equal(t.tax_inclusive_aed, '5876.40'); // 1600.11 × 3.6725 = 5876.403975
+	assert.equal(t.lines[0].tax, '50.00');
+});
+
+test('due never negative; AED ignores exchange rate', () => {
+	const t = computeTotals([line({ unit_price: '10' })], [{ amount: '20' }], '9', 'AED');
+	assert.equal(t.due, '0.00');
+	assert.equal(t.tax_inclusive_aed, '10.50');
+});
+
+test('identifier validators', () => {
+	assert.ok(isTrn('100123456700003'));
+	assert.ok(!isTrn('100123456700004'));
+	assert.ok(!isTrn('20012345670003'));
+	assert.ok(isTin('1001234567'));
+	assert.ok(!isTin('0001234567'));
+	assert.ok(isLei('5493001KJTIIGC8Y1R12'));
+	assert.ok(!isLei('5493001KJTIIGC8Y1R13'));
+	assert.ok(isDuns('150483782'));
+	assert.ok(!isDuns('15048378'));
+	assert.ok(isIban('AE07 0331 2345 6789 0123 456'));
+	assert.ok(!isIban('AE08 0331 2345 6789 0123 456'));
+	assert.ok(!isIban('AE07033123456789012345')); // AE must be 23 chars
+	assert.ok(isIban('GB82WEST12345698765432'));
+	assert.ok(isPhone('+971 4 300 1234'));
+	assert.ok(!isPhone('0501234567'));
+	assert.ok(isDecimal('12.3456', 4) && !isDecimal('1.23456', 4) && !isDecimal('-1', 4));
+	assert.ok(isHttpsUrl('https://example.ae') && !isHttpsUrl('http://example.ae'));
+});
+
+test('expense helpers: VAT suggestion, recoverable share, sums', () => {
+	assert.equal(suggestVat('1000', 'standard'), '50.00');
+	assert.equal(suggestVat('10.10', 'reverse_charge'), '0.51'); // 0.505 → 0.51
+	assert.equal(suggestVat('1000', 'import_goods'), '50.00');
+	assert.equal(suggestVat('1000', 'exempt'), '0.00');
+	assert.equal(suggestVat('abc', 'standard'), '');
+	assert.equal(percentOf('50.00', '50'), '25.00');
+	assert.equal(percentOf('0.05', '50'), '0.03'); // 0.025 → 0.03
+	assert.equal(sumAmounts(['1.10', '2.205', null, 'x', '-0.30']), '3.01'); // 2.205 → 2.21
+});
+
+test('CSV parser: BOM, ; delimiter, quotes, escaped quotes, newlines in fields, blank lines', () => {
+	const csv = parseCsv('\uFEFFName;Note\r\n"Acme; LLC";"He said ""hi""\nsecond line"\r\n\r\nZed;x');
+	assert.deepEqual(csv.headers, ['Name', 'Note']);
+	assert.deepEqual(csv.rows[0], { line: 2, cells: ['Acme; LLC', 'He said "hi"\nsecond line'] });
+	assert.deepEqual(csv.rows[1], { line: 5, cells: ['Zed', 'x'] });
+	assert.deepEqual(parseCsv('a,b\n1,"2,5"').rows[0].cells, ['1', '2,5']);
+});
+
+test('header auto-mapping and value normalisation', () => {
+	const m = autoMap(['Display Name', 'Company Name', 'EmailID', 'Billing City', 'Billing Country', 'Tax Registration Number'], 'customers');
+	assert.deepEqual([m.name, m.legal_name, m.email, m.city, m.country, m.trn, m.phone], [0, 1, 2, 3, 4, 5, -1]);
+	assert.equal(normDate('09/12/2026', 'DMY'), '2026-12-09');
+	assert.equal(normDate('12/09/2026', 'MDY'), '2026-12-09');
+	assert.equal(normDate('2026-12-09T10:00:00', 'MDY'), '2026-12-09');
+	assert.equal(normDate('9.1.26', 'DMY'), '2026-01-09');
+	assert.equal(normDate('31/02/2026', 'DMY'), null);
+	assert.equal(normDecimal('1,234.56'), '1234.56');
+	assert.equal(normDecimal('1.234,5'), '1234.50');
+	assert.equal(normDecimal('AED 99'), '99.00');
+	assert.equal(normDecimal('0.125'), '0.13');
+	assert.equal(normDecimal('12,5'), '12.50');
+	assert.equal(normDecimal('(12.5)'), '-12.50');
+	assert.equal(normDecimal('n/a'), null);
+	assert.equal(countryCode('United Arab Emirates'), 'AE');
+	assert.equal(countryCode('U.A.E.'), 'AE');
+	assert.equal(countryCode('germany'), 'DE');
+	assert.equal(countryCode('in'), 'IN');
+	assert.equal(countryCode('Narnia'), null);
+	assert.equal(emirateCode('Ras Al Khaimah'), 'RAK');
+	assert.equal(flag('AE'), '\u{1F1E6}\u{1F1EA}');
+	assert.deepEqual(countryOptions('en').slice(0, 6).map((o) => o.code), ['AE', 'SA', 'QA', 'KW', 'BH', 'OM']);
+});
+
+test('row mapping: customers and expenses', () => {
+	const c = mapCustomer(['Oasis', 'Oasis LLC', 'AP@OASIS.AE', 'Dubai', 'U.A.E', '100-765-432-100-003'], {
+		name: 0, legal_name: 1, email: 2, city: 3, country: 4, trn: 5, phone: -1, street: -1, region: -1, postal_code: -1
+	});
+	assert.equal(c.kind, 'business');
+	assert.equal(c.email, 'ap@oasis.ae');
+	assert.equal(c.trn, '100765432100003');
+	assert.deepEqual([c.address.country, c.address.emirate], ['AE', 'DXB']);
+	const e = mapExpense(['05/11/2026', 'DEWA', '1,050.00', '1,000'], { date: 0, supplier_name: 1, total: 2, net: 3, vat: -1, supplier_trn: -1, document_number: -1, description: -1, currency: -1 }, 'DMY');
+	assert.deepEqual([e.date, e.net_amount, e.vat_amount, e.treatment, e.description], ['2026-11-05', '1000.00', '50.00', 'standard', 'DEWA']);
+	const zero = mapExpense(['2026-11-05', 'Bank', '25'], { date: 0, supplier_name: 1, net: 2, vat: -1, total: -1, supplier_trn: -1, document_number: -1, description: -1, currency: -1 }, 'DMY');
+	assert.deepEqual([zero.vat_amount, zero.treatment], ['0.00', 'out_of_scope']);
+});
+
+// --- On-device receipt parsing -----------------------------------------------------------------
+import { amountsIn, datesIn, normalizeDigits, parseReceiptText, toSuggestion, trnsIn } from './receipts/parse.ts';
+
+const TODAY = '2026-12-10';
+
+test('receipt: UAE utility tax invoice', () => {
+	const r = parseReceiptText(
+		`DUBAI ELECTRICITY & WATER
+TAX INVOICE No. DEWA-2026-10-555
+TRN 100111222333003
+Date: 2026-10-05
+Electricity October 2026
+Net amount AED 1,000.00
+VAT 5% AED 50.00
+Total AED 1,050.00`,
+		TODAY
+	);
+	assert.equal(r.supplier_name, 'DUBAI ELECTRICITY & WATER');
+	assert.equal(r.supplier_trn, '100111222333003');
+	assert.equal(r.document_number, 'DEWA-2026-10-555');
+	assert.equal(r.date, '2026-10-05');
+	assert.deepEqual([r.net_amount, r.vat_amount, r.total_amount], ['1000.00', '50.00', '1050.00']);
+	assert.equal(r.treatment, 'standard');
+	assert.equal(r.category, 'utilities');
+	assert.equal(r.confidence, 'high');
+	assert.deepEqual(r.issues, []);
+});
+
+test('receipt: restaurant, day-first date, blocked input tax', () => {
+	const r = parseReceiptText(
+		`SHAKE SHACK DUBAI MALL
+Tel: +971 4 123 4567
+TRN: 100 2345 6789 0003
+Simplified Tax Invoice
+Receipt #: 4471
+Date: 12/11/2026 19:42
+2 x ShackBurger 70.00
+1 x Fries 18.00
+Subtotal 83.81
+VAT 5% 4.19
+Total AED 88.00`,
+		TODAY
+	);
+	assert.equal(r.supplier_trn, '100234567890003');
+	assert.equal(r.date, '2026-11-12', 'UAE receipts are day-first');
+	assert.equal(r.document_number, '4471');
+	assert.deepEqual([r.net_amount, r.vat_amount, r.total_amount], ['83.81', '4.19', '88.00']);
+	assert.equal(r.category, 'entertainment');
+	assert.equal(toSuggestion(r).suggestion.recoverable_percent, '0');
+});
+
+test('receipt: foreign SaaS invoice becomes a reverse-charge suggestion', () => {
+	const r = parseReceiptText(
+		`Amazon Web Services EMEA SARL
+Invoice Number: EUINAE26-123456
+Invoice Date: November 2, 2026
+Total Amount Due USD 120.50`,
+		TODAY
+	);
+	assert.equal(r.currency, 'USD');
+	assert.equal(r.treatment, 'reverse_charge');
+	assert.equal(r.vat_amount, '6.03', 'self-assessed 5%');
+	assert.equal(r.date, '2026-11-02');
+	assert.equal(r.category, 'software');
+	assert.ok(r.issues.includes('reverse_charge_guess'));
+});
+
+test('receipt: Arabic digits and labels, OCR-damaged TRN, buyer TRN ignored', () => {
+	assert.equal(normalizeDigits('١٬٠٥٠٫٠٠'), '1,050.00');
+	assert.deepEqual(trnsIn('TRN: 1OO111222333OO3'), ['100111222333003']);
+	const r = parseReceiptText(
+		`مؤسسة النخيل للتجارة
+Customer TRN 100765432100003
+الرقم الضريبي ١٠٠١١١٢٢٢٣٣٣٠٠٣
+التاريخ ٠٥/١٠/٢٠٢٦
+المجموع الفرعي ٢٠٠٫٠٠
+ضريبة القيمة المضافة ١٠٫٠٠
+الإجمالي ٢١٠٫٠٠ درهم`,
+		TODAY
+	);
+	assert.equal(r.supplier_trn, '100111222333003');
+	assert.equal(r.date, '2026-10-05');
+	assert.deepEqual([r.net_amount, r.vat_amount, r.total_amount], ['200.00', '10.00', '210.00']);
+	assert.equal(r.currency, 'AED');
+});
+
+test('receipt: only a VAT-inclusive total → net and VAT derived at 5%', () => {
+	const r = parseReceiptText(`ENOC Station 1043\nTRN 100333444555003\n15-Oct-2026\nSuper 98 40.12 L\nTOTAL AED 105.00\nIncl. VAT`, TODAY);
+	assert.deepEqual([r.net_amount, r.vat_amount, r.total_amount], ['100.00', '5.00', '105.00']);
+	assert.equal(r.date, '2026-10-15');
+	assert.equal(r.category, 'travel');
+	assert.ok(r.issues.includes('vat_derived'));
+});
+
+test('receipt helpers: amounts, dates, garbage', () => {
+	assert.deepEqual(amountsIn('VAT 5% 4.19').map(String), ['419']);
+	assert.deepEqual(amountsIn('Total AED 1,050').map(String), ['105000']);
+	assert.deepEqual(amountsIn('Qty 3 x 12.5%'), []);
+	assert.deepEqual(datesIn('Due 31/02/2026 Bill 28/02/2026', TODAY), ['2026-02-28'], '31 Feb is rejected');
+	assert.deepEqual(datesIn('01/01/2031', TODAY), [], 'future receipts are rejected');
+	const junk = parseReceiptText('~~ ## ..', TODAY);
+	assert.equal(junk.confidence, 'low');
+	assert.ok(junk.issues.includes('unreadable'));
+	assert.deepEqual(toSuggestion({ supplier_trn: '123', net_amount: '1,000.5', date: '2026-13-40' }).suggestion, { net_amount: '1000.50' });
+});
+
+import { merge, readWithNano } from './receipts/reader.ts';
+
+test('receipt: Chrome built-in model is used only when already available, and validated', async () => {
+	const rules = parseReceiptText('SOME SHOP\nTotal 105.00', TODAY);
+	const g = globalThis as { LanguageModel?: unknown };
+	g.LanguageModel = { availability: async () => 'downloadable', create: async () => assert.fail('must not download') };
+	assert.equal(await readWithNano(new Blob(['x'], { type: 'image/png' }), 'x'), null);
+	let prompted: unknown = null;
+	g.LanguageModel = {
+		availability: async () => 'available',
+		create: async () => ({
+			prompt: async (input: unknown, opts: { responseConstraint: object }) => {
+				prompted = { input, opts };
+				return JSON.stringify({ supplier_name: 'Some Shop LLC', supplier_trn: '100111222333003', document_number: '', date: '2026-11-30', description: 'Stationery', currency: 'AED', net_amount: '100.00', vat_amount: '5.00', total_amount: '105.00', category: 'office' });
+			},
+			destroy() {}
+		})
+	};
+	const model = await readWithNano(new Blob(['x'], { type: 'image/png' }), 'x');
+	assert.ok(prompted, 'prompted with image + schema');
+	assert.equal(model?.document_number, undefined, 'empty strings dropped');
+	const merged = merge(rules, model);
+	assert.equal(merged.supplier_trn, '100111222333003');
+	assert.deepEqual([merged.net_amount, merged.vat_amount, merged.total_amount], ['100.00', '5.00', '105.00']);
+	assert.ok(!merged.issues.includes('vat_derived'));
+	// A model answer that does not add up never overrides the amounts.
+	const bad = merge(rules, { net_amount: '90.00', vat_amount: '5.00', total_amount: '105.00', supplier_trn: '123' });
+	assert.equal(bad.net_amount, rules.net_amount);
+	assert.equal(bad.supplier_trn, rules.supplier_trn);
+	delete g.LanguageModel;
+});
+
+import { formatMessage, speakable } from './chat.ts';
+
+test('chat: bold and line breaks without HTML', () => {
+	assert.deepEqual(formatMessage('Total **AED 1,050.00** due\nok'), [
+		[{ text: 'Total ', bold: false }, { text: 'AED 1,050.00', bold: true }, { text: ' due', bold: false }],
+		[{ text: 'ok', bold: false }]
+	]);
+	assert.deepEqual(formatMessage('<b>x</b> **unclosed'), [[{ text: '<b>x</b> **unclosed', bold: false }]]);
+	assert.deepEqual(formatMessage(''), [[]]);
+});
+
+import { pageWindow, paginate } from './paging.ts';
+
+test('paging: clamping, bounds and compact window', () => {
+	assert.deepEqual(paginate(100, 1, 10), { page: 1, pages: 10, start: 0, end: 10 });
+	assert.deepEqual(paginate(100, 99, 25), { page: 4, pages: 4, start: 75, end: 100 });
+	assert.deepEqual(paginate(0, 3, 10), { page: 1, pages: 1, start: 0, end: 0 });
+	assert.deepEqual(paginate(23, 3, 10), { page: 3, pages: 3, start: 20, end: 23 });
+	assert.deepEqual(pageWindow(1, 10), [1, 2, null, 10]);
+	assert.deepEqual(pageWindow(5, 10), [1, null, 4, 5, 6, null, 10]);
+	assert.deepEqual(pageWindow(2, 3), [1, 2, 3]);
+	assert.deepEqual(pageWindow(1, 1), [1]);
+});
+
+test('licence reminder: from 3 months before expiry, stages for re-showing, gone once renewed', () => {
+	assert.equal(addMonths('2026-11-30', 3), '2027-02-28');
+	assert.equal(addMonths('2026-12-10', 3), '2027-03-10');
+	const today = '2026-12-10';
+	assert.equal(licenceNotice(undefined, today), null);
+	assert.equal(licenceNotice('2027-03-11', today), null, 'more than 3 months away');
+	assert.equal(licenceNotice('2028-01-01', today), null, 'renewed');
+	assert.deepEqual(
+		[licenceNotice('2027-03-10', today)?.key, licenceNotice('2027-01-10', today)?.key, licenceNotice('2026-12-10', today)?.code],
+		['licence:2027-03-10:3m', 'licence:2027-01-10:1m', 'licence_expiry']
+	);
+	const late = licenceNotice('2026-12-09', today, '/x');
+	assert.equal(late?.code, 'licence_expired');
+	assert.equal(late?.tone, 'danger');
+	assert.equal(late?.href, '/x');
+});
+
+test('replies read aloud: markdown stripped, long answers cut at a sentence', () => {
+	assert.equal(speakable('Created a **draft invoice**:\n- `INV-1` for [Oasis](/c/1)'), 'Created a draft invoice: INV-1 for Oasis');
+	const long = 'This sentence is long enough. '.repeat(80);
+	const spoken = speakable(long);
+	assert.ok(spoken.length <= 1500 && spoken.endsWith('.'), spoken.slice(-20));
+	assert.equal(speakable('   '), '');
+});
+
+test('time durations: decimal hours, h:mm and minutes', () => {
+	assert.equal(parseDuration('1.5'), 90);
+	assert.equal(parseDuration('1,25'), 75);
+	assert.equal(parseDuration('1:30'), 90);
+	assert.equal(parseDuration('45m'), 45);
+	assert.equal(parseDuration('2h'), 120);
+	assert.equal(parseDuration(''), 0);
+	assert.equal(parseDuration('1:75'), null);
+	assert.equal(parseDuration('abc'), null);
+	assert.equal(formatDuration(90), '1:30');
+	assert.equal(formatDuration(5), '0:05');
+});

@@ -1,0 +1,131 @@
+// Invoice totals, mirroring the server algorithm in docs/API.md.
+// Exact decimal arithmetic on BigInt: a value is `v / 10^s`. No floats touch money.
+import type { Line, Payment, TaxCategory, Totals } from './types';
+
+type Dec = { v: bigint; s: number };
+
+const DEC_RE = /^-?\d+(\.\d+)?$/;
+
+export function parseDec(input: string | undefined | null): Dec | null {
+	const str = (input ?? '').trim();
+	if (!DEC_RE.test(str)) return null;
+	const [int, frac = ''] = str.split('.');
+	return { v: BigInt(int + frac), s: frac.length };
+}
+
+const pow10 = (n: number) => 10n ** BigInt(n);
+
+/** Round to 2 decimals, half away from zero. Returns cents. */
+function round2(d: Dec): bigint {
+	if (d.s <= 2) return d.v * pow10(2 - d.s);
+	const div = pow10(d.s - 2);
+	const neg = d.v < 0n;
+	const abs = neg ? -d.v : d.v;
+	let q = abs / div;
+	if ((abs % div) * 2n >= div) q += 1n;
+	return neg ? -q : q;
+}
+
+const mul = (a: Dec, b: Dec): Dec => ({ v: a.v * b.v, s: a.s + b.s });
+const cents = (c: bigint): Dec => ({ v: c, s: 2 });
+
+/** Format cents as a plain decimal string with 2 decimals ("-12.50"). */
+export function fmtCents(c: bigint): string {
+	const neg = c < 0n;
+	const abs = neg ? -c : c;
+	const frac = (abs % 100n).toString().padStart(2, '0');
+	return `${neg ? '-' : ''}${abs / 100n}.${frac}`;
+}
+
+export function rateOf(cat: TaxCategory): string | null {
+	if (cat === 'S' || cat === 'AE') return '5';
+	if (cat === 'Z') return '0';
+	return null;
+}
+
+const ZERO: Dec = { v: 0n, s: 0 };
+
+/** Line net amount in cents (gross − discount). Invalid input counts as zero. */
+export function lineNet(line: Pick<Line, 'quantity' | 'unit_price' | 'discount_percent'>): bigint {
+	const gross = round2(mul(parseDec(line.quantity) ?? ZERO, parseDec(line.unit_price) ?? ZERO));
+	const pct = parseDec(line.discount_percent) ?? ZERO;
+	// gross × pct / 100: dividing by 100 is two more decimal places of scale
+	const discount = round2({ v: gross * pct.v, s: 2 + pct.s + 2 });
+	return gross - discount;
+}
+
+/** VAT actually charged on the document: S at 5%, everything else (incl. reverse charge) 0. */
+function chargedRate(cat: TaxCategory): bigint {
+	return cat === 'S' ? 5n : 0n;
+}
+
+const taxOf = (netCents: bigint, cat: TaxCategory): bigint =>
+	round2({ v: netCents * chargedRate(cat), s: 4 });
+
+export function computeTotals(
+	lines: Line[],
+	payments: Pick<Payment, 'amount'>[] = [],
+	exchangeRate?: string,
+	currency = 'AED'
+): Totals {
+	const fx = currency === 'AED' ? { v: 1n, s: 0 } : (parseDec(exchangeRate) ?? { v: 1n, s: 0 });
+	const aed = (c: bigint) => round2(mul(cents(c), fx));
+
+	const groups = new Map<string, { category: TaxCategory; rate: string | null; taxable: bigint }>();
+	const lineOut: Totals['lines'] = [];
+	let net = 0n;
+
+	for (const line of lines) {
+		const n = lineNet(line);
+		const tax = taxOf(n, line.tax_category);
+		net += n;
+		lineOut.push({ net: fmtCents(n), tax: fmtCents(tax), net_aed: fmtCents(aed(n)), tax_aed: fmtCents(aed(tax)) });
+		const rate = rateOf(line.tax_category);
+		const key = `${line.tax_category}|${rate}`;
+		const g = groups.get(key) ?? { category: line.tax_category, rate, taxable: 0n };
+		g.taxable += n;
+		groups.set(key, g);
+	}
+
+	let taxTotal = 0n;
+	const breakdown = [...groups.values()].map((g) => {
+		const tax = taxOf(g.taxable, g.category);
+		taxTotal += tax;
+		return { category: g.category, rate: g.rate, taxable: fmtCents(g.taxable), tax: fmtCents(tax) };
+	});
+
+	const inclusive = net + taxTotal;
+	const paid = payments.reduce((sum, p) => sum + round2(parseDec(p.amount) ?? ZERO), 0n);
+	const due = inclusive - paid > 0n ? inclusive - paid : 0n;
+
+	return {
+		line_total: fmtCents(net),
+		tax_exclusive: fmtCents(net),
+		tax_total: fmtCents(taxTotal),
+		tax_inclusive: fmtCents(inclusive),
+		paid: fmtCents(paid),
+		due: fmtCents(due),
+		breakdown,
+		tax_total_aed: fmtCents(aed(taxTotal)),
+		tax_inclusive_aed: fmtCents(aed(inclusive)),
+		lines: lineOut
+	};
+}
+
+/** `amount × pct / 100`, rounded half away from zero to 2 decimals ("" for invalid input). */
+export function percentOf(amount: string | undefined | null, pct: string | number): string {
+	const a = parseDec(amount);
+	const p = parseDec(String(pct));
+	if (!a || !p) return '';
+	return fmtCents(round2({ v: a.v * p.v, s: a.s + p.s + 2 }));
+}
+
+/** Sum of decimal strings as a 2-decimal string; invalid entries count as zero. */
+export function sumAmounts(values: (string | null | undefined)[]): string {
+	return fmtCents(values.reduce((acc, v) => acc + round2(parseDec(v) ?? ZERO), 0n));
+}
+
+/** Suggested VAT for a purchase: 5% when charged or self-assessed (reverse charge, imports), otherwise 0. */
+export function suggestVat(net: string, treatment: string): string {
+	return ['standard', 'reverse_charge', 'import_goods'].includes(treatment) ? percentOf(net, 5) : '0.00';
+}

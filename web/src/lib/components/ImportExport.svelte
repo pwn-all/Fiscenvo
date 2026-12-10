@@ -1,0 +1,297 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { downloadBlob, getBlob, post } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { canWrite, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { today } from '#lib/format.ts';
+	import { autoMap, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
+	import type { ImportResult } from '#lib/types.ts';
+	import Field from './Field.svelte';
+	import Icon from './Icon.svelte';
+
+	let { cid }: { cid: string } = $props();
+	const MAX_ROWS = 5000;
+
+	// Export -------------------------------------------------------------------------------------
+	async function backup() {
+		const password = await ask({ title: t('io.backup_title'), body: t('io.backup_body'), confirm: t('common.download'), password: true });
+		if (!password) return;
+		try {
+			const data = await post<unknown>(`/api/companies/${cid}/export`, { password });
+			downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), `e-invoicing-backup-${today()}.json`);
+			toast(t('io.backup_done'));
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	async function exportCsv(entity: 'customers' | 'invoices' | 'expenses') {
+		try {
+			downloadBlob(await getBlob(`/api/companies/${cid}/export/${entity}.csv`), `${entity}-${today()}.csv`);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	const readText = (input: HTMLInputElement) => {
+		const file = input.files?.[0];
+		input.value = '';
+		return file ? file.text().then((text) => ({ name: file.name, text })) : null;
+	};
+
+	const created = (r: ImportResult) => Object.values(r.created).reduce((a, n) => a + (n ?? 0), 0);
+
+	// Restore from a Fiscenvo backup --------------------------------------------------------
+	let backupFile = $state<{ name: string; data: unknown } | null>(null);
+	let backupResult = $state<ImportResult | null>(null);
+	let backupError = $state('');
+	let busy = $state(false);
+
+	async function importBackup(dryRun: boolean) {
+		if (!backupFile) return;
+		busy = true;
+		try {
+			backupResult = await post<ImportResult>(`/api/companies/${cid}/import/backup`, { backup: backupFile.data, dry_run: dryRun });
+			if (!dryRun) {
+				toast(t('io.imported', { n: created(backupResult) }));
+				backupFile = null;
+			}
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function pickBackup(e: Event) {
+		const picked = await readText(e.currentTarget as HTMLInputElement);
+		if (!picked) return;
+		backupError = '';
+		backupResult = null;
+		try {
+			const data = JSON.parse(picked.text);
+			if (data?.format !== 'fiscenvo/backup') throw new Error();
+			backupFile = { name: picked.name, data };
+			await importBackup(true);
+		} catch {
+			backupFile = null;
+			backupError = t('io.bad_backup');
+		}
+	}
+
+	// CSV from other apps --------------------------------------------------------------------------
+	type Preset = 'zoho' | 'quickbooks' | 'xero' | 'other';
+	// Typical date layout of each app's export; the user can change it.
+	const PRESET_DATES: Record<Preset, DateFormat> = { zoho: 'YMD', quickbooks: 'MDY', xero: 'DMY', other: 'DMY' };
+	let kind = $state<ImportKind>('customers');
+	let preset = $state<Preset>('zoho');
+	let dateFmt = $state<DateFormat>('DMY');
+	let csv = $state<(Csv & { name: string }) | null>(null);
+	let mapping = $state<Mapping>({});
+	let csvResult = $state<ImportResult | null>(null);
+	let csvError = $state('');
+
+	async function pickCsv(e: Event) {
+		const picked = await readText(e.currentTarget as HTMLInputElement);
+		if (!picked) return;
+		csvError = '';
+		csvResult = null;
+		const parsed = parseCsv(picked.text);
+		if (!parsed.headers.length || !parsed.rows.length) {
+			csv = null;
+			csvError = t('io.empty_csv');
+			return;
+		}
+		csv = { ...parsed, name: picked.name };
+		mapping = autoMap(parsed.headers, kind);
+	}
+
+	// Re-map when the data type changes; apply the source app's usual date layout when the preset changes.
+	$effect(() => {
+		const k = kind;
+		untrack(() => {
+			csvResult = null;
+			if (csv) mapping = autoMap(csv.headers, k);
+		});
+	});
+	$effect(() => {
+		dateFmt = PRESET_DATES[preset];
+	});
+
+	const fields = $derived(Object.keys(SYNONYMS[kind]));
+	const columnOpts = $derived([{ value: -1, label: '—' }, ...(csv?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
+	const rows = $derived(
+		csv ? csv.rows.map((r) => (kind === 'customers' ? mapCustomer(r.cells, mapping) : mapExpense(r.cells, mapping, dateFmt))) : []
+	);
+	const preview = $derived(rows.slice(0, 10) as Record<string, any>[]);
+	const lineOf = (row: number) => csv?.rows[row]?.line ?? row + 2;
+
+	async function runCsv(dryRun: boolean) {
+		if (!csv) return;
+		if (rows.length > MAX_ROWS) return (csvError = t('io.too_many', { n: MAX_ROWS }));
+		busy = true;
+		try {
+			csvResult = await post<ImportResult>(`/api/companies/${cid}/import/${kind}`, { rows, dry_run: dryRun });
+			if (!dryRun) {
+				toast(t('io.imported', { n: created(csvResult) }));
+				csv = null;
+			}
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	const presets = $derived((['zoho', 'quickbooks', 'xero', 'other'] as const).map((p) => ({ value: p, label: tc('io.preset', p) })));
+	const kinds = $derived((['customers', 'expenses'] as const).map((k) => ({ value: k, label: tc('io.kind', k) })));
+	const dateFmts = $derived((['DMY', 'MDY', 'YMD'] as const).map((f) => ({ value: f, label: tc('io.date', f) })));
+	const previewCols = $derived(
+		kind === 'customers'
+			? (['name', 'legal_name', 'trn', 'email', 'city', 'country'] as const)
+			: (['date', 'supplier_name', 'document_number', 'net_amount', 'vat_amount', 'treatment'] as const)
+	);
+	const cell = (r: Record<string, any>, k: string) => (k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? ''));
+</script>
+
+{#snippet result(r: ImportResult, line: (row: number) => number)}
+	<div class="stack tight" role="status">
+		<p class="strong">
+			{r.dry_run ? t('io.dry_summary', { n: created(r), skipped: r.skipped, errors: r.errors.length }) : t('io.summary', { n: created(r), skipped: r.skipped, errors: r.errors.length })}
+		</p>
+		{#if Object.keys(r.created).length > 1}
+			<p class="small muted">{Object.entries(r.created).map(([k, n]) => `${tc('io.kind', k)}: ${n}`).join(' · ')}</p>
+		{/if}
+		{#if r.errors.length}
+			<ul class="errors small">
+				{#each r.errors.slice(0, 50) as e (e.row)}
+					<li>
+						<span class="strong">{t('io.line', { n: line(e.row) })}</span>
+						{Object.entries(e.fields).map(([f, code]) => `${tc('io.field', f.replace(/^address\./, ''))}: ${tc('v', code)}`).join(' · ')}
+					</li>
+				{/each}
+			</ul>
+			{#if r.errors.length > 50}<p class="small muted">{t('io.more_errors', { n: r.errors.length - 50 })}</p>{/if}
+		{/if}
+	</div>
+{/snippet}
+
+<div class="stack loose">
+	{#if !canWrite()}<div class="alert">{t('set.read_only')}</div>{/if}
+
+	<section class="card stack">
+		<h2>{t('io.export')}</h2>
+		<p class="small muted">{t('io.export_sub')}</p>
+		<div class="row">
+			{#if isAdmin()}<button class="btn primary" onclick={backup}><Icon name="database" size={18} />{t('io.backup')}</button>{/if}
+			{#if canWrite()}
+				{#each ['customers', 'invoices', 'expenses'] as const as x (x)}
+					<button class="btn" onclick={() => exportCsv(x)}><Icon name="download" size={18} />{tc('io.csv', x)}</button>
+				{/each}
+			{/if}
+		</div>
+		<p class="small muted">{t('io.export_note')}</p>
+	</section>
+
+	{#if isAdmin()}
+		<section class="card stack">
+			<h2>{t('io.restore')}</h2>
+			<p class="small muted">{t('io.restore_sub')}</p>
+			<div class="row">
+				<label class="btn">
+					<Icon name="upload" size={18} />{t('io.pick_backup')}
+					<input class="sr-only" type="file" accept="application/json,.json" onchange={pickBackup} />
+				</label>
+				{#if backupFile}<span class="small">{backupFile.name}</span>{/if}
+			</div>
+			{#if backupError}<p class="err" role="alert">{backupError}</p>{/if}
+			{#if backupResult}
+				{@render result(backupResult, (row) => row + 1)}
+				{#if backupResult.dry_run && backupFile && created(backupResult)}
+					<div class="row end"><button class="btn primary" onclick={() => importBackup(false)} disabled={busy}>{t('io.confirm')}</button></div>
+				{/if}
+			{/if}
+		</section>
+	{/if}
+
+	{#if canWrite()}
+		<section class="card stack">
+			<h2>{t('io.csv_import')}</h2>
+			<p class="small muted">{t('io.csv_sub')}</p>
+			<div class="grid c3">
+				<Field id="io-kind" label={t('io.what')} bind:value={kind} options={kinds} />
+				<Field id="io-preset" label={t('io.source')} bind:value={preset} options={presets} />
+				<Field id="io-date" label={t('io.date_format')} bind:value={dateFmt} options={dateFmts} />
+			</div>
+			<div class="row">
+				<label class="btn">
+					<Icon name="upload" size={18} />{t('io.pick_csv')}
+					<input class="sr-only" type="file" accept=".csv,text/csv" onchange={pickCsv} />
+				</label>
+				{#if csv}<span class="small">{t('io.rows', { name: csv.name, n: csv.rows.length })}</span>{/if}
+			</div>
+			{#if csvError}<p class="err" role="alert">{csvError}</p>{/if}
+
+			{#if csv}
+				<h3 class="section-title">{t('io.mapping')}</h3>
+				<div class="grid c3">
+					{#each fields as f (kind + f)}
+						<Field id="io-map-{f}" label={tc('io.field', f)} bind:value={mapping[f]} options={columnOpts} oninput={() => (csvResult = null)} />
+					{/each}
+				</div>
+
+				<h3 class="section-title">{t('io.preview')}</h3>
+				<div class="table-wrap">
+					<table>
+						<thead><tr><th>#</th>{#each previewCols as c (c)}<th>{tc('io.field', c)}</th>{/each}</tr></thead>
+						<tbody>
+							{#each preview as r, i (i)}
+								<tr><td class="muted">{lineOf(i)}</td>{#each previewCols as c (c)}<td dir="auto">{cell(r, c)}</td>{/each}</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+
+				{#if csvResult}{@render result(csvResult, lineOf)}{/if}
+				<div class="row end">
+					<button class="btn" onclick={() => runCsv(true)} disabled={busy}>{t('io.check')}</button>
+					{#if csvResult?.dry_run && created(csvResult)}
+						<button class="btn primary" onclick={() => runCsv(false)} disabled={busy}>{t('io.confirm_n', { n: created(csvResult) })}</button>
+					{/if}
+				</div>
+			{/if}
+		</section>
+	{/if}
+</div>
+
+<style>
+	label.btn {
+		cursor: pointer;
+	}
+	.errors {
+		margin: 0;
+		padding-inline-start: 18px;
+		max-height: 260px;
+		overflow-y: auto;
+	}
+	.table-wrap {
+		overflow-x: auto;
+	}
+	table {
+		width: 100%;
+		border-collapse: collapse;
+		font-size: 0.85rem;
+	}
+	th,
+	td {
+		padding: 6px 8px;
+		border-block-end: 1px solid var(--border);
+		text-align: start;
+		white-space: nowrap;
+	}
+	th {
+		color: var(--muted);
+		font-weight: 550;
+	}
+</style>

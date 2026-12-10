@@ -1,0 +1,1949 @@
+//! Bank accounts, statement import (CSV, MT940, CAMT.053) and reconciliation.
+//!
+//! Statement lines are encrypted with the company key; the account, booking date, status and a salted
+//! duplicate hash stay in plaintext for queries. Matching a line to invoices records the payments on
+//! the invoices, and matching it to expenses links them: those documents post to the ledger
+//! themselves. Only lines categorised straight to an account post from here (`postings`).
+//! Automation (rules, unambiguous invoice matches) runs whenever a member opens the app.
+mod statement;
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::delete, routing::get, routing::post, routing::put};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::Date;
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::ai::{self, Part};
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::expenses::{self, CATEGORIES, ExpenseData, TREATMENTS};
+use crate::invoices::{self, PaymentIn};
+use crate::ledger::{self, PostLine, Posting, acct};
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, crypto};
+pub use statement::{CsvMapping, Line};
+
+const MAX_STATEMENT: usize = 6 * 1024 * 1024;
+const AED: &str = "AED";
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct AccountData {
+    name: String,
+    bank: Option<String>,
+    iban: Option<String>,
+    currency: String,
+    /// Ledger account of this bank account (1010–1099).
+    ledger_code: String,
+    opening_balance: Decimal,
+    opening_date: Option<String>,
+    /// AED per unit of the account currency (postings are in AED).
+    exchange_rate: Option<Decimal>,
+    /// Secret salt of the duplicate-detection hashes (kept inside the encrypted record).
+    salt: String,
+    /// Column mapping of the last CSV import, reused next time.
+    csv: Option<CsvMapping>,
+}
+
+impl AccountData {
+    fn rate(&self) -> Decimal {
+        if self.currency == AED { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct TxData {
+    /// Signed, in the account currency: money in is positive.
+    amount: Decimal,
+    description: String,
+    reference: Option<String>,
+    counterparty: Option<String>,
+    balance: Option<Decimal>,
+    links: Vec<Link>,
+    /// Ledger account the line is categorised to.
+    account: Option<String>,
+    ignored: bool,
+    /// "rule" or "auto" when automation reconciled it.
+    by: Option<String>,
+    rule_id: Option<Uuid>,
+    note: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Link {
+    /// "invoice" or "expense".
+    kind: String,
+    id: Uuid,
+    /// The payment recorded on the invoice by this match.
+    payment_id: Option<Uuid>,
+    amount: Decimal,
+    label: String,
+}
+
+impl TxData {
+    fn status(&self) -> &'static str {
+        if !self.links.is_empty() {
+            "matched"
+        } else if self.account.is_some() {
+            "categorised"
+        } else if self.ignored {
+            "ignored"
+        } else {
+            "unmatched"
+        }
+    }
+
+    /// Everything the bank tells us about the line, for matching.
+    fn text(&self) -> String {
+        [Some(self.description.as_str()), self.counterparty.as_deref(), self.reference.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+struct Tx {
+    id: Uuid,
+    account_id: Uuid,
+    import_id: Option<Uuid>,
+    date: Date,
+    data: TxData,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct RuleData {
+    /// Case-insensitive text the bank line must contain.
+    contains: String,
+    /// "in", "out" or "any".
+    direction: String,
+    /// Categorise to this ledger account…
+    account: Option<String>,
+    /// …or create an expense (money out only).
+    supplier: Option<String>,
+    category: Option<String>,
+    treatment: Option<String>,
+    /// Apply without asking.
+    auto: bool,
+}
+
+impl RuleData {
+    fn matches(&self, d: &TxData) -> bool {
+        let direction_ok = match self.direction.as_str() {
+            "in" => d.amount > Decimal::ZERO,
+            "out" => d.amount < Decimal::ZERO,
+            _ => true,
+        };
+        direction_ok && d.text().to_uppercase().contains(&self.contains.to_uppercase())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+async fn load_accounts(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, AccountData)>> {
+    let rows = sqlx::query("SELECT id, data FROM bank_accounts WHERE company_id = $1 ORDER BY created_at")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok((id, open_doc(&ctx.dek, "bank_accounts", id, r.get::<Vec<u8>, _>("data").as_slice())?))
+        })
+        .collect()
+}
+
+async fn load_account(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<AccountData> {
+    let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM bank_accounts WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    open_doc(&ctx.dek, "bank_accounts", id, &data)
+}
+
+async fn save_account(st: &AppState, ctx: &CompanyCtx, id: Uuid, a: &AccountData) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE bank_accounts SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "bank_accounts", id, a))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn decode_tx(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Tx> {
+    let id: Uuid = r.get("id");
+    Ok(Tx {
+        id,
+        account_id: r.get("account_id"),
+        import_id: r.get("import_id"),
+        date: r.get("date"),
+        data: open_doc(&ctx.dek, "bank_transactions", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+    })
+}
+
+async fn load_txs(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>, status: Option<&str>) -> AppResult<Vec<Tx>> {
+    let rows = sqlx::query(
+        "SELECT id, account_id, import_id, date, data FROM bank_transactions WHERE company_id = $1 \
+         AND ($2::uuid IS NULL OR account_id = $2) AND ($3::text IS NULL OR status = $3) ORDER BY date DESC, created_at DESC",
+    )
+    .bind(ctx.id)
+    .bind(account)
+    .bind(status)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode_tx(ctx, r)).collect()
+}
+
+async fn load_tx(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Tx> {
+    let r = sqlx::query(
+        "SELECT id, account_id, import_id, date, data FROM bank_transactions WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode_tx(ctx, &r)
+}
+
+async fn save_tx(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "UPDATE bank_transactions SET data = $3, status = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+    )
+    .bind(t.id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "bank_transactions", t.id, &t.data))
+    .bind(t.data.status())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn load_rules(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, RuleData)>> {
+    let rows = sqlx::query("SELECT id, data FROM bank_rules WHERE company_id = $1 ORDER BY created_at")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok((id, open_doc(&ctx.dek, "bank_rules", id, r.get::<Vec<u8>, _>("data").as_slice())?))
+        })
+        .collect()
+}
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "bank_accounts.data",
+        aad: "bank_accounts",
+        select: "SELECT id, data FROM bank_accounts WHERE company_id = $1",
+        update: "UPDATE bank_accounts SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "bank_imports.data",
+        aad: "bank_imports",
+        select: "SELECT id, data FROM bank_imports WHERE company_id = $1",
+        update: "UPDATE bank_imports SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "bank_transactions.data",
+        aad: "bank_transactions",
+        select: "SELECT id, data FROM bank_transactions WHERE company_id = $1",
+        update: "UPDATE bank_transactions SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "bank_rules.data",
+        aad: "bank_rules",
+        select: "SELECT id, data FROM bank_rules WHERE company_id = $1",
+        update: "UPDATE bank_rules SET data = $2 WHERE id = $1",
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Ledger accounts
+// ---------------------------------------------------------------------------
+
+fn bank_code_ok(code: &str) -> bool {
+    code.len() == 4 && code.bytes().all(|b| b.is_ascii_digit()) && ("1010".."1100").contains(&code)
+}
+
+fn next_code(accounts: &[(Uuid, AccountData)]) -> Option<String> {
+    (1010..1100).map(|n| n.to_string()).find(|c| !accounts.iter().any(|(_, a)| a.ledger_code == *c))
+}
+
+/// Accounts a line can be categorised to: the standard chart plus the company's own accounts (the
+/// generic bank account replaced by the real ones).
+fn ledger_accounts(accounts: &[(Uuid, AccountData)], custom: &[ledger::CustomAccount]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = ledger::DEFAULT_ACCOUNTS
+        .iter()
+        .filter(|(code, ..)| *code != acct::BANK)
+        .map(|(code, name, _)| (code.to_string(), name.to_string()))
+        .collect();
+    let extra: Vec<(String, String)> = custom
+        .iter()
+        .filter(|c| !out.iter().any(|(code, _)| *code == c.code))
+        .map(|c| (c.code.clone(), c.name.clone()))
+        .collect();
+    out.extend(extra);
+    out.extend(accounts.iter().map(|(_, a)| (a.ledger_code.clone(), a.name.clone())));
+    out.sort();
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Accounts API
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AccountIn {
+    name: String,
+    bank: Option<String>,
+    iban: Option<String>,
+    currency: Option<String>,
+    opening_balance: Decimal,
+    opening_date: Option<String>,
+    exchange_rate: Option<Decimal>,
+}
+
+fn apply_account(a: &mut AccountData, req: AccountIn) -> AppResult<()> {
+    a.name = req.name;
+    a.bank = req.bank;
+    a.iban = req.iban.map(|i| v::compact_upper(&i));
+    a.currency = req.currency.map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| AED.into());
+    a.opening_balance = req.opening_balance;
+    a.opening_date = req.opening_date;
+    a.exchange_rate = if a.currency == AED { None } else { req.exchange_rate };
+    let mut e = Errors::default();
+    e.text("name", &a.name, 1, 100);
+    e.opt_text("bank", &a.bank, 100);
+    e.opt("iban", &a.iban, v::is_iban, "invalid_iban");
+    if !v::is_currency(&a.currency) {
+        e.add("currency", "invalid");
+    }
+    match a.exchange_rate {
+        None if a.currency != AED => e.add("exchange_rate", "required"),
+        Some(r) => e.decimal("exchange_rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6),
+        None => {}
+    }
+    e.decimal(
+        "opening_balance",
+        a.opening_balance,
+        Decimal::from(-1_000_000_000_000i64),
+        Decimal::from(1_000_000_000_000i64),
+        2,
+    );
+    if a.opening_date.as_deref().is_some_and(|d| v::parse_date(d).is_none()) {
+        e.add("opening_date", "invalid_date");
+    }
+    e.finish()
+}
+
+fn account_json(id: Uuid, a: &AccountData, lines: &[&Tx]) -> Value {
+    let since = a.opening_date.as_deref().and_then(v::parse_date);
+    let moved: Decimal = lines.iter().filter(|t| since.is_none_or(|s| t.date >= s)).map(|t| t.data.amount).sum();
+    // Lines arrive newest first: the first one with a bank balance is the latest statement balance.
+    let statement = lines.iter().find_map(|t| t.data.balance);
+    let unmatched = lines.iter().filter(|t| t.data.status() == "unmatched").count();
+    json!({
+        "id": id, "name": a.name, "bank": a.bank, "iban": a.iban, "currency": a.currency, "ledger_code": a.ledger_code,
+        "opening_balance": a.opening_balance, "opening_date": a.opening_date, "exchange_rate": a.exchange_rate,
+        "balance": a.opening_balance + moved, "statement_balance": statement,
+        "last_date": lines.first().map(|t| t.date.to_string()),
+        "counts": { "unmatched": unmatched, "total": lines.len() },
+        "has_mapping": a.csv.is_some(),
+    })
+}
+
+async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let accounts = load_accounts(st, ctx).await?;
+    let custom = ledger::settings(st, ctx).await?.accounts;
+    let txs = load_txs(st, ctx, None, None).await?;
+    let list: Vec<Value> = accounts
+        .iter()
+        .map(|(id, a)| account_json(*id, a, &txs.iter().filter(|t| t.account_id == *id).collect::<Vec<_>>()))
+        .collect();
+    Ok(json!({
+        "accounts": list,
+        "ledger_accounts": ledger_accounts(&accounts, &custom).into_iter().map(|(code, name)| json!({ "code": code, "name": name })).collect::<Vec<_>>(),
+    }))
+}
+
+async fn list_accounts(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(accounts_overview(&st, &ctx).await?))
+}
+
+async fn create_account(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<AccountIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let accounts = load_accounts(&st, &ctx).await?;
+    let mut a = AccountData {
+        salt: crypto::hex(&crypto::random_bytes::<16>()),
+        ledger_code: next_code(&accounts)
+            .ok_or_else(|| AppError::conflict("too_many_accounts", "At most 90 bank accounts"))?,
+        ..Default::default()
+    };
+    apply_account(&mut a, req)?;
+    debug_assert!(bank_code_ok(&a.ledger_code));
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO bank_accounts (id, company_id, data) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "bank_accounts", id, &a))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "bank.account_created", json!({ "account_id": id })).await;
+    Ok((StatusCode::CREATED, Json(account_json(id, &a, &[]))).into_response())
+}
+
+async fn update_account(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<AccountIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut a = load_account(&st, &ctx, id).await?;
+    let currency = a.currency.clone();
+    apply_account(&mut a, req)?;
+    let lines = load_txs(&st, &ctx, Some(id), None).await?;
+    if a.currency != currency && !lines.is_empty() {
+        return Err(AppError::field("currency", "locked"));
+    }
+    save_account(&st, &ctx, id, &a).await?;
+    ctx.audit(&st.db, "bank.account_updated", json!({ "account_id": id })).await;
+    Ok(Json(account_json(id, &a, &lines.iter().collect::<Vec<_>>())))
+}
+
+async fn delete_account(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    load_account(&st, &ctx, id).await?;
+    let reconciled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM bank_transactions WHERE account_id = $1 AND status IN ('matched', 'categorised')",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    if reconciled > 0 {
+        return Err(AppError::conflict("reconciled", "Undo the reconciled lines of this account first"));
+    }
+    sqlx::query("DELETE FROM bank_accounts WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    ctx.audit(&st.db, "bank.account_deleted", json!({ "account_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Import
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ImportIn {
+    content: String,
+    format: Option<String>,
+    mapping: Option<CsvMapping>,
+    filename: Option<String>,
+}
+
+/// Stable per-line keys: identical lines in one file are told apart by their occurrence number, so a
+/// statement that overlaps an earlier one only adds the new lines.
+fn dedupe_keys(salt: &str, lines: &[Line]) -> Vec<Vec<u8>> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    lines
+        .iter()
+        .map(|l| {
+            let base = format!(
+                "{}|{}|{}|{}",
+                l.date,
+                l.amount.normalize(),
+                l.description.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase(),
+                l.reference.as_deref().unwrap_or("")
+            );
+            let n = seen.entry(base.clone()).or_default();
+            *n += 1;
+            crypto::sha256(format!("{salt}|{base}|{n}").as_bytes()).to_vec()
+        })
+        .collect()
+}
+
+struct Prepared {
+    parsed: statement::Parsed,
+    keys: Vec<Vec<u8>>,
+    duplicate: Vec<bool>,
+    warnings: Vec<&'static str>,
+}
+
+async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> AppResult<Prepared> {
+    if req.content.len() > MAX_STATEMENT {
+        return Err(AppError::field("content", "too_large"));
+    }
+    let format = match req.format.as_deref() {
+        Some(f @ ("csv" | "mt940" | "camt053")) => f,
+        _ => statement::detect(&req.content),
+    };
+    let mapping = req.mapping.clone().or_else(|| (format == "csv").then(|| a.csv.clone()).flatten());
+    let mut parsed =
+        statement::parse(&req.content, format, mapping).map_err(|_| AppError::field("content", "unreadable"))?;
+    // A remembered mapping that no longer fits (a different layout) falls back to detection.
+    if format == "csv" && req.mapping.is_none() && parsed.lines.is_empty() && a.csv.is_some() {
+        parsed = statement::parse(&req.content, format, None).map_err(|_| AppError::field("content", "unreadable"))?;
+    }
+    let keys = dedupe_keys(&a.salt, &parsed.lines);
+    let existing: HashSet<Vec<u8>> =
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT dedupe FROM bank_transactions WHERE account_id = $1")
+            .bind(id)
+            .fetch_all(&st.db)
+            .await?
+            .into_iter()
+            .collect();
+    let duplicate = keys.iter().map(|k| existing.contains(k)).collect();
+    let mut warnings = Vec::new();
+    let stated = parsed.account.as_deref().map(v::compact_upper);
+    if let (Some(iban), Some(stated)) = (&a.iban, &stated) {
+        if !stated.contains(iban.as_str()) && !iban.ends_with(stated.as_str()) {
+            warnings.push("other_account");
+        }
+    }
+    if parsed.currency.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case(&a.currency)) {
+        warnings.push("other_currency");
+    }
+    Ok(Prepared { parsed, keys, duplicate, warnings })
+}
+
+fn line_json(l: &Line) -> Value {
+    json!({ "date": l.date.to_string(), "amount": l.amount, "description": l.description, "reference": l.reference,
+            "counterparty": l.counterparty, "balance": l.balance })
+}
+
+async fn preview(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<ImportIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let a = load_account(&st, &ctx, id).await?;
+    let p = prepare(&st, id, &a, &req).await?;
+    let lines: Vec<Value> = p
+        .parsed
+        .lines
+        .iter()
+        .zip(&p.duplicate)
+        .map(|(l, d)| {
+            let mut j = line_json(l);
+            j["duplicate"] = json!(d);
+            j
+        })
+        .collect();
+    let duplicates = p.duplicate.iter().filter(|d| **d).count();
+    Ok(Json(json!({
+        "format": p.parsed.format, "mapping": p.parsed.mapping, "headers": p.parsed.headers, "sample": p.parsed.sample,
+        "errors": p.parsed.errors.iter().map(|(row, what)| json!({ "row": row, "problem": what })).collect::<Vec<_>>(),
+        "warnings": p.warnings, "lines": lines, "new": lines.len() - duplicates, "duplicates": duplicates,
+    })))
+}
+
+async fn import(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<ImportIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let mut a = load_account(&st, &ctx, id).await?;
+    let p = prepare(&st, id, &a, &req).await?;
+    if p.parsed.lines.is_empty() {
+        return Err(AppError::field("content", "no_lines"));
+    }
+    let fresh: Vec<(&Line, &Vec<u8>)> =
+        p.parsed.lines.iter().zip(&p.keys).zip(&p.duplicate).filter(|(_, d)| !**d).map(|(lk, _)| lk).collect();
+    if fresh.is_empty() {
+        let out =
+            json!({ "import_id": null, "imported": 0, "duplicates": p.keys.len(), "errors": p.parsed.errors.len() });
+        return Ok(Json(out).into_response());
+    }
+    let import_id = Uuid::now_v7();
+    let batch = json!({
+        "filename": req.filename.as_deref().map(|f| f.chars().take(200).collect::<String>()),
+        "format": p.parsed.format, "lines": fresh.len(), "duplicates": p.keys.len() - fresh.len(),
+        "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
+        "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
+    });
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO bank_imports (id, company_id, account_id, data) VALUES ($1, $2, $3, $4)")
+        .bind(import_id)
+        .bind(ctx.id)
+        .bind(id)
+        .bind(seal_doc(&ctx.dek, "bank_imports", import_id, &batch))
+        .execute(&mut *tx)
+        .await?;
+    for (l, key) in &fresh {
+        let tid = Uuid::now_v7();
+        let data = TxData {
+            amount: round2(l.amount),
+            description: l.description.chars().take(1000).collect(),
+            reference: l.reference.as_ref().map(|r| r.chars().take(200).collect()),
+            counterparty: l.counterparty.as_ref().map(|c| c.chars().take(200).collect()),
+            balance: l.balance,
+            ..Default::default()
+        };
+        sqlx::query(
+            "INSERT INTO bank_transactions (id, company_id, account_id, import_id, date, dedupe, data) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (account_id, dedupe) DO NOTHING",
+        )
+        .bind(tid)
+        .bind(ctx.id)
+        .bind(id)
+        .bind(import_id)
+        .bind(l.date)
+        .bind(key.as_slice())
+        .bind(seal_doc(&ctx.dek, "bank_transactions", tid, &data))
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    if p.parsed.format == "csv" && p.parsed.mapping.is_some() && a.csv != p.parsed.mapping {
+        a.csv = p.parsed.mapping.clone();
+        save_account(&st, &ctx, id, &a).await?;
+    }
+    ctx.audit(&st.db, "bank.imported", json!({ "account_id": id, "import_id": import_id, "lines": fresh.len() })).await;
+    let automation = automate(&st, &ctx).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "import_id": import_id, "imported": fresh.len(), "duplicates": p.keys.len() - fresh.len(),
+            "errors": p.parsed.errors.len(), "automation": automation,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct AccountQuery {
+    account_id: Option<Uuid>,
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_imports(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<AccountQuery>,
+) -> AppResult<Json<Value>> {
+    let rows = sqlx::query(
+        "SELECT i.id, i.account_id, i.data, i.created_at, \
+                (SELECT count(*) FROM bank_transactions t WHERE t.import_id = i.id AND t.status IN ('matched', 'categorised')) AS reconciled \
+         FROM bank_imports i WHERE i.company_id = $1 AND ($2::uuid IS NULL OR i.account_id = $2) ORDER BY i.created_at DESC LIMIT 100",
+    )
+    .bind(ctx.id)
+    .bind(q.account_id)
+    .fetch_all(&st.db)
+    .await?;
+    let list: AppResult<Vec<Value>> = rows
+        .iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let mut data: Value = open_doc(&ctx.dek, "bank_imports", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            data["id"] = json!(id);
+            data["account_id"] = json!(r.get::<Uuid, _>("account_id"));
+            data["created_at"] = json!(crate::rfc3339(r.get("created_at")));
+            data["reconciled"] = json!(r.get::<i64, _>("reconciled"));
+            Ok(data)
+        })
+        .collect();
+    Ok(Json(json!(list?)))
+}
+
+async fn undo_import(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let reconciled: Option<i64> = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM bank_transactions t WHERE t.import_id = i.id AND t.status IN ('matched', 'categorised')) \
+         FROM bank_imports i WHERE i.id = $1 AND i.company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?;
+    match reconciled {
+        None => return Err(AppError::not_found()),
+        Some(n) if n > 0 => {
+            return Err(AppError::conflict("reconciled", "Undo the reconciled lines of this import first"));
+        }
+        _ => {}
+    }
+    sqlx::query("DELETE FROM bank_imports WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    ctx.audit(&st.db, "bank.import_undone", json!({ "import_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------
+
+fn tx_json(t: &Tx) -> Value {
+    json!({
+        "id": t.id, "account_id": t.account_id, "import_id": t.import_id, "date": t.date.to_string(),
+        "amount": t.data.amount, "description": t.data.description, "reference": t.data.reference,
+        "counterparty": t.data.counterparty, "balance": t.data.balance, "status": t.data.status(),
+        "links": t.data.links, "account": t.data.account, "by": t.data.by, "note": t.data.note,
+    })
+}
+
+async fn list_transactions(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<AccountQuery>,
+) -> AppResult<Json<Value>> {
+    let status = q.status.filter(|s| ["unmatched", "matched", "categorised", "ignored"].contains(&s.as_str()));
+    let all = load_txs(&st, &ctx, q.account_id, status.as_deref()).await?;
+    let limit = q.limit.unwrap_or(1000).min(5000);
+    Ok(Json(json!({ "total": all.len(), "items": all.iter().take(limit).map(tx_json).collect::<Vec<_>>() })))
+}
+
+// --- Suggestions ------------------------------------------------------------
+
+/// Words that say nothing about who a company is.
+const STOP: [&str; 14] = [
+    "LLC",
+    "FZE",
+    "FZCO",
+    "FZLLC",
+    "TRADING",
+    "GENERAL",
+    "COMPANY",
+    "GROUP",
+    "SERVICES",
+    "INTERNATIONAL",
+    "SOLE",
+    "ESTABLISHMENT",
+    "PAYMENT",
+    "TRANSFER",
+];
+
+fn norm(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase).collect()
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_uppercase)
+        .filter(|w| w.chars().count() >= 4 && !STOP.contains(&w.as_str()))
+        .collect()
+}
+
+struct InvoiceCandidate {
+    id: Uuid,
+    number: String,
+    customer: String,
+    due: Decimal,
+    currency: String,
+    issued: Date,
+}
+
+struct ExpenseCandidate {
+    id: Uuid,
+    supplier: String,
+    number: Option<String>,
+    gross: Decimal,
+    currency: String,
+    date: Date,
+}
+
+/// Open documents a line can be matched to.
+#[derive(Default)]
+struct Book {
+    invoices: Vec<InvoiceCandidate>,
+    expenses: Vec<ExpenseCandidate>,
+}
+
+async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
+    let customers = invoices::customer_map(st, ctx).await?;
+    let invoices = invoices::load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|s| s.issued() && s.kind == "invoice")
+        .filter_map(|s| {
+            let due = s.doc.totals().due;
+            (due > Decimal::ZERO).then(|| InvoiceCandidate {
+                id: s.id,
+                number: s.number.clone().unwrap_or_default(),
+                customer: s.customer_name(&customers).to_string(),
+                due,
+                currency: s.doc.input.currency.clone(),
+                issued: v::parse_date(&s.doc.input.issue_date).unwrap_or(Date::MIN),
+            })
+        })
+        .collect();
+    let linked: HashSet<Uuid> = load_txs(st, ctx, None, Some("matched"))
+        .await?
+        .into_iter()
+        .flat_map(|t| t.data.links.into_iter().filter(|l| l.kind == "expense").map(|l| l.id))
+        .collect();
+    let expenses = expenses::load_range(st, ctx, None, None)
+        .await?
+        .into_iter()
+        // shortcut: supplier credit notes (money coming back) are not suggested; link them by hand.
+        .filter(|e| !linked.contains(&e.id) && !e.data.credit_note)
+        .map(|e| ExpenseCandidate {
+            id: e.id,
+            supplier: e.data.supplier_name.clone(),
+            number: e.data.document_number.clone(),
+            gross: e.data.net_amount + if e.data.treatment == "standard" { e.data.vat_amount } else { Decimal::ZERO },
+            currency: e.data.currency.clone(),
+            date: v::parse_date(&e.data.date).unwrap_or(Date::MIN),
+        })
+        .collect();
+    Ok(Book { invoices, expenses })
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct Candidate {
+    kind: &'static str,
+    id: Uuid,
+    label: String,
+    detail: String,
+    /// Amount to allocate (open invoice balance, or expense total).
+    amount: Decimal,
+    score: u32,
+    confidence: &'static str,
+    reasons: Vec<&'static str>,
+}
+
+/// Ranks open documents for one line: amount, document number and name in the bank text, dates.
+fn suggest(d: &TxData, date: Date, currency: &str, book: &Book) -> Vec<Candidate> {
+    let text = d.text();
+    let (flat, text_words) = (norm(&text), words(&text));
+    let has_name = |name: &str| words(name).iter().any(|w| text_words.contains(w));
+    let has_number = |n: &str| norm(n).len() >= 3 && flat.contains(&norm(n));
+    let mut out = Vec::new();
+    if d.amount > Decimal::ZERO {
+        for inv in book.invoices.iter().filter(|i| i.currency == currency) {
+            let (mut score, mut reasons) = (0i32, Vec::new());
+            if d.amount == inv.due {
+                score += 50;
+                reasons.push("amount");
+            } else if d.amount < inv.due {
+                score += 10;
+                reasons.push("partial");
+            }
+            if has_number(&inv.number) {
+                score += 40;
+                reasons.push("number");
+            }
+            if has_name(&inv.customer) {
+                score += 20;
+                reasons.push("name");
+            }
+            if date < inv.issued {
+                score -= 10;
+            }
+            if score >= 30 {
+                out.push(candidate(
+                    "invoice",
+                    inv.id,
+                    inv.number.clone(),
+                    inv.customer.clone(),
+                    inv.due,
+                    score,
+                    reasons,
+                ));
+            }
+        }
+    } else {
+        let paid = -d.amount;
+        for e in book.expenses.iter().filter(|e| e.currency == currency) {
+            let (mut score, mut reasons) = (0i32, Vec::new());
+            if paid == e.gross {
+                score += 50;
+                reasons.push("amount");
+            } else if (paid - e.gross).abs() * Decimal::ONE_HUNDRED <= e.gross {
+                score += 30;
+                reasons.push("amount_close");
+            }
+            let days = (date - e.date).whole_days().abs();
+            if days <= 5 {
+                score += 20 - 2 * days as i32;
+                reasons.push("date");
+            } else if days > 45 {
+                score -= 15;
+            }
+            if has_name(&e.supplier) {
+                score += 25;
+                reasons.push("name");
+            }
+            if e.number.as_deref().is_some_and(has_number) {
+                score += 20;
+                reasons.push("number");
+            }
+            if score >= 40 && reasons.iter().any(|r| r.starts_with("amount")) {
+                out.push(candidate("expense", e.id, e.supplier.clone(), e.date.to_string(), e.gross, score, reasons));
+            }
+        }
+    }
+    out.sort_by_key(|c| std::cmp::Reverse(c.score));
+    out.truncate(5);
+    out
+}
+
+fn candidate(
+    kind: &'static str,
+    id: Uuid,
+    label: String,
+    detail: String,
+    amount: Decimal,
+    score: i32,
+    reasons: Vec<&'static str>,
+) -> Candidate {
+    let score = score.clamp(0, 100) as u32;
+    let confidence = if score >= 80 {
+        "high"
+    } else if score >= 55 {
+        "medium"
+    } else {
+        "low"
+    };
+    Candidate { kind, id, label, detail, amount, score, confidence, reasons }
+}
+
+/// A suggestion safe to accept without a person: a high-confidence top pick well ahead of the rest.
+fn clear_winner(cands: &[Candidate]) -> Option<&Candidate> {
+    let top = cands.first().filter(|c| c.confidence == "high")?;
+    cands.get(1).is_none_or(|second| second.score + 20 <= top.score).then_some(top)
+}
+
+/// Stricter, for automation: an invoice paid in full with its number in the bank text, and no other
+/// invoice number in the text.
+fn auto_pick(cands: &[Candidate]) -> Option<&Candidate> {
+    let top = cands
+        .first()
+        .filter(|c| c.kind == "invoice" && c.reasons.contains(&"amount") && c.reasons.contains(&"number"))?;
+    (cands.iter().filter(|c| c.reasons.contains(&"number")).count() == 1).then_some(top)
+}
+
+async fn suggestions(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let t = load_tx(&st, &ctx, id).await?;
+    let a = load_account(&st, &ctx, t.account_id).await?;
+    let book = load_book(&st, &ctx).await?;
+    Ok(Json(json!(suggest(&t.data, t.date, &a.currency, &book))))
+}
+
+// --- Reconcile --------------------------------------------------------------
+
+#[derive(Deserialize, Clone)]
+struct LinkIn {
+    kind: String,
+    id: Uuid,
+    amount: Option<Decimal>,
+}
+
+#[derive(Deserialize)]
+struct MatchIn {
+    links: Vec<LinkIn>,
+}
+
+fn require_open(t: &Tx) -> AppResult<()> {
+    if t.data.status() != "unmatched" {
+        return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
+    }
+    Ok(())
+}
+
+/// Matches a line to invoices (recording the payments) or expenses. All or nothing.
+async fn apply_match(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    a: &AccountData,
+    links: Vec<LinkIn>,
+    by: Option<&str>,
+) -> AppResult<()> {
+    ctx.require(Role::Accountant)?;
+    require_open(t)?;
+    if links.is_empty() || links.len() > 20 {
+        return Err(AppError::field("links", "invalid"));
+    }
+    let incoming = t.data.amount > Decimal::ZERO;
+    let mut out = Vec::new();
+    if incoming {
+        // Validate every allocation before recording anything.
+        let mut plan = Vec::new();
+        let mut remaining = t.data.amount;
+        for l in &links {
+            if l.kind != "invoice" {
+                return Err(AppError::field("links", "money_in_matches_invoices"));
+            }
+            let inv = invoices::load(st, ctx, l.id).await?;
+            if !inv.issued() || inv.kind != "invoice" || inv.doc.input.currency != a.currency {
+                return Err(AppError::field("links", "invoice_not_payable"));
+            }
+            let due = inv.doc.totals().due;
+            let amount = round2(l.amount.unwrap_or(remaining.min(due)));
+            if amount <= Decimal::ZERO || amount > due {
+                return Err(AppError::field("links", "amount_exceeds_due"));
+            }
+            remaining -= amount;
+            plan.push((inv, amount));
+        }
+        if !remaining.is_zero() {
+            return Err(AppError::field("links", "allocations_must_equal_amount"));
+        }
+        let reference = t.data.reference.clone().unwrap_or_else(|| t.data.description.chars().take(100).collect());
+        for (inv, amount) in plan {
+            let payment =
+                PaymentIn { date: t.date.to_string(), amount, method: "30".into(), reference: Some(reference.clone()) };
+            match invoices::record_payment(st, ctx, inv.id, payment).await {
+                Ok(saved) => out.push(Link {
+                    kind: "invoice".into(),
+                    id: inv.id,
+                    payment_id: saved.doc.payments.last().map(|p| p.id),
+                    amount,
+                    label: inv.number.clone().unwrap_or_default(),
+                }),
+                Err(e) => {
+                    undo_links(st, ctx, &out).await;
+                    return Err(e);
+                }
+            }
+        }
+    } else {
+        let linked: HashSet<Uuid> = load_txs(st, ctx, None, Some("matched"))
+            .await?
+            .into_iter()
+            .flat_map(|x| x.data.links.into_iter().map(|l| l.id))
+            .collect();
+        for l in &links {
+            if l.kind != "expense" {
+                return Err(AppError::field("links", "money_out_matches_expenses"));
+            }
+            if linked.contains(&l.id) {
+                return Err(AppError::field("links", "already_linked"));
+            }
+            let e = expenses::load_one(st, ctx, l.id).await?;
+            out.push(Link {
+                kind: "expense".into(),
+                id: e.id,
+                payment_id: None,
+                amount: e.data.totals().total_aed,
+                label: format!("{} · {}", e.data.supplier_name, e.data.date),
+            });
+        }
+    }
+    t.data.links = out;
+    t.data.by = by.map(str::to_string);
+    save_tx(st, ctx, t).await?;
+    ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "links": t.data.links.len(), "by": by })).await;
+    Ok(())
+}
+
+/// Removes the payments a match recorded on invoices (best effort: a payment already deleted by hand is fine).
+async fn undo_links(st: &AppState, ctx: &CompanyCtx, links: &[Link]) {
+    for l in links.iter().filter(|l| l.kind == "invoice") {
+        if let Some(pid) = l.payment_id {
+            if let Err(e) = invoices::delete_payment(st, ctx, l.id, pid).await {
+                tracing::debug!("bank undo: payment {pid} on invoice {} not removed: {e:?}", l.id);
+            }
+        }
+    }
+}
+
+async fn match_tx(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<MatchIn>,
+) -> AppResult<Json<Value>> {
+    let mut t = load_tx(&st, &ctx, id).await?;
+    let a = load_account(&st, &ctx, t.account_id).await?;
+    apply_match(&st, &ctx, &mut t, &a, req.links, None).await?;
+    Ok(Json(tx_json(&t)))
+}
+
+async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
+    ctx.require(Role::Accountant)?;
+    undo_links(st, ctx, &t.data.links).await;
+    t.data = TxData {
+        links: Vec::new(),
+        account: None,
+        ignored: false,
+        by: None,
+        rule_id: None,
+        note: None,
+        ..t.data.clone()
+    };
+    save_tx(st, ctx, t).await?;
+    ctx.audit(&st.db, "bank.reset", json!({ "transaction_id": t.id })).await;
+    Ok(())
+}
+
+async fn reset(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let mut t = load_tx(&st, &ctx, id).await?;
+    reset_tx(&st, &ctx, &mut t).await?;
+    Ok(Json(tx_json(&t)))
+}
+
+#[derive(Deserialize)]
+struct CategoriseIn {
+    account: String,
+    note: Option<String>,
+}
+
+async fn categorise_tx(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    code: &str,
+    note: Option<String>,
+    rule: Option<Uuid>,
+) -> AppResult<()> {
+    ctx.require(Role::Accountant)?;
+    if !matches!(t.data.status(), "unmatched" | "categorised") {
+        return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
+    }
+    let accounts = load_accounts(st, ctx).await?;
+    let custom = ledger::settings(st, ctx).await?.accounts;
+    let own = accounts.iter().find(|(id, _)| *id == t.account_id).map(|(_, a)| a.ledger_code.clone());
+    if own.as_deref() == Some(code) || !ledger_accounts(&accounts, &custom).iter().any(|(c, _)| c == code) {
+        return Err(AppError::field("account", "invalid"));
+    }
+    if note.as_ref().is_some_and(|n| n.chars().count() > 500) {
+        return Err(AppError::field("note", "too_long"));
+    }
+    t.data.account = Some(code.to_string());
+    t.data.note = note;
+    t.data.rule_id = rule;
+    t.data.by = rule.map(|_| "rule".to_string());
+    save_tx(st, ctx, t).await?;
+    ctx.audit(&st.db, "bank.categorised", json!({ "transaction_id": t.id, "account": code })).await;
+    Ok(())
+}
+
+async fn categorise(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<CategoriseIn>,
+) -> AppResult<Json<Value>> {
+    let mut t = load_tx(&st, &ctx, id).await?;
+    categorise_tx(&st, &ctx, &mut t, &req.account, req.note, None).await?;
+    Ok(Json(tx_json(&t)))
+}
+
+#[derive(Deserialize)]
+struct IgnoreIn {
+    ignored: bool,
+}
+
+async fn ignore(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<IgnoreIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut t = load_tx(&st, &ctx, id).await?;
+    if !matches!(t.data.status(), "unmatched" | "ignored") {
+        return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
+    }
+    t.data.ignored = req.ignored;
+    save_tx(&st, &ctx, &t).await?;
+    Ok(Json(tx_json(&t)))
+}
+
+/// Creates an expense for a money-out line and links it.
+async fn expense_for_line(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    mut data: ExpenseData,
+    by: Option<&str>,
+) -> AppResult<expenses::StoredExpense> {
+    ctx.require(Role::Accountant)?;
+    require_open(t)?;
+    if t.data.amount >= Decimal::ZERO {
+        return Err(AppError::conflict("not_money_out", "Only money paid out becomes an expense"));
+    }
+    data.normalize();
+    let date = data.validate()?;
+    let e = expenses::insert(st, ctx, data, date, None).await?;
+    t.data.links = vec![Link {
+        kind: "expense".into(),
+        id: e.id,
+        payment_id: None,
+        amount: e.data.totals().total_aed,
+        label: format!("{} · {}", e.data.supplier_name, e.data.date),
+    }];
+    t.data.by = by.map(str::to_string);
+    save_tx(st, ctx, t).await?;
+    ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "expense_id": e.id, "created": true, "by": by }))
+        .await;
+    Ok(e)
+}
+
+async fn create_expense(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(data): Input<ExpenseData>,
+) -> AppResult<Json<Value>> {
+    let mut t = load_tx(&st, &ctx, id).await?;
+    let e = expense_for_line(&st, &ctx, &mut t, data, None).await?;
+    Ok(Json(json!({ "transaction": tx_json(&t), "expense": expenses::to_json(&e) })))
+}
+
+/// Net and VAT from a VAT-inclusive amount paid.
+fn split_vat(total: Decimal, treatment: &str) -> (Decimal, Decimal) {
+    if treatment == "standard" {
+        let net = round2(total * Decimal::ONE_HUNDRED / Decimal::from(105));
+        (net, total - net)
+    } else {
+        (total, Decimal::ZERO)
+    }
+}
+
+fn expense_draft(t: &Tx, a: &AccountData, supplier: &str, category: &str, treatment: &str) -> ExpenseData {
+    let (net, vat) = split_vat(-t.data.amount, treatment);
+    ExpenseData {
+        date: t.date.to_string(),
+        supplier_name: supplier.chars().take(200).collect(),
+        description: t.data.description.chars().take(500).collect(),
+        category: category.into(),
+        currency: a.currency.clone(),
+        exchange_rate: a.exchange_rate,
+        net_amount: net,
+        vat_amount: vat,
+        treatment: treatment.into(),
+        // Input VAT on entertainment and private vehicles is blocked by default.
+        recoverable_percent: if matches!(category, "entertainment" | "vehicles") {
+            Decimal::ZERO
+        } else {
+            Decimal::ONE_HUNDRED
+        },
+        notes: Some(format!("From bank line {}", t.data.reference.as_deref().unwrap_or(""))),
+        ..Default::default()
+    }
+}
+
+// --- AI ---------------------------------------------------------------------
+
+const AI_SYSTEM: &str = "You help a UAE business reconcile bank statement lines. From the line text decide what it most likely is. \
+'expense' for a purchase or bill (give the supplier, category and VAT treatment: 'standard' for UAE suppliers charging 5% VAT, \
+'reverse_charge' for services from foreign suppliers such as cloud software, 'out_of_scope' for government fees, fines and salaries); \
+'customer_payment' for money received from a customer; 'bank_charges' for fees and commissions; 'owner_drawings' or \
+'owner_contribution' for money taken out or put in by the owner; 'transfer' between the company's own accounts; 'vat_payment' \
+for VAT paid to or refunded by the FTA; 'corporate_tax_payment'; 'other_income' for interest or other income. \
+Never invent a supplier: use null when the text does not name one. Set confidence low when unsure.";
+
+fn ai_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "supplier_name", "supplier_country", "category", "treatment", "description", "confidence", "notes"],
+        "properties": {
+            "kind": { "type": "string", "enum": ["expense", "customer_payment", "bank_charges", "owner_drawings", "owner_contribution",
+                                                 "transfer", "vat_payment", "corporate_tax_payment", "other_income", "other"] },
+            "supplier_name": ai::nullable("Supplier or payee named in the text"),
+            "supplier_country": ai::nullable("Supplier country, ISO 3166 alpha-2"),
+            "category": { "type": "string", "enum": CATEGORIES },
+            "treatment": { "type": "string", "enum": TREATMENTS },
+            "description": ai::nullable("Short description, max 120 characters"),
+            "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+            "notes": ai::nullable("Anything the accountant should check"),
+        }
+    })
+}
+
+/// Ledger account for the non-expense kinds the model can choose.
+fn kind_account(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "bank_charges" => acct::BANK_CHARGES,
+        "owner_drawings" => acct::OWNER_DRAWINGS,
+        "owner_contribution" => acct::SHARE_CAPITAL,
+        "vat_payment" => acct::VAT_OUTPUT,
+        "corporate_tax_payment" => acct::CORPORATE_TAX_PAYABLE,
+        "other_income" => acct::OTHER_INCOME,
+        _ => return None,
+    })
+}
+
+async fn ai_suggest(st: &AppState, ctx: &CompanyCtx, t: &Tx, a: &AccountData) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let settings = ai::load(st, ctx).await?;
+    let prompt = format!(
+        "Bank line on {date}: {direction} {amount} {currency}.\nText: {text}",
+        date = t.date,
+        direction = if t.data.amount > Decimal::ZERO { "money in" } else { "money out" },
+        amount = t.data.amount.abs(),
+        currency = a.currency,
+        text = t.data.text().chars().take(1000).collect::<String>(),
+    );
+    let raw =
+        ai::json_call(st, ctx, &settings, "bank_categorise", AI_SYSTEM, vec![Part::Text(prompt)], ai_schema()).await?;
+    let kind = raw["kind"].as_str().unwrap_or("other").to_string();
+    let mut out =
+        json!({ "kind": kind, "account": kind_account(&kind), "confidence": raw["confidence"], "notes": raw["notes"] });
+    if kind == "expense" && t.data.amount < Decimal::ZERO {
+        let treatment = raw["treatment"].as_str().unwrap_or("standard");
+        let (net, vat) = split_vat(-t.data.amount, treatment);
+        let mut fields = raw.clone();
+        fields["date"] = json!(t.date.to_string());
+        fields["currency"] = json!(a.currency);
+        fields["net_amount"] = json!(net.to_string());
+        fields["vat_amount"] = json!(vat.to_string());
+        out["expense"] = expenses::sanitize(&fields)["suggestion"].clone();
+    }
+    Ok(out)
+}
+
+async fn ai_route(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let t = load_tx(&st, &ctx, id).await?;
+    let a = load_account(&st, &ctx, t.account_id).await?;
+    Ok(Json(ai_suggest(&st, &ctx, &t, &a).await?))
+}
+
+// --- Bulk -------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BulkIn {
+    account_id: Option<Uuid>,
+}
+
+/// Accepts every unmatched line whose best suggestion is high-confidence and clearly ahead.
+async fn accept_clear(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>) -> AppResult<usize> {
+    ctx.require(Role::Accountant)?;
+    let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
+    let mut open = load_txs(st, ctx, account, Some("unmatched")).await?;
+    open.reverse(); // oldest first: earlier payments settle earlier invoices
+    let mut book = load_book(st, ctx).await?;
+    let mut n = 0;
+    for t in open.iter_mut() {
+        let Some(a) = accounts.get(&t.account_id) else { continue };
+        let cands = suggest(&t.data, t.date, &a.currency, &book);
+        let Some(pick) = clear_winner(&cands).cloned() else { continue };
+        let link = LinkIn { kind: pick.kind.into(), id: pick.id, amount: None };
+        match apply_match(st, ctx, t, a, vec![link], Some("auto")).await {
+            Ok(()) => {
+                n += 1;
+                consume(&mut book, &pick, t.data.amount);
+            }
+            Err(e) => tracing::debug!("bank: suggestion for {} not applied: {e:?}", t.id),
+        }
+    }
+    Ok(n)
+}
+
+/// Keeps the in-memory book in step after a match so one document is not matched twice.
+fn consume(book: &mut Book, pick: &Candidate, amount: Decimal) {
+    if pick.kind == "invoice" {
+        if let Some(i) = book.invoices.iter_mut().find(|i| i.id == pick.id) {
+            i.due -= amount.min(i.due);
+        }
+        book.invoices.retain(|i| i.due > Decimal::ZERO);
+    } else {
+        book.expenses.retain(|e| e.id != pick.id);
+    }
+}
+
+async fn accept_route(State(st): State<AppState>, ctx: CompanyCtx, Json(req): Json<BulkIn>) -> AppResult<Json<Value>> {
+    Ok(Json(json!({ "matched": accept_clear(&st, &ctx, req.account_id).await? })))
+}
+
+// --- Rules ------------------------------------------------------------------
+
+fn validate_rule(
+    r: &mut RuleData,
+    accounts: &[(Uuid, AccountData)],
+    custom: &[ledger::CustomAccount],
+) -> AppResult<()> {
+    if r.direction.is_empty() {
+        r.direction = "any".into();
+    }
+    if r.account.is_none() && r.treatment.is_none() {
+        r.treatment = Some("standard".into());
+    }
+    let mut e = Errors::default();
+    e.text("contains", &r.contains, 2, 100);
+    if !["in", "out", "any"].contains(&r.direction.as_str()) {
+        e.add("direction", "invalid");
+    }
+    match &r.account {
+        Some(code) => {
+            if !ledger_accounts(accounts, custom).iter().any(|(c, _)| c == code) {
+                e.add("account", "invalid");
+            }
+            r.supplier = None;
+            r.category = None;
+            r.treatment = None;
+        }
+        None => {
+            if r.direction == "in" {
+                e.add("direction", "expense_rules_are_money_out");
+            }
+            match &r.supplier {
+                Some(s) => e.text("supplier", s, 1, 200),
+                None => e.add("supplier", "required"),
+            }
+            if !r.category.as_deref().is_some_and(|c| CATEGORIES.contains(&c)) {
+                e.add("category", "invalid");
+            }
+            if !r.treatment.as_deref().is_some_and(|t| TREATMENTS.contains(&t)) {
+                e.add("treatment", "invalid");
+            }
+        }
+    }
+    e.finish()
+}
+
+async fn insert_rule(st: &AppState, ctx: &CompanyCtx, mut r: RuleData) -> AppResult<(Uuid, RuleData)> {
+    ctx.require(Role::Accountant)?;
+    let accounts = load_accounts(st, ctx).await?;
+    validate_rule(&mut r, &accounts, &ledger::settings(st, ctx).await?.accounts)?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO bank_rules (id, company_id, data) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "bank_rules", id, &r))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "bank.rule_created", json!({ "rule_id": id })).await;
+    Ok((id, r))
+}
+
+fn rule_json(id: Uuid, r: &RuleData) -> Value {
+    let mut j = json!(r);
+    j["id"] = json!(id);
+    j
+}
+
+async fn list_rules(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(json!(load_rules(&st, &ctx).await?.iter().map(|(id, r)| rule_json(*id, r)).collect::<Vec<_>>())))
+}
+
+async fn create_rule(State(st): State<AppState>, ctx: CompanyCtx, Input(r): Input<RuleData>) -> AppResult<Response> {
+    let (id, r) = insert_rule(&st, &ctx, r).await?;
+    Ok((StatusCode::CREATED, Json(rule_json(id, &r))).into_response())
+}
+
+async fn delete_rule(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let n = sqlx::query("DELETE FROM bank_rules WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    if n.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, "bank.rule_deleted", json!({ "rule_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn apply_rules_route(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    Ok(Json(automate(&st, &ctx).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Automation and ledger
+// ---------------------------------------------------------------------------
+
+/// Applies automatic rules to new lines and matches invoices that are unambiguous (paid in full,
+/// number in the bank text, no other candidate). Runs when a member opens the app and after imports.
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    if ctx.role < Role::Accountant {
+        return Ok(json!({}));
+    }
+    let mut open = load_txs(st, ctx, None, Some("unmatched")).await?;
+    let (mut by_rule, mut expenses_made, mut invoices_matched) = (0, 0, 0);
+    if open.is_empty() {
+        return Ok(json!({ "rules": 0, "expenses": 0, "invoices": 0 }));
+    }
+    open.reverse();
+    let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
+    let rules: Vec<(Uuid, RuleData)> = load_rules(st, ctx).await?.into_iter().filter(|(_, r)| r.auto).collect();
+    let mut book: Option<Book> = None;
+    for t in open.iter_mut() {
+        let Some(a) = accounts.get(&t.account_id) else { continue };
+        if let Some((rid, rule)) = rules.iter().find(|(_, r)| r.matches(&t.data)) {
+            let result = match (&rule.account, &rule.supplier, &rule.category) {
+                (Some(code), ..) => categorise_tx(st, ctx, t, code, None, Some(*rid)).await.map(|_| by_rule += 1),
+                (None, Some(supplier), Some(category)) if t.data.amount < Decimal::ZERO => {
+                    let draft =
+                        expense_draft(t, a, supplier, category, rule.treatment.as_deref().unwrap_or("standard"));
+                    t.data.rule_id = Some(*rid);
+                    expense_for_line(st, ctx, t, draft, Some("rule")).await.map(|_| expenses_made += 1)
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = result {
+                tracing::debug!("bank rule {rid} not applied to {}: {e:?}", t.id);
+            }
+            continue;
+        }
+        if t.data.amount <= Decimal::ZERO {
+            continue;
+        }
+        if book.is_none() {
+            book = Some(load_book(st, ctx).await?);
+        }
+        let b = book.as_mut().expect("loaded above");
+        let cands = suggest(&t.data, t.date, &a.currency, b);
+        let Some(pick) = auto_pick(&cands).cloned() else { continue };
+        let link = LinkIn { kind: "invoice".into(), id: pick.id, amount: None };
+        match apply_match(st, ctx, t, a, vec![link], Some("auto")).await {
+            Ok(()) => {
+                invoices_matched += 1;
+                consume(b, &pick, t.data.amount);
+            }
+            Err(e) => tracing::debug!("bank auto-match of {} failed: {e:?}", t.id),
+        }
+    }
+    Ok(json!({ "rules": by_rule, "expenses": expenses_made, "invoices": invoices_matched }))
+}
+
+/// Ledger postings for lines categorised straight to an account (in AED).
+pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+    let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
+    let txs = load_txs(st, ctx, None, Some("categorised")).await?;
+    Ok(build_postings(&accounts, &txs))
+}
+
+fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Posting> {
+    let own: HashMap<&str, Uuid> = accounts.iter().map(|(id, a)| (a.ledger_code.as_str(), *id)).collect();
+    let mut paired: HashSet<Uuid> = HashSet::new();
+    let mut out = Vec::new();
+    for t in txs {
+        let (Some(a), Some(target)) = (accounts.get(&t.account_id), t.data.account.as_deref()) else { continue };
+        let aed = round2(t.data.amount.abs() * a.rate());
+        // A transfer between own accounts appears on both statements: the money-out side posts it.
+        // Legs are compared in AED with 1% slack, as the two accounts may be in different currencies.
+        if t.data.amount > Decimal::ZERO {
+            if let Some(other) = own.get(target).and_then(|id| accounts.get(id).map(|o| (id, o))) {
+                let mirror = txs.iter().find(|y| {
+                    y.account_id == *other.0
+                        && y.data.amount < Decimal::ZERO
+                        && (round2(-y.data.amount * other.1.rate()) - aed).abs() * Decimal::ONE_HUNDRED <= aed
+                        && y.data.account.as_deref() == Some(a.ledger_code.as_str())
+                        && (y.date - t.date).whole_days().abs() <= 5
+                        && !paired.contains(&y.id)
+                });
+                if let Some(m) = mirror {
+                    paired.insert(m.id);
+                    continue;
+                }
+            }
+        }
+        let (debit, credit) = if t.data.amount > Decimal::ZERO {
+            (a.ledger_code.as_str(), target)
+        } else {
+            (target, a.ledger_code.as_str())
+        };
+        out.push(Posting {
+            date: t.date,
+            source: "bank",
+            source_id: Some(t.id),
+            reference: t.data.reference.clone().unwrap_or_default(),
+            memo: t.data.description.chars().take(200).collect(),
+            lines: vec![PostLine::debit(debit, aed), PostLine::credit(credit, aed)],
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tools (agent and MCP)
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_bank_accounts",
+        description: "Bank accounts with balances, the latest statement balance and how many lines still need reconciling.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "list_bank_transactions",
+        description: "Imported bank statement lines, newest first. Amounts are signed (money in positive). Filter by account and status.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({
+                    "account_id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["unmatched", "matched", "categorised", "ignored"] },
+                    "limit": { "type": "integer", "description": "default 30, max 200" }
+                }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "suggest_bank_matches",
+        description: "Ranked reconciliation suggestions for one bank line: open invoices for money in, expenses for money out, with confidence and reasons.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "transaction_id": { "type": "string" } }), &["transaction_id"]),
+    },
+    Tool {
+        name: "reconcile_bank_transaction",
+        description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount) or to existing expenses.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "transaction_id": { "type": "string" },
+                    "links": { "type": "array", "items": { "type": "object", "properties": {
+                        "kind": { "type": "string", "enum": ["invoice", "expense"] },
+                        "id": { "type": "string" },
+                        "amount": { "type": "string", "description": "invoice allocation; default: the open balance" }
+                    }, "required": ["kind", "id"] } }
+                }),
+                &["transaction_id", "links"],
+            )
+        },
+    },
+    Tool {
+        name: "categorise_bank_transaction",
+        description: "Post a bank line straight to a ledger account: 7100 bank charges, 3200 owner drawings, 3000 capital paid in, \
+                      2100 VAT paid to or refunded by the FTA, 2600 Corporate Tax paid, 4100 other income, or another own bank account's code for a transfer.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "transaction_id": { "type": "string" }, "account": { "type": "string" }, "note": { "type": "string" } }),
+                &["transaction_id", "account"],
+            )
+        },
+    },
+    Tool {
+        name: "create_bank_rule",
+        description: "Create a reconciliation rule: bank lines containing a phrase are categorised to a ledger account, or (money out) \
+                      become an expense with a supplier, category and VAT treatment. auto=true applies it automatically from now on.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "contains": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["in", "out", "any"] },
+                    "account": { "type": "string" },
+                    "supplier": { "type": "string" },
+                    "category": { "type": "string", "enum": CATEGORIES },
+                    "treatment": { "type": "string", "enum": TREATMENTS },
+                    "auto": { "type": "boolean" }
+                }),
+                &["contains"],
+            )
+        },
+    },
+];
+
+fn str_arg(input: &Value, key: &str) -> Option<String> {
+    input[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn uuid_arg(input: &Value, key: &str) -> AppResult<Uuid> {
+    str_arg(input, key).and_then(|s| s.parse().ok()).ok_or_else(|| AppError::field(key, "invalid"))
+}
+
+/// Models send amounts as numbers or strings.
+fn decimal_arg(v: &Value) -> Option<Decimal> {
+    match v {
+        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let card = |summary: String| {
+        Some(ChatAction { tool: name.into(), ok: true, summary, link: Some(format!("/c/{}/bank", ctx.id)) })
+    };
+    let result: AppResult<ToolOutput> = async {
+        match name {
+            "list_bank_accounts" => Ok((accounts_overview(st, ctx).await?, None)),
+            "list_bank_transactions" => {
+                let account = str_arg(input, "account_id").and_then(|s| s.parse().ok());
+                let status = str_arg(input, "status");
+                let limit = input["limit"].as_u64().unwrap_or(30).min(200) as usize;
+                let all = load_txs(st, ctx, account, status.as_deref()).await?;
+                Ok((
+                    json!({ "total": all.len(), "items": all.iter().take(limit).map(tx_json).collect::<Vec<_>>() }),
+                    None,
+                ))
+            }
+            "suggest_bank_matches" => {
+                let t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;
+                let a = load_account(st, ctx, t.account_id).await?;
+                let book = load_book(st, ctx).await?;
+                Ok((
+                    json!({ "transaction": tx_json(&t), "suggestions": suggest(&t.data, t.date, &a.currency, &book) }),
+                    None,
+                ))
+            }
+            "reconcile_bank_transaction" => {
+                let mut t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;
+                let a = load_account(st, ctx, t.account_id).await?;
+                let links: Vec<LinkIn> = input["links"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|l| {
+                        Ok(LinkIn {
+                            kind: str_arg(l, "kind").unwrap_or_default(),
+                            id: uuid_arg(l, "id")?,
+                            amount: decimal_arg(&l["amount"]),
+                        })
+                    })
+                    .collect::<AppResult<_>>()?;
+                apply_match(st, ctx, &mut t, &a, links, None).await?;
+                let labels = t.data.links.iter().map(|l| l.label.clone()).collect::<Vec<_>>().join(", ");
+                Ok((tx_json(&t), card(format!("Bank line {} {} matched to {labels}", t.date, t.data.amount))))
+            }
+            "categorise_bank_transaction" => {
+                let mut t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;
+                let code = str_arg(input, "account").unwrap_or_default();
+                categorise_tx(st, ctx, &mut t, &code, str_arg(input, "note"), None).await?;
+                Ok((tx_json(&t), card(format!("Bank line {} {} posted to account {code}", t.date, t.data.amount))))
+            }
+            "create_bank_rule" => {
+                let r = RuleData {
+                    contains: str_arg(input, "contains").unwrap_or_default(),
+                    direction: str_arg(input, "direction").unwrap_or_default(),
+                    account: str_arg(input, "account"),
+                    supplier: str_arg(input, "supplier"),
+                    category: str_arg(input, "category"),
+                    treatment: str_arg(input, "treatment"),
+                    auto: input["auto"].as_bool().unwrap_or(false),
+                };
+                let (id, r) = insert_rule(st, ctx, r).await?;
+                Ok((rule_json(id, &r), card(format!("Bank rule for \"{}\"", r.contains))))
+            }
+            _ => Ok((json!({ "error": "unknown tool" }), None)),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    let p = "/api/companies/{cid}/bank";
+    Router::new()
+        .route(&format!("{p}/accounts"), get(list_accounts).post(create_account))
+        .route(&format!("{p}/accounts/{{id}}"), put(update_account).delete(delete_account))
+        .route(&format!("{p}/accounts/{{id}}/preview"), post(preview))
+        .route(&format!("{p}/accounts/{{id}}/import"), post(import))
+        .route(&format!("{p}/imports"), get(list_imports))
+        .route(&format!("{p}/imports/{{id}}"), delete(undo_import))
+        .route(&format!("{p}/transactions"), get(list_transactions))
+        .route(&format!("{p}/transactions/{{id}}/suggestions"), get(suggestions))
+        .route(&format!("{p}/transactions/{{id}}/match"), post(match_tx))
+        .route(&format!("{p}/transactions/{{id}}/categorise"), post(categorise))
+        .route(&format!("{p}/transactions/{{id}}/ignore"), post(ignore))
+        .route(&format!("{p}/transactions/{{id}}/reset"), post(reset))
+        .route(&format!("{p}/transactions/{{id}}/expense"), post(create_expense))
+        .route(&format!("{p}/transactions/{{id}}/ai"), post(ai_route))
+        .route(&format!("{p}/accept-suggestions"), post(accept_route))
+        .route(&format!("{p}/rules"), get(list_rules).post(create_rule))
+        .route(&format!("{p}/rules/{{id}}"), delete(delete_rule))
+        .route(&format!("{p}/rules/apply"), post(apply_rules_route))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+    fn day(s: &str) -> Date {
+        v::parse_date(s).unwrap()
+    }
+    fn line(amount: &str, text: &str) -> TxData {
+        TxData { amount: d(amount), description: text.into(), ..Default::default() }
+    }
+
+    fn book() -> Book {
+        Book {
+            invoices: vec![
+                InvoiceCandidate {
+                    id: Uuid::from_u128(1),
+                    number: "INV-00004".into(),
+                    customer: "Oasis Retail L.L.C".into(),
+                    due: d("1050.00"),
+                    currency: "AED".into(),
+                    issued: day("2026-11-01"),
+                },
+                InvoiceCandidate {
+                    id: Uuid::from_u128(2),
+                    number: "INV-00005".into(),
+                    customer: "Desert Rose Trading".into(),
+                    due: d("1050.00"),
+                    currency: "AED".into(),
+                    issued: day("2026-11-02"),
+                },
+            ],
+            expenses: vec![ExpenseCandidate {
+                id: Uuid::from_u128(3),
+                supplier: "Dubai Electricity & Water Authority".into(),
+                number: Some("DEWA-99".into()),
+                gross: d("1050.00"),
+                currency: "AED".into(),
+                date: day("2026-12-03"),
+            }],
+        }
+    }
+
+    #[test]
+    fn invoice_suggestions_rank_number_and_name() {
+        let b = book();
+        let c = suggest(&line("1050.00", "IPI TT REF INV00004 OASIS RETAIL"), day("2026-12-05"), "AED", &b);
+        assert_eq!((c[0].id, c[0].confidence), (Uuid::from_u128(1), "high"));
+        assert_eq!(c[0].reasons, ["amount", "number", "name"]);
+        assert_eq!(c[1].confidence, "low", "same amount, nothing else");
+        assert!(clear_winner(&c).is_some());
+        assert_eq!(auto_pick(&c).map(|x| x.id), Some(Uuid::from_u128(1)), "the number decides between equal amounts");
+        let c = suggest(&line("1050.00", "INV-00004 INV-00005"), day("2026-12-05"), "AED", &b);
+        assert_eq!(auto_pick(&c).map(|x| x.id), None, "two invoice numbers need a person");
+        let c = suggest(&line("1050.00", "transfer"), day("2026-12-05"), "AED", &b);
+        assert!(clear_winner(&c).is_none(), "two equally likely invoices need a person");
+        assert!(suggest(&line("1050.00", "INV-00004"), day("2026-12-05"), "USD", &b).is_empty(), "currency must match");
+    }
+
+    #[test]
+    fn expense_suggestions_need_amount_and_weigh_dates() {
+        let b = book();
+        let c = suggest(&line("-1050.00", "DEWA ELECTRICITY BILL"), day("2026-12-04"), "AED", &b);
+        assert_eq!((c[0].id, c[0].confidence), (Uuid::from_u128(3), "high"));
+        let c = suggest(&line("-1052.00", "card"), day("2026-12-03"), "AED", &b);
+        assert_eq!(c[0].reasons, ["amount_close", "date"]);
+        assert!(suggest(&line("-500.00", "DEWA"), day("2026-12-03"), "AED", &b).is_empty());
+    }
+
+    #[test]
+    fn categorised_lines_post_balanced_entries_and_transfers_once() {
+        let (a, b) = (Uuid::from_u128(10), Uuid::from_u128(11));
+        let acc = |code: &str, currency: &str, rate: Option<&str>| AccountData {
+            name: code.into(),
+            ledger_code: code.into(),
+            currency: currency.into(),
+            exchange_rate: rate.map(d),
+            ..Default::default()
+        };
+        let accounts = HashMap::from([(a, acc("1010", "AED", None)), (b, acc("1011", "USD", Some("3.6725")))]);
+        let tx = |id: u128, account, date: &str, amount: &str, code: &str| Tx {
+            id: Uuid::from_u128(id),
+            account_id: account,
+            import_id: None,
+            date: day(date),
+            data: TxData { account: Some(code.into()), ..line(amount, "x") },
+        };
+        let txs = [
+            tx(1, a, "2026-12-01", "-25.00", acct::BANK_CHARGES),
+            tx(2, a, "2026-12-02", "-3672.50", "1011"),
+            tx(3, b, "2026-12-03", "1000.00", "1010"),
+            tx(4, b, "2026-12-04", "-10.00", acct::BANK_CHARGES),
+        ];
+        let p = build_postings(&accounts, &txs);
+        assert!(p.iter().all(Posting::is_balanced));
+        assert_eq!(p.len(), 3, "the transfer posts from the money-out side only");
+        assert_eq!(p[0].lines, [PostLine::debit("7100", d("25.00")), PostLine::credit("1010", d("25.00"))]);
+        assert_eq!(p[1].lines, [PostLine::debit("1011", d("3672.50")), PostLine::credit("1010", d("3672.50"))]);
+        assert_eq!(p[2].lines[1], PostLine::credit("1011", d("36.73")), "USD converted at the account rate");
+    }
+
+    #[test]
+    fn duplicate_keys_are_salted_and_count_identical_lines() {
+        let l = Line {
+            date: day("2026-12-01"),
+            amount: d("-5.00"),
+            description: "COFFEE".into(),
+            reference: None,
+            counterparty: None,
+            balance: None,
+        };
+        let k = dedupe_keys("salt", &[l.clone(), l.clone()]);
+        assert_ne!(k[0], k[1], "two identical coffees are two lines");
+        assert_eq!(dedupe_keys("salt", std::slice::from_ref(&l))[0], k[0]);
+        assert_ne!(dedupe_keys("other", &[l])[0], k[0]);
+        assert_eq!(split_vat(d("1050.00"), "standard"), (d("1000.00"), d("50.00")));
+        assert_eq!(split_vat(d("99.99"), "out_of_scope"), (d("99.99"), d("0")));
+    }
+}

@@ -1,0 +1,59 @@
+[package]
+name = "fiscenvo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+description = "Open-source accounting and UAE e-invoicing (PINT AE) server with per-company encryption"
+repository = "https://github.com/pwn-all/Fiscenvo"
+publish = false
+
+[dependencies]
+argon2 = "0.6"
+axum = "0.8"
+base64 = "0.23"
+chacha20poly1305 = "0.11"
+ciborium = "0.2"
+data-encoding = "2"
+ed25519-dalek = { version = "3", default-features = false }
+getrandom = "0.4"
+hkdf = "0.13"
+# PDF copies of invoices (pdf.rs): krilla writes the file, rustybuzz shapes, unicode-bidi orders mixed EN/AR text.
+krilla = { version = "0.8", default-features = false }
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
+roxmltree = "0.21"
+ring = "0.17"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rust_decimal = { version = "1", features = ["serde-str"] }
+rustybuzz = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "time", "migrate", "macros"] }
+subtle = "2"
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+totp-rs = "6"
+tower-http = { version = "0.7", features = ["fs", "trace", "set-header", "limit", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-bidi = "0.3"
+url = "2"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+zeroize = "1"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
+# Argon2 and curve arithmetic are painfully slow unoptimised; keep debug builds and tests fast.
+[profile.dev.package]
+argon2 = { opt-level = 3 }
+blake2 = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+p256 = { opt-level = 3 }
+chacha20 = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+

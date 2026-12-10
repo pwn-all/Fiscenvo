@@ -1,0 +1,36 @@
+use std::net::SocketAddr;
+
+use fiscenvo::{AppState, app, config::Config, housekeeping};
+use sqlx::postgres::PgPoolOptions;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tower_http=info")))
+        .init();
+    let cfg = Config::from_env();
+    let db = PgPoolOptions::new()
+        .max_connections(20)
+        .connect(&cfg.database_url)
+        .await
+        .expect("cannot connect to PostgreSQL");
+    sqlx::migrate!().run(&db).await.expect("database migration failed");
+    let bind = cfg.bind;
+    if !cfg.cookie_secure {
+        tracing::warn!("COOKIE_SECURE=false: development mode, never use this in production");
+    }
+    let listener = tokio::net::TcpListener::bind(bind).await.expect("cannot bind");
+    tracing::info!("Fiscenvo listening on http://{bind}");
+    let state = AppState::new(db, cfg);
+    if state.mailer.is_none() {
+        tracing::warn!("SMTP_URL not set: email (invitations, password reset, reminders) is disabled");
+    }
+    tokio::spawn(housekeeping(state.clone()));
+    axum::serve(listener, app(state).into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .expect("server error");
+}

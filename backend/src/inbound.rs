@@ -1,0 +1,945 @@
+//! Inbound supplier e-invoices (PINT AE / UBL 2.1): import, the sealed company inbox, conversion to
+//! purchases.
+//!
+//! - Upload: a member posts the XML; it is parsed, checked and stored encrypted with the company key.
+//! - Inbox: providers and integrators deliver XML to a secret URL without a logged-in user. The
+//!   server seals each document to the company's inbox public key at once, so it cannot read stored
+//!   deliveries. The inbox secret key is encrypted with the company key; the next member request
+//!   opens the deliveries and re-encrypts them like any other record.
+//! - Convert: a parsed invoice becomes an expense (supplier, TRN, amounts, VAT treatment) with the
+//!   XML attached. Duplicates (same supplier and number) are flagged and need confirmation.
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use roxmltree::{Document, Node};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::expenses::{self, ExpenseData};
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Input};
+use crate::{AppState, auth, crypto, rfc3339};
+
+const XML_MAX: usize = 2 * 1024 * 1024;
+const CBC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
+const CAC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
+
+// ---------------------------------------------------------------------------
+// UBL parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct PartyInfo {
+    pub name: String,
+    pub trn: Option<String>,
+    pub country: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ParsedLine {
+    pub description: String,
+    pub quantity: Decimal,
+    pub unit_code: Option<String>,
+    pub unit_price: Option<Decimal>,
+    pub net: Decimal,
+    pub tax_category: Option<String>,
+    pub tax_percent: Option<Decimal>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct TaxLine {
+    pub category: String,
+    pub percent: Option<Decimal>,
+    pub taxable: Decimal,
+    pub tax: Decimal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Parsed {
+    /// "invoice" or "credit_note".
+    pub kind: String,
+    pub type_code: Option<String>,
+    pub number: String,
+    pub issue_date: String,
+    pub due_date: Option<String>,
+    pub currency: String,
+    /// Document currency to AED, when stated.
+    pub exchange_rate: Option<Decimal>,
+    pub supplier: PartyInfo,
+    pub buyer: PartyInfo,
+    pub lines: Vec<ParsedLine>,
+    pub taxes: Vec<TaxLine>,
+    pub line_total: Decimal,
+    pub allowances: Decimal,
+    pub charges: Decimal,
+    pub tax_exclusive: Decimal,
+    pub tax: Decimal,
+    /// VAT in AED for foreign-currency invoices (PINT AE requires it).
+    pub tax_aed: Option<Decimal>,
+    pub tax_inclusive: Decimal,
+    pub prepaid: Decimal,
+    pub payable: Decimal,
+    /// Arithmetic and identity problems, as codes.
+    pub checks: Vec<String>,
+}
+
+fn el<'a, 'i>(n: Node<'a, 'i>, ns: &str, name: &str) -> Option<Node<'a, 'i>> {
+    n.children().find(|c| c.is_element() && c.tag_name().name() == name && c.tag_name().namespace() == Some(ns))
+}
+
+fn els<'a, 'i: 'a>(n: Node<'a, 'i>, ns: &'a str, name: &'a str) -> impl Iterator<Item = Node<'a, 'i>> + 'a {
+    n.children().filter(move |c| c.is_element() && c.tag_name().name() == name && c.tag_name().namespace() == Some(ns))
+}
+
+/// Follows `cac:`/`cbc:` steps such as "cac:Party/cbc:Name".
+fn at<'a, 'i>(n: Node<'a, 'i>, path: &str) -> Option<Node<'a, 'i>> {
+    path.split('/').try_fold(n, |node, step| {
+        let (prefix, name) = step.split_once(':')?;
+        el(node, if prefix == "cac" { CAC } else { CBC }, name)
+    })
+}
+
+fn text(n: Option<Node>) -> Option<String> {
+    n.and_then(|n| n.text()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn amount(n: Option<Node>) -> Option<Decimal> {
+    text(n).and_then(|s| s.parse::<Decimal>().ok())
+}
+
+fn party(n: Option<Node>) -> PartyInfo {
+    let Some(p) = n else { return PartyInfo::default() };
+    let tax_ids: Vec<String> = els(p, CAC, "PartyTaxScheme").filter_map(|t| text(at(t, "cbc:CompanyID"))).collect();
+    let vat_id = els(p, CAC, "PartyTaxScheme")
+        .find(|t| text(at(*t, "cac:TaxScheme/cbc:ID")).as_deref() == Some("VAT"))
+        .and_then(|t| text(at(t, "cbc:CompanyID")));
+    PartyInfo {
+        name: text(at(p, "cac:PartyLegalEntity/cbc:RegistrationName"))
+            .or_else(|| text(at(p, "cac:PartyName/cbc:Name")))
+            .unwrap_or_default(),
+        trn: vat_id.or_else(|| tax_ids.into_iter().next()).map(|t| v::compact_upper(&t)),
+        country: text(at(p, "cac:PostalAddress/cac:Country/cbc:IdentificationCode")).map(|c| c.to_ascii_uppercase()),
+        endpoint: text(at(p, "cbc:EndpointID")),
+    }
+}
+
+/// Parses a UBL 2.1 invoice or credit note (PINT AE or any UBL profile) and checks its arithmetic.
+/// The XML parser refuses DTDs, so external entities can never be fetched.
+pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
+    let doc = Document::parse(xml).map_err(|e| format!("Not well-formed XML: {e}"))?;
+    let root = doc.root_element();
+    let (kind, line_tag, qty_tag, type_tag) = match (root.tag_name().name(), root.tag_name().namespace()) {
+        ("Invoice", Some("urn:oasis:names:specification:ubl:schema:xsd:Invoice-2")) => {
+            ("invoice", "InvoiceLine", "InvoicedQuantity", "InvoiceTypeCode")
+        }
+        ("CreditNote", Some("urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2")) => {
+            ("credit_note", "CreditNoteLine", "CreditedQuantity", "CreditNoteTypeCode")
+        }
+        _ => return Err("Not a UBL 2.1 Invoice or CreditNote".into()),
+    };
+    let number = text(at(root, "cbc:ID")).ok_or("The invoice number (cbc:ID) is missing")?;
+    let issue_date = text(at(root, "cbc:IssueDate"))
+        .filter(|d| v::parse_date(d).is_some())
+        .ok_or("The issue date is missing or invalid")?;
+    let currency =
+        text(at(root, "cbc:DocumentCurrencyCode")).map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| "AED".into());
+    let supplier = party(at(root, "cac:AccountingSupplierParty/cac:Party"));
+    if supplier.name.is_empty() {
+        return Err("The supplier name is missing".into());
+    }
+    let buyer = party(at(root, "cac:AccountingCustomerParty/cac:Party"));
+    let lines: Vec<ParsedLine> = els(root, CAC, line_tag)
+        .map(|l| {
+            let tax = at(l, "cac:Item/cac:ClassifiedTaxCategory");
+            ParsedLine {
+                description: text(at(l, "cac:Item/cbc:Name"))
+                    .or_else(|| text(at(l, "cac:Item/cbc:Description")))
+                    .unwrap_or_default(),
+                quantity: amount(el(l, CBC, qty_tag)).unwrap_or(Decimal::ONE),
+                unit_code: el(l, CBC, qty_tag).and_then(|q| q.attribute("unitCode")).map(str::to_string),
+                unit_price: amount(at(l, "cac:Price/cbc:PriceAmount")),
+                net: amount(at(l, "cbc:LineExtensionAmount")).unwrap_or_default(),
+                tax_category: tax.and_then(|t| text(at(t, "cbc:ID"))),
+                tax_percent: tax.and_then(|t| amount(at(t, "cbc:Percent"))),
+            }
+        })
+        .collect();
+    // PINT AE carries VAT twice for foreign-currency invoices: in the document currency and in AED.
+    let mut tax = None;
+    let mut tax_aed = None;
+    let mut taxes = Vec::new();
+    for t in els(root, CAC, "TaxTotal") {
+        let total = el(t, CBC, "TaxAmount");
+        let cur = total.and_then(|a| a.attribute("currencyID")).unwrap_or(&currency).to_ascii_uppercase();
+        if cur == currency && tax.is_none() {
+            tax = amount(total);
+            taxes = els(t, CAC, "TaxSubtotal")
+                .map(|s| TaxLine {
+                    category: text(at(s, "cac:TaxCategory/cbc:ID")).unwrap_or_default(),
+                    percent: amount(at(s, "cac:TaxCategory/cbc:Percent")),
+                    taxable: amount(at(s, "cbc:TaxableAmount")).unwrap_or_default(),
+                    tax: amount(at(s, "cbc:TaxAmount")).unwrap_or_default(),
+                })
+                .collect();
+        } else if cur == "AED" {
+            tax_aed = amount(total);
+        }
+    }
+    let m = |name: &str| amount(at(root, &format!("cac:LegalMonetaryTotal/cbc:{name}")));
+    let tax = tax.unwrap_or_default();
+    let line_total = m("LineExtensionAmount").unwrap_or_else(|| lines.iter().map(|l| l.net).sum());
+    let (allowances, charges) =
+        (m("AllowanceTotalAmount").unwrap_or_default(), m("ChargeTotalAmount").unwrap_or_default());
+    let tax_exclusive = m("TaxExclusiveAmount").unwrap_or(line_total - allowances + charges);
+    let tax_inclusive = m("TaxInclusiveAmount").unwrap_or(tax_exclusive + tax);
+    let prepaid = m("PrepaidAmount").unwrap_or_default();
+    let payable = m("PayableAmount").unwrap_or(tax_inclusive - prepaid);
+    let rounding = m("PayableRoundingAmount").unwrap_or_default();
+    let exchange_rate = amount(at(root, "cac:TaxExchangeRate/cbc:CalculationRate"))
+        .or_else(|| tax_aed.filter(|_| !tax.is_zero()).map(|aed| (aed / tax).round_dp(6)));
+
+    let off = |a: Decimal, b: Decimal| (a - b).abs() > Decimal::new(1, 2);
+    let mut checks = Vec::new();
+    let mut flag = |cond: bool, code: &str| {
+        if cond {
+            checks.push(code.to_string());
+        }
+    };
+    flag(off(lines.iter().map(|l| l.net).sum(), line_total), "lines_total");
+    flag(off(line_total - allowances + charges, tax_exclusive), "tax_exclusive");
+    flag(!taxes.is_empty() && off(taxes.iter().map(|t| t.tax).sum(), tax), "tax_subtotals");
+    flag(
+        taxes.iter().any(|t| t.percent.is_some_and(|p| off(round2(t.taxable * p / Decimal::ONE_HUNDRED), t.tax))),
+        "tax_rate",
+    );
+    flag(off(tax_exclusive + tax, tax_inclusive), "tax_inclusive");
+    flag(off(tax_inclusive - prepaid + rounding, payable), "payable");
+    flag(supplier.trn.as_deref().is_some_and(|t| !v::is_trn(t)), "supplier_trn_invalid");
+    flag(supplier.trn.is_none() && tax > Decimal::ZERO, "supplier_trn_missing");
+    flag(currency != "AED" && exchange_rate.is_none(), "exchange_rate_missing");
+    Ok(Parsed {
+        kind: kind.into(),
+        type_code: text(el(root, CBC, type_tag)),
+        number,
+        issue_date,
+        due_date: text(at(root, "cbc:DueDate")).or_else(|| text(at(root, "cac:PaymentMeans/cbc:PaymentDueDate"))),
+        currency,
+        exchange_rate,
+        supplier,
+        buyer,
+        lines,
+        taxes,
+        line_total,
+        allowances,
+        charges,
+        tax_exclusive,
+        tax,
+        tax_aed,
+        tax_inclusive,
+        prepaid,
+        payable,
+        checks,
+    })
+}
+
+/// VAT treatment for the expense: reverse charge, standard when VAT is charged, else the category.
+pub fn suggest_treatment(p: &Parsed) -> &'static str {
+    let cats: Vec<&str> = p
+        .taxes
+        .iter()
+        .map(|t| t.category.as_str())
+        .chain(p.lines.iter().filter_map(|l| l.tax_category.as_deref()))
+        .collect();
+    if cats.contains(&"AE") {
+        "reverse_charge"
+    } else if p.tax > Decimal::ZERO {
+        "standard"
+    } else if cats.contains(&"Z") {
+        "zero"
+    } else if cats.contains(&"E") {
+        "exempt"
+    } else if cats.contains(&"O") {
+        "out_of_scope"
+    } else {
+        "standard"
+    }
+}
+
+/// Expense category from the line descriptions (keyword match; the accountant can change it).
+pub fn suggest_category(p: &Parsed) -> &'static str {
+    let words = p.lines.iter().map(|l| l.description.to_lowercase()).collect::<Vec<_>>().join(" ");
+    const RULES: [(&str, &[&str]); 9] = [
+        ("rent", &["rent", "lease", "tenancy"]),
+        ("utilities", &["electricity", "water", "dewa", "sewa", "addc", "internet", "telecom", "etisalat", "du "]),
+        ("software", &["software", "subscription", "licence", "license", "saas", "cloud", "hosting"]),
+        ("professional_fees", &["consult", "legal", "audit", "accounting", "advisory"]),
+        ("marketing", &["advertis", "marketing", "campaign", "printing"]),
+        ("travel", &["hotel", "flight", "airfare", "travel", "taxi"]),
+        ("vehicles", &["fuel", "petrol", "car ", "vehicle", "salik"]),
+        ("office", &["stationery", "office", "furniture", "supplies"]),
+        ("bank_charges", &["bank charge", "commission", "transfer fee"]),
+    ];
+    RULES.iter().find(|(_, keys)| keys.iter().any(|k| words.contains(k))).map_or("other", |(c, _)| c)
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct InboundDoc {
+    filename: Option<String>,
+    xml: String,
+    parsed: Option<Parsed>,
+    error: Option<String>,
+}
+
+impl InboundDoc {
+    fn new(xml: String, filename: Option<String>) -> Self {
+        match parse_ubl(&xml) {
+            Ok(p) => Self { filename, xml, parsed: Some(p), error: None },
+            Err(e) => Self { filename, xml, parsed: None, error: Some(e) },
+        }
+    }
+
+    fn status(&self) -> &'static str {
+        if self.parsed.is_some() { "ready" } else { "invalid" }
+    }
+}
+
+struct Stored {
+    id: Uuid,
+    source: String,
+    status: String,
+    expense_id: Option<Uuid>,
+    received_at: time::OffsetDateTime,
+    doc: InboundDoc,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+struct Duplicate {
+    kind: &'static str,
+    id: Uuid,
+}
+
+fn same_document(p: &Parsed, trn: Option<&str>, name: &str, number: Option<&str>) -> bool {
+    let norm = |s: &str| s.trim().to_lowercase();
+    number.is_some_and(|n| norm(n) == norm(&p.number))
+        && match (p.supplier.trn.as_deref(), trn) {
+            (Some(a), Some(b)) => a == b,
+            _ => norm(name) == norm(&p.supplier.name),
+        }
+}
+
+impl Stored {
+    fn duplicate(&self, all: &[Stored], expenses: &[expenses::StoredExpense]) -> Option<Duplicate> {
+        let p = self.doc.parsed.as_ref()?;
+        if let Some(e) = expenses.iter().filter(|e| Some(e.id) != self.expense_id).find(|e| {
+            same_document(p, e.data.supplier_trn.as_deref(), &e.data.supplier_name, e.data.document_number.as_deref())
+        }) {
+            return Some(Duplicate { kind: "expense", id: e.id });
+        }
+        // The earliest delivery is the original; later copies are duplicates of it.
+        all.iter()
+            .filter(|o| o.id != self.id && o.received_at < self.received_at && o.status != "dismissed")
+            .find(|o| {
+                o.doc
+                    .parsed
+                    .as_ref()
+                    .is_some_and(|q| same_document(p, q.supplier.trn.as_deref(), &q.supplier.name, Some(&q.number)))
+            })
+            .map(|o| Duplicate { kind: "inbound", id: o.id })
+    }
+
+    fn summary(&self, dup: Option<Duplicate>) -> Value {
+        let p = self.doc.parsed.as_ref();
+        json!({
+            "id": self.id, "source": self.source, "status": self.status, "received_at": rfc3339(self.received_at),
+            "expense_id": self.expense_id, "filename": self.doc.filename, "error": self.doc.error,
+            "kind": p.map(|p| p.kind.clone()), "number": p.map(|p| p.number.clone()), "issue_date": p.map(|p| p.issue_date.clone()),
+            "supplier_name": p.map(|p| p.supplier.name.clone()), "supplier_trn": p.and_then(|p| p.supplier.trn.clone()),
+            "currency": p.map(|p| p.currency.clone()), "total": p.map(|p| p.payable), "checks": p.map(|p| p.checks.clone()),
+            "duplicate_of": dup,
+        })
+    }
+
+    fn detail(&self, dup: Option<Duplicate>) -> Value {
+        let mut o = self.summary(dup);
+        o["parsed"] = json!(self.doc.parsed);
+        if let Some(p) = &self.doc.parsed {
+            o["suggestion"] = json!({ "treatment": suggest_treatment(p), "category": suggest_category(p) });
+        }
+        o
+    }
+}
+
+async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
+    open_pending(st, ctx).await?;
+    let rows = sqlx::query(
+        "SELECT id, source, status, expense_id, received_at, data FROM inbound_invoices \
+         WHERE company_id = $1 AND data IS NOT NULL ORDER BY received_at DESC",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Stored {
+                id,
+                source: r.get("source"),
+                status: r.get("status"),
+                expense_id: r.get("expense_id"),
+                received_at: r.get("received_at"),
+                doc: open_doc(&ctx.dek, "inbound_invoices", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+            })
+        })
+        .collect()
+}
+
+async fn with_duplicates(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Vec<Stored>, Vec<expenses::StoredExpense>)> {
+    Ok((load_all(st, ctx).await?, expenses::load_range(st, ctx, None, None).await?))
+}
+
+fn inbox_aad(cid: Uuid) -> Vec<u8> {
+    format!("inboxes:{cid}").into_bytes()
+}
+
+fn sealed_aad(cid: Uuid, id: Uuid) -> Vec<u8> {
+    format!("inbound-sealed:{cid}:{id}").into_bytes()
+}
+
+/// Opens deliveries sealed to the inbox key and re-encrypts them with the company key.
+async fn open_pending(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
+    let rows = sqlx::query("SELECT id, sealed FROM inbound_invoices WHERE company_id = $1 AND sealed IS NOT NULL")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let enc: Vec<u8> = sqlx::query_scalar("SELECT secret_enc FROM inboxes WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(|| AppError::internal("sealed deliveries without an inbox key"))?;
+    let secret = crypto::decrypt_key(&ctx.dek, &inbox_aad(ctx.id), &enc)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    for r in &rows {
+        let id: Uuid = r.get("id");
+        let plain = crypto::open_sealed(&secret, &sealed_aad(ctx.id, id), r.get::<Vec<u8>, _>("sealed").as_slice())?;
+        let doc = InboundDoc::new(String::from_utf8_lossy(&plain).into_owned(), None);
+        sqlx::query(
+            "UPDATE inbound_invoices SET data = $3, sealed = NULL, status = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
+        .bind(doc.status())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(rows.len())
+}
+
+async fn store(st: &AppState, ctx: &CompanyCtx, xml: String, filename: Option<String>) -> AppResult<Stored> {
+    let doc = InboundDoc::new(xml, filename);
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let received_at: time::OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO inbound_invoices (id, company_id, source, status, data) VALUES ($1, $2, 'upload', $3, $4) RETURNING received_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(doc.status())
+    .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "inbound.uploaded", json!({ "inbound_id": id })).await;
+    Ok(Stored { id, source: "upload".into(), status: doc.status().into(), expense_id: None, received_at, doc })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ConvertIn {
+    category: Option<String>,
+    treatment: Option<String>,
+    exchange_rate: Option<Decimal>,
+    recoverable_percent: Option<Decimal>,
+    allow_duplicate: bool,
+    /// The open purchase order this invoice bills (see `purchasing::match_for`).
+    purchase_order_id: Option<Uuid>,
+}
+
+async fn convert(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    opts: ConvertIn,
+) -> AppResult<(Stored, expenses::StoredExpense)> {
+    ctx.require(Role::Accountant)?;
+    let (all, expenses_list) = with_duplicates(st, ctx).await?;
+    let pos = all.iter().position(|s| s.id == id).ok_or_else(AppError::not_found)?;
+    let item = &all[pos];
+    if item.status != "ready" {
+        return Err(AppError::conflict(
+            "not_ready",
+            "Only a readable invoice that is not converted yet can become an expense",
+        ));
+    }
+    let p = item.doc.parsed.as_ref().expect("ready documents are parsed");
+    if !opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some() {
+        return Err(AppError::conflict("duplicate", "This invoice looks like one that is already recorded"));
+    }
+    let treatment = opts.treatment.unwrap_or_else(|| suggest_treatment(p).into());
+    let category = opts.category.unwrap_or_else(|| suggest_category(p).into());
+    let blocked = matches!(category.as_str(), "entertainment" | "vehicles");
+    let mut data = ExpenseData {
+        date: p.issue_date.clone(),
+        supplier_name: p.supplier.name.chars().take(200).collect(),
+        supplier_trn: p.supplier.trn.clone().filter(|t| v::is_trn(t)),
+        supplier_country: p.supplier.country.clone().filter(|c| v::is_country(c)).unwrap_or_else(|| "AE".into()),
+        document_number: Some(p.number.chars().take(100).collect()),
+        description: p
+            .lines
+            .iter()
+            .map(|l| l.description.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+            .chars()
+            .take(500)
+            .collect(),
+        category,
+        currency: p.currency.clone(),
+        exchange_rate: if p.currency == "AED" { None } else { opts.exchange_rate.or(p.exchange_rate) },
+        net_amount: round2(p.tax_exclusive),
+        vat_amount: round2(p.tax),
+        treatment,
+        recoverable_percent: opts.recoverable_percent.unwrap_or(if blocked {
+            Decimal::ZERO
+        } else {
+            Decimal::ONE_HUNDRED
+        }),
+        notes: Some(format!(
+            "Imported from supplier {} {}",
+            if p.kind == "credit_note" { "credit note" } else { "e-invoice" },
+            p.number
+        )),
+        credit_note: p.kind == "credit_note",
+        ..Default::default()
+    };
+    if !data.claims_vat() {
+        data.vat_amount = Decimal::ZERO;
+    }
+    data.normalize();
+    let date = data.validate()?;
+    let expense = expenses::insert(st, ctx, data, date, Some((item.doc.xml.as_bytes(), "application/xml"))).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE inbound_invoices SET status = 'converted', expense_id = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(expense.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "inbound.converted", json!({ "inbound_id": id, "expense_id": expense.id })).await;
+    let mut item = all.into_iter().nth(pos).expect("position is valid");
+    item.status = "converted".into();
+    item.expense_id = Some(expense.id);
+    Ok((item, expense))
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/inbound", get(list).post(upload))
+        .route("/api/companies/{cid}/inbound/{id}", get(read))
+        .route("/api/companies/{cid}/inbound/{id}/xml", get(download))
+        .route("/api/companies/{cid}/inbound/{id}/convert", post(post_convert))
+        .route("/api/companies/{cid}/inbound/{id}/dismiss", post(dismiss))
+        .route("/api/companies/{cid}/inbox", get(inbox_status).post(inbox_create).delete(inbox_delete))
+}
+
+pub fn public_routes() -> Router<AppState> {
+    Router::new().route("/api/inbound/{token}", post(receive))
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let (all, exp) = with_duplicates(&st, &ctx).await?;
+    Ok(Json(all.iter().map(|s| s.summary(s.duplicate(&all, &exp))).collect()))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let (all, exp) = with_duplicates(&st, &ctx).await?;
+    let s = all.iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
+    let mut out = s.detail(s.duplicate(&all, &exp));
+    if let Some(p) = s.doc.parsed.as_ref().filter(|_| s.status == "ready") {
+        out["purchase_order"] = json!(
+            crate::purchasing::match_for(
+                &st,
+                &ctx,
+                p.supplier.trn.as_deref(),
+                &p.supplier.name,
+                &p.currency,
+                p.tax_exclusive
+            )
+            .await?
+        );
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct UploadIn {
+    xml: String,
+    filename: Option<String>,
+}
+
+async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<UploadIn>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    if req.xml.len() > XML_MAX {
+        return Err(AppError::field("xml", "too_large"));
+    }
+    let filename = req.filename.map(|f| f.chars().take(200).collect());
+    let stored = store(&st, &ctx, req.xml, filename).await?;
+    let (all, exp) = with_duplicates(&st, &ctx).await?;
+    Ok((StatusCode::CREATED, Json(stored.detail(stored.duplicate(&all, &exp)))).into_response())
+}
+
+async fn download(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let s = load_all(&st, &ctx).await?.into_iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
+    let name = s
+        .doc
+        .parsed
+        .as_ref()
+        .map_or_else(|| format!("{id}.xml"), |p| format!("{}.xml", p.number.replace(['"', '/', '\\'], "_")));
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/xml".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+        ],
+        s.doc.xml,
+    )
+        .into_response())
+}
+
+async fn post_convert(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(opts): Input<ConvertIn>,
+) -> AppResult<Json<Value>> {
+    let po = match opts.purchase_order_id {
+        Some(po) => {
+            let po = crate::purchasing::load(&st, &ctx, po).await?;
+            if !crate::purchasing::allowed(&po.status, "bill") {
+                return Err(AppError::field("purchase_order_id", "invalid")); // checked before the expense exists
+            }
+            Some(po)
+        }
+        None => None,
+    };
+    let (item, expense) = convert(&st, &ctx, id, opts).await?;
+    if let Some(po) = po {
+        crate::purchasing::link_bill(&st, &ctx, po, &expense).await?;
+    }
+    Ok(Json(json!({ "inbound": item.detail(None), "expense": expenses::to_json(&expense) })))
+}
+
+async fn dismiss(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    open_pending(&st, &ctx).await?;
+    let done = sqlx::query(
+        "UPDATE inbound_invoices SET status = 'dismissed', updated_at = now() WHERE id = $1 AND company_id = $2 AND status IN ('ready', 'invalid')",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .execute(&st.db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, "inbound.dismissed", json!({ "inbound_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// --- The sealed inbox --------------------------------------------------------------------------
+
+async fn inbox_status(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let created: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT created_at FROM inboxes WHERE company_id = $1")
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?;
+    Ok(Json(json!({ "enabled": created.is_some(), "created_at": created.map(rfc3339) })))
+}
+
+/// Creates the inbox, or replaces its URL. The key pair is kept, so pending deliveries stay readable.
+/// The URL is shown once; only its hash is stored.
+async fn inbox_create(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let token = crypto::b64u(&crypto::random_bytes::<32>());
+    let hash = crypto::sha256(token.as_bytes()).to_vec();
+    let (secret, public) = crypto::keypair();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO inboxes (company_id, public_key, secret_enc, token_hash) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (company_id) DO UPDATE SET token_hash = EXCLUDED.token_hash, created_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(public.to_vec())
+    .bind(crypto::encrypt(&ctx.dek, &inbox_aad(ctx.id), secret.as_ref()))
+    .bind(hash)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "inbound.inbox_url_created", json!({})).await;
+    Ok(Json(json!({ "url": format!("{}/api/inbound/{token}", st.cfg.public_url.trim_end_matches('/')) })))
+}
+
+async fn inbox_delete(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    open_pending(&st, &ctx).await?; // nothing sealed may be left without its key
+    sqlx::query("DELETE FROM inboxes WHERE company_id = $1").bind(ctx.id).execute(&st.db).await?;
+    ctx.audit(&st.db, "inbound.inbox_disabled", json!({})).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Public delivery endpoint: no session, so the document is sealed to the inbox key immediately.
+async fn receive(State(st): State<AppState>, Path(token): Path<String>, req: Request) -> AppResult<Response> {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let ip = auth::client_ip(req.headers(), peer, &st.cfg);
+    st.guard.hit(&format!("inbox-ip:{ip}"), 120, 3600)?;
+    let row = sqlx::query("SELECT company_id, public_key FROM inboxes WHERE token_hash = $1")
+        .bind(crypto::sha256(token.as_bytes()).to_vec())
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let company: Uuid = row.get("company_id");
+    st.guard.hit(&format!("inbox:{company}"), 1000, 86_400)?;
+    let bytes = axum::body::to_bytes(req.into_body(), XML_MAX)
+        .await
+        .map_err(|_| AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The document is larger than 2 MB"))?;
+    let xml = std::str::from_utf8(&bytes).map_err(|_| AppError::bad_request("The document is not UTF-8 text"))?;
+    // Refuse anything that is not a UBL invoice before storing it; the content stays sealed.
+    parse_ubl(xml).map_err(|e| AppError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_document", e))?;
+    let public: [u8; 32] =
+        row.get::<Vec<u8>, _>("public_key").try_into().map_err(|_| AppError::internal("bad inbox key"))?;
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO inbound_invoices (id, company_id, source, status, sealed) VALUES ($1, $2, 'inbox', 'received', $3)")
+        .bind(id)
+        .bind(company)
+        .bind(crypto::seal(&public, &sealed_aad(company, id), &bytes)?)
+        .execute(&st.db)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "id": id, "status": "received" }))).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_inbound_invoices",
+        description: "Supplier e-invoices received or uploaded (PINT AE / UBL): number, supplier, total, status, arithmetic checks, duplicates.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || json!({ "type": "object", "properties": { "status": { "type": "string", "enum": ["ready", "invalid", "converted", "dismissed"] } }, "required": [] }),
+    },
+    Tool {
+        name: "import_inbound_invoice",
+        description: "Turn a received supplier e-invoice into an expense with the XML attached. VAT treatment and category are suggested unless given.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "invoice": { "type": "string", "description": "Inbound id or the supplier's invoice number" },
+                    "category": { "type": "string", "enum": expenses::CATEGORIES },
+                    "treatment": { "type": "string", "enum": expenses::TREATMENTS }
+                },
+                "required": ["invoice"]
+            })
+        },
+    },
+];
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "inbound_invoices.data",
+        aad: "inbound_invoices",
+        select: "SELECT id, data FROM inbound_invoices WHERE company_id = $1 AND data IS NOT NULL",
+        update: "UPDATE inbound_invoices SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "inboxes.secret_enc",
+        aad: "inboxes",
+        select: "SELECT company_id AS id, secret_enc AS data FROM inboxes WHERE company_id = $1",
+        update: "UPDATE inboxes SET secret_enc = $2 WHERE company_id = $1",
+    },
+];
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    let tool = TOOLS.iter().find(|t| t.name == name)?;
+    if let Err(e) = ctx.require(tool.min_role) {
+        return Some(Err(e));
+    }
+    Some(run_tool(st, ctx, name, input).await)
+}
+
+async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> AppResult<ToolOutput> {
+    let s = |k: &str| input[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    match name {
+        "list_inbound_invoices" => {
+            let (all, exp) = with_duplicates(st, ctx).await?;
+            let want = s("status");
+            let list: Vec<Value> = all
+                .iter()
+                .filter(|x| want.as_deref().is_none_or(|w| x.status == w))
+                .take(50)
+                .map(|x| x.summary(x.duplicate(&all, &exp)))
+                .collect();
+            Ok((json!({ "inbound_invoices": list }), None))
+        }
+        "import_inbound_invoice" => {
+            let key = s("invoice").unwrap_or_default();
+            let all = load_all(st, ctx).await?;
+            let id = all
+                .iter()
+                .find(|x| {
+                    x.id.to_string() == key
+                        || x.doc.parsed.as_ref().is_some_and(|p| p.number.eq_ignore_ascii_case(&key))
+                })
+                .map(|x| x.id)
+                .ok_or_else(AppError::not_found)?;
+            let opts = ConvertIn { category: s("category"), treatment: s("treatment"), ..Default::default() };
+            let (item, expense) = convert(st, ctx, id, opts).await?;
+            let summary = format!(
+                "Expense from {} invoice {}: {} {}",
+                expense.data.supplier_name,
+                expense.data.document_number.clone().unwrap_or_default(),
+                expense.data.currency,
+                expense.data.totals().total_aed
+            );
+            let card = ChatAction {
+                tool: name.into(),
+                ok: true,
+                summary,
+                link: Some(format!("/c/{}/expenses?open={}", ctx.id, expense.id)),
+            };
+            Ok((json!({ "inbound": item.summary(None), "expense_id": expense.id }), Some(card)))
+        }
+        _ => Ok((json!({ "error": "unknown tool" }), None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+  xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+  xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+  <cbc:CustomizationID>urn:peppol:pint:billing-1@ae-1</cbc:CustomizationID>
+  <cbc:ID>SUP-001</cbc:ID>
+  <cbc:IssueDate>2026-11-20</cbc:IssueDate>
+  <cbc:DueDate>2026-12-20</cbc:DueDate>
+  <cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>
+  <cbc:DocumentCurrencyCode>AED</cbc:DocumentCurrencyCode>
+  <cac:AccountingSupplierParty><cac:Party>
+    <cbc:EndpointID schemeID="0235">1001112223</cbc:EndpointID>
+    <cac:PostalAddress><cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country></cac:PostalAddress>
+    <cac:PartyTaxScheme><cbc:CompanyID>100111222333003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+    <cac:PartyLegalEntity><cbc:RegistrationName>Cloud Hosting FZ LLC</cbc:RegistrationName></cac:PartyLegalEntity>
+  </cac:Party></cac:AccountingSupplierParty>
+  <cac:AccountingCustomerParty><cac:Party><cac:PartyLegalEntity><cbc:RegistrationName>Falcon</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingCustomerParty>
+  <cac:TaxTotal><cbc:TaxAmount currencyID="AED">60.00</cbc:TaxAmount>
+    <cac:TaxSubtotal><cbc:TaxableAmount currencyID="AED">1200.00</cbc:TaxableAmount><cbc:TaxAmount currencyID="AED">60.00</cbc:TaxAmount>
+      <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory></cac:TaxSubtotal>
+  </cac:TaxTotal>
+  <cac:LegalMonetaryTotal>
+    <cbc:LineExtensionAmount currencyID="AED">1200.00</cbc:LineExtensionAmount>
+    <cbc:TaxExclusiveAmount currencyID="AED">1200.00</cbc:TaxExclusiveAmount>
+    <cbc:TaxInclusiveAmount currencyID="AED">1260.00</cbc:TaxInclusiveAmount>
+    <cbc:PayableAmount currencyID="AED">1260.00</cbc:PayableAmount>
+  </cac:LegalMonetaryTotal>
+  <cac:InvoiceLine><cbc:ID>1</cbc:ID><cbc:InvoicedQuantity unitCode="MON">12</cbc:InvoicedQuantity>
+    <cbc:LineExtensionAmount currencyID="AED">1200.00</cbc:LineExtensionAmount>
+    <cac:Item><cbc:Name>Cloud hosting subscription</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:ClassifiedTaxCategory></cac:Item>
+    <cac:Price><cbc:PriceAmount currencyID="AED">100.00</cbc:PriceAmount></cac:Price>
+  </cac:InvoiceLine>
+</Invoice>"#;
+
+    #[test]
+    fn parses_and_checks_a_pint_ae_invoice() {
+        let p = parse_ubl(SAMPLE).unwrap();
+        assert_eq!((p.number.as_str(), p.kind.as_str(), p.issue_date.as_str()), ("SUP-001", "invoice", "2026-11-20"));
+        assert_eq!(p.supplier.trn.as_deref(), Some("100111222333003"));
+        assert_eq!(
+            (p.lines.len(), p.lines[0].quantity, p.lines[0].unit_code.as_deref()),
+            (1, Decimal::from(12), Some("MON"))
+        );
+        assert_eq!(
+            (p.tax_exclusive, p.tax, p.payable),
+            (Decimal::new(120000, 2), Decimal::new(6000, 2), Decimal::new(126000, 2))
+        );
+        assert!(p.checks.is_empty(), "{:?}", p.checks);
+        assert_eq!((suggest_treatment(&p), suggest_category(&p)), ("standard", "software"));
+    }
+
+    #[test]
+    fn arithmetic_errors_are_flagged() {
+        let bad = SAMPLE.replace(
+            "<cbc:TaxInclusiveAmount currencyID=\"AED\">1260.00",
+            "<cbc:TaxInclusiveAmount currencyID=\"AED\">1290.00",
+        );
+        let p = parse_ubl(&bad).unwrap();
+        assert!(p.checks.contains(&"tax_inclusive".to_string()), "{:?}", p.checks);
+    }
+
+    #[test]
+    fn refuses_non_invoices_and_entities() {
+        assert!(parse_ubl("<Order xmlns=\"urn:x\"/>").is_err());
+        let xxe = "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\">&e;</Invoice>";
+        assert!(parse_ubl(xxe).is_err(), "DTDs are refused");
+    }
+}

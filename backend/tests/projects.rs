@@ -1,0 +1,188 @@
+//! Projects and time tracking end to end: time, a timer, the timesheet, a tagged expense, invoicing
+//! unbilled work, releasing it when the draft is trashed, profitability, and the agent's log_time.
+//! `DATABASE_URL_TEST=postgres://… cargo test --test projects` (skipped when unset).
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn projects_time_and_billing() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pm-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Consulting LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+
+    // --- Project ------------------------------------------------------------------------------------
+    let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let (status, err) = ceo.call("POST", &format!("{base}/projects"), Some(json!({ "name": "Website" }))).await;
+    assert_eq!((status.as_u16(), err["fields"]["customer_id"].as_str()), (422, Some("required")));
+    let p = ceo
+        .ok(
+            "POST",
+            &format!("{base}/projects"),
+            Some(json!({ "name": "Website redesign", "customer_id": customer["id"], "billing": "project_rate",
+                         "hourly_rate": "400", "budget_hours": "10", "budget_amount": "5000",
+                         "members": [{ "user_id": me, "cost_rate": "150" }] })),
+        )
+        .await;
+    let pid = p["id"].as_str().unwrap().to_string();
+    let project = format!("{base}/projects/{pid}");
+
+    // --- Time ---------------------------------------------------------------------------------------
+    let log = |date: &str, minutes: u32, task: &str| json!({ "project_id": pid, "date": date, "minutes": minutes, "task": task, "description": "Work" });
+    let design = ceo.ok("POST", &format!("{base}/time-entries"), Some(log("2026-12-07", 120, "Design"))).await;
+    assert_eq!((design["billable"].as_bool(), design["rate"].as_str()), (Some(true), Some("400")), "{design}");
+    assert_eq!(design["cost_rate"], "150");
+    ceo.ok("POST", &format!("{base}/time-entries"), Some(log("2026-12-08", 90, "Build"))).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/time-entries"), Some(log("2026-12-08", 0, "Build"))).await;
+    assert_eq!((status.as_u16(), err["fields"]["minutes"].as_str()), (422, Some("out_of_range")));
+
+    // A timer survives reloads (it lives on the server) and a second start stops the first.
+    let started = ceo.ok("POST", &format!("{base}/timer"), Some(json!({ "project_id": pid, "task": "Calls" }))).await;
+    let t1 = started["running"]["id"].clone();
+    assert!(started["running"]["running_since"].is_string());
+    assert_eq!(ceo.ok("GET", &format!("{base}/timer"), None).await["running"]["id"], t1);
+    let again = ceo.ok("POST", &format!("{base}/timer"), Some(json!({ "project_id": pid }))).await;
+    assert_eq!((again["stopped"]["id"].clone(), again["stopped"]["minutes"].as_u64()), (t1.clone(), Some(1)));
+    let stopped = ceo.ok("POST", &format!("{base}/timer/stop"), None).await;
+    assert_eq!(stopped["stopped"]["id"], again["running"]["id"]);
+    assert!(ceo.ok("GET", &format!("{base}/timer"), None).await["running"].is_null());
+    for id in [t1, stopped["stopped"]["id"].clone()] {
+        ceo.ok("DELETE", &format!("{base}/time-entries/{}", id.as_str().unwrap()), None).await;
+    }
+
+    // Timesheet: one row per project, a cell creates, changes and removes the single entry there.
+    let week = ceo.ok("GET", &format!("{base}/timesheet?week=2026-12-09"), None).await;
+    assert_eq!((week["start"].as_str(), week["minutes"].as_u64()), (Some("2026-12-07"), Some(210)));
+    assert_eq!(week["rows"][0]["cells"][0]["minutes"], 120);
+    let cell = |minutes: u32| json!({ "project_id": pid, "date": "2026-12-09", "minutes": minutes });
+    let week = ceo.ok("PUT", &format!("{base}/timesheet"), Some(cell(45))).await;
+    assert_eq!(week["rows"][0]["cells"][2]["minutes"], 45);
+    let week = ceo.ok("PUT", &format!("{base}/timesheet"), Some(cell(0))).await;
+    assert_eq!((week["rows"][0]["cells"][2]["minutes"].as_u64(), week["minutes"].as_u64()), (Some(0), Some(210)));
+
+    // An expense tagged to the project.
+    let expense = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-12-08", "supplier_name": "Stock Photos FZ", "supplier_country": "AE",
+                         "description": "Image licences", "category": "other", "currency": "AED", "net_amount": "300",
+                         "vat_amount": "15", "treatment": "standard", "recoverable_percent": "100", "project_id": pid })),
+        )
+        .await;
+
+    // --- Invoicing unbilled work ----------------------------------------------------------------------
+    let detail = ceo.ok("GET", &project, None).await;
+    let f = &detail["figures"];
+    assert_eq!((f["unbilled_hours"].as_str(), f["unbilled_time"].as_str()), (Some("3.5"), Some("1400.00")), "{f}");
+    assert_eq!(f["unbilled_expenses"], "300.00");
+    let entry_ids: Vec<Value> = detail["entries"].as_array().unwrap().iter().map(|e| e["id"].clone()).collect();
+    let body = json!({ "entry_ids": entry_ids, "expense_ids": [expense["id"]], "issue_date": "2026-12-10" });
+    let out = ceo.ok("POST", &format!("{project}/invoice"), Some(body.clone())).await;
+    let inv = ceo.ok("GET", &format!("{base}/invoices/{}", out["invoice_id"].as_str().unwrap()), None).await;
+    let lines: Vec<(String, String, String)> = inv["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["description"].as_str().unwrap().into(),
+                l["quantity"].as_str().unwrap().into(),
+                l["unit_price"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            ("Website redesign — Design".into(), "2".into(), "400".into()),
+            ("Website redesign — Build".into(), "1.5".into(), "400".into()),
+            ("Stock Photos FZ — Image licences (expense)".into(), "1".into(), "300.00".into()),
+        ]
+    );
+    assert!(inv["lines"].as_array().unwrap().iter().all(|l| l["project_id"] == pid.as_str()));
+    let f = &out["project"]["figures"];
+    assert_eq!((f["unbilled_hours"].as_str(), f["draft"].as_str()), (Some("0"), Some("1700.00")), "{f}");
+
+    // Billed work cannot be billed twice or edited.
+    let (status, _) = ceo.call("POST", &format!("{project}/invoice"), Some(body.clone())).await;
+    assert_eq!(status.as_u16(), 422);
+    let (status, err) = ceo
+        .call(
+            "PUT",
+            &format!("{base}/time-entries/{}", entry_ids[0].as_str().unwrap()),
+            Some(log("2026-12-08", 60, "Build")),
+        )
+        .await;
+    assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("billed")));
+
+    // Trashing the draft releases the work; bill it again and issue.
+    ceo.ok("DELETE", &format!("{base}/invoices/{}", out["invoice_id"].as_str().unwrap()), None).await;
+    assert_eq!(ceo.ok("GET", &project, None).await["figures"]["unbilled_hours"], "3.5");
+    let out = ceo.ok("POST", &format!("{project}/invoice"), Some(body)).await;
+    let iid = out["invoice_id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{iid}/issue"), None).await;
+
+    // --- Profitability -------------------------------------------------------------------------------
+    let f = ceo.ok("GET", &project, None).await["figures"].clone();
+    assert_eq!((f["revenue"].as_str(), f["expenses"].as_str()), (Some("1700.00"), Some("300.00")), "{f}");
+    assert_eq!((f["time_cost"].as_str(), f["margin"].as_str()), (Some("525.00"), Some("875.00")));
+    assert_eq!((f["hours_used_percent"].as_str(), f["amount_used_percent"].as_str()), (Some("35.0"), Some("34.0")));
+    let list = ceo.ok("GET", &format!("{base}/projects"), None).await;
+    assert_eq!(list["projects"][0]["figures"]["revenue"], "1700.00");
+
+    // --- The agent (MCP) logs time by project name ---------------------------------------------------
+    let token = ceo
+        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "Bot", "scope": "write", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": { "name": "log_time", "arguments": { "project": "website", "hours": "1.5", "task": "Review" } } });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(call.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(v["result"]["structuredContent"]["minutes"], 90);
+    assert_eq!(ceo.ok("GET", &project, None).await["figures"]["unbilled_hours"], "1.5");
+}

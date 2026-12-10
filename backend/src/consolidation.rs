@@ -1,0 +1,609 @@
+//! Group consolidation: profit and loss, balance sheet and trial balance across several companies of
+//! one user, in AED, with intercompany sales and balances eliminated (docs/CONSOLIDATION.md).
+//!
+//! A group is the user's own view, sealed with a key derived from the user's secret. Every report
+//! opens each member company with that user's own membership key, so a group never reaches a
+//! company the user cannot already read, and the server alone can read neither.
+use std::collections::{BTreeMap, HashMap};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::Date;
+use uuid::Uuid;
+
+use crate::auth::Auth;
+use crate::company::{CompanyCtx, Role};
+use crate::crypto::{self, Secret32};
+use crate::error::{AppError, AppResult};
+use crate::ledger::{self, AccountType, Basis, Books, Posting, acct};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, invoices};
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct GroupData {
+    pub name: String,
+    pub companies: Vec<Uuid>,
+    /// Month the group's financial year ends (1–12), for current-year earnings on the balance sheet.
+    pub year_end_month: u8,
+}
+
+fn group_key(auth: &Auth) -> Secret32 {
+    crypto::hkdf32(auth.secret.as_ref(), b"einvoicing", format!("consolidation-groups:{}", auth.user_id).as_bytes())
+}
+
+fn aad(id: Uuid) -> Vec<u8> {
+    format!("consolidation_groups:{id}").into_bytes()
+}
+
+/// Groups belong to a browser session: an API token only ever reaches its own company.
+fn session_only(auth: &Auth) -> AppResult<()> {
+    if auth.token.is_some() { Err(AppError::forbidden()) } else { Ok(()) }
+}
+
+async fn load_groups(st: &AppState, auth: &Auth) -> AppResult<Vec<(Uuid, GroupData)>> {
+    let key = group_key(auth);
+    let rows = sqlx::query("SELECT id, sealed FROM consolidation_groups WHERE user_id = $1 ORDER BY created_at")
+        .bind(auth.user_id)
+        .fetch_all(&st.db)
+        .await?;
+    // A group sealed under a key the user no longer has (access recovered with a new key) is skipped.
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            let id: Uuid = r.get("id");
+            let plain = crypto::decrypt(&key, &aad(id), r.get::<Vec<u8>, _>("sealed").as_slice()).ok()?;
+            Some((id, serde_json::from_slice(&plain).ok()?))
+        })
+        .collect())
+}
+
+async fn load_group(st: &AppState, auth: &Auth, id: Uuid) -> AppResult<GroupData> {
+    load_groups(st, auth).await?.into_iter().find(|g| g.0 == id).map(|g| g.1).ok_or_else(AppError::not_found)
+}
+
+fn group_json(id: Uuid, g: &GroupData) -> Value {
+    json!({ "id": id, "name": g.name, "companies": g.companies, "year_end_month": g.year_end_month })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GroupIn {
+    name: String,
+    companies: Vec<Uuid>,
+    year_end_month: Option<u8>,
+}
+
+async fn validate(st: &AppState, auth: &Auth, req: GroupIn) -> AppResult<GroupData> {
+    let mut e = Errors::default();
+    let name = req.name.trim().to_string();
+    e.text("name", &name, 1, 100);
+    let mut companies = req.companies;
+    companies.dedup();
+    if !(2..=20).contains(&companies.len()) || companies.iter().enumerate().any(|(i, c)| companies[..i].contains(c)) {
+        e.add("companies", "two_to_twenty");
+    }
+    for (i, id) in companies.iter().enumerate() {
+        match CompanyCtx::load(st, auth.clone(), *id).await {
+            Ok(ctx) if ctx.role >= Role::Accountant => {}
+            _ => e.add(format!("companies.{i}"), "accountant_required"),
+        }
+    }
+    let year_end_month = req.year_end_month.unwrap_or(12);
+    if !(1..=12).contains(&year_end_month) {
+        e.add("year_end_month", "out_of_range");
+    }
+    e.finish()?;
+    Ok(GroupData { name, companies, year_end_month })
+}
+
+async fn store(st: &AppState, auth: &Auth, id: Uuid, g: &GroupData) -> AppResult<()> {
+    let sealed = crypto::encrypt(&group_key(auth), &aad(id), &serde_json::to_vec(g).expect("group serialises"));
+    sqlx::query(
+        "INSERT INTO consolidation_groups (id, user_id, sealed) VALUES ($1, $2, $3) \
+         ON CONFLICT (id) DO UPDATE SET sealed = EXCLUDED.sealed, updated_at = now() \
+         WHERE consolidation_groups.user_id = EXCLUDED.user_id",
+    )
+    .bind(id)
+    .bind(auth.user_id)
+    .bind(sealed)
+    .execute(&st.db)
+    .await?;
+    Ok(())
+}
+
+async fn list(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Value>>> {
+    session_only(&auth)?;
+    Ok(Json(load_groups(&st, &auth).await?.iter().map(|(id, g)| group_json(*id, g)).collect()))
+}
+
+async fn create(State(st): State<AppState>, auth: Auth, Input(req): Input<GroupIn>) -> AppResult<Response> {
+    session_only(&auth)?;
+    let g = validate(&st, &auth, req).await?;
+    let id = Uuid::now_v7();
+    store(&st, &auth, id, &g).await?;
+    Ok((StatusCode::CREATED, Json(group_json(id, &g))).into_response())
+}
+
+async fn update(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path(id): Path<Uuid>,
+    Input(req): Input<GroupIn>,
+) -> AppResult<Json<Value>> {
+    session_only(&auth)?;
+    load_group(&st, &auth, id).await?;
+    let g = validate(&st, &auth, req).await?;
+    store(&st, &auth, id, &g).await?;
+    Ok(Json(group_json(id, &g)))
+}
+
+async fn delete(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<StatusCode> {
+    session_only(&auth)?;
+    let done = sqlx::query("DELETE FROM consolidation_groups WHERE id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(auth.user_id)
+        .execute(&st.db)
+        .await?
+        .rows_affected();
+    if done == 0 {
+        return Err(AppError::not_found());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Elimination
+// ---------------------------------------------------------------------------
+
+/// Balance-sheet accounts that carry intercompany balances; cash, VAT, stock and fixed assets stay.
+const INTERCOMPANY_BALANCES: &[&str] = &[
+    acct::RECEIVABLES,
+    acct::ACCRUED_INCOME,
+    acct::PREPAID,
+    acct::PAYABLES,
+    acct::DEFERRED_REVENUE,
+    acct::ACCRUED_EXPENSES,
+];
+
+/// Code of the line that keeps the eliminations balanced when the two sides were booked differently.
+pub const DIFFERENCES: &str = "IC";
+
+/// One member's postings and its intercompany documents: source id → (other member, is a sale).
+pub struct Side<'a> {
+    pub postings: &'a [Posting],
+    pub intercompany: &'a HashMap<Uuid, (usize, bool)>,
+}
+
+/// Debit-minus-credit per account and member, with the eliminations column.
+#[derive(Default, Debug)]
+pub struct Matrix {
+    pub rows: BTreeMap<String, (Vec<Decimal>, Decimal)>,
+}
+
+/// Sales one member booked to another against the purchases that member booked from it.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Mismatch {
+    pub seller: usize,
+    pub buyer: usize,
+    pub sales: Decimal,
+    pub purchases: Decimal,
+    pub difference: Decimal,
+}
+
+fn eliminated(code: &str, kind: AccountType) -> bool {
+    matches!(kind, AccountType::Income | AccountType::Expense) || INTERCOMPANY_BALANCES.contains(&code)
+}
+
+/// Sums postings dated in `[from, to]` into the matrix and eliminates intercompany documents: their
+/// income, costs and receivable/payable balances. Any imbalance (one side booked differently or not
+/// at all) goes to the `DIFFERENCES` line so the group still balances.
+pub fn matrix(
+    sides: &[Side],
+    kind: impl Fn(&str) -> AccountType,
+    from: Option<Date>,
+    to: Date,
+) -> (Matrix, Vec<Mismatch>) {
+    let n = sides.len();
+    let mut m = Matrix::default();
+    let mut pairs: BTreeMap<(usize, usize), (Decimal, Decimal)> = BTreeMap::new();
+    for (i, side) in sides.iter().enumerate() {
+        for p in side.postings.iter().filter(|p| p.date <= to && from.is_none_or(|f| p.date >= f)) {
+            let ic = p.source_id.and_then(|id| side.intercompany.get(&id));
+            for l in &p.lines {
+                let amount = l.debit - l.credit;
+                let row = m.rows.entry(l.account.clone()).or_insert_with(|| (vec![Decimal::ZERO; n], Decimal::ZERO));
+                row.0[i] += amount;
+                let k = kind(&l.account);
+                if let Some(&(other, sale)) = ic.filter(|_| eliminated(&l.account, k)) {
+                    row.1 -= amount;
+                    if sale && k == AccountType::Income {
+                        pairs.entry((i, other)).or_default().0 -= amount;
+                    } else if !sale && k == AccountType::Expense {
+                        pairs.entry((other, i)).or_default().1 += amount;
+                    }
+                }
+            }
+        }
+    }
+    let imbalance: Decimal = m.rows.values().map(|r| r.1).sum();
+    if !imbalance.is_zero() {
+        m.rows.insert(DIFFERENCES.into(), (vec![Decimal::ZERO; n], -imbalance));
+    }
+    let mismatches = pairs
+        .into_iter()
+        .filter(|(_, (s, p))| s != p)
+        .map(|((seller, buyer), (sales, purchases))| Mismatch {
+            seller,
+            buyer,
+            sales,
+            purchases,
+            difference: sales - purchases,
+        })
+        .collect();
+    (m, mismatches)
+}
+
+/// Intercompany documents of member `i`: sales to a customer, and costs from a supplier, whose TRN
+/// is another member's.
+fn intercompany(books: &Books, i: usize, trns: &[Option<String>]) -> HashMap<Uuid, (usize, bool)> {
+    let member = |trn: Option<&str>| {
+        let trn = trn.map(str::trim).filter(|t| !t.is_empty())?;
+        trns.iter().enumerate().position(|(j, t)| j != i && t.as_deref() == Some(trn))
+    };
+    let sales = books
+        .invoices()
+        .iter()
+        .filter_map(|s| Some((s.id, (member(s.doc.customer.as_ref()?.data.trn.as_deref())?, true))));
+    let costs = books.expenses().iter().filter_map(|e| Some((e.id, (member(e.data.supplier_trn.as_deref())?, false))));
+    sales.chain(costs).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+struct Member {
+    id: Uuid,
+    name: String,
+    trn: Option<String>,
+    books: Books,
+    postings: Vec<Posting>,
+}
+
+fn nz(d: Decimal) -> Decimal {
+    if d.is_zero() { Decimal::ZERO } else { d }
+}
+
+#[derive(Serialize, Clone)]
+struct Cells {
+    amounts: Vec<Decimal>,
+    elimination: Decimal,
+    total: Decimal,
+}
+
+impl Cells {
+    fn new(amounts: Vec<Decimal>, elimination: Decimal, sign: Decimal) -> Self {
+        let amounts: Vec<Decimal> = amounts.into_iter().map(|a| nz(a * sign)).collect();
+        let elimination = nz(elimination * sign);
+        let total = nz(amounts.iter().sum::<Decimal>() + elimination);
+        Self { amounts, elimination, total }
+    }
+    fn zero(n: usize) -> Self {
+        Self { amounts: vec![Decimal::ZERO; n], elimination: Decimal::ZERO, total: Decimal::ZERO }
+    }
+    fn add(&self, o: &Cells, sign: Decimal) -> Self {
+        let amounts = self.amounts.iter().zip(&o.amounts).map(|(a, b)| nz(a + sign * b)).collect();
+        Self {
+            amounts,
+            elimination: nz(self.elimination + sign * o.elimination),
+            total: nz(self.total + sign * o.total),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ReportLine {
+    code: String,
+    name: String,
+    #[serde(flatten)]
+    cells: Cells,
+}
+
+#[derive(Serialize)]
+struct Section {
+    key: &'static str,
+    lines: Vec<ReportLine>,
+    subtotal: Cells,
+}
+
+#[derive(Serialize)]
+struct Total {
+    key: &'static str,
+    #[serde(flatten)]
+    cells: Cells,
+}
+
+struct Statement {
+    sections: Vec<Section>,
+    totals: Vec<Total>,
+}
+
+fn account_name(members: &[Member], code: &str) -> String {
+    if code == DIFFERENCES {
+        return "Intercompany differences (to reconcile)".into();
+    }
+    members.iter().map(|m| m.books.account(code).name).find(|n| n != code).unwrap_or_else(|| code.into())
+}
+
+fn kind_in(members: &[Member], code: &str) -> AccountType {
+    if code == DIFFERENCES { AccountType::Asset } else { members[0].books.account(code).kind }
+}
+
+/// Lines of the matrix whose account passes `keep`, signed so balances read naturally.
+fn section(members: &[Member], m: &Matrix, key: &'static str, keep: impl Fn(&str) -> bool, sign: Decimal) -> Section {
+    let n = members.len();
+    let lines: Vec<ReportLine> = m
+        .rows
+        .iter()
+        .filter(|(code, _)| keep(code))
+        .map(|(code, (amounts, elim))| ReportLine {
+            code: code.clone(),
+            name: account_name(members, code),
+            cells: Cells::new(amounts.clone(), *elim, sign),
+        })
+        .filter(|l| l.cells.amounts.iter().any(|a| !a.is_zero()) || !l.cells.elimination.is_zero())
+        .collect();
+    let subtotal = lines.iter().fold(Cells::zero(n), |acc, l| acc.add(&l.cells, Decimal::ONE));
+    Section { key, lines, subtotal }
+}
+
+fn profit_and_loss(members: &[Member], m: &Matrix) -> Statement {
+    let group = |code: &str| {
+        if code == DIFFERENCES { None } else { ledger::pl_group(&members[0].books.account(code)) }
+    };
+    let neg = Decimal::NEGATIVE_ONE;
+    let keys = ["revenue", "cost_of_sales", "operating_expenses", "other_income", "tax"];
+    let sections: Vec<Section> = keys
+        .into_iter()
+        .map(|key| {
+            let sign = if matches!(key, "revenue" | "other_income") { neg } else { Decimal::ONE };
+            section(members, m, key, |code| group(code) == Some(key), sign)
+        })
+        .collect();
+    let s = |k: &str| &sections.iter().find(|x| x.key == k).expect("section").subtotal;
+    let gross = s("revenue").add(s("cost_of_sales"), neg);
+    let pbt = gross.add(s("operating_expenses"), neg).add(s("other_income"), Decimal::ONE);
+    let net = pbt.add(s("tax"), neg);
+    let totals = vec![
+        Total { key: "gross_profit", cells: gross },
+        Total { key: "profit_before_tax", cells: pbt },
+        Total { key: "net_profit", cells: net },
+    ];
+    Statement { sections, totals }
+}
+
+fn balance_sheet(members: &[Member], all: &Matrix, current: &Matrix) -> Statement {
+    let of = |code: &str| kind_in(members, code);
+    let neg = Decimal::NEGATIVE_ONE;
+    let mut sections = vec![
+        section(members, all, "assets", |c| of(c) == AccountType::Asset, Decimal::ONE),
+        section(members, all, "liabilities", |c| of(c) == AccountType::Liability, neg),
+        section(members, all, "equity", |c| of(c) == AccountType::Equity, neg),
+    ];
+    let earnings = |m: &Matrix| {
+        section(members, m, "earnings", |c| matches!(of(c), AccountType::Income | AccountType::Expense), neg).subtotal
+    };
+    let (to_date, this_year) = (earnings(all), earnings(current));
+    let prior = to_date.add(&this_year, neg);
+    let equity = &mut sections[2];
+    for (code, name, cells) in
+        [("prior_years", "Earnings of earlier years", prior), ("current_year", "Earnings of this year", this_year)]
+    {
+        equity.subtotal = equity.subtotal.add(&cells, Decimal::ONE);
+        equity.lines.push(ReportLine { code: code.into(), name: name.into(), cells });
+    }
+    let liabilities_equity = sections[1].subtotal.add(&sections[2].subtotal, Decimal::ONE);
+    let totals = vec![
+        Total { key: "total_assets", cells: sections[0].subtotal.clone() },
+        Total { key: "liabilities_and_equity", cells: liabilities_equity },
+    ];
+    Statement { sections, totals }
+}
+
+fn trial_balance(members: &[Member], m: &Matrix) -> Statement {
+    let s = section(members, m, "accounts", |_| true, Decimal::ONE);
+    let total = s.subtotal.clone();
+    Statement { sections: vec![s], totals: vec![Total { key: "balance", cells: total }] }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReportQuery {
+    /// "pl" (default), "bs" or "tb".
+    kind: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    basis: Option<Basis>,
+}
+
+async fn load_members(
+    st: &AppState,
+    auth: &Auth,
+    gid: Uuid,
+    g: &GroupData,
+    kind: &str,
+    basis: Basis,
+) -> AppResult<Vec<Member>> {
+    let mut out = Vec::with_capacity(g.companies.len());
+    for id in &g.companies {
+        let ctx = CompanyCtx::load(st, auth.clone(), *id).await.map_err(|_| {
+            AppError::new(
+                StatusCode::FORBIDDEN,
+                "company_access",
+                "You no longer have access to a company of this group",
+            )
+        })?;
+        ctx.require(Role::Accountant).map_err(|_| {
+            AppError::new(
+                StatusCode::FORBIDDEN,
+                "company_access",
+                "Group reports need the Accountant role in every company",
+            )
+        })?;
+        let profile = ctx.profile(&st.db).await?;
+        let books = Books::load(st, &ctx).await?;
+        let postings = books.postings(basis);
+        ctx.audit(&st.db, "consolidation.report", json!({ "group_id": gid, "report": kind })).await;
+        out.push(Member {
+            id: *id,
+            name: profile.display_name().to_string(),
+            trn: profile.trn.clone(),
+            books,
+            postings,
+        });
+    }
+    Ok(out)
+}
+
+async fn report(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path(gid): Path<Uuid>,
+    Query(q): Query<ReportQuery>,
+) -> AppResult<Json<Value>> {
+    session_only(&auth)?;
+    let g = load_group(&st, &auth, gid).await?;
+    let kind = q.kind.unwrap_or_else(|| "pl".into());
+    if !["pl", "bs", "tb"].contains(&kind.as_str()) {
+        return Err(AppError::field("kind", "invalid"));
+    }
+    let parse = |field: &'static str, s: &Option<String>| {
+        s.as_deref().map(|d| v::parse_date(d).ok_or_else(|| AppError::field(field, "invalid_date"))).transpose()
+    };
+    let to = parse("to", &q.to)?.unwrap_or_else(invoices::today);
+    let year_start = ledger::year_start(to, g.year_end_month);
+    let from = parse("from", &q.from)?.unwrap_or(year_start);
+    if from > to {
+        return Err(AppError::field("from", "out_of_range"));
+    }
+    let basis = q.basis.unwrap_or_default();
+    let members = load_members(&st, &auth, gid, &g, &kind, basis).await?;
+    let trns: Vec<Option<String>> = members.iter().map(|m| m.trn.clone()).collect();
+    let ic: Vec<HashMap<Uuid, (usize, bool)>> =
+        members.iter().enumerate().map(|(i, m)| intercompany(&m.books, i, &trns)).collect();
+    let sides: Vec<Side> =
+        members.iter().zip(&ic).map(|(m, ic)| Side { postings: &m.postings, intercompany: ic }).collect();
+    let account_kind = |code: &str| kind_in(&members, code);
+    let (statement, mismatches) = match kind.as_str() {
+        "pl" => {
+            let (m, mm) = matrix(&sides, account_kind, Some(from), to);
+            (profit_and_loss(&members, &m), mm)
+        }
+        "bs" => {
+            let (all, mm) = matrix(&sides, account_kind, None, to);
+            let (current, _) = matrix(&sides, account_kind, Some(year_start), to);
+            (balance_sheet(&members, &all, &current), mm)
+        }
+        _ => {
+            let (m, mm) = matrix(&sides, account_kind, None, to);
+            (trial_balance(&members, &m), mm)
+        }
+    };
+    let no_trn: Vec<Uuid> =
+        members.iter().filter(|m| m.trn.as_deref().is_none_or(str::is_empty)).map(|m| m.id).collect();
+    Ok(Json(json!({
+        "group": group_json(gid, &g), "kind": kind, "basis": basis,
+        "from": (kind == "pl").then(|| from.to_string()), "to": to.to_string(), "year_start": year_start.to_string(),
+        "columns": members.iter().map(|m| json!({ "id": m.id, "name": m.name })).collect::<Vec<_>>(),
+        "sections": statement.sections, "totals": statement.totals,
+        "mismatches": mismatches, "no_trn": no_trn,
+    })))
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/groups", get(list).post(create))
+        .route("/api/groups/{id}", axum::routing::put(update).delete(delete))
+        .route("/api/groups/{id}/report", get(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::PostLine;
+    use time::macros::date;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn post(date: Date, id: Uuid, lines: Vec<PostLine>) -> Posting {
+        Posting { date, source: "invoice", source_id: Some(id), reference: String::new(), memo: String::new(), lines }
+    }
+
+    fn kind(code: &str) -> AccountType {
+        match code.as_bytes()[0] {
+            b'1' => AccountType::Asset,
+            b'2' => AccountType::Liability,
+            b'3' => AccountType::Equity,
+            b'4' => AccountType::Income,
+            _ => AccountType::Expense,
+        }
+    }
+
+    #[test]
+    fn intercompany_sale_and_balances_are_eliminated() {
+        let (sale, bill, outside) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let day = date!(2026 - 03 - 15);
+        // A sells 100 + 5 VAT to B (unpaid) and 50 to an outside customer; B books the bill.
+        let a = vec![
+            post(
+                day,
+                sale,
+                vec![
+                    PostLine::debit("1100", d("105")),
+                    PostLine::credit("4000", d("100")),
+                    PostLine::credit("2100", d("5")),
+                ],
+            ),
+            post(day, outside, vec![PostLine::debit("1010", d("50")), PostLine::credit("4000", d("50"))]),
+        ];
+        let b = vec![post(
+            day,
+            bill,
+            vec![
+                PostLine::debit("6700", d("100")),
+                PostLine::debit("1300", d("5")),
+                PostLine::credit("2000", d("105")),
+            ],
+        )];
+        let (ica, icb) = (HashMap::from([(sale, (1, true))]), HashMap::from([(bill, (0, false))]));
+        let sides = [Side { postings: &a, intercompany: &ica }, Side { postings: &b, intercompany: &icb }];
+        let (m, mismatches) = matrix(&sides, kind, None, day);
+        let total = |code: &str| m.rows[code].0.iter().sum::<Decimal>() + m.rows[code].1;
+        assert_eq!(total("4000"), d("-50"), "only the outside sale is group revenue");
+        assert_eq!((total("6700"), total("1100"), total("2000")), (d("0"), d("0"), d("0")));
+        assert_eq!((total("2100"), total("1300")), (d("-5"), d("5")), "VAT is owed to the FTA, not eliminated");
+        assert!(!m.rows.contains_key(DIFFERENCES));
+        assert!(mismatches.is_empty());
+
+        // B has not booked the bill yet: A's side is still eliminated and the difference shows.
+        let none = vec![];
+        let sides = [Side { postings: &a, intercompany: &ica }, Side { postings: &none, intercompany: &icb }];
+        let (m, mismatches) = matrix(&sides, kind, None, day);
+        assert_eq!(m.rows[DIFFERENCES].1, d("5"), "the eliminations still balance");
+        assert_eq!(
+            mismatches,
+            [Mismatch { seller: 0, buyer: 1, sales: d("100"), purchases: d("0"), difference: d("100") }]
+        );
+        let balance: Decimal = m.rows.values().map(|r| r.0.iter().sum::<Decimal>() + r.1).sum();
+        assert!(balance.is_zero(), "the consolidated trial balance balances");
+    }
+}

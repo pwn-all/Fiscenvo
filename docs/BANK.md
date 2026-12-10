@@ -1,0 +1,102 @@
+# Bank accounts and reconciliation
+
+Import bank statements and reconcile every line with the books. Rules and unambiguous matches are
+applied automatically; everything else gets ranked suggestions.
+
+## Statements
+
+| Format | Notes |
+| ------ | ----- |
+| CSV | Any bank layout. The delimiter (`,` `;` tab `|`), the header row (preamble lines before it are skipped) and the columns are detected from their names: date, description (several columns can be joined), a signed amount or separate money-in/money-out columns, balance, reference, counterparty. Day-first dates unless the file proves otherwise; month names, ISO dates, `1.234,56`, `(12.00)`, `12.00-` and `12.00 DR/CR` are understood. The mapping can be adjusted in the preview and is remembered per account. |
+| MT940 | `:61:` lines with booking dates, `RC`/`RD` reversals and `:86:` details (structured `?NN` subfields become text); running balance from `:60F:`. |
+| CAMT.053 | ISO 20022 entries (any version: elements are read by local name): booking date, credit/debit, reversals, end-to-end reference, remittance text, counterparty; running balance from `OPBD`. |
+
+The preview shows what will be imported, flags lines that are already in the account and warns when
+the file names another IBAN or currency. Duplicates are detected with a hash of date, amount,
+description, reference and the occurrence number of identical lines in the file, salted with a secret
+kept inside the encrypted account, so the hash reveals nothing. Overlapping statements only add new
+lines. An import can be undone as long as none of its lines is reconciled.
+
+## Reconciliation
+
+Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
+
+- **Matched to invoices** (money in): the payment is recorded on each invoice (method "credit
+  transfer", reference = bank reference). One line can settle several invoices; allocations must add up
+  to the line. Undoing the match removes those payments again.
+- **Matched to expenses** (money out): linked; the expense posts itself. An expense can be created
+  from the line in one step (net and 5% VAT split from the amount paid, editable).
+- **Categorised**: posted straight to a ledger account (bank charges, owner drawings or capital, VAT
+  paid to or refunded by the FTA, Corporate Tax, other income, or another own bank account for
+  transfers).
+- **Ignored**: kept for the record, not part of the books.
+
+Suggestions are ranked by amount (exact, part payment or within 1%), invoice or document number in
+the bank text, customer or supplier name, and date (expenses within 5 days). Confidence is high,
+medium or low. "Accept clear matches" accepts every line whose best suggestion is high and at least 20
+points ahead of the next one. The keyboard works in the reconcile panel: Enter accepts the first
+suggestion, I ignores, J moves to the next line.
+
+**Ask AI** sends the line's text, date and amount (never other data) to the company's AI provider and
+returns what the line most likely is: an expense with supplier, category and VAT treatment (validated
+like manual input), or an account to post to.
+
+## Automation
+
+Runs after every import and whenever an accountant opens the app (the server never holds company keys,
+so it cannot run on its own):
+
+1. **Rules**: "text contains X" (money in, out or both) → post to an account, or (money out) create an
+   expense with a supplier, category and VAT treatment. Rules marked automatic apply without asking;
+   "Always post lines containing this text the same way" in the reconcile panel creates one.
+2. **Invoice payments**: a line paid in full whose text contains exactly one open invoice number is
+   matched and the payment recorded. Everything else waits for a person.
+
+## Ledger
+
+Only categorised lines post from the bank module (matched documents post themselves): money in
+debits the bank account's ledger code (1010, 1011, … one per account) and credits the chosen account,
+money out the other way round. Accounts in another currency convert at the account's AED rate. A
+transfer between two own accounts posts once, from the money-out side, when both legs are categorised.
+Opening balances belong in the opening journal.
+
+## Security
+
+Accounts, lines, import batches and rules are encrypted with the company key and re-encrypted on key
+rotation. Plaintext columns: account and import ids, booking date, status and the salted duplicate
+hash. Viewers can read; accountants import and reconcile; admins delete accounts (only without
+reconciled lines). Every action is audited (`bank.*`).
+
+## API
+
+All under `/api/companies/:cid/bank`.
+
+| Method | Path | Body | Result |
+| ------ | ---- | ---- | ------ |
+| GET | `/accounts` | – | `{ accounts: Account[], ledger_accounts: { code, name }[] }` with balances and counts |
+| POST / PUT | `/accounts[/:id]` | `{ name, bank?, iban?, currency?, exchange_rate?, opening_balance?, opening_date? }` | `Account` |
+| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled`) |
+| POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
+| POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |
+| GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
+| GET | `/transactions?account_id&status&limit` | – | `{ total, items }` |
+| GET | `/transactions/:id/suggestions` | – | ranked candidates |
+| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount? }] }` | line |
+| POST | `/transactions/:id/categorise` | `{ account, note? }` | line |
+| POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
+| POST | `/transactions/:id/ignore` | `{ ignored }` | line |
+| POST | `/transactions/:id/reset` | – | line (undoes payments) |
+| POST | `/transactions/:id/ai` | – | `{ kind, account, expense?, confidence, notes }` |
+| POST | `/accept-suggestions` | `{ account_id? }` | `{ matched }` |
+| GET / POST / DELETE | `/rules[/:id]` | `{ contains, direction, account? \| supplier, category, treatment, auto }` | rules |
+| POST | `/rules/apply` | – | automation counts |
+
+Agent and MCP tools: `list_bank_accounts`, `list_bank_transactions`, `suggest_bank_matches` (read),
+`reconcile_bank_transaction`, `categorise_bank_transaction`, `create_bank_rule` (write).
+
+## Limits
+
+- The reconcile panel accepts one suggestion at a time; splitting one transfer over several invoices
+  is available through the API and the assistant.
+- Rules match plain text, not regular expressions or amounts.
+- Bank feeds (direct connections to UAE banks) are not available; statements are imported as files.

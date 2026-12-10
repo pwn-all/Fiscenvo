@@ -1,0 +1,274 @@
+//! Extension points shared by the feature modules, so each module plugs in through its own file:
+//! - tools for the in-app agent and the MCP server (`Tool`, `call`);
+//! - key-rotation coverage for encrypted columns (`Rotated`);
+//! - ledger postings derived from module data (`module_postings`);
+//! - automation that needs the company key (`automate`), run when a member opens the app or an API
+//!   token calls it, because the server never holds a company key on its own;
+//! - HTTP routes (`private_routes` behind the session middleware, `public_routes` without).
+use axum::extract::State;
+use axum::{Json, Router, routing::post};
+use serde_json::{Value, json};
+
+use crate::agent::ChatAction;
+use crate::company::{CompanyCtx, Role};
+use crate::error::AppResult;
+use crate::ledger::Posting;
+use crate::{
+    AppState, agent, bank, budgets, consolidation, corporate_tax, inbound, integrations, items, ledger, passkeys,
+    payroll, projects, purchasing, sales, voice,
+};
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+/// What a tool can change. `Critical` actions (issue, send, delete, file, pay) need an explicit human
+/// confirmation in the in-app chat and the `full` scope on API tokens.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Access {
+    Read,
+    Write,
+    Critical,
+}
+
+impl Access {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+            Access::Critical => "critical",
+        }
+    }
+}
+
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub access: Access,
+    /// Lowest company role allowed to use it (the member's own permissions always apply).
+    pub min_role: Role,
+    /// JSON Schema of the input object.
+    pub schema: fn() -> Value,
+}
+
+/// JSON for the model plus, for changes, an action card for the user.
+pub type ToolOutput = (Value, Option<ChatAction>);
+/// `None`: the name is not one of this module's tools.
+pub type ToolResult = Option<AppResult<ToolOutput>>;
+
+const TOOLSETS: &[&[Tool]] = &[
+    agent::TOOLS,
+    ledger::TOOLS,
+    items::TOOLS,
+    sales::TOOLS,
+    bank::TOOLS,
+    payroll::TOOLS,
+    inbound::TOOLS,
+    budgets::TOOLS,
+    projects::TOOLS,
+    purchasing::TOOLS,
+];
+
+pub fn tools() -> impl Iterator<Item = &'static Tool> {
+    TOOLSETS.iter().flat_map(|set| set.iter())
+}
+
+/// Tools this member may use, at most up to `max` access.
+pub fn tools_for(ctx: &CompanyCtx, max: Access) -> Vec<&'static Tool> {
+    tools().filter(|t| ctx.role >= t.min_role && t.access <= max).collect()
+}
+
+pub fn find(name: &str) -> Option<&'static Tool> {
+    tools().find(|t| t.name == name)
+}
+
+/// Runs a tool by name. Permission checks (role, access) are the caller's job: see `tools_for`.
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> AppResult<ToolOutput> {
+    if let Some(r) = agent::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = ledger::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = items::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = sales::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = bank::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = payroll::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = inbound::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = projects::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = purchasing::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = budgets::call(st, ctx, name, input).await {
+        return r;
+    }
+    Ok((json!({ "error": "unknown tool" }), None))
+}
+
+// ---------------------------------------------------------------------------
+// Key rotation
+// ---------------------------------------------------------------------------
+
+/// One encrypted column re-encrypted on key rotation. `select` returns `id` and `data` (alias the
+/// column) for `$1` = company id; `update` takes `$1` = id, `$2` = new ciphertext. The AAD is
+/// `"{aad}:{id}"`, as written by `seal_doc` / `seal_blob`.
+pub struct Rotated {
+    /// `table.column`, checked against the schema by a test.
+    pub column: &'static str,
+    pub aad: &'static str,
+    pub select: &'static str,
+    pub update: &'static str,
+}
+
+const CORE_ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "customers.data",
+        aad: "customers",
+        select: "SELECT id, data FROM customers WHERE company_id = $1",
+        update: "UPDATE customers SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "invoices.data",
+        aad: "invoices",
+        select: "SELECT id, data FROM invoices WHERE company_id = $1",
+        update: "UPDATE invoices SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "expenses.data",
+        aad: "expenses",
+        select: "SELECT id, data FROM expenses WHERE company_id = $1",
+        update: "UPDATE expenses SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "expenses.attachment_enc",
+        aad: "expenses-file",
+        select: "SELECT id, attachment_enc AS data FROM expenses WHERE company_id = $1 AND attachment_enc IS NOT NULL",
+        update: "UPDATE expenses SET attachment_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "chats.data",
+        aad: "chats",
+        select: "SELECT id, data FROM chats WHERE company_id = $1",
+        update: "UPDATE chats SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "documents.data",
+        aad: "documents",
+        select: "SELECT id, data FROM documents WHERE company_id = $1",
+        update: "UPDATE documents SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "documents.file_enc",
+        aad: "documents-file",
+        select: "SELECT id, file_enc AS data FROM documents WHERE company_id = $1",
+        update: "UPDATE documents SET file_enc = $2 WHERE id = $1",
+    },
+];
+
+const ROTATED_SETS: &[&[Rotated]] = &[
+    CORE_ROTATED,
+    ledger::ROTATED,
+    items::ROTATED,
+    sales::ROTATED,
+    bank::ROTATED,
+    payroll::ROTATED,
+    inbound::ROTATED,
+    integrations::ROTATED,
+    corporate_tax::ROTATED,
+    projects::ROTATED,
+    purchasing::ROTATED,
+    budgets::ROTATED,
+];
+
+pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
+    ROTATED_SETS.iter().flat_map(|set| set.iter())
+}
+
+/// Columns re-encrypted by dedicated code in `team::rotate` (company row, filings keyed by period).
+pub const ROTATED_ELSEWHERE: &[&str] = &[
+    "companies.ai_enc",
+    "companies.asp_enc",
+    "companies.data",
+    "companies.filing_enc",
+    "companies.logo_enc",
+    "companies.payments_enc",
+    "filings.data",
+];
+
+/// Every encrypted column key rotation covers, sorted (the schema guard test compares against it).
+pub fn rotated_columns() -> Vec<String> {
+    let mut all: Vec<String> =
+        rotated().map(|r| r.column.to_string()).chain(ROTATED_ELSEWHERE.iter().map(|c| c.to_string())).collect();
+    all.sort();
+    all
+}
+
+// ---------------------------------------------------------------------------
+// Ledger and automation
+// ---------------------------------------------------------------------------
+
+/// Postings contributed by modules other than the ledger core (stock, bank lines, payroll).
+pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+    let mut all = items::postings(st, ctx).await?;
+    all.extend(bank::postings(st, ctx).await?);
+    all.extend(payroll::postings(st, ctx).await?);
+    Ok(all)
+}
+
+/// Due work that needs the company key: recurring invoices, reminders, bank rules.
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    Ok(json!({
+        "sales": sales::automate(st, ctx).await?,
+        "bank": bank::automate(st, ctx).await?,
+    }))
+}
+
+async fn automation_run(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    if ctx.role < Role::Accountant {
+        return Ok(Json(json!({ "skipped": "role" })));
+    }
+    Ok(Json(automate(&st, &ctx).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+pub fn private_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/automation/run", post(automation_run))
+        .merge(ledger::routes())
+        .merge(items::routes())
+        .merge(sales::routes())
+        .merge(bank::routes())
+        .merge(payroll::routes())
+        .merge(inbound::routes())
+        .merge(passkeys::routes())
+        .merge(integrations::routes())
+        .merge(voice::routes())
+        .merge(corporate_tax::routes())
+        .merge(projects::routes())
+        .merge(purchasing::routes())
+        .merge(budgets::routes())
+        .merge(consolidation::routes())
+}
+
+pub fn public_routes() -> Router<AppState> {
+    Router::new()
+        .merge(sales::public_routes())
+        .merge(inbound::public_routes())
+        .merge(passkeys::public_routes())
+        .merge(integrations::public_routes())
+}

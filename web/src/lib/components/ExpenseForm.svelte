@@ -1,0 +1,569 @@
+<script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
+	import { ApiError, get, getBlob, post, put } from '#lib/api.ts';
+	import { canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { money, today } from '#lib/format.ts';
+	import { percentOf, suggestVat } from '#lib/calc.ts';
+	import { clean, isDate, isDecimal, length, optTrn } from '#lib/validators.ts';
+	import {
+		BLOCKED_CATEGORIES,
+		CURRENCIES,
+		EXPENSE_CATEGORIES,
+		EXPENSE_TREATMENTS,
+		type Expense,
+		type ExpenseInput,
+		type ExtractResult
+	} from '#lib/types.ts';
+	import type { ProjectList } from '#lib/projects.ts';
+	import Field from './Field.svelte';
+	import Icon from './Icon.svelte';
+	import CountrySelect from './CountrySelect.svelte';
+	import { readReceipt, ReceiptError, type Engine } from '#lib/receipts/reader.ts';
+
+	let {
+		cid,
+		expense = null,
+		aiEnabled = false,
+		prefill,
+		save,
+		onsaved,
+		oncancel,
+		ondelete
+	}: {
+		cid: string;
+		expense?: Expense | null;
+		aiEnabled?: boolean;
+		/** Values to start from (e.g. an AI-parsed document); highlighted as AI-filled. */
+		prefill?: Partial<ExpenseInput>;
+		/** Custom persistence (document inbox converts instead of creating); hides the scan and attachment UI. */
+		save?: (body: ExpenseInput) => Promise<Expense>;
+		onsaved: (e: Expense) => void;
+		oncancel?: () => void;
+		ondelete?: () => void;
+	} = $props();
+
+	// Ledger / tax fields live in `more` (booleans and numbers), the rest of the form is text.
+	type MoreKey = 'service_start' | 'service_end' | 'capitalize' | 'useful_life_months' | 'paid_at' | 'payment_method' | 'deductibility' | 'private_percent' | 'connected_person' | 'credit_note' | 'project_id';
+	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey>]: string }>;
+	const initial = (): Form => ({
+		date: expense?.date ?? today(),
+		supplier_name: expense?.supplier_name ?? '',
+		supplier_trn: expense?.supplier_trn ?? '',
+		supplier_country: expense?.supplier_country ?? 'AE',
+		document_number: expense?.document_number ?? '',
+		description: expense?.description ?? '',
+		category: expense?.category ?? 'other',
+		currency: expense?.currency ?? 'AED',
+		exchange_rate: expense?.exchange_rate ?? '',
+		net_amount: expense?.net_amount ?? '',
+		vat_amount: expense?.vat_amount ?? '',
+		treatment: expense?.treatment ?? 'standard',
+		recoverable_percent: expense?.recoverable_percent ?? '100',
+		notes: expense?.notes ?? ''
+	});
+	// Like `expense`, `prefill` is read once: the parent remounts the form ({#key}) when it changes.
+	const filledFrom = (p?: Partial<ExpenseInput>) =>
+		Object.entries(p ?? {}).filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k]) => k);
+	const prefilled = () => Object.fromEntries(filledFrom(prefill).map((k) => [k, String(prefill![k as keyof ExpenseInput])]));
+	let x = $state<Form>({ ...initial(), ...prefilled() });
+	// Read once, like `initial()`: the parent remounts the form per expense.
+	const initialMore = () => ({
+		period: !!expense?.service_start,
+		service_start: expense?.service_start ?? '',
+		service_end: expense?.service_end ?? '',
+		capitalize: expense?.capitalize ?? false,
+		useful_life_months: expense?.useful_life_months ? String(expense.useful_life_months) : '',
+		paid_later: !!expense?.paid_at && expense.paid_at !== expense.date,
+		paid_at: expense?.paid_at ?? '',
+		payment_method: expense?.payment_method ?? '',
+		deductibility: expense?.deductibility ?? '',
+		private_percent: expense?.private_percent ?? '0',
+		connected_person: expense?.connected_person ?? false,
+		credit_note: expense?.credit_note ?? false,
+		project_id: expense?.project_id ?? prefill?.project_id ?? ''
+	});
+	let more = $state(initialMore());
+	const PAY_METHODS = ['bank_transfer', 'card', 'credit_card', 'cheque', 'cash'] as const;
+	const DEDUCTIBILITY = ['normal', 'client_entertainment', 'staff_entertainment', 'fine_penalty', 'donation_non_qualifying', 'donation_qualifying', 'bribe', 'distribution', 'corporate_tax', 'foreign_tax', 'owner_drawings', 'pension'] as const;
+	let errors = $state<Record<string, string>>({});
+	let error = $state('');
+	let busy = $state(false);
+	// The form is remounted per expense ({#key} in the parent), so reading the initial prop is intended.
+	const init = () => ({
+		readOnly: !!expense?.locked || !canWrite(),
+		// Suggestions only fill fields the user hasn't typed into; existing values count as typed.
+		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment) : filledFrom(prefill).includes('vat_amount'),
+		recTouched: !!expense || filledFrom(prefill).includes('recoverable_percent')
+	});
+	const { readOnly } = init();
+	let { vatTouched, recTouched } = init();
+	let lastVatKey = `${x.net_amount}|${x.treatment}`;
+	let lastCategory = x.category;
+	$effect(() => {
+		const key = `${x.net_amount}|${x.treatment}`;
+		if (key === lastVatKey) return;
+		lastVatKey = key;
+		const s = suggestVat(x.net_amount, x.treatment);
+		if (!vatTouched && s) x.vat_amount = s;
+	});
+	$effect(() => {
+		const c = x.category;
+		if (c === lastCategory) return;
+		lastCategory = c;
+		if (!recTouched) x.recoverable_percent = BLOCKED_CATEGORIES.includes(c as never) ? '0' : '100';
+	});
+
+	// Attachment: undefined = unchanged, null = remove, object = upload on save.
+	const MAX_BYTES = 5 * 1024 * 1024;
+	const ACCEPT = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'];
+	let pending = $state<{ dataUrl: string; name: string; type: string } | null | undefined>(undefined);
+	let existingUrl = $state<string | null>(null);
+	let fileError = $state('');
+
+	let projects = $state<{ id: string; name: string; active: boolean }[]>([]);
+	onMount(() => {
+		get<ProjectList>(`/api/companies/${cid}/projects`).then(
+			(r) => (projects = r.projects.map((p) => ({ id: p.id, name: p.name, active: p.status === 'active' }))),
+			() => {} // the picker is optional
+		);
+	});
+
+	onMount(async () => {
+		if (!expense?.has_attachment) return;
+		try {
+			existingUrl = URL.createObjectURL(await getBlob(`/api/companies/${cid}/expenses/${expense.id}/attachment`));
+		} catch {
+			/* preview is optional */
+		}
+	});
+	onDestroy(() => existingUrl && URL.revokeObjectURL(existingUrl));
+
+	function readFile(file: File): Promise<string> {
+		return new Promise((resolve, reject) => {
+			const r = new FileReader();
+			r.onload = () => resolve(String(r.result));
+			r.onerror = () => reject(r.error);
+			r.readAsDataURL(file);
+		});
+	}
+
+	async function takeFile(input: HTMLInputElement): Promise<{ dataUrl: string; name: string; type: string } | null> {
+		fileError = '';
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file) return null;
+		if (!ACCEPT.includes(file.type)) return (fileError = t('v.invalid_file')), null;
+		if (file.size > MAX_BYTES) return (fileError = t('v.file_too_large')), null;
+		return { dataUrl: await readFile(file), name: file.name, type: file.type };
+	}
+
+	// AI extraction ------------------------------------------------------------------------
+	let scanning = $state(false);
+	let scan = $state<ExtractResult | null>(null);
+	let scanError = $state('');
+	let needsAiSetup = $state(false);
+	let aiKeys = $state<string[]>(Object.keys(prefilled()));
+
+	let engine = $state<Engine | 'cloud' | ''>('');
+	let stage = $state<'loading' | 'reading' | 'understanding' | ''>('');
+	let pct = $state(0);
+
+	function apply(suggestion: Record<string, unknown>) {
+		const filled: string[] = [];
+		for (const [k, v] of Object.entries(suggestion)) {
+			if (v === undefined || v === null || v === '' || !(k in x)) continue;
+			x[k as keyof Form] = String(v);
+			filled.push(k);
+		}
+		if (filled.includes('vat_amount')) vatTouched = true;
+		if (filled.includes('recoverable_percent')) recTouched = true;
+		aiKeys = filled;
+	}
+
+	/** Default path: OCR (and Chrome's built-in model when present) on this device, nothing uploaded. */
+	async function scanLocal(e: Event) {
+		const input = e.target as HTMLInputElement;
+		const file = input.files?.[0];
+		const picked = await takeFile(input);
+		if (!picked || !file) return;
+		scanning = true;
+		scanError = '';
+		needsAiSetup = false;
+		scan = null;
+		engine = '';
+		try {
+			const res = await readReceipt(file, (s, r) => ((stage = s), (pct = Math.round(r * 100))));
+			apply(res.suggestion);
+			scan = { suggestion: res.suggestion, confidence: res.confidence, notes: res.issues.map((i) => t(`rcpt.issue.${i}`)).join(' ') };
+			engine = res.engine;
+			pending = picked;
+		} catch (err) {
+			const pdf = err instanceof ReceiptError && err.code === 'pdf_unsupported';
+			scanError = pdf ? t('rcpt.pdf_unsupported') : t('rcpt.failed');
+		} finally {
+			scanning = false;
+			stage = '';
+		}
+	}
+
+	async function scanFile(e: Event) {
+		const picked = await takeFile(e.target as HTMLInputElement);
+		if (!picked) return;
+		scanning = true;
+		scanError = '';
+		needsAiSetup = false;
+		try {
+			const res = await post<ExtractResult>(`/api/companies/${cid}/expenses/extract`, { file: picked.dataUrl });
+			apply(res.suggestion);
+			scan = res;
+			engine = 'cloud';
+			pending = picked;
+		} catch (err) {
+			if (err instanceof ApiError && err.error === 'ai_not_configured') needsAiSetup = true;
+			else if (err instanceof ApiError && err.fields.file) scanError = tc('v', err.fields.file);
+			else scanError = errorText(err);
+		} finally {
+			scanning = false;
+		}
+	}
+
+	// Save -----------------------------------------------------------------------------------
+	const opt = (v: string) => (v.trim() ? v.trim() : undefined);
+
+	function validate() {
+		return clean({
+			date: isDate(x.date) ? null : 'invalid_date',
+			supplier_name: length(x.supplier_name, 1, 200),
+			supplier_trn: optTrn(x.supplier_trn.trim()),
+			supplier_country: /^[A-Za-z]{2}$/.test(x.supplier_country.trim()) ? null : 'invalid',
+			document_number: length(x.document_number, 0, 100, false),
+			description: length(x.description, 1, 500),
+			exchange_rate: x.currency !== 'AED' && !(isDecimal(x.exchange_rate, 6) && Number(x.exchange_rate) > 0) ? 'invalid_decimal' : null,
+			net_amount: !x.net_amount.trim() ? 'required' : isDecimal(x.net_amount, 2) ? null : 'invalid_decimal',
+			vat_amount: !x.vat_amount.trim() || isDecimal(x.vat_amount, 2) ? null : 'invalid_decimal',
+			recoverable_percent: isDecimal(x.recoverable_percent, 2) && Number(x.recoverable_percent) <= 100 ? null : 'out_of_range',
+			notes: length(x.notes, 0, 2000, false),
+			service_start: more.period && !more.capitalize && !isDate(more.service_start) ? 'invalid_date' : null,
+			service_end:
+				more.period && !more.capitalize && (!isDate(more.service_end) || more.service_end < more.service_start) ? 'out_of_range' : null,
+			useful_life_months:
+				more.capitalize && !(/^\d+$/.test(more.useful_life_months) && +more.useful_life_months >= 1 && +more.useful_life_months <= 600)
+					? 'out_of_range'
+					: null,
+			paid_at: more.paid_later && !isDate(more.paid_at) ? 'invalid_date' : null,
+			private_percent: isDecimal(more.private_percent || '0', 2) && Number(more.private_percent || 0) <= 100 ? null : 'out_of_range'
+		});
+	}
+
+	async function submit(e: SubmitEvent) {
+		e.preventDefault();
+		errors = validate();
+		if (Object.keys(errors).length) return;
+		const body: ExpenseInput = {
+			date: x.date,
+			supplier_name: x.supplier_name.trim(),
+			supplier_trn: opt(x.supplier_trn)?.toUpperCase(),
+			supplier_country: x.supplier_country.trim().toUpperCase(),
+			document_number: opt(x.document_number),
+			description: x.description.trim(),
+			category: x.category as ExpenseInput['category'],
+			currency: x.currency,
+			exchange_rate: x.currency === 'AED' ? undefined : x.exchange_rate.trim(),
+			net_amount: x.net_amount.trim(),
+			vat_amount: x.vat_amount.trim() || '0',
+			treatment: x.treatment as ExpenseInput['treatment'],
+			recoverable_percent: x.recoverable_percent.trim(),
+			notes: opt(x.notes),
+			service_start: more.period && !more.capitalize ? more.service_start : undefined,
+			service_end: more.period && !more.capitalize ? more.service_end : undefined,
+			capitalize: more.capitalize && !more.credit_note,
+			useful_life_months: more.capitalize && !more.credit_note ? Number(more.useful_life_months) : undefined,
+			paid_at: more.paid_later ? more.paid_at : undefined,
+			payment_method: (more.payment_method || undefined) as ExpenseInput['payment_method'],
+			deductibility: more.deductibility || undefined,
+			private_percent: more.private_percent.trim() || '0',
+			connected_person: more.connected_person,
+			credit_note: more.credit_note,
+			project_id: more.project_id || null
+		};
+		busy = true;
+		error = '';
+		try {
+			const base = `/api/companies/${cid}/expenses`;
+			let saved = save ? await save(body) : expense ? await put<Expense>(`${base}/${expense.id}`, body) : await post<Expense>(base, body);
+			if (!save && pending !== undefined) {
+				// The expense is already saved: a failed upload is reported but doesn't lose it.
+				try {
+					await put(`${base}/${saved.id}/attachment`, { file: pending?.dataUrl ?? null });
+					saved = await get<Expense>(`${base}/${saved.id}`);
+				} catch (err) {
+					toastError(err);
+				}
+			}
+			onsaved(saved);
+		} catch (err) {
+			error = errorText(err);
+			errors = fieldErrors(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	const categories = $derived(EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) })));
+	const treatments = $derived(EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) })));
+	const currencies = CURRENCIES.map((c) => ({ value: c, label: c }));
+	const blocked = $derived(BLOCKED_CATEGORIES.includes(x.category as never));
+	const recoverable = $derived(percentOf(x.vat_amount, x.recoverable_percent || '0'));
+	const isImage = (type?: string) => !!type && type.startsWith('image/');
+	const ai = (k: string) => aiKeys.includes(k);
+</script>
+
+<form class="stack loose" onsubmit={submit} novalidate>
+	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+	{#if expense?.locked}<div class="alert warn"><Icon name="lock" size={18} /> {t('exp.locked')}</div>{/if}
+	{#if expense?.approval === 'pending'}<div class="alert warn">{t('apr.pending_banner')}</div>{/if}
+	{#if expense?.approval === 'rejected'}
+		<div class="alert danger">{t('apr.rejected_banner', { name: expense.decision?.by_name ?? '', comment: expense.decision?.comment ?? '' })}</div>
+	{/if}
+
+	{#if !readOnly && !save}
+		<div class="card soft stack tight">
+			<div class="row between wrap">
+				<div class="row wrap">
+					<label class="btn primary">
+						<Icon name="camera" size={18} />{scanning && engine !== 'cloud' && stage ? t('rcpt.scanning') : t('rcpt.scan')}
+						<input class="sr-only" type="file" accept="image/*" onchange={scanLocal} disabled={scanning} />
+					</label>
+					{#if aiEnabled}
+						<label class="btn">
+							<Icon name="search" size={18} />{t('rcpt.scan_cloud')}
+							<input class="sr-only" type="file" accept={ACCEPT.join(',')} onchange={scanFile} disabled={scanning} />
+						</label>
+					{/if}
+				</div>
+				{#if scan}<span class="badge {scan.confidence === 'high' ? 'ok' : scan.confidence === 'medium' ? 'warn' : 'danger'}">{t('exp.confidence', { level: tc('conf', scan.confidence) })}</span>{/if}
+			</div>
+			{#if scanning && stage}
+				<progress max="100" value={stage === 'understanding' ? 100 : pct} aria-label={t('rcpt.scanning')}></progress>
+				<p class="small muted" aria-live="polite">{t(`rcpt.${stage}`, { pct })}</p>
+			{:else if scanning}
+				<p class="small muted" aria-live="polite">{t('exp.scanning')}</p>
+			{/if}
+			<p class="small muted">{t('rcpt.privacy')}{#if aiEnabled} {t('rcpt.cloud_privacy')}{/if}</p>
+			{#if scan}
+				<p class="small" role="status">
+					{engine === 'gemini-nano' ? t('rcpt.done_nano') : engine === 'ocr' ? t('rcpt.done_ocr') : t('exp.scan_done')}{#if scan.notes} {scan.notes}{/if}
+				</p>
+			{/if}
+			{#if scanError}<p class="err" role="alert">{scanError}</p>{/if}
+			{#if needsAiSetup}<p class="err" role="alert">{t('err.ai_not_configured')} <a href="/c/{cid}/settings?tab=ai">{t('exp.ai_setup')}</a></p>{/if}
+		</div>
+	{/if}
+
+	<fieldset class="stack loose" disabled={readOnly}>
+		<div class="grid c2">
+			<div class:ai={ai('date')}><Field id="ex-date" label={t('exp.date')} type="date" bind:value={x.date} error={errors.date} /></div>
+			<div class:ai={ai('document_number')}><Field id="ex-doc" label={t('exp.document_number')} bind:value={x.document_number} optional dir="ltr" error={errors.document_number} /></div>
+			<div class:ai={ai('supplier_name')}><Field id="ex-supplier" label={t('exp.supplier_name')} bind:value={x.supplier_name} error={errors.supplier_name} /></div>
+			<div class:ai={ai('supplier_trn')}>
+				<Field
+					id="ex-trn"
+					label={t('exp.supplier_trn')}
+					bind:value={x.supplier_trn}
+					optional
+					inputmode="numeric"
+					maxlength={15}
+					dir="ltr"
+					hint={t('exp.supplier_trn_hint')}
+					error={errors.supplier_trn}
+				/>
+			</div>
+			<div class:ai={ai('supplier_country')}><CountrySelect id="ex-country" label={t('exp.supplier_country')} bind:value={x.supplier_country} error={errors.supplier_country} /></div>
+			<div class:ai={ai('category')}><Field id="ex-category" label={t('exp.category')} bind:value={x.category} options={categories} /></div>
+			<div class="span2" class:ai={ai('description')}><Field id="ex-desc" label={t('exp.description')} bind:value={x.description} error={errors.description} /></div>
+			{#if projects.length || more.project_id}
+				<div>
+					<Field
+						id="ex-project"
+						label={t('pj.project')}
+						bind:value={more.project_id}
+						options={[{ value: '', label: t('pj.none') }, ...projects.filter((p) => p.active || p.id === more.project_id).map((p) => ({ value: p.id, label: p.name }))]}
+					/>
+				</div>
+			{/if}
+			<div class:ai={ai('treatment')}><Field id="ex-treatment" label={t('exp.treatment')} bind:value={x.treatment} options={treatments} /></div>
+			<div class:ai={ai('currency')}><Field id="ex-currency" label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
+			{#if x.currency !== 'AED'}
+				<div class:ai={ai('exchange_rate')}>
+					<Field id="ex-fx" label={t('ed.exchange_rate')} bind:value={x.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: x.currency })} error={errors.exchange_rate} />
+				</div>
+			{/if}
+			<div class:ai={ai('net_amount')}><Field id="ex-net" label={t('exp.net_amount')} bind:value={x.net_amount} inputmode="decimal" dir="ltr" error={errors.net_amount} /></div>
+			<div class:ai={ai('vat_amount')}>
+				<Field
+					id="ex-vat"
+					label={t('exp.vat_amount')}
+					bind:value={x.vat_amount}
+					inputmode="decimal"
+					dir="ltr"
+					hint={t('exp.vat_hint')}
+					error={errors.vat_amount}
+					oninput={() => (vatTouched = true)}
+				/>
+			</div>
+			<div class:ai={ai('recoverable_percent')}>
+				<Field
+					id="ex-rec"
+					label={t('exp.recoverable')}
+					bind:value={x.recoverable_percent}
+					inputmode="decimal"
+					dir="ltr"
+					hint={blocked ? t('exp.blocked_hint') : undefined}
+					error={errors.recoverable_percent}
+					oninput={() => (recTouched = true)}
+				/>
+			</div>
+		</div>
+		{#if recoverable}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable, x.currency) })}</p>{/if}
+
+		<div class="stack tight">
+			<div class="grid c2">
+				<Field
+					id="ex-method"
+					label={t('lg.exp.payment_method')}
+					bind:value={more.payment_method}
+					options={[{ value: '', label: t('lg.exp.method_default') }, ...PAY_METHODS.map((m) => ({ value: m, label: t(`lg.method.${m}`) }))]}
+				/>
+				<div class="stack tight">
+					<label class="check"><input type="checkbox" bind:checked={more.paid_later} /><span>{t('lg.exp.paid_later')}</span></label>
+					{#if more.paid_later}<Field id="ex-paid-at" label={t('lg.exp.paid_at')} type="date" bind:value={more.paid_at} hint={t('lg.exp.paid_at_hint')} error={errors.paid_at} />{/if}
+				</div>
+			</div>
+			{#if !more.capitalize}
+				<label class="check"><input type="checkbox" bind:checked={more.period} /><span>{t('lg.exp.period')}</span></label>
+				{#if more.period}
+					<div class="grid c2">
+						<Field id="ex-svc-start" label={t('lg.exp.service_start')} type="date" bind:value={more.service_start} error={errors.service_start} />
+						<Field id="ex-svc-end" label={t('lg.exp.service_end')} type="date" bind:value={more.service_end} error={errors.service_end} />
+					</div>
+				{/if}
+				<span class="hint">{t('lg.exp.period_hint')}</span>
+			{/if}
+			<label class="check"><input type="checkbox" bind:checked={more.credit_note} /><span>{t('exp.credit_note')}</span></label>
+			<span class="hint">{t('exp.credit_note_hint')}</span>
+			{#if !more.credit_note}
+				<label class="check"><input type="checkbox" bind:checked={more.capitalize} /><span>{t('lg.exp.capitalize')}</span></label>
+				{#if more.capitalize}
+					<Field id="ex-life" label={t('lg.exp.useful_life')} bind:value={more.useful_life_months} inputmode="numeric" dir="ltr" error={errors.useful_life_months} />
+				{/if}
+				<span class="hint">{t('lg.exp.capitalize_hint')}</span>
+			{/if}
+		</div>
+
+		<details class="ct">
+			<summary>{t('lg.exp.ct_section')}</summary>
+			<div class="stack tight">
+				<Field
+					id="ex-deduct"
+					label={t('lg.exp.deductibility')}
+					bind:value={more.deductibility}
+					options={[
+						{ value: '', label: t('lg.exp.deduct_default', { name: t(`lg.deduct.${x.category === 'entertainment' ? 'client_entertainment' : 'normal'}`) }) },
+						...DEDUCTIBILITY.map((d) => ({ value: d, label: t(`lg.deduct.${d}`) }))
+					]}
+					hint={t('lg.exp.deductibility_hint')}
+				/>
+				<div class="grid c2">
+					<Field id="ex-private" label={t('lg.exp.private_percent')} bind:value={more.private_percent} inputmode="decimal" dir="ltr" hint={t('lg.exp.private_hint')} error={errors.private_percent} />
+					<label class="check"><input type="checkbox" bind:checked={more.connected_person} /><span>{t('lg.exp.connected')}</span></label>
+				</div>
+				<span class="hint">{t('lg.exp.connected_hint')}</span>
+			</div>
+		</details>
+
+		{#if !save}<div class="stack tight">
+			<span class="label">{t('exp.attachment')}</span>
+			<div class="row attach">
+				{#if pending}
+					{#if isImage(pending.type)}<img class="thumb" src={pending.dataUrl} alt="" />{:else}<Icon name="file" size={28} />{/if}
+					<span class="small">{t('exp.pending_file', { name: pending.name })}</span>
+				{:else if pending === undefined && existingUrl}
+					{#if isImage(expense?.attachment_type)}<img class="thumb" src={existingUrl} alt="" />{:else}<Icon name="file" size={28} />{/if}
+					<a class="small" href={existingUrl} download="expense-{expense?.id}" target="_blank" rel="noopener">{t('exp.open_file')}</a>
+				{/if}
+				{#if !readOnly}
+					<label class="btn sm">
+						<Icon name="plus" size={16} />{pending || existingUrl ? t('exp.replace') : t('exp.attach')}
+						<input
+							class="sr-only"
+							type="file"
+							accept={ACCEPT.join(',')}
+							onchange={async (e) => {
+								const picked = await takeFile(e.currentTarget);
+								if (picked) pending = picked;
+							}}
+						/>
+					</label>
+					{#if pending || (pending === undefined && existingUrl)}
+						<button type="button" class="btn sm ghost" onclick={() => (pending = expense?.has_attachment ? null : undefined)}>{t('exp.remove_file')}</button>
+					{/if}
+				{/if}
+			</div>
+			{#if fileError}<span class="err" role="alert">{fileError}</span>{:else}<span class="hint">{t('exp.file_hint')}</span>{/if}
+		</div>{/if}
+
+		<div class:ai={ai('notes')}><Field id="ex-notes" label={t('exp.notes')} type="textarea" rows={2} bind:value={x.notes} optional error={errors.notes} /></div>
+	</fieldset>
+
+	<div class="row between">
+		{#if ondelete && !readOnly}<button type="button" class="btn danger" onclick={ondelete}><Icon name="trash" size={18} />{t('common.delete')}</button>{:else}<span></span>{/if}
+		<div class="row">
+			<button type="button" class="btn" onclick={() => oncancel?.()}>{readOnly ? t('common.close') : t('common.cancel')}</button>
+			{#if !readOnly}<button type="submit" class="btn primary" disabled={busy}>{busy ? t('common.loading') : save ? t('doc.save_expense') : t('common.save')}</button>{/if}
+		</div>
+	</div>
+</form>
+
+<style>
+	fieldset {
+		border: 0;
+		padding: 0;
+		margin: 0;
+		min-width: 0;
+	}
+	.soft {
+		background: var(--accent-soft);
+		border-color: transparent;
+	}
+	.span2 {
+		grid-column: 1 / -1;
+	}
+	.ai :global(input),
+	.ai :global(select),
+	.ai :global(textarea) {
+		background: var(--accent-soft);
+		border-color: var(--accent);
+	}
+	.thumb {
+		width: 56px;
+		height: 56px;
+		object-fit: cover;
+		border-radius: 8px;
+		border: 1px solid var(--border);
+	}
+	.attach {
+		gap: var(--s1) var(--s2);
+	}
+	label.btn {
+		cursor: pointer;
+	}
+	.ct summary {
+		cursor: pointer;
+		font-weight: 500;
+		padding-block: 6px;
+	}
+	.ct[open] summary {
+		margin-block-end: var(--s1);
+	}
+</style>

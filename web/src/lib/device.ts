@@ -1,0 +1,97 @@
+// Device binding: a non-extractable ECDSA P-256 key signs every API request, so a stolen
+// session cookie cannot be replayed from another machine. The private key never leaves
+// WebCrypto; IndexedDB stores the opaque CryptoKeyPair handle.
+
+const DB_NAME = 'einv';
+const STORE = 'keys';
+const KEY_ID = 'device';
+
+let memory: CryptoKeyPair | null = null; // fallback when IndexedDB is unavailable (private mode)
+
+function withStore<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest): Promise<T> {
+	return new Promise((resolve, reject) => {
+		const open = indexedDB.open(DB_NAME, 1);
+		open.onupgradeneeded = () => open.result.createObjectStore(STORE);
+		open.onerror = () => reject(open.error);
+		open.onsuccess = () => {
+			const db = open.result;
+			const req = fn(db.transaction(STORE, mode).objectStore(STORE));
+			req.onsuccess = () => resolve(req.result as T);
+			req.onerror = () => reject(req.error);
+			req.transaction!.oncomplete = () => db.close();
+		};
+	});
+}
+
+async function loadKey(): Promise<CryptoKeyPair | null> {
+	if (memory) return memory;
+	try {
+		memory = (await withStore<CryptoKeyPair | undefined>('readonly', (s) => s.get(KEY_ID))) ?? null;
+	} catch {
+		memory = null;
+	}
+	return memory;
+}
+
+export function b64url(buf: ArrayBuffer | Uint8Array): string {
+	const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+	let s = '';
+	for (const b of bytes) s += String.fromCharCode(b);
+	return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+
+export async function sha256hex(text: string): Promise<string> {
+	return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+}
+
+/** Create a fresh device key (on every login) and return the public key for the server. */
+export async function newDeviceKey(): Promise<string> {
+	const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+	memory = pair;
+	try {
+		await withStore('readwrite', (s) => s.put(pair, KEY_ID));
+	} catch {
+		// keep the in-memory key; the session ends on reload, which is the safe failure
+	}
+	return b64url(await crypto.subtle.exportKey('raw', pair.publicKey));
+}
+
+export async function clearDeviceKey(): Promise<void> {
+	memory = null;
+	try {
+		await withStore('readwrite', (s) => s.delete(KEY_ID));
+	} catch {
+		/* nothing stored */
+	}
+}
+
+/** Base64url raw r||s signature, or null when this browser holds no device key. */
+export async function signMessage(message: string): Promise<string | null> {
+	const pair = await loadKey();
+	if (!pair) return null;
+	const sig = await crypto.subtle.sign(
+		{ name: 'ECDSA', hash: 'SHA-256' },
+		pair.privateKey,
+		new TextEncoder().encode(message)
+	);
+	return b64url(sig);
+}
+
+let fp: Promise<string> | null = null;
+
+/** SHA-256 over traits that stay stable for a browser install (no screen size or zoom). */
+export function fingerprint(): Promise<string> {
+	fp ??= sha256hex(
+		JSON.stringify([
+			navigator.userAgent,
+			[...(navigator.languages ?? [navigator.language])].join(','),
+			Intl.DateTimeFormat().resolvedOptions().timeZone,
+			navigator.hardwareConcurrency ?? 0,
+			navigator.platform ?? '',
+			screen.colorDepth
+		])
+	);
+	return fp;
+}

@@ -1,0 +1,308 @@
+//! End-to-end test of bank accounts, statement import (CSV, MT940, CAMT.053) and reconciliation.
+//! `DATABASE_URL_TEST=postgres://… cargo test --test bank` (skipped when unset).
+
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+
+async fn issue(b: &mut Browser, base: &str, customer: &Value) -> Value {
+    let body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+                       "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+    let d = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+    b.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await
+}
+
+const CSV: &str = "Emirates NBD Account Statement\nAccount;AE070331234567890123456\n\n\
+Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+05/12/2026;\"TT FROM OASIS RETAIL INV-00001\";R1;;1,050.00;2,050.00\n\
+06/12/2026;DEWA ELECTRICITY;R2;1,050.00;;1,000.00\n\
+07/12/2026;SALIK TOPUP;R3;100.00;;900.00\n\
+07/12/2026;MONTHLY ACCOUNT FEE;R4;26.25;;873.75\n\
+08/12/2026;TRANSFER FROM CLIENT;R5;;1,050.00;1,923.75\n";
+
+const MT940: &str = ":20:STMT\n:25:AE070331234567890123456\n:28C:2/1\n:60F:C261208AED1923,75\n\
+:61:2612091209D315,00NMSCNONREF\n:86:CAREEM BUSINESS RIDES\n\
+:61:2612101210C40,00NINTNONREF\n:86:INTEREST\n:62F:C261210AED1648,75\n-";
+
+const CAMT: &str = r#"<?xml version="1.0"?><Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"><BkToCstmrStmt><Stmt>
+<Acct><Id><IBAN>AE460260001015333439601</IBAN></Id><Ccy>AED</Ccy></Acct>
+<Ntry><Amt Ccy="AED">12.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><BookgDt><Dt>2026-12-11</Dt></BookgDt><AcctSvcrRef>C1</AcctSvcrRef>
+<AddtlNtryInf>SMS ALERT FEE</AddtlNtryInf></Ntry></Stmt></BkToCstmrStmt></Document>"#;
+
+fn lines_by_ref(list: &Value) -> std::collections::HashMap<String, Value> {
+    list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["reference"].as_str().or(t["description"].as_str()).unwrap().to_string(), t.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn bank_import_and_reconciliation() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@falcon.ae"), pw).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let bank = format!("{base}/bank");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let inv1 = issue(&mut ceo, &base, &customer).await;
+    let inv2 = issue(&mut ceo, &base, &customer).await;
+    assert_eq!(
+        (inv1["number"].as_str(), inv1["totals"]["tax_inclusive"].as_str()),
+        (Some("INV-00001"), Some("1050.00"))
+    );
+    let expense = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-12-04", "supplier_name": "Dubai Electricity & Water Authority", "document_number": "DEWA-99",
+                         "description": "Electricity", "category": "utilities", "currency": "AED", "net_amount": "1000", "vat_amount": "50",
+                         "treatment": "standard" })),
+        )
+        .await;
+
+    // --- Accounts ------------------------------------------------------------------------------
+    let (status, err) = ceo
+        .call("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Main", "iban": "AE070331234567890123457" })))
+        .await;
+    assert_eq!((status, err["fields"]["iban"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_iban")));
+    let (status, err) =
+        ceo.call("POST", &format!("{bank}/accounts"), Some(json!({ "name": "USD", "currency": "USD" }))).await;
+    assert_eq!((status, err["fields"]["exchange_rate"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let acc = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/accounts"),
+            Some(json!({ "name": "Emirates NBD current", "bank": "Emirates NBD", "iban": "AE07 0331 2345 6789 0123 456", "opening_balance": "1000" })),
+        )
+        .await;
+    assert_eq!((acc["ledger_code"].as_str(), acc["iban"].as_str()), (Some("1010"), Some("AE070331234567890123456")));
+    let acc_id = acc["id"].as_str().unwrap().to_string();
+    let usd = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/accounts"),
+            Some(json!({ "name": "USD", "currency": "USD", "exchange_rate": "3.6725" })),
+        )
+        .await;
+    assert_eq!(usd["ledger_code"], "1011");
+
+    // --- Rules ---------------------------------------------------------------------------------
+    let (status, _) =
+        ceo.call("POST", &format!("{bank}/rules"), Some(json!({ "contains": "fee", "account": "9999" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = ceo
+        .call(
+            "POST",
+            &format!("{bank}/rules"),
+            Some(json!({ "contains": "salary", "direction": "in", "supplier": "X", "category": "rent" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "expense rules are for money out");
+    ceo.ok("POST", &format!("{bank}/rules"), Some(json!({ "contains": "salik", "account": "6600", "auto": true })))
+        .await;
+
+    // --- CSV import: preview, automation, duplicates ---------------------------------------------
+    let import =
+        |format: Option<&str>, content: &str| json!({ "content": content, "format": format, "filename": "statement" });
+    let p = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/preview"), Some(import(None, CSV))).await;
+    assert_eq!((p["format"].as_str(), p["new"].as_u64(), p["duplicates"].as_u64()), (Some("csv"), Some(5), Some(0)));
+    assert_eq!((p["mapping"]["header_row"].as_u64(), p["mapping"]["debit"].as_u64()), (Some(2), Some(3)));
+    assert_eq!(p["lines"][1]["amount"], "-1050.00");
+    let r = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(None, CSV))).await;
+    assert_eq!(r["imported"], 5);
+    assert_eq!((r["automation"]["rules"].as_u64(), r["automation"]["invoices"].as_u64()), (Some(1), Some(1)), "{r}");
+    let paid = ceo.ok("GET", &format!("{base}/invoices/{}", inv1["id"].as_str().unwrap()), None).await;
+    assert_eq!(paid["payment_status"], "paid");
+    assert_eq!(paid["payments"].as_array().unwrap().len(), 1, "exactly one payment recorded");
+    assert_eq!(
+        (paid["payments"][0]["method"].as_str(), paid["payments"][0]["reference"].as_str()),
+        (Some("30"), Some("R1"))
+    );
+    let again = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(None, CSV))).await;
+    assert_eq!((again["imported"].as_u64(), again["duplicates"].as_u64()), (Some(0), Some(5)));
+    let mapped = ceo.ok("GET", &format!("{bank}/accounts"), None).await;
+    assert_eq!(mapped["accounts"][0]["has_mapping"], true, "the CSV mapping is remembered");
+
+    let list = ceo.ok("GET", &format!("{bank}/transactions?account_id={acc_id}"), None).await;
+    let tx = lines_by_ref(&list);
+    assert_eq!((tx["R1"]["status"].as_str(), tx["R1"]["by"].as_str()), (Some("matched"), Some("auto")));
+    assert_eq!((tx["R3"]["status"].as_str(), tx["R3"]["account"].as_str()), (Some("categorised"), Some("6600")));
+    for r in ["R2", "R4", "R5"] {
+        assert_eq!(tx[r]["status"], "unmatched", "{r}");
+    }
+    let id = |r: &str| tx[r]["id"].as_str().unwrap().to_string();
+
+    // --- Expense match ---------------------------------------------------------------------------
+    let s = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", id("R2")), None).await;
+    assert_eq!(
+        (s[0]["kind"].as_str(), s[0]["id"].as_str(), s[0]["confidence"].as_str()),
+        (Some("expense"), expense["id"].as_str(), Some("high"))
+    );
+    let m = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/transactions/{}/match", id("R2")),
+            Some(json!({ "links": [{ "kind": "expense", "id": expense["id"] }] })),
+        )
+        .await;
+    assert_eq!(m["status"], "matched");
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{bank}/transactions/{}/match", id("R2")),
+            Some(json!({ "links": [{ "kind": "expense", "id": expense["id"] }] })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("already_reconciled")));
+
+    // --- Invoice allocation must equal the line; then a manual match ------------------------------
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{bank}/transactions/{}/match", id("R5")),
+            Some(json!({ "links": [{ "kind": "invoice", "id": inv2["id"], "amount": "500" }] })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount"))
+    );
+    let accepted = ceo.ok("POST", &format!("{bank}/accept-suggestions"), Some(json!({}))).await;
+    assert_eq!(accepted["matched"], 0, "an anonymous transfer is not a clear match");
+    ceo.ok(
+        "POST",
+        &format!("{bank}/transactions/{}/match", id("R5")),
+        Some(json!({ "links": [{ "kind": "invoice", "id": inv2["id"] }] })),
+    )
+    .await;
+    assert_eq!(
+        ceo.ok("GET", &format!("{base}/invoices/{}", inv2["id"].as_str().unwrap()), None).await["payment_status"],
+        "paid"
+    );
+
+    // --- Categorise --------------------------------------------------------------------------------
+    let (status, _) = ceo
+        .call("POST", &format!("{bank}/transactions/{}/categorise", id("R4")), Some(json!({ "account": "1010" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a line cannot be posted to its own bank account");
+    let c = ceo
+        .ok("POST", &format!("{bank}/transactions/{}/categorise", id("R4")), Some(json!({ "account": "7100" })))
+        .await;
+    assert_eq!(c["status"], "categorised");
+
+    // --- Undo: reconciliation then import -----------------------------------------------------------
+    let batch = r["import_id"].as_str().unwrap();
+    let (status, _) = ceo.call("DELETE", &format!("{bank}/imports/{batch}"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "reconciled lines protect their import");
+    let undone = ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("R1")), None).await;
+    assert_eq!(undone["status"], "unmatched");
+    let inv = ceo.ok("GET", &format!("{base}/invoices/{}", inv1["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (inv["payment_status"].as_str(), inv["payments"].as_array().unwrap().len()),
+        (Some("unpaid"), 0),
+        "the payment is removed"
+    );
+    let accepted = ceo.ok("POST", &format!("{bank}/accept-suggestions"), Some(json!({ "account_id": acc_id }))).await;
+    assert_eq!(accepted["matched"], 1, "amount + number + name is a clear match");
+
+    // --- MT940 and an expense created from a line -------------------------------------------------
+    let r2 = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(None, MT940))).await;
+    assert_eq!(r2["imported"], 2);
+    let list = ceo.ok("GET", &format!("{bank}/transactions?status=unmatched"), None).await;
+    let rides =
+        list["items"].as_array().unwrap().iter().find(|t| t["description"] == "CAREEM BUSINESS RIDES").unwrap().clone();
+    assert_eq!(rides["amount"], "-315.00");
+    let made = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/transactions/{}/expense", rides["id"].as_str().unwrap()),
+            Some(json!({ "date": "2026-12-09", "supplier_name": "Careem", "description": "Rides", "category": "travel", "currency": "AED",
+                         "net_amount": "300", "vat_amount": "15", "treatment": "standard" })),
+        )
+        .await;
+    assert_eq!(
+        (made["transaction"]["status"].as_str(), made["expense"]["supplier_name"].as_str()),
+        (Some("matched"), Some("Careem"))
+    );
+
+    // --- CAMT.053: account warning and undo of an unreconciled import ------------------------------
+    let p = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/preview"), Some(import(None, CAMT))).await;
+    assert_eq!((p["format"].as_str(), p["warnings"][0].as_str()), (Some("camt053"), Some("other_account")));
+    assert_eq!(p["lines"][0]["amount"], "-12.00");
+    let r3 = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(Some("camt053"), CAMT))).await;
+    assert_eq!(r3["imported"], 1);
+    let (status, _) = ceo.call("DELETE", &format!("{bank}/imports/{}", r3["import_id"].as_str().unwrap()), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // --- Balances -------------------------------------------------------------------------------
+    let accounts = ceo.ok("GET", &format!("{bank}/accounts"), None).await;
+    let main = &accounts["accounts"][0];
+    // 1000 opening + 1050 - 1050 - 100 - 26.25 + 1050 - 315 + 40
+    assert_eq!((main["balance"].as_str(), main["statement_balance"].as_str()), (Some("1648.75"), Some("1648.75")));
+    assert_eq!(main["counts"]["unmatched"], 1, "only the interest line is left");
+    assert!(accounts["ledger_accounts"].as_array().unwrap().iter().any(|a| a["code"] == "1011"));
+
+    // --- Permissions ------------------------------------------------------------------------------
+    let invite = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("viewer-{run}@falcon.ae"), "role": "viewer" })),
+        )
+        .await;
+    let mut viewer = Browser::new(&app);
+    viewer.register("Vera", &format!("viewer-{run}@falcon.ae"), pw).await;
+    viewer.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    viewer.ok("GET", &format!("{bank}/accounts"), None).await;
+    viewer.ok("GET", &format!("{bank}/transactions"), None).await;
+    assert_eq!(
+        viewer.call("POST", &format!("{bank}/accounts"), Some(json!({ "name": "X" }))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        viewer.call("POST", &format!("{bank}/transactions/{}/reset", id("R2")), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        viewer.call("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(None, CSV))).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // --- Key rotation keeps lines readable and duplicate detection working -------------------------
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    let after = ceo.ok("GET", &format!("{bank}/transactions?account_id={acc_id}"), None).await;
+    assert_eq!(after["total"], 7);
+    let again = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(None, CSV))).await;
+    assert_eq!(again["duplicates"], 5);
+    let (status, _) = ceo.call("DELETE", &format!("{bank}/accounts/{acc_id}"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an account with reconciled lines cannot be deleted");
+}

@@ -1,0 +1,460 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
+	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { app, canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, dateTime, money, today } from '#lib/format.ts';
+	import { isDecimal } from '#lib/validators.ts';
+	import { PAYMENT_MEANS, type Invoice, type InvoiceSummary } from '#lib/types.ts';
+	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
+	import StatusBadges from '#lib/components/StatusBadges.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import Field from '#lib/components/Field.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+	import SendShare from '#lib/components/SendShare.svelte';
+
+	const cid = $derived(page.params.cid!);
+	const id = $derived(page.params.id!);
+	const base = $derived(`/api/companies/${cid}/invoices/${id}`);
+
+	let inv = $state<Invoice | null>(null);
+	let error = $state('');
+	let busy = $state<string | null>(null);
+	let problems = $state<[string, string][]>([]);
+	let logo = $state<string | null>(null);
+	let payOpen = $state(false);
+	let pay = $state({ date: today(), amount: '', method: '30', reference: '' });
+	let payError = $state('');
+
+	$effect(() => {
+		const path = base;
+		const company = cid;
+		untrack(async () => {
+			inv = null;
+			error = '';
+			problems = [];
+			try {
+				inv = await get<Invoice>(path);
+			} catch (e) {
+				error = errorText(e);
+			}
+			if (app.me?.companies.find((c) => c.id === company)?.has_logo) logo = await logoUrl(company);
+		});
+	});
+
+	/** Run an action that returns the updated invoice; `label` drives the busy state. */
+	async function act(label: string, fn: () => Promise<Invoice | void>, okText?: string) {
+		busy = label;
+		try {
+			const res = await fn();
+			if (res) inv = res;
+			if (okText) toast(okText);
+			return true;
+		} catch (e) {
+			toastError(e);
+			return false;
+		} finally {
+			busy = null;
+		}
+	}
+
+	async function issue() {
+		const ok = await ask({ title: t('view.issue_title'), body: t('view.issue_body'), confirm: t('view.issue') });
+		if (!ok) return;
+		busy = 'issue';
+		problems = [];
+		try {
+			inv = await post<Invoice>(`${base}/issue`);
+			toast(t('view.issued_toast', { number: inv.number ?? '' }));
+		} catch (e) {
+			if (e instanceof ApiError && e.status === 422) problems = Object.entries(e.fields);
+			if (!problems.length) toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
+	async function remove() {
+		const ok = await ask({ title: t('view.delete_title'), body: t('view.delete_body'), confirm: t('trash.move'), danger: true });
+		if (!ok) return;
+		if (await act('delete', () => del(`${base}`), t('view.deleted'))) await goto(`/c/${cid}/invoices`);
+	}
+
+	async function creditNote() {
+		busy = 'credit';
+		try {
+			const cn = await post<Invoice>(`${base}/credit-note`);
+			await goto(`/c/${cid}/invoices/${cn.id}/edit`);
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
+	async function pdf() {
+		await act('pdf', async () => {
+			downloadBlob(await getBlob(`${base}/pdf`), `${inv?.number ?? 'draft'}.pdf`);
+		});
+	}
+
+	async function xml() {
+		await act('xml', async () => {
+			downloadBlob(await getBlob(`${base}/xml`), `${inv?.number ?? 'invoice'}.xml`);
+		});
+	}
+
+	function openPay() {
+		pay = { date: today(), amount: inv?.totals.due ?? '', method: inv?.payment_means ?? '30', reference: '' };
+		payError = '';
+		payOpen = true;
+	}
+
+	async function addPayment(e: SubmitEvent) {
+		e.preventDefault();
+		if (!isDecimal(pay.amount, 2) || Number(pay.amount) <= 0) return (payError = 'invalid_decimal');
+		const ok = await act(
+			'pay',
+			() => post<Invoice>(`${base}/payments`, { ...pay, reference: pay.reference.trim() || undefined }),
+			t(credit ? 'cr.refunded' : 'pay.recorded')
+		);
+		if (ok) payOpen = false;
+	}
+
+	// Credit notes: apply the credit left to an open invoice of the same customer and currency ---------
+	const credit = $derived(inv?.kind === 'credit_note');
+	let applyOpen = $state(false);
+	let openInvoices = $state<InvoiceSummary[]>([]);
+	let apply = $state({ invoice_id: '', amount: '', date: today() });
+	let applyError = $state('');
+
+	async function openApply() {
+		const cn = inv;
+		if (!cn) return;
+		try {
+			const all = await get<InvoiceSummary[]>(`/api/companies/${cid}/invoices?kind=invoice`);
+			openInvoices = all.filter(
+				(i) => i.status === 'issued' && i.customer_id === cn.customer_id && i.currency === cn.currency && Number(i.due) > 0
+			);
+		} catch (e) {
+			return toastError(e);
+		}
+		const first = openInvoices[0];
+		apply = { invoice_id: first?.id ?? '', amount: first ? Math.min(Number(first.due), Number(cn.totals.due)).toFixed(2) : '', date: today() };
+		applyError = '';
+		applyOpen = true;
+	}
+
+	async function applyCredit(e: SubmitEvent) {
+		e.preventDefault();
+		if (!isDecimal(apply.amount, 2) || Number(apply.amount) <= 0) return (applyError = 'invalid_decimal');
+		const ok = await act('apply', () => post<Invoice>(`${base}/apply-credit`, apply), t('cr.applied'));
+		if (ok) applyOpen = false;
+	}
+
+	async function removePayment(pid: string) {
+		const ok = await ask({ title: t('pay.remove'), confirm: t('common.delete'), danger: true });
+		if (ok) await act('pay', () => del<Invoice>(`${base}/payments/${pid}`), t('pay.removed'));
+	}
+
+	// Online payment link ----------------------------------------------------------------------
+	let payLinkSetup = $state(false);
+
+	async function createLink() {
+		payLinkSetup = false;
+		busy = 'link';
+		try {
+			inv = await post<Invoice>(`${base}/payment-link`);
+			toast(t('olp.created'));
+		} catch (e) {
+			if (e instanceof ApiError && e.error === 'payments_not_configured') payLinkSetup = true;
+			else toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
+	async function deactivateLink() {
+		const ok = await ask({ title: t('olp.deactivate_title'), body: t('olp.deactivate_body'), confirm: t('olp.deactivate'), danger: true });
+		if (ok) await act('link', () => del<Invoice>(`${base}/payment-link`), t('olp.deactivated'));
+	}
+
+	async function shareLink(url: string) {
+		try {
+			await navigator.share({ title: inv?.number ?? '', text: t('olp.share_text', { number: inv?.number ?? '' }), url });
+		} catch {
+			/* cancelled */
+		}
+	}
+
+	async function copyLink(url: string) {
+		await navigator.clipboard.writeText(url);
+		toast(t('common.copied'));
+	}
+
+	const canShare = typeof navigator !== 'undefined' && 'share' in navigator;
+
+	const fieldLabel = (path: string) => path.replace(/^lines\.(\d+)\./, (_, n) => `${t('ed.line_n', { n: Number(n) + 1 })} · `);
+	const einvClass: Record<string, string> = { not_sent: '', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
+	const canSubmit = $derived(!!inv && inv.status === 'issued' && ['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status));
+	const title = $derived(inv?.number ?? (inv?.kind === 'credit_note' ? t('ed.new_credit') : t('inv.draft_number')));
+</script>
+
+<svelte:head><title>{title} · {t('app.name')}</title></svelte:head>
+
+<div class="page">
+	{#if error}
+		<div class="alert danger" role="alert">{error}</div>
+	{:else if !inv || !app.company}
+		<div class="stack"><div class="skeleton" style="height: 40px; width: 40%"></div><div class="skeleton" style="height: 480px"></div></div>
+	{:else}
+		<div class="page-head no-print">
+			<div class="stack tight">
+				<a href="/c/{cid}/invoices{inv.kind === 'credit_note' ? '?kind=credit_note' : ''}" class="small">← {t('inv.title')}</a>
+				<div class="row">
+					<h1 class="mono">{title}</h1>
+					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} />
+				</div>
+				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}</p>
+			</div>
+			<div class="row actions">
+				{#if inv.status === 'draft' && canWrite()}
+					<button class="btn danger" onclick={remove} disabled={!!busy}><Icon name="trash" size={18} />{t('common.delete')}</button>
+					<a class="btn" href="/c/{cid}/invoices/{inv.id}/edit"><Icon name="edit" size={18} />{t('common.edit')}</a>
+					<button class="btn primary" onclick={issue} disabled={!!busy}><Icon name="check" size={18} />{busy === 'issue' ? t('common.loading') : t('view.issue')}</button>
+				{:else if inv.status === 'issued'}
+					<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
+					<button class="btn" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
+					<button class="btn" onclick={xml} disabled={!!busy}><Icon name="download" size={18} />{t('view.xml')}</button>
+					{#if canWrite()}
+						{#if inv.kind === 'invoice'}
+							<button class="btn" onclick={creditNote} disabled={!!busy}><Icon name="receipt" size={18} />{t('view.credit_note')}</button>
+							{#if inv.payment_status !== 'paid'}
+								<button class="btn" onclick={openPay} disabled={!!busy}>{t('view.record_payment')}</button>
+							{/if}
+						{/if}
+						{#if canSubmit}
+							<button class="btn primary" onclick={() => act('submit', () => post<Invoice>(`${base}/submit`), t('view.submitted_toast'))} disabled={!!busy}>
+								<Icon name="send" size={18} />{busy === 'submit' ? t('common.loading') : t('view.submit')}
+							</button>
+						{/if}
+					{/if}
+				{/if}
+				{#if inv.status === 'draft'}
+					<button class="btn ghost" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
+					<button class="btn ghost" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
+				{/if}
+			</div>
+		</div>
+
+		{#if problems.length}
+			<div class="alert danger stack tight no-print" role="alert" style="margin-bottom: 16px">
+				<strong>{t('view.problems')}</strong>
+				<ul>
+					{#each problems as [field, code] (field)}<li><code>{fieldLabel(field)}</code> — {tc('v', code)}</li>{/each}
+				</ul>
+			</div>
+		{/if}
+
+		<div class="layout">
+			<InvoiceDocument invoice={inv} seller={app.company.profile} {logo} />
+
+			<aside class="stack no-print">
+				{#if inv.status === 'issued'}
+					<section class="card stack tight">
+						<div class="row between">
+							<h2>{t('view.einvoice')}</h2>
+							{#if inv.einvoice.status === 'submitted'}
+								<button class="btn ghost sm" onclick={() => act('refresh', () => post<Invoice>(`${base}/refresh`))} disabled={!!busy} aria-label={t('view.refresh')}>
+									<Icon name="refresh" size={16} />{t('view.refresh')}
+								</button>
+							{/if}
+						</div>
+						<p class="row small">
+							<span class="badge {einvClass[inv.einvoice.status]}">{tc('einv', inv.einvoice.status)}</span>
+							{#if inv.einvoice.updated_at}<span class="muted">{dateTime(inv.einvoice.updated_at)}</span>{/if}
+						</p>
+						{#if inv.einvoice.message}<p class="small muted">{inv.einvoice.message}</p>{/if}
+						<dl class="kv small">
+							{#if inv.einvoice.asp_ref}<dt class="wide">{t('view.asp_ref')}</dt><dd class="mono wide">{inv.einvoice.asp_ref}</dd>{/if}
+							{#if inv.uuid}<dt class="wide">{t('view.uuid')}</dt><dd class="mono wide">{inv.uuid}</dd>{/if}
+							{#if inv.type_code}<dt>{t('view.type_code')}</dt><dd class="mono">{inv.type_code}</dd>{/if}
+							{#if inv.issued_at}<dt>{t('status.issued')}</dt><dd>{dateTime(inv.issued_at)}</dd>{/if}
+						</dl>
+					</section>
+
+					<SendShare {cid} kind="invoice" id={inv.id} number={inv.number ?? ''} customerEmail={inv.customer?.email ?? null} />
+
+					{#if inv.kind === 'invoice'}
+						{@const link = inv.online_payment?.active ? inv.online_payment : null}
+						{#if link || Number(inv.totals.due) > 0}
+							<section class="card stack tight">
+								<h2>{t('olp.title')}</h2>
+								{#if link}
+									<input class="mono" readonly value={link.url} dir="ltr" aria-label={t('olp.title')} onfocus={(e) => e.currentTarget.select()} />
+									<div class="row wrap">
+										<button class="btn sm" onclick={() => copyLink(link.url)}><Icon name="copy" size={16} />{t('common.copy')}</button>
+										<a class="btn sm" href={link.url} target="_blank" rel="noopener noreferrer">{t('olp.open')}</a>
+										{#if canShare}<button class="btn sm" onclick={() => shareLink(link.url)}><Icon name="send" size={16} />{t('olp.share')}</button>{/if}
+										{#if canWrite()}<button class="btn sm ghost danger" onclick={deactivateLink} disabled={!!busy}>{t('olp.deactivate')}</button>{/if}
+									</div>
+									<p class="small muted">
+										{money(link.amount, link.currency)}{#if link.last_checked_at} · {t('olp.checked', { time: dateTime(link.last_checked_at) })}{/if}
+									</p>
+									<p class="small muted">{t('olp.auto_hint')}</p>
+								{:else if canWrite()}
+									<p class="small muted">{t('olp.intro')}</p>
+									<button class="btn" onclick={createLink} disabled={!!busy}>{busy === 'link' ? t('common.loading') : t('olp.create')}</button>
+									{#if payLinkSetup}
+										<p class="err" role="alert">{t('err.payments_not_configured')} <a href="/c/{cid}/settings?tab=payments">{t('olp.setup')}</a></p>
+									{/if}
+								{:else}
+									<p class="small muted">{t('olp.none')}</p>
+								{/if}
+							</section>
+						{/if}
+					{/if}
+						<section class="card stack tight">
+							<h2>{credit ? t('cr.title') : t('view.payments')}</h2>
+							{#if inv.payments.length}
+								<ul class="list">
+									{#each inv.payments as p (p.id)}
+										<li class="pay">
+											<span class="stack tight grow">
+												<span class="row"><span class="strong">{money(p.amount, inv.currency)}</span>{#if p.online}<span class="badge ok">{t('olp.badge')}</span>{/if}</span>
+												<span class="small muted">
+													{date(p.date)} ·
+													{#if p.applied_with}
+														{t('cr.applied_entry')} · <a href="/c/{cid}/invoices/{p.applied_with}" class="mono">{p.reference ?? ''}</a>
+													{:else}
+														{credit ? `${t('cr.refund_entry')} · ` : ''}{tc('pm', p.method)}{p.reference ? ` · ${p.reference}` : ''}
+													{/if}
+												</span>
+											</span>
+											{#if canWrite()}
+												<button class="btn ghost icon sm" aria-label={t('pay.remove')} onclick={() => removePayment(p.id)} disabled={!!busy}>
+													<Icon name="trash" size={16} />
+												</button>
+											{/if}
+										</li>
+									{/each}
+								</ul>
+							{:else}
+								<p class="small muted">{credit ? t('cr.none') : t('view.no_payments')}</p>
+							{/if}
+							<div class="row between strong">
+								<span>{credit ? t('cr.left') : t('tot.due')}</span><span class="num">{money(inv.totals.due, inv.currency)}</span>
+							</div>
+							{#if credit && canWrite() && Number(inv.totals.due) > 0}
+								<p class="small muted">{t('cr.hint')}</p>
+								<div class="row wrap">
+									<button class="btn sm" onclick={openApply} disabled={!!busy}>{t('cr.apply')}</button>
+									<button class="btn sm" onclick={openPay} disabled={!!busy}>{t('cr.refund')}</button>
+								</div>
+							{/if}
+						</section>
+				{/if}
+			</aside>
+		</div>
+	{/if}
+</div>
+
+<Modal bind:open={payOpen} title={credit ? t('cr.refund') : t('view.record_payment')}>
+	<form class="stack" onsubmit={addPayment} novalidate>
+		<div class="grid c2">
+			<Field id="pay-date" label={t('pay.date')} type="date" bind:value={pay.date} />
+			<Field id="pay-amount" label={t('pay.amount')} bind:value={pay.amount} inputmode="decimal" dir="ltr" error={payError} />
+			<Field id="pay-method" label={t('pay.method')} bind:value={pay.method} options={PAYMENT_MEANS.map((m) => ({ value: m, label: tc('pm', m) }))} />
+			<Field id="pay-ref" label={t('pay.reference')} bind:value={pay.reference} optional dir="ltr" />
+		</div>
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (payOpen = false)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={busy === 'pay'}>{credit ? t('cr.refund') : t('pay.add')}</button>
+		</div>
+	</form>
+</Modal>
+
+<Modal bind:open={applyOpen} title={t('cr.apply')}>
+	<form class="stack" onsubmit={applyCredit} novalidate>
+		{#if openInvoices.length}
+			<Field
+				id="ap-inv"
+				label={t('cr.invoice')}
+				bind:value={apply.invoice_id}
+				options={openInvoices.map((i) => ({ value: i.id, label: `${i.number} · ${date(i.issue_date)} · ${money(i.due, i.currency)}` }))}
+			/>
+			<div class="grid c2">
+				<Field id="ap-amount" label={t('pay.amount')} bind:value={apply.amount} inputmode="decimal" dir="ltr" error={applyError} />
+				<Field id="ap-date" label={t('pay.date')} type="date" bind:value={apply.date} />
+			</div>
+		{:else}
+			<p class="small muted">{t('cr.no_open', { currency: inv?.currency ?? '' })}</p>
+		{/if}
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (applyOpen = false)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={busy === 'apply' || !openInvoices.length}>{t('cr.apply')}</button>
+		</div>
+	</form>
+</Modal>
+
+<style>
+	.layout {
+		display: grid;
+		gap: var(--s3);
+		grid-template-columns: minmax(0, 1fr);
+	}
+	@media (min-width: 1100px) {
+		.layout {
+			grid-template-columns: minmax(0, 1fr) 300px;
+			align-items: start;
+		}
+	}
+	.actions {
+		gap: var(--s1);
+	}
+	.kv {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 4px 12px;
+		margin: 0;
+	}
+	.kv dt {
+		color: var(--muted);
+	}
+	.kv dd {
+		margin: 0;
+		overflow-wrap: anywhere;
+	}
+	/* Long identifiers sit under their label, across the full card width. */
+	.kv .wide {
+		grid-column: 1 / -1;
+	}
+	.kv dd.wide {
+		margin-block-end: 8px;
+	}
+	.pay {
+		display: flex;
+		align-items: center;
+		gap: var(--s1);
+		padding-block: 8px;
+	}
+	ul {
+		margin: 0;
+		padding-inline-start: 20px;
+	}
+	ul.list {
+		padding: 0;
+	}
+	@media print {
+		.page {
+			padding: 0;
+			max-width: none;
+		}
+		.layout {
+			display: block;
+		}
+	}
+</style>

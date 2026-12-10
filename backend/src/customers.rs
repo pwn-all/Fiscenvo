@@ -1,0 +1,223 @@
+//! Customers (buyers). Stored as encrypted documents; only ids and timestamps are plaintext.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::{Json, Router, routing::get};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::{PgPool, Row};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::company::{Address, CompanyCtx, Role, open_doc, seal_doc, validate_legal_id};
+use crate::error::{AppError, AppResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, rfc3339};
+
+/// Fields a user edits. `id` and timestamps are added on output.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct CustomerData {
+    pub kind: String,
+    pub name: String,
+    pub legal_name: Option<String>,
+    pub legal_name_ar: Option<String>,
+    pub trn: Option<String>,
+    pub tin: Option<String>,
+    pub legal_id_type: Option<String>,
+    pub legal_id: Option<String>,
+    pub legal_id_authority: Option<String>,
+    pub passport_country: Option<String>,
+    pub peppol_endpoint: Option<String>,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub address: Address,
+    pub notes: Option<String>,
+}
+
+impl CustomerData {
+    pub fn legal_name(&self) -> &str {
+        self.legal_name.as_deref().unwrap_or(&self.name)
+    }
+
+    pub fn normalize(&mut self) {
+        if self.kind.is_empty() {
+            self.kind = "business".into();
+        }
+        for id in [&mut self.trn, &mut self.tin, &mut self.peppol_endpoint] {
+            *id = id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
+        }
+        if self.tin.is_none() {
+            self.tin = self.trn.as_ref().filter(|t| t.len() >= 10).map(|t| t[..10].to_string());
+        }
+        self.legal_id_type = self.legal_id_type.take().map(|t| t.to_ascii_uppercase());
+        self.passport_country = self.passport_country.take().map(|c| c.to_ascii_uppercase());
+        self.email = self.email.take().map(|e| e.to_lowercase());
+        self.phone = self.phone.take().map(|p| p.replace([' ', '-', '(', ')'], ""));
+        self.address.normalize();
+    }
+
+    pub fn validate(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        if !["business", "government", "individual"].contains(&self.kind.as_str()) {
+            e.add("kind", "invalid");
+        }
+        e.text("name", &self.name, 1, 200);
+        if self.kind != "individual" && self.legal_name.is_none() {
+            e.add("legal_name", "required");
+        }
+        e.opt_text("legal_name", &self.legal_name, 200);
+        e.opt_text("legal_name_ar", &self.legal_name_ar, 200);
+        e.opt("trn", &self.trn, v::is_trn, "invalid_trn");
+        e.opt("tin", &self.tin, v::is_tin, "invalid_tin");
+        if let Some(t) = &self.legal_id_type {
+            validate_legal_id(&mut e, "", t, &self.legal_id_authority, &self.passport_country);
+            if self.legal_id.is_none() {
+                e.add("legal_id", "required");
+            }
+        }
+        e.opt_text("legal_id", &self.legal_id, 50);
+        // Peppol endpoint override: a TIN or one of the MoF predefined endpoints (9900000097/98/99).
+        e.opt(
+            "peppol_endpoint",
+            &self.peppol_endpoint,
+            |s| s.len() == 10 && s.bytes().all(|b| b.is_ascii_digit()),
+            "invalid",
+        );
+        e.opt("email", &self.email, v::is_email, "invalid_email");
+        e.opt("phone", &self.phone, v::is_phone, "invalid_phone");
+        e.opt_text("notes", &self.notes, 2000);
+        self.address.validate(&mut e, "address.");
+        e.finish()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Customer {
+    pub id: Uuid,
+    #[serde(flatten)]
+    pub data: CustomerData,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/customers", get(list).post(create))
+        .route("/api/companies/{cid}/customers/{id}", get(read).put(update).delete(remove))
+}
+
+fn from_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Customer> {
+    let id: Uuid = r.get("id");
+    Ok(Customer {
+        id,
+        data: open_doc(&ctx.dek, "customers", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: rfc3339(r.get("created_at")),
+        updated_at: rfc3339(r.get("updated_at")),
+    })
+}
+
+/// All live (not trashed) customers of the company.
+pub async fn load_all(db: &PgPool, ctx: &CompanyCtx) -> AppResult<Vec<Customer>> {
+    let rows = sqlx::query(
+        "SELECT id, data, created_at, updated_at FROM customers WHERE company_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(ctx.id)
+    .fetch_all(db)
+    .await?;
+    rows.iter().map(|r| from_row(ctx, r)).collect()
+}
+
+pub async fn load(db: &PgPool, ctx: &CompanyCtx, id: Uuid) -> AppResult<Customer> {
+    let r = sqlx::query("SELECT id, data, created_at, updated_at FROM customers WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    from_row(ctx, &r)
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Customer>>> {
+    let rows = sqlx::query(
+        "SELECT id, data, created_at, updated_at FROM customers WHERE company_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    // Names are encrypted, so sorting happens after decryption.
+    let mut out = rows.iter().map(|r| from_row(&ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    out.sort_by_key(|c| c.data.name.to_lowercase());
+    Ok(Json(out))
+}
+
+async fn create(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(data): Input<CustomerData>,
+) -> AppResult<(StatusCode, Json<Customer>)> {
+    Ok((StatusCode::CREATED, Json(insert(&st, &ctx, data).await?)))
+}
+
+/// Validates and stores a customer (used by the API and the AI agent).
+pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> AppResult<Customer> {
+    ctx.require(Role::Accountant)?;
+    data.normalize();
+    data.validate()?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let now: OffsetDateTime =
+        sqlx::query_scalar("INSERT INTO customers (id, company_id, data) VALUES ($1, $2, $3) RETURNING created_at")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "customers", id, &data))
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "customer.created", json!({ "customer_id": id })).await;
+    Ok(Customer { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) })
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Customer>> {
+    Ok(Json(load(&st.db, &ctx, id).await?))
+}
+
+pub async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut data): Input<CustomerData>,
+) -> AppResult<Json<Customer>> {
+    ctx.require(Role::Accountant)?;
+    data.normalize();
+    data.validate()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let r = sqlx::query(
+        "UPDATE customers SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL \
+         RETURNING created_at, updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "customers", id, &data))
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "customer.updated", json!({ "customer_id": id })).await;
+    Ok(Json(Customer { id, data, created_at: rfc3339(r.get("created_at")), updated_at: rfc3339(r.get("updated_at")) }))
+}
+
+pub async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    // Issued invoices keep their own customer snapshot, so deleting a customer never alters them.
+    crate::trash::move_to_trash(&st, &ctx, "customer", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

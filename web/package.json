@@ -1,0 +1,33 @@
+{
+	"name": "fiscenvo-web",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"license": "AGPL-3.0-only",
+	"scripts": {
+		"dev": "vite dev",
+		"build": "vite build",
+		"preview": "vite preview",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"test": "tsc --ignoreConfig --noCheck --outDir .svelte-kit/selfcheck --module nodenext --moduleResolution nodenext --target es2022 --rewriteRelativeImportExtensions src/lib/selfcheck.test.ts && node --test .svelte-kit/selfcheck/selfcheck.test.js",
+		"predev": "node scripts/ocr-assets.mjs",
+		"prebuild": "node scripts/ocr-assets.mjs"
+	},
+	"devDependencies": {
+		"@sveltejs/adapter-static": "^4.0.1",
+		"@sveltejs/kit": "^3.5.2",
+		"@sveltejs/vite-plugin-svelte": "^7.3.3",
+		"svelte": "^5.60.2",
+		"svelte-check": "^4.7.9",
+		"typescript": "^6.0.3",
+		"vite": "^8.4.2"
+	},
+	"imports": {
+		"#lib/*": "./src/lib/*"
+	},
+	"dependencies": {
+		"@fontsource-variable/google-sans-flex": "^5.3.5",
+		"@tesseract.js-data/eng": "^1.0.0",
+		"tesseract.js": "^7.0.0"
+	}
+}

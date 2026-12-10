@@ -1,0 +1,398 @@
+//! End-to-end test of phase 2: expenses, VAT/CT filings workflow, email (fake SMTP), AI (fake providers).
+//!
+//! `DATABASE_URL_TEST=postgres://… cargo test --test phase2` (skipped when unset).
+//! Dates are derived from today's date so the test does not expire.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, fake_ai, fake_smtp, test_config, verify_email, wait_mail};
+use fiscenvo::filings::{self, Settings};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+use time::Duration;
+
+fn profile() -> Value {
+    json!({
+        "legal_name": "Falcon Trading L.L.C", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1234567",
+        "legal_id_authority": "Dubai DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "Sheikh Zayed Road", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    })
+}
+
+fn find_box<'a>(filing: &'a Value, id: &str) -> &'a Value {
+    filing["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == id).unwrap()
+}
+
+#[tokio::test]
+async fn expenses_filings_email_and_ai() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let (ai_url, ai_seen) = fake_ai().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    cfg.ai_anthropic_url = ai_url.clone();
+    cfg.ai_openai_url = ai_url.clone();
+    let state = AppState::new(db.clone(), cfg);
+    let app = app(state.clone());
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha CEO", &format!("ceo-{run}@falcon.ae"), pw).await;
+    verify_email(&mut ceo, &inbox, &format!("ceo-{run}@falcon.ae")).await;
+    let (_, health) = ceo.send(ceo.request("GET", "/api/health", "", false)).await;
+    assert_eq!(health["email"], true);
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+
+    // --- Tax calendar: quarterly VAT, stagger anchored on 1 Feb; CT year = calendar year -------------
+    assert_eq!(ceo.ok("GET", &format!("{base}/filings"), None).await["configured"], false);
+    let (status, _) = ceo
+        .call(
+            "PUT",
+            &format!("{base}/tax-settings"),
+            Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-02-15", "ct_year_end_month": 12 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "periods must start on the 1st");
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-02-01", "ct_year_end_month": 12, "reminders": true }))).await;
+    let settings = Settings {
+        vat_months: 3,
+        vat_anchor: time::macros::date!(2026 - 02 - 01),
+        ct_year_end_month: 12,
+        reminders: true,
+        ct_first: None,
+    };
+    let today = filings::today();
+    let p = filings::vat_period(&settings, filings::vat_period(&settings, today).start - Duration::days(1)); // last ended period
+    let d = |offset: i64| (p.start + Duration::days(offset)).to_string();
+    let overview = ceo.ok("GET", &format!("{base}/filings"), None).await;
+    let listed = |o: &Value| o["vat"].as_array().unwrap().iter().any(|f| f["period_start"] == p.start.to_string());
+    // Periods due before the company joined are hidden (filed elsewhere) until someone works on them here.
+    assert_eq!(listed(&overview), p.due >= today, "{overview}");
+
+    // --- Sales in the period -------------------------------------------------------------------------
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({
+                "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" }
+            })),
+        )
+        .await;
+    let line = |price: &str, cat: &str| json!({ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": cat });
+    for (lines, day) in [(vec![line("10000", "S"), line("2000", "Z")], 5), (vec![line("4000", "S")], 20)] {
+        let inv = ceo
+            .ok("POST", &format!("{base}/invoices"), Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": d(day), "currency": "AED", "payment_means": "30", "transaction_flags": "00000000", "lines": lines })))
+            .await;
+        ceo.ok("POST", &format!("{base}/invoices/{}/issue", inv["id"].as_str().unwrap()), None).await;
+    }
+
+    // --- Purchases --------------------------------------------------------------------------------------
+    let expense = |body: Value| {
+        let mut e = json!({ "date": d(10), "supplier_name": "Supplier", "description": "Purchase", "category": "other", "currency": "AED",
+                            "net_amount": "1000", "vat_amount": "50", "treatment": "standard", "recoverable_percent": "100" });
+        e.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        e
+    };
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(expense(json!({ "supplier_trn": "100111222333003", "category": "rent" }))),
+    )
+    .await;
+    let ent = ceo
+        .ok("POST", &format!("{base}/expenses"), Some(expense(json!({ "supplier_trn": "100111222333003", "category": "entertainment", "net_amount": "500", "vat_amount": "25", "recoverable_percent": "0", "document_number": "EXP-ENT" }))))
+        .await;
+    let no_trn = ceo
+        .ok("POST", &format!("{base}/expenses"), Some(expense(json!({ "net_amount": "200", "vat_amount": "10" }))))
+        .await;
+    ceo.ok("POST", &format!("{base}/expenses"), Some(expense(json!({ "treatment": "reverse_charge", "supplier_country": "US", "currency": "USD", "exchange_rate": "3.6725", "net_amount": "1000", "vat_amount": "50" })))).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(expense(
+            json!({ "treatment": "import_goods", "supplier_country": "CN", "net_amount": "3000", "vat_amount": "150" }),
+        )),
+    )
+    .await;
+    let (status, _) =
+        ceo.call("POST", &format!("{base}/expenses"), Some(expense(json!({ "treatment": "exempt" })))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "exempt purchase with VAT is refused");
+    let png = format!("data:image/png;base64,{}", base64_png());
+    ceo.ok(
+        "PUT",
+        &format!("{base}/expenses/{}/attachment", no_trn["id"].as_str().unwrap()),
+        Some(json!({ "file": png })),
+    )
+    .await;
+    let (status, att) =
+        ceo.call("GET", &format!("{base}/expenses/{}/attachment", no_trn["id"].as_str().unwrap()), None).await;
+    assert_eq!(status, StatusCode::OK, "{att}");
+
+    // --- VAT 201 prefill ------------------------------------------------------------------------------
+    let fpath = format!("{base}/filings/vat/{}", p.start);
+    let f = ceo.ok("GET", &fpath, None).await;
+    assert_eq!(f["status"], "open");
+    assert_eq!(find_box(&f, "1b")["amount"], "14000.00", "Dubai standard-rated sales");
+    assert_eq!(find_box(&f, "1b")["vat"], "700.00");
+    assert_eq!(find_box(&f, "4")["amount"], "2000.00");
+    assert_eq!(find_box(&f, "3")["amount"], "3672.50", "imported services, self-assessed");
+    assert_eq!(find_box(&f, "3")["vat"], "183.63");
+    assert_eq!(find_box(&f, "6")["vat"], "150.00");
+    assert_eq!(find_box(&f, "9")["vat"], "60.00", "rent 50 + no-TRN 10; entertainment blocked");
+    assert_eq!(find_box(&f, "10")["vat"], "333.63");
+    assert_eq!(find_box(&f, "12")["vat"], "1033.63");
+    assert_eq!(find_box(&f, "13")["vat"], "393.63");
+    assert_eq!(f["vat"]["payable"], "640.00");
+    let codes: Vec<&str> = f["checks"].as_array().unwrap().iter().map(|c| c["code"].as_str().unwrap()).collect();
+    assert!(codes.contains(&"expense_missing_trn"), "{codes:?}");
+
+    let (status, _) = ceo.call("PUT", &fpath, Some(json!({ "adjustments": { "1b": "25" } }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "output adjustments can only reduce tax");
+    let f = ceo
+        .ok("PUT", &fpath, Some(json!({ "adjustments": { "1b": "-40.00" }, "notes": "Bad debt relief INV-7" })))
+        .await;
+    assert_eq!(f["vat"]["payable"], "600.00");
+    assert!(listed(&ceo.ok("GET", &format!("{base}/filings"), None).await), "listed once work has started");
+
+    // --- Review workflow: ask accountants by email, checklist, approve ----------------------------------
+    ceo.ok("POST", &format!("{fpath}/request-review"), None).await;
+    let review_mail = wait_mail(&inbox, "asks you to confirm").await;
+    assert!(review_mail.contains(&format!("https://books.test/c/{cid}/tax/vat/{}", p.start)), "{review_mail}");
+    let (status, err) = ceo.call("POST", &format!("{fpath}/approve"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("checklist_incomplete")));
+    for item in filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{fpath}/confirm"), Some(json!({ "item": item, "confirmed": true }))).await;
+    }
+    let f = ceo.ok("POST", &format!("{fpath}/approve"), None).await;
+    assert_eq!(f["status"], "approved");
+    assert_eq!(f["changed_since_approval"], false);
+    // A late change to the data is flagged against the approved snapshot.
+    // Blocked entertainment VAT is in no VAT 201 box, so this edit does not change the return…
+    ceo.ok(
+        "PUT",
+        &format!("{base}/expenses/{}", ent["id"].as_str().unwrap()),
+        Some(expense(
+            json!({ "category": "entertainment", "net_amount": "600", "vat_amount": "30", "recoverable_percent": "0" }),
+        )),
+    )
+    .await;
+    assert_eq!(ceo.ok("GET", &fpath, None).await["changed_since_approval"], false);
+    // …but a change to a box-9 purchase is flagged against the approved snapshot.
+    ceo.ok(
+        "PUT",
+        &format!("{base}/expenses/{}", no_trn["id"].as_str().unwrap()),
+        Some(expense(json!({ "net_amount": "300", "vat_amount": "15" }))),
+    )
+    .await;
+    assert_eq!(ceo.ok("GET", &fpath, None).await["changed_since_approval"], true);
+
+    // --- AI: Claude review of the return, ChatGPT reading a receipt -------------------------------------
+    let (status, _) = ceo.call("POST", &format!("{fpath}/ai-review"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "AI is off by default");
+    let (status, _) =
+        ceo.call("PUT", &format!("{base}/ai"), Some(json!({ "provider": "anthropic", "api_key": "sk-test" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "consent is required");
+    let ai = ceo
+        .ok(
+            "PUT",
+            &format!("{base}/ai"),
+            Some(json!({ "provider": "anthropic", "api_key": "sk-test", "consent": true })),
+        )
+        .await;
+    assert_eq!(
+        (ai["model"].as_str(), ai["has_api_key"].as_bool()),
+        (Some("claude-haiku-5-5"), Some(true)),
+        "cheapest model by default"
+    );
+    let f = ceo.ok("POST", &format!("{fpath}/ai-review"), None).await;
+    assert_eq!(f["ai_review"]["findings"][0]["severity"], "warning");
+    {
+        let seen = ai_seen.lock().unwrap();
+        let (headers, body) = seen.last().unwrap();
+        assert_eq!(headers["x-api-key"], "sk-test");
+        assert_eq!(headers["anthropic-version"], "2026-10-21");
+        assert_eq!(body["model"], "claude-haiku-5-5");
+        assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+        assert!(body.get("fallbacks").is_none(), "Haiku 5.5 has no server-side fallback");
+        assert_eq!(body["output_config"]["effort"], "medium");
+        let sent = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(!sent.contains("Oasis") && !sent.contains("Supplier"), "counterparty names are not sent to the AI");
+    }
+    ceo.ok(
+        "PUT",
+        &format!("{base}/ai"),
+        Some(json!({ "provider": "openai", "api_key": "sk-openai", "consent": true })),
+    )
+    .await;
+    let ext = ceo.ok("POST", &format!("{base}/expenses/extract"), Some(json!({ "file": png }))).await;
+    assert_eq!(ext["suggestion"]["supplier_trn"], "100111222333003", "TRN normalised and validated");
+    assert_eq!(ext["suggestion"]["net_amount"], "1000.00");
+    assert_eq!(ext["suggestion"]["category"], "utilities");
+    {
+        let seen = ai_seen.lock().unwrap();
+        let (headers, body) = seen.last().unwrap();
+        assert_eq!(headers["authorization"], "Bearer sk-openai");
+        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+        assert!(body["messages"][1]["content"].to_string().contains("data:image/png;base64,"));
+    }
+    let pdf = "data:application/pdf;base64,JVBERi0xLjQKJSVFT0YK";
+    let (status, err) = ceo.call("POST", &format!("{base}/expenses/extract"), Some(json!({ "file": pdf }))).await;
+    assert_eq!(
+        (status, err["fields"]["file"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("unsupported_for_provider"))
+    );
+
+    // --- Export, file, period lock -----------------------------------------------------------------------
+    let (status, csv) = ceo.call("GET", &format!("{fpath}/export?format=csv"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(csv.as_str().unwrap().contains("\"9\",\"Standard rated expenses\""));
+    let (status, _) = ceo.call("POST", &format!("{fpath}/submit"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "manual filing by default");
+    let f = ceo
+        .ok(
+            "POST",
+            &format!("{fpath}/mark-filed"),
+            Some(json!({ "reference": "FTA-VAT-2026-0001", "filed_at": today.to_string() })),
+        )
+        .await;
+    assert_eq!(f["status"], "filed");
+    let (status, err) = ceo.call("POST", &format!("{base}/expenses"), Some(expense(json!({})))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    let late = ceo
+        .ok("POST", &format!("{base}/invoices"), Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": d(15), "currency": "AED", "payment_means": "30", "transaction_flags": "00000000", "lines": [line("100", "S")] })))
+        .await;
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices/{}/issue", late["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    let (status, _) = ceo.call("POST", &format!("{fpath}/reopen"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a filed return cannot be reopened");
+
+    // --- Corporate Tax estimate -----------------------------------------------------------------------------
+    let ct = filings::ct_period(&settings, p.start);
+    let c = ceo.ok("GET", &format!("{base}/filings/ct/{}", ct.start), None).await;
+    assert_eq!(c["ct"]["sbr_eligible"], true);
+    assert_eq!(c["ct"]["taxable_person"], true);
+    assert_eq!(c["ct"]["basis"], "accrual");
+    assert_eq!(
+        c["ct"]["add_backs"]["client_entertainment_addback"], "315.00",
+        "50% of client entertainment cost (600 + 30 blocked VAT)"
+    );
+    // Old manual keys are refused: losses and entertainment are now derived from the books.
+    let (status, _) = ceo
+        .call(
+            "PUT",
+            &format!("{base}/filings/ct/{}", ct.start),
+            Some(json!({ "adjustments": { "tax_losses_used": "1" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let c = ceo
+        .ok("PUT", &format!("{base}/filings/ct/{}", ct.start), Some(json!({ "sbr_elected": true, "adjustments": {} })))
+        .await;
+    assert_eq!((c["ct"]["tax_due"].as_str(), c["ct"]["sbr_elected"].as_bool()), (Some("0.00"), Some(true)));
+    assert!(c["ct"]["tax_without_sbr"].is_string(), "the pack shows the tax without the relief");
+
+    // --- Team member resets the password by email; the owner restores access -----------------------------
+    let invite = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("acct-{run}@falcon.ae"), "role": "accountant" })),
+        )
+        .await;
+    assert_eq!(invite["emailed"], true);
+    wait_mail(&inbox, "invited you").await;
+    let mut acct = Browser::new(&app);
+    acct.register("Omar", &format!("acct-{run}@falcon.ae"), pw).await;
+    verify_email(&mut acct, &inbox, &format!("acct-{run}@falcon.ae")).await;
+    acct.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let (status, _) = acct
+        .send(acct.request(
+            "POST",
+            "/api/auth/forgot",
+            &json!({ "email": format!("acct-{run}@falcon.ae") }).to_string(),
+            false,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let mail = wait_mail(&inbox, "/reset#").await;
+    let token = mail.split("/reset#").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    let mut fresh = Browser::new(&app);
+    let mut body = fresh.device();
+    body["token"] = json!(token);
+    body["new_password"] = json!("a new long passphrase");
+    let (status, res) = fresh.send(fresh.request("POST", "/api/auth/reset", &body.to_string(), false)).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let (status, _) = fresh.send(fresh.request("POST", "/api/auth/reset", &body.to_string(), false)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "reset links are single-use");
+    assert_eq!(fresh.ok("GET", "/api/me", None).await["companies"][0]["has_key"], false);
+    wait_mail(&inbox, "Restore access").await;
+    let acct_id = fresh.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/members/{acct_id}/regrant"), None).await;
+    assert_eq!(fresh.ok("GET", &format!("{base}/expenses"), None).await.as_array().unwrap().len(), 5);
+
+    // --- Key rotation re-encrypts expenses, attachments, filings and AI settings ---------------------------
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_eq!(ceo.ok("GET", &fpath, None).await["status"], "filed");
+    assert_eq!(ceo.ok("GET", &format!("{base}/ai"), None).await["provider"], "openai");
+    let (status, _) =
+        ceo.call("GET", &format!("{base}/expenses/{}/attachment", no_trn["id"].as_str().unwrap()), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Guard: every company-key-encrypted column must be covered by key rotation (team::rotate).
+    let mut encrypted: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name || '.' || column_name FROM information_schema.columns WHERE table_schema = 'public' \
+         AND data_type = 'bytea' AND (column_name = 'data' OR column_name LIKE '%\\_enc') AND table_name NOT IN ('users', 'sessions')",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    encrypted.sort();
+    assert_eq!(
+        encrypted,
+        fiscenvo::registry::rotated_columns(),
+        "a new encrypted column must also be re-encrypted in team::rotate"
+    );
+
+    // --- Reminders: one email per stage, never twice ---------------------------------------------------------
+    let first = filings::send_reminders(&state).await.unwrap();
+    let expected = ["vat", "ct"]
+        .iter()
+        .flat_map(|kind| {
+            let mut out = Vec::new();
+            let mut cursor = filings::period_of(kind, &settings, today).start - Duration::days(1);
+            for _ in 0..2 {
+                let q = filings::period_of(kind, &settings, cursor);
+                cursor = q.start - Duration::days(1);
+                let filed = *kind == "vat" && q.start == p.start;
+                let stale = (today - q.due).whole_days() > 60;
+                if !filed && !stale && filings::stage(kind, &q, today).is_some() {
+                    out.push(q);
+                }
+            }
+            out
+        })
+        .count();
+    assert!(first >= expected, "sent {first}, expected at least {expected} for this company");
+    assert_eq!(filings::send_reminders(&state).await.unwrap(), 0, "each stage is sent once");
+}
+
+/// A 1×1 PNG.
+fn base64_png() -> &'static str {
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+}

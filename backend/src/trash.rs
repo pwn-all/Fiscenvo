@@ -1,0 +1,159 @@
+//! Mandatory 30-day trash. Deleting a customer, a draft invoice, an expense or a document only sets
+//! `deleted_at`; the row stays encrypted (and is re-encrypted on key rotation) until it is purged
+//! automatically 30 days later. There is deliberately no manual "delete forever".
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::{Json, Router, routing::get, routing::post};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, Role, open_doc};
+use crate::customers::CustomerData;
+use crate::documents::DocData;
+use crate::error::{AppError, AppResult};
+use crate::expenses::ExpenseData;
+use crate::invoices::InvoiceDoc;
+use crate::{AppState, filings, rfc3339};
+
+pub const RETENTION_DAYS: i64 = 30;
+
+/// (type, SQL to trash, SQL to restore). Only draft invoices can be trashed.
+const KINDS: [(&str, &str, &str); 4] = [
+    (
+        "customer",
+        "UPDATE customers SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+        "UPDATE customers SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
+    (
+        "invoice",
+        "UPDATE invoices SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL \
+         AND status = 'draft'",
+        "UPDATE invoices SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
+    (
+        "expense",
+        "UPDATE expenses SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+        "UPDATE expenses SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
+    (
+        "document",
+        "UPDATE documents SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+        "UPDATE documents SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
+];
+
+fn sql(kind: &str) -> AppResult<(&'static str, &'static str)> {
+    KINDS.iter().find(|(k, ..)| *k == kind).map(|(_, t, r)| (*t, *r)).ok_or_else(AppError::not_found)
+}
+
+pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
+    let (trash, _) = sql(kind)?;
+    let done = sqlx::query(trash).bind(id).bind(ctx.id).bind(ctx.auth.user_id).execute(&st.db).await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, &format!("{kind}.trashed"), json!({ "id": id })).await;
+    Ok(())
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/trash", get(list))
+        .route("/api/companies/{cid}/trash/{kind}/{id}/restore", post(restore))
+}
+
+pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    const QUERIES: [(&str, &str); 4] = [
+        (
+            "customer",
+            "SELECT t.id, t.data, t.deleted_at, u.name FROM customers t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
+        (
+            "invoice",
+            "SELECT t.id, t.data, t.deleted_at, u.name FROM invoices t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
+        (
+            "expense",
+            "SELECT t.id, t.data, t.deleted_at, u.name FROM expenses t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
+        (
+            "document",
+            "SELECT t.id, t.data, t.deleted_at, u.name FROM documents t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
+    ];
+    let mut out: Vec<(OffsetDateTime, Value)> = Vec::new();
+    for (kind, query) in QUERIES {
+        for r in sqlx::query(query).bind(ctx.id).fetch_all(&st.db).await? {
+            let id: Uuid = r.get("id");
+            let data: Vec<u8> = r.get("data");
+            // Labels are decrypted for display only; the type is translated by the client.
+            let label = match kind {
+                "customer" => open_doc::<CustomerData>(&ctx.dek, "customers", id, &data)?.name,
+                "invoice" => {
+                    let d: InvoiceDoc = open_doc(&ctx.dek, "invoices", id, &data)?;
+                    format!("{} · {} {}", d.input.issue_date, d.input.currency, d.totals().tax_inclusive)
+                }
+                "expense" => {
+                    let e: ExpenseData = open_doc(&ctx.dek, "expenses", id, &data)?;
+                    format!("{} · {} · {} {}", e.supplier_name, e.date, e.currency, e.net_amount + e.vat_amount)
+                }
+                _ => open_doc::<DocData>(&ctx.dek, "documents", id, &data)?.filename,
+            };
+            let deleted_at: OffsetDateTime = r.get("deleted_at");
+            out.push((
+                deleted_at,
+                json!({
+                    "type": kind, "id": id, "label": label, "deleted_at": rfc3339(deleted_at),
+                    "deleted_by": r.get::<Option<String>, _>("name"),
+                    "purge_at": rfc3339(deleted_at + Duration::days(RETENTION_DAYS)),
+                }),
+            ));
+        }
+    }
+    out.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    Ok(Json(out.into_iter().map(|(_, v)| v).collect()))
+}
+
+pub async fn restore(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, kind, id)): Path<(Uuid, String, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let (_, restore) = sql(&kind)?;
+    if kind == "expense" {
+        // An expense cannot come back into a VAT period that has been filed meanwhile.
+        let date: Option<time::Date> =
+            sqlx::query_scalar("SELECT date FROM expenses WHERE id = $1 AND company_id = $2")
+                .bind(id)
+                .bind(ctx.id)
+                .fetch_optional(&st.db)
+                .await?;
+        if let Some(d) = date {
+            filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+        }
+    }
+    let done = sqlx::query(restore).bind(id).bind(ctx.id).execute(&st.db).await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, &format!("{kind}.restored"), json!({ "id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Permanently deletes everything that has been in the trash for more than 30 days.
+pub async fn purge(db: &PgPool) -> AppResult<u64> {
+    let mut total = 0;
+    for table in [
+        "DELETE FROM customers WHERE deleted_at < now() - interval '30 days'",
+        "DELETE FROM invoices WHERE deleted_at < now() - interval '30 days' AND status = 'draft'",
+        "DELETE FROM expenses WHERE deleted_at < now() - interval '30 days'",
+        "DELETE FROM documents WHERE deleted_at < now() - interval '30 days'",
+    ] {
+        total += sqlx::query(table).execute(db).await?.rows_affected();
+    }
+    Ok(total)
+}

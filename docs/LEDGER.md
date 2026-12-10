@@ -1,0 +1,137 @@
+# Ledger and accounting
+
+Fiscenvo keeps double-entry books without a second place to type numbers. Postings are
+**derived** from the documents every time a report runs (issued invoices and credit notes, their
+payments, expenses, fixed assets) plus the few things documents cannot carry: manual journal
+entries, the fixed asset register and the chart of accounts. The books therefore always agree with
+the documents, and editing a document corrects the books. Amounts are AED at the document's
+exchange rate. Code: `backend/src/ledger.rs`; UI: **Accounting** (`/c/:cid/accounting`).
+
+## Chart of accounts
+
+Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Accrued income,
+1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1500 Property and equipment,
+1590 Accumulated depreciation, 2000 Payables, 2100 VAT payable, 2200 Salaries payable,
+2300 Gratuity provision, 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
+2600 Corporate Tax payable, 3000 Share capital, 3100 Retained earnings, 3200 Owner drawings,
+4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 6100–7900 operating
+costs (one per expense category, 7200 Depreciation, 7250 Capital purchases expensed on the cash
+basis), 8000 Corporate Tax. Admins add custom 4-digit accounts; the first digit fixes the type
+(1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
+
+## Two bases
+
+| | Accrual (default, IFRS / IFRS for SMEs) | Cash (Ministerial Decision No. 114 of 2023) |
+|---|---|---|
+| Revenue | On the invoice date, or spread by days over the invoice's service period (`period_start`–`period_end`), or on an earlier/later date of supply | When the payment is received |
+| Costs | On the expense date, or spread by days over the expense's service period | On `paid_at` (default: the expense date) |
+| Capital purchases | Fixed asset (1500), depreciated monthly | Cost when paid (no depreciation) |
+| Availability | Always | Revenue measured on the cash basis up to AED 3,000,000 |
+
+The company setting is the default; every report and `profit_and_loss` can show either basis.
+
+### Service periods ("advance payments")
+
+A document whose period does not lie entirely in its own month is spread over the period by days,
+one share per calendar month dated at the month's last day inside the period (rounding goes to the
+last share). Relative to the document date:
+
+- shares after the document wait in **1400 Prepaid expenses** (costs) or **2400 Deferred revenue**
+  (invoices issued ahead, customer advances);
+- shares before the document are **2500 Accrued expenses** or **1150 Accrued income** until the
+  document arrives.
+
+Example (tested): AED 120,000 rent for 1 Jan–31 Dec 2027, paid on 20 Dec 2026.
+Accrual: rent in 2026 = 0 and 1400 Prepaid = 120,000 at 31 Dec 2026; rent in 2027 = 120,000.
+Cash: rent in 2026 = 120,000.
+
+### Expense payments
+
+An expense paid on its date credits the bank (or cash when `payment_method` is `cash`). With a later
+`paid_at` the accrual books go through **2000 Payables**; the cash basis uses `paid_at` only: the
+day a transfer left, a cheque cleared, or a credit card bill was settled.
+
+Reverse-charge and import VAT is booked as both input (recoverable part, 1300) and output (2100);
+VAT that cannot be recovered is part of the cost, for every treatment.
+
+## Fixed assets
+
+The register holds manual assets (cost, acquisition date, residual value, useful life in months,
+the account they were paid from) and every expense marked **Capital purchase**, whose cost, date and
+life come from the expense. Straight-line monthly depreciation from the month of acquisition, dated
+at month ends; the last month takes the rounding. A disposal stops depreciation (months ending after
+the disposal date are not depreciated) and books the gain (4100) or loss (7900).
+
+## Credit notes, refunds and supplier credit notes
+
+- **Accrual:** a credit note reverses its invoice's entry on its date (debit sales and output VAT,
+  credit receivables). A refund recorded on it debits receivables and credits the bank or cash.
+- **Cash:** a credit note counts when the money goes back: each refund debits sales and output VAT
+  in proportion and credits the bank.
+- **Applied credit** (a credit note set against an open invoice of the same customer) moves no money:
+  it is skipped on both sides, so the receivable nets to zero (accrual) and neither the credited part
+  of the invoice nor the credit note ever reaches revenue (cash).
+- A **supplier credit note** expense posts the entries of the same purchase with debits and credits
+  swapped; its totals are negative, so it lowers costs, input VAT (VAT 201 box 9) and Corporate Tax
+  figures. It cannot be a capital purchase.
+
+## Journals
+
+Balanced manual entries (opening balances, accruals, corrections). They are never deleted:
+**Reverse** posts the opposite entry, so the audit trail stays complete.
+
+## Corporate Tax tags on expenses
+
+Expenses carry tax tags that do not change the books but are summarised for the Corporate Tax
+computation: `deductibility` (`normal`, `client_entertainment` — default for the entertainment
+category —, `staff_entertainment`, `fine_penalty`, `donation_non_qualifying`, `donation_qualifying`,
+`bribe`, `distribution`, `corporate_tax`, `foreign_tax`, `owner_drawings`, `pension`),
+`private_percent` (owner's private use) and `connected_person`. `ProfitAndLoss.tax` sums the P&L
+cost of the period per tag, the private share and the connected-person total (depreciation of a
+capitalised expense counts against that expense's tags).
+
+## API
+
+All under `/api/companies/:cid/ledger`. Dates are `YYYY-MM-DD`; amounts are decimal strings.
+Report queries accept `basis=accrual|cash` (default: company setting); `from` defaults to the start
+of the financial year of `to`/`as_of` (which default to today).
+
+| Method | Path | Role | Body / query → result |
+|---|---|---|---|
+| GET | `/settings` | viewer | `{ basis, accounts: Account[], cash_basis_limit }` |
+| PUT | `/settings` | admin | `{ basis }`; cash refused (`cash_basis_over_limit`) when the last 12 months' cash-basis income exceeds AED 3m |
+| GET | `/accounts?as_of` | viewer | `Account[]` with `balance` in the account's natural direction |
+| POST | `/accounts` | admin | `{ code, name, type }` → chart |
+| GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`) |
+| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `{ id }` |
+| POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }` |
+| GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
+| GET | `/fixed-assets` | viewer | assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule` |
+| POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes? }` |
+| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes` apply |
+| GET | `/reports/profit-and-loss?from&to&basis` | viewer | `ProfitAndLoss` |
+| GET | `/reports/balance-sheet?as_of&basis` | viewer | `BalanceSheet` (earnings of earlier and current financial years shown separately) |
+| GET | `/reports/trial-balance?as_of&basis` | viewer | `TrialBalance` |
+| GET | `/reports/general-ledger?account&from&to&basis` | viewer | opening, lines with running balance, closing |
+
+`ProfitAndLoss`: `lines` (`code`, `name`, `group`: revenue / other_income / cost_of_sales /
+operating_expenses / tax, `amount`), totals (`revenue`, `cost_of_sales`, `gross_profit`,
+`operating_expenses`, `other_income`, `profit_before_tax`, `corporate_tax`, `net_profit`),
+`income_accrual_basis` and `income_cash_basis` (all income of the period on each basis, for the
+AED 3m cash-basis and Small Business Relief tests and the AED 50m IFRS for SMEs test),
+`disposal_proceeds`, and `tax` (see above). Rust callers use `ledger::profit_and_loss`.
+
+Agent and MCP tools: `get_profit_and_loss`, `get_balance_sheet`, `get_trial_balance`,
+`get_account_ledger`, `list_fixed_assets` (read), `create_journal_entry`, `create_fixed_asset`
+(write, accountant).
+
+## Storage and security
+
+`ledger_settings`, `journals` and `fixed_assets` hold one encrypted document per row (company key,
+AAD `table:id`; settings use the company id), re-encrypted on key rotation (`ledger::ROTATED`).
+Only ids, `expense_id` links and timestamps are plaintext.
+
+## Known limits
+
+- Payments in a foreign currency use the invoice rate: no realised exchange differences yet.
+- Other modules may post to account codes outside the chart; they appear under their code.

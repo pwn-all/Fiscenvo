@@ -1,0 +1,15 @@
+/backend/target/
+/web/node_modules/
+/web/build/
+/web/.svelte-kit/
+/web/static/ocr/
+/.cache/
+.env
+.env.*
+!.env.example
+*.svrl
+*.orig
+*.rej
+*.log
+.DS_Store
+/.claude/

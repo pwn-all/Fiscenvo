@@ -1,0 +1,618 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { del, get, post, put } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, money } from '#lib/format.ts';
+	import { paginate } from '#lib/paging.ts';
+	import { CURRENCIES, EXPENSE_CATEGORIES, EXPENSE_TREATMENTS, type AiSettings } from '#lib/types.ts';
+	import type { BankAccount, BankImport, BankOverview, BankRule, BankStatus, BankTx, ImportResult } from '#lib/bank.ts';
+	import Field from '#lib/components/Field.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import Pager from '#lib/components/Pager.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+	import Amount from '#lib/components/Amount.svelte';
+	import BankImportWizard from '#lib/components/BankImport.svelte';
+	import BankReconcile from '#lib/components/BankReconcile.svelte';
+
+	const cid = $derived(page.params.cid!);
+	const api = $derived(`/api/companies/${cid}/bank`);
+	let overview = $state<BankOverview | null>(null);
+	let txs = $state<BankTx[] | null>(null);
+	let imports = $state<BankImport[]>([]);
+	let rules = $state<BankRule[]>([]);
+	let error = $state('');
+	let aiEnabled = $state(false);
+	let selected = $state(''); // '' = all accounts
+	let status = $state<BankStatus | 'all'>('unmatched');
+	let q = $state('');
+	let pageNo = $state(1);
+	const SIZE_KEY = 'bank_page_size';
+	let size = $state([10, 25, 50].includes(Number(localStorage.getItem(SIZE_KEY))) ? Number(localStorage.getItem(SIZE_KEY)) : 25);
+	let busy = $state(false);
+
+	// Modals
+	let accountOpen = $state(false);
+	let editing = $state<BankAccount | null>(null);
+	let form = $state({ name: '', bank: '', iban: '', currency: 'AED', exchange_rate: '', opening_balance: '0', opening_date: '' });
+	let formErrors = $state<Record<string, string>>({});
+	let importOpen = $state(false);
+	let importKey = $state(0);
+	let rulesOpen = $state(false);
+	let ruleForm = $state({ contains: '', direction: 'any', action: 'post', account: '', supplier: '', category: 'other', treatment: 'standard', auto: true });
+	let ruleErrors = $state<Record<string, string>>({});
+	let current = $state<BankTx | null>(null);
+	let reconcileOpen = $state(false);
+
+	$effect(() => {
+		const id = cid;
+		untrack(() => {
+			loadOverview();
+			loadTxs();
+			get<AiSettings>(`/api/companies/${id}/ai`).then((s) => (aiEnabled = s.provider !== 'none'), () => {});
+		});
+	});
+
+	async function loadOverview() {
+		try {
+			overview = await get<BankOverview>(`${api}/accounts`);
+			imports = await get<BankImport[]>(`${api}/imports`);
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+
+	async function loadTxs() {
+		const qs = new URLSearchParams();
+		if (selected) qs.set('account_id', selected);
+		if (status !== 'all') qs.set('status', status);
+		try {
+			txs = (await get<{ items: BankTx[] }>(`${api}/transactions?${qs}`)).items;
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+
+	function filter(account: string, s: BankStatus | 'all') {
+		selected = account;
+		status = s;
+		pageNo = 1;
+		loadTxs();
+	}
+
+	const accountsById = $derived(new Map((overview?.accounts ?? []).map((a) => [a.id, a])));
+	const shown = $derived(
+		(txs ?? []).filter((x) => !q.trim() || `${x.description} ${x.counterparty ?? ''} ${x.reference ?? ''} ${x.amount}`.toLowerCase().includes(q.trim().toLowerCase()))
+	);
+	const slice = $derived.by(() => {
+		const { start, end } = paginate(shown.length, pageNo, size);
+		return shown.slice(start, end);
+	});
+	const unmatchedTotal = $derived((overview?.accounts ?? []).reduce((n, a) => n + a.counts.unmatched, 0));
+
+	// --- Accounts -----------------------------------------------------------------------------
+	function editAccount(a: BankAccount | null) {
+		editing = a;
+		form = {
+			name: a?.name ?? '',
+			bank: a?.bank ?? '',
+			iban: a?.iban ?? '',
+			currency: a?.currency ?? 'AED',
+			exchange_rate: a?.exchange_rate ?? '',
+			opening_balance: a?.opening_balance ?? '0',
+			opening_date: a?.opening_date ?? ''
+		};
+		formErrors = {};
+		accountOpen = true;
+	}
+
+	async function saveAccount(e: SubmitEvent) {
+		e.preventDefault();
+		busy = true;
+		const body = { ...form, exchange_rate: form.currency === 'AED' ? undefined : form.exchange_rate };
+		try {
+			if (editing) await put(`${api}/accounts/${editing.id}`, body);
+			else await post(`${api}/accounts`, body);
+			accountOpen = false;
+			toast(t('bank.account_saved'));
+			loadOverview();
+		} catch (err) {
+			formErrors = fieldErrors(err);
+			if (!Object.keys(formErrors).length) toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function deleteAccount() {
+		if (!editing || !(await ask({ title: t('bank.delete_title'), body: t('bank.delete_body'), confirm: t('common.delete'), danger: true }))) return;
+		try {
+			await del(`${api}/accounts/${editing.id}`);
+			accountOpen = false;
+			if (selected === editing.id) selected = '';
+			toast(t('bank.account_deleted'));
+			loadOverview();
+			loadTxs();
+		} catch (err) {
+			toastError(err);
+		}
+	}
+
+	// --- Import -------------------------------------------------------------------------------
+	function openImport() {
+		importKey++;
+		importOpen = true;
+	}
+
+	function imported(r: ImportResult, account: string) {
+		importOpen = false;
+		const auto = r.automation ? r.automation.rules + r.automation.expenses + r.automation.invoices : 0;
+		toast(!r.imported ? t('bank.nothing_new') : auto ? t('bank.imported_auto', { n: r.imported, auto }) : t('bank.imported', { n: r.imported }));
+		filter(account, 'unmatched');
+		loadOverview();
+	}
+
+	async function undoImport(i: BankImport) {
+		if (!(await ask({ title: t('bank.undo_import'), body: i.filename ?? '', confirm: t('bank.undo_import'), danger: true }))) return;
+		try {
+			await del(`${api}/imports/${i.id}`);
+			toast(t('bank.import_undone'));
+			loadOverview();
+			loadTxs();
+		} catch (err) {
+			toastError(err);
+		}
+	}
+
+	// --- Bulk ---------------------------------------------------------------------------------
+	async function acceptClear() {
+		busy = true;
+		try {
+			const r = await post<{ matched: number }>(`${api}/accept-suggestions`, { account_id: selected || undefined });
+			toast(t('bank.accepted', { n: r.matched }));
+			loadOverview();
+			loadTxs();
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function applyRules() {
+		busy = true;
+		try {
+			const r = await post<{ rules: number; expenses: number; invoices: number }>(`${api}/rules/apply`);
+			toast(t('bank.rules_applied', { rules: r.rules ?? 0, expenses: r.expenses ?? 0, invoices: r.invoices ?? 0 }));
+			loadOverview();
+			loadTxs();
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	// --- Rules --------------------------------------------------------------------------------
+	async function openRules() {
+		rulesOpen = true;
+		ruleErrors = {};
+		try {
+			rules = await get<BankRule[]>(`${api}/rules`);
+		} catch (err) {
+			toastError(err);
+		}
+	}
+
+	async function saveRule(e: SubmitEvent) {
+		e.preventDefault();
+		const f = ruleForm;
+		const body =
+			f.action === 'post'
+				? { contains: f.contains, direction: f.direction, account: f.account, auto: f.auto }
+				: { contains: f.contains, direction: f.direction, supplier: f.supplier, category: f.category, treatment: f.treatment, auto: f.auto };
+		try {
+			const r = await post<BankRule>(`${api}/rules`, body);
+			rules = [...rules, r];
+			ruleForm = { ...ruleForm, contains: '', supplier: '' };
+			ruleErrors = {};
+			toast(t('bank.rule_saved'));
+		} catch (err) {
+			ruleErrors = fieldErrors(err);
+			if (!Object.keys(ruleErrors).length) toastError(err);
+		}
+	}
+
+	async function deleteRule(r: BankRule) {
+		try {
+			await del(`${api}/rules/${r.id}`);
+			rules = rules.filter((x) => x.id !== r.id);
+			toast(t('bank.rule_deleted'));
+		} catch (err) {
+			toastError(err);
+		}
+	}
+
+	const ledgerName = (code?: string | null) => {
+		const a = overview?.ledger_accounts.find((x) => x.code === code);
+		return a ? `${a.code} · ${a.name}` : (code ?? '');
+	};
+
+	// --- Reconcile ----------------------------------------------------------------------------
+	function open(x: BankTx) {
+		current = x;
+		reconcileOpen = true;
+	}
+
+	function changed(x: BankTx) {
+		txs = (txs ?? []).map((y) => (y.id === x.id ? x : y));
+		current = x;
+		loadOverview();
+		if (x.status !== 'unmatched') next();
+	}
+
+	/** The next line still to reconcile after the current one (in list order). */
+	function next() {
+		const list = shown;
+		const i = list.findIndex((y) => y.id === current?.id);
+		const after = [...list.slice(i + 1), ...list.slice(0, Math.max(i, 0))].find((y) => y.status === 'unmatched');
+		if (after) current = after;
+		else reconcileOpen = false;
+	}
+
+	const STATUSES: (BankStatus | 'all')[] = ['unmatched', 'matched', 'categorised', 'ignored', 'all'];
+	const statusTone: Record<BankStatus, string> = { unmatched: 'warn', matched: 'ok', categorised: 'info', ignored: '' };
+</script>
+
+<svelte:head><title>{t('bank.title')} · {t('app.name')}</title></svelte:head>
+
+<div class="page">
+	<div class="page-head">
+		<div class="stack tight">
+			<h1>{t('bank.title')}</h1>
+			<p class="muted small">{t('bank.sub')}</p>
+		</div>
+		{#if canWrite()}
+			<div class="row">
+				<button class="btn" onclick={openRules}><Icon name="sliders" size={18} />{t('bank.rules')}</button>
+				<button class="btn" onclick={() => editAccount(null)}><Icon name="plus" size={18} />{t('bank.add_account')}</button>
+				{#if overview?.accounts.length}<button class="btn primary" onclick={openImport}><Icon name="upload" size={18} />{t('bank.import')}</button>{/if}
+			</div>
+		{/if}
+	</div>
+
+	{#if error}
+		<div class="alert danger" role="alert">{error}</div>
+	{:else if !overview}
+		<div class="grid c3">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 140px"></div>{/each}</div>
+	{:else if !overview.accounts.length}
+		<section class="card empty">
+			<h3>{t('bank.no_accounts')}</h3>
+			<p>{t('bank.no_accounts_sub')}</p>
+			{#if canWrite()}<button class="btn primary" style="margin-top: 16px" onclick={() => editAccount(null)}><Icon name="plus" size={18} />{t('bank.add_account')}</button>{/if}
+		</section>
+	{:else}
+		<div class="accounts">
+			{#each overview.accounts as a, i (a.id)}
+				<div class="card acc rise" class:on={selected === a.id} style="--i: {i}">
+					<button type="button" class="pick" aria-pressed={selected === a.id} onclick={() => filter(selected === a.id ? '' : a.id, status)}>
+						<span class="row between">
+							<span class="strong ellipsis">{a.name}</span>
+							<span class="badge {a.counts.unmatched ? 'warn' : 'ok'}">{a.counts.unmatched ? t('bank.to_reconcile', { n: a.counts.unmatched }) : t('bank.all_done')}</span>
+						</span>
+						<span class="small muted ellipsis">{[a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
+						<span class="balance"><Amount value={a.balance} currency={a.currency} /></span>
+						<span class="small muted">
+							{#if a.statement_balance && a.statement_balance !== a.balance}{t('bank.statement_balance', { amount: money(a.statement_balance, a.currency) })} · {/if}
+							{#if a.last_date}{t('bank.last_line', { date: date(a.last_date) })}{/if}
+						</span>
+					</button>
+					{#if canWrite()}<button type="button" class="btn ghost icon sm edit" aria-label={t('bank.edit_account')} onclick={() => editAccount(a)}><Icon name="edit" size={16} /></button>{/if}
+				</div>
+			{/each}
+		</div>
+
+		<div class="toolbar">
+			<div class="tabs" role="tablist">
+				{#each STATUSES as s (s)}
+					<button role="tab" aria-selected={status === s} onclick={() => filter(selected, s)}>
+						{tc('bank.status', s)}{#if s === 'unmatched' && unmatchedTotal} <span class="count">{unmatchedTotal}</span>{/if}
+					</button>
+				{/each}
+			</div>
+			<div class="row grow end">
+				<input class="search" type="search" placeholder={t('bank.search')} aria-label={t('bank.search')} bind:value={q} oninput={() => (pageNo = 1)} />
+				{#if canWrite() && status === 'unmatched'}
+					<button class="btn" disabled={busy} onclick={applyRules}>{t('bank.apply_rules')}</button>
+					<button class="btn primary" disabled={busy || !unmatchedTotal} onclick={acceptClear}><Icon name="check" size={18} />{t('bank.accept_clear')}</button>
+				{/if}
+			</div>
+		</div>
+
+		<section class="card flush" aria-live="polite">
+			{#if !txs}
+				<div class="stack" style="padding: 16px">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 48px"></div>{/each}</div>
+			{:else if !shown.length}
+				<div class="empty"><h3>{t('bank.empty')}</h3><p>{t('bank.empty_sub')}</p></div>
+			{:else}
+				<ul class="list">
+					{#each slice as x (x.id)}
+						{@const a = accountsById.get(x.account_id)}
+						<li>
+							<button type="button" class="list-item line" onclick={() => open(x)}>
+								<span class="when small muted">{date(x.date)}</span>
+								<span class="grow stack tiny">
+									<span class="desc">{x.description || '—'}</span>
+									<span class="small muted ellipsis">
+										{[!selected && a ? a.name : null, x.counterparty, x.reference].filter(Boolean).join(' · ')}
+										{#if x.status === 'matched'}· {x.links.map((l) => l.label).join(', ')}{:else if x.status === 'categorised'}· {ledgerName(x.account)}{/if}
+									</span>
+								</span>
+								<span class="badge {statusTone[x.status]}">{tc('bank.status', x.status)}{#if x.by} · {tc('bank.by', x.by)}{/if}</span>
+								<span class="num amt" class:in={Number(x.amount) > 0}><Amount value={x.amount} currency={a?.currency ?? 'AED'} signed /></span>
+							</button>
+						</li>
+					{/each}
+				</ul>
+				<Pager total={shown.length} bind:page={pageNo} bind:size storageKey={SIZE_KEY} />
+			{/if}
+		</section>
+
+		{#if imports.length && canWrite()}
+			<details class="imports">
+				<summary class="small muted">{t('bank.imports')}</summary>
+				<ul class="list">
+					{#each imports.slice(0, 20) as i (i.id)}
+						<li class="row between imp">
+							<span class="small">{t('bank.import_line', { file: i.filename || tc('bank.format', i.format), n: i.lines, date: date(i.created_at) })} · {accountsById.get(i.account_id)?.name ?? ''}</span>
+							<button class="btn sm ghost danger" disabled={i.reconciled > 0} onclick={() => undoImport(i)}>{t('bank.undo_import')}</button>
+						</li>
+					{/each}
+				</ul>
+			</details>
+		{/if}
+	{/if}
+</div>
+
+<Modal bind:open={accountOpen} title={editing ? t('bank.edit_account') : t('bank.add_account')}>
+	<form class="stack" onsubmit={saveAccount} novalidate>
+		<Field id="ba-name" label={t('bank.account_name')} bind:value={form.name} error={formErrors.name} maxlength={100} />
+		<div class="grid c2">
+			<Field id="ba-bank" label={t('bank.bank_name')} bind:value={form.bank} optional error={formErrors.bank} />
+			<Field id="ba-iban" label={t('bank.iban')} bind:value={form.iban} optional dir="ltr" error={formErrors.iban} />
+			<Field id="ba-currency" label={t('bank.currency')} bind:value={form.currency} options={CURRENCIES.map((c) => ({ value: c, label: c }))} error={formErrors.currency} />
+			{#if form.currency !== 'AED'}
+				<Field id="ba-rate" label={t('bank.rate', { currency: form.currency })} bind:value={form.exchange_rate} inputmode="decimal" dir="ltr" error={formErrors.exchange_rate} />
+			{/if}
+			<Field id="ba-ob" label={t('bank.opening_balance')} bind:value={form.opening_balance} inputmode="decimal" dir="ltr" error={formErrors.opening_balance} />
+			<Field id="ba-od" label={t('bank.opening_date')} type="date" bind:value={form.opening_date} optional error={formErrors.opening_date} />
+		</div>
+		{#if editing}<p class="small muted">{t('bank.ledger_code', { code: editing.ledger_code })}</p>{/if}
+		<div class="row between">
+			{#if editing && isAdmin()}<button type="button" class="btn danger" onclick={deleteAccount}><Icon name="trash" size={18} />{t('common.delete')}</button>{:else}<span></span>{/if}
+			<div class="row">
+				<button type="button" class="btn ghost" onclick={() => (accountOpen = false)}>{t('common.cancel')}</button>
+				<button type="submit" class="btn primary" disabled={busy}>{t('common.save')}</button>
+			</div>
+		</div>
+	</form>
+</Modal>
+
+<Modal bind:open={importOpen} title={t('bank.import')} wide>
+	{#key importKey}
+		{#if overview}
+			<BankImportWizard {cid} accounts={overview.accounts} accountId={selected} onimported={imported} oncancel={() => (importOpen = false)} />
+		{/if}
+	{/key}
+</Modal>
+
+<Modal bind:open={rulesOpen} title={t('bank.rules')} wide>
+	<div class="stack">
+		<p class="small muted">{t('bank.rules_sub')}</p>
+		{#if !rules.length}
+			<p class="muted">{t('bank.no_rules')}</p>
+		{:else}
+			<ul class="list">
+				{#each rules as r (r.id)}
+					<li class="row between rule">
+						<span class="stack tiny">
+							<span>
+								{r.account
+									? t('bank.rule.summary_post', { text: r.contains, account: ledgerName(r.account) })
+									: t('bank.rule.summary_expense', { text: r.contains, supplier: r.supplier ?? '', category: tc('cat', r.category) })}
+							</span>
+							<span class="row">
+								<span class="badge">{tc('bank.dir', r.direction)}</span>
+								{#if r.auto}<span class="badge ok">{t('bank.rule.auto')}</span>{/if}
+							</span>
+						</span>
+						{#if canWrite()}<button class="btn ghost icon sm" aria-label={t('common.delete')} onclick={() => deleteRule(r)}><Icon name="trash" size={16} /></button>{/if}
+					</li>
+				{/each}
+			</ul>
+		{/if}
+		{#if canWrite() && overview}
+			<form class="stack add-rule" onsubmit={saveRule} novalidate>
+				<h3>{t('bank.add_rule')}</h3>
+				<div class="grid c3">
+					<Field id="rl-contains" label={t('bank.rule.contains')} bind:value={ruleForm.contains} error={ruleErrors.contains} />
+					<Field id="rl-dir" label={t('bank.rule.direction')} bind:value={ruleForm.direction} options={['any', 'in', 'out'].map((d) => ({ value: d, label: tc('bank.dir', d) }))} error={ruleErrors.direction} />
+					<Field
+						id="rl-action"
+						label={t('bank.rule.action')}
+						bind:value={ruleForm.action}
+						options={[{ value: 'post', label: t('bank.rule.post') }, { value: 'expense', label: t('bank.rule.expense') }]}
+					/>
+				</div>
+				{#if ruleForm.action === 'post'}
+					<Field
+						id="rl-account"
+						label={t('bank.account')}
+						bind:value={ruleForm.account}
+						options={[{ value: '', label: t('common.select') }, ...overview.ledger_accounts.map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))]}
+						error={ruleErrors.account}
+					/>
+				{:else}
+					<div class="grid c3">
+						<Field id="rl-sup" label={t('bank.rule.supplier')} bind:value={ruleForm.supplier} error={ruleErrors.supplier} />
+						<Field id="rl-cat" label={t('bank.rule.category')} bind:value={ruleForm.category} options={EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) }))} error={ruleErrors.category} />
+						<Field id="rl-treat" label={t('bank.rule.treatment')} bind:value={ruleForm.treatment} options={EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) }))} error={ruleErrors.treatment} />
+					</div>
+				{/if}
+				<div class="row between">
+					<label class="check"><input type="checkbox" bind:checked={ruleForm.auto} /><span>{t('bank.rule.auto')}</span></label>
+					<button type="submit" class="btn primary"><Icon name="plus" size={18} />{t('bank.add_rule')}</button>
+				</div>
+			</form>
+		{/if}
+	</div>
+</Modal>
+
+<Modal bind:open={reconcileOpen} title={t('bank.reconcile')} wide>
+	{#if current && overview}
+		{@const a = accountsById.get(current.account_id)}
+		{#if a}
+			{#key current.id + current.status}
+				<BankReconcile {cid} tx={current} account={a} ledger={overview.ledger_accounts} {aiEnabled} onchange={changed} onnext={next} />
+			{/key}
+		{/if}
+	{/if}
+</Modal>
+
+<style>
+	.accounts {
+		display: grid;
+		gap: var(--s2);
+		grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+		margin-block-end: var(--s3);
+	}
+	.acc {
+		position: relative;
+		padding: 0;
+		transition: transform 0.3s var(--spring), border-color 0.2s var(--ease);
+	}
+	.acc:hover {
+		transform: translateY(-2px);
+	}
+	.acc.on {
+		border-color: var(--accent);
+		box-shadow: 0 0 0 1px var(--accent);
+	}
+	.pick {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		width: 100%;
+		padding: var(--s3);
+		border: 0;
+		border-radius: inherit;
+		background: none;
+		color: inherit;
+		font: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.edit {
+		position: absolute;
+		inset-block-end: 12px;
+		inset-inline-end: 12px;
+	}
+	.balance {
+		font-size: clamp(1.5rem, 1.2rem + 1vw, 2rem);
+		margin-block-start: 6px;
+	}
+	.ellipsis {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.toolbar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--s1) var(--s2);
+		margin-block-end: var(--s2);
+	}
+	.toolbar .tabs {
+		margin: 0;
+	}
+	.count {
+		display: inline-grid;
+		place-items: center;
+		min-width: 20px;
+		height: 20px;
+		padding: 0 6px;
+		margin-inline-start: 4px;
+		border-radius: 999px;
+		background: var(--warn-soft);
+		color: var(--warn);
+		font-size: 0.75rem;
+	}
+	.search {
+		width: min(260px, 100%);
+		min-height: 40px;
+		border-radius: 999px;
+	}
+	.line {
+		width: 100%;
+		background: none;
+		border: 0;
+		font: inherit;
+		color: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.when {
+		width: 96px;
+		flex: none;
+	}
+	.stack.tiny {
+		gap: 2px;
+		min-width: 0;
+	}
+	.desc {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.amt {
+		min-width: 120px;
+		font-weight: 600;
+	}
+	.in {
+		color: var(--ok);
+	}
+	.imports {
+		margin-block-start: var(--s3);
+	}
+	.imports summary {
+		cursor: pointer;
+		margin-block-end: var(--s1);
+	}
+	.imp,
+	.rule {
+		padding: 10px 0;
+		flex-wrap: nowrap;
+	}
+	.add-rule {
+		padding: var(--s2);
+		border-radius: var(--radius);
+		background: var(--surface-2);
+	}
+	@media (max-width: 639px) {
+		.when {
+			display: none;
+		}
+		.line .badge {
+			display: none;
+		}
+		.amt {
+			min-width: 0;
+		}
+		.search {
+			width: 100%;
+		}
+	}
+</style>

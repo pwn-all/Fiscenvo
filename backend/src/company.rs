@@ -1,0 +1,783 @@
+//! Companies: profile, logo, e-invoicing settings and the per-request company key context.
+
+use std::collections::HashMap;
+
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use base64::Engine;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::auth::Auth;
+use crate::crypto::{self, Secret32};
+use crate::error::{AppError, AppResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, audit};
+
+// ---------------------------------------------------------------------------
+// Key labels (AAD) and encrypted documents
+// ---------------------------------------------------------------------------
+
+pub fn member_aad(company: Uuid, user: Uuid, version: i32) -> Vec<u8> {
+    format!("dek:{company}:{user}:{version}").into_bytes()
+}
+
+pub fn recovery_aad(company: Uuid, version: i32) -> Vec<u8> {
+    format!("dek:{company}:recovery:{version}").into_bytes()
+}
+
+/// Every encrypted record is bound to `table:id`, so ciphertexts cannot be swapped between rows.
+pub fn seal_doc<T: Serialize>(dek: &[u8; 32], table: &str, id: Uuid, value: &T) -> Vec<u8> {
+    let json = zeroize::Zeroizing::new(serde_json::to_vec(value).expect("documents serialise"));
+    crypto::encrypt(dek, format!("{table}:{id}").as_bytes(), &json)
+}
+
+pub fn open_doc<T: DeserializeOwned>(dek: &[u8; 32], table: &str, id: Uuid, data: &[u8]) -> AppResult<T> {
+    let plain = crypto::decrypt(dek, format!("{table}:{id}").as_bytes(), data)
+        .map_err(|_| AppError::internal(format!("cannot decrypt {table}:{id} (wrong key or tampered data)")))?;
+    serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("{table}:{id} has an invalid document: {e}")))
+}
+
+// ---------------------------------------------------------------------------
+// Roles and the company context extractor
+// ---------------------------------------------------------------------------
+
+/// Ordered by privilege: `Viewer < Accountant < Admin < Owner`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Accountant,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    pub fn parse(s: &str) -> Option<Self> {
+        serde_json::from_value(json!(s)).ok()
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Accountant => "accountant",
+            Role::Admin => "admin",
+            Role::Owner => "owner",
+        }
+    }
+}
+
+/// A member's view of one company, with the company key unwrapped for this request.
+#[derive(Clone)]
+pub struct CompanyCtx {
+    pub id: Uuid,
+    pub role: Role,
+    pub key_version: i32,
+    pub dek: Secret32,
+    pub auth: Auth,
+}
+
+impl FromRequestParts<AppState> for CompanyCtx {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        let auth = Auth::from_request_parts(parts, st).await?;
+        let Path(params) =
+            Path::<HashMap<String, String>>::from_request_parts(parts, st).await.map_err(|_| AppError::not_found())?;
+        let id: Uuid = params.get("cid").and_then(|s| s.parse().ok()).ok_or_else(AppError::not_found)?;
+        Self::load(st, auth, id).await
+    }
+}
+
+impl CompanyCtx {
+    /// Unwraps the company key for a member. An API token only ever reaches its own company.
+    pub async fn load(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Self> {
+        if auth.token.as_ref().is_some_and(|t| t.company != id) {
+            return Err(AppError::not_found());
+        }
+        let row = sqlx::query(
+            "SELECT m.role, m.wrapped_dek, c.key_version FROM memberships m JOIN companies c ON c.id = m.company_id \
+             WHERE m.company_id = $1 AND m.user_id = $2",
+        )
+        .bind(id)
+        .bind(auth.user_id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?; // non-members cannot even learn that the company exists
+        let key_version: i32 = row.get("key_version");
+        let wrapped: Option<Vec<u8>> = row.get("wrapped_dek");
+        let wrapped = wrapped.ok_or_else(|| {
+            AppError::new(StatusCode::FORBIDDEN, "no_key_access", "Ask an owner or admin to restore your access")
+        })?;
+        let dek = crypto::open_sealed_key(&auth.secret, &member_aad(id, auth.user_id, key_version), &wrapped)?;
+        let role = Role::parse(row.get("role")).ok_or_else(|| AppError::internal("unknown role"))?;
+        Ok(Self { id, role, key_version, dek, auth })
+    }
+
+    pub fn require(&self, min: Role) -> AppResult<()> {
+        if self.role >= min { Ok(()) } else { Err(AppError::forbidden()) }
+    }
+
+    /// Starts a write transaction pinned to the key version this request unwrapped.
+    /// Key rotation locks the same row `FOR UPDATE`, so writes never interleave with a rotation.
+    pub async fn begin(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
+        let mut tx = db.begin().await?;
+        let version: i32 = sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1 FOR KEY SHARE")
+            .bind(self.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if version != self.key_version {
+            return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
+        }
+        Ok(tx)
+    }
+
+    pub async fn audit(&self, db: &PgPool, action: &str, mut details: serde_json::Value) {
+        // Actions taken through an API token or AI connector name it in the audit trail.
+        if let (Some(t), Some(d)) = (&self.auth.token, details.as_object_mut()) {
+            d.insert("via_token".into(), serde_json::Value::String(t.name.clone()));
+        }
+        audit(db, Some(self.id), Some(self.auth.user_id), action, details, &self.auth.ip).await;
+    }
+
+    pub async fn profile(&self, db: &PgPool) -> AppResult<CompanyProfile> {
+        let data: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM companies WHERE id = $1").bind(self.id).fetch_one(db).await?;
+        open_doc(&self.dek, "companies", self.id, &data)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profile model and validation
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Address {
+    pub street: String,
+    pub building: Option<String>,
+    pub additional: Option<String>,
+    pub city: String,
+    pub emirate: Option<String>,
+    /// State or province outside the UAE (PINT AE requires a country subdivision for every address).
+    pub region: Option<String>,
+    pub po_box: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: String,
+}
+
+impl Address {
+    pub fn normalize(&mut self) {
+        if self.country.is_empty() {
+            self.country = "AE".into();
+        }
+        self.country = self.country.to_ascii_uppercase();
+        self.emirate = self.emirate.take().map(|e| e.to_ascii_uppercase());
+    }
+
+    pub fn validate(&self, e: &mut Errors, p: &str) {
+        e.text(&format!("{p}street"), &self.street, 1, 200);
+        e.opt_text(&format!("{p}building"), &self.building, 100);
+        e.opt_text(&format!("{p}additional"), &self.additional, 200);
+        e.text(&format!("{p}city"), &self.city, 1, 100);
+        e.opt_text(&format!("{p}po_box"), &self.po_box, 20);
+        e.opt_text(&format!("{p}postal_code"), &self.postal_code, 20);
+        if !v::is_country(&self.country) {
+            e.add(format!("{p}country"), "invalid");
+        }
+        match (&self.emirate, self.country == "AE") {
+            (None, true) => e.add(format!("{p}emirate"), "required"),
+            (Some(em), true) if !v::EMIRATES.contains(&em.as_str()) => e.add(format!("{p}emirate"), "invalid"),
+            _ => {}
+        }
+        if self.country != "AE" && self.region.is_none() {
+            e.add(format!("{p}region"), "required");
+        }
+        e.opt_text(&format!("{p}region"), &self.region, 100);
+    }
+
+    /// PINT AE country subdivision: emirate code in the UAE, free-text region elsewhere.
+    pub fn subdivision(&self) -> Option<&str> {
+        if self.country == "AE" { self.emirate.as_deref() } else { self.region.as_deref() }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Bank {
+    pub bank_name: Option<String>,
+    pub account_name: Option<String>,
+    pub iban: Option<String>,
+    pub swift: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct CompanyProfile {
+    pub legal_name: String,
+    pub legal_name_ar: Option<String>,
+    pub trade_name: Option<String>,
+    pub legal_form: String,
+    pub legal_id_type: String,
+    pub legal_id: String,
+    pub legal_id_authority: Option<String>,
+    pub passport_country: Option<String>,
+    pub licence_expiry: Option<String>,
+    pub vat_registered: bool,
+    pub trn: Option<String>,
+    pub tin: Option<String>,
+    pub ct_trn: Option<String>,
+    pub lei: Option<String>,
+    pub duns: Option<String>,
+    pub address: Address,
+    pub phone: Option<String>,
+    pub email: Option<String>,
+    pub website: Option<String>,
+    pub invoice_prefix: String,
+    pub credit_note_prefix: String,
+    pub payment_terms_days: u32,
+    pub bank: Option<Bank>,
+    pub invoice_footer: Option<String>,
+    pub brand_color: Option<String>,
+}
+
+impl Default for CompanyProfile {
+    fn default() -> Self {
+        Self {
+            legal_name: String::new(),
+            legal_name_ar: None,
+            trade_name: None,
+            legal_form: String::new(),
+            legal_id_type: "TL".into(),
+            legal_id: String::new(),
+            legal_id_authority: None,
+            passport_country: None,
+            licence_expiry: None,
+            vat_registered: false,
+            trn: None,
+            tin: None,
+            ct_trn: None,
+            lei: None,
+            duns: None,
+            address: Address::default(),
+            phone: None,
+            email: None,
+            website: None,
+            invoice_prefix: "INV-".into(),
+            credit_note_prefix: "CN-".into(),
+            payment_terms_days: 30,
+            bank: None,
+            invoice_footer: None,
+            brand_color: None,
+        }
+    }
+}
+
+const LEGAL_FORMS: [&str; 10] = [
+    "llc",
+    "sole_establishment",
+    "civil_company",
+    "free_zone_company",
+    "free_zone_establishment",
+    "branch",
+    "pjsc",
+    "private_jsc",
+    "partnership",
+    "other",
+];
+
+/// Normalises an optional identifier: removes separators, upper-cases, drops empty values.
+fn compact(s: &mut Option<String>) {
+    *s = s.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
+}
+
+/// Shared rules for a party's legal registration (PINT AE BTAE-15/16, BTAE-11/12, BTAE-18/19).
+pub fn validate_legal_id(
+    e: &mut Errors,
+    p: &str,
+    id_type: &str,
+    authority: &Option<String>,
+    passport_country: &Option<String>,
+) {
+    if !v::LEGAL_ID_TYPES.contains(&id_type) {
+        e.add(format!("{p}legal_id_type"), "invalid");
+    }
+    if id_type == "TL" && authority.is_none() {
+        e.add(format!("{p}legal_id_authority"), "required");
+    }
+    e.opt_text(&format!("{p}legal_id_authority"), authority, 100);
+    if id_type == "PAS" && !passport_country.as_deref().is_some_and(v::is_country) {
+        e.add(format!("{p}passport_country"), "invalid");
+    }
+}
+
+impl CompanyProfile {
+    pub fn display_name(&self) -> &str {
+        self.trade_name.as_deref().unwrap_or(&self.legal_name)
+    }
+
+    pub fn normalize(&mut self) {
+        for id in [&mut self.trn, &mut self.tin, &mut self.ct_trn, &mut self.lei, &mut self.duns] {
+            compact(id);
+        }
+        if self.tin.is_none() {
+            self.tin = self.trn.as_ref().filter(|t| t.len() >= 10).map(|t| t[..10].to_string());
+        }
+        self.legal_id_type = self.legal_id_type.to_ascii_uppercase();
+        self.passport_country = self.passport_country.take().map(|c| c.to_ascii_uppercase());
+        self.email = self.email.take().map(|e| e.to_lowercase());
+        self.phone = self.phone.take().map(|p| p.replace([' ', '-', '(', ')'], ""));
+        if let Some(bank) = &mut self.bank {
+            compact(&mut bank.iban);
+            compact(&mut bank.swift);
+        }
+        self.address.normalize();
+    }
+
+    pub fn validate(&self, e: &mut Errors, p: &str) {
+        e.text(&format!("{p}legal_name"), &self.legal_name, 2, 200);
+        e.opt_text(&format!("{p}legal_name_ar"), &self.legal_name_ar, 200);
+        e.opt_text(&format!("{p}trade_name"), &self.trade_name, 200);
+        if !LEGAL_FORMS.contains(&self.legal_form.as_str()) {
+            e.add(format!("{p}legal_form"), if self.legal_form.is_empty() { "required" } else { "invalid" });
+        }
+        e.text(&format!("{p}legal_id"), &self.legal_id, 1, 50);
+        validate_legal_id(e, p, &self.legal_id_type, &self.legal_id_authority, &self.passport_country);
+        if let Some(d) = &self.licence_expiry {
+            if v::parse_date(d).is_none() {
+                e.add(format!("{p}licence_expiry"), "invalid_date");
+            }
+        }
+        if self.vat_registered && self.trn.is_none() {
+            e.add(format!("{p}trn"), "required");
+        }
+        e.opt(&format!("{p}trn"), &self.trn, v::is_trn, "invalid_trn");
+        e.opt(&format!("{p}tin"), &self.tin, v::is_tin, "invalid_tin");
+        e.opt(
+            &format!("{p}ct_trn"),
+            &self.ct_trn,
+            |s| s.len() == 15 && s.bytes().all(|b| b.is_ascii_digit()),
+            "invalid",
+        );
+        e.opt(&format!("{p}lei"), &self.lei, v::is_lei, "invalid_lei");
+        e.opt(&format!("{p}duns"), &self.duns, v::is_duns, "invalid_duns");
+        self.address.validate(e, &format!("{p}address."));
+        e.opt(&format!("{p}phone"), &self.phone, v::is_phone, "invalid_phone");
+        e.opt(&format!("{p}email"), &self.email, v::is_email, "invalid_email");
+        e.opt(&format!("{p}website"), &self.website, v::is_https_url, "invalid_url");
+        let prefix_ok = |s: &str| s.len() <= 10 && s.chars().all(|c| c.is_ascii_alphanumeric() || "-/_".contains(c));
+        if !prefix_ok(&self.invoice_prefix) {
+            e.add(format!("{p}invoice_prefix"), "invalid");
+        }
+        if !prefix_ok(&self.credit_note_prefix) {
+            e.add(format!("{p}credit_note_prefix"), "invalid");
+        }
+        if self.payment_terms_days > 365 {
+            e.add(format!("{p}payment_terms_days"), "out_of_range");
+        }
+        if let Some(bank) = &self.bank {
+            e.opt_text(&format!("{p}bank.bank_name"), &bank.bank_name, 100);
+            e.opt_text(&format!("{p}bank.account_name"), &bank.account_name, 100);
+            e.opt(&format!("{p}bank.iban"), &bank.iban, v::is_iban, "invalid_iban");
+            let swift_ok = |s: &str| (s.len() == 8 || s.len() == 11) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+            e.opt(&format!("{p}bank.swift"), &bank.swift, swift_ok, "invalid");
+        }
+        e.opt_text(&format!("{p}invoice_footer"), &self.invoice_footer, 1000);
+        e.opt(&format!("{p}brand_color"), &self.brand_color, v::is_hex_color, "invalid");
+    }
+}
+
+#[derive(Serialize)]
+pub struct CompanyOut {
+    id: Uuid,
+    role: Role,
+    key_version: i32,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    profile: CompanyProfile,
+}
+
+// ---------------------------------------------------------------------------
+// Logo handling
+// ---------------------------------------------------------------------------
+
+const LOGO_MAX: usize = 512 * 1024;
+
+/// Sniffs the real image type from magic bytes; SVG and anything else is rejected.
+fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn parse_logo(data_url: &str, e: &mut Errors) -> Option<Vec<u8>> {
+    let b64 = data_url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .filter(|(mime, _)| ["image/png", "image/jpeg", "image/webp"].contains(mime))
+        .map(|(_, data)| data);
+    let bytes = b64.and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok());
+    match bytes {
+        Some(b) if b.len() > LOGO_MAX => e.add("logo", "image_too_large"),
+        Some(b) if image_type(&b).is_some() => return Some(b),
+        _ => e.add("logo", "invalid_image"),
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// E-invoicing provider settings (stored encrypted; the API key is write-only)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct AspSettings {
+    pub provider: String,
+    pub endpoint_url: Option<String>,
+    pub api_key: Option<String>,
+}
+
+impl Default for AspSettings {
+    fn default() -> Self {
+        Self { provider: "none".into(), endpoint_url: None, api_key: None }
+    }
+}
+
+pub async fn load_asp(st: &AppState, ctx: &CompanyCtx) -> AppResult<AspSettings> {
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT asp_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    enc.map(|d| open_doc(&ctx.dek, "companies-asp", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+}
+
+fn asp_out(s: &AspSettings) -> serde_json::Value {
+    json!({ "provider": s.provider, "endpoint_url": s.endpoint_url, "has_api_key": s.api_key.is_some() })
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies", post(create))
+        .route("/api/companies/{cid}", get(get_company).put(update))
+        .route("/api/companies/{cid}/logo", get(get_logo).put(put_logo))
+        .route("/api/companies/{cid}/einvoicing", get(get_asp).put(put_asp))
+        .route("/api/lookup/lei/{lei}", get(lookup_lei))
+}
+
+/// Companies visible in the switcher. Names are encrypted, so each one is decrypted with its key.
+pub async fn list_for_user(st: &AppState, auth: &Auth) -> AppResult<Vec<serde_json::Value>> {
+    let rows = sqlx::query(
+        "SELECT c.id, c.key_version, c.data, c.logo_enc IS NOT NULL AS has_logo, m.role, m.wrapped_dek \
+         FROM memberships m JOIN companies c ON c.id = m.company_id WHERE m.user_id = $1 ORDER BY c.created_at",
+    )
+    .bind(auth.user_id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id: Uuid = r.get("id");
+        let wrapped: Option<Vec<u8>> = r.get("wrapped_dek");
+        let name = match &wrapped {
+            Some(w) => {
+                let dek =
+                    crypto::open_sealed_key(&auth.secret, &member_aad(id, auth.user_id, r.get("key_version")), w)?;
+                open_doc::<CompanyProfile>(&dek, "companies", id, r.get::<Vec<u8>, _>("data").as_slice())?
+                    .display_name()
+                    .to_string()
+            }
+            None => String::new(),
+        };
+        out.push(json!({
+            "id": id, "name": name, "role": r.get::<String, _>("role"),
+            "has_logo": r.get::<bool, _>("has_logo"), "has_key": wrapped.is_some(),
+        }));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CreateIn {
+    profile: CompanyProfile,
+    logo: Option<String>,
+}
+
+/// Creates a company and generates its keys: a random company key (DEK) sealed to the owner,
+/// and a recovery key pair whose secret is shown once and never stored.
+async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<CreateIn>) -> AppResult<Response> {
+    st.guard.hit(&format!("company-create:{}", auth.user_id), 10, 3600)?;
+    crate::passkeys::require_verified_email(&st, auth.user_id).await?;
+    req.profile.normalize();
+    let mut e = Errors::default();
+    req.profile.validate(&mut e, "profile.");
+    let logo = req.logo.as_deref().and_then(|l| parse_logo(l, &mut e));
+    e.finish()?;
+
+    let id = Uuid::now_v7();
+    let dek = crypto::random_key();
+    let recovery_raw = crypto::random_key();
+    let recovery_public = crypto::public_key(&crypto::recovery_secret(&recovery_raw));
+    let mut tx = st.db.begin().await?;
+    let created_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO companies (id, recovery_public_key, recovery_wrapped_dek, data, logo_enc) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING created_at",
+    )
+    .bind(id)
+    .bind(recovery_public.as_slice())
+    .bind(crypto::seal(&recovery_public, &recovery_aad(id, 1), dek.as_ref())?)
+    .bind(seal_doc(&dek, "companies", id, &req.profile))
+    .bind(logo.map(|l| crypto::encrypt(&dek, format!("companies-logo:{id}").as_bytes(), &l)))
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO memberships (company_id, user_id, role, wrapped_dek) VALUES ($1, $2, 'owner', $3)")
+        .bind(id)
+        .bind(auth.user_id)
+        .bind(crypto::seal(&auth.public_key, &member_aad(id, auth.user_id, 1), dek.as_ref())?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    audit(&st.db, Some(id), Some(auth.user_id), "company.created", json!({}), &auth.ip).await;
+
+    let company = CompanyOut { id, role: Role::Owner, key_version: 1, created_at, profile: req.profile };
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "company": company, "recovery_key": crypto::format_recovery_key(&recovery_raw) })),
+    )
+        .into_response())
+}
+
+async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<CompanyOut>> {
+    let row =
+        sqlx::query("SELECT data, created_at FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    Ok(Json(CompanyOut {
+        id: ctx.id,
+        role: ctx.role,
+        key_version: ctx.key_version,
+        created_at: row.get("created_at"),
+        profile: open_doc(&ctx.dek, "companies", ctx.id, row.get::<Vec<u8>, _>("data").as_slice())?,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UpdateIn {
+    profile: CompanyProfile,
+}
+
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut req): Input<UpdateIn>,
+) -> AppResult<Json<CompanyOut>> {
+    ctx.require(Role::Admin)?;
+    req.profile.normalize();
+    let mut e = Errors::default();
+    req.profile.validate(&mut e, "profile.");
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let created_at: OffsetDateTime =
+        sqlx::query_scalar("UPDATE companies SET data = $2 WHERE id = $1 RETURNING created_at")
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "companies", ctx.id, &req.profile))
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "company.updated", json!({})).await;
+    Ok(Json(CompanyOut { id: ctx.id, role: ctx.role, key_version: ctx.key_version, created_at, profile: req.profile }))
+}
+
+async fn get_logo(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Response> {
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT logo_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    let enc = enc.ok_or_else(AppError::not_found)?;
+    let bytes = crypto::decrypt(&ctx.dek, format!("companies-logo:{}", ctx.id).as_bytes(), &enc)?.to_vec();
+    let mime = image_type(&bytes).ok_or_else(|| AppError::internal("stored logo has unknown type"))?;
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, no-store")], bytes).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LogoIn {
+    logo: Option<String>,
+}
+
+async fn put_logo(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<LogoIn>) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    let logo = req.logo.as_deref().and_then(|l| parse_logo(l, &mut e));
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE companies SET logo_enc = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(logo.map(|l| crypto::encrypt(&ctx.dek, format!("companies-logo:{}", ctx.id).as_bytes(), &l)))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "company.logo_updated", json!({})).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_asp(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(asp_out(&load_asp(&st, &ctx).await?)))
+}
+
+async fn put_asp(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<AspSettings>,
+) -> AppResult<Json<serde_json::Value>> {
+    ctx.require(Role::Admin)?;
+    let mut current = load_asp(&st, &ctx).await?;
+    let mut e = Errors::default();
+    if !["none", "sandbox", "http"].contains(&req.provider.as_str()) {
+        e.add("provider", "invalid");
+    }
+    if req.provider == "http" {
+        match &req.endpoint_url {
+            None => e.add("endpoint_url", "required"),
+            Some(u) if !(v::is_https_url(u) || (st.cfg.allow_insecure_asp && u.starts_with("http://"))) => {
+                e.add("endpoint_url", "invalid_url")
+            }
+            _ => {}
+        }
+    }
+    e.opt_text("api_key", &req.api_key, 4096);
+    e.finish()?;
+    current.provider = req.provider;
+    current.endpoint_url = req.endpoint_url;
+    if req.api_key.is_some() {
+        current.api_key = req.api_key;
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE companies SET asp_enc = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "companies-asp", ctx.id, &current))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "einvoicing.settings_updated", json!({ "provider": current.provider })).await;
+    Ok(Json(asp_out(&current)))
+}
+
+/// Looks up an LEI in the public GLEIF register so the wizard can confirm the legal name.
+async fn lookup_lei(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path(lei): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    st.guard.hit(&format!("lei:{}", auth.user_id), 30, 60)?;
+    let lei = v::compact_upper(&lei);
+    if !v::is_lei(&lei) {
+        return Err(AppError::field("lei", "invalid_lei"));
+    }
+    let res = st
+        .http
+        .get(format!("https://api.gleif.org/api/v1/lei-records/{lei}"))
+        .header("Accept", "application/vnd.api+json")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::new(StatusCode::FAILED_DEPENDENCY, "lookup_failed", format!("GLEIF unreachable: {e}"))
+        })?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(AppError::not_found());
+    }
+    let body: serde_json::Value = res
+        .error_for_status()
+        .map_err(|e| AppError::new(StatusCode::FAILED_DEPENDENCY, "lookup_failed", e.to_string()))?
+        .json()
+        .await
+        .map_err(|e| AppError::new(StatusCode::FAILED_DEPENDENCY, "lookup_failed", e.to_string()))?;
+    let a = &body["data"]["attributes"];
+    Ok(Json(json!({
+        "lei": lei,
+        "legal_name": a["entity"]["legalName"]["name"],
+        "status": a["entity"]["status"],
+        "country": a["entity"]["legalAddress"]["country"],
+        "registration_status": a["registration"]["status"],
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_profile() -> CompanyProfile {
+        CompanyProfile {
+            legal_name: "Falcon Trading LLC".into(),
+            legal_form: "llc".into(),
+            legal_id: "1234567".into(),
+            legal_id_authority: Some("Dubai DET".into()),
+            vat_registered: true,
+            trn: Some("100 1234 5670 0003".into()),
+            lei: Some("5493001kjtiigc8y1r12".into()),
+            address: Address {
+                street: "Sheikh Zayed Rd".into(),
+                city: "Dubai".into(),
+                emirate: Some("dxb".into()),
+                ..Default::default()
+            },
+            bank: Some(Bank { iban: Some("AE07 0331 2345 6789 0123 456".into()), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn profile_normalises_and_validates() {
+        let mut p = valid_profile();
+        p.normalize();
+        assert_eq!(p.trn.as_deref(), Some("100123456700003"));
+        assert_eq!(p.tin.as_deref(), Some("1001234567"));
+        assert_eq!(p.address.emirate.as_deref(), Some("DXB"));
+        let mut e = Errors::default();
+        p.validate(&mut e, "profile.");
+        assert!(e.0.is_empty(), "{:?}", e.0);
+    }
+
+    #[test]
+    fn profile_reports_every_problem() {
+        let mut p = valid_profile();
+        p.trn = None;
+        p.legal_id_authority = None;
+        p.address.emirate = None;
+        p.lei = Some("5493001KJTIIGC8Y1R13".into());
+        p.normalize();
+        let mut e = Errors::default();
+        p.validate(&mut e, "profile.");
+        let fields: Vec<_> = e.0.iter().map(|(f, c)| format!("{f}={c}")).collect();
+        for want in [
+            "profile.trn=required",
+            "profile.legal_id_authority=required",
+            "profile.address.emirate=required",
+            "profile.lei=invalid_lei",
+        ] {
+            assert!(fields.contains(&want.to_string()), "missing {want} in {fields:?}");
+        }
+    }
+
+    #[test]
+    fn logo_sniffing() {
+        let mut e = Errors::default();
+        let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nrest");
+        assert!(parse_logo(&format!("data:image/png;base64,{png}"), &mut e).is_some());
+        let svg = base64::engine::general_purpose::STANDARD.encode(b"<svg onload=alert(1)>");
+        assert!(parse_logo(&format!("data:image/png;base64,{svg}"), &mut e).is_none());
+        assert!(parse_logo(&format!("data:image/svg+xml;base64,{svg}"), &mut e).is_none());
+        assert_eq!(e.0.len(), 2);
+    }
+}

@@ -1,0 +1,106 @@
+// Types of the bank API (/api/companies/:cid/bank/…).
+export type BankAccount = {
+	id: string;
+	name: string;
+	bank?: string | null;
+	iban?: string | null;
+	currency: string;
+	ledger_code: string;
+	opening_balance: string;
+	opening_date?: string | null;
+	exchange_rate?: string | null;
+	balance: string;
+	statement_balance: string | null;
+	last_date: string | null;
+	counts: { unmatched: number; total: number };
+	has_mapping: boolean;
+};
+export type LedgerAccount = { code: string; name: string };
+export type BankOverview = { accounts: BankAccount[]; ledger_accounts: LedgerAccount[] };
+
+export type BankStatus = 'unmatched' | 'matched' | 'categorised' | 'ignored';
+export type BankLink = { kind: 'invoice' | 'expense'; id: string; payment_id?: string | null; amount: string; label: string };
+export type BankTx = {
+	id: string;
+	account_id: string;
+	import_id: string | null;
+	date: string;
+	amount: string;
+	description: string;
+	reference?: string | null;
+	counterparty?: string | null;
+	balance?: string | null;
+	status: BankStatus;
+	links: BankLink[];
+	account?: string | null;
+	by?: 'auto' | 'rule' | null;
+	note?: string | null;
+};
+export type BankSuggestion = {
+	kind: 'invoice' | 'expense';
+	id: string;
+	label: string;
+	detail: string;
+	amount: string;
+	score: number;
+	confidence: 'high' | 'medium' | 'low';
+	reasons: string[];
+};
+
+export type CsvMapping = {
+	header_row: number;
+	date?: number | null;
+	description: number[];
+	amount?: number | null;
+	debit?: number | null;
+	credit?: number | null;
+	balance?: number | null;
+	reference?: number | null;
+	counterparty?: number | null;
+	date_format: string;
+	decimal_comma: boolean;
+};
+export type PreviewLine = {
+	date: string;
+	amount: string;
+	description: string;
+	reference?: string | null;
+	counterparty?: string | null;
+	balance?: string | null;
+	duplicate: boolean;
+};
+export type BankPreview = {
+	format: 'csv' | 'mt940' | 'camt053';
+	mapping: CsvMapping | null;
+	headers: string[];
+	sample: string[][];
+	errors: { row: number; problem: string }[];
+	warnings: string[];
+	lines: PreviewLine[];
+	new: number;
+	duplicates: number;
+};
+export type ImportResult = {
+	import_id: string | null;
+	imported: number;
+	duplicates: number;
+	automation?: { rules: number; expenses: number; invoices: number };
+};
+export type BankImport = { id: string; account_id: string; filename?: string | null; format: string; lines: number; created_at: string; reconciled: number };
+export type BankRule = {
+	id: string;
+	contains: string;
+	direction: 'in' | 'out' | 'any';
+	account?: string | null;
+	supplier?: string | null;
+	category?: string | null;
+	treatment?: string | null;
+	auto: boolean;
+};
+export type AiBankSuggestion = {
+	kind: string;
+	account: string | null;
+	confidence: string;
+	notes?: string | null;
+	expense?: Record<string, string>;
+};

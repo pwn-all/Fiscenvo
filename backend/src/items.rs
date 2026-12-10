@@ -1,0 +1,1170 @@
+//! Product and service catalogue (with AI-assisted entry) and inventory: stock movements, weighted
+//! average cost and cost-of-sales postings. Item details and movements are encrypted; only ids,
+//! the item link of a movement and timestamps are plaintext.
+//!
+//! Stock is valued in AED with a weighted moving average. Sales are not stored as movements: they
+//! are derived from issued invoices and credit notes whose lines carry an `item_id`, so stock always
+//! agrees with the documents.
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::ai::{self, Part, nullable};
+use crate::calc::{self, round2};
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::ledger::{PostLine, Posting, acct};
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, expenses, invoices, rfc3339};
+
+pub const ITEM_TYPES: [&str; 3] = ["G", "S", "B"];
+/// UN/ECE Rec 20 units offered by the invoice editor.
+pub const UNIT_CODES: [&str; 9] = ["H87", "C62", "HUR", "DAY", "MON", "KGM", "MTR", "LTR", "E48"];
+pub const MOVEMENT_KINDS: [&str; 3] = ["opening", "receipt", "adjustment"];
+
+// ---------------------------------------------------------------------------
+// Catalogue
+// ---------------------------------------------------------------------------
+
+/// Fields a user edits (encrypted in `items.data`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct ItemData {
+    pub name: String,
+    /// Text for the invoice line; the name is used when empty.
+    pub description: Option<String>,
+    pub sku: Option<String>,
+    /// G goods, S services, B both (as on invoice lines).
+    pub item_type: String,
+    pub unit_code: String,
+    /// Selling price per unit, excluding VAT.
+    pub price: Decimal,
+    pub currency: String,
+    /// VAT category of invoice lines (S, Z, E, O, AE).
+    pub tax_category: String,
+    pub hs_code: Option<String>,
+    /// Purchase cost per unit in AED: the default for receipts and the average before any receipt.
+    pub cost: Option<Decimal>,
+    pub track_stock: bool,
+    pub reorder_level: Option<Decimal>,
+    pub archived: bool,
+}
+
+impl Default for ItemData {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: None,
+            sku: None,
+            item_type: "S".into(),
+            unit_code: "C62".into(),
+            price: Decimal::ZERO,
+            currency: "AED".into(),
+            tax_category: "S".into(),
+            hs_code: None,
+            cost: None,
+            track_stock: false,
+            reorder_level: None,
+            archived: false,
+        }
+    }
+}
+
+const MAX: i64 = 1_000_000_000;
+
+impl ItemData {
+    pub fn normalize(&mut self) {
+        self.item_type = self.item_type.to_ascii_uppercase();
+        self.unit_code = self.unit_code.to_ascii_uppercase();
+        self.currency = self.currency.to_ascii_uppercase();
+        self.tax_category = self.tax_category.to_ascii_uppercase();
+        // People type HS codes with dots or spaces (8471.30.00).
+        self.hs_code = self
+            .hs_code
+            .take()
+            .map(|h| h.chars().filter(char::is_ascii_alphanumeric).collect())
+            .filter(|h: &String| !h.is_empty());
+    }
+
+    /// Field errors, so suggestions can carry them without failing the whole request.
+    pub fn errors(&self) -> Vec<(String, &'static str)> {
+        let mut e = Errors::default();
+        e.text("name", &self.name, 1, 200);
+        e.opt_text("description", &self.description, 1000);
+        e.opt_text("sku", &self.sku, 64);
+        if !ITEM_TYPES.contains(&self.item_type.as_str()) {
+            e.add("item_type", "invalid");
+        }
+        if !(1..=3).contains(&self.unit_code.len()) || !self.unit_code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            e.add("unit_code", "invalid");
+        }
+        e.decimal("price", self.price, Decimal::ZERO, Decimal::from(MAX), 4);
+        if !v::is_currency(&self.currency) {
+            e.add("currency", "invalid");
+        }
+        if !calc::CATEGORIES.contains(&self.tax_category.as_str()) {
+            e.add("tax_category", "invalid");
+        }
+        e.opt(
+            "hs_code",
+            &self.hs_code,
+            |h| (4..=12).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_digit()),
+            "invalid",
+        );
+        if let Some(c) = self.cost {
+            e.decimal("cost", c, Decimal::ZERO, Decimal::from(MAX), 4);
+        }
+        if let Some(r) = self.reorder_level {
+            e.decimal("reorder_level", r, Decimal::ZERO, Decimal::from(MAX), 4);
+        }
+        if self.track_stock && self.item_type == "S" {
+            e.add("track_stock", "invalid"); // services carry no stock
+        }
+        e.0
+    }
+
+    pub fn validate(&self) -> AppResult<()> {
+        let e = self.errors();
+        if e.is_empty() { Ok(()) } else { Err(AppError::Validation(e)) }
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Item {
+    pub id: Uuid,
+    #[serde(flatten)]
+    pub data: ItemData,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn item_from_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Item> {
+    let id: Uuid = r.get("id");
+    Ok(Item {
+        id,
+        data: open_doc(&ctx.dek, "items", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: rfc3339(r.get("created_at")),
+        updated_at: rfc3339(r.get("updated_at")),
+    })
+}
+
+/// Every item of the company (archived ones included), sorted by name.
+pub async fn load_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Item>> {
+    let rows = sqlx::query("SELECT id, data, created_at, updated_at FROM items WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    let mut out = rows.iter().map(|r| item_from_row(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    out.sort_by_key(|i| i.data.name.to_lowercase());
+    Ok(out)
+}
+
+pub async fn load_item(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Item> {
+    let r = sqlx::query("SELECT id, data, created_at, updated_at FROM items WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    item_from_row(ctx, &r)
+}
+
+/// Validates and stores items in one transaction (API, bulk save of AI suggestions, agent).
+pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) -> AppResult<Vec<Item>> {
+    ctx.require(Role::Accountant)?;
+    let mut errors = Vec::new();
+    let mut list = list;
+    let prefix = list.len() > 1;
+    for (i, d) in list.iter_mut().enumerate() {
+        d.normalize();
+        for (field, code) in d.errors() {
+            errors.push((if prefix { format!("items.{i}.{field}") } else { field }, code));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(AppError::Validation(errors));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut out = Vec::new();
+    for data in list {
+        let id = Uuid::now_v7();
+        let now: OffsetDateTime =
+            sqlx::query_scalar("INSERT INTO items (id, company_id, data) VALUES ($1, $2, $3) RETURNING created_at")
+                .bind(id)
+                .bind(ctx.id)
+                .bind(seal_doc(&ctx.dek, "items", id, &data))
+                .fetch_one(&mut *tx)
+                .await?;
+        out.push(Item { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) });
+    }
+    tx.commit().await?;
+    ctx.audit(&st.db, "item.created", json!({ "item_ids": out.iter().map(|i| i.id).collect::<Vec<_>>() })).await;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Stock movements and valuation
+// ---------------------------------------------------------------------------
+
+/// A stored movement (encrypted in `stock_movements.data`). Sales are derived from invoices.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct MovementData {
+    /// opening | receipt | adjustment
+    pub kind: String,
+    pub date: String,
+    /// Positive for opening and receipts; signed for adjustments (negative = write-off).
+    pub quantity: Decimal,
+    /// AED per unit for opening stock and receipts. Adjustments use the current average.
+    pub unit_cost: Option<Decimal>,
+    /// The purchase this receipt came with (its cost was booked to cost of sales).
+    pub expense_id: Option<Uuid>,
+    pub reason: Option<String>,
+}
+
+impl MovementData {
+    fn validate(&mut self) -> AppResult<()> {
+        let mut e = Errors::default();
+        if !MOVEMENT_KINDS.contains(&self.kind.as_str()) {
+            e.add("kind", "invalid");
+        }
+        if v::parse_date(&self.date).is_none() {
+            e.add("date", if self.date.is_empty() { "required" } else { "invalid_date" });
+        }
+        let max = Decimal::from(MAX);
+        if self.kind == "adjustment" {
+            self.unit_cost = None;
+            self.expense_id = None;
+            if self.quantity.is_zero() {
+                e.add("quantity", "out_of_range");
+            } else {
+                e.decimal("quantity", self.quantity, -max, max, 4);
+            }
+            e.text("reason", self.reason.as_deref().unwrap_or(""), 1, 500);
+        } else {
+            if self.quantity <= Decimal::ZERO {
+                e.add("quantity", "out_of_range");
+            } else {
+                e.decimal("quantity", self.quantity, Decimal::ZERO, max, 4);
+            }
+            match self.unit_cost {
+                None => e.add("unit_cost", "required"),
+                Some(c) => e.decimal("unit_cost", c, Decimal::ZERO, max, 4),
+            }
+            e.opt_text("reason", &self.reason, 500);
+            if self.kind == "opening" {
+                self.expense_id = None;
+            }
+        }
+        e.finish()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Opening,
+    Receipt,
+    Adjustment,
+    Return,
+    Sale,
+}
+
+/// One change of quantity, stored or derived. `quantity` is signed: + in, − out.
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub date: Date,
+    pub kind: EventKind,
+    pub quantity: Decimal,
+    pub unit_cost: Option<Decimal>,
+    pub source_id: Uuid,
+    pub reference: String,
+    pub expense_linked: bool,
+}
+
+/// An event after valuation: `value` is the signed AED change of the stock account.
+#[derive(Serialize, Clone, Debug)]
+pub struct Applied {
+    #[serde(serialize_with = "ymd")]
+    pub date: Date,
+    pub kind: EventKind,
+    pub quantity: Decimal,
+    pub unit_cost: Decimal,
+    pub value: Decimal,
+    pub on_hand: Decimal,
+    pub average: Decimal,
+    pub source_id: Uuid,
+    pub reference: String,
+    #[serde(skip)]
+    pub expense_linked: bool,
+}
+
+/// Dates as YYYY-MM-DD (the `time` crate's default serialisation is a tuple).
+fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(d)
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Valuation {
+    pub on_hand: Decimal,
+    pub average: Decimal,
+    pub value: Decimal,
+    pub history: Vec<Applied>,
+}
+
+/// Weighted moving average. Same-day events apply opening → receipts → adjustments → returns →
+/// sales. `start_average` (the catalogue cost) values sales made before the first receipt.
+pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
+    events.sort_by_key(|e| (e.date, e.kind as u8));
+    let (mut qty, mut avg, mut val) = (Decimal::ZERO, start_average, Decimal::ZERO);
+    let mut history = Vec::with_capacity(events.len());
+    for e in events {
+        let (unit_cost, change) = match e.kind {
+            EventKind::Opening | EventKind::Receipt => {
+                let c = e.unit_cost.unwrap_or(avg);
+                let change = round2(e.quantity * c);
+                avg = if qty <= Decimal::ZERO { c } else { (val + change) / (qty + e.quantity) };
+                (c, change)
+            }
+            // Selling or writing off the last units clears the value exactly, so no cents linger.
+            _ if (qty + e.quantity).is_zero() => (avg, -val),
+            _ => (avg, round2(e.quantity * avg)),
+        };
+        qty += e.quantity;
+        val += change;
+        history.push(Applied {
+            date: e.date,
+            kind: e.kind,
+            quantity: e.quantity,
+            unit_cost: unit_cost.round_dp(4),
+            value: change,
+            on_hand: qty,
+            average: avg.round_dp(4),
+            source_id: e.source_id,
+            reference: e.reference,
+            expense_linked: e.expense_linked,
+        });
+    }
+    Valuation { on_hand: qty, average: avg.round_dp(4), value: round2(val), history }
+}
+
+struct StoredMovement {
+    id: Uuid,
+    item_id: Uuid,
+    data: MovementData,
+}
+
+async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
+    let rows = sqlx::query("SELECT id, item_id, data FROM stock_movements WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(StoredMovement {
+                id,
+                item_id: r.get("item_id"),
+                data: open_doc(&ctx.dek, "stock_movements", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+            })
+        })
+        .collect()
+}
+
+/// Valuation of every stock-tracked item, from stored movements and issued documents.
+// shortcut: decrypts every movement and invoice per request (like invoices::load_all); fine for SME
+// volumes, cache per-item balances when a tenant has tens of thousands of stock lines.
+pub async fn valuations(st: &AppState, ctx: &CompanyCtx, items: &[Item]) -> AppResult<HashMap<Uuid, Valuation>> {
+    let tracked: HashMap<Uuid, &Item> = items.iter().filter(|i| i.data.track_stock).map(|i| (i.id, i)).collect();
+    let mut events: HashMap<Uuid, Vec<Event>> = tracked.keys().map(|id| (*id, Vec::new())).collect();
+    for m in load_movements(st, ctx).await? {
+        let (Some(list), Some(date)) = (events.get_mut(&m.item_id), v::parse_date(&m.data.date)) else { continue };
+        list.push(Event {
+            date,
+            kind: match m.data.kind.as_str() {
+                "opening" => EventKind::Opening,
+                "receipt" => EventKind::Receipt,
+                _ => EventKind::Adjustment,
+            },
+            quantity: m.data.quantity,
+            unit_cost: m.data.unit_cost,
+            source_id: m.id,
+            reference: m.data.reason.clone().unwrap_or_default(),
+            expense_linked: m.data.expense_id.is_some(),
+        });
+    }
+    for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
+        let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
+        let (kind, sign) =
+            if s.kind == "credit_note" { (EventKind::Return, Decimal::ONE) } else { (EventKind::Sale, -Decimal::ONE) };
+        for l in &s.doc.input.lines {
+            let Some(list) = l.item_id.and_then(|id| events.get_mut(&id)) else { continue };
+            list.push(Event {
+                date,
+                kind,
+                quantity: sign * l.quantity,
+                unit_cost: None,
+                source_id: s.id,
+                reference: s.number.clone().unwrap_or_default(),
+                expense_linked: false,
+            });
+        }
+    }
+    Ok(events.into_iter().map(|(id, ev)| (id, value(ev, tracked[&id].data.cost.unwrap_or_default()))).collect())
+}
+
+/// Ledger postings for one item's valued history.
+fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
+    // Sales and returns of one document become one posting per item.
+    let mut out: Vec<Posting> = Vec::new();
+    for a in val.history.iter().filter(|a| !a.value.is_zero()) {
+        let amount = a.value.abs();
+        let (debit, credit, source, memo) = match a.kind {
+            EventKind::Opening => (acct::INVENTORY, acct::RETAINED_EARNINGS, "stock", "Opening stock"),
+            EventKind::Receipt if a.expense_linked => (acct::INVENTORY, acct::COST_OF_SALES, "stock", "Stock received"),
+            EventKind::Receipt => (acct::INVENTORY, acct::PAYABLES, "stock", "Stock received"),
+            EventKind::Adjustment if a.value > Decimal::ZERO => {
+                (acct::INVENTORY, acct::STOCK_ADJUSTMENTS, "stock", "Stock adjustment")
+            }
+            EventKind::Adjustment => (acct::STOCK_ADJUSTMENTS, acct::INVENTORY, "stock", "Stock adjustment"),
+            EventKind::Sale => (acct::COST_OF_SALES, acct::INVENTORY, "invoice", "Cost of goods sold"),
+            EventKind::Return => (acct::INVENTORY, acct::COST_OF_SALES, "credit_note", "Goods returned"),
+        };
+        let merge = matches!(a.kind, EventKind::Sale | EventKind::Return);
+        if let Some(p) =
+            out.iter_mut().find(|p| merge && p.source_id == Some(a.source_id) && p.lines[0].account == debit)
+        {
+            p.lines[0].debit += amount;
+            p.lines[1].credit += amount;
+            continue;
+        }
+        out.push(Posting {
+            date: a.date,
+            source,
+            source_id: Some(a.source_id),
+            reference: a.reference.clone(),
+            memo: format!("{memo}: {}", item.data.name),
+            lines: vec![PostLine::debit(debit, amount), PostLine::credit(credit, amount)],
+        });
+    }
+    out
+}
+
+/// Inventory postings for the ledger (see `registry::module_postings`).
+pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+    let items = load_items(st, ctx).await?;
+    let vals = valuations(st, ctx, &items).await?;
+    Ok(items.iter().filter_map(|i| vals.get(&i.id).map(|v| item_postings(i, v))).flatten().collect())
+}
+
+fn is_low(item: &Item, val: &Valuation) -> bool {
+    item.data.reorder_level.is_some_and(|r| val.on_hand <= r)
+}
+
+fn item_json(item: &Item, val: Option<&Valuation>) -> Value {
+    let mut out = serde_json::to_value(item).expect("item serialises");
+    out["stock"] = match val {
+        Some(v) => json!({ "on_hand": v.on_hand, "average": v.average, "value": v.value, "low": is_low(item, v) }),
+        None => Value::Null,
+    };
+    out
+}
+
+pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, mut m: MovementData) -> AppResult<Uuid> {
+    ctx.require(Role::Accountant)?;
+    if !item.data.track_stock {
+        return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
+    }
+    m.validate()?;
+    if let Some(eid) = m.expense_id {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL)",
+        )
+        .bind(eid)
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+        if !exists {
+            return Err(AppError::field("expense_id", "invalid"));
+        }
+    }
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO stock_movements (id, company_id, item_id, data) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(item.id)
+        .bind(seal_doc(&ctx.dek, "stock_movements", id, &m))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
+        .await;
+    Ok(id)
+}
+
+/// Links goods receipts to the purchase that paid for them, so their cost moves from cost of sales
+/// into stock instead of being owed twice (see `postings`).
+pub async fn link_receipts(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid], expense_id: Uuid) -> AppResult<()> {
+    let rows = sqlx::query("SELECT id, data FROM stock_movements WHERE company_id = $1 AND id = ANY($2)")
+        .bind(ctx.id)
+        .bind(ids)
+        .fetch_all(&st.db)
+        .await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    for r in &rows {
+        let id: Uuid = r.get("id");
+        let mut m: MovementData = open_doc(&ctx.dek, "stock_movements", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        m.expense_id = Some(expense_id);
+        sqlx::query("UPDATE stock_movements SET data = $2 WHERE id = $1")
+            .bind(id)
+            .bind(seal_doc(&ctx.dek, "stock_movements", id, &m))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// AI-assisted entry
+// ---------------------------------------------------------------------------
+
+fn suggest_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "notes"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "description", "sku", "item_type", "unit_code", "price", "currency", "tax_category",
+                                 "hs_code", "cost", "confidence"],
+                    "properties": {
+                        "name": { "type": "string", "description": "Short product or service name, max 200 characters" },
+                        "description": nullable("Text for invoice lines, or null"),
+                        "sku": nullable("Article code or SKU if shown"),
+                        "item_type": { "type": "string", "enum": ITEM_TYPES, "description": "G goods, S services, B both" },
+                        "unit_code": { "type": "string", "enum": UNIT_CODES,
+                                       "description": "H87 piece, C62 unit, HUR hour, DAY day, MON month, KGM kg, MTR metre, LTR litre, E48 service unit" },
+                        "price": nullable("Selling price per unit excluding VAT as a plain decimal like 1499.00"),
+                        "currency": nullable("ISO 4217 code of the prices"),
+                        "tax_category": { "type": "string", "enum": calc::CATEGORIES },
+                        "hs_code": nullable("Customs tariff (HS) code digits for goods (6 to 12 digits); null when unsure"),
+                        "cost": nullable("Purchase cost per unit excluding VAT, when the source shows what the business pays"),
+                        "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+                    }
+                }
+            },
+            "notes": nullable("Anything the user should double-check"),
+        }
+    })
+}
+
+const SUGGEST_SYSTEM: &str = "You turn product lists, price lists, catalogues, menus and supplier invoices into catalogue items \
+for a UAE business. One item per distinct product or service; skip totals, taxes, shipping and discount lines. \
+Prices exclude VAT; when a price is shown including 5% VAT, divide by 1.05. When the source is a supplier invoice or a cost \
+list, put what the business pays in 'cost' and leave 'price' null unless a selling price is given. \
+tax_category: S (standard 5%) for almost all goods and services in the UAE; Z (zero-rated) only for exports, international \
+transport, certain education, healthcare and investment precious metals; E (exempt) only for bare land, residential leases, \
+local passenger transport and certain financial services; O (out of scope) for things outside UAE VAT; AE (domestic reverse \
+charge) only for gold, diamonds, mobile phones, tablets, computers, crude oil and electronic devices sold to a VAT-registered \
+reseller. Never invent an HS code or a price you cannot read: use null and lower the confidence.";
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SuggestIn {
+    pub text: Option<String>,
+    /// A data URL: photo or PDF of a price list, menu or supplier invoice.
+    pub file: Option<String>,
+}
+
+/// Asks the company's AI provider for catalogue items. Nothing is saved: every suggestion passes the
+/// same normalisation and validation as manual input and comes back with its field errors.
+pub async fn suggest(st: &AppState, ctx: &CompanyCtx, req: SuggestIn) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let text = req.text.unwrap_or_default();
+    if text.is_empty() && req.file.is_none() {
+        return Err(AppError::field("text", "required"));
+    }
+    if text.chars().count() > 20_000 {
+        return Err(AppError::field("text", "too_long"));
+    }
+    let mut parts = Vec::new();
+    if let Some(file) = &req.file {
+        let (bytes, mime) = expenses::parse_file(file)?;
+        parts.push(if mime == "application/pdf" {
+            Part::Pdf(bytes)
+        } else {
+            Part::Image { mime: mime.into(), data: bytes }
+        });
+    }
+    let vat = ctx.profile(&st.db).await?.vat_registered;
+    parts.push(Part::Text(format!(
+        "The business is {}VAT registered. Extract the catalogue items.\n\n{text}",
+        if vat { "" } else { "not " }
+    )));
+    let settings = ai::load(st, ctx).await?;
+    let raw = ai::json_call(st, ctx, &settings, "items_suggest", SUGGEST_SYSTEM, parts, suggest_schema()).await?;
+    Ok(sanitize(&raw, vat))
+}
+
+/// Keeps what passes our own rules; the AI output is a suggestion, never trusted input.
+pub fn sanitize(raw: &Value, vat_registered: bool) -> Value {
+    let list: Vec<Value> = raw["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(100)
+        .filter_map(|r| {
+            let s = |k: &str| r[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+            let cut = |k: &str, n: usize| s(k).map(|x| x.chars().take(n).collect::<String>());
+            let dec = |k: &str| {
+                s(k).and_then(|x| x.replace([',', ' '], "").parse::<Decimal>().ok())
+                    .filter(|d| *d >= Decimal::ZERO)
+                    .map(|d| d.round_dp(4))
+            };
+            let pick = |k: &str, allowed: &[&str], fallback: &str| {
+                s(k).map(|x| x.to_ascii_uppercase())
+                    .filter(|x| allowed.contains(&x.as_str()))
+                    .unwrap_or_else(|| fallback.into())
+            };
+            let mut d = ItemData {
+                name: cut("name", 200)?,
+                description: cut("description", 1000),
+                sku: cut("sku", 64),
+                item_type: pick("item_type", &ITEM_TYPES, "S"),
+                unit_code: pick("unit_code", &UNIT_CODES, "C62"),
+                price: dec("price").unwrap_or_default(),
+                currency: s("currency")
+                    .map(|c| c.to_ascii_uppercase())
+                    .filter(|c| v::is_currency(c))
+                    .unwrap_or_else(|| "AED".into()),
+                tax_category: if vat_registered { pick("tax_category", &calc::CATEGORIES, "S") } else { "O".into() },
+                hs_code: s("hs_code"),
+                cost: dec("cost"),
+                ..Default::default()
+            };
+            d.normalize();
+            if d.hs_code
+                .as_deref()
+                .is_some_and(|h| !(4..=12).contains(&h.len()) || !h.bytes().all(|b| b.is_ascii_digit()))
+            {
+                d.hs_code = None; // an unusable guess is worse than none
+            }
+            let confidence = s("confidence").filter(|c| ["high", "medium", "low"].contains(&c.as_str()));
+            let errors: serde_json::Map<String, Value> = d.errors().into_iter().map(|(k, c)| (k, json!(c))).collect();
+            Some(json!({ "item": d, "confidence": confidence.unwrap_or_else(|| "low".into()), "errors": errors }))
+        })
+        .collect();
+    json!({
+        "suggestions": list,
+        "notes": raw["notes"].as_str().map(|n| n.chars().take(1000).collect::<String>()),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "items.data",
+        aad: "items",
+        select: "SELECT id, data FROM items WHERE company_id = $1",
+        update: "UPDATE items SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "stock_movements.data",
+        aad: "stock_movements",
+        select: "SELECT id, data FROM stock_movements WHERE company_id = $1",
+        update: "UPDATE stock_movements SET data = $2 WHERE id = $1",
+    },
+];
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/items", get(list).post(create))
+        .route("/api/companies/{cid}/items/bulk", post(bulk))
+        .route("/api/companies/{cid}/items/suggest", post(suggest_route))
+        .route("/api/companies/{cid}/items/{id}", get(read).put(update))
+        .route("/api/companies/{cid}/items/{id}/movements", post(add_movement))
+        .route("/api/companies/{cid}/stock", get(stock))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ListQuery {
+    q: Option<String>,
+    archived: bool,
+}
+
+fn matches(i: &Item, q: &str) -> bool {
+    let q = q.trim().to_lowercase();
+    q.is_empty()
+        || [Some(&i.data.name), i.data.sku.as_ref(), i.data.description.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|f| f.to_lowercase().contains(&q))
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
+    let items = load_items(&st, &ctx).await?;
+    let vals = valuations(&st, &ctx, &items).await?;
+    Ok(Json(
+        items
+            .iter()
+            .filter(|i| i.data.archived == q.archived && matches(i, q.q.as_deref().unwrap_or("")))
+            .map(|i| item_json(i, vals.get(&i.id)))
+            .collect(),
+    ))
+}
+
+async fn create(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(data): Input<ItemData>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let item = insert_items(&st, &ctx, vec![data]).await?.remove(0);
+    Ok((StatusCode::CREATED, Json(item_json(&item, None))))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BulkIn {
+    items: Vec<ItemData>,
+}
+
+async fn bulk(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<BulkIn>) -> AppResult<Json<Vec<Value>>> {
+    if req.items.is_empty() || req.items.len() > 200 {
+        return Err(AppError::field("items", if req.items.is_empty() { "required" } else { "too_long" }));
+    }
+    let saved = insert_items(&st, &ctx, req.items).await?;
+    Ok(Json(saved.iter().map(|i| item_json(i, None)).collect()))
+}
+
+async fn suggest_route(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<SuggestIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(suggest(&st, &ctx, req).await?))
+}
+
+/// Item with stock and its movement history (newest first).
+async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    let item = load_item(st, ctx, id).await?;
+    let vals = valuations(st, ctx, std::slice::from_ref(&item)).await?;
+    let mut out = item_json(&item, vals.get(&id));
+    let history: Vec<&Applied> = vals.get(&id).map(|v| v.history.iter().rev().collect()).unwrap_or_default();
+    out["movements"] = json!(history);
+    Ok(out)
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(detail(&st, &ctx, id).await?))
+}
+
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut data): Input<ItemData>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    data.normalize();
+    data.validate()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE items SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING id")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "items", id, &data))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "item.updated", json!({ "item_id": id })).await;
+    Ok(Json(detail(&st, &ctx, id).await?))
+}
+
+async fn add_movement(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(m): Input<MovementData>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let item = load_item(&st, &ctx, id).await?;
+    record_movement(&st, &ctx, &item, m).await?;
+    Ok((StatusCode::CREATED, Json(detail(&st, &ctx, id).await?)))
+}
+
+async fn stock_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let items = load_items(st, ctx).await?;
+    let vals = valuations(st, ctx, &items).await?;
+    let tracked: Vec<(&Item, &Valuation)> = items.iter().filter_map(|i| vals.get(&i.id).map(|v| (i, v))).collect();
+    let summary = |(i, v): &(&Item, &Valuation)| {
+        json!({ "id": i.id, "name": i.data.name, "sku": i.data.sku, "unit_code": i.data.unit_code, "on_hand": v.on_hand,
+                "average": v.average, "value": v.value, "reorder_level": i.data.reorder_level, "low": is_low(i, v) })
+    };
+    Ok(json!({
+        "items": tracked.iter().map(summary).collect::<Vec<_>>(),
+        "low_stock": tracked.iter().filter(|(i, v)| is_low(i, v)).map(summary).collect::<Vec<_>>(),
+        "total_value": round2(tracked.iter().map(|(_, v)| v.value).sum()),
+    }))
+}
+
+async fn stock(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(stock_data(&st, &ctx).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Agent and MCP tools
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+fn item_props() -> Value {
+    json!({
+        "name": { "type": "string" },
+        "description": { "type": "string", "description": "text for invoice lines" },
+        "sku": { "type": "string" },
+        "item_type": { "type": "string", "enum": ITEM_TYPES, "description": "G goods, S services, B both" },
+        "unit_code": { "type": "string", "enum": UNIT_CODES },
+        "price": { "type": "string", "description": "selling price per unit excluding VAT, e.g. 1499.00" },
+        "currency": { "type": "string", "description": "ISO 4217, default AED" },
+        "tax_category": { "type": "string", "enum": calc::CATEGORIES, "description": "S 5% (default), Z zero, E exempt, O out of scope, AE reverse charge" },
+        "hs_code": { "type": "string", "description": "customs tariff code for goods" },
+        "cost": { "type": "string", "description": "purchase cost per unit in AED" },
+        "track_stock": { "type": "boolean", "description": "keep inventory for this goods item" },
+        "reorder_level": { "type": "string" }
+    })
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "search_items",
+        description: "Search the product and service catalogue by name, SKU or description. Returns prices, VAT category and stock on hand.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "query": { "type": "string" }, "include_archived": { "type": "boolean" } }), &[]),
+    },
+    Tool {
+        name: "create_item",
+        description: "Add a product or service to the catalogue. Goods need an HS code before they can be invoiced.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || obj(item_props(), &["name"]),
+    },
+    Tool {
+        name: "suggest_items",
+        description: "Turn free text (a product list, price list or description) into catalogue item suggestions with the company AI. Nothing is saved: show them to the user, then call create_item for the ones they want.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "text": { "type": "string" } }), &["text"]),
+    },
+    Tool {
+        name: "get_stock",
+        description: "Stock on hand, average cost and value of tracked items, plus items at or below their reorder level. Pass an item id, name or SKU for one item with its movements.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "item": { "type": "string" } }), &[]),
+    },
+    Tool {
+        name: "record_stock_receipt",
+        description: "Record goods received into stock at a unit cost in AED (optionally linked to the purchase expense id).",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "item": { "type": "string", "description": "item id, name or SKU" }, "quantity": { "type": "string" },
+                        "unit_cost": { "type": "string", "description": "AED per unit excluding VAT" },
+                        "date": { "type": "string", "description": "YYYY-MM-DD, default today" }, "expense_id": { "type": "string" } }),
+                &["item", "quantity", "unit_cost"],
+            )
+        },
+    },
+    Tool {
+        name: "adjust_stock",
+        description: "Correct stock after a count or write-off: a signed quantity (negative removes units) with a reason.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "item": { "type": "string", "description": "item id, name or SKU" }, "quantity": { "type": "string" },
+                        "reason": { "type": "string" }, "date": { "type": "string" } }),
+                &["item", "quantity", "reason"],
+            )
+        },
+    },
+];
+
+/// Models sometimes send numbers where the API takes decimal strings.
+fn stringify_numbers(v: &mut Value) {
+    match v {
+        Value::Number(n) => *v = Value::String(n.to_string()),
+        Value::Array(a) => a.iter_mut().for_each(stringify_numbers),
+        Value::Object(o) => o.values_mut().for_each(stringify_numbers),
+        _ => {}
+    }
+}
+
+/// An item by id, or by exact (case-insensitive) name or SKU.
+async fn find_item(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Item> {
+    if let Ok(id) = key.trim().parse::<Uuid>() {
+        return load_item(st, ctx, id).await;
+    }
+    let key = key.trim().to_lowercase();
+    load_items(st, ctx)
+        .await?
+        .into_iter()
+        .find(|i| i.data.name.to_lowercase() == key || i.data.sku.as_deref().is_some_and(|s| s.to_lowercase() == key))
+        .ok_or_else(AppError::not_found)
+}
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let mut input = input.clone();
+    stringify_numbers(&mut input);
+    let s = |k: &str| input[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    let link = |id: Uuid| Some(format!("/c/{}/items?open={id}", ctx.id));
+    let card = |summary: String, id: Uuid| Some(ChatAction { tool: name.into(), ok: true, summary, link: link(id) });
+    let today = || invoices::today().to_string();
+    let result: AppResult<ToolOutput> = async {
+        match name {
+            "search_items" => {
+                let items = load_items(st, ctx).await?;
+                let vals = valuations(st, ctx, &items).await?;
+                let all = input["include_archived"].as_str() == Some("true") || input["include_archived"] == true;
+                let found: Vec<Value> = items
+                    .iter()
+                    .filter(|i| (all || !i.data.archived) && matches(i, &s("query").unwrap_or_default()))
+                    .take(30)
+                    .map(|i| item_json(i, vals.get(&i.id)))
+                    .collect();
+                Ok((json!({ "items": found }), None))
+            }
+            "create_item" => {
+                let mut fields = input.clone();
+                fields.as_object_mut().map(|o| o.remove("track_stock")); // models send "true" as text too
+                let mut data: ItemData =
+                    serde_json::from_value(fields).map_err(|e| AppError::bad_request(format!("Invalid item: {e}")))?;
+                data.track_stock = input["track_stock"] == "true" || input["track_stock"] == true;
+                let item = insert_items(st, ctx, vec![data]).await?.remove(0);
+                let summary = format!(
+                    "Item {}: {} {} per {}",
+                    item.data.name, item.data.currency, item.data.price, item.data.unit_code
+                );
+                Ok((item_json(&item, None), card(summary, item.id)))
+            }
+            "suggest_items" => Ok((suggest(st, ctx, SuggestIn { text: s("text"), file: None }).await?, None)),
+            "get_stock" => match s("item") {
+                Some(key) => {
+                    let item = find_item(st, ctx, &key).await?;
+                    Ok((detail(st, ctx, item.id).await?, None))
+                }
+                None => Ok((stock_data(st, ctx).await?, None)),
+            },
+            "record_stock_receipt" | "adjust_stock" => {
+                let item = find_item(st, ctx, &s("item").unwrap_or_default()).await?;
+                let receipt = name == "record_stock_receipt";
+                let dec = |k: &str| s(k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
+                let m = MovementData {
+                    kind: if receipt { "receipt" } else { "adjustment" }.into(),
+                    date: s("date").unwrap_or_else(today),
+                    quantity: dec("quantity").unwrap_or_default(),
+                    unit_cost: dec("unit_cost"),
+                    expense_id: s("expense_id").and_then(|x| x.parse().ok()),
+                    reason: s("reason"),
+                };
+                let qty = m.quantity;
+                record_movement(st, ctx, &item, m).await?;
+                let out = detail(st, ctx, item.id).await?;
+                let verb = if receipt { "Received" } else { "Adjusted" };
+                Ok((
+                    out.clone(),
+                    card(
+                        format!(
+                            "{verb} {qty} × {} (on hand {})",
+                            item.data.name,
+                            out["stock"]["on_hand"].as_str().unwrap_or("?")
+                        ),
+                        item.id,
+                    ),
+                ))
+            }
+            _ => Ok((json!({ "error": "unknown tool" }), None)),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn ev(day: u8, kind: EventKind, qty: &str, cost: Option<&str>) -> Event {
+        Event {
+            date: Date::from_calendar_date(2026, time::Month::March, day).unwrap(),
+            kind,
+            quantity: d(qty),
+            unit_cost: cost.map(d),
+            source_id: Uuid::now_v7(),
+            reference: String::new(),
+            expense_linked: false,
+        }
+    }
+
+    #[test]
+    fn weighted_average_and_cogs() {
+        let v = value(
+            vec![
+                ev(1, EventKind::Opening, "10", Some("100")),
+                ev(2, EventKind::Sale, "-4", None),
+                ev(3, EventKind::Receipt, "6", Some("120")),
+                ev(4, EventKind::Sale, "-12", None),
+            ],
+            Decimal::ZERO,
+        );
+        // 10 @ 100; sell 4 → 400; 6 left @ 100 + 6 @ 120 = 12 @ 110; sell all 12 → 1320 clears the value.
+        let values: Vec<Decimal> = v.history.iter().map(|a| a.value).collect();
+        assert_eq!(values, vec![d("1000.00"), d("-400.00"), d("720.00"), d("-1320.00")]);
+        assert_eq!(v.history[2].average, d("110"));
+        assert_eq!((v.on_hand, v.value), (Decimal::ZERO, d("0.00")));
+    }
+
+    #[test]
+    fn same_day_receipts_come_before_sales_and_credit_notes_return_at_average() {
+        let v = value(
+            vec![
+                ev(5, EventKind::Sale, "-1", None),
+                ev(5, EventKind::Receipt, "3", Some("10.005")),
+                ev(6, EventKind::Return, "1", None),
+            ],
+            d("7"),
+        );
+        assert_eq!(v.history[0].kind, EventKind::Receipt);
+        assert_eq!(v.history[0].value, d("30.02")); // 3 × 10.005 = 30.015 → 30.02
+        assert_eq!(v.history[1].value, d("-10.01")); // one unit at the 10.005 average (the first receipt's cost)
+        assert_eq!(v.on_hand, d("3"));
+    }
+
+    #[test]
+    fn every_posting_balances_and_sales_merge_per_document() {
+        let item = Item {
+            id: Uuid::now_v7(),
+            data: ItemData { name: "Laptop".into(), item_type: "G".into(), track_stock: true, ..Default::default() },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let invoice = Uuid::now_v7();
+        let mut sale1 = ev(3, EventKind::Sale, "-1", None);
+        let mut sale2 = ev(3, EventKind::Sale, "-2", None);
+        sale1.source_id = invoice;
+        sale2.source_id = invoice;
+        let mut linked = ev(2, EventKind::Receipt, "5", Some("50"));
+        linked.expense_linked = true;
+        let v = value(
+            vec![
+                ev(1, EventKind::Opening, "2", Some("40")),
+                linked,
+                sale1,
+                sale2,
+                ev(4, EventKind::Adjustment, "-1", None),
+                ev(5, EventKind::Adjustment, "2", None),
+                ev(6, EventKind::Return, "1", None),
+            ],
+            Decimal::ZERO,
+        );
+        let posts = item_postings(&item, &v);
+        assert!(posts.iter().all(Posting::is_balanced));
+        let accounts: Vec<(&str, &str)> =
+            posts.iter().map(|p| (p.lines[0].account.as_str(), p.lines[1].account.as_str())).collect();
+        assert_eq!(
+            accounts,
+            vec![
+                (acct::INVENTORY, acct::RETAINED_EARNINGS),
+                (acct::INVENTORY, acct::COST_OF_SALES),
+                (acct::COST_OF_SALES, acct::INVENTORY),
+                (acct::STOCK_ADJUSTMENTS, acct::INVENTORY),
+                (acct::INVENTORY, acct::STOCK_ADJUSTMENTS),
+                (acct::INVENTORY, acct::COST_OF_SALES),
+            ]
+        );
+        // 2 @ 40 + 5 @ 50 = 7 @ 47.142857; the invoice sells 3 → 141.43 in one posting.
+        assert_eq!(posts[2].lines[0].debit, d("47.14") + d("94.29"));
+        let stock: Decimal = posts
+            .iter()
+            .flat_map(|p| &p.lines)
+            .filter(|l| l.account == acct::INVENTORY)
+            .map(|l| l.debit - l.credit)
+            .sum();
+        assert_eq!(stock, v.value, "the inventory account equals the valuation");
+    }
+
+    #[test]
+    fn validation_and_ai_sanitising() {
+        let mut ok = ItemData { name: "Consulting".into(), price: d("500"), ..Default::default() };
+        ok.normalize();
+        assert!(ok.errors().is_empty());
+        let bad = ItemData {
+            name: String::new(),
+            item_type: "S".into(),
+            track_stock: true,
+            hs_code: Some("12".into()),
+            ..Default::default()
+        };
+        let fields: Vec<String> = bad.errors().into_iter().map(|e| e.0).collect();
+        assert_eq!(fields, vec!["name", "hs_code", "track_stock"]);
+
+        let raw = json!({ "items": [
+            { "name": "MacBook Pro 14", "description": null, "sku": "MBP14", "item_type": "g", "unit_code": "H87", "price": "8,999.00",
+              "currency": "aed", "tax_category": "S", "hs_code": "8471.30.00", "cost": null, "confidence": "high" },
+            { "name": "  ", "item_type": "S" },
+            { "name": "Setup", "item_type": "S", "unit_code": "BOX", "price": "-5", "tax_category": "X", "hs_code": "abc", "confidence": "?" }
+        ], "notes": "check prices" });
+        let out = sanitize(&raw, true);
+        let s = out["suggestions"].as_array().unwrap();
+        assert_eq!(s.len(), 2, "nameless rows are dropped");
+        assert_eq!(s[0]["item"]["item_type"], "G");
+        assert_eq!(s[0]["item"]["price"], "8999.00");
+        assert_eq!(s[0]["item"]["hs_code"], "84713000");
+        assert_eq!(s[0]["item"]["currency"], "AED");
+        assert_eq!(s[1]["item"]["unit_code"], "C62");
+        assert_eq!(s[1]["item"]["price"], "0");
+        assert_eq!(s[1]["item"]["tax_category"], "S");
+        assert!(s[1]["item"]["hs_code"].is_null());
+        assert_eq!(s[1]["confidence"], "low");
+        assert_eq!(
+            sanitize(&raw, false)["suggestions"][0]["item"]["tax_category"],
+            "O",
+            "unregistered sellers charge no VAT"
+        );
+    }
+}

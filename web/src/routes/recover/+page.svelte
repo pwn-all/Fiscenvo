@@ -1,0 +1,72 @@
+<script lang="ts">
+	import { authenticate, afterAuth } from '#lib/auth.ts';
+	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
+	import { t } from '#lib/i18n/index.svelte.ts';
+	import { clean, isEmail, length, required } from '#lib/validators.ts';
+	import AuthShell from '#lib/components/AuthShell.svelte';
+	import Field from '#lib/components/Field.svelte';
+	import PasswordMeter from '#lib/components/PasswordMeter.svelte';
+
+	let email = $state('');
+	let recoveryKey = $state('');
+	let password = $state('');
+	let repeat = $state('');
+	let busy = $state(false);
+	let error = $state('');
+	let errors = $state<Record<string, string>>({});
+
+	async function submit(e: SubmitEvent) {
+		e.preventDefault();
+		errors = clean({
+			email: !email.trim() ? 'required' : isEmail(email.trim()) ? null : 'invalid_email',
+			recovery_key: required(recoveryKey),
+			new_password: length(password, 12, 256),
+			repeat: repeat === password ? null : 'password_mismatch'
+		});
+		if (Object.keys(errors).length) return;
+		busy = true;
+		error = '';
+		try {
+			await authenticate('/api/auth/recover', {
+				email: email.trim(),
+				recovery_key: recoveryKey.trim(),
+				new_password: password
+			});
+			toast(t('auth.recovered'));
+			await afterAuth();
+		} catch (err) {
+			error = errorText(err);
+			errors = fieldErrors(err);
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<svelte:head><title>{t('auth.recover_title')} · {t('app.name')}</title></svelte:head>
+
+<AuthShell title={t('auth.recover_title')} sub={t('auth.recover_sub')}>
+	<form class="stack" onsubmit={submit} novalidate>
+		{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+		<Field id="email" label={t('auth.email')} type="email" bind:value={email} autocomplete="username" error={errors.email} />
+		<Field id="recovery_key" label={t('auth.recovery_key')} type="textarea" rows={2} bind:value={recoveryKey} dir="ltr" error={errors.recovery_key} />
+		<div class="stack tight">
+			<Field
+				id="new_password"
+				label={t('auth.new_password')}
+				type="password"
+				bind:value={password}
+				autocomplete="new-password"
+				hint={t('auth.password_hint')}
+				error={errors.new_password}
+			/>
+			<PasswordMeter {password} />
+		</div>
+		<Field id="repeat" label={t('auth.password_repeat')} type="password" bind:value={repeat} autocomplete="new-password" error={errors.repeat} />
+		<button class="btn primary block" type="submit" disabled={busy}>{busy ? t('common.loading') : t('auth.recover')}</button>
+	</form>
+
+	{#snippet footer()}
+		<a href="/login">{t('auth.sign_in')}</a>
+	{/snippet}
+</AuthShell>

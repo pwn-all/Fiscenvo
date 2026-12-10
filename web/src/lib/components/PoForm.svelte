@@ -1,0 +1,205 @@
+<script lang="ts">
+	// Purchase order editor (drafts only): supplier, dates, currency, lines from the catalogue or free text.
+	import { onMount } from 'svelte';
+	import { get, post, put } from '#lib/api.ts';
+	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { money, today } from '#lib/format.ts';
+	import { computeTotals } from '#lib/calc.ts';
+	import type { Item } from '#lib/items.ts';
+	import { UNIT_CODES, type Line } from '#lib/types.ts';
+	import type { PoInput, PoLine, PurchaseOrder, Supplier } from '#lib/purchasing.ts';
+	import Field from './Field.svelte';
+	import CountrySelect from './CountrySelect.svelte';
+	import Icon from './Icon.svelte';
+
+	let { cid, order = null, onsaved }: { cid: string; order?: PurchaseOrder | null; onsaved: (po: PurchaseOrder) => void } = $props();
+
+	const blankLine = (): PoLine => ({ item_id: '', description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S' });
+	// svelte-ignore state_referenced_locally
+	const start: PoInput = order
+		? $state.snapshot({ supplier: order.supplier, issue_date: order.issue_date, expected_date: order.expected_date ?? '', currency: order.currency, exchange_rate: order.exchange_rate ?? '', lines: order.lines.map((l) => ({ ...l, item_id: l.item_id ?? '' })), notes: order.notes ?? '' })
+		: { supplier: { name: '', country: 'AE' }, issue_date: today(), expected_date: '', currency: 'AED', exchange_rate: '', lines: [blankLine()], notes: '' };
+	let f = $state<PoInput>(start);
+	let errs = $state<Record<string, string>>({});
+	let busy = $state(false);
+	let catalogue = $state<Item[]>([]);
+	let suppliers = $state<Supplier[]>([]);
+
+	onMount(() => {
+		get<Item[]>(`/api/companies/${cid}/items`).then((x) => (catalogue = x), () => {});
+		get<Supplier[]>(`/api/companies/${cid}/purchase-orders/suppliers`).then((x) => (suppliers = x), () => {});
+	});
+
+	// Picking a known supplier fills the rest of their details.
+	function supplierPicked() {
+		const s = suppliers.find((x) => x.name.toLowerCase() === f.supplier.name.trim().toLowerCase());
+		if (!s) return;
+		f.supplier = { ...s, trn: s.trn ?? '', email: s.email ?? f.supplier.email ?? '', address: s.address ?? '' };
+	}
+
+	function itemPicked(line: PoLine) {
+		const item = catalogue.find((i) => i.id === line.item_id);
+		if (!item) return;
+		line.description = item.description || item.name;
+		line.unit_code = item.unit_code;
+		line.unit_price = item.cost ?? '';
+		line.tax_category = item.tax_category === 'Z' || item.tax_category === 'E' || item.tax_category === 'O' ? item.tax_category : 'S';
+	}
+
+	const asLines = $derived(f.lines.map((l) => ({ quantity: l.quantity, unit_price: l.unit_price || '0', tax_category: l.tax_category }) as unknown as Line));
+	const totals = $derived(computeTotals(asLines, [], f.exchange_rate ?? undefined, f.currency));
+	const tracked = $derived(f.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock));
+
+	async function save(e: SubmitEvent) {
+		e.preventDefault();
+		errs = {};
+		busy = true;
+		const blank = (v?: string | null) => (v && v.trim() ? v.trim() : null);
+		const body: PoInput = {
+			...f,
+			supplier: { ...f.supplier, trn: blank(f.supplier.trn), email: blank(f.supplier.email), address: blank(f.supplier.address) },
+			expected_date: blank(f.expected_date),
+			exchange_rate: f.currency === 'AED' ? null : blank(f.exchange_rate),
+			notes: blank(f.notes),
+			lines: f.lines.map((l) => ({ ...l, item_id: l.item_id || null }))
+		};
+		try {
+			const po = order
+				? await put<PurchaseOrder>(`/api/companies/${cid}/purchase-orders/${order.id}`, body)
+				: await post<PurchaseOrder>(`/api/companies/${cid}/purchase-orders`, body);
+			toast(t('po.saved'));
+			onsaved(po);
+		} catch (err) {
+			errs = fieldErrors(err);
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<form class="stack" onsubmit={save} novalidate>
+	<section class="card stack">
+		<h2>{t('po.supplier')}</h2>
+		<div class="grid c2">
+			<div class="field">
+				<label for="po-sup-name">{t('po.supplier_name')}</label>
+				<input
+					id="po-sup-name"
+					list="po-suppliers"
+					autocomplete="off"
+					bind:value={f.supplier.name}
+					aria-invalid={!!errs['supplier.name']}
+					aria-describedby="po-sup-name-msg"
+					onchange={supplierPicked}
+				/>
+				<datalist id="po-suppliers">{#each suppliers as s, i (i)}<option value={s.name}></option>{/each}</datalist>
+				{#if errs['supplier.name']}
+					<span class="err" id="po-sup-name-msg" role="alert">{tc('v', errs['supplier.name'])}</span>
+				{:else}
+					<span class="hint" id="po-sup-name-msg">{t('po.supplier_name_hint')}</span>
+				{/if}
+			</div>
+			<Field id="po-sup-email" label={t('po.supplier_email')} type="email" bind:value={f.supplier.email} error={errs['supplier.email']} optional dir="ltr" />
+			<Field id="po-sup-trn" label={t('po.supplier_trn')} bind:value={f.supplier.trn} error={errs['supplier.trn']} optional inputmode="numeric" dir="ltr" />
+			<CountrySelect id="po-sup-country" label={t('po.supplier_country')} bind:value={f.supplier.country} error={errs['supplier.country']} />
+		</div>
+		<Field id="po-sup-address" label={t('po.supplier_address')} type="textarea" rows={2} bind:value={f.supplier.address} error={errs['supplier.address']} optional />
+	</section>
+
+	<section class="card stack">
+		<div class="grid c4">
+			<Field id="po-date" label={t('po.issue_date')} type="date" bind:value={f.issue_date} error={errs.issue_date} />
+			<Field id="po-expected" label={t('po.expected_date')} type="date" bind:value={f.expected_date} error={errs.expected_date} optional />
+			<Field id="po-currency" label={t('po.currency')} bind:value={f.currency} error={errs.currency} maxlength={3} dir="ltr" />
+			{#if f.currency.trim().toUpperCase() !== 'AED'}
+				<Field id="po-rate" label={t('po.exchange_rate')} bind:value={f.exchange_rate} error={errs.exchange_rate} inputmode="decimal" dir="ltr" />
+			{/if}
+		</div>
+	</section>
+
+	<section class="card stack">
+		<h2>{t('po.lines')}</h2>
+		{#if errs.lines}<div class="alert danger" role="alert">{tc('v', errs.lines)}</div>{/if}
+		{#each f.lines as line, i (i)}
+			<div class="po-line">
+				<div class="wide-sm">
+					<Field
+						id="po-item-{i}"
+						label={t('po.item')}
+						bind:value={line.item_id}
+						options={[{ value: '', label: t('po.no_item') }, ...catalogue.filter((c) => !c.archived).map((c) => ({ value: c.id, label: c.name }))]}
+						error={errs[`lines.${i}.item_id`]}
+						oninput={() => itemPicked(line)}
+					/>
+				</div>
+				<div class="wide-sm"><Field id="po-desc-{i}" label={t('po.description')} bind:value={line.description} error={errs[`lines.${i}.description`]} /></div>
+				<Field id="po-qty-{i}" label={t('po.qty')} bind:value={line.quantity} error={errs[`lines.${i}.quantity`]} inputmode="decimal" dir="ltr" />
+				<Field
+					id="po-unit-{i}"
+					label={t('po.unit')}
+					bind:value={line.unit_code}
+					options={[...new Set([...UNIT_CODES, line.unit_code])].map((u) => ({ value: u, label: tc('unit', u) }))}
+					error={errs[`lines.${i}.unit_code`]}
+				/>
+				<Field id="po-price-{i}" label={t('po.price')} bind:value={line.unit_price} error={errs[`lines.${i}.unit_price`]} inputmode="decimal" dir="ltr" />
+				<Field
+					id="po-vat-{i}"
+					label={t('po.vat')}
+					bind:value={line.tax_category}
+					options={(['S', 'Z', 'E', 'O'] as const).map((c) => ({ value: c, label: tc('tax', c) }))}
+					error={errs[`lines.${i}.tax_category`]}
+				/>
+				<button type="button" class="btn ghost icon" aria-label={t('po.remove_line')} disabled={f.lines.length === 1} onclick={() => f.lines.splice(i, 1)}><Icon name="trash" size={18} /></button>
+			</div>
+		{/each}
+		<div class="row between">
+			<button type="button" class="btn sm" onclick={() => f.lines.push(blankLine())}><Icon name="plus" size={16} />{t('po.add_line')}</button>
+			{#if tracked}<span class="small muted">{t('po.stock_hint')}</span>{/if}
+		</div>
+		<dl class="sums">
+			<dt>{t('po.subtotal')}</dt><dd class="num">{money(totals.tax_exclusive, f.currency || 'AED')}</dd>
+			<dt>{t('po.vat_total')}</dt><dd class="num">{money(totals.tax_total, f.currency || 'AED')}</dd>
+			<dt class="strong">{t('po.grand_total')}</dt><dd class="num strong">{money(totals.tax_inclusive, f.currency || 'AED')}</dd>
+		</dl>
+	</section>
+
+	<section class="card stack">
+		<Field id="po-notes" label={t('po.notes')} hint={t('po.notes_hint')} type="textarea" rows={3} bind:value={f.notes} error={errs.notes} optional dir="auto" />
+	</section>
+
+	<div class="row end">
+		<button class="btn primary" type="submit" disabled={busy}>{busy ? t('common.loading') : t('po.save')}</button>
+	</div>
+</form>
+
+<style>
+	.po-line {
+		display: grid;
+		grid-template-columns: minmax(140px, 1.2fr) minmax(160px, 2fr) 80px 110px 110px 140px auto;
+		gap: var(--s1);
+		align-items: end;
+		padding-block-end: var(--s1);
+		border-block-end: 1px solid var(--border);
+	}
+	.sums {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		gap: 6px var(--s2);
+		margin: 0;
+		margin-inline-start: auto;
+		min-width: 260px;
+	}
+	.sums dd {
+		margin: 0;
+	}
+	@media (max-width: 899px) {
+		.po-line {
+			grid-template-columns: 1fr 1fr;
+		}
+		.po-line .wide-sm {
+			grid-column: 1 / -1;
+		}
+	}
+</style>

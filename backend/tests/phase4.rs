@@ -1,0 +1,290 @@
+//! End-to-end test of phase 4: Stripe payment links (fake Stripe) and the AI agent (fake Claude with tool use).
+//! `DATABASE_URL_TEST=postgres://… cargo test --test phase4` (skipped when unset).
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use axum::Json;
+use axum::extract::{Path, Query, State as AxState};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use common::{Browser, test_config};
+use fiscenvo::{AppState, agent, app};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+struct FakeStripe {
+    requests: Vec<(String, String, String)>, // (path, authorization, body)
+    paid: Vec<Value>,                        // sessions returned for any payment link
+    links: usize,
+}
+
+async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
+    let state = Arc::new(Mutex::new(FakeStripe::default()));
+    type S = AxState<Arc<Mutex<FakeStripe>>>;
+    let router = axum::Router::new()
+        .route(
+            "/v1/prices",
+            post(|AxState(s): S, h: HeaderMap, body: String| async move {
+                s.lock().unwrap().requests.push((
+                    "/v1/prices".into(),
+                    h["authorization"].to_str().unwrap().into(),
+                    body,
+                ));
+                Json(json!({ "id": "price_1" }))
+            }),
+        )
+        .route(
+            "/v1/payment_links",
+            post(|AxState(s): S, h: HeaderMap, body: String| async move {
+                let mut st = s.lock().unwrap();
+                st.links += 1;
+                st.requests.push(("/v1/payment_links".into(), h["authorization"].to_str().unwrap().into(), body));
+                let n = st.links;
+                Json(json!({ "id": format!("plink_{n}"), "url": format!("https://buy.stripe.com/test_{n}") }))
+            }),
+        )
+        .route(
+            "/v1/payment_links/{id}",
+            post(|AxState(s): S, Path(id): Path<String>, body: String| async move {
+                s.lock().unwrap().requests.push((format!("/v1/payment_links/{id}"), String::new(), body));
+                Json(json!({ "id": id, "active": false }))
+            }),
+        )
+        .route(
+            "/v1/checkout/sessions",
+            get(|AxState(s): S, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                let st = s.lock().unwrap();
+                let data: Vec<Value> =
+                    st.paid.iter().filter(|p| p["payment_link"] == q["payment_link"]).cloned().collect();
+                Json(json!({ "data": data }))
+            }),
+        )
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, state)
+}
+
+/// Fake Claude: on a new user message it searches customers, then drafts an invoice for the first
+/// customer found, then answers in text. Every request is recorded.
+async fn fake_claude() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let s = seen.clone();
+    let router = axum::Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            s.lock().unwrap().push(body.clone());
+            async move {
+                let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+                let tool_result = last["content"].as_array().and_then(|c| c.iter().find(|b| b["type"] == "tool_result")).cloned();
+                let reply = match tool_result {
+                    None if body["tools"].as_array().unwrap().iter().any(|t| t["name"] == "create_invoice_draft") => json!({
+                        "stop_reason": "tool_use",
+                        "content": [{ "type": "text", "text": "Looking up the customer." },
+                                    { "type": "tool_use", "id": "t1", "name": "search_customers", "input": { "query": "oasis" } }]
+                    }),
+                    None => json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "You are read-only: ask an accountant to create invoices." }] }),
+                    Some(r) if r["tool_use_id"] == "t1" => {
+                        let found: Value = serde_json::from_str(r["content"].as_str().unwrap()).unwrap();
+                        let id = found["customers"][0]["id"].clone();
+                        json!({
+                            "stop_reason": "tool_use",
+                            "content": [{ "type": "tool_use", "id": "t2", "name": "create_invoice_draft",
+                                          "input": { "customer_id": id, "lines": [{ "description": "Consulting", "quantity": 2, "unit_price": 500 }] } }]
+                        })
+                    }
+                    Some(_) => json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Created a **draft invoice** for Oasis: AED 1,050.00." }] }),
+                };
+                Json(reply)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, seen)
+}
+
+async fn issue(b: &mut Browser, base: &str, customer: &Value) -> Value {
+    let body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+                       "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+    let d = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+    b.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await
+}
+
+#[tokio::test]
+async fn payments_and_agent() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (stripe_url, stripe) = fake_stripe().await;
+    let (claude_url, claude) = fake_claude().await;
+    let mut cfg = test_config(url);
+    cfg.stripe_api_url = stripe_url;
+    cfg.ai_anthropic_url = claude_url;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@falcon.ae"), pw).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({
+                "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" }
+            })),
+        )
+        .await;
+    // --- Online payments -------------------------------------------------------------------------
+    let inv = issue(&mut ceo, &base, &customer).await;
+    let inv_id = inv["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{inv_id}/payment-link"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("payments_not_configured")));
+    let (status, _) = ceo
+        .call(
+            "PUT",
+            &format!("{base}/payment-settings"),
+            Some(json!({ "provider": "stripe", "secret_key": "pk_test_nope" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "publishable keys are refused");
+    let ps = ceo
+        .ok(
+            "PUT",
+            &format!("{base}/payment-settings"),
+            Some(json!({ "provider": "stripe", "secret_key": "rk_test_123" })),
+        )
+        .await;
+    assert_eq!((ps["mode"].as_str(), ps["has_secret_key"].as_bool()), (Some("test"), Some(true)));
+
+    let linked = ceo.ok("POST", &format!("{base}/invoices/{inv_id}/payment-link"), None).await;
+    assert_eq!(linked["online_payment"]["url"], "https://buy.stripe.com/test_1");
+    assert_eq!(linked["online_payment"]["active"], true);
+    {
+        let st = stripe.lock().unwrap();
+        let (_, auth, body) = st.requests.iter().find(|r| r.0 == "/v1/prices").unwrap();
+        assert_eq!(auth, "Bearer rk_test_123");
+        assert!(body.contains("currency=aed") && body.contains("unit_amount=105000"), "{body}");
+        let (_, _, link) = st.requests.iter().find(|r| r.0 == "/v1/payment_links").unwrap();
+        assert!(link.contains("restrictions%5Bcompleted_sessions%5D%5Blimit%5D=1"), "{link}");
+    }
+    // The customer pays on Stripe; the next sync records it.
+    stripe.lock().unwrap().paid.push(json!({
+        "id": "cs_1", "payment_link": "plink_1", "payment_status": "paid", "amount_total": 105000,
+        "payment_intent": "pi_1", "created": 1_796_000_000
+    }));
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 1);
+    let paid = ceo.ok("GET", &format!("{base}/invoices/{inv_id}"), None).await;
+    assert_eq!(paid["payment_status"], "paid");
+    assert_eq!(paid["payments"][0]["online"], true);
+    assert_eq!(paid["payments"][0]["method"], "54");
+    assert_eq!(paid["payments"][0]["reference"], "pi_1");
+    assert_eq!(paid["online_payment"]["active"], false, "a link takes one payment");
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 0, "never recorded twice");
+
+    // A manual partial payment switches the (now wrong-amount) link off at Stripe.
+    let inv2 = issue(&mut ceo, &base, &customer).await;
+    let inv2_id = inv2["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv2_id}/payment-link"), None).await;
+    let after = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{inv2_id}/payments"),
+            Some(json!({ "date": "2026-12-05", "amount": "500", "method": "30" })),
+        )
+        .await;
+    assert_eq!(after["online_payment"]["active"], false);
+    assert!(
+        stripe.lock().unwrap().requests.iter().any(|r| r.0 == "/v1/payment_links/plink_2" && r.2 == "active=false")
+    );
+
+    // --- AI agent --------------------------------------------------------------------------------
+    let (status, err) = ceo.call("POST", &format!("{base}/chats"), Some(json!({ "message": "hi" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("ai_not_configured")));
+    ceo.ok(
+        "PUT",
+        &format!("{base}/ai"),
+        Some(json!({ "provider": "anthropic", "api_key": "sk-test", "consent": true })),
+    )
+    .await;
+    let chat = ceo
+        .ok(
+            "POST",
+            &format!("{base}/chats"),
+            Some(json!({ "message": "Draft an invoice for Oasis: 2 hours consulting at 500 AED" })),
+        )
+        .await;
+    let chat_id = chat["id"].as_str().unwrap().to_string();
+    let answer = &chat["messages"][1];
+    assert_eq!(answer["role"], "assistant");
+    assert!(answer["text"].as_str().unwrap().contains("draft invoice"));
+    let action = &answer["actions"][0];
+    assert_eq!((action["tool"].as_str(), action["ok"].as_bool()), (Some("create_invoice_draft"), Some(true)));
+    let draft_path = action["link"].as_str().unwrap().replace("/c/", "/api/companies/");
+    let draft = ceo.ok("GET", &draft_path, None).await;
+    assert_eq!((draft["status"].as_str(), draft["totals"]["tax_inclusive"].as_str()), (Some("draft"), Some("1050.00")));
+    {
+        let reqs = claude.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "search → draft → answer");
+        assert_eq!(reqs[0]["model"], "claude-haiku-5-5");
+        assert!(reqs[0]["system"].as_str().unwrap().contains("Falcon Trading LLC"));
+        // The assistant turn with tool_use is replayed unchanged before the tool_result.
+        assert_eq!(reqs[1]["messages"][1]["content"][1]["type"], "tool_use");
+    }
+    // A follow-up message replays the conversation as text.
+    let chat = ceo
+        .ok("POST", &format!("{base}/chats/{chat_id}/messages"), Some(json!({ "message": "And another one" })))
+        .await;
+    assert_eq!(chat["messages"].as_array().unwrap().len(), 4);
+    assert!(claude.lock().unwrap()[3]["messages"].as_array().unwrap().len() >= 3, "history sent");
+    assert_eq!(ceo.ok("GET", &format!("{base}/chats"), None).await[0]["id"], chat_id.as_str());
+
+    // Chats are private to their author; viewers get read-only tools.
+    let invite = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("viewer-{run}@falcon.ae"), "role": "viewer" })),
+        )
+        .await;
+    let mut viewer = Browser::new(&app);
+    viewer.register("Vera", &format!("viewer-{run}@falcon.ae"), pw).await;
+    viewer.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    assert_eq!(viewer.call("GET", &format!("{base}/chats/{chat_id}"), None).await.0, StatusCode::NOT_FOUND);
+    viewer.ok("POST", &format!("{base}/chats"), Some(json!({ "message": "Create an invoice" }))).await;
+    {
+        let reqs = claude.lock().unwrap();
+        let tools: Vec<&str> =
+            reqs.last().unwrap()["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(!tools.iter().any(|t| t.starts_with("create_") || *t == "record_payment"), "{tools:?}");
+    }
+
+    // Key rotation keeps chats readable; chats expire 90 days after the last message.
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/chats/{chat_id}"), None).await["messages"].as_array().unwrap().len(), 4);
+    sqlx::query("UPDATE chats SET updated_at = now() - interval '91 days' WHERE id = $1::uuid")
+        .bind(&chat_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(agent::purge(&db).await.unwrap() >= 1);
+    assert_eq!(ceo.call("GET", &format!("{base}/chats/{chat_id}"), None).await.0, StatusCode::NOT_FOUND);
+}

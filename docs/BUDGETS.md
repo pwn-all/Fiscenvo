@@ -1,0 +1,84 @@
+# Budgets
+
+A budget plans the profit and loss of one financial year: an amount per income or expense account
+per month. The app compares it with the actual figures from the ledger ([LEDGER.md](LEDGER.md)) on
+the company's accounting basis, or the other basis on request.
+
+Code: `backend/src/budgets.rs`, migration `0017_reporting.sql`, UI `Accounting → Budgets`
+(`web/src/lib/components/ledger/Budgets.svelte`).
+
+## Rules
+
+- **Year.** A budget starts on the first day of a financial year, which follows the Corporate Tax year
+  end in Tax settings. Months are counted from that day, so a year from April has April as month 1.
+- **Amounts.** Amounts are positive for income and for costs, like the P&L. Only income and expense
+  accounts can be budgeted. Accounts left at zero in every month are dropped.
+- **Several budgets per year.** One per year is the default (the first one, until another is made
+  default). The Budgets tab and the AI assistant open the default budget of the current year.
+- **Draft from last year.** Every account's monthly actual figures for the previous financial year,
+  changed by one percentage (for example +10).
+- **Variance.** Variance is actual minus budget, and the percentage is of the budget. A line is
+  *adverse* (worse than plan) when income or profit is below budget, or a cost is above it.
+- **Views.** A month, its quarter, the year to date up to that month, or the full year. Group
+  subtotals and gross profit, profit before tax and net profit follow the P&L layout.
+
+## Data and encryption
+
+| Table | Plaintext | Encrypted (`data`, company key, AAD `budgets:id`) |
+| ----- | --------- | ------------------------------------------------- |
+| `budgets` | id, company, year start, default flag, timestamps | name, amounts by account and month |
+
+The year start is not secret: the financial year end is a plain column of `companies` already.
+`budgets.data` is re-encrypted on key rotation (`budgets::ROTATED`) and included in the full backup.
+
+## API
+
+All routes are under `/api/companies/:cid`. Reading needs any role; changes need accountant or above.
+
+| Method | Path | Body | Returns |
+| ------ | ---- | ---- | ------- |
+| GET | `/budgets` | – | `Budget[]`, newest year first |
+| POST | `/budgets` | `BudgetIn` | `201 Budget` |
+| GET | `/budgets/:id` | – | `Budget` |
+| PUT | `/budgets/:id` | `BudgetIn` (without `from_actuals_percent`) | `Budget` |
+| DELETE | `/budgets/:id` | – | `204` |
+| GET | `/budgets/:id/report?view=&month=&basis=` | – | `BudgetReport` |
+
+```ts
+type BudgetIn = {
+  name: string;                       // 1–100 characters
+  start?: string;                     // first day of a financial year; default the current one
+  is_default?: boolean;
+  lines?: Record<string, string[]>;   // account code → 12 monthly amounts
+  from_actuals_percent?: string;      // -100 to 1000: fill from last year's actuals (ignores lines)
+};
+type Budget = BudgetIn & { id: string; start: string; is_default: boolean;
+  income: string; costs: string; profit: string; updated_at: string };
+type Variance = { budget: string; actual: string; variance: string;
+  variance_pct: string | null; adverse: boolean };
+type BudgetReport = {
+  budget: { id, name, start, is_default }; basis: 'accrual' | 'cash';
+  view: 'month' | 'quarter' | 'ytd' | 'year'; month: number; // 1–12, month of the year
+  from: string; to: string;
+  lines: ({ code, name, group } & Variance)[];
+  totals: Record<'revenue' | 'cost_of_sales' | 'gross_profit' | 'operating_expenses' |
+                 'other_income' | 'profit_before_tax' | 'tax' | 'net_profit', Variance>;
+  monthly: { month: 'YYYY-MM'; revenue: Variance; net_profit: Variance }[]; // 12 entries
+};
+```
+
+Errors (422 `fields`): `start: not_year_start`, `lines.<code>: invalid_account | twelve_months`,
+`lines: too_many` (over 300 accounts), amounts with more than 2 decimals or over 10¹².
+
+## AI tools
+
+| Tool | Access | Does |
+| ---- | ------ | ---- |
+| `list_budgets` | read | Budgets with planned income, costs and profit |
+| `get_budget_vs_actual` | read | The report above; defaults to the current year's default budget, year to date |
+| `create_budget_from_actuals` | write | A new budget from last year's actuals ± a percentage |
+
+## Limits
+
+- One currency (AED), like the ledger.
+- Budgets cover P&L accounts only, not the balance sheet or cash flow.

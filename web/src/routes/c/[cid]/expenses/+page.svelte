@@ -1,0 +1,183 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { del, get } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, money } from '#lib/format.ts';
+	import { sumAmounts } from '#lib/calc.ts';
+	import type { AiSettings, Expense } from '#lib/types.ts';
+	import ExpenseForm from '#lib/components/ExpenseForm.svelte';
+	import Field from '#lib/components/Field.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+
+	const cid = $derived(page.params.cid!);
+	let items = $state<Expense[] | null>(null);
+	let error = $state('');
+	let from = $state('');
+	let to = $state('');
+	let editing = $state<Expense | null>(null);
+	let open = $state(false);
+	let aiEnabled = $state(false);
+
+	async function load() {
+		error = '';
+		try {
+			const qs = new URLSearchParams(Object.entries({ from, to }).filter(([, v]) => v));
+			items = await get<Expense[]>(`/api/companies/${cid}/expenses${qs.size ? `?${qs}` : ''}`);
+			// Deep link from tax checks: /expenses?open=<id>
+			const want = page.url.searchParams.get('open');
+			const hit = want && items.find((e) => e.id === want);
+			if (hit) edit(hit);
+			else if (page.url.searchParams.has('new')) edit(null); // dashboard quick action
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+
+	$effect(() => {
+		cid;
+		untrack(() => {
+			items = null;
+			load();
+			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.provider !== 'none'), () => {});
+		});
+	});
+
+	function edit(e: Expense | null) {
+		editing = e;
+		open = true;
+	}
+
+	function saved(e: Expense) {
+		const list = items ?? [];
+		const i = list.findIndex((x) => x.id === e.id);
+		items = i >= 0 ? list.with(i, e) : [e, ...list];
+		open = false;
+		toast(t('exp.saved'));
+	}
+
+	async function remove(e: Expense) {
+		if (!(await ask({ title: t('exp.delete_title'), body: t('exp.delete_body'), confirm: t('trash.move'), danger: true }))) return;
+		try {
+			await del(`/api/companies/${cid}/expenses/${e.id}`);
+			items = (items ?? []).filter((x) => x.id !== e.id);
+			open = false;
+			toast(t('exp.deleted'));
+		} catch (err) {
+			toastError(err);
+		}
+	}
+
+	// Pending and rejected expenses (approvals) are listed but not counted.
+	const booked = $derived((items ?? []).filter((e) => !e.approval));
+	const net = $derived(sumAmounts(booked.map((e) => e.totals.net_aed)));
+	const recoverable = $derived(sumAmounts(booked.map((e) => e.totals.recoverable_vat_aed)));
+</script>
+
+<svelte:head><title>{t('exp.title')} · {t('app.name')}</title></svelte:head>
+
+<div class="page">
+	<div class="page-head">
+		<div class="stack tight">
+			<h1>{t('exp.title')}</h1>
+			<p class="muted small">{t('exp.sub')}</p>
+		</div>
+		{#if canWrite()}<button class="btn primary" onclick={() => edit(null)}><Icon name="plus" size={18} />{t('exp.new')}</button>{/if}
+	</div>
+
+	<form
+		class="row filter"
+		onsubmit={(e) => {
+			e.preventDefault();
+			load();
+		}}
+	>
+		<Field id="exp-from" label={t('common.from')} type="date" bind:value={from} />
+		<Field id="exp-to" label={t('common.to')} type="date" bind:value={to} />
+		<button class="btn" type="submit">{t('exp.filter')}</button>
+	</form>
+
+	{#if items?.length}
+		<div class="grid c2 totals">
+			<div class="card kpi"><span class="muted small">{t('exp.total_net')}</span><span class="value">{money(net)}</span><span class="small muted">{t('exp.count', { n: booked.length })}{#if booked.length < items.length}{' · '}{t('apr.excluded')}{/if}</span></div>
+			<div class="card kpi"><span class="muted small">{t('exp.total_recoverable')}</span><span class="value">{money(recoverable)}</span></div>
+		</div>
+	{/if}
+
+	<section class="card flush" aria-live="polite">
+		{#if error}
+			<div class="alert danger" role="alert">{error}</div>
+		{:else if !items}
+			<div class="stack" style="padding: 16px">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 44px"></div>{/each}</div>
+		{:else if !items.length}
+			<div class="empty">
+				<h3>{t('exp.empty')}</h3>
+				<p>{t('exp.empty_sub')}</p>
+				{#if canWrite()}<button class="btn primary" style="margin-top: 16px" onclick={() => edit(null)}><Icon name="plus" size={18} />{t('exp.new')}</button>{/if}
+			</div>
+		{:else}
+			<ul class="list">
+				{#each items as e (e.id)}
+					<li>
+						<button type="button" class="list-item item" onclick={() => edit(e)}>
+							<span class="grow stack tight">
+								<span class="strong">{e.supplier_name}{#if e.locked} <Icon name="lock" size={14} />{/if}</span>
+								<span class="small muted">{date(e.date)} · {e.description}</span>
+								<span class="row badges">
+									<span class="badge">{tc('cat', e.category)}</span>
+									<span class="badge info">{tc('treat', e.treatment)}</span>
+									{#if e.approval}<span class="badge {e.approval === 'pending' ? 'warn' : 'danger'}">{tc('aprs', e.approval)}</span>{/if}
+								</span>
+							</span>
+							<span class="stack tight amounts">
+								<span class="num strong">{money(e.totals.net_aed)}</span>
+								{#if Number(e.totals.recoverable_vat_aed)}<span class="num small muted">+ {money(e.totals.recoverable_vat_aed)}</span>{/if}
+							</span>
+						</button>
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	</section>
+</div>
+
+<Modal bind:open title={!editing ? t('exp.new') : editing.locked || !canWrite() ? t('exp.view') : t('exp.edit')} wide>
+	{#key editing}
+		<ExpenseForm
+			{cid}
+			expense={editing}
+			{aiEnabled}
+			onsaved={saved}
+			oncancel={() => (open = false)}
+			ondelete={editing && canWrite() && !editing.locked ? () => remove(editing!) : undefined}
+		/>
+	{/key}
+</Modal>
+
+<style>
+	.filter {
+		align-items: flex-end;
+		margin-block-end: var(--s2);
+	}
+	.totals {
+		margin-block-end: var(--s2);
+	}
+	.item {
+		width: 100%;
+		background: none;
+		border: 0;
+		font: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.badges {
+		gap: 6px;
+	}
+	.amounts {
+		align-items: flex-end;
+		text-align: end;
+	}
+</style>

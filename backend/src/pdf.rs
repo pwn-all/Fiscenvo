@@ -1,0 +1,713 @@
+//! PDF copies of invoices, credit notes and quotes, attached to customer emails and downloadable.
+//! Same content and bilingual labels as the printed view (web/src/lib/components/InvoiceDocument.svelte).
+//! One embedded font covers Latin and Arabic (IBM Plex Sans Arabic, SIL OFL 1.1): rustybuzz shapes
+//! each run and unicode-bidi puts mixed English/Arabic text in visual order.
+use krilla::Document;
+use krilla::color::rgb;
+use krilla::geom::{PathBuilder, Point, Rect};
+use krilla::metadata::Metadata;
+use krilla::num::NormalizedF32;
+use krilla::page::PageSettings;
+use krilla::paint::Fill;
+use krilla::text::{Font, GlyphId, KrillaGlyph};
+use rust_decimal::Decimal;
+use rustybuzz::{Direction, Face, UnicodeBuffer};
+use unicode_bidi::BidiInfo;
+use uuid::Uuid;
+
+use crate::calc::Totals;
+use crate::company::{Address, CompanyProfile};
+use crate::customers::Customer;
+use crate::invoices::InvoiceInput;
+use crate::sales::grouped;
+
+const REGULAR: &[u8] = include_bytes!("../assets/fonts/IBMPlexSansArabic-Regular.ttf");
+const BOLD: &[u8] = include_bytes!("../assets/fonts/IBMPlexSansArabic-Bold.ttf");
+
+// A4 in points, page margin, and where content stops above the page footer.
+const W: f32 = 595.28;
+const H: f32 = 841.89;
+const M: f32 = 40.0;
+const BOTTOM: f32 = H - 60.0;
+
+type Rgb = (u8, u8, u8);
+const INK: Rgb = (24, 24, 27);
+const MUTED: Rgb = (113, 113, 122);
+const RULE: Rgb = (228, 228, 231);
+const SHADE: Rgb = (244, 244, 245);
+const RED: Rgb = (220, 38, 38);
+
+/// Everything one document needs, already decrypted.
+#[derive(Clone)]
+pub struct Doc {
+    /// "invoice", "credit_note", "quote" or "purchase_order" (then `seller` is us, `buyer` the supplier).
+    pub kind: String,
+    pub draft: bool,
+    pub number: String,
+    pub type_code: Option<String>,
+    pub input: InvoiceInput,
+    pub seller: CompanyProfile,
+    pub buyer: Option<Customer>,
+    pub totals: Totals,
+    pub pay_url: Option<String>,
+    pub uuid: Option<Uuid>,
+}
+
+impl Doc {
+    pub fn filename(&self) -> String {
+        let n = self.number.replace(['"', '\\', '/'], "");
+        format!("{}.pdf", if n.is_empty() { "draft".into() } else { n })
+    }
+}
+
+enum Op {
+    Text { x: f32, y: f32, size: f32, bold: bool, color: Rgb, text: String },
+    Rect { x: f32, y: f32, w: f32, h: f32, color: Rgb },
+}
+
+/// A shaped run: its text, glyphs in visual order and advance in ems.
+type Run = (String, Vec<KrillaGlyph>, f32);
+
+struct Shaper {
+    faces: [Face<'static>; 2],
+}
+
+impl Shaper {
+    fn new() -> Self {
+        let face = |data| Face::from_slice(data, 0).expect("embedded font parses");
+        Self { faces: [face(REGULAR), face(BOLD)] }
+    }
+
+    /// Splits one line into direction runs (visual order) and shapes each.
+    fn runs(&self, text: &str, bold: bool) -> Vec<Run> {
+        let face = &self.faces[usize::from(bold)];
+        let upem = face.units_per_em() as f32;
+        let info = BidiInfo::new(text, None);
+        let mut out = Vec::new();
+        for para in &info.paragraphs {
+            let (levels, runs) = info.visual_runs(para, para.range.clone());
+            for r in runs {
+                let s = &text[r.clone()];
+                let mut buf = UnicodeBuffer::new();
+                buf.push_str(s);
+                buf.guess_segment_properties();
+                buf.set_direction(if levels[r.start].is_rtl() {
+                    Direction::RightToLeft
+                } else {
+                    Direction::LeftToRight
+                });
+                let shaped = rustybuzz::shape(face, &[], buf);
+                let mut clusters: Vec<usize> = shaped.glyph_infos().iter().map(|g| g.cluster as usize).collect();
+                clusters.sort_unstable();
+                clusters.dedup();
+                let mut width = 0.0;
+                let glyphs = shaped
+                    .glyph_infos()
+                    .iter()
+                    .zip(shaped.glyph_positions())
+                    .map(|(g, p)| {
+                        let start = g.cluster as usize;
+                        let end = clusters.iter().copied().find(|&c| c > start).unwrap_or(s.len());
+                        width += p.x_advance as f32 / upem;
+                        KrillaGlyph::new(
+                            GlyphId::new(g.glyph_id),
+                            p.x_advance as f32 / upem,
+                            p.x_offset as f32 / upem,
+                            p.y_offset as f32 / upem,
+                            p.y_advance as f32 / upem,
+                            start..end,
+                            None,
+                        )
+                    })
+                    .collect();
+                out.push((s.to_string(), glyphs, width));
+            }
+        }
+        out
+    }
+
+    fn width(&self, text: &str, size: f32, bold: bool) -> f32 {
+        self.runs(text, bold).iter().map(|r| r.2).sum::<f32>() * size
+    }
+
+    /// Word-wraps to `max` points; keeps blank lines; breaks words wider than the column.
+    fn wrap(&self, text: &str, size: f32, bold: bool, max: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        for para in text.lines() {
+            let mut line = String::new();
+            for word in para.split_whitespace() {
+                let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                if line.is_empty() || self.width(&candidate, size, bold) <= max {
+                    line = candidate;
+                } else {
+                    lines.push(std::mem::replace(&mut line, word.to_string()));
+                }
+                while line.chars().count() > 1 && self.width(&line, size, bold) > max {
+                    let mut head = String::new();
+                    for c in line.chars() {
+                        if !head.is_empty() && self.width(&format!("{head}{c}"), size, bold) > max {
+                            break;
+                        }
+                        head.push(c);
+                    }
+                    line = line[head.len()..].to_string();
+                    lines.push(head);
+                }
+            }
+            lines.push(line);
+        }
+        lines
+    }
+}
+
+struct Layout {
+    sh: Shaper,
+    pages: Vec<Vec<Op>>,
+}
+
+impl Layout {
+    fn op(&mut self, op: Op) {
+        self.pages.last_mut().expect("a page is open").push(op);
+    }
+    fn text(&mut self, x: f32, y: f32, size: f32, bold: bool, color: Rgb, text: &str) {
+        if !text.trim().is_empty() {
+            self.op(Op::Text { x, y, size, bold, color, text: text.to_string() });
+        }
+    }
+    fn right(&mut self, right: f32, y: f32, size: f32, bold: bool, color: Rgb, text: &str) {
+        let w = self.sh.width(text, size, bold);
+        self.text(right - w, y, size, bold, color, text);
+    }
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgb) {
+        self.op(Op::Rect { x, y, w, h, color });
+    }
+    /// Wrapped lines at the left margin from baseline `y`; returns the baseline after the last line.
+    fn para(&mut self, mut y: f32, max: f32, size: f32, bold: bool, color: Rgb, text: &str) -> f32 {
+        for line in self.sh.wrap(text, size, bold, max) {
+            self.text(M, y, size, bold, color, &line);
+            y += size * 1.4;
+        }
+        y
+    }
+    /// "Label: value" with the value in bold.
+    fn pair(&mut self, x: f32, y: f32, size: f32, label: &str, value: &str) {
+        let label = format!("{label}: ");
+        self.text(x, y, size, false, INK, &label);
+        let w = self.sh.width(&label, size, false);
+        self.text(x + w, y, size, true, INK, value);
+    }
+}
+
+fn hex(s: &str) -> Option<Rgb> {
+    let s = s.strip_prefix('#')?;
+    let n = u32::from_str_radix(s, 16).ok().filter(|_| s.len() == 6)?;
+    Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
+}
+
+fn day(s: &str) -> String {
+    s.split('-').rev().collect::<Vec<_>>().join("/")
+}
+
+fn address(a: &Address) -> String {
+    let po = a.po_box.as_ref().map(|p| format!("P.O. Box {p}"));
+    let country = (a.country != "AE").then(|| a.country.clone());
+    [
+        a.building.clone(),
+        Some(a.street.clone()),
+        a.additional.clone(),
+        Some(a.city.clone()),
+        a.region.clone(),
+        po,
+        country,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+fn emirate(code: Option<&str>) -> String {
+    let (en, ar) = match code.unwrap_or_default() {
+        "AUH" => ("Abu Dhabi", "أبوظبي"),
+        "DXB" => ("Dubai", "دبي"),
+        "SHJ" => ("Sharjah", "الشارقة"),
+        "AJM" => ("Ajman", "عجمان"),
+        "UAQ" => ("Umm Al Quwain", "أم القيوين"),
+        "RAK" => ("Ras Al Khaimah", "رأس الخيمة"),
+        "FUJ" => ("Fujairah", "الفجيرة"),
+        _ => return String::new(),
+    };
+    format!("{en} / {ar}")
+}
+
+fn unit(code: &str) -> &str {
+    match code {
+        "H87" => "piece",
+        "C62" => "unit",
+        "HUR" => "hour",
+        "DAY" => "day",
+        "MON" => "month",
+        "KGM" => "kg",
+        "MTR" => "metre",
+        "LTR" => "litre",
+        "E48" => "service",
+        other => other,
+    }
+}
+
+fn category(c: &str) -> &'static str {
+    match c {
+        "S" => "Standard 5%",
+        "Z" => "Zero-rated 0%",
+        "E" => "Exempt",
+        "O" => "Out of scope",
+        "AE" => "Reverse charge",
+        _ => "",
+    }
+}
+
+fn reason(code: &str) -> &'static str {
+    match code {
+        "DL8.61.1.A" => "Supply cancelled / إلغاء التوريد",
+        "DL8.61.1.B" => "Tax treatment changed / تغيّر المعاملة الضريبية",
+        "DL8.61.1.C" => "Consideration altered / تعديل المقابل",
+        "DL8.61.1.D" => "Goods or services returned / إرجاع السلع أو الخدمات",
+        "DL8.61.1.E" => "Tax charged in error / احتساب الضريبة عن طريق الخطأ",
+        "VD" => "Volume discount / خصم على الكمية",
+        _ => "",
+    }
+}
+
+/// English and Arabic label; the Arabic is a right-to-left isolate so its brackets stay with it.
+fn bi(en: &str, ar: &str) -> String {
+    format!("{en} · \u{2067}{ar}\u{2069}")
+}
+
+fn qty(d: Decimal) -> String {
+    let n = d.normalize();
+    if n.fract().is_zero() { grouped(n).trim_end_matches(".00").to_string() } else { n.to_string() }
+}
+
+pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
+    let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+    let (s, i, t) = (&d.seller, &d.input, &d.totals);
+    let accent = s.brand_color.as_deref().and_then(hex).unwrap_or((14, 124, 102));
+    let quote = d.kind == "quote";
+    let po = d.kind == "purchase_order";
+    let (title_en, title_ar) = match (d.kind.as_str(), d.type_code.as_deref()) {
+        ("quote", _) => ("Quotation", "عرض سعر"),
+        ("purchase_order", _) => ("Purchase Order", "أمر شراء"),
+        ("credit_note", _) => ("Tax Credit Note", "إشعار دائن ضريبي"),
+        (_, Some("480")) => ("Invoice", "فاتورة"),
+        _ => ("Tax Invoice", "فاتورة ضريبية"),
+    };
+    let foreign = i.currency != "AED";
+    let content = W - 2.0 * M;
+
+    // Header: seller on the left, title on the right.
+    let left_w = content - 200.0;
+    let mut y = M + 14.0;
+    y = l.para(y, left_w, 13.0, true, INK, &s.legal_name);
+    if let Some(ar) = s.legal_name_ar.as_deref() {
+        y = l.para(y, left_w, 11.0, true, INK, ar);
+    }
+    y = l.para(y + 2.0, left_w, 8.5, false, MUTED, &address(&s.address));
+    y = l.para(y, left_w, 8.5, false, MUTED, &emirate(s.address.emirate.as_deref()));
+    if let Some(trn) = s.trn.as_deref() {
+        l.pair(M, y, 8.5, &bi("TRN", "الرقم الضريبي"), trn);
+        y += 12.0;
+    }
+    let contact = [s.phone.as_deref(), s.email.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    y = l.para(y, left_w, 8.5, false, MUTED, &contact);
+    l.right(W - M, M + 18.0, 20.0, true, accent, title_en);
+    l.right(W - M, M + 42.0, 16.0, true, accent, title_ar);
+    let mut ry = M + 62.0;
+    if d.draft {
+        l.right(W - M, ry, 10.0, true, RED, &bi("DRAFT", "مسودة"));
+        ry += 14.0;
+    }
+    y = y.max(ry) + 4.0;
+    l.rect(M, y, content, 1.5, accent);
+    y += 20.0;
+
+    // Buyer on the left, document facts on the right.
+    let half = content / 2.0 - 10.0;
+    let fx = M + content / 2.0 + 10.0;
+    let to = if po { bi("Supplier", "المورد") } else { bi("Bill to", "فاتورة إلى") };
+    let mut by = l.para(y, half, 7.5, true, MUTED, &to);
+    if let Some(b) = d.buyer.as_ref().map(|c| &c.data) {
+        by = l.para(by + 2.0, half, 10.0, true, INK, b.legal_name());
+        if let Some(ar) = b.legal_name_ar.as_deref() {
+            by = l.para(by, half, 9.5, false, INK, ar);
+        }
+        by = l.para(by, half, 8.5, false, MUTED, &address(&b.address));
+        by = l.para(by, half, 8.5, false, MUTED, &emirate(b.address.emirate.as_deref()));
+        if let Some(trn) = b.trn.as_deref() {
+            l.pair(M, by, 8.5, &bi("TRN", "الرقم الضريبي"), trn);
+            by += 12.0;
+        }
+    }
+    let mut facts: Vec<(String, String)> = vec![
+        (bi("Number", "الرقم"), if d.number.is_empty() { "—".into() } else { d.number.clone() }),
+        (bi("Date", "التاريخ"), day(&i.issue_date)),
+    ];
+    if let Some(due) = i.due_date.as_deref() {
+        let label = if quote {
+            bi("Valid until", "صالح حتى")
+        } else if po {
+            bi("Expected by", "موعد التسليم")
+        } else {
+            bi("Due date", "تاريخ الاستحقاق")
+        };
+        facts.push((label, day(due)));
+    }
+    if let Some(sd) = i.supply_date.as_deref() {
+        facts.push((bi("Date of supply", "تاريخ التوريد"), day(sd)));
+    }
+    if let Some(po) = i.purchase_order.as_deref() {
+        facts.push((bi("PO", "أمر الشراء"), po.to_string()));
+    }
+    if let Some(cn) = &i.credit_note {
+        if let Some(n) = cn.original_number.as_deref() {
+            let date = cn.original_issue_date.as_deref().map(day).unwrap_or_default();
+            facts.push((bi("Original invoice", "الفاتورة الأصلية"), format!("{n} {date}").trim().to_string()));
+        }
+        let why = [Some(reason(&cn.reason_code)), cn.reason.as_deref()].into_iter().flatten().collect::<Vec<_>>();
+        facts.push((bi("Reason", "السبب"), why.join("\n")));
+    }
+    if foreign {
+        let rate = i.exchange_rate.map(|r| r.normalize().to_string()).unwrap_or_default();
+        facts.push((bi("Exchange rate", "سعر الصرف"), format!("1 {} = {rate} AED", i.currency)));
+    }
+    let mut fy = y;
+    for (label, value) in &facts {
+        l.text(fx, fy, 8.0, false, MUTED, label);
+        let lw = l.sh.width(label, 8.0, false) + 8.0;
+        for line in l.sh.wrap(value, 8.5, true, half - lw) {
+            l.right(W - M, fy, 8.5, true, INK, &line);
+            fy += 12.0;
+        }
+    }
+    y = by.max(fy) + 10.0;
+
+    // Line items. Columns: #, description, qty, unit price, discount, VAT, amount.
+    let widths = [18.0, 0.0, 66.0, 66.0, 34.0, 50.0, 76.0];
+    let desc_w = content - widths.iter().sum::<f32>();
+    let mut xs = [M; 8];
+    for c in 0..7 {
+        xs[c + 1] = xs[c] + if c == 1 { desc_w } else { widths[c] };
+    }
+    let net_label = format!("Amount ({})", i.currency);
+    let heads = [
+        ("#", ""),
+        ("Description", "الوصف"),
+        ("Qty", "الكمية"),
+        ("Unit price", "سعر الوحدة"),
+        ("Disc.", "الخصم"),
+        ("VAT", "الضريبة"),
+        (net_label.as_str(), "المبلغ"),
+    ];
+    let header = |l: &mut Layout, y: f32| -> f32 {
+        l.rect(M, y, content, 28.0, SHADE);
+        for (c, (en, ar)) in heads.iter().enumerate() {
+            if c <= 1 {
+                l.text(xs[c] + 4.0, y + 11.0, 7.5, true, INK, en);
+                l.text(xs[c] + 4.0, y + 22.0, 7.5, false, MUTED, ar);
+            } else {
+                l.right(xs[c + 1] - 4.0, y + 11.0, 7.5, true, INK, en);
+                l.right(xs[c + 1] - 4.0, y + 22.0, 7.5, false, MUTED, ar);
+            }
+        }
+        y + 28.0
+    };
+    y = header(&mut l, y);
+    for (n, line) in i.lines.iter().enumerate() {
+        let mut desc = l.sh.wrap(&line.description, 8.5, false, desc_w - 8.0);
+        if let Some(hs) = line.hs_code.as_deref() {
+            desc.push(format!("HS {hs}"));
+        }
+        let h = desc.len().max(1) as f32 * 12.0 + 8.0;
+        if y + h > BOTTOM {
+            l.pages.push(Vec::new());
+            y = header(&mut l, M);
+        }
+        let base = y + 13.0;
+        l.text(xs[0] + 4.0, base, 8.5, false, MUTED, &(n + 1).to_string());
+        for (k, text) in desc.iter().enumerate() {
+            let muted = line.hs_code.is_some() && k == desc.len() - 1;
+            l.text(
+                xs[1] + 4.0,
+                base + k as f32 * 12.0,
+                if muted { 7.5 } else { 8.5 },
+                false,
+                if muted { MUTED } else { INK },
+                text,
+            );
+        }
+        let rate = match line.tax_category.as_str() {
+            "S" | "AE" => "5%",
+            "Z" => "0%",
+            c => category(c),
+        };
+        let cells = [
+            format!("{} {}", qty(line.quantity), unit(&line.unit_code)),
+            grouped(line.unit_price),
+            line.discount_percent.filter(|p| !p.is_zero()).map(|p| format!("{}%", p.normalize())).unwrap_or("—".into()),
+            rate.to_string(),
+            t.lines.get(n).map(|lt| grouped(lt.net)).unwrap_or_default(),
+        ];
+        for (c, cell) in cells.iter().enumerate() {
+            l.right(xs[c + 3] - 4.0, base, 8.5, false, INK, cell);
+        }
+        y += h;
+        l.rect(M, y, content, 0.6, RULE);
+    }
+    y += 16.0;
+
+    // Totals on the right, payment details and notes on the left.
+    let sx = W - M - 280.0;
+    let mut sums: Vec<(String, String, bool)> =
+        vec![(bi("Total excl. VAT", "الإجمالي دون الضريبة"), grouped(t.tax_exclusive), false)];
+    for b in &t.breakdown {
+        sums.push((format!("{} · {}", category(&b.category), grouped(b.taxable)), grouped(b.tax), false));
+    }
+    sums.push((bi("VAT", "ضريبة القيمة المضافة"), grouped(t.tax_total), false));
+    let grand = sums.len();
+    sums.push((
+        bi("Total incl. VAT", "الإجمالي شامل الضريبة"),
+        format!("{} {}", i.currency, grouped(t.tax_inclusive)),
+        true,
+    ));
+    if foreign {
+        sums.push((bi("VAT (AED)", "الضريبة (درهم)"), format!("AED {}", grouped(t.tax_total_aed)), false));
+        sums.push((
+            bi("Total incl. VAT (AED)", "الإجمالي شامل الضريبة (درهم)"),
+            format!("AED {}", grouped(t.tax_inclusive_aed)),
+            false,
+        ));
+    }
+    if d.kind == "invoice" && t.paid > Decimal::ZERO {
+        sums.push((bi("Paid", "المدفوع"), grouped(t.paid), false));
+        sums.push((bi("Balance due", "الرصيد المستحق"), format!("{} {}", i.currency, grouped(t.due)), true));
+    }
+    if y + sums.len() as f32 * 16.0 + 8.0 > BOTTOM {
+        l.pages.push(Vec::new());
+        y = M + 10.0;
+    }
+    let mut sy = y;
+    for (k, (label, value, strong)) in sums.iter().enumerate() {
+        let small = k > 0 && k < grand - 1;
+        if k == grand {
+            l.rect(sx - 6.0, sy - 12.0, W - M - sx + 6.0, 20.0, SHADE);
+        }
+        let (size, color) = if small { (7.5, MUTED) } else { (8.5, INK) };
+        l.text(sx, sy, size, *strong, color, label);
+        l.right(
+            W - M - 4.0,
+            sy,
+            if k == grand { 10.0 } else { size },
+            *strong,
+            if k == grand { accent } else { color },
+            value,
+        );
+        sy += if k == grand { 20.0 } else { 15.0 };
+    }
+
+    let nw = sx - M - 24.0;
+    let mut notes: Vec<(String, f32, bool, Rgb)> = Vec::new();
+    let mut add = |text: String, size: f32, bold: bool, color: Rgb| notes.push((text, size, bold, color));
+    // An order is paid by us: our bank details would only confuse the supplier.
+    if let Some(bank) = s.bank.as_ref().filter(|b| b.iban.is_some() && !po) {
+        add(bi("Bank details", "البيانات البنكية"), 7.5, true, MUTED);
+        let name = [bank.bank_name.as_deref(), bank.account_name.as_deref()].into_iter().flatten().collect::<Vec<_>>();
+        add(name.join(" · "), 8.5, false, INK);
+        let swift = bank.swift.as_deref().map(|s| format!(" · SWIFT {s}")).unwrap_or_default();
+        add(format!("IBAN {}{swift}", bank.iban.as_deref().unwrap_or_default()), 8.5, true, INK);
+    }
+    if let Some(n) = i.notes.as_deref() {
+        add(bi("Notes", "ملاحظات"), 7.5, true, MUTED);
+        add(n.to_string(), 8.5, false, INK);
+    }
+    if let Some(terms) = i.terms.as_deref() {
+        add(terms.to_string(), 8.5, false, INK);
+    }
+    if let Some(url) = d.pay_url.as_deref() {
+        add(bi("Pay online", "ادفع عبر الإنترنت"), 7.5, true, MUTED);
+        add(url.to_string(), 8.5, false, accent);
+    }
+    let mut ny = y;
+    for (k, (text, size, bold, color)) in notes.iter().enumerate() {
+        if k > 0 && *size < 8.0 {
+            ny += 6.0; // space before each caption
+        }
+        for line in l.sh.wrap(text, *size, *bold, nw) {
+            if ny > BOTTOM {
+                l.pages.push(Vec::new());
+                ny = M + 10.0;
+            }
+            l.text(M, ny, *size, *bold, *color, &line);
+            ny += size * 1.4;
+        }
+    }
+    y = ny.max(sy) + 12.0;
+
+    let mut tail: Vec<(String, f32)> = Vec::new();
+    if let Some(f) = s.invoice_footer.as_deref() {
+        tail.push((f.to_string(), 8.0));
+    }
+    if let Some(u) = d.uuid {
+        tail.push((format!("UUID {u}"), 7.0));
+    }
+    for (text, size) in tail {
+        for line in l.sh.wrap(&text, size, false, content) {
+            if y > BOTTOM {
+                l.pages.push(Vec::new());
+                y = M + 10.0;
+            }
+            l.text(M, y, size, false, MUTED, &line);
+            y += size * 1.4;
+        }
+    }
+
+    // Page footer: who and which document, and page numbers.
+    let pages = l.pages.len();
+    let label = format!("{title_en} {}", d.number);
+    for p in 0..pages {
+        let mut footer = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+        footer.rect(M, H - 40.0, content, 0.6, RULE);
+        footer.text(M, H - 26.0, 7.5, false, MUTED, &format!("{} · {}", s.display_name(), label.trim()));
+        footer.right(W - M, H - 26.0, 7.5, false, MUTED, &format!("{} / {pages}", p + 1));
+        let ops = footer.pages.pop().unwrap_or_default();
+        l.pages[p].extend(ops);
+    }
+    finish(&l, &format!("{title_en} {}", d.number))
+}
+
+fn finish(l: &Layout, title: &str) -> Result<Vec<u8>, String> {
+    let fonts = [REGULAR, BOLD].map(|data| Font::new(data.into(), 0).expect("embedded font parses"));
+    let mut doc = Document::new();
+    doc.set_metadata(Metadata::new().title(title.trim().to_string()).creator("Fiscenvo".into()));
+    let size = PageSettings::from_wh(W, H).expect("A4 is a valid size");
+    for ops in &l.pages {
+        let mut page = doc.start_page_with(size.clone());
+        let mut surface = page.surface();
+        for op in ops {
+            let color = match op {
+                Op::Text { color, .. } | Op::Rect { color, .. } => *color,
+            };
+            surface.set_fill(Some(Fill {
+                paint: rgb::Color::new(color.0, color.1, color.2).into(),
+                opacity: NormalizedF32::ONE,
+                rule: Default::default(),
+            }));
+            match op {
+                Op::Text { x, y, size, bold, text, .. } => {
+                    let mut x = *x;
+                    for (run, glyphs, width) in l.sh.runs(text, *bold) {
+                        let font = fonts[usize::from(*bold)].clone();
+                        surface.draw_glyphs(Point::from_xy(x, *y), &glyphs, font, &run, *size, false);
+                        x += width * size;
+                    }
+                }
+                Op::Rect { x, y, w, h, .. } => {
+                    if let Some(r) = Rect::from_xywh(*x, *y, *w, *h) {
+                        let mut pb = PathBuilder::new();
+                        pb.push_rect(r);
+                        if let Some(path) = pb.finish() {
+                            surface.draw_path(&path);
+                        }
+                    }
+                }
+            }
+        }
+        surface.finish();
+        page.finish();
+    }
+    doc.finish().map_err(|e| format!("PDF: {e:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::customers::CustomerData;
+    use crate::invoices::Line;
+
+    #[test]
+    fn long_invoice_with_arabic_buyer_spans_pages() {
+        let lines: Vec<Line> = (0..60)
+            .map(|n| Line {
+                description: format!(
+                    "Consulting services, phase {n}, including travel and a long explanation that wraps"
+                ),
+                quantity: Decimal::from(n + 1),
+                unit_code: "HUR".into(),
+                unit_price: Decimal::new(125_050, 2),
+                tax_category: "S".into(),
+                ..Default::default()
+            })
+            .collect();
+        let totals = crate::calc::compute(&lines, &[], Decimal::ONE);
+        let doc = Doc {
+            kind: "invoice".into(),
+            draft: false,
+            number: "INV-2026-0001".into(),
+            type_code: Some("388".into()),
+            input: InvoiceInput {
+                issue_date: "2026-12-10".into(),
+                due_date: Some("2027-01-09".into()),
+                currency: "USD".into(),
+                exchange_rate: Some(Decimal::new(36725, 4)),
+                notes: Some("Thank you for your business.\nPlease quote the invoice number.".into()),
+                lines,
+                ..Default::default()
+            },
+            seller: CompanyProfile {
+                legal_name: "Falcon Trading LLC".into(),
+                legal_name_ar: Some("فالكون للتجارة ذ.م.م".into()),
+                trn: Some("100123456700003".into()),
+                address: Address {
+                    street: "Sheikh Zayed Road".into(),
+                    city: "Dubai".into(),
+                    emirate: Some("DXB".into()),
+                    country: "AE".into(),
+                    ..Default::default()
+                },
+                bank: Some(crate::company::Bank {
+                    bank_name: Some("Emirates NBD".into()),
+                    iban: Some("AE070331234567890123456".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            buyer: Some(Customer {
+                id: Uuid::nil(),
+                data: CustomerData { name: "شركة النور للتجارة 12".into(), ..Default::default() },
+                created_at: String::new(),
+                updated_at: String::new(),
+            }),
+            totals,
+            pay_url: Some("https://checkout.stripe.com/c/pay/cs_test_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0".into()),
+            uuid: Some(Uuid::nil()),
+        };
+        let pdf = render(&doc).unwrap();
+        if let Ok(path) = std::env::var("PDF_SAMPLE") {
+            std::fs::write(path, &pdf).unwrap(); // to look at the layout
+        }
+        assert!(pdf.starts_with(b"%PDF-"));
+        let text = String::from_utf8_lossy(&pdf);
+        let pages = text.matches("/Type/Page").count() - text.matches("/Type/Pages").count();
+        assert!(pages > 1, "expected several pages, found {pages}");
+    }
+
+    #[test]
+    fn mixed_direction_text_keeps_digits_in_order() {
+        let sh = Shaper::new();
+        // An RTL paragraph with a number: three runs, the digits shaped left to right.
+        let runs = sh.runs("شارع 12 دبي", false);
+        assert!(runs.iter().any(|r| r.0.contains("12")), "{:?}", runs.iter().map(|r| &r.0).collect::<Vec<_>>());
+        assert!(sh.width("Total", 10.0, true) > 0.0);
+        assert_eq!(sh.wrap("a b c", 10.0, false, 1000.0), vec!["a b c"]);
+        assert!(sh.wrap(&"x".repeat(200), 10.0, false, 100.0).len() > 1);
+    }
+}

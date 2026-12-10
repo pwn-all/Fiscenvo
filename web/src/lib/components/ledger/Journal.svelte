@@ -1,0 +1,272 @@
+<script lang="ts">
+	// Manual journal entries (never deleted, only reversed) and the full list of postings.
+	import { untrack } from 'svelte';
+	import { get, post } from '#lib/api.ts';
+	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, money, today } from '#lib/format.ts';
+	import { paginate } from '#lib/paging.ts';
+	import { accountName, type Account, type Journal, type JournalLine, type Posting } from '#lib/ledger.ts';
+	import Field from '#lib/components/Field.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import Pager from '#lib/components/Pager.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+
+	let { cid, accounts }: { cid: string; accounts: Account[] } = $props();
+	const base = $derived(`/api/companies/${cid}/ledger`);
+
+	let view = $state<'manual' | 'all'>('manual');
+	let journals = $state<Journal[] | null>(null);
+	let postings = $state<Posting[] | null>(null);
+	let error = $state('');
+	let from = $state(`${today().slice(0, 4)}-01-01`);
+	let to = $state(today());
+	let page = $state(1);
+	let size = $state(25);
+
+	const names = $derived(new Map(accounts.map((a) => [a.code, accountName(a)])));
+	const accountOptions = $derived([{ value: '', label: t('lg.pick_account') }, ...accounts.map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` }))]);
+
+	async function loadJournals() {
+		try {
+			journals = await get<Journal[]>(`${base}/journals`);
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+	$effect(() => {
+		cid;
+		untrack(loadJournals);
+	});
+	$effect(() => {
+		if (view !== 'all') return;
+		const q = `${base}/postings?from=${from}&to=${to}`;
+		untrack(async () => {
+			try {
+				postings = await get<Posting[]>(q);
+				page = 1;
+			} catch (e) {
+				error = errorText(e);
+			}
+		});
+	});
+	const shown = $derived.by(() => {
+		const list = postings ?? [];
+		const { start, end } = paginate(list.length, page, size);
+		return list.slice().reverse().slice(start, end);
+	});
+
+	// New entry ------------------------------------------------------------------------------
+	let open = $state(false);
+	let form = $state({ date: today(), memo: '', reference: '', lines: [] as JournalLine[] });
+	let errors = $state<Record<string, string>>({});
+	let busy = $state(false);
+	const sum = (k: 'debit' | 'credit') => form.lines.reduce((s, l) => s + Math.round(Number(l[k] || 0) * 100), 0);
+	const diff = $derived(sum('debit') - sum('credit'));
+	const ok = $derived(diff === 0 && sum('debit') > 0 && form.lines.every((l) => l.account && (Number(l.debit) > 0) !== (Number(l.credit) > 0)));
+
+	function newEntry() {
+		form = { date: today(), memo: '', reference: '', lines: [{ account: '', debit: '', credit: '' }, { account: '', debit: '', credit: '' }] };
+		errors = {};
+		open = true;
+	}
+
+	async function save(e: SubmitEvent) {
+		e.preventDefault();
+		busy = true;
+		errors = {};
+		try {
+			await post(`${base}/journals`, {
+				date: form.date,
+				memo: form.memo,
+				reference: form.reference || undefined,
+				lines: form.lines.map((l) => ({ account: l.account, debit: l.debit || '0', credit: l.credit || '0' }))
+			});
+			open = false;
+			toast(t('lg.journal_saved'));
+			await loadJournals();
+		} catch (err) {
+			errors = fieldErrors(err);
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function reverse(j: Journal) {
+		const yes = await ask({ title: t('lg.reverse_title'), body: t('lg.reverse_body', { memo: j.memo }), confirm: t('lg.reverse') });
+		if (!yes) return;
+		try {
+			await post(`${base}/journals/${j.id}/reverse`, { date: today() });
+			toast(t('lg.reversed_done'));
+			await loadJournals();
+		} catch (e) {
+			toastError(e);
+		}
+	}
+	const total = (j: Journal) => j.lines.reduce((s, l) => s + Number(l.debit || 0), 0).toFixed(2);
+</script>
+
+<div class="stack">
+	<div class="row between">
+		<div class="tabs" role="tablist">
+			<button role="tab" aria-selected={view === 'manual'} onclick={() => (view = 'manual')}>{t('lg.journal.manual')}</button>
+			<button role="tab" aria-selected={view === 'all'} onclick={() => (view = 'all')}>{t('lg.journal.all')}</button>
+		</div>
+		{#if canWrite()}<button class="btn primary" onclick={newEntry}><Icon name="plus" size={18} />{t('lg.journal.new')}</button>{/if}
+	</div>
+	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+
+	{#if view === 'manual'}
+		<p class="small muted">{t('lg.journal.hint')}</p>
+		{#if !journals}
+			<div class="skeleton" style="height: 160px"></div>
+		{:else if !journals.length}
+			<div class="card empty"><h3>{t('lg.journal.empty')}</h3><p>{t('lg.journal.empty_sub')}</p></div>
+		{:else}
+			<ul class="card flush list">
+				{#each journals as j (j.id)}
+					<li class="entry">
+						<div class="row between">
+							<div class="stack tiny">
+								<span class="strong">{j.memo}</span>
+								<span class="small muted">{date(j.date)}{#if j.reference} · {j.reference}{/if}</span>
+							</div>
+							<div class="row">
+								{#if j.reverses}<span class="badge info">{t('lg.reversal')}</span>{/if}
+								{#if j.reversed}<span class="badge">{t('lg.reversed')}</span>{/if}
+								<span class="strong num">{money(total(j))}</span>
+								{#if canWrite() && !j.reversed && !j.reverses}<button class="btn sm ghost" onclick={() => reverse(j)}>{t('lg.reverse')}</button>{/if}
+							</div>
+						</div>
+						<table class="lines">
+							<tbody>
+								{#each j.lines as l, i (i)}
+									<tr><td><span class="code">{l.account}</span>{names.get(l.account) ?? l.account}</td><td class="num">{Number(l.debit) ? money(l.debit) : ''}</td><td class="num">{Number(l.credit) ? money(l.credit) : ''}</td></tr>
+								{/each}
+							</tbody>
+						</table>
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	{:else}
+		<div class="filters">
+			<Field id="pj-from" label={t('lg.from')} type="date" bind:value={from} />
+			<Field id="pj-to" label={t('lg.to')} type="date" bind:value={to} />
+		</div>
+		{#if !postings}
+			<div class="skeleton" style="height: 200px"></div>
+		{:else}
+			<ul class="card flush list">
+				{#each shown as p, i (i)}
+					<li class="entry">
+						<div class="row between">
+							<div class="stack tiny">
+								<span><span class="badge">{tc('lg.src', p.source)}</span> <span class="strong">{p.reference}</span></span>
+								<span class="small muted">{date(p.date)} · {p.memo}</span>
+							</div>
+						</div>
+						<table class="lines">
+							<tbody>
+								{#each p.lines as l, k (k)}
+									<tr><td><span class="code">{l.account}</span>{names.get(l.account) ?? l.account}</td><td class="num">{Number(l.debit) ? money(l.debit) : ''}</td><td class="num">{Number(l.credit) ? money(l.credit) : ''}</td></tr>
+								{/each}
+							</tbody>
+						</table>
+					</li>
+				{:else}
+					<li class="entry muted">{t('lg.no_postings')}</li>
+				{/each}
+			</ul>
+			<Pager total={postings.length} bind:page bind:size storageKey="ledger_postings_size" />
+		{/if}
+	{/if}
+</div>
+
+<Modal bind:open title={t('lg.journal.new')} wide>
+	<form class="stack" onsubmit={save} novalidate>
+		<div class="grid c3">
+			<Field id="je-date" label={t('lg.date')} type="date" bind:value={form.date} error={errors.date} />
+			<Field id="je-ref" label={t('lg.reference')} bind:value={form.reference} optional error={errors.reference} />
+			<Field id="je-memo" label={t('lg.memo')} bind:value={form.memo} error={errors.memo} />
+		</div>
+		<div class="stack tight">
+			{#each form.lines as l, i (i)}
+				<div class="jl">
+					<Field id="je-acc-{i}" label={t('lg.account')} bind:value={l.account} options={accountOptions} error={errors[`lines.${i}.account`]} />
+					<Field id="je-dr-{i}" label={t('lg.debit')} bind:value={l.debit} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.debit`]} oninput={() => Number(l.debit) && (l.credit = '')} />
+					<Field id="je-cr-{i}" label={t('lg.credit')} bind:value={l.credit} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.credit`]} oninput={() => Number(l.credit) && (l.debit = '')} />
+					<button type="button" class="btn ghost icon" aria-label={t('lg.remove_line')} disabled={form.lines.length <= 2} onclick={() => form.lines.splice(i, 1)}><Icon name="trash" size={18} /></button>
+				</div>
+			{/each}
+			<button type="button" class="btn sm" style="align-self: flex-start" onclick={() => form.lines.push({ account: '', debit: '', credit: '' })}><Icon name="plus" size={16} />{t('lg.add_line')}</button>
+		</div>
+		<div class="totals">
+			<span>{t('lg.debit')} <strong>{money((sum('debit') / 100).toFixed(2))}</strong></span>
+			<span>{t('lg.credit')} <strong>{money((sum('credit') / 100).toFixed(2))}</strong></span>
+			<span class="badge {diff === 0 ? 'ok' : 'warn'}">{diff === 0 ? t('lg.bs.balanced') : t('lg.difference', { amount: money((Math.abs(diff) / 100).toFixed(2)) })}</span>
+		</div>
+		{#if errors.lines}<p class="err" role="alert">{t(`err.${errors.lines}` as never)}</p>{/if}
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (open = false)}>{t('common.cancel')}</button>
+			<button class="btn primary" disabled={!ok || busy}>{busy ? t('common.loading') : t('lg.post')}</button>
+		</div>
+	</form>
+</Modal>
+
+<style>
+	.filters {
+		display: grid;
+		gap: var(--s2);
+		grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+		max-width: 520px;
+	}
+	.entry {
+		padding: 14px var(--s3);
+	}
+	.stack.tiny {
+		gap: 2px;
+	}
+	.lines {
+		width: 100%;
+		margin-block-start: 8px;
+		border-collapse: collapse;
+		font-size: 0.88rem;
+	}
+	.lines td {
+		padding: 3px 0;
+		color: var(--muted);
+	}
+	.lines .num {
+		width: 9rem;
+		text-align: end;
+	}
+	.code {
+		display: inline-block;
+		min-width: 3.4em;
+		font-variant-numeric: tabular-nums;
+	}
+	.jl {
+		display: grid;
+		grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto;
+		gap: var(--s1);
+		align-items: end;
+	}
+	.totals {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--s2);
+		align-items: center;
+		justify-content: flex-end;
+	}
+	@media (max-width: 639px) {
+		.jl {
+			grid-template-columns: 1fr 1fr auto;
+		}
+		.jl > :global(:first-child) {
+			grid-column: 1 / -1;
+		}
+	}
+</style>

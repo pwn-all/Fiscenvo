@@ -1,0 +1,100 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { get } from '#lib/api.ts';
+	import { t } from '#lib/i18n/index.svelte.ts';
+	import { isLei, isTrn } from '#lib/validators.ts';
+	import type { CompanyProfile } from '#lib/types.ts';
+	import Field from './Field.svelte';
+
+	let { profile = $bindable(), errors = {} }: { profile: CompanyProfile; errors?: Record<string, string> } = $props();
+
+	type Gleif = { lei: string; legal_name: string; status: string; country: string; registration_status: string };
+	let gleif = $state<Gleif | null>(null);
+	let gleifState = $state<'idle' | 'busy' | 'missing'>('idle');
+
+	// TIN mirrors the first 10 TRN digits until the user types their own.
+	let derivedTin = untrack(() => profile.trn?.slice(0, 10) ?? '');
+	function onTrn() {
+		profile.trn = (profile.trn ?? '').replace(/\D/g, '');
+		if (!profile.tin || profile.tin === derivedTin) {
+			derivedTin = isTrn(profile.trn) ? profile.trn.slice(0, 10) : '';
+			profile.tin = derivedTin;
+		}
+	}
+
+	async function verifyLei() {
+		const lei = (profile.lei ?? '').trim().toUpperCase();
+		profile.lei = lei;
+		if (!isLei(lei)) return;
+		gleifState = 'busy';
+		gleif = null;
+		try {
+			gleif = await get<Gleif>(`/api/lookup/lei/${encodeURIComponent(lei)}`);
+			gleifState = 'idle';
+		} catch {
+			gleifState = 'missing';
+		}
+	}
+
+	const mismatch = $derived(
+		!!gleif && gleif.legal_name.trim().toLowerCase() !== profile.legal_name.trim().toLowerCase()
+	);
+</script>
+
+<div class="stack">
+	<label class="check">
+		<input type="checkbox" bind:checked={profile.vat_registered} />
+		<span>{t('f.vat_registered')}</span>
+	</label>
+	<div class="grid c2">
+		<Field
+			id="co-trn"
+			label={t('f.trn')}
+			bind:value={profile.trn}
+			optional={!profile.vat_registered}
+			inputmode="numeric"
+			maxlength={15}
+			dir="ltr"
+			hint={t('h.trn')}
+			error={errors.trn}
+			oninput={onTrn}
+		/>
+		<Field id="co-tin" label={t('f.tin')} bind:value={profile.tin} optional inputmode="numeric" maxlength={10} dir="ltr" hint={t('h.tin')} error={errors.tin} />
+		<Field id="co-ct_trn" label={t('f.ct_trn')} bind:value={profile.ct_trn} optional inputmode="numeric" maxlength={15} dir="ltr" hint={t('h.ct_trn')} error={errors.ct_trn} />
+		<Field id="co-duns" label={t('f.duns')} bind:value={profile.duns} optional inputmode="numeric" maxlength={9} dir="ltr" hint={t('h.duns')} error={errors.duns} />
+		<div class="span2 stack tight">
+			<div class="lei">
+				<div class="grow">
+					<Field id="co-lei" label={t('f.lei')} bind:value={profile.lei} optional maxlength={20} dir="ltr" hint={t('h.lei')} error={errors.lei} oninput={() => (gleif = null)} />
+				</div>
+				<button type="button" class="btn" onclick={verifyLei} disabled={!isLei((profile.lei ?? '').toUpperCase()) || gleifState === 'busy'}>
+					{gleifState === 'busy' ? t('lei.verifying') : t('lei.verify')}
+				</button>
+			</div>
+			<div aria-live="polite">
+				{#if gleif}
+					<div class="alert {mismatch ? 'warn' : 'ok'} stack tight">
+						<span>{t('lei.found', { name: gleif.legal_name, country: gleif.country, status: gleif.status })}</span>
+						{#if mismatch}
+							<span>{t('lei.mismatch')}</span>
+							<div><button type="button" class="btn sm" onclick={() => (profile.legal_name = gleif!.legal_name)}>{t('lei.use_name')}</button></div>
+						{/if}
+					</div>
+				{:else if gleifState === 'missing'}
+					<div class="alert danger">{t('lei.not_found')}</div>
+				{/if}
+			</div>
+		</div>
+	</div>
+</div>
+
+<style>
+	.lei {
+		display: flex;
+		gap: var(--s1);
+		align-items: flex-start;
+	}
+	.lei .btn {
+		margin-block-start: 26px;
+	}
+</style>

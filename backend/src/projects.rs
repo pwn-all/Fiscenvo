@@ -1,0 +1,1647 @@
+//! Projects and time tracking: projects with billing terms and budgets, time entries with a server-
+//! side timer and a weekly timesheet, expenses and invoice lines tagged to a project, invoicing of
+//! unbilled time and expenses, and project profitability. Rules: docs/PROJECTS.md.
+//!
+//! Project details and time entries are encrypted with the company key; plaintext are only ids, the
+//! project and member of an entry, the invoice that billed it and when a running timer started.
+//! "Billed" is derived from that link: trashing the invoice releases its entries and expenses again.
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::{Json, Router, routing::get, routing::post, routing::put};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::calc::{self, round2};
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::invoices::{self, InvoiceInput, Line};
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, customers, expenses, rfc3339};
+
+pub const BILLING: [&str; 4] = ["project_rate", "member_rate", "fixed_fee", "non_billable"];
+pub const STATUSES: [&str; 3] = ["active", "completed", "archived"];
+const MAX: i64 = 1_000_000_000;
+/// One entry covers at most a day.
+const DAY_MINUTES: u32 = 24 * 60;
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct MemberRate {
+    pub user_id: Uuid,
+    /// Billing rate per hour in the project currency (`member_rate` projects).
+    pub rate: Option<Decimal>,
+    /// What an hour of this member costs the company, in AED.
+    pub cost_rate: Option<Decimal>,
+}
+
+/// Fields a user edits (encrypted in `projects.data`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct ProjectData {
+    pub name: String,
+    pub code: Option<String>,
+    /// Who the project is invoiced to (not needed for non-billable projects).
+    pub customer_id: Option<Uuid>,
+    pub status: String,
+    /// project_rate | member_rate | fixed_fee | non_billable
+    pub billing: String,
+    pub currency: String,
+    /// Per hour; also the fallback for members without their own rate.
+    pub hourly_rate: Option<Decimal>,
+    pub fixed_fee: Option<Decimal>,
+    pub budget_hours: Option<Decimal>,
+    /// AED; compared with time (at its billing rate, else its cost rate) plus expenses.
+    pub budget_amount: Option<Decimal>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub notes: Option<String>,
+    /// VAT category of the invoice lines this project creates.
+    pub tax_category: String,
+    pub members: Vec<MemberRate>,
+}
+
+impl Default for ProjectData {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            code: None,
+            customer_id: None,
+            status: "active".into(),
+            billing: "project_rate".into(),
+            currency: "AED".into(),
+            hourly_rate: None,
+            fixed_fee: None,
+            budget_hours: None,
+            budget_amount: None,
+            start_date: None,
+            end_date: None,
+            notes: None,
+            tax_category: "S".into(),
+            members: Vec::new(),
+        }
+    }
+}
+
+impl ProjectData {
+    fn normalize(&mut self) {
+        self.currency = self.currency.to_ascii_uppercase();
+        self.tax_category = self.tax_category.to_ascii_uppercase();
+        if !self.hourly() {
+            self.members.iter_mut().for_each(|m| m.rate = None);
+        }
+        if self.billing != "fixed_fee" {
+            self.fixed_fee = None;
+        }
+    }
+
+    fn validate(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        e.text("name", &self.name, 1, 200);
+        e.opt_text("code", &self.code, 32);
+        e.opt_text("notes", &self.notes, 2000);
+        if !STATUSES.contains(&self.status.as_str()) {
+            e.add("status", "invalid");
+        }
+        if !BILLING.contains(&self.billing.as_str()) {
+            e.add("billing", "invalid");
+        }
+        if !v::is_currency(&self.currency) {
+            e.add("currency", "invalid");
+        }
+        if !calc::CATEGORIES.contains(&self.tax_category.as_str()) {
+            e.add("tax_category", "invalid");
+        }
+        if self.billing != "non_billable" && self.customer_id.is_none() {
+            e.add("customer_id", "required");
+        }
+        let max = Decimal::from(MAX);
+        let mut money = |field: &str, value: Option<Decimal>, required: bool| match value {
+            None if required => e.add(field, "required"),
+            Some(x) => e.decimal(field, x, Decimal::ZERO, max, 2),
+            None => {}
+        };
+        money("hourly_rate", self.hourly_rate, self.billing == "project_rate");
+        money("fixed_fee", self.fixed_fee, self.billing == "fixed_fee");
+        money("budget_hours", self.budget_hours, false);
+        money("budget_amount", self.budget_amount, false);
+        for (i, m) in self.members.iter().enumerate() {
+            money(&format!("members.{i}.rate"), m.rate, false);
+            money(&format!("members.{i}.cost_rate"), m.cost_rate, false);
+        }
+        for (i, m) in self.members.iter().enumerate() {
+            if self.members[..i].iter().any(|o| o.user_id == m.user_id) {
+                e.add(format!("members.{i}.user_id"), "duplicate");
+            }
+        }
+        let start = date_field(&mut e, "start_date", &self.start_date);
+        if let (Some(s), Some(end)) = (start, date_field(&mut e, "end_date", &self.end_date)) {
+            if end < s {
+                e.add("end_date", "out_of_range");
+            }
+        }
+        e.finish()
+    }
+
+    /// Time is invoiced by the hour.
+    pub fn hourly(&self) -> bool {
+        matches!(self.billing.as_str(), "project_rate" | "member_rate")
+    }
+
+    /// Billing rate and cost rate for an hour of `user` now (each entry keeps a snapshot).
+    pub fn rates_for(&self, user: Option<Uuid>) -> (Option<Decimal>, Option<Decimal>) {
+        let m = self.members.iter().find(|m| Some(m.user_id) == user);
+        let rate = match self.billing.as_str() {
+            "project_rate" => self.hourly_rate,
+            "member_rate" => m.and_then(|m| m.rate).or(self.hourly_rate),
+            _ => None,
+        };
+        (rate, m.and_then(|m| m.cost_rate))
+    }
+}
+
+fn date_field(e: &mut Errors, field: &str, value: &Option<String>) -> Option<Date> {
+    let s = value.as_deref()?;
+    let d = v::parse_date(s);
+    if d.is_none() {
+        e.add(field, "invalid_date");
+    }
+    d
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Project {
+    pub id: Uuid,
+    #[serde(flatten)]
+    pub data: ProjectData,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One time entry (encrypted in `time_entries.data`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct EntryData {
+    pub date: String,
+    pub minutes: u32,
+    pub task: Option<String>,
+    pub description: Option<String>,
+    /// Invoiced by the hour (only on hourly projects).
+    pub billable: bool,
+    /// Billing rate per hour in the project currency when the time was logged.
+    pub rate: Option<Decimal>,
+    /// Cost per hour in AED when the time was logged.
+    pub cost_rate: Option<Decimal>,
+}
+
+impl EntryData {
+    fn validate(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        if v::parse_date(&self.date).is_none() {
+            e.add("date", if self.date.is_empty() { "required" } else { "invalid_date" });
+        }
+        if self.minutes == 0 || self.minutes > DAY_MINUTES {
+            e.add("minutes", "out_of_range");
+        }
+        e.opt_text("task", &self.task, 100);
+        e.opt_text("description", &self.description, 1000);
+        e.finish()
+    }
+
+    /// Billing value in the project currency.
+    pub fn value(&self) -> Decimal {
+        self.rate.map_or(Decimal::ZERO, |r| amount(self.minutes, r))
+    }
+
+    /// Cost in AED.
+    pub fn cost(&self) -> Decimal {
+        self.cost_rate.map_or(Decimal::ZERO, |r| amount(self.minutes, r))
+    }
+}
+
+/// `minutes` at a rate per hour, to the fils.
+fn amount(minutes: u32, rate: Decimal) -> Decimal {
+    round2(Decimal::from(minutes) * rate / Decimal::from(60))
+}
+
+fn hours(minutes: u32) -> Decimal {
+    (Decimal::from(minutes) / Decimal::from(60)).round_dp(2).normalize()
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub user_id: Option<Uuid>,
+    /// The live (not trashed) invoice that billed it.
+    pub invoice_id: Option<Uuid>,
+    pub running_since: Option<OffsetDateTime>,
+    pub data: EntryData,
+}
+
+impl Entry {
+    pub fn unbilled(&self) -> bool {
+        self.data.billable && self.invoice_id.is_none() && self.running_since.is_none()
+    }
+
+    fn json(&self, projects: &HashMap<Uuid, &Project>, names: &HashMap<Uuid, String>) -> Value {
+        let mut out = serde_json::to_value(&self.data).expect("entry serialises");
+        let o = out.as_object_mut().expect("entry is an object");
+        o.insert("id".into(), json!(self.id));
+        o.insert("project_id".into(), json!(self.project_id));
+        o.insert("project_name".into(), json!(projects.get(&self.project_id).map(|p| &p.data.name)));
+        o.insert("user_id".into(), json!(self.user_id));
+        o.insert("user_name".into(), json!(self.user_id.and_then(|u| names.get(&u))));
+        o.insert("invoice_id".into(), json!(self.invoice_id));
+        o.insert("running_since".into(), json!(self.running_since.map(rfc3339)));
+        o.insert("value".into(), json!(self.data.value()));
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+fn project_from_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Project> {
+    let id: Uuid = r.get("id");
+    Ok(Project {
+        id,
+        data: open_doc(&ctx.dek, "projects", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: rfc3339(r.get("created_at")),
+        updated_at: rfc3339(r.get("updated_at")),
+    })
+}
+
+/// Every project of the company, sorted by name.
+pub async fn load_projects(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Project>> {
+    let rows = sqlx::query("SELECT id, data, created_at, updated_at FROM projects WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    let mut out = rows.iter().map(|r| project_from_row(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    out.sort_by_key(|p| p.data.name.to_lowercase());
+    Ok(out)
+}
+
+pub async fn load_project(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Project> {
+    let r = sqlx::query("SELECT id, data, created_at, updated_at FROM projects WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    project_from_row(ctx, &r)
+}
+
+/// Time entries, optionally of one project; billed only counts while the invoice is not trashed.
+pub async fn load_entries(st: &AppState, ctx: &CompanyCtx, project: Option<Uuid>) -> AppResult<Vec<Entry>> {
+    let rows = sqlx::query(
+        "SELECT t.id, t.project_id, t.user_id, t.running_since, t.data, \
+                CASE WHEN i.deleted_at IS NULL THEN t.invoice_id END AS invoice_id \
+         FROM time_entries t LEFT JOIN invoices i ON i.id = t.invoice_id \
+         WHERE t.company_id = $1 AND ($2::uuid IS NULL OR t.project_id = $2)",
+    )
+    .bind(ctx.id)
+    .bind(project)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = rows
+        .iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Entry {
+                id,
+                project_id: r.get("project_id"),
+                user_id: r.get("user_id"),
+                invoice_id: r.get("invoice_id"),
+                running_since: r.get("running_since"),
+                data: open_doc(&ctx.dek, "time_entries", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+            })
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+    // Newest first; ids are v7, so creation order breaks ties.
+    out.sort_by(|a, b| b.data.date.cmp(&a.data.date).then(b.id.cmp(&a.id)));
+    Ok(out)
+}
+
+async fn load_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Entry> {
+    let project: Option<Uuid> =
+        sqlx::query_scalar("SELECT project_id FROM time_entries WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?;
+    let project = project.ok_or_else(AppError::not_found)?;
+    load_entries(st, ctx, Some(project)).await?.into_iter().find(|e| e.id == id).ok_or_else(AppError::not_found)
+}
+
+/// Expense id → the live invoice that re-billed it.
+async fn billed_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Uuid>> {
+    let rows = sqlx::query(
+        "SELECT b.expense_id, b.invoice_id FROM project_expense_billings b JOIN invoices i ON i.id = b.invoice_id \
+         WHERE b.company_id = $1 AND i.deleted_at IS NULL",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows.iter().map(|r| (r.get("expense_id"), r.get("invoice_id"))).collect())
+}
+
+/// Member names of the company (also of people who left but still own entries).
+async fn member_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
+    let rows = sqlx::query(
+        "SELECT u.id, u.name FROM users u WHERE u.id IN \
+         (SELECT user_id FROM memberships WHERE company_id = $1 UNION SELECT user_id FROM time_entries WHERE company_id = $1)",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows.iter().map(|r| (r.get("id"), r.get("name"))).collect())
+}
+
+async fn current_members(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    let rows = sqlx::query(
+        "SELECT u.id, u.name FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 ORDER BY u.name",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows.iter().map(|r| json!({ "id": r.get::<Uuid, _>("id"), "name": r.get::<String, _>("name") })).collect())
+}
+
+/// Validates links that need the database: the customer and the members.
+async fn check_links(st: &AppState, ctx: &CompanyCtx, p: &ProjectData) -> AppResult<()> {
+    if let Some(c) = p.customer_id {
+        customers::load(&st.db, ctx, c).await.map_err(|_| AppError::field("customer_id", "invalid"))?;
+    }
+    let ids: Vec<Uuid> = p.members.iter().map(|m| m.user_id).collect();
+    let known: Vec<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM memberships WHERE company_id = $1 AND user_id = ANY($2)")
+            .bind(ctx.id)
+            .bind(&ids)
+            .fetch_all(&st.db)
+            .await?;
+    match ids.iter().position(|id| !known.contains(id)) {
+        Some(i) => Err(AppError::field(format!("members.{i}.user_id"), "invalid")),
+        None => Ok(()),
+    }
+}
+
+pub async fn insert_project(st: &AppState, ctx: &CompanyCtx, mut data: ProjectData) -> AppResult<Project> {
+    ctx.require(Role::Accountant)?;
+    data.normalize();
+    data.validate()?;
+    check_links(st, ctx, &data).await?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let now: OffsetDateTime =
+        sqlx::query_scalar("INSERT INTO projects (id, company_id, data) VALUES ($1, $2, $3) RETURNING created_at")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "projects", id, &data))
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "project.created", json!({ "project_id": id })).await;
+    Ok(Project { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) })
+}
+
+/// What a request may log: own time for every member, anyone's time from Accountant up.
+fn check_owner(ctx: &CompanyCtx, user: Option<Uuid>) -> AppResult<()> {
+    if user == Some(ctx.auth.user_id) { Ok(()) } else { ctx.require(Role::Accountant) }
+}
+
+fn check_open(e: &Entry) -> AppResult<()> {
+    if e.invoice_id.is_some() {
+        return Err(AppError::conflict("billed", "This time is on an invoice; delete that draft or credit it first"));
+    }
+    if e.running_since.is_some() {
+        return Err(AppError::conflict("running", "Stop the timer first"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct EntryIn {
+    pub project_id: Option<Uuid>,
+    /// Another member's time (Accountant and up); default: the caller.
+    pub user_id: Option<Uuid>,
+    pub date: String,
+    pub minutes: u32,
+    pub task: Option<String>,
+    pub description: Option<String>,
+    /// Default: true on hourly projects.
+    pub billable: Option<bool>,
+}
+
+/// The entry for `req` on `project`, rates snapshotted from the project.
+fn entry_data(project: &Project, user: Option<Uuid>, req: &EntryIn) -> EntryData {
+    let (rate, cost_rate) = project.data.rates_for(user);
+    let billable = project.data.hourly() && req.billable.unwrap_or(true);
+    EntryData {
+        date: req.date.clone(),
+        minutes: req.minutes,
+        task: req.task.clone(),
+        description: req.description.clone(),
+        billable,
+        rate: if billable { rate } else { None },
+        cost_rate,
+    }
+}
+
+async fn open_project(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<Project> {
+    let id = id.ok_or_else(|| AppError::field("project_id", "required"))?;
+    let p = load_project(st, ctx, id).await.map_err(|_| AppError::field("project_id", "invalid"))?;
+    if p.data.status != "active" {
+        return Err(AppError::field("project_id", "project_closed"));
+    }
+    Ok(p)
+}
+
+pub async fn log_time(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppResult<Entry> {
+    let user = Some(req.user_id.unwrap_or(ctx.auth.user_id));
+    check_owner(ctx, user)?;
+    if user != Some(ctx.auth.user_id) {
+        let member: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2)")
+                .bind(ctx.id)
+                .bind(user)
+                .fetch_one(&st.db)
+                .await?;
+        if !member {
+            return Err(AppError::field("user_id", "invalid"));
+        }
+    }
+    let project = open_project(st, ctx, req.project_id).await?;
+    let data = entry_data(&project, user, &req);
+    data.validate()?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO time_entries (id, company_id, project_id, user_id, data) VALUES ($1, $2, $3, $4, $5)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(project.id)
+        .bind(user)
+        .bind(seal_doc(&ctx.dek, "time_entries", id, &data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "time.logged", json!({ "entry_id": id, "project_id": project.id })).await;
+    Ok(Entry { id, project_id: project.id, user_id: user, invoice_id: None, running_since: None, data })
+}
+
+async fn update_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> AppResult<Entry> {
+    let old = load_entry(st, ctx, id).await?;
+    check_owner(ctx, old.user_id)?;
+    check_open(&old)?;
+    let project = if req.project_id.is_none_or(|p| p == old.project_id) {
+        load_project(st, ctx, old.project_id).await?
+    } else {
+        open_project(st, ctx, req.project_id).await?
+    };
+    let data = entry_data(&project, old.user_id, &req);
+    data.validate()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "UPDATE time_entries SET project_id = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(project.id)
+    .bind(seal_doc(&ctx.dek, "time_entries", id, &data))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "time.updated", json!({ "entry_id": id })).await;
+    Ok(Entry { project_id: project.id, data, ..old })
+}
+
+async fn delete_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let old = load_entry(st, ctx, id).await?;
+    check_owner(ctx, old.user_id)?;
+    if old.invoice_id.is_some() {
+        check_open(&old)?;
+    }
+    sqlx::query("DELETE FROM time_entries WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    ctx.audit(&st.db, "time.deleted", json!({ "entry_id": id })).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Timer
+// ---------------------------------------------------------------------------
+
+async fn running(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Entry>> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM time_entries WHERE company_id = $1 AND user_id = $2 AND running_since IS NOT NULL",
+    )
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .fetch_optional(&st.db)
+    .await?;
+    match id {
+        Some(id) => Ok(Some(load_entry(st, ctx, id).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Whole minutes from `since` to `now`, at least one and at most a day (a forgotten timer is capped).
+fn elapsed_minutes(since: OffsetDateTime, now: OffsetDateTime) -> u32 {
+    let secs = (now - since).whole_seconds().max(0);
+    u32::try_from((secs + 59) / 60).unwrap_or(DAY_MINUTES).clamp(1, DAY_MINUTES)
+}
+
+pub async fn stop_timer(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Entry>> {
+    let Some(mut e) = running(st, ctx).await? else { return Ok(None) };
+    let since = e.running_since.expect("running entries have a start");
+    e.data.minutes = elapsed_minutes(since, OffsetDateTime::now_utc());
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "UPDATE time_entries SET running_since = NULL, data = $3, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND running_since IS NOT NULL",
+    )
+    .bind(e.id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "time_entries", e.id, &e.data))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "time.timer_stopped", json!({ "entry_id": e.id })).await;
+    e.running_since = None;
+    Ok(Some(e))
+}
+
+/// Starts the caller's timer (stopping a running one first). Returns the new and the stopped entry.
+pub async fn start_timer(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppResult<(Entry, Option<Entry>)> {
+    let project = open_project(st, ctx, req.project_id).await?;
+    let stopped = stop_timer(st, ctx).await?;
+    let user = Some(ctx.auth.user_id);
+    let data = EntryData { date: invoices::today().to_string(), minutes: 0, ..entry_data(&project, user, &req) };
+    let mut check = data.clone();
+    check.minutes = 1; // the duration is only known when the timer stops
+    check.validate()?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let since: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO time_entries (id, company_id, project_id, user_id, running_since, data) \
+         VALUES ($1, $2, $3, $4, now(), $5) RETURNING running_since",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(project.id)
+    .bind(user)
+    .bind(seal_doc(&ctx.dek, "time_entries", id, &data))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            AppError::conflict("running", "A timer is already running")
+        }
+        e => e.into(),
+    })?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "time.timer_started", json!({ "entry_id": id, "project_id": project.id })).await;
+    let entry = Entry { id, project_id: project.id, user_id: user, invoice_id: None, running_since: Some(since), data };
+    Ok((entry, stopped))
+}
+
+// ---------------------------------------------------------------------------
+// Profitability
+// ---------------------------------------------------------------------------
+
+/// An invoice line of the project: AED net (signed: credit notes negative), the same in the
+/// document currency, and whether the document is issued (else a draft).
+#[derive(Clone, Copy, Debug)]
+pub struct Billed {
+    pub aed: Decimal,
+    pub amount: Decimal,
+    pub issued: bool,
+}
+
+/// An expense tagged to the project.
+#[derive(Clone, Copy, Debug)]
+pub struct Cost {
+    pub aed: Decimal,
+    pub billed: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Figures {
+    pub hours: Decimal,
+    pub billable_hours: Decimal,
+    pub unbilled_hours: Decimal,
+    /// Unbilled billable time at its rates, in the project currency.
+    pub unbilled_time: Decimal,
+    /// Project expenses not re-billed yet, AED.
+    pub unbilled_expenses: Decimal,
+    /// Issued invoices minus credit notes, AED net of VAT.
+    pub revenue: Decimal,
+    /// On draft invoices, AED.
+    pub draft: Decimal,
+    pub expenses: Decimal,
+    pub time_cost: Decimal,
+    pub margin: Decimal,
+    pub margin_percent: Option<Decimal>,
+    /// Time at its billing rate (else its cost rate) plus expenses, AED.
+    pub used_amount: Decimal,
+    pub hours_used_percent: Option<Decimal>,
+    pub amount_used_percent: Option<Decimal>,
+    /// Fixed fee not invoiced yet (drafts included), in the project currency.
+    pub fee_remaining: Option<Decimal>,
+}
+
+fn percent(part: Decimal, whole: Option<Decimal>) -> Option<Decimal> {
+    whole.filter(|w| !w.is_zero()).map(|w| (part * Decimal::ONE_HUNDRED / w).round_dp(1))
+}
+
+pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Billed]) -> Figures {
+    let minutes = |f: &dyn Fn(&Entry) -> bool| hours(entries.iter().filter(|e| f(e)).map(|e| e.data.minutes).sum());
+    let revenue: Decimal = billed.iter().filter(|b| b.issued).map(|b| b.aed).sum();
+    let expenses: Decimal = costs.iter().map(|c| c.aed).sum();
+    let time_cost: Decimal = entries.iter().map(|e| e.data.cost()).sum();
+    let margin = revenue - expenses - time_cost;
+    let time_used: Decimal =
+        entries.iter().map(|e| if e.data.rate.is_some() { e.data.value() } else { e.data.cost() }).sum();
+    let used_amount = time_used + expenses;
+    let all_hours = minutes(&|_| true);
+    Figures {
+        hours: all_hours,
+        billable_hours: minutes(&|e| e.data.billable),
+        unbilled_hours: minutes(&Entry::unbilled),
+        unbilled_time: entries.iter().filter(|e| e.unbilled()).map(|e| e.data.value()).sum(),
+        unbilled_expenses: costs.iter().filter(|c| !c.billed).map(|c| c.aed).sum(),
+        revenue,
+        draft: billed.iter().filter(|b| !b.issued).map(|b| b.aed).sum(),
+        expenses,
+        time_cost,
+        margin,
+        margin_percent: percent(margin, Some(revenue).filter(|r| *r > Decimal::ZERO)),
+        used_amount,
+        hours_used_percent: percent(all_hours, p.budget_hours),
+        amount_used_percent: percent(used_amount, p.budget_amount),
+        fee_remaining: p.fixed_fee.map(|f| (f - billed.iter().map(|b| b.amount).sum::<Decimal>()).max(Decimal::ZERO)),
+    }
+}
+
+/// Everything profitability needs, loaded once for all projects.
+struct Book {
+    entries: Vec<Entry>,
+    expenses: Vec<expenses::StoredExpense>,
+    billed_expenses: HashMap<Uuid, Uuid>,
+    invoices: Vec<invoices::Stored>,
+}
+
+impl Book {
+    async fn load(st: &AppState, ctx: &CompanyCtx, project: Option<Uuid>) -> AppResult<Self> {
+        Ok(Self {
+            entries: load_entries(st, ctx, project).await?,
+            expenses: expenses::load_range(st, ctx, None, None).await?,
+            billed_expenses: billed_expenses(st, ctx).await?,
+            invoices: invoices::load_all(st, ctx).await?,
+        })
+    }
+
+    fn figures(&self, p: &Project) -> Figures {
+        let entries: Vec<&Entry> = self.entries.iter().filter(|e| e.project_id == p.id).collect();
+        let costs: Vec<Cost> = self
+            .expenses
+            .iter()
+            .filter(|e| e.data.project_id == Some(p.id))
+            .map(|e| Cost { aed: e.data.totals().net_aed, billed: self.billed_expenses.contains_key(&e.id) })
+            .collect();
+        let billed: Vec<Billed> = self
+            .invoices
+            .iter()
+            .flat_map(|s| {
+                let sign = if s.kind == "credit_note" { -Decimal::ONE } else { Decimal::ONE };
+                let t = s.doc.totals();
+                s.doc
+                    .input
+                    .lines
+                    .iter()
+                    .zip(t.lines)
+                    .filter(|(l, _)| l.project_id == Some(p.id))
+                    .map(move |(_, lt)| Billed { aed: sign * lt.net_aed, amount: sign * lt.net, issued: s.issued() })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        figures(&p.data, &entries, &costs, &billed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invoicing
+// ---------------------------------------------------------------------------
+
+/// Invoice lines for unbilled time: one line per task and rate (and member, on member-rate
+/// projects), in the order the work was first done; quantities in hours.
+pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>) -> Vec<Line> {
+    let by_member = p.data.billing == "member_rate";
+    let mut sorted: Vec<&&Entry> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.data.date.cmp(&b.data.date).then(a.id.cmp(&b.id)));
+    type Key = (Option<String>, Option<Uuid>, Decimal); // task, member, rate
+    let mut groups: Vec<(Key, u32)> = Vec::new();
+    for e in sorted {
+        let key = (e.data.task.clone(), e.user_id.filter(|_| by_member), e.data.rate.unwrap_or_default());
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, m)) => *m += e.data.minutes,
+            None => groups.push((key, e.data.minutes)),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((task, member, rate), minutes)| {
+            let mut description = p.data.name.clone();
+            if let Some(t) = task {
+                description = format!("{description} — {t}");
+            }
+            if let Some(name) = member.and_then(|m| names.get(&m)) {
+                description = format!("{description} ({name})");
+            }
+            Line {
+                description,
+                item_type: "S".into(),
+                quantity: hours(minutes),
+                unit_code: "HUR".into(),
+                unit_price: rate,
+                tax_category: p.data.tax_category.clone(),
+                project_id: Some(p.id),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct InvoiceIn {
+    pub entry_ids: Vec<Uuid>,
+    pub expense_ids: Vec<Uuid>,
+    /// A fixed-fee instalment in the project currency.
+    pub fixed_amount: Option<Decimal>,
+    pub issue_date: Option<String>,
+    /// Required when the project currency is not AED.
+    pub exchange_rate: Option<Decimal>,
+}
+
+/// Creates a draft invoice from unbilled time, expenses and/or a fixed-fee amount and marks them billed.
+pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: InvoiceIn) -> AppResult<invoices::Stored> {
+    ctx.require(Role::Accountant)?;
+    let p = load_project(st, ctx, id).await?;
+    let customer = p.data.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
+    let fx = if p.data.currency == "AED" { Decimal::ONE } else { req.exchange_rate.unwrap_or_default() };
+    let entries = load_entries(st, ctx, Some(id)).await?;
+    let mut chosen: Vec<&Entry> = Vec::new();
+    for eid in &req.entry_ids {
+        match entries.iter().find(|e| e.id == *eid) {
+            Some(e) if e.unbilled() && p.data.hourly() => chosen.push(e),
+            _ => return Err(AppError::field("entry_ids", "invalid")),
+        }
+    }
+    let billed = billed_expenses(st, ctx).await?;
+    let all_expenses = expenses::load_range(st, ctx, None, None).await?;
+    let mut costs = Vec::new();
+    for eid in &req.expense_ids {
+        match all_expenses.iter().find(|e| e.id == *eid) {
+            Some(e) if e.data.project_id == Some(id) && !billed.contains_key(&e.id) => costs.push(e),
+            _ => return Err(AppError::field("expense_ids", "invalid")),
+        }
+    }
+    let mut lines = time_lines(&p, &chosen, &member_names(st, ctx).await?);
+    for e in &costs {
+        let what = [e.data.supplier_name.as_str(), e.data.description.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" — ");
+        lines.push(Line {
+            description: format!("{what} (expense)").chars().take(500).collect(),
+            item_type: "S".into(),
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: if fx.is_zero() { Decimal::ZERO } else { round2(e.data.totals().net_aed / fx) },
+            tax_category: p.data.tax_category.clone(),
+            project_id: Some(id),
+            ..Default::default()
+        });
+    }
+    if let Some(a) = req.fixed_amount {
+        if p.data.billing != "fixed_fee" || a <= Decimal::ZERO {
+            return Err(AppError::field("fixed_amount", "invalid"));
+        }
+        lines.push(Line {
+            description: format!("{} — fixed fee", p.data.name),
+            item_type: "S".into(),
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: round2(a),
+            tax_category: p.data.tax_category.clone(),
+            project_id: Some(id),
+            ..Default::default()
+        });
+    }
+    if lines.is_empty() {
+        return Err(AppError::field("entry_ids", "required"));
+    }
+    let input = InvoiceInput {
+        customer_id: Some(customer),
+        issue_date: req.issue_date.unwrap_or_else(|| invoices::today().to_string()),
+        currency: p.data.currency.clone(),
+        exchange_rate: req.exchange_rate.filter(|_| p.data.currency != "AED"),
+        lines,
+        ..Default::default()
+    };
+    let (inv, _) = invoices::insert_draft(st, ctx, input).await?;
+    // Concurrent requests may bill the same work: every row must still be unbilled when marked.
+    let entry_ids: Vec<Uuid> = chosen.iter().map(|e| e.id).collect();
+    let expense_ids: Vec<Uuid> = costs.iter().map(|e| e.id).collect();
+    let mut tx = ctx.begin(&st.db).await?;
+    let marked = sqlx::query(
+        "UPDATE time_entries t SET invoice_id = $3, updated_at = now() \
+         WHERE t.company_id = $1 AND t.id = ANY($2) AND t.running_since IS NULL AND (t.invoice_id IS NULL \
+           OR EXISTS (SELECT 1 FROM invoices i WHERE i.id = t.invoice_id AND i.deleted_at IS NOT NULL))",
+    )
+    .bind(ctx.id)
+    .bind(&entry_ids)
+    .bind(inv.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let linked = sqlx::query(
+        "INSERT INTO project_expense_billings (expense_id, company_id, invoice_id) SELECT unnest($2::uuid[]), $1, $3 \
+         ON CONFLICT (expense_id) DO UPDATE SET invoice_id = EXCLUDED.invoice_id \
+         WHERE EXISTS (SELECT 1 FROM invoices i WHERE i.id = project_expense_billings.invoice_id AND i.deleted_at IS NOT NULL)",
+    )
+    .bind(ctx.id)
+    .bind(&expense_ids)
+    .bind(inv.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if marked != entry_ids.len() as u64 || linked != expense_ids.len() as u64 {
+        drop(tx);
+        sqlx::query("DELETE FROM invoices WHERE id = $1 AND company_id = $2 AND status = 'draft'")
+            .bind(inv.id)
+            .bind(ctx.id)
+            .execute(&st.db)
+            .await?;
+        return Err(AppError::conflict("already_billed", "Some of this work was just billed elsewhere"));
+    }
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "project.invoiced",
+        json!({ "project_id": id, "invoice_id": inv.id, "entries": entry_ids.len(), "expenses": expense_ids.len() }),
+    )
+    .await;
+    Ok(inv)
+}
+
+// ---------------------------------------------------------------------------
+// Timesheet
+// ---------------------------------------------------------------------------
+
+fn week_start(d: Date) -> Date {
+    d - Duration::days(i64::from(d.weekday().number_days_from_monday()))
+}
+
+/// The caller's week: one row per project with time that week, minutes per day.
+async fn timesheet_data(st: &AppState, ctx: &CompanyCtx, any_day: Date) -> AppResult<Value> {
+    let start = week_start(any_day);
+    let days: Vec<Date> = (0..7).map(|i| start + Duration::days(i)).collect();
+    let projects = load_projects(st, ctx).await?;
+    let mine: Vec<Entry> = load_entries(st, ctx, None)
+        .await?
+        .into_iter()
+        .filter(|e| e.user_id == Some(ctx.auth.user_id))
+        .filter(|e| v::parse_date(&e.data.date).is_some_and(|d| d >= start && d < start + Duration::days(7)))
+        .collect();
+    let mut rows = Vec::new();
+    for p in &projects {
+        let here: Vec<&Entry> = mine.iter().filter(|e| e.project_id == p.id).collect();
+        if here.is_empty() {
+            continue;
+        }
+        let cells: Vec<Value> = days
+            .iter()
+            .map(|d| {
+                let day: Vec<&&Entry> = here.iter().filter(|e| e.data.date == d.to_string()).collect();
+                let locked = day.len() > 1 || day.iter().any(|e| check_open(e).is_err());
+                json!({ "date": d.to_string(), "minutes": day.iter().map(|e| e.data.minutes).sum::<u32>(),
+                        "entries": day.len(), "locked": locked || p.data.status != "active" })
+            })
+            .collect();
+        rows.push(json!({ "project_id": p.id, "name": p.data.name, "status": p.data.status, "cells": cells,
+                          "minutes": here.iter().map(|e| e.data.minutes).sum::<u32>() }));
+    }
+    let totals: Vec<u32> = days
+        .iter()
+        .map(|d| mine.iter().filter(|e| e.data.date == d.to_string()).map(|e| e.data.minutes).sum())
+        .collect();
+    Ok(json!({
+        "start": start.to_string(),
+        "days": days.iter().map(Date::to_string).collect::<Vec<_>>(),
+        "rows": rows,
+        "totals": totals,
+        "minutes": totals.iter().sum::<u32>(),
+        "projects": projects.iter().filter(|p| p.data.status == "active").map(|p| json!({ "id": p.id, "name": p.data.name })).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CellIn {
+    project_id: Option<Uuid>,
+    date: String,
+    minutes: u32,
+}
+
+/// Sets the caller's time on one project and day: creates, changes or removes the single entry there.
+async fn set_cell(st: &AppState, ctx: &CompanyCtx, req: CellIn) -> AppResult<Date> {
+    let date = v::parse_date(&req.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
+    let pid = req.project_id.ok_or_else(|| AppError::field("project_id", "required"))?;
+    let here: Vec<Entry> = load_entries(st, ctx, Some(pid))
+        .await?
+        .into_iter()
+        .filter(|e| e.user_id == Some(ctx.auth.user_id) && e.data.date == req.date)
+        .collect();
+    match here.as_slice() {
+        [] if req.minutes == 0 => {}
+        [] => {
+            log_time(
+                st,
+                ctx,
+                EntryIn { project_id: Some(pid), date: req.date, minutes: req.minutes, ..Default::default() },
+            )
+            .await?;
+        }
+        [e] if req.minutes == 0 => delete_entry(st, ctx, e.id).await?,
+        [e] => {
+            let req = EntryIn {
+                project_id: Some(pid),
+                date: req.date,
+                minutes: req.minutes,
+                task: e.data.task.clone(),
+                description: e.data.description.clone(),
+                billable: Some(e.data.billable),
+                user_id: None,
+            };
+            update_entry(st, ctx, e.id, req).await?;
+        }
+        _ => {
+            return Err(AppError::conflict(
+                "several_entries",
+                "This day has several entries; edit them in the project",
+            ));
+        }
+    }
+    Ok(date)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "projects.data",
+        aad: "projects",
+        select: "SELECT id, data FROM projects WHERE company_id = $1",
+        update: "UPDATE projects SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "time_entries.data",
+        aad: "time_entries",
+        select: "SELECT id, data FROM time_entries WHERE company_id = $1",
+        update: "UPDATE time_entries SET data = $2 WHERE id = $1",
+    },
+];
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/projects", get(list).post(create))
+        .route("/api/companies/{cid}/projects/{id}", get(read).put(update))
+        .route("/api/companies/{cid}/projects/{id}/invoice", post(invoice_route))
+        .route("/api/companies/{cid}/time-entries", get(list_entries).post(create_entry))
+        .route("/api/companies/{cid}/time-entries/{id}", put(put_entry).delete(remove_entry))
+        .route("/api/companies/{cid}/timer", get(get_timer).post(post_timer))
+        .route("/api/companies/{cid}/timer/stop", post(post_stop))
+        .route("/api/companies/{cid}/timesheet", get(get_timesheet).put(put_timesheet))
+}
+
+fn summary(p: &Project, f: &Figures, customers: &HashMap<Uuid, String>) -> Value {
+    let mut out = serde_json::to_value(p).expect("project serialises");
+    out["customer_name"] = json!(p.data.customer_id.and_then(|c| customers.get(&c)));
+    out["figures"] = json!(f);
+    out
+}
+
+async fn customer_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
+    Ok(customers::load_all(&st.db, ctx).await?.into_iter().map(|c| (c.id, c.data.name)).collect())
+}
+
+async fn list_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    let projects = load_projects(st, ctx).await?;
+    let book = Book::load(st, ctx, None).await?;
+    let names = customer_names(st, ctx).await?;
+    Ok(projects.iter().map(|p| summary(p, &book.figures(p), &names)).collect())
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(json!({ "projects": list_data(&st, &ctx).await?, "members": current_members(&st, &ctx).await? })))
+}
+
+async fn create(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(data): Input<ProjectData>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let p = insert_project(&st, &ctx, data).await?;
+    Ok((StatusCode::CREATED, Json(detail(&st, &ctx, p.id).await?)))
+}
+
+/// Project with figures, its time (newest first), expenses and invoices.
+async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    let p = load_project(st, ctx, id).await?;
+    let book = Book::load(st, ctx, Some(id)).await?;
+    let (names, customers) = (member_names(st, ctx).await?, customer_names(st, ctx).await?);
+    let projects = HashMap::from([(p.id, &p)]);
+    let mut out = summary(&p, &book.figures(&p), &customers);
+    out["entries"] = json!(book.entries.iter().map(|e| e.json(&projects, &names)).collect::<Vec<_>>());
+    out["expenses"] = json!(
+        book.expenses
+            .iter()
+            .filter(|e| e.data.project_id == Some(id))
+            .map(|e| json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
+                             "description": e.data.description, "net_aed": e.data.totals().net_aed,
+                             "invoice_id": book.billed_expenses.get(&e.id) }))
+            .collect::<Vec<_>>()
+    );
+    out["invoices"] = json!(
+        book.invoices
+            .iter()
+            .filter(|s| s.doc.input.lines.iter().any(|l| l.project_id == Some(id)))
+            .map(|s| json!({ "id": s.id, "kind": s.kind, "number": s.number, "status": s.status,
+                             "issue_date": s.doc.input.issue_date, "currency": s.doc.input.currency,
+                             "total": s.doc.totals().tax_inclusive }))
+            .collect::<Vec<_>>()
+    );
+    out["team"] = json!(current_members(st, ctx).await?);
+    Ok(out)
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(detail(&st, &ctx, id).await?))
+}
+
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut data): Input<ProjectData>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    data.normalize();
+    data.validate()?;
+    check_links(&st, &ctx, &data).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE projects SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING id")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "projects", id, &data))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "project.updated", json!({ "project_id": id })).await;
+    Ok(Json(detail(&st, &ctx, id).await?))
+}
+
+async fn invoice_route(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<InvoiceIn>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let inv = invoice_project(&st, &ctx, id, req).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "invoice_id": inv.id, "project": detail(&st, &ctx, id).await? }))))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EntryQuery {
+    project_id: Option<Uuid>,
+    from: Option<String>,
+    to: Option<String>,
+    /// Only the caller's time.
+    mine: bool,
+}
+
+async fn list_entries(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<EntryQuery>,
+) -> AppResult<Json<Vec<Value>>> {
+    let (from, to) = (q.from.as_deref().and_then(v::parse_date), q.to.as_deref().and_then(v::parse_date));
+    let projects = load_projects(&st, &ctx).await?;
+    let by_id: HashMap<Uuid, &Project> = projects.iter().map(|p| (p.id, p)).collect();
+    let names = member_names(&st, &ctx).await?;
+    Ok(Json(
+        load_entries(&st, &ctx, q.project_id)
+            .await?
+            .iter()
+            .filter(|e| !q.mine || e.user_id == Some(ctx.auth.user_id))
+            .filter(|e| {
+                let d = v::parse_date(&e.data.date);
+                from.is_none_or(|f| d.is_some_and(|d| d >= f)) && to.is_none_or(|t| d.is_some_and(|d| d <= t))
+            })
+            .take(500)
+            .map(|e| e.json(&by_id, &names))
+            .collect(),
+    ))
+}
+
+async fn entry_json(st: &AppState, ctx: &CompanyCtx, e: &Entry) -> AppResult<Value> {
+    let p = load_project(st, ctx, e.project_id).await?;
+    Ok(e.json(&HashMap::from([(p.id, &p)]), &member_names(st, ctx).await?))
+}
+
+async fn create_entry(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<EntryIn>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let e = log_time(&st, &ctx, req).await?;
+    Ok((StatusCode::CREATED, Json(entry_json(&st, &ctx, &e).await?)))
+}
+
+async fn put_entry(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<EntryIn>,
+) -> AppResult<Json<Value>> {
+    let e = update_entry(&st, &ctx, id, req).await?;
+    Ok(Json(entry_json(&st, &ctx, &e).await?))
+}
+
+async fn remove_entry(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    delete_entry(&st, &ctx, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn timer_json(st: &AppState, ctx: &CompanyCtx, e: Option<&Entry>) -> AppResult<Value> {
+    Ok(match e {
+        Some(e) => entry_json(st, ctx, e).await?,
+        None => Value::Null,
+    })
+}
+
+async fn get_timer(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let r = running(&st, &ctx).await?;
+    Ok(Json(json!({ "running": timer_json(&st, &ctx, r.as_ref()).await? })))
+}
+
+async fn post_timer(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<EntryIn>) -> AppResult<Json<Value>> {
+    let (started, stopped) = start_timer(&st, &ctx, req).await?;
+    Ok(Json(json!({
+        "running": timer_json(&st, &ctx, Some(&started)).await?,
+        "stopped": timer_json(&st, &ctx, stopped.as_ref()).await?,
+    })))
+}
+
+async fn post_stop(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let stopped = stop_timer(&st, &ctx).await?;
+    Ok(Json(json!({ "running": null, "stopped": timer_json(&st, &ctx, stopped.as_ref()).await? })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WeekQuery {
+    week: Option<String>,
+}
+
+async fn get_timesheet(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<WeekQuery>,
+) -> AppResult<Json<Value>> {
+    let day = q.week.as_deref().and_then(v::parse_date).unwrap_or_else(invoices::today);
+    Ok(Json(timesheet_data(&st, &ctx, day).await?))
+}
+
+async fn put_timesheet(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<CellIn>,
+) -> AppResult<Json<Value>> {
+    let day = set_cell(&st, &ctx, req).await?;
+    Ok(Json(timesheet_data(&st, &ctx, day).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Agent and MCP tools
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_projects",
+        description: "Projects with customer, billing, hours logged, unbilled time and expenses, revenue, margin and budget use.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "include_closed": { "type": "boolean" } }), &[]),
+    },
+    Tool {
+        name: "get_project",
+        description: "One project (id or name) with profitability, its time entries (newest first), expenses and invoices.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "project": { "type": "string", "description": "project id or name" } }), &["project"]),
+    },
+    Tool {
+        name: "create_project",
+        description: "Create a project. billing: project_rate (hourly_rate per hour), member_rate (each member's rate), fixed_fee (fixed_fee) or non_billable. Billable projects need a customer_id.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "name": { "type": "string" }, "customer_id": { "type": "string" },
+                        "billing": { "type": "string", "enum": BILLING }, "hourly_rate": { "type": "string" },
+                        "fixed_fee": { "type": "string" }, "currency": { "type": "string", "description": "ISO 4217, default AED" },
+                        "budget_hours": { "type": "string" }, "budget_amount": { "type": "string", "description": "AED" },
+                        "start_date": { "type": "string" }, "end_date": { "type": "string" } }),
+                &["name"],
+            )
+        },
+    },
+    Tool {
+        name: "log_time",
+        description: "Log the user's time on a project, e.g. \"2 hours on Website redesign yesterday\". Give hours (decimal) or minutes.",
+        access: Access::Write,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "project": { "type": "string", "description": "project id or name" },
+                        "hours": { "type": "string", "description": "e.g. 1.5" }, "minutes": { "type": "integer" },
+                        "date": { "type": "string", "description": "YYYY-MM-DD, default today" },
+                        "task": { "type": "string" }, "description": { "type": "string" },
+                        "billable": { "type": "boolean", "description": "default true on hourly projects" } }),
+                &["project"],
+            )
+        },
+    },
+    Tool {
+        name: "start_timer",
+        description: "Start the user's timer on a project (a running timer is stopped and saved first).",
+        access: Access::Write,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "project": { "type": "string" }, "task": { "type": "string" }, "description": { "type": "string" } }),
+                &["project"],
+            )
+        },
+    },
+    Tool {
+        name: "stop_timer",
+        description: "Stop the user's running timer and save the time.",
+        access: Access::Write,
+        min_role: Role::Viewer,
+        schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "invoice_project",
+        description: "Create a draft invoice for a project from all its unbilled billable time (one line per task and rate), optionally its unbilled expenses and/or a fixed-fee amount. The invoice stays a draft for review.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "project": { "type": "string" }, "include_time": { "type": "boolean", "description": "default true" },
+                        "include_expenses": { "type": "boolean", "description": "default false" },
+                        "fixed_amount": { "type": "string", "description": "fixed-fee projects: amount to invoice" },
+                        "exchange_rate": { "type": "string", "description": "AED per unit, for non-AED projects" } }),
+                &["project"],
+            )
+        },
+    },
+];
+
+/// A project by id, exact name or code, or a single partial name match.
+async fn find_project(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Project> {
+    if let Ok(id) = key.trim().parse::<Uuid>() {
+        return load_project(st, ctx, id).await;
+    }
+    let key = key.trim().to_lowercase();
+    let all = load_projects(st, ctx).await?;
+    let exact = |p: &&Project| {
+        p.data.name.to_lowercase() == key || p.data.code.as_deref().is_some_and(|c| c.to_lowercase() == key)
+    };
+    if let Some(p) = all.iter().find(exact) {
+        return Ok(p.clone());
+    }
+    let partial: Vec<&Project> =
+        all.iter().filter(|p| p.data.status == "active" && p.data.name.to_lowercase().contains(&key)).collect();
+    match partial.as_slice() {
+        [p] => Ok((*p).clone()),
+        [] => Err(AppError::not_found()),
+        _ => Err(AppError::conflict("ambiguous", "Several projects match; use the exact name")),
+    }
+}
+
+fn flag(v: &Value) -> Option<bool> {
+    v.as_bool().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn minutes_of(input: &Value) -> u32 {
+    let from_hours = input["hours"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| input["hours"].as_f64().map(|h| h.to_string()))
+        .and_then(|h| h.trim().replace(',', ".").parse::<Decimal>().ok())
+        .map(|h| (h * Decimal::from(60)).round());
+    from_hours
+        .and_then(|m| m.to_u32())
+        .or_else(|| input["minutes"].as_u64().and_then(|m| u32::try_from(m).ok()))
+        .unwrap_or(0)
+}
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let s = |k: &str| {
+        input[k]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| input[k].is_number().then(|| input[k].to_string()))
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+    };
+    let dec = |k: &str| s(k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
+    let link = |id: Uuid| Some(format!("/c/{}/projects/{id}", ctx.id));
+    let card = |summary: String, id: Uuid| Some(ChatAction { tool: name.into(), ok: true, summary, link: link(id) });
+    let result: AppResult<ToolOutput> = async {
+        match name {
+            "list_projects" => {
+                let all = flag(&input["include_closed"]).unwrap_or(false);
+                let list: Vec<Value> =
+                    list_data(st, ctx).await?.into_iter().filter(|p| all || p["status"] == "active").take(50).collect();
+                Ok((json!({ "projects": list }), None))
+            }
+            "get_project" => {
+                let p = find_project(st, ctx, &s("project").unwrap_or_default()).await?;
+                let mut out = detail(st, ctx, p.id).await?;
+                if let Some(list) = out["entries"].as_array_mut() {
+                    list.truncate(50);
+                }
+                Ok((out, None))
+            }
+            "create_project" => {
+                let data = ProjectData {
+                    name: s("name").unwrap_or_default(),
+                    customer_id: s("customer_id").and_then(|c| c.parse().ok()),
+                    billing: s("billing").unwrap_or_else(|| "project_rate".into()),
+                    currency: s("currency").unwrap_or_else(|| "AED".into()),
+                    hourly_rate: dec("hourly_rate"),
+                    fixed_fee: dec("fixed_fee"),
+                    budget_hours: dec("budget_hours"),
+                    budget_amount: dec("budget_amount"),
+                    start_date: s("start_date"),
+                    end_date: s("end_date"),
+                    tax_category: if ctx.profile(&st.db).await?.vat_registered { "S" } else { "O" }.into(),
+                    ..Default::default()
+                };
+                let p = insert_project(st, ctx, data).await?;
+                Ok((json!({ "created": { "id": p.id, "name": p.data.name } }), card(format!("Project {}", p.data.name), p.id)))
+            }
+            "log_time" => {
+                let p = find_project(st, ctx, &s("project").unwrap_or_default()).await?;
+                let req = EntryIn {
+                    project_id: Some(p.id),
+                    date: s("date").unwrap_or_else(|| invoices::today().to_string()),
+                    minutes: minutes_of(input),
+                    task: s("task"),
+                    description: s("description"),
+                    billable: flag(&input["billable"]),
+                    user_id: None,
+                };
+                let e = log_time(st, ctx, req).await?;
+                let summary = format!("{} h on {} ({})", hours(e.data.minutes), p.data.name, e.data.date);
+                Ok((entry_json(st, ctx, &e).await?, card(summary, p.id)))
+            }
+            "start_timer" => {
+                let p = find_project(st, ctx, &s("project").unwrap_or_default()).await?;
+                let req = EntryIn { project_id: Some(p.id), task: s("task"), description: s("description"), ..Default::default() };
+                let (started, stopped) = start_timer(st, ctx, req).await?;
+                let out = json!({ "running": timer_json(st, ctx, Some(&started)).await?, "stopped": timer_json(st, ctx, stopped.as_ref()).await? });
+                Ok((out, card(format!("Timer started on {}", p.data.name), p.id)))
+            }
+            "stop_timer" => match stop_timer(st, ctx).await? {
+                Some(e) => {
+                    let summary = format!("Timer stopped: {} h", hours(e.data.minutes));
+                    Ok((json!({ "stopped": entry_json(st, ctx, &e).await? }), card(summary, e.project_id)))
+                }
+                None => Ok((json!({ "stopped": null, "note": "No timer was running" }), None)),
+            },
+            "invoice_project" => {
+                let p = find_project(st, ctx, &s("project").unwrap_or_default()).await?;
+                let entries = load_entries(st, ctx, Some(p.id)).await?;
+                let time = flag(&input["include_time"]).unwrap_or(true) && p.data.hourly();
+                let req = InvoiceIn {
+                    entry_ids: entries.iter().filter(|e| time && e.unbilled()).map(|e| e.id).collect(),
+                    expense_ids: if flag(&input["include_expenses"]).unwrap_or(false) {
+                        let billed = billed_expenses(st, ctx).await?;
+                        expenses::load_range(st, ctx, None, None)
+                            .await?
+                            .iter()
+                            .filter(|e| e.data.project_id == Some(p.id) && !billed.contains_key(&e.id))
+                            .map(|e| e.id)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    fixed_amount: dec("fixed_amount"),
+                    exchange_rate: dec("exchange_rate"),
+                    issue_date: None,
+                };
+                let inv = invoice_project(st, ctx, p.id, req).await?;
+                let t = inv.doc.totals();
+                let summary = format!("Draft invoice for {}: {} {}", p.data.name, inv.doc.input.currency, t.tax_inclusive);
+                Ok((
+                    json!({ "created": { "id": inv.id, "status": "draft", "total": t.tax_inclusive, "currency": inv.doc.input.currency } }),
+                    Some(ChatAction { tool: name.into(), ok: true, summary, link: Some(format!("/c/{}/invoices/{}", ctx.id, inv.id)) }),
+                ))
+            }
+            _ => Ok((json!({ "error": "unknown tool" }), None)),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn entry(
+        date: &str,
+        minutes: u32,
+        task: Option<&str>,
+        user: Uuid,
+        rate: Option<&str>,
+        cost: Option<&str>,
+    ) -> Entry {
+        Entry {
+            id: Uuid::now_v7(),
+            project_id: Uuid::nil(),
+            user_id: Some(user),
+            invoice_id: None,
+            running_since: None,
+            data: EntryData {
+                date: date.into(),
+                minutes,
+                task: task.map(Into::into),
+                billable: rate.is_some(),
+                rate: rate.map(d),
+                cost_rate: cost.map(d),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn project(billing: &str) -> Project {
+        Project {
+            id: Uuid::nil(),
+            data: ProjectData {
+                name: "Website".into(),
+                billing: billing.into(),
+                hourly_rate: Some(d("400")),
+                ..Default::default()
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn time_is_invoiced_per_task_and_rate_in_order_of_work() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let es = [
+            entry("2026-12-02", 90, Some("Design"), a, Some("400"), None),
+            entry("2026-12-01", 30, None, b, Some("400"), None),
+            entry("2026-12-03", 45, Some("Design"), b, Some("400"), None),
+            entry("2026-12-03", 20, Some("Design"), a, Some("500"), None),
+        ];
+        let refs: Vec<&Entry> = es.iter().collect();
+        let names = HashMap::from([(a, "Aisha".to_string()), (b, "Omar".to_string())]);
+        let lines = time_lines(&project("project_rate"), &refs, &names);
+        let got: Vec<(String, Decimal, Decimal)> =
+            lines.iter().map(|l| (l.description.clone(), l.quantity, l.unit_price)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Website".into(), d("0.50"), d("400")),
+                ("Website — Design".into(), d("2.25"), d("400")), // 90 + 45 minutes
+                ("Website — Design".into(), d("0.33"), d("500")),
+            ]
+        );
+        assert!(lines.iter().all(|l| l.unit_code == "HUR" && l.project_id == Some(Uuid::nil())));
+        // Member-rate projects also split by member and name them.
+        let lines = time_lines(&project("member_rate"), &refs, &names);
+        assert_eq!(lines[1].description, "Website — Design (Aisha)");
+        assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn profitability_and_budget() {
+        let u = Uuid::now_v7();
+        let mut billed_entry = entry("2026-12-01", 120, None, u, Some("400"), Some("150"));
+        billed_entry.invoice_id = Some(Uuid::now_v7());
+        let es = [
+            billed_entry,
+            entry("2026-12-02", 90, None, u, Some("400"), Some("150")),
+            entry("2026-12-02", 60, None, u, None, Some("150")),
+        ];
+        let refs: Vec<&Entry> = es.iter().collect();
+        let mut p = project("project_rate").data;
+        p.budget_hours = Some(d("10"));
+        p.budget_amount = Some(d("5000"));
+        let costs = [Cost { aed: d("300"), billed: true }, Cost { aed: d("200"), billed: false }];
+        let billed = [
+            Billed { aed: d("1100"), amount: d("1100"), issued: true },
+            Billed { aed: d("-100"), amount: d("-100"), issued: true },
+            Billed { aed: d("600"), amount: d("600"), issued: false },
+        ];
+        let f = figures(&p, &refs, &costs, &billed);
+        assert_eq!((f.hours, f.billable_hours, f.unbilled_hours), (d("4.5"), d("3.5"), d("1.5")));
+        assert_eq!(f.unbilled_time, d("600.00"));
+        assert_eq!((f.revenue, f.draft, f.expenses, f.unbilled_expenses), (d("1000"), d("600"), d("500"), d("200")));
+        assert_eq!(f.time_cost, d("675.00")); // 4.5 h × 150
+        assert_eq!(f.margin, d("-175.00"));
+        assert_eq!(f.margin_percent, Some(d("-17.5")));
+        // 3.5 billable hours at 400 + 1 hour at cost 150 + expenses 500.
+        assert_eq!(f.used_amount, d("2050.00"));
+        assert_eq!((f.hours_used_percent, f.amount_used_percent), (Some(d("45.0")), Some(d("41.0"))));
+        assert_eq!(f.fee_remaining, None);
+        p.billing = "fixed_fee".into();
+        p.fixed_fee = Some(d("2000"));
+        assert_eq!(figures(&p, &refs, &costs, &billed).fee_remaining, Some(d("400")));
+    }
+
+    #[test]
+    fn rates_snapshot_and_timer_rounding() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut p = project("member_rate").data;
+        p.members = vec![MemberRate { user_id: a, rate: Some(d("600")), cost_rate: Some(d("200")) }];
+        assert_eq!(p.rates_for(Some(a)), (Some(d("600")), Some(d("200"))));
+        assert_eq!(p.rates_for(Some(b)), (Some(d("400")), None)); // falls back to the project rate
+        p.billing = "fixed_fee".into();
+        assert_eq!(p.rates_for(Some(a)), (None, Some(d("200"))));
+        let t = OffsetDateTime::UNIX_EPOCH;
+        assert_eq!(elapsed_minutes(t, t + Duration::seconds(5)), 1);
+        assert_eq!(elapsed_minutes(t, t + Duration::seconds(61)), 2);
+        assert_eq!(elapsed_minutes(t, t + Duration::days(3)), DAY_MINUTES);
+        assert_eq!(minutes_of(&json!({ "hours": "1.5" })), 90);
+        assert_eq!(minutes_of(&json!({ "hours": 2 })), 120);
+        assert_eq!(minutes_of(&json!({ "minutes": 45 })), 45);
+        assert_eq!(
+            week_start(Date::from_calendar_date(2026, time::Month::December, 10).unwrap()).to_string(),
+            "2026-12-07"
+        );
+    }
+}

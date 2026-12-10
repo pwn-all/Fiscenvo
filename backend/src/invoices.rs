@@ -1,0 +1,1125 @@
+//! Invoices and credit notes: drafts, issuing (numbering + immutable snapshot), payments,
+//! e-invoice submission, the dashboard and the VAT return helper.
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::delete, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::calc::{self, Totals, round2};
+use crate::company::{CompanyCtx, CompanyProfile, Role, load_asp, open_doc, seal_doc};
+use crate::customers::{self, Customer};
+use crate::error::{AppError, AppResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, asp, pint_ae, rfc3339};
+
+pub const PAYMENT_MEANS: [&str; 7] = ["10", "30", "42", "48", "49", "54", "55"];
+pub const EXEMPTION_CODES: [&str; 4] = ["DL8.46.1", "DL8.46.2", "DL8.46.3", "DL8.46.4"];
+pub const RC_GOODS: [&str; 6] = ["DL8.48.3.1", "DL8.48.3.2", "DL8.48.3.3", "DL8.48.8.1", "DL8.48.8.2", "DL8.48.8.3"];
+pub const CREDIT_REASONS: [&str; 6] = ["DL8.61.1.A", "DL8.61.1.B", "DL8.61.1.C", "DL8.61.1.D", "DL8.61.1.E", "VD"];
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Line {
+    pub description: String,
+    pub name: Option<String>,
+    pub item_type: String,
+    pub hs_code: Option<String>,
+    pub quantity: Decimal,
+    pub unit_code: String,
+    pub unit_price: Decimal,
+    pub discount_percent: Option<Decimal>,
+    pub tax_category: String,
+    pub exemption_code: Option<String>,
+    pub rc_goods_type: Option<String>,
+    pub gtin: Option<String>,
+    /// Catalogue item this line sells; stock-tracked items move inventory when the invoice is issued.
+    pub item_id: Option<Uuid>,
+    /// Project the line bills (project profitability).
+    pub project_id: Option<Uuid>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct CreditNoteRef {
+    pub original_invoice_id: Option<Uuid>,
+    pub original_number: Option<String>,
+    pub original_issue_date: Option<String>,
+    pub reason_code: String,
+    pub reason: Option<String>,
+}
+
+/// The editable part of an invoice (`InvoiceInput` in docs/API.md).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct InvoiceInput {
+    pub kind: String,
+    pub customer_id: Option<Uuid>,
+    pub issue_date: String,
+    pub due_date: Option<String>,
+    pub supply_date: Option<String>,
+    pub currency: String,
+    pub exchange_rate: Option<Decimal>,
+    pub transaction_flags: String,
+    pub purchase_order: Option<String>,
+    pub buyer_reference: Option<String>,
+    pub period_start: Option<String>,
+    pub period_end: Option<String>,
+    pub payment_means: String,
+    pub credit_note: Option<CreditNoteRef>,
+    pub lines: Vec<Line>,
+    pub notes: Option<String>,
+    pub terms: Option<String>,
+}
+
+impl Default for InvoiceInput {
+    fn default() -> Self {
+        Self {
+            kind: "invoice".into(),
+            customer_id: None,
+            issue_date: String::new(),
+            due_date: None,
+            supply_date: None,
+            currency: "AED".into(),
+            exchange_rate: None,
+            transaction_flags: "00000000".into(),
+            purchase_order: None,
+            buyer_reference: None,
+            period_start: None,
+            period_end: None,
+            payment_means: "30".into(),
+            credit_note: None,
+            lines: Vec::new(),
+            notes: None,
+            terms: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Payment {
+    pub id: Uuid,
+    pub date: String,
+    pub amount: Decimal,
+    pub method: String,
+    pub reference: Option<String>,
+    /// Recorded automatically from an online payment (Stripe).
+    pub online: bool,
+    /// Credit applied between an invoice and a credit note: the other document's id. The same entry
+    /// (same id) sits on both documents and no money moves. On a credit note, entries without it are
+    /// refunds paid back to the customer.
+    pub applied_with: Option<Uuid>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct EInvoiceState {
+    pub status: String,
+    pub asp_ref: Option<String>,
+    pub message: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl Default for EInvoiceState {
+    fn default() -> Self {
+        Self { status: "not_sent".into(), asp_ref: None, message: None, updated_at: None }
+    }
+}
+
+/// The encrypted document stored in `invoices.data`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct InvoiceDoc {
+    #[serde(flatten)]
+    pub input: InvoiceInput,
+    pub uuid: Option<Uuid>,
+    pub type_code: Option<String>,
+    /// Buyer and seller frozen at issue time, so later edits never change an issued document.
+    pub customer: Option<Customer>,
+    pub seller: Option<CompanyProfile>,
+    pub payments: Vec<Payment>,
+    pub einvoice: EInvoiceState,
+    pub online_payment: Option<crate::payments::OnlinePayment>,
+    pub created_by: Option<Uuid>,
+    pub issued_at: Option<String>,
+}
+
+impl InvoiceDoc {
+    pub fn fx(&self) -> Decimal {
+        if self.input.currency == "AED" { Decimal::ONE } else { self.input.exchange_rate.unwrap_or(Decimal::ONE) }
+    }
+    pub fn totals(&self) -> Totals {
+        calc::compute(&self.input.lines, &self.payments, self.fx())
+    }
+}
+
+/// A decrypted invoice row.
+pub struct Stored {
+    pub id: Uuid,
+    pub kind: String,
+    pub status: String,
+    pub number: Option<String>,
+    pub doc: InvoiceDoc,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+impl Stored {
+    pub fn issued(&self) -> bool {
+        self.status == "issued"
+    }
+
+    pub fn payment_status(&self, t: &Totals) -> &'static str {
+        if self.issued() && t.due.is_zero() {
+            "paid"
+        } else if t.paid.is_zero() {
+            "unpaid"
+        } else {
+            "partial"
+        }
+    }
+
+    pub fn overdue(&self, t: &Totals, today: Date) -> bool {
+        self.issued()
+            && self.kind == "invoice"
+            && !t.due.is_zero()
+            && self.doc.input.due_date.as_deref().and_then(v::parse_date).is_some_and(|d| d < today)
+    }
+
+    pub fn to_json(&self, live_customer: Option<&Customer>) -> Value {
+        let totals = self.doc.totals();
+        let mut out = serde_json::to_value(&self.doc).expect("invoice serialises");
+        let obj = out.as_object_mut().expect("invoice is an object");
+        obj.remove("seller");
+        obj.insert("id".into(), json!(self.id));
+        obj.insert("status".into(), json!(self.status));
+        obj.insert("number".into(), json!(self.number));
+        obj.insert("payment_status".into(), json!(self.payment_status(&totals)));
+        if self.doc.customer.is_none() {
+            obj.insert("customer".into(), json!(live_customer));
+        }
+        obj.insert("totals".into(), json!(totals));
+        obj.insert("created_at".into(), json!(rfc3339(self.created_at)));
+        obj.insert("updated_at".into(), json!(rfc3339(self.updated_at)));
+        out
+    }
+
+    pub fn summary(&self, customer_name: &str, today: Date) -> Value {
+        let t = self.doc.totals();
+        json!({
+            "id": self.id, "kind": self.kind, "status": self.status, "payment_status": self.payment_status(&t),
+            "number": self.number, "issue_date": self.doc.input.issue_date, "due_date": self.doc.input.due_date,
+            "currency": self.doc.input.currency, "customer_id": self.doc.input.customer_id, "customer_name": customer_name, "total": t.tax_inclusive, "due": t.due,
+            "total_aed": t.tax_inclusive_aed, "einvoice_status": self.doc.einvoice.status, "overdue": self.overdue(&t, today),
+        })
+    }
+
+    pub fn customer_name<'a>(&'a self, customers: &'a HashMap<Uuid, Customer>) -> &'a str {
+        self.doc
+            .customer
+            .as_ref()
+            .or_else(|| self.doc.input.customer_id.and_then(|id| customers.get(&id)))
+            .map(|c| c.data.name.as_str())
+            .unwrap_or("")
+    }
+}
+
+fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
+    let id: Uuid = r.get("id");
+    Ok(Stored {
+        id,
+        kind: r.get("kind"),
+        status: r.get("status"),
+        number: r.get("number"),
+        doc: open_doc(&ctx.dek, "invoices", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    let r = sqlx::query(
+        "SELECT id, kind, status, number, data, created_at, updated_at FROM invoices WHERE id = $1 AND company_id = $2 \
+         AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
+// shortcut: list, dashboard and reports decrypt every document in memory; fine for SME volumes,
+// add encrypted per-period aggregates when a tenant reaches hundreds of thousands of invoices.
+pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
+    let rows = sqlx::query(
+        "SELECT id, kind, status, number, data, created_at, updated_at FROM invoices WHERE company_id = $1 \
+         AND deleted_at IS NULL ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode(ctx, r)).collect()
+}
+
+pub async fn customer_map(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Customer>> {
+    let rows = sqlx::query(
+        "SELECT id, data, created_at, updated_at FROM customers WHERE company_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut map = HashMap::new();
+    for r in rows {
+        let id: Uuid = r.get("id");
+        map.insert(
+            id,
+            Customer {
+                id,
+                data: open_doc(&ctx.dek, "customers", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                created_at: rfc3339(r.get("created_at")),
+                updated_at: rfc3339(r.get("updated_at")),
+            },
+        );
+    }
+    Ok(map)
+}
+
+pub async fn save(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
+    save_all(st, ctx, &[s]).await
+}
+
+/// Saves several documents in one transaction (both sides of an applied credit).
+async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &[&Stored]) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    for s in docs {
+        sqlx::query("UPDATE invoices SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+            .bind(s.id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "invoices", s.id, &s.doc))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub fn today() -> Date {
+    OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date() // Gulf Standard Time
+}
+
+// ---------------------------------------------------------------------------
+// Validation of the editable part (structure only; PINT AE completeness is checked on issue)
+// ---------------------------------------------------------------------------
+
+fn opt_date(e: &mut Errors, field: &str, value: &Option<String>) -> Option<Date> {
+    let d = value.as_deref().map(v::parse_date);
+    if d == Some(None) {
+        e.add(field, "invalid_date");
+    }
+    d.flatten()
+}
+
+pub fn normalize(input: &mut InvoiceInput) {
+    input.currency = input.currency.to_ascii_uppercase();
+    if input.currency == "AED" {
+        input.exchange_rate = None;
+    }
+    for l in &mut input.lines {
+        l.tax_category = l.tax_category.to_ascii_uppercase();
+        l.item_type = l.item_type.to_ascii_uppercase();
+        l.unit_code = l.unit_code.to_ascii_uppercase();
+        l.hs_code = l.hs_code.take().map(|h| h.replace(['.', ' '], ""));
+        if l.unit_code.is_empty() {
+            l.unit_code = "C62".into();
+        }
+        if l.tax_category != "E" {
+            l.exemption_code = None;
+        }
+        if l.tax_category != "AE" {
+            l.rc_goods_type = None;
+        }
+    }
+}
+
+pub fn validate(input: &InvoiceInput) -> AppResult<()> {
+    let mut e = Errors::default();
+    if !["invoice", "credit_note"].contains(&input.kind.as_str()) {
+        e.add("kind", "invalid");
+    }
+    if input.customer_id.is_none() {
+        e.add("customer_id", "required");
+    }
+    let issue = v::parse_date(&input.issue_date);
+    if issue.is_none() {
+        e.add("issue_date", if input.issue_date.is_empty() { "required" } else { "invalid_date" });
+    }
+    if let (Some(due), Some(issue)) = (opt_date(&mut e, "due_date", &input.due_date), issue) {
+        if due < issue {
+            e.add("due_date", "out_of_range");
+        }
+    }
+    if let (Some(supply), Some(issue)) = (opt_date(&mut e, "supply_date", &input.supply_date), issue) {
+        if supply > issue {
+            e.add("supply_date", "out_of_range");
+        }
+    }
+    if !v::is_currency(&input.currency) {
+        e.add("currency", "invalid");
+    }
+    match input.exchange_rate {
+        None if input.currency != "AED" => e.add("exchange_rate", "required"),
+        Some(r) => e.decimal("exchange_rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6),
+        None => {}
+    }
+    if input.transaction_flags.len() != 8 || !input.transaction_flags.bytes().all(|b| b == b'0' || b == b'1') {
+        e.add("transaction_flags", "invalid");
+    }
+    if !PAYMENT_MEANS.contains(&input.payment_means.as_str()) {
+        e.add("payment_means", "invalid");
+    }
+    let start = opt_date(&mut e, "period_start", &input.period_start);
+    let end = opt_date(&mut e, "period_end", &input.period_end);
+    if input.transaction_flags.as_bytes().get(3) == Some(&b'1') {
+        // Summary invoices must state the period they cover (ibr-138-ae).
+        if start.is_none() {
+            e.add("period_start", "required");
+        }
+        if end.is_none() {
+            e.add("period_end", "required");
+        }
+    }
+    if let (Some(s), Some(en)) = (start, end) {
+        if en < s {
+            e.add("period_end", "out_of_range");
+        }
+    }
+    for (field, value, max) in [
+        ("purchase_order", &input.purchase_order, 100),
+        ("buyer_reference", &input.buyer_reference, 100),
+        ("notes", &input.notes, 2000),
+        ("terms", &input.terms, 1000),
+    ] {
+        e.opt_text(field, value, max);
+    }
+    if input.kind == "credit_note" {
+        match &input.credit_note {
+            None => e.add("credit_note.reason_code", "required"),
+            Some(cn) => {
+                if !CREDIT_REASONS.contains(&cn.reason_code.as_str()) {
+                    e.add("credit_note.reason_code", "invalid");
+                }
+                // Every reason except a volume discount must reference the original invoice (ibr-055-ae).
+                if cn.reason_code != "VD" {
+                    if cn.original_number.is_none() {
+                        e.add("credit_note.original_number", "required");
+                    }
+                    if cn.original_issue_date.is_none() {
+                        e.add("credit_note.original_issue_date", "required");
+                    }
+                }
+                opt_date(&mut e, "credit_note.original_issue_date", &cn.original_issue_date);
+                e.opt_text("credit_note.reason", &cn.reason, 500);
+            }
+        }
+    }
+    if input.lines.is_empty() {
+        e.add("lines", "required");
+    }
+    if input.lines.len() > 500 {
+        e.add("lines", "too_long");
+    }
+    let max = Decimal::from(1_000_000_000);
+    for (i, l) in input.lines.iter().enumerate() {
+        let f = |name: &str| format!("lines.{i}.{name}");
+        e.text(&f("description"), &l.description, 1, 1000);
+        e.opt_text(&f("name"), &l.name, 200);
+        if !["G", "S", "B"].contains(&l.item_type.as_str()) {
+            e.add(f("item_type"), "invalid");
+        }
+        // Goods need a customs tariff (HS) code (ibr-184/186-ae).
+        match &l.hs_code {
+            None if l.item_type == "G" || l.item_type == "B" => e.add(f("hs_code"), "required"),
+            Some(h) if !(4..=12).contains(&h.len()) || !h.bytes().all(|b| b.is_ascii_digit()) => {
+                e.add(f("hs_code"), "invalid")
+            }
+            _ => {}
+        }
+        if l.quantity <= Decimal::ZERO {
+            e.add(f("quantity"), "out_of_range");
+        } else {
+            e.decimal(&f("quantity"), l.quantity, Decimal::ZERO, max, 4);
+        }
+        e.decimal(&f("unit_price"), l.unit_price, Decimal::ZERO, max, 4);
+        if let Some(d) = l.discount_percent {
+            e.decimal(&f("discount_percent"), d, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+        }
+        if !(1..=3).contains(&l.unit_code.len()) || !l.unit_code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            e.add(f("unit_code"), "invalid");
+        }
+        if !calc::CATEGORIES.contains(&l.tax_category.as_str()) {
+            e.add(f("tax_category"), "invalid");
+        }
+        if l.tax_category == "E" && !l.exemption_code.as_deref().is_some_and(|c| EXEMPTION_CODES.contains(&c)) {
+            e.add(f("exemption_code"), "required");
+        }
+        if l.tax_category == "AE" {
+            // Domestic reverse charge needs the goods type and a GTIN (ibr-166/174-ae).
+            if !l.rc_goods_type.as_deref().is_some_and(|c| RC_GOODS.contains(&c)) {
+                e.add(f("rc_goods_type"), "required");
+            }
+            match &l.gtin {
+                None => e.add(f("gtin"), "required"),
+                Some(g) if !(8..=14).contains(&g.len()) || !g.bytes().all(|b| b.is_ascii_digit()) => {
+                    e.add(f("gtin"), "invalid")
+                }
+                _ => {}
+            }
+        }
+    }
+    e.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/invoices", get(list).post(create))
+        .route("/api/companies/{cid}/invoices/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/invoices/{id}/issue", post(issue))
+        .route("/api/companies/{cid}/invoices/{id}/credit-note", post(credit_note))
+        .route("/api/companies/{cid}/invoices/{id}/payments", post(add_payment))
+        .route("/api/companies/{cid}/invoices/{id}/payments/{pid}", delete(remove_payment))
+        .route("/api/companies/{cid}/invoices/{id}/apply-credit", post(apply))
+        .route("/api/companies/{cid}/invoices/{id}/xml", get(xml))
+        .route("/api/companies/{cid}/invoices/{id}/submit", post(submit))
+        .route("/api/companies/{cid}/invoices/{id}/refresh", post(refresh))
+        .route("/api/companies/{cid}/dashboard", get(dashboard))
+        .route("/api/companies/{cid}/reports/vat", get(vat_report))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    kind: Option<String>,
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
+    let (all, customers, today) = (load_all(&st, &ctx).await?, customer_map(&st, &ctx).await?, today());
+    Ok(Json(
+        all.iter()
+            .filter(|s| q.kind.as_deref().is_none_or(|k| k == s.kind))
+            .map(|s| s.summary(s.customer_name(&customers), today))
+            .collect(),
+    ))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let mut s = load(&st, &ctx, id).await?;
+    // Pick up card payments made through the invoice's payment link (at most once a minute).
+    if let Err(e) = crate::payments::sync_one(&st, &ctx, &mut s, false).await {
+        tracing::warn!("payment link sync failed for invoice {id}: {e:?}");
+    }
+    let live = match (&s.doc.customer, s.doc.input.customer_id) {
+        (None, Some(cid)) => customers::load(&st.db, &ctx, cid).await.ok(),
+        _ => None,
+    };
+    Ok(Json(s.to_json(live.as_ref())))
+}
+
+async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(input): Input<InvoiceInput>) -> AppResult<Response> {
+    let (s, customer) = insert_draft(&st, &ctx, input).await?;
+    Ok((StatusCode::CREATED, Json(s.to_json(Some(&customer)))).into_response())
+}
+
+/// Validates and stores a new draft (used by the API and the AI agent).
+pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput) -> AppResult<(Stored, Customer)> {
+    ctx.require(Role::Accountant)?;
+    normalize(&mut input);
+    validate(&input)?;
+    let customer = customers::load(&st.db, ctx, input.customer_id.unwrap())
+        .await
+        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    let id = Uuid::now_v7();
+    let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
+    let mut tx = ctx.begin(&st.db).await?;
+    let r = sqlx::query(
+        "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4) RETURNING created_at, updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&doc.input.kind)
+    .bind(seal_doc(&ctx.dek, "invoices", id, &doc))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": id, "kind": doc.input.kind })).await;
+    let s = Stored {
+        id,
+        kind: doc.input.kind.clone(),
+        status: "draft".into(),
+        number: None,
+        doc,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    };
+    Ok((s, customer))
+}
+
+pub async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut input): Input<InvoiceInput>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    normalize(&mut input);
+    validate(&input)?;
+    let mut s = load(&st, &ctx, id).await?;
+    if s.issued() {
+        return Err(AppError::conflict("conflict", "Issued documents cannot be edited; issue a credit note instead"));
+    }
+    if input.kind != s.kind {
+        return Err(AppError::field("kind", "invalid"));
+    }
+    let customer = customers::load(&st.db, &ctx, input.customer_id.unwrap())
+        .await
+        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    s.doc.input = input;
+    save(&st, &ctx, &s).await?;
+    ctx.audit(&st.db, "invoice.draft_updated", json!({ "invoice_id": id })).await;
+    s.updated_at = OffsetDateTime::now_utc();
+    Ok(Json(s.to_json(Some(&customer))))
+}
+
+pub async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    if load(&st, &ctx, id).await?.issued() {
+        return Err(AppError::conflict("conflict", "Only drafts can be deleted"));
+    }
+    crate::trash::move_to_trash(&st, &ctx, "invoice", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn issue(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(issue_one(&st, &ctx, id).await?.to_json(None)))
+}
+
+/// Freezes a draft into a legal document: PINT AE checks, gapless number, UUID, snapshots.
+/// Used by the API and by automation (recurring invoices).
+pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    let mut s = load(st, ctx, id).await?;
+    if s.issued() {
+        return Err(AppError::conflict("conflict", "Already issued"));
+    }
+    let seller = ctx.profile(&st.db).await?;
+    let customer = customers::load(
+        &st.db,
+        ctx,
+        s.doc.input.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?,
+    )
+    .await
+    .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    if s.kind == "invoice" && s.doc.input.due_date.is_none() {
+        let issue =
+            v::parse_date(&s.doc.input.issue_date).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+        s.doc.input.due_date = Some((issue + Duration::days(seller.payment_terms_days.into())).to_string());
+    }
+    // Documents cannot be issued into a VAT period that is already filed.
+    let tax_date = s.doc.input.supply_date.as_deref().unwrap_or(&s.doc.input.issue_date);
+    if let Some(d) = v::parse_date(tax_date) {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+    }
+    s.doc.type_code = Some(pint_ae::type_code(&s.kind, &s.doc.input.lines).into());
+    s.doc.seller = Some(seller);
+    s.doc.customer = Some(customer);
+    pint_ae::check(&s.doc)?;
+
+    let (next_number, prefix) = if s.kind == "invoice" {
+        (
+            "UPDATE companies SET invoice_seq = invoice_seq + 1 WHERE id = $1 RETURNING invoice_seq",
+            &s.doc.seller.as_ref().unwrap().invoice_prefix,
+        )
+    } else {
+        (
+            "UPDATE companies SET credit_note_seq = credit_note_seq + 1 WHERE id = $1 RETURNING credit_note_seq",
+            &s.doc.seller.as_ref().unwrap().credit_note_prefix,
+        )
+    };
+    let prefix = prefix.clone();
+    s.doc.uuid = Some(Uuid::new_v4());
+    s.doc.issued_at = Some(rfc3339(OffsetDateTime::now_utc()));
+
+    // The counter update and the status change commit together, so numbering has no gaps.
+    let mut tx = ctx.begin(&st.db).await?;
+    let seq: i64 = sqlx::query_scalar(next_number).bind(ctx.id).fetch_one(&mut *tx).await?;
+    let number = format!("{prefix}{seq:05}");
+    let updated = sqlx::query(
+        "UPDATE invoices SET status = 'issued', number = $3, data = $4, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND status = 'draft'",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&number)
+    .bind(seal_doc(&ctx.dek, "invoices", id, &s.doc))
+    .execute(&mut *tx)
+    .await;
+    match updated {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => return Err(AppError::conflict("conflict", "Already issued")),
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+            return Err(AppError::conflict("conflict", format!("Number {number} is already used; change the prefix")));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    tx.commit().await?;
+    ctx.audit(&st.db, "invoice.issued", json!({ "invoice_id": id, "number": number })).await;
+    s.status = "issued".into();
+    s.number = Some(number);
+    s.updated_at = OffsetDateTime::now_utc();
+    // A credit note first settles what the customer still owes on the invoice it corrects; whatever
+    // is left stays as credit to apply elsewhere or refund.
+    if let Some(original) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
+        let auto = ApplyIn { invoice_id: Some(original), amount: None, date: Some(s.doc.input.issue_date.clone()) };
+        if let Ok(applied) = apply_credit(st, ctx, id, auto).await {
+            s = applied;
+        }
+    }
+    Ok(s)
+}
+
+/// Starts a draft credit note pre-filled from an issued invoice.
+async fn credit_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let orig = load(&st, &ctx, id).await?;
+    if !orig.issued() || orig.kind != "invoice" {
+        return Err(AppError::conflict("conflict", "Credit notes can only be created from issued invoices"));
+    }
+    let o = &orig.doc.input;
+    let input = InvoiceInput {
+        kind: "credit_note".into(),
+        customer_id: o.customer_id,
+        issue_date: today().to_string(),
+        currency: o.currency.clone(),
+        exchange_rate: o.exchange_rate,
+        transaction_flags: o.transaction_flags.clone(),
+        payment_means: o.payment_means.clone(),
+        lines: o.lines.clone(),
+        credit_note: Some(CreditNoteRef {
+            original_invoice_id: Some(orig.id),
+            original_number: orig.number.clone(),
+            original_issue_date: Some(o.issue_date.clone()),
+            reason_code: "DL8.61.1.C".into(),
+            reason: None,
+        }),
+        ..Default::default()
+    };
+    let new_id = Uuid::now_v7();
+    let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
+    let mut tx = ctx.begin(&st.db).await?;
+    let r = sqlx::query(
+        "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, 'credit_note', 'draft', $3) RETURNING created_at, updated_at",
+    )
+    .bind(new_id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "invoices", new_id, &doc))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": new_id, "kind": "credit_note", "from": id }))
+        .await;
+    let s = Stored {
+        id: new_id,
+        kind: "credit_note".into(),
+        status: "draft".into(),
+        number: None,
+        doc,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    };
+    Ok((StatusCode::CREATED, Json(s.to_json(orig.doc.customer.as_ref()))).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct PaymentIn {
+    pub date: String,
+    pub amount: Decimal,
+    pub method: String,
+    pub reference: Option<String>,
+}
+
+async fn add_payment(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<PaymentIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(record_payment(&st, &ctx, id, req).await?.to_json(None)))
+}
+
+/// Records a manual payment (used by the API and the AI agent).
+pub async fn record_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: PaymentIn) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    let mut s = load(st, ctx, id).await?;
+    // On a credit note a payment is a refund: money paid back to the customer, up to the credit left.
+    if !s.issued() {
+        return Err(AppError::conflict("conflict", "Payments can only be recorded on issued documents"));
+    }
+    let due = s.doc.totals().due;
+    let mut e = Errors::default();
+    if v::parse_date(&req.date).is_none() {
+        e.add("date", "invalid_date");
+    }
+    if req.amount <= Decimal::ZERO || req.amount > due {
+        e.add("amount", "out_of_range");
+    } else {
+        e.decimal("amount", req.amount, Decimal::ZERO, due, 2);
+    }
+    e.text("method", &req.method, 1, 50);
+    e.opt_text("reference", &req.reference, 100);
+    e.finish()?;
+    let pid = Uuid::now_v7();
+    s.doc.payments.push(Payment {
+        id: pid,
+        date: req.date,
+        amount: round2(req.amount),
+        method: req.method,
+        reference: req.reference,
+        online: false,
+        applied_with: None,
+    });
+    crate::payments::after_manual_payment(st, ctx, &mut s).await;
+    save(st, ctx, &s).await?;
+    let action = if s.kind == "credit_note" { "invoice.refund_recorded" } else { "invoice.payment_recorded" };
+    ctx.audit(&st.db, action, json!({ "invoice_id": id, "payment_id": pid })).await;
+    Ok(s)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ApplyIn {
+    /// Defaults to the invoice the credit note corrects.
+    pub invoice_id: Option<Uuid>,
+    /// Defaults to as much as both documents allow.
+    pub amount: Option<Decimal>,
+    /// Defaults to today.
+    pub date: Option<String>,
+}
+
+async fn apply(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ApplyIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(apply_credit(&st, &ctx, id, req).await?.to_json(None)))
+}
+
+/// Applies credit from an issued credit note to an open invoice of the same customer and currency:
+/// the invoice balance and the credit left both fall by the amount; no money moves.
+pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    let mut cn = load(st, ctx, id).await?;
+    if !cn.issued() || cn.kind != "credit_note" {
+        return Err(AppError::conflict("conflict", "Only issued credit notes can be applied"));
+    }
+    let target = req
+        .invoice_id
+        .or_else(|| cn.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id))
+        .ok_or_else(|| AppError::field("invoice_id", "required"))?;
+    let mut inv = load(st, ctx, target).await.map_err(|_| AppError::field("invoice_id", "invalid"))?;
+    let (a, b) = (&inv.doc.input, &cn.doc.input);
+    if !inv.issued() || inv.kind != "invoice" || a.currency != b.currency || a.customer_id != b.customer_id {
+        return Err(AppError::field("invoice_id", "invalid"));
+    }
+    let open = cn.doc.totals().due.min(inv.doc.totals().due);
+    let amount = round2(req.amount.unwrap_or(open));
+    let date = req.date.unwrap_or_else(|| today().to_string());
+    let mut e = Errors::default();
+    if v::parse_date(&date).is_none() {
+        e.add("date", "invalid_date");
+    }
+    if amount <= Decimal::ZERO || amount > open {
+        e.add("amount", "out_of_range");
+    }
+    e.finish()?;
+    let pid = Uuid::now_v7();
+    let entry = |with: &Stored| Payment {
+        id: pid,
+        date: date.clone(),
+        amount,
+        method: "97".into(), // UNTDID 4461: clearing between partners
+        reference: with.number.clone(),
+        online: false,
+        applied_with: Some(with.id),
+    };
+    let (for_inv, for_cn) = (entry(&cn), entry(&inv));
+    inv.doc.payments.push(for_inv);
+    cn.doc.payments.push(for_cn);
+    crate::payments::after_manual_payment(st, ctx, &mut inv).await;
+    save_all(st, ctx, &[&inv, &cn]).await?;
+    ctx.audit(
+        &st.db,
+        "invoice.credit_applied",
+        json!({ "credit_note_id": id, "invoice_id": target, "payment_id": pid }),
+    )
+    .await;
+    Ok(cn)
+}
+
+async fn remove_payment(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, pid)): Path<(Uuid, Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(delete_payment(&st, &ctx, id, pid).await?.to_json(None)))
+}
+
+/// Removes one recorded payment (also used when a bank reconciliation is undone).
+pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    let mut s = load(st, ctx, id).await?;
+    let removed = s.doc.payments.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?.applied_with;
+    s.doc.payments.retain(|p| p.id != pid);
+    // Applied credit is one entry on two documents: remove it from both.
+    match removed {
+        Some(other) => {
+            let mut o = load(st, ctx, other).await?;
+            o.doc.payments.retain(|p| p.id != pid);
+            save_all(st, ctx, &[&s, &o]).await?;
+        }
+        None => save(st, ctx, &s).await?,
+    }
+    ctx.audit(&st.db, "invoice.payment_removed", json!({ "invoice_id": id, "payment_id": pid })).await;
+    Ok(s)
+}
+
+async fn xml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
+    let s = load(&st, &ctx, id).await?;
+    if !s.issued() {
+        return Err(AppError::conflict("conflict", "Only issued documents have an e-invoice"));
+    }
+    let xml = pint_ae::to_xml(s.number.as_deref().unwrap_or_default(), &s.doc)?;
+    let filename = format!("attachment; filename=\"{}.xml\"", s.number.unwrap_or_default().replace(['"', '\\'], ""));
+    Ok(([(header::CONTENT_TYPE, "application/xml".to_string()), (header::CONTENT_DISPOSITION, filename)], xml)
+        .into_response())
+}
+
+pub async fn submit(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut s = load(&st, &ctx, id).await?;
+    if !s.issued() {
+        return Err(AppError::conflict("conflict", "Issue the document before submitting it"));
+    }
+    if ["submitted", "accepted"].contains(&s.doc.einvoice.status.as_str()) {
+        return Err(AppError::conflict("conflict", "Already submitted"));
+    }
+    let settings = load_asp(&st, &ctx).await?;
+    let xml = pint_ae::to_xml(s.number.as_deref().unwrap_or_default(), &s.doc)?;
+    s.doc.einvoice = asp::submit(&st, &settings, &xml, s.doc.uuid.unwrap_or_default()).await?;
+    save(&st, &ctx, &s).await?;
+    ctx.audit(&st.db, "einvoice.submitted", json!({ "invoice_id": id, "status": s.doc.einvoice.status })).await;
+    Ok(Json(s.to_json(None)))
+}
+
+async fn refresh(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut s = load(&st, &ctx, id).await?;
+    let asp_ref = s.doc.einvoice.asp_ref.clone().ok_or_else(|| AppError::conflict("conflict", "Not submitted yet"))?;
+    let settings = load_asp(&st, &ctx).await?;
+    s.doc.einvoice = asp::status(&st, &settings, &asp_ref).await?;
+    save(&st, &ctx, &s).await?;
+    Ok(Json(s.to_json(None)))
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard and VAT report
+// ---------------------------------------------------------------------------
+
+/// +1 for invoices, -1 for credit notes: credit notes reduce revenue and output VAT.
+fn sign(s: &Stored) -> Decimal {
+    if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE }
+}
+
+async fn dashboard(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(dashboard_data(&st, &ctx).await?))
+}
+
+pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let (all, customers, today) = (load_all(st, ctx).await?, customer_map(st, ctx).await?, today());
+    let month_key = |d: Date| format!("{:04}-{:02}", d.year(), u8::from(d.month()));
+    let mut months: Vec<String> = Vec::new();
+    let mut cursor = today.replace_day(1).expect("day 1 exists");
+    for _ in 0..12 {
+        months.push(month_key(cursor));
+        cursor = (cursor - Duration::days(1)).replace_day(1).expect("day 1 exists");
+    }
+    months.reverse();
+    let mut monthly: HashMap<String, (Decimal, Decimal, Decimal)> =
+        months.iter().map(|m| (m.clone(), Default::default())).collect();
+    let zero = round2(Decimal::ZERO);
+    let (mut receivable, mut overdue, mut year) = (zero, zero, zero);
+    let (mut overdue_count, mut drafts) = (0, 0);
+    // Outstanding invoice balances by days past due: not yet due, 1–30, 31–60, over 60.
+    let mut aging = [zero; 4];
+    let mut by_customer: HashMap<Uuid, Decimal> = HashMap::new();
+    for s in &all {
+        if !s.issued() {
+            drafts += 1;
+            continue;
+        }
+        let t = s.doc.totals();
+        let fx = s.doc.fx();
+        if s.kind == "invoice" {
+            receivable += round2(t.due * fx);
+            if !t.due.is_zero() {
+                let late =
+                    s.doc.input.due_date.as_deref().and_then(v::parse_date).map_or(0, |d| (today - d).whole_days());
+                aging[match late {
+                    ..=0 => 0,
+                    1..=30 => 1,
+                    31..=60 => 2,
+                    _ => 3,
+                }] += round2(t.due * fx);
+            }
+            if s.overdue(&t, today) {
+                overdue += round2(t.due * fx);
+                overdue_count += 1;
+            }
+        }
+        let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
+        let revenue = sign(s) * round2(t.tax_exclusive * fx);
+        if date.year() == today.year() {
+            year += revenue;
+            if let Some(id) = s.doc.input.customer_id {
+                *by_customer.entry(id).or_default() += revenue;
+            }
+        }
+        if let Some(m) = monthly.get_mut(&month_key(date)) {
+            m.0 += revenue;
+            m.1 += sign(s) * t.tax_total_aed;
+        }
+    }
+    // Purchases (net of VAT, like revenue) over the same 12 months.
+    let first = v::parse_date(&format!("{}-01", months[0])).expect("valid month");
+    let expenses = crate::expenses::load_range(st, ctx, Some(first), None).await?;
+    for e in &expenses {
+        let Some(date) = v::parse_date(&e.data.date) else { continue };
+        if let Some(m) = monthly.get_mut(&month_key(date)) {
+            m.2 += e.data.totals().net_aed;
+        }
+    }
+    let current = monthly[&month_key(today)];
+    let recent: Vec<Value> = all.iter().take(5).map(|s| s.summary(s.customer_name(&customers), today)).collect();
+    let recent_expenses: Vec<Value> = expenses
+        .iter()
+        .take(5)
+        .map(|e| json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name, "category": e.data.category, "total": e.data.totals().total_aed }))
+        .collect();
+    let mut top: Vec<(Uuid, Decimal)> = by_customer.into_iter().filter(|(_, r)| *r > Decimal::ZERO).collect();
+    top.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let top_customers: Vec<Value> = top
+        .iter()
+        .take(4)
+        .filter_map(|(id, r)| customers.get(id).map(|c| json!({ "id": id, "name": c.data.name, "revenue": r })))
+        .collect();
+    Ok(json!({
+        "receivable": receivable, "overdue": overdue, "overdue_count": overdue_count, "draft_count": drafts,
+        "revenue_month": current.0, "vat_month": current.1, "revenue_year": year, "expenses_month": current.2,
+        "monthly": months.iter().map(|m| json!({ "month": m, "revenue": monthly[m].0, "vat": monthly[m].1, "expenses": monthly[m].2 })).collect::<Vec<_>>(),
+        "aging": { "current": aging[0], "days_1_30": aging[1], "days_31_60": aging[2], "days_61_plus": aging[3] },
+        "top_customers": top_customers,
+        "recent": recent,
+        "recent_expenses": recent_expenses,
+    }))
+}
+
+#[derive(Deserialize)]
+struct Period {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query<Period>) -> AppResult<Json<Value>> {
+    let today = today();
+    let from = match &p.from {
+        Some(s) => v::parse_date(s).ok_or_else(|| AppError::field("from", "invalid_date"))?,
+        None => today.replace_day(1).expect("day 1 exists"),
+    };
+    let to = match &p.to {
+        Some(s) => v::parse_date(s).ok_or_else(|| AppError::field("to", "invalid_date"))?,
+        None => today,
+    };
+    let profile = ctx.profile(&st.db).await?;
+    let zero = round2(Decimal::ZERO);
+    let mut rows: Vec<(String, Option<Decimal>, Decimal, Decimal, u32)> =
+        calc::CATEGORIES.iter().map(|c| (c.to_string(), calc::display_rate(c), zero, zero, 0)).collect();
+    for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued()) {
+        let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
+        if date < from || date > to {
+            continue;
+        }
+        let fx = s.doc.fx();
+        for b in s.doc.totals().breakdown {
+            if let Some(row) = rows.iter_mut().find(|r| r.0 == b.category) {
+                row.2 += sign(s) * round2(b.taxable * fx);
+                row.3 += sign(s) * round2(b.tax * fx);
+                row.4 += 1;
+            }
+        }
+    }
+    let get = |cat: &str| rows.iter().find(|r| r.0 == cat).map(|r| (r.2, r.3)).unwrap_or((zero, zero));
+    let (s_base, s_vat) = get("S");
+    Ok(Json(json!({
+        "from": from.to_string(), "to": to.to_string(), "emirate": profile.address.emirate,
+        "rows": rows.iter().filter(|r| r.4 > 0).map(|r| json!({
+            "category": r.0, "rate": r.1, "taxable_aed": r.2, "tax_aed": r.3, "documents": r.4,
+        })).collect::<Vec<_>>(),
+        "totals": { "taxable_aed": rows.iter().map(|r| r.2).sum::<Decimal>(), "tax_aed": rows.iter().map(|r| r.3).sum::<Decimal>() },
+        "boxes": {
+            "box1_standard": { "taxable": s_base, "vat": s_vat },
+            "box4_zero": get("Z").0, "box5_exempt": get("E").0, "out_of_scope": get("O").0, "reverse_charge": get("AE").0,
+        },
+    })))
+}

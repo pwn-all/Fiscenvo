@@ -1,0 +1,501 @@
+//! Team access: invitations, revocation, re-grants, key rotation, recovery keys and the audit log.
+//!
+//! Access is cryptographic: a member can read company data only if the company key is sealed to
+//! their public key. Revoking a member deletes their sealed copy and rotates the company key, so
+//! even a copy kept from an old backup stops matching current data.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::delete, routing::get, routing::post};
+use serde::Deserialize;
+use serde_json::json;
+use sqlx::{PgConnection, Row};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::auth::{self, Auth, ReqMeta};
+use crate::company::{CompanyCtx, CompanyProfile, Role, member_aad, open_doc, recovery_aad};
+use crate::crypto::{self, Secret32};
+use crate::error::{AppError, AppResult};
+use crate::validate::{Errors, Input, is_email};
+use crate::{AppState, rfc3339};
+
+const INVITE_DAYS: i64 = 7;
+
+fn invite_aad(id: Uuid, version: i32) -> Vec<u8> {
+    format!("invite:{id}:{version}").into_bytes()
+}
+
+fn invite_key(token: &[u8]) -> Secret32 {
+    crypto::hkdf32(token, b"", b"einv/invite/v1")
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/members", get(list))
+        .route("/api/companies/{cid}/members/{uid}", delete(revoke))
+        .route("/api/companies/{cid}/members/{uid}/regrant", post(regrant))
+        .route("/api/companies/{cid}/invitations", post(invite))
+        .route("/api/companies/{cid}/invitations/{id}", delete(cancel_invite))
+        .route("/api/invitations/accept", post(accept))
+        .route("/api/companies/{cid}/rotate-key", post(rotate_key))
+        .route("/api/companies/{cid}/recovery-key", post(new_recovery_key))
+        .route("/api/companies/{cid}/audit", get(audit_log))
+}
+
+/// Unauthenticated: lets an invitee see what they are joining before signing up.
+pub fn public_routes() -> Router<AppState> {
+    Router::new().route("/api/invitations/preview", post(preview))
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
+    let members = sqlx::query(
+        "SELECT u.id, u.name, u.email, m.role, m.created_at, m.wrapped_dek IS NOT NULL AS has_key \
+         FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 ORDER BY m.created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let invitations = if ctx.role >= Role::Admin {
+        sqlx::query(
+            "SELECT i.id, i.email, i.role, i.expires_at, u.name AS invited_by FROM invitations i \
+             JOIN users u ON u.id = i.invited_by WHERE i.company_id = $1 AND i.expires_at > now() ORDER BY i.created_at",
+        )
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({
+        "members": members.iter().map(|r| json!({
+            "user_id": r.get::<Uuid, _>("id"), "name": r.get::<String, _>("name"), "email": r.get::<String, _>("email"),
+            "role": r.get::<String, _>("role"), "joined_at": rfc3339(r.get("created_at")), "has_key": r.get::<bool, _>("has_key"),
+        })).collect::<Vec<_>>(),
+        "invitations": invitations.iter().map(|r| json!({
+            "id": r.get::<Uuid, _>("id"), "email": r.get::<String, _>("email"), "role": r.get::<String, _>("role"),
+            "invited_by": r.get::<String, _>("invited_by"), "expires_at": rfc3339(r.get("expires_at")),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+/// Owners manage everyone; admins manage accountants and viewers only.
+fn can_manage(actor: Role, target: Role) -> bool {
+    actor == Role::Owner || (actor == Role::Admin && target < Role::Admin)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct InviteIn {
+    email: String,
+    role: String,
+}
+
+/// The company key is encrypted with a key derived from a random token. Only the token's hash is
+/// stored; the token itself travels in the invite link's URL fragment.
+async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<InviteIn>) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    let email = req.email.to_lowercase();
+    let mut e = Errors::default();
+    if !is_email(&email) {
+        e.add("email", "invalid_email");
+    }
+    let role = Role::parse(&req.role).filter(|r| *r != Role::Owner);
+    if role.is_none() {
+        e.add("role", "invalid");
+    }
+    e.finish()?;
+    let role = role.unwrap();
+    if !can_manage(ctx.role, role) {
+        return Err(AppError::forbidden());
+    }
+    let already: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND u.email = $2)",
+    )
+    .bind(ctx.id)
+    .bind(&email)
+    .fetch_one(&st.db)
+    .await?;
+    if already {
+        return Err(AppError::conflict("conflict", "This person is already a member"));
+    }
+
+    let token: [u8; 32] = crypto::random_bytes();
+    let id = Uuid::now_v7();
+    let expires_at = OffsetDateTime::now_utc() + Duration::days(INVITE_DAYS);
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO invitations (id, company_id, email, role, token_hash, wrapped_dek, key_version, invited_by, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&email)
+    .bind(role.as_str())
+    .bind(crypto::sha256(&token).as_slice())
+    .bind(crypto::encrypt(&invite_key(&token), &invite_aad(id, ctx.key_version), ctx.dek.as_ref()))
+    .bind(ctx.key_version)
+    .bind(ctx.auth.user_id)
+    .bind(expires_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "member.invited", json!({ "email": email, "role": role.as_str() })).await;
+    let emailed = st.mailer.is_some() && {
+        let company = ctx.profile(&st.db).await?;
+        let link = format!("{}/invite#{}", st.cfg.public_url, crypto::b64u(&token));
+        let (subject, body) = crate::mail::invitation(company.display_name(), &ctx.auth.name, role.as_str(), &link);
+        crate::mail::send_later(&st, vec![email.clone()], subject, body)
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "invitation": { "id": id, "email": email, "role": role.as_str(), "invited_by": ctx.auth.name, "expires_at": rfc3339(expires_at) },
+            "token": crypto::b64u(&token),
+            "emailed": emailed,
+        })),
+    )
+        .into_response())
+}
+
+async fn cancel_invite(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    let role: Option<String> =
+        sqlx::query_scalar("DELETE FROM invitations WHERE id = $1 AND company_id = $2 RETURNING role")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?;
+    let role = role.and_then(|r| Role::parse(&r)).ok_or_else(AppError::not_found)?;
+    ctx.audit(&st.db, "member.invitation_cancelled", json!({ "role": role.as_str() })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TokenIn {
+    token: String,
+}
+
+struct OpenInvite {
+    id: Uuid,
+    company_id: Uuid,
+    email: String,
+    role: String,
+    key_version: i32,
+    invited_by: String,
+    expires_at: OffsetDateTime,
+    dek: Secret32,
+}
+
+async fn open_invite(st: &AppState, token: &str) -> AppResult<OpenInvite> {
+    let token = crypto::b64u_decode(token).filter(|t| t.len() == 32).ok_or_else(AppError::not_found)?;
+    let r = sqlx::query(
+        "SELECT i.id, i.company_id, i.email, i.role, i.wrapped_dek, i.key_version, i.expires_at, u.name AS invited_by \
+         FROM invitations i JOIN users u ON u.id = i.invited_by WHERE i.token_hash = $1 AND i.expires_at > now()",
+    )
+    .bind(crypto::sha256(&token).as_slice())
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let id: Uuid = r.get("id");
+    let key_version: i32 = r.get("key_version");
+    let dek = crypto::decrypt_key(
+        &invite_key(&token),
+        &invite_aad(id, key_version),
+        r.get::<Vec<u8>, _>("wrapped_dek").as_slice(),
+    )?;
+    Ok(OpenInvite {
+        id,
+        company_id: r.get("company_id"),
+        email: r.get("email"),
+        role: r.get("role"),
+        key_version,
+        invited_by: r.get("invited_by"),
+        expires_at: r.get("expires_at"),
+        dek,
+    })
+}
+
+async fn preview(
+    State(st): State<AppState>,
+    meta: ReqMeta,
+    Input(req): Input<TokenIn>,
+) -> AppResult<Json<serde_json::Value>> {
+    st.guard.hit(&format!("invite:{}", meta.ip), 30, 900)?;
+    let inv = open_invite(&st, &req.token).await?;
+    let data: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM companies WHERE id = $1").bind(inv.company_id).fetch_one(&st.db).await?;
+    let profile: CompanyProfile = open_doc(&inv.dek, "companies", inv.company_id, &data)?;
+    Ok(Json(json!({
+        "company_name": profile.display_name(), "email": inv.email, "role": inv.role,
+        "invited_by": inv.invited_by, "expires_at": rfc3339(inv.expires_at),
+    })))
+}
+
+async fn accept(
+    State(st): State<AppState>,
+    auth: Auth,
+    Input(req): Input<TokenIn>,
+) -> AppResult<Json<serde_json::Value>> {
+    st.guard.hit(&format!("invite-accept:{}", auth.user_id), 20, 900)?;
+    crate::passkeys::require_verified_email(&st, auth.user_id).await?;
+    let inv = open_invite(&st, &req.token).await?;
+    if inv.email != auth.email {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This invitation was sent to a different email address",
+        ));
+    }
+    let mut tx = st.db.begin().await?;
+    let version: i32 = sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1 FOR KEY SHARE")
+        .bind(inv.company_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if version != inv.key_version {
+        return Err(AppError::conflict("conflict", "This invitation is no longer valid, ask for a new one"));
+    }
+    let wrapped = crypto::seal(&auth.public_key, &member_aad(inv.company_id, auth.user_id, version), inv.dek.as_ref())?;
+    let added = sqlx::query(
+        "INSERT INTO memberships (company_id, user_id, role, wrapped_dek) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    )
+    .bind(inv.company_id)
+    .bind(auth.user_id)
+    .bind(&inv.role)
+    .bind(wrapped)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM invitations WHERE id = $1").bind(inv.id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    if added.rows_affected() == 0 {
+        return Err(AppError::conflict("conflict", "You are already a member of this company"));
+    }
+    crate::audit(
+        &st.db,
+        Some(inv.company_id),
+        Some(auth.user_id),
+        "member.joined",
+        json!({ "role": inv.role }),
+        &auth.ip,
+    )
+    .await;
+    Ok(Json(json!({ "company_id": inv.company_id })))
+}
+
+async fn revoke(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, uid)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    if uid == ctx.auth.user_id {
+        return Err(AppError::bad_request("You cannot revoke your own access"));
+    }
+    let mut tx = st.db.begin().await?;
+    let role: Option<String> =
+        sqlx::query_scalar("DELETE FROM memberships WHERE company_id = $1 AND user_id = $2 RETURNING role")
+            .bind(ctx.id)
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let role = role.and_then(|r| Role::parse(&r)).ok_or_else(AppError::not_found)?;
+    if !can_manage(ctx.role, role) {
+        return Err(AppError::forbidden()); // dropping `tx` rolls the delete back
+    }
+    let version = rotate(&mut tx, &ctx).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "member.revoked", json!({ "user_id": uid, "role": role.as_str(), "key_version": version })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Seals the company key to a member's current public key (e.g. after they recovered their account).
+async fn regrant(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, uid)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let public: Vec<u8> = sqlx::query_scalar(
+        "SELECT u.public_key FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.user_id = $2",
+    )
+    .bind(ctx.id)
+    .bind(uid)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let public: [u8; 32] = public.try_into().map_err(|_| AppError::internal("bad public key length"))?;
+    sqlx::query("UPDATE memberships SET wrapped_dek = $3 WHERE company_id = $1 AND user_id = $2")
+        .bind(ctx.id)
+        .bind(uid)
+        .bind(crypto::seal(&public, &member_aad(ctx.id, uid, ctx.key_version), ctx.dek.as_ref())?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "member.regranted", json!({ "user_id": uid })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn reencrypt(old: &[u8; 32], new: &[u8; 32], aad: &str, data: &[u8]) -> AppResult<Vec<u8>> {
+    Ok(crypto::encrypt(new, aad.as_bytes(), &crypto::decrypt(old, aad.as_bytes(), data)?))
+}
+
+/// Replaces the company key: re-encrypts every record, re-seals it to the remaining members and the
+/// recovery key, and drops pending invitations (they carry the old key).
+// shortcut: re-encrypts everything in one transaction; fine for SME volumes, batch it for very large tenants.
+async fn rotate(tx: &mut PgConnection, ctx: &CompanyCtx) -> AppResult<i32> {
+    let row = sqlx::query(
+        "SELECT key_version, data, logo_enc, asp_enc, filing_enc, ai_enc, payments_enc, recovery_public_key FROM companies \
+         WHERE id = $1 FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if row.get::<i32, _>("key_version") != ctx.key_version {
+        return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
+    }
+    let (old, new, version) = (&ctx.dek, crypto::random_key(), ctx.key_version + 1);
+    let cid = ctx.id;
+
+    let re_opt = |aad: String, data: Option<Vec<u8>>| data.map(|d| reencrypt(old, &new, &aad, &d)).transpose();
+    let data = reencrypt(old, &new, &format!("companies:{cid}"), row.get::<Vec<u8>, _>("data").as_slice())?;
+    let logo = re_opt(format!("companies-logo:{cid}"), row.get("logo_enc"))?;
+    let asp = re_opt(format!("companies-asp:{cid}"), row.get("asp_enc"))?;
+    let filing = re_opt(format!("companies-filing:{cid}"), row.get("filing_enc"))?;
+    let ai = re_opt(format!("companies-ai:{cid}"), row.get("ai_enc"))?;
+    let pay = re_opt(format!("companies-payments:{cid}"), row.get("payments_enc"))?;
+    let recovery_public: [u8; 32] = row
+        .get::<Vec<u8>, _>("recovery_public_key")
+        .try_into()
+        .map_err(|_| AppError::internal("bad recovery key length"))?;
+
+    // Every encrypted column is listed in `registry` (a test checks the schema against it).
+    for r in crate::registry::rotated() {
+        let rows = sqlx::query(r.select).bind(cid).fetch_all(&mut *tx).await?;
+        for row in rows {
+            let id: Uuid = row.get("id");
+            let data = reencrypt(old, &new, &format!("{}:{id}", r.aad), row.get::<Vec<u8>, _>("data").as_slice())?;
+            sqlx::query(r.update).bind(id).bind(data).execute(&mut *tx).await?;
+        }
+    }
+    let filings = sqlx::query("SELECT kind, period_start, data FROM filings WHERE company_id = $1")
+        .bind(cid)
+        .fetch_all(&mut *tx)
+        .await?;
+    for r in filings {
+        let (kind, start): (String, time::Date) = (r.get("kind"), r.get("period_start"));
+        let aad = crate::filings::aad_for(cid, &kind, start);
+        let data = reencrypt(old, &new, &aad, r.get::<Vec<u8>, _>("data").as_slice())?;
+        sqlx::query("UPDATE filings SET data = $4 WHERE company_id = $1 AND kind = $2 AND period_start = $3")
+            .bind(cid)
+            .bind(&kind)
+            .bind(start)
+            .bind(data)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let members = sqlx::query(
+        "SELECT m.user_id, u.public_key FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND m.wrapped_dek IS NOT NULL",
+    )
+    .bind(cid)
+    .fetch_all(&mut *tx)
+    .await?;
+    for m in members {
+        let uid: Uuid = m.get("user_id");
+        let pk: [u8; 32] =
+            m.get::<Vec<u8>, _>("public_key").try_into().map_err(|_| AppError::internal("bad public key"))?;
+        sqlx::query("UPDATE memberships SET wrapped_dek = $3 WHERE company_id = $1 AND user_id = $2")
+            .bind(cid)
+            .bind(uid)
+            .bind(crypto::seal(&pk, &member_aad(cid, uid, version), new.as_ref())?)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM invitations WHERE company_id = $1").bind(cid).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE companies SET key_version = $2, data = $3, logo_enc = $4, asp_enc = $5, recovery_wrapped_dek = $6, \
+         filing_enc = $7, ai_enc = $8, payments_enc = $9 WHERE id = $1",
+    )
+    .bind(cid)
+    .bind(version)
+    .bind(data)
+    .bind(logo)
+    .bind(asp)
+    .bind(crypto::seal(&recovery_public, &recovery_aad(cid, version), new.as_ref())?)
+    .bind(filing)
+    .bind(ai)
+    .bind(pay)
+    .execute(&mut *tx)
+    .await?;
+    Ok(version)
+}
+
+async fn rotate_key(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
+    ctx.require(Role::Owner)?;
+    let mut tx = st.db.begin().await?;
+    let version = rotate(&mut tx, &ctx).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "company.key_rotated", json!({ "key_version": version })).await;
+    Ok(Json(json!({ "key_version": version })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PasswordIn {
+    password: String,
+}
+
+async fn new_recovery_key(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<PasswordIn>,
+) -> AppResult<Json<serde_json::Value>> {
+    ctx.require(Role::Owner)?;
+    auth::confirm_password(&st, ctx.auth.user_id, &req.password).await?;
+    let raw = crypto::random_key();
+    let public = crypto::public_key(&crypto::recovery_secret(&raw));
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE companies SET recovery_public_key = $2, recovery_wrapped_dek = $3 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(public.as_slice())
+        .bind(crypto::seal(&public, &recovery_aad(ctx.id, ctx.key_version), ctx.dek.as_ref())?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "company.recovery_key_replaced", json!({})).await;
+    Ok(Json(json!({ "recovery_key": crypto::format_recovery_key(&raw) })))
+}
+
+async fn audit_log(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<serde_json::Value>>> {
+    ctx.require(Role::Admin)?;
+    let rows = sqlx::query(
+        "SELECT a.id, a.created_at, a.action, a.ip, a.details::text AS details, u.name, u.email FROM audit_log a \
+         LEFT JOIN users u ON u.id = a.user_id WHERE a.company_id = $1 ORDER BY a.id DESC LIMIT 100",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| {
+                let details: String = r.get("details");
+                json!({
+                    "id": r.get::<i64, _>("id"),
+                    "at": rfc3339(r.get("created_at")),
+                    "actor": r.get::<Option<String>, _>("name").map(|n| format!("{n} <{}>", r.get::<String, _>("email"))),
+                    "action": r.get::<String, _>("action"),
+                    "ip": r.get::<Option<String>, _>("ip"),
+                    "details": serde_json::from_str::<serde_json::Value>(&details).unwrap_or_default(),
+                })
+            })
+            .collect(),
+    ))
+}

@@ -1,0 +1,1349 @@
+//! AI agent chat. A tool-using assistant on the company's AI provider (Claude, ChatGPT, Grok or Gemini) that
+//! reads company data and prepares work through the same functions as the API, so validation,
+//! permissions and audit are identical. It never issues, deletes, files or changes settings.
+//! Chats are private to their author, encrypted with the company key and purged 90 days after the
+//! last message.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::ai::{self, AiSettings};
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::customers::{self, CustomerData};
+use crate::error::{AppError, AppResult};
+use crate::expenses::{self, ExpenseData};
+use crate::invoices::{self, InvoiceInput, PaymentIn};
+use crate::registry::{self, Access, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Input};
+use crate::{AppState, filings, payments, rfc3339};
+
+pub const RETENTION_DAYS: i64 = 90;
+const MAX_STEPS: usize = 8;
+const HISTORY_MESSAGES: usize = 20;
+const MAX_MESSAGE: usize = 4000;
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ChatAction {
+    pub tool: String,
+    pub ok: bool,
+    pub summary: String,
+    pub link: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ChatMessage {
+    pub role: String,
+    pub text: String,
+    pub at: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ChatAction>,
+    /// Critical actions the assistant prepared, waiting for the user's Confirm or Cancel.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingAction>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PendingAction {
+    pub id: Uuid,
+    pub tool: String,
+    pub summary: String,
+    pub input: Value,
+    /// "pending", "confirmed" or "cancelled".
+    pub state: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct ChatData {
+    title: String,
+    provider: String,
+    model: String,
+    messages: Vec<ChatMessage>,
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/chats", get(list).post(start))
+        .route("/api/companies/{cid}/chats/{id}", get(read).delete(remove))
+        .route("/api/companies/{cid}/chats/{id}/messages", post(reply))
+        .route("/api/companies/{cid}/chats/{id}/actions/{action}", post(decide))
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+/// Core tools: customers, invoices, expenses, payments, VAT and deadlines.
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "search_customers",
+        description: "Find customers by name, legal name or TRN. Returns ids needed to create invoices.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(json!({ "query": { "type": "string", "description": "part of a name or TRN; empty lists all" } }), &[])
+        },
+    },
+    Tool {
+        name: "list_invoices",
+        description: "List invoices and credit notes, newest first, with totals, amount due and overdue flag.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({
+                    "kind": { "type": "string", "enum": ["invoice", "credit_note"] },
+                    "status": { "type": "string", "enum": ["draft", "issued"] },
+                    "unpaid_only": { "type": "boolean" },
+                    "overdue_only": { "type": "boolean" },
+                    "limit": { "type": "integer", "description": "default 20, max 100" }
+                }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "get_invoice",
+        description: "Full details of one invoice by id or number (e.g. INV-00004): lines, VAT, payments, e-invoice status, payment link.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "invoice": { "type": "string" } }), &["invoice"]),
+    },
+    Tool {
+        name: "list_expenses",
+        description: "List expenses (purchases) with VAT treatment and recoverable VAT, optionally in a date range.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "from": { "type": "string", "description": "YYYY-MM-DD" }, "to": { "type": "string" }, "limit": { "type": "integer" } }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "get_dashboard",
+        description: "Receivables, overdue amount, revenue and VAT this month and year (AED), 12-month revenue.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "get_vat_return",
+        description: "Prefilled VAT 201 return (boxes, payable/refundable, data checks, status) for a VAT period. Without period_start: the last period that has ended.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "period_start": { "type": "string", "description": "first day of the period, YYYY-MM-DD" } }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "get_tax_deadlines",
+        description: "VAT and Corporate Tax periods with due dates and status, plus regulatory notices.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "create_customer",
+        description: "Create a customer. UAE addresses need an emirate code (AUH, DXB, SHJ, AJM, UAQ, RAK, FUJ); other countries need a region.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "kind": { "type": "string", "enum": ["business", "government", "individual"] },
+                    "name": { "type": "string" }, "legal_name": { "type": "string" }, "trn": { "type": "string" },
+                    "email": { "type": "string" }, "phone": { "type": "string", "description": "E.164, e.g. +97141234567" },
+                    "street": { "type": "string" }, "city": { "type": "string" }, "emirate": { "type": "string" },
+                    "region": { "type": "string" }, "country": { "type": "string", "description": "ISO alpha-2, default AE" }
+                }),
+                &["name", "street", "city"],
+            )
+        },
+    },
+    Tool {
+        name: "create_invoice_draft",
+        description: "Create a DRAFT invoice (never issued by you; the user reviews and issues it). Tax categories: S standard 5%, Z zero-rated, E exempt (needs exemption code), O out of scope. Amounts are excl. VAT.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "customer_id": { "type": "string" },
+                    "issue_date": { "type": "string", "description": "YYYY-MM-DD, default today" },
+                    "currency": { "type": "string", "description": "default AED" },
+                    "exchange_rate": { "type": "string", "description": "to AED, required if currency is not AED" },
+                    "notes": { "type": "string" },
+                    "lines": { "type": "array", "items": obj(json!({
+                        "description": { "type": "string" },
+                        "quantity": { "type": "string" },
+                        "unit_price": { "type": "string" },
+                        "tax_category": { "type": "string", "enum": ["S", "Z", "E", "O"] },
+                        "item_type": { "type": "string", "enum": ["G", "S", "B"], "description": "goods, services, both; goods need hs_code" },
+                        "hs_code": { "type": "string" },
+                        "unit_code": { "type": "string", "description": "C62 unit, HUR hour, DAY, H87 piece" },
+                        "discount_percent": { "type": "string" }
+                    }), &["description", "quantity", "unit_price"]) }
+                }),
+                &["customer_id", "lines"],
+            )
+        },
+    },
+    Tool {
+        name: "create_expense",
+        description: "Record a purchase/expense. treatment: standard (UAE supplier charged 5%), zero, exempt, out_of_scope, reverse_charge (imported services), import_goods.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "date": { "type": "string" }, "supplier_name": { "type": "string" }, "supplier_trn": { "type": "string" },
+                    "supplier_country": { "type": "string" }, "document_number": { "type": "string" },
+                    "description": { "type": "string" },
+                    "category": { "type": "string", "enum": expenses::CATEGORIES },
+                    "treatment": { "type": "string", "enum": expenses::TREATMENTS },
+                    "currency": { "type": "string" }, "exchange_rate": { "type": "string" },
+                    "net_amount": { "type": "string", "description": "excl. VAT" }, "vat_amount": { "type": "string" },
+                    "recoverable_percent": { "type": "string", "description": "0-100, 0 for entertainment and private vehicles" }
+                }),
+                &["date", "supplier_name", "description", "net_amount"],
+            )
+        },
+    },
+    Tool {
+        name: "record_payment",
+        description: "Record a payment received on an issued invoice, or a refund paid back to the customer on an issued credit note.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "invoice": { "type": "string", "description": "id or number" }, "amount": { "type": "string" },
+                    "date": { "type": "string", "description": "default today" },
+                    "method": { "type": "string", "enum": ["10", "30", "42", "48", "49", "54", "55"], "description": "10 cash, 30 bank transfer, 48/54/55 card" },
+                    "reference": { "type": "string" }
+                }),
+                &["invoice", "amount"],
+            )
+        },
+    },
+    Tool {
+        name: "apply_credit_note",
+        description: "Apply credit left on an issued credit note to an open invoice of the same customer and currency; no money moves. Defaults: the invoice the credit note corrects, the largest possible amount, today.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "credit_note": { "type": "string", "description": "id or number" },
+                    "invoice": { "type": "string", "description": "id or number; default the corrected invoice" },
+                    "amount": { "type": "string" }, "date": { "type": "string" }
+                }),
+                &["credit_note"],
+            )
+        },
+    },
+    Tool {
+        name: "create_payment_link",
+        description: "Create a Stripe card-payment link for the amount due on an issued invoice.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "invoice": { "type": "string" } }), &["invoice"]),
+    },
+    Tool {
+        name: "update_invoice_draft",
+        description: "Change a draft invoice or credit note. `changes` holds only the fields to change: customer_id, issue_date, \
+                      due_date, supply_date, currency, exchange_rate, notes, terms, purchase_order, or lines (replaces all \
+                      lines; same line fields as create_invoice_draft).",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "invoice": { "type": "string", "description": "draft id" }, "changes": { "type": "object" } }),
+                &["invoice", "changes"],
+            )
+        },
+    },
+    Tool {
+        name: "issue_invoice",
+        description: "Issue a draft invoice or credit note: checks the PINT AE rules and gives it its legal number. Irreversible: \
+                      an issued document can only be corrected with a credit note.",
+        access: Access::Critical,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "invoice": { "type": "string", "description": "draft id" } }), &["invoice"]),
+    },
+    Tool {
+        name: "submit_einvoice",
+        description: "Send an issued invoice or credit note to the company's e-invoicing provider (ASP) for delivery and FTA reporting.",
+        access: Access::Critical,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "invoice": { "type": "string", "description": "id or number" } }), &["invoice"]),
+    },
+    Tool {
+        name: "delete_invoice_draft",
+        description: "Move a draft invoice or credit note to the trash (restorable for 30 days). Issued documents cannot be deleted.",
+        access: Access::Critical,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "invoice": { "type": "string", "description": "draft id" } }), &["invoice"]),
+    },
+    Tool {
+        name: "update_customer",
+        description: "Change a customer. `changes` holds only the fields to change: name, legal_name, trn, email, phone, \
+                      kind (business, government, individual), address { street, city, emirate, country, region, po_box }.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "customer_id": { "type": "string" }, "changes": { "type": "object" } }),
+                &["customer_id", "changes"],
+            )
+        },
+    },
+    Tool {
+        name: "delete_customer",
+        description: "Move a customer to the trash (restorable for 30 days). Issued invoices keep their own copy of the customer.",
+        access: Access::Critical,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "customer_id": { "type": "string" } }), &["customer_id"]),
+    },
+    Tool {
+        name: "update_expense",
+        description: "Change an expense. `changes` holds only the fields to change (the create_expense fields). Not possible in a filed VAT period.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "expense_id": { "type": "string" }, "changes": { "type": "object" } }),
+                &["expense_id", "changes"],
+            )
+        },
+    },
+    Tool {
+        name: "delete_expense",
+        description: "Move an expense to the trash (restorable for 30 days). Not possible in a filed VAT period.",
+        access: Access::Critical,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "expense_id": { "type": "string" } }), &["expense_id"]),
+    },
+    Tool {
+        name: "list_trash",
+        description: "List deleted customers, invoice drafts, expenses and documents that can still be restored.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "restore_from_trash",
+        description: "Restore a deleted customer, invoice draft, expense or document from the trash.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "kind": { "type": "string", "enum": ["customer", "invoice", "expense", "document"] }, "id": { "type": "string" } }),
+                &["kind", "id"],
+            )
+        },
+    },
+    Tool {
+        name: "request_tax_review",
+        description: "Move a VAT or Corporate Tax return to review and ask the team to confirm the checklist.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || tax_period_schema(),
+    },
+    Tool {
+        name: "approve_tax_return",
+        description: "Approve a VAT or Corporate Tax return once every checklist item is confirmed; freezes its figures. \
+                      Filing on EmaraTax stays with a person.",
+        access: Access::Critical,
+        min_role: Role::Admin,
+        schema: || tax_period_schema(),
+    },
+];
+
+fn tax_period_schema() -> Value {
+    obj(
+        json!({
+            "kind": { "type": "string", "enum": ["vat", "ct"] },
+            "period_start": { "type": "string", "description": "YYYY-MM-DD, from get_tax_deadlines" }
+        }),
+        &["kind", "period_start"],
+    )
+}
+
+/// An invoice line from model input, with the same defaults as a new draft.
+fn draft_line(l: &Value, vat: bool) -> invoices::Line {
+    invoices::Line {
+        description: s(l, "description").unwrap_or_default(),
+        item_type: s(l, "item_type").unwrap_or_else(|| "S".into()),
+        hs_code: s(l, "hs_code"),
+        quantity: s(l, "quantity").and_then(|q| q.parse().ok()).unwrap_or(Decimal::ONE),
+        unit_code: s(l, "unit_code").unwrap_or_else(|| "C62".into()),
+        unit_price: s(l, "unit_price").and_then(|q| q.replace(',', "").parse().ok()).unwrap_or_default(),
+        discount_percent: s(l, "discount_percent").and_then(|q| q.parse().ok()),
+        tax_category: s(l, "tax_category").unwrap_or_else(|| if vat { "S".into() } else { "O".into() }),
+        ..Default::default()
+    }
+}
+
+/// Overlays `changes` on `base`: objects merge key by key, anything else replaces.
+fn merge(base: &mut Value, changes: &Value) {
+    match (base, changes) {
+        (Value::Object(b), Value::Object(c)) => {
+            for (k, v) in c {
+                merge(b.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (b, c) => *b = c.clone(),
+    }
+}
+
+/// Applies `changes` to a stored record through serde, so unknown fields are ignored.
+fn patched<T: Serialize + serde::de::DeserializeOwned>(current: &T, changes: &Value) -> AppResult<T> {
+    let mut v = serde_json::to_value(current).map_err(|e| AppError::internal(e.to_string()))?;
+    merge(&mut v, changes);
+    serde_json::from_value(v).map_err(|e| AppError::bad_request(format!("changes: {e}")))
+}
+
+fn uuid_of(input: &Value, key: &'static str) -> AppResult<Uuid> {
+    s(input, key).and_then(|x| x.parse().ok()).ok_or_else(|| AppError::field(key, "invalid"))
+}
+
+/// Tools the chat offers this member. In "prepare" mode critical actions are not offered at all.
+fn available(ctx: &CompanyCtx, autonomy: &str) -> Vec<&'static Tool> {
+    registry::tools_for(ctx, if autonomy == "prepare" { Access::Write } else { Access::Critical })
+}
+
+/// The company's setting for critical actions in the chat: "prepare", "ask" (default) or "auto".
+async fn autonomy(st: &AppState, ctx: &CompanyCtx) -> AppResult<String> {
+    Ok(sqlx::query_scalar("SELECT ai_autonomy FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?)
+}
+
+/// A one-line description of a prepared action for the confirmation card.
+async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> String {
+    let what = match s(input, "invoice") {
+        Some(key) => match find_invoice(st, ctx, &key).await {
+            Ok(inv) => inv.number.clone().unwrap_or_else(|| {
+                format!(
+                    "draft {} {} {}",
+                    inv.doc.input.issue_date,
+                    inv.doc.input.currency,
+                    inv.doc.totals().tax_inclusive
+                )
+            }),
+            Err(_) => key,
+        },
+        None => ["kind", "period_start", "customer_id", "expense_id", "id"]
+            .iter()
+            .filter_map(|k| s(input, k))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    let title = name.replace('_', " ");
+    let title = title[..1].to_uppercase() + &title[1..];
+    format!("{title}: {what}").chars().take(160).collect()
+}
+
+/// Models sometimes send numbers where the API takes decimal strings.
+fn stringify_numbers(v: &mut Value) {
+    match v {
+        Value::Number(n) => *v = Value::String(n.to_string()),
+        Value::Array(a) => a.iter_mut().for_each(stringify_numbers),
+        Value::Object(o) => o.values_mut().for_each(stringify_numbers),
+        _ => {}
+    }
+}
+
+fn s(input: &Value, key: &str) -> Option<String> {
+    input[key].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string)
+}
+
+pub fn failure(e: AppError) -> Value {
+    match e {
+        AppError::Validation(fields) => {
+            json!({ "error": "validation_failed", "fields": fields.into_iter().map(|(k, c)| (k, json!(c))).collect::<serde_json::Map<_, _>>() })
+        }
+        AppError::Api { message, .. } => json!({ "error": message }),
+        AppError::Internal(_) => json!({ "error": "internal error" }),
+    }
+}
+
+async fn find_invoice(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<invoices::Stored> {
+    if let Ok(id) = key.parse::<Uuid>() {
+        return invoices::load(st, ctx, id).await;
+    }
+    invoices::load_all(st, ctx)
+        .await?
+        .into_iter()
+        .find(|s| s.number.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(key.trim())))
+        .ok_or_else(AppError::not_found)
+}
+
+/// Runs `name` if it is one of the core tools.
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let mut input = input.clone();
+    let base = format!("/c/{}", ctx.id);
+    let today = invoices::today().to_string();
+    let action =
+        |ok: bool, summary: String, link: Option<String>| Some(ChatAction { tool: name.into(), ok, summary, link });
+    let result: AppResult<ToolOutput> = async {
+        match name {
+            "search_customers" => {
+                let q = s(&input, "query").unwrap_or_default().to_lowercase();
+                let list: Vec<Value> = customers::load_all(&st.db, ctx)
+                    .await?
+                    .into_iter()
+                    .filter(|c| {
+                        q.is_empty()
+                            || c.data.name.to_lowercase().contains(&q)
+                            || c.data.legal_name.as_deref().is_some_and(|l| l.to_lowercase().contains(&q))
+                            || c.data.trn.as_deref().is_some_and(|t| t.contains(&q))
+                    })
+                    .take(20)
+                    .map(|c| json!({ "id": c.id, "name": c.data.name, "legal_name": c.data.legal_name, "trn": c.data.trn,
+                                     "country": c.data.address.country, "emirate": c.data.address.emirate, "created_at": c.created_at }))
+                    .collect();
+                Ok((json!({ "customers": list }), None))
+            }
+            "list_invoices" => {
+                let (customers, today_d) = (invoices::customer_map(st, ctx).await?, invoices::today());
+                let limit = input["limit"].as_u64().unwrap_or(20).min(100) as usize;
+                let list: Vec<Value> = invoices::load_all(st, ctx)
+                    .await?
+                    .iter()
+                    .map(|s| s.summary(s.customer_name(&customers), today_d))
+                    .filter(|x| input["kind"].as_str().is_none_or(|k| x["kind"] == k))
+                    .filter(|x| input["status"].as_str().is_none_or(|k| x["status"] == k))
+                    .filter(|x| input["unpaid_only"] != true || (x["status"] == "issued" && x["payment_status"] != "paid"))
+                    .filter(|x| input["overdue_only"] != true || x["overdue"] == true)
+                    .take(limit)
+                    .collect();
+                Ok((json!({ "invoices": list }), None))
+            }
+            "get_invoice" => {
+                let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
+                let mut out = inv.to_json(None);
+                if let Some(o) = out.as_object_mut() {
+                    o.remove("customer"); // snapshot details are noise for the model; the name is enough
+                    o.insert("customer_name".into(), json!(inv.doc.customer.as_ref().map(|c| c.data.name.clone())));
+                }
+                Ok((out, None))
+            }
+            "list_expenses" => {
+                let from = s(&input, "from").and_then(|d| v::parse_date(&d));
+                let to = s(&input, "to").and_then(|d| v::parse_date(&d));
+                let limit = input["limit"].as_u64().unwrap_or(30).min(200) as usize;
+                let list: Vec<Value> = expenses::load_range(st, ctx, from, to)
+                    .await?
+                    .into_iter()
+                    .take(limit)
+                    .map(|e| {
+                        let t = e.data.totals();
+                        json!({ "id": e.id, "date": e.data.date, "supplier": e.data.supplier_name, "description": e.data.description,
+                                "category": e.data.category, "treatment": e.data.treatment, "currency": e.data.currency,
+                                "net_aed": t.net_aed, "vat_aed": t.vat_aed, "recoverable_vat_aed": t.recoverable_vat_aed })
+                    })
+                    .collect();
+                Ok((json!({ "expenses": list }), None))
+            }
+            "get_dashboard" => Ok((invoices::dashboard_data(st, ctx).await?, None)),
+            "get_vat_return" => Ok((filings::filing_data(st, ctx, "vat", s(&input, "period_start").as_deref()).await?, None)),
+            "get_tax_deadlines" => Ok((filings::overview_data(st, ctx).await?, None)),
+            "create_customer" => {
+                stringify_numbers(&mut input);
+                let mut data = CustomerData {
+                    kind: s(&input, "kind").unwrap_or_else(|| "business".into()),
+                    name: s(&input, "name").unwrap_or_default(),
+                    legal_name: s(&input, "legal_name").or_else(|| s(&input, "name")),
+                    trn: s(&input, "trn"),
+                    email: s(&input, "email"),
+                    phone: s(&input, "phone"),
+                    ..Default::default()
+                };
+                data.address.street = s(&input, "street").unwrap_or_default();
+                data.address.city = s(&input, "city").unwrap_or_default();
+                data.address.emirate = s(&input, "emirate");
+                data.address.region = s(&input, "region");
+                data.address.country = s(&input, "country").unwrap_or_else(|| "AE".into());
+                let c = customers::insert(st, ctx, data).await?;
+                Ok((json!({ "created": { "id": c.id, "name": c.data.name } }), action(true, format!("Customer {}", c.data.name), Some(format!("{base}/customers")))))
+            }
+            "create_invoice_draft" => {
+                stringify_numbers(&mut input);
+                let vat = ctx.profile(&st.db).await?.vat_registered;
+                let lines = input["lines"].as_array().cloned().unwrap_or_default();
+                let lines: Vec<invoices::Line> = lines.iter().map(|l| draft_line(l, vat)).collect();
+                let invoice = InvoiceInput {
+                    customer_id: s(&input, "customer_id").and_then(|c| c.parse().ok()),
+                    issue_date: s(&input, "issue_date").unwrap_or_else(|| today.clone()),
+                    currency: s(&input, "currency").unwrap_or_else(|| "AED".into()),
+                    exchange_rate: s(&input, "exchange_rate").and_then(|r| r.parse().ok()),
+                    notes: s(&input, "notes"),
+                    lines,
+                    ..Default::default()
+                };
+                let (inv, customer) = invoices::insert_draft(st, ctx, invoice).await?;
+                let t = inv.doc.totals();
+                let summary = format!("Draft invoice for {}: {} {}", customer.data.name, inv.doc.input.currency, t.tax_inclusive);
+                Ok((
+                    json!({ "created": { "id": inv.id, "status": "draft", "total": t.tax_inclusive, "vat": t.tax_total, "currency": inv.doc.input.currency } }),
+                    action(true, summary, Some(format!("{base}/invoices/{}", inv.id))),
+                ))
+            }
+            "create_expense" => {
+                stringify_numbers(&mut input);
+                let mut data: ExpenseData = serde_json::from_value(input.clone()).map_err(|_| AppError::field("_", "invalid"))?;
+                if data.currency.is_empty() {
+                    data.currency = "AED".into();
+                }
+                if input.get("vat_amount").is_none() && data.claims_vat() {
+                    data.vat_amount = crate::calc::round2(data.net_amount * Decimal::new(5, 2));
+                }
+                data.normalize();
+                let date = data.validate()?;
+                let e = expenses::insert(st, ctx, data, date, None).await?;
+                let t = e.data.totals();
+                Ok((
+                    json!({ "created": { "id": e.id, "net_aed": t.net_aed, "vat_aed": t.vat_aed } }),
+                    action(true, format!("Expense {} · AED {}", e.data.supplier_name, t.total_aed), Some(format!("{base}/expenses?open={}", e.id))),
+                ))
+            }
+            "record_payment" => {
+                stringify_numbers(&mut input);
+                let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
+                let req = PaymentIn {
+                    date: s(&input, "date").unwrap_or_else(|| today.clone()),
+                    amount: s(&input, "amount").and_then(|a| a.replace(',', "").parse().ok()).unwrap_or_default(),
+                    method: s(&input, "method").unwrap_or_else(|| "30".into()),
+                    reference: s(&input, "reference"),
+                };
+                let amount = req.amount;
+                let saved = invoices::record_payment(st, ctx, inv.id, req).await?;
+                let number = saved.number.clone().unwrap_or_default();
+                Ok((
+                    json!({ "recorded": { "invoice": number, "amount": amount, "due_now": saved.doc.totals().due } }),
+                    action(true, format!("Payment {} on {number}", amount), Some(format!("{base}/invoices/{}", inv.id))),
+                ))
+            }
+            "apply_credit_note" => {
+                stringify_numbers(&mut input);
+                let cn = find_invoice(st, ctx, &s(&input, "credit_note").unwrap_or_default()).await?;
+                let invoice_id = match s(&input, "invoice") {
+                    Some(key) => Some(find_invoice(st, ctx, &key).await?.id),
+                    None => None,
+                };
+                let amount = s(&input, "amount").and_then(|a| a.replace(',', "").parse().ok());
+                let req = invoices::ApplyIn { invoice_id, amount, date: s(&input, "date") };
+                let saved = invoices::apply_credit(st, ctx, cn.id, req).await?;
+                let number = saved.number.clone().unwrap_or_default();
+                Ok((
+                    json!({ "applied": { "credit_note": number, "credit_left": saved.doc.totals().due } }),
+                    action(true, format!("Credit {number} applied"), Some(format!("{base}/invoices/{}", cn.id))),
+                ))
+            }
+            "create_payment_link" => {
+                let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
+                let saved = payments::create_for(st, ctx, inv.id).await?;
+                let url = saved.doc.online_payment.as_ref().map(|o| o.url.clone()).unwrap_or_default();
+                Ok((
+                    json!({ "payment_link": url }),
+                    action(true, format!("Payment link for {}", saved.number.unwrap_or_default()), Some(format!("{base}/invoices/{}", inv.id))),
+                ))
+            }
+            "update_invoice_draft" => {
+                stringify_numbers(&mut input);
+                let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
+                let mut changes = input["changes"].clone();
+                let lines = changes.as_object_mut().and_then(|c| c.remove("lines"));
+                let mut draft: InvoiceInput = patched(&inv.doc.input, &changes)?;
+                if let Some(Value::Array(lines)) = lines {
+                    let vat = ctx.profile(&st.db).await?.vat_registered;
+                    draft.lines = lines.iter().map(|l| draft_line(l, vat)).collect();
+                }
+                let v = invoices::update(State(st.clone()), ctx.clone(), Path((ctx.id, inv.id)), Input(draft)).await?.0;
+                Ok((
+                    json!({ "updated": { "id": inv.id, "total": v["totals"]["tax_inclusive"] } }),
+                    action(true, "Draft updated".into(), Some(format!("{base}/invoices/{}", inv.id))),
+                ))
+            }
+            "issue_invoice" | "submit_einvoice" | "delete_invoice_draft" => {
+                let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
+                let link = Some(format!("{base}/invoices/{}", inv.id));
+                let path = Path((ctx.id, inv.id));
+                match name {
+                    "issue_invoice" => {
+                        let v = invoices::issue(State(st.clone()), ctx.clone(), path).await?.0;
+                        let number = v["number"].as_str().unwrap_or_default().to_string();
+                        Ok((
+                            json!({ "issued": { "number": number, "total": v["totals"]["tax_inclusive"] } }),
+                            action(true, format!("Issued {number}"), link),
+                        ))
+                    }
+                    "submit_einvoice" => {
+                        let v = invoices::submit(State(st.clone()), ctx.clone(), path).await?.0;
+                        let status = v["einvoice"]["status"].as_str().unwrap_or_default().to_string();
+                        Ok((
+                            json!({ "einvoice": v["einvoice"] }),
+                            action(true, format!("E-invoice {}: {status}", inv.number.unwrap_or_default()), link),
+                        ))
+                    }
+                    _ => {
+                        invoices::remove(State(st.clone()), ctx.clone(), path).await?;
+                        Ok((json!({ "moved_to_trash": inv.id }), action(true, "Draft moved to trash".into(), Some(format!("{base}/trash")))))
+                    }
+                }
+            }
+            "update_customer" => {
+                stringify_numbers(&mut input);
+                let id = uuid_of(&input, "customer_id")?;
+                let data = patched(&customers::load(&st.db, ctx, id).await?.data, &input["changes"])?;
+                let c = customers::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(data)).await?.0;
+                Ok((
+                    json!({ "updated": { "id": id, "name": c.data.name } }),
+                    action(true, format!("Customer {} updated", c.data.name), Some(format!("{base}/customers"))),
+                ))
+            }
+            "delete_customer" => {
+                let id = uuid_of(&input, "customer_id")?;
+                customers::remove(State(st.clone()), ctx.clone(), Path((ctx.id, id))).await?;
+                Ok((json!({ "moved_to_trash": id }), action(true, "Customer moved to trash".into(), Some(format!("{base}/trash")))))
+            }
+            "update_expense" => {
+                stringify_numbers(&mut input);
+                let id = uuid_of(&input, "expense_id")?;
+                let data = patched(&expenses::load_one(st, ctx, id).await?.data, &input["changes"])?;
+                let v = expenses::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(data)).await?.0;
+                Ok((
+                    json!({ "updated": { "id": id, "totals": v["totals"] } }),
+                    action(true, format!("Expense {} updated", v["supplier_name"].as_str().unwrap_or_default()), Some(format!("{base}/expenses?open={id}"))),
+                ))
+            }
+            "delete_expense" => {
+                let id = uuid_of(&input, "expense_id")?;
+                expenses::remove(State(st.clone()), ctx.clone(), Path((ctx.id, id))).await?;
+                Ok((json!({ "moved_to_trash": id }), action(true, "Expense moved to trash".into(), Some(format!("{base}/trash")))))
+            }
+            "list_trash" => Ok((json!({ "items": crate::trash::list(State(st.clone()), ctx.clone()).await?.0 }), None)),
+            "restore_from_trash" => {
+                let (kind, id) = (s(&input, "kind").unwrap_or_default(), uuid_of(&input, "id")?);
+                crate::trash::restore(State(st.clone()), ctx.clone(), Path((ctx.id, kind.clone(), id))).await?;
+                Ok((json!({ "restored": { "kind": kind, "id": id } }), action(true, format!("Restored {kind}"), None)))
+            }
+            "request_tax_review" | "approve_tax_return" => {
+                let (kind, start) = (s(&input, "kind").unwrap_or_default(), s(&input, "period_start").unwrap_or_default());
+                let path = Path((ctx.id, kind.clone(), start.clone()));
+                let v = if name == "approve_tax_return" {
+                    filings::approve(State(st.clone()), ctx.clone(), path).await?.0
+                } else {
+                    filings::request_review(State(st.clone()), ctx.clone(), path).await?.0
+                };
+                Ok((
+                    json!({ "status": v["status"], "period_start": start }),
+                    action(true, format!("{} return {start}: {}", kind.to_uppercase(), v["status"].as_str().unwrap_or_default()), Some(format!("{base}/tax/{kind}/{start}"))),
+                ))
+            }
+            _ => Ok((json!({ "error": "unknown tool" }), None)),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+/// Runs one tool for the chat: the JSON for the model, an action card for a change, or — for a
+/// critical action that needs the user's confirmation — the prepared action instead of running it.
+async fn execute(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    input: Value,
+    autonomy: &str,
+) -> (Value, Option<ChatAction>, Option<PendingAction>) {
+    let Some(tool) = available(ctx, autonomy).into_iter().find(|t| t.name == name) else {
+        return (json!({ "error": "unknown or not permitted tool" }), None, None);
+    };
+    if tool.access == Access::Critical && autonomy != "auto" {
+        let pending = PendingAction {
+            id: Uuid::now_v7(),
+            tool: name.into(),
+            summary: describe(st, ctx, name, &input).await,
+            input,
+            state: "pending".into(),
+        };
+        let note = "The app now shows the user a Confirm button for this action. Tell them in one sentence what it \
+                    will do; do not call it again.";
+        return (json!({ "status": "awaiting_user_confirmation", "note": note }), None, Some(pending));
+    }
+    let (value, card) = run_tool(st, ctx, tool, name, &input).await;
+    (value, card, None)
+}
+
+async fn run_tool(st: &AppState, ctx: &CompanyCtx, tool: &Tool, name: &str, input: &Value) -> ToolOutput {
+    match registry::call(st, ctx, name, input).await {
+        Ok(r) => r,
+        Err(e) => {
+            let err = failure(e);
+            let card = (tool.access >= Access::Write).then(|| ChatAction {
+                tool: name.into(),
+                ok: false,
+                summary: format!("{name} failed: {}", err),
+                link: None,
+            });
+            (err, card)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent loop
+// ---------------------------------------------------------------------------
+
+async fn system_prompt(st: &AppState, ctx: &CompanyCtx, autonomy: &str) -> AppResult<String> {
+    let p = ctx.profile(&st.db).await?;
+    Ok(format!(
+        "You are the assistant inside Fiscenvo, an accounting and UAE e-invoicing app.\n\
+         You help {user} (role: {role}) at {company} ({emirate}; VAT registered: {vat}{trn}). Today is {today} (Gulf Standard Time).\n\
+         Use the tools to look up real data before answering; never invent customers, numbers or dates. \
+         {abilities} \
+         Ask one short question when something required is missing (for example which customer or the price) instead of guessing. \
+         UAE VAT is 5% (category S); Z zero-rated, E exempt, O out of scope. Amounts are AED unless stated. \
+         Answer briefly, in the user's language, plain text with **bold** for key figures. After creating something, say what you created.",
+        user = ctx.auth.name,
+        role = ctx.role.as_str(),
+        company = p.display_name(),
+        emirate = p.address.emirate.clone().unwrap_or_default(),
+        vat = if p.vat_registered { "yes" } else { "no" },
+        trn = p.trn.as_ref().map(|t| format!(", TRN {t}")).unwrap_or_default(),
+        today = invoices::today(),
+        abilities = abilities(ctx.role, autonomy),
+    ))
+}
+
+fn abilities(role: Role, autonomy: &str) -> &'static str {
+    if role < Role::Accountant {
+        return "This user is read-only: look things up and explain how an accountant can make changes.";
+    }
+    match autonomy {
+        "prepare" => {
+            "You can create and update customers, invoice drafts, expenses, payment records and payment links. You cannot \
+             issue invoices, submit e-invoices, delete anything, approve tax returns or change settings: say where in the \
+             app the user does that (Invoices → open the draft → Issue; Tax → the period; Settings)."
+        }
+        "auto" => {
+            "You can create and update records, and perform critical actions (issue invoices, submit e-invoices, move records \
+             to the trash, approve tax returns) directly when the user asks; say exactly what you did. You cannot change \
+             settings or file returns on EmaraTax."
+        }
+        _ => {
+            "You can create and update customers, invoice drafts, expenses, payments and payment links. Critical actions \
+             (issue invoices, submit e-invoices, move records to the trash, approve tax returns) are shown to the user with a \
+             Confirm button when you call them; say what will happen. You cannot change settings or file returns on EmaraTax."
+        }
+    }
+}
+
+struct Outcome {
+    text: String,
+    actions: Vec<ChatAction>,
+    pending: Vec<PendingAction>,
+    tools_used: Vec<String>,
+}
+
+async fn run(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    settings: &AiSettings,
+    history: &[ChatMessage],
+    message: &str,
+    autonomy: &str,
+) -> AppResult<Outcome> {
+    let system = system_prompt(st, ctx, autonomy).await?;
+    let tools = available(ctx, autonomy);
+    let mut actions = Vec::new();
+    let mut pending = Vec::new();
+    let mut used = Vec::new();
+    // Earlier turns are replayed as plain text; tool internals stay within the turn that produced them.
+    let mut turns: Vec<(String, String)> = history
+        .iter()
+        .rev()
+        .take(HISTORY_MESSAGES)
+        .rev()
+        .map(|m| {
+            let mut text = m.text.clone();
+            for a in &m.actions {
+                text += &format!("\n[{}: {}]", if a.ok { "done" } else { "failed" }, a.summary);
+            }
+            for p in &m.pending {
+                let label = match p.state.as_str() {
+                    "confirmed" => "confirmed by the user",
+                    "cancelled" => "cancelled by the user",
+                    _ => "awaiting the user's confirmation",
+                };
+                text += &format!("\n[{label}: {}]", p.summary);
+            }
+            (m.role.clone(), text)
+        })
+        .collect();
+    turns.push(("user".into(), message.into()));
+    while turns.first().is_some_and(|(r, _)| r != "user") {
+        turns.remove(0);
+    }
+
+    if settings.provider == "anthropic" {
+        let tool_defs: Vec<Value> = tools
+            .iter()
+            .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": (t.schema)() }))
+            .collect();
+        let mut messages: Vec<Value> = turns.iter().map(|(r, t)| json!({ "role": r, "content": t })).collect();
+        for _ in 0..MAX_STEPS {
+            let body = json!({ "max_tokens": 8000, "system": system, "tools": tool_defs, "messages": messages });
+            let v = ai::anthropic_post(st, settings, body, "medium").await?;
+            let content = v["content"].clone();
+            match v["stop_reason"].as_str() {
+                Some("tool_use") => {
+                    // The assistant turn is appended unchanged (thinking blocks included), as the API requires.
+                    messages.push(json!({ "role": "assistant", "content": content }));
+                    let mut results = Vec::new();
+                    for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                        let name = block["name"].as_str().unwrap_or_default();
+                        let (result, card, prepared) = execute(st, ctx, name, block["input"].clone(), autonomy).await;
+                        used.push(name.to_string());
+                        actions.extend(card);
+                        pending.extend(prepared);
+                        let is_error = result.get("error").is_some();
+                        results.push(json!({ "type": "tool_result", "tool_use_id": block["id"], "content": result.to_string(), "is_error": is_error }));
+                    }
+                    messages.push(json!({ "role": "user", "content": results }));
+                }
+                Some("refusal") => {
+                    return Ok(Outcome {
+                        text: "I can't help with that request.".into(),
+                        actions,
+                        pending,
+                        tools_used: used,
+                    });
+                }
+                _ => {
+                    let text = content
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|b| b["type"] == "text")
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Ok(Outcome { text, actions, pending, tools_used: used });
+                }
+            }
+        }
+    } else if settings.provider == "google" {
+        let decls: Vec<Value> = tools.iter().map(google_declaration).collect();
+        let mut contents: Vec<Value> = turns
+            .iter()
+            .map(|(r, t)| json!({ "role": if r == "assistant" { "model" } else { "user" }, "parts": [{ "text": t }] }))
+            .collect();
+        let (key, model) = (settings.api_key.as_deref().unwrap_or_default(), settings.model());
+        for _ in 0..MAX_STEPS {
+            let mut body = json!({
+                "systemInstruction": { "parts": [{ "text": system }] },
+                "contents": contents,
+                "generationConfig": { "maxOutputTokens": 8000 },
+            });
+            if !decls.is_empty() {
+                body["tools"] = json!([{ "functionDeclarations": decls }]);
+            }
+            let v = ai::google_post(st, key, &model, &body).await?;
+            let content = v["candidates"][0]["content"].clone();
+            let calls: Vec<Value> = content["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["functionCall"].is_object())
+                .map(|p| p["functionCall"].clone())
+                .collect();
+            if calls.is_empty() {
+                let text = match v["candidates"][0]["finishReason"].as_str() {
+                    None | Some("STOP" | "MAX_TOKENS") => google_answer(&content),
+                    Some(_) => "I can't help with that request.".into(),
+                };
+                return Ok(Outcome { text, actions, pending, tools_used: used });
+            }
+            // The model turn goes back unchanged: Gemini 3+ requires its thought signatures.
+            contents.push(content);
+            let mut results = Vec::new();
+            for call in calls {
+                let name = call["name"].as_str().unwrap_or_default().to_string();
+                let input = if call["args"].is_object() { call["args"].clone() } else { json!({}) };
+                let (result, card, prepared) = execute(st, ctx, &name, input, autonomy).await;
+                used.push(name.clone());
+                actions.extend(card);
+                pending.extend(prepared);
+                results.push(google_function_response(&call, &name, result));
+            }
+            contents.push(json!({ "role": "user", "parts": results }));
+        }
+    } else {
+        let tool_defs: Vec<Value> = tools
+            .iter()
+            .map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": (t.schema)() } }))
+            .collect();
+        let mut messages = vec![json!({ "role": "system", "content": system })];
+        messages.extend(turns.iter().map(|(r, t)| json!({ "role": r, "content": t })));
+        for _ in 0..MAX_STEPS {
+            let v = ai::openai_post(st, settings, json!({ "messages": messages, "tools": tool_defs })).await?;
+            let msg = v["choices"][0]["message"].clone();
+            let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+            if calls.is_empty() {
+                if let Some(refusal) = msg["refusal"].as_str() {
+                    return Ok(Outcome { text: refusal.into(), actions, pending, tools_used: used });
+                }
+                return Ok(Outcome {
+                    text: msg["content"].as_str().unwrap_or_default().into(),
+                    actions,
+                    pending,
+                    tools_used: used,
+                });
+            }
+            messages.push(msg);
+            for call in calls {
+                let name = call["function"]["name"].as_str().unwrap_or_default().to_string();
+                let input: Value =
+                    serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+                let (result, card, prepared) = execute(st, ctx, &name, input, autonomy).await;
+                used.push(name);
+                actions.extend(card);
+                pending.extend(prepared);
+                messages.push(json!({ "role": "tool", "tool_call_id": call["id"], "content": result.to_string() }));
+            }
+        }
+    }
+    Ok(Outcome {
+        text: "I stopped after several steps. Please narrow the request down.".into(),
+        actions,
+        pending,
+        tools_used: used,
+    })
+}
+
+/// A registry tool as a Gemini function declaration (JSON Schema parameters).
+fn google_declaration(t: &&'static Tool) -> Value {
+    json!({ "name": t.name, "description": t.description, "parametersJsonSchema": ai::google_schema(&(t.schema)()) })
+}
+
+/// A tool result for Gemini: `response` must be an object; the call id is echoed when there is one.
+fn google_function_response(call: &Value, name: &str, result: Value) -> Value {
+    let response = if result.is_object() { result } else { json!({ "result": result }) };
+    let mut part = json!({ "functionResponse": { "name": name, "response": response } });
+    if let Some(id) = call.get("id").filter(|id| id.is_string()) {
+        part["functionResponse"]["id"] = id.clone();
+    }
+    part
+}
+
+/// The text of a model turn, thought summaries excluded.
+fn google_answer(content: &Value) -> String {
+    content["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["thought"] != true)
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+fn chat_out(id: Uuid, d: &ChatData, created: OffsetDateTime, updated: OffsetDateTime) -> Value {
+    json!({
+        "id": id, "title": d.title, "provider": d.provider, "model": d.model, "messages": d.messages,
+        "created_at": rfc3339(created), "updated_at": rfc3339(updated),
+        "expires_at": rfc3339(updated + Duration::days(RETENTION_DAYS)),
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MessageIn {
+    message: String,
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, data, updated_at FROM chats WHERE company_id = $1 AND user_id = $2 ORDER BY updated_at DESC LIMIT 100",
+    )
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let id: Uuid = r.get("id");
+        let d: ChatData = open_doc(&ctx.dek, "chats", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        let updated: OffsetDateTime = r.get("updated_at");
+        out.push(json!({ "id": id, "title": d.title, "updated_at": rfc3339(updated), "expires_at": rfc3339(updated + Duration::days(RETENTION_DAYS)) }));
+    }
+    Ok(Json(out))
+}
+
+async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(ChatData, OffsetDateTime, OffsetDateTime)> {
+    let r = sqlx::query(
+        "SELECT data, created_at, updated_at FROM chats WHERE id = $1 AND company_id = $2 AND user_id = $3",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    Ok((
+        open_doc(&ctx.dek, "chats", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        r.get("created_at"),
+        r.get("updated_at"),
+    ))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let (d, created, updated) = load(&st, &ctx, id).await?;
+    Ok(Json(chat_out(id, &d, created, updated)))
+}
+
+/// Validates the message, runs the agent and appends both turns to `data`.
+async fn converse(st: &AppState, ctx: &CompanyCtx, data: &mut ChatData, message: String) -> AppResult<()> {
+    let message = message.trim().to_string();
+    if message.is_empty() {
+        return Err(AppError::field("message", "required"));
+    }
+    if message.chars().count() > MAX_MESSAGE {
+        return Err(AppError::field("message", "too_long"));
+    }
+    let settings = ai::load(st, ctx).await?;
+    if !settings.enabled() {
+        return Err(AppError::conflict("ai_not_configured", "Enable an AI provider in Settings → AI assistant"));
+    }
+    st.guard.hit(&format!("agent:{}", ctx.auth.user_id), 60, 3600)?;
+    let autonomy = autonomy(st, ctx).await?;
+    let outcome = run(st, ctx, &settings, &data.messages, &message, &autonomy).await?;
+    let now = rfc3339(OffsetDateTime::now_utc());
+    if data.title.is_empty() {
+        data.title = message.chars().take(60).collect();
+    }
+    data.provider = settings.provider.clone();
+    data.model = settings.model();
+    data.messages.push(ChatMessage { role: "user".into(), text: message, at: now.clone(), ..Default::default() });
+    data.messages.push(ChatMessage {
+        role: "assistant".into(),
+        text: outcome.text,
+        at: now,
+        actions: outcome.actions,
+        pending: outcome.pending,
+    });
+    ctx.audit(
+        &st.db,
+        "ai.agent",
+        json!({ "provider": data.provider, "model": data.model, "tools": outcome.tools_used }),
+    )
+    .await;
+    Ok(())
+}
+
+async fn start(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<MessageIn>) -> AppResult<Response> {
+    let mut data = ChatData::default();
+    converse(&st, &ctx, &mut data, req.message).await?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let r = sqlx::query(
+        "INSERT INTO chats (id, company_id, user_id, data) VALUES ($1, $2, $3, $4) RETURNING created_at, updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .bind(seal_doc(&ctx.dek, "chats", id, &data))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(chat_out(id, &data, r.get("created_at"), r.get("updated_at")))).into_response())
+}
+
+async fn reply(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<MessageIn>,
+) -> AppResult<Json<Value>> {
+    let (mut data, created, _) = load(&st, &ctx, id).await?;
+    converse(&st, &ctx, &mut data, req.message).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let updated: OffsetDateTime = sqlx::query_scalar(
+        "UPDATE chats SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "chats", id, &data))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(chat_out(id, &data, created, updated)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DecisionIn {
+    confirm: bool,
+}
+
+/// The user confirms or cancels an action the assistant prepared. Confirming runs it now, with the
+/// user's current permissions, and appends the result to the chat.
+async fn decide(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, action)): Path<(Uuid, Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    let mut tx = ctx.begin(&st.db).await?;
+    // The row lock makes a double click run the action once.
+    let r =
+        sqlx::query("SELECT data, created_at FROM chats WHERE id = $1 AND company_id = $2 AND user_id = $3 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(ctx.auth.user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    let mut data: ChatData = open_doc(&ctx.dek, "chats", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+    let p = data
+        .messages
+        .iter_mut()
+        .flat_map(|m| m.pending.iter_mut())
+        .find(|p| p.id == action)
+        .ok_or_else(AppError::not_found)?;
+    if p.state != "pending" {
+        return Err(AppError::conflict("already_decided", "This action was already confirmed or cancelled"));
+    }
+    p.state = if req.confirm { "confirmed" } else { "cancelled" }.into();
+    let (name, input) = (p.tool.clone(), p.input.clone());
+    if req.confirm {
+        let card = match registry::tools_for(&ctx, Access::Critical).into_iter().find(|t| t.name == name) {
+            Some(tool) => run_tool(&st, &ctx, tool, &name, &input).await.1,
+            None => None,
+        };
+        let card = card.unwrap_or_else(|| ChatAction {
+            tool: name.clone(),
+            ok: false,
+            summary: format!("{name}: not permitted"),
+            link: None,
+        });
+        data.messages.push(ChatMessage {
+            role: "assistant".into(),
+            at: rfc3339(OffsetDateTime::now_utc()),
+            actions: vec![card],
+            ..Default::default()
+        });
+    }
+    let updated: OffsetDateTime = sqlx::query_scalar(
+        "UPDATE chats SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "chats", id, &data))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "ai.action_decided", json!({ "tool": name, "confirmed": req.confirm })).await;
+    Ok(Json(chat_out(id, &data, r.get("created_at"), updated)))
+}
+
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    let done = sqlx::query("DELETE FROM chats WHERE id = $1 AND company_id = $2 AND user_id = $3")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(ctx.auth.user_id)
+        .execute(&st.db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes chats whose last message is older than 90 days.
+pub async fn purge(db: &sqlx::PgPool) -> AppResult<u64> {
+    Ok(sqlx::query("DELETE FROM chats WHERE updated_at < now() - interval '90 days'")
+        .execute(db)
+        .await?
+        .rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_become_decimal_strings() {
+        let mut v = json!({ "amount": 1050.5, "lines": [{ "quantity": 2 }], "flag": true });
+        stringify_numbers(&mut v);
+        assert_eq!(v, json!({ "amount": "1050.5", "lines": [{ "quantity": "2" }], "flag": true }));
+    }
+
+    #[test]
+    fn tool_schemas_are_objects() {
+        let mut names: Vec<&str> = crate::registry::tools().map(|t| t.name).collect();
+        for t in crate::registry::tools() {
+            assert_eq!((t.schema)()["type"], "object", "{}", t.name);
+        }
+        names.sort();
+        let n = names.len();
+        names.dedup();
+        assert_eq!(names.len(), n, "tool names are unique across modules");
+    }
+
+    #[test]
+    fn gemini_tool_round_trip() {
+        // Every registry tool converts to a declaration with no `anyOf` of plain types left.
+        for t in crate::registry::tools() {
+            let d = google_declaration(&t);
+            assert_eq!(d["parametersJsonSchema"]["type"], "object", "{}", t.name);
+            assert!(!d.to_string().contains(r#""anyOf":[{"type""#), "{}", t.name);
+        }
+        let call = json!({ "id": "c1", "name": "list_invoices", "args": {} });
+        assert_eq!(
+            google_function_response(&call, "list_invoices", json!([1, 2])),
+            json!({ "functionResponse": { "id": "c1", "name": "list_invoices", "response": { "result": [1, 2] } } })
+        );
+        let no_id = google_function_response(&json!({ "name": "x" }), "x", json!({ "ok": true }));
+        assert_eq!(no_id, json!({ "functionResponse": { "name": "x", "response": { "ok": true } } }));
+        let turn = json!({ "role": "model", "parts": [
+            { "text": "plan", "thought": true }, { "text": "Done: " }, { "text": "**AED 1,050**" }
+        ] });
+        assert_eq!(google_answer(&turn), "Done: **AED 1,050**");
+    }
+}

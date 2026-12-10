@@ -1,0 +1,30 @@
+// In-app notices beyond the tax calendar. Pure functions so they can be unit tested.
+import type { FilingNotice } from './types.ts';
+
+/** A notice the user can dismiss; `key` identifies it for dismissal (defaults to code + date). */
+export type Notice = FilingNotice & { href?: string; key?: string; tone?: 'warn' | 'danger' | 'info' };
+
+/** Calendar date `months` after `ymd`, clamped to the month's last day (31 Mar + 3 months = 30 Jun). */
+export function addMonths(ymd: string, months: number): string {
+	const [y, m, d] = ymd.split('-').map(Number) as [number, number, number];
+	const last = new Date(Date.UTC(y, m - 1 + months + 1, 0)).getUTCDate();
+	return new Date(Date.UTC(y, m - 1 + months, Math.min(d, last))).toISOString().slice(0, 10);
+}
+
+/**
+ * Trade licence renewal reminder from 3 months before expiry. The dismissal key changes at 3 months,
+ * 30 days and expiry, so a dismissed reminder comes back at the next stage, and for good once the
+ * date is updated.
+ */
+export function licenceNotice(expiry: string | undefined, today: string, href?: string): Notice | null {
+	if (!expiry || !/^\d{4}-\d{2}-\d{2}$/.test(expiry) || expiry > addMonths(today, 3)) return null;
+	const expired = expiry < today;
+	const stage = expired ? 'expired' : expiry <= addMonths(today, 1) ? '1m' : '3m';
+	return {
+		code: expired ? 'licence_expired' : 'licence_expiry',
+		date: expiry,
+		href,
+		key: `licence:${expiry}:${stage}`,
+		tone: expired ? 'danger' : 'warn'
+	};
+}

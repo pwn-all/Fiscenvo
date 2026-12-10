@@ -1,0 +1,102 @@
+// Projects and time tracking types (backend/src/projects.rs, docs/PROJECTS.md).
+import type { TaxCategory } from './types.ts';
+
+export const BILLING = ['project_rate', 'member_rate', 'fixed_fee', 'non_billable'] as const;
+export const PROJECT_STATUSES = ['active', 'completed', 'archived'] as const;
+export type Billing = (typeof BILLING)[number];
+export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
+
+export type MemberRate = { user_id: string; rate?: string | null; cost_rate?: string | null };
+export type ProjectData = {
+	name: string;
+	code?: string | null;
+	customer_id?: string | null;
+	status: ProjectStatus;
+	billing: Billing;
+	currency: string;
+	hourly_rate?: string | null;
+	fixed_fee?: string | null;
+	budget_hours?: string | null;
+	budget_amount?: string | null;
+	start_date?: string | null;
+	end_date?: string | null;
+	notes?: string | null;
+	tax_category: TaxCategory;
+	members: MemberRate[];
+};
+export type Figures = {
+	hours: string;
+	billable_hours: string;
+	unbilled_hours: string;
+	unbilled_time: string;
+	unbilled_expenses: string;
+	revenue: string;
+	draft: string;
+	expenses: string;
+	time_cost: string;
+	margin: string;
+	margin_percent: string | null;
+	used_amount: string;
+	hours_used_percent: string | null;
+	amount_used_percent: string | null;
+	fee_remaining: string | null;
+};
+export type Project = ProjectData & { id: string; customer_name: string | null; figures: Figures; created_at: string; updated_at: string };
+export type Member = { id: string; name: string };
+export type TimeEntry = {
+	id: string;
+	project_id: string;
+	project_name: string | null;
+	user_id: string | null;
+	user_name: string | null;
+	date: string;
+	minutes: number;
+	task?: string | null;
+	description?: string | null;
+	billable: boolean;
+	rate?: string | null;
+	cost_rate?: string | null;
+	value: string;
+	invoice_id: string | null;
+	running_since: string | null;
+};
+export type ProjectExpense = { id: string; date: string; supplier_name: string; description: string; net_aed: string; invoice_id: string | null };
+export type ProjectInvoice = { id: string; kind: string; number: string | null; status: string; issue_date: string; currency: string; total: string };
+/** `team`: the company's members (for rate pickers). */
+export type ProjectDetail = Project & { entries: TimeEntry[]; expenses: ProjectExpense[]; invoices: ProjectInvoice[]; team: Member[] };
+export type ProjectList = { projects: Project[]; members: Member[] };
+export type Timer = { running: TimeEntry | null; stopped?: TimeEntry | null };
+export type Cell = { date: string; minutes: number; entries: number; locked: boolean };
+export type Timesheet = {
+	start: string;
+	days: string[];
+	rows: { project_id: string; name: string; status: ProjectStatus; cells: Cell[]; minutes: number }[];
+	totals: number[];
+	minutes: number;
+	projects: { id: string; name: string }[];
+};
+
+export const emptyProject = (vatRegistered: boolean): ProjectData => ({
+	name: '',
+	status: 'active',
+	billing: 'project_rate',
+	currency: 'AED',
+	tax_category: vatRegistered ? 'S' : 'O',
+	members: []
+});
+
+/** "1.5", "1,5", "1:30" or "90m" → minutes; null when not a duration. */
+export function parseDuration(text: string): number | null {
+	const s = text.trim().toLowerCase().replace(',', '.');
+	if (!s) return 0;
+	let m: RegExpMatchArray | null;
+	if ((m = s.match(/^(\d{1,2}):([0-5]\d)$/))) return Number(m[1]) * 60 + Number(m[2]);
+	if ((m = s.match(/^(\d{1,4})\s*m(in)?$/))) return Number(m[1]);
+	if ((m = s.match(/^(\d{1,2}(?:\.\d{1,2})?)\s*h?$/))) return Math.round(Number(m[1]) * 60);
+	return null;
+}
+
+/** Minutes as h:mm (0:45, 2:30). */
+export function formatDuration(minutes: number): string {
+	return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
+}

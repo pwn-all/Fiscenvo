@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Server (fmt, clippy, tests)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: einv
+          POSTGRES_PASSWORD: einv
+          POSTGRES_DB: einv_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843).
+      # shortcut: anonymous fetch works for a public repo only; add a token if it becomes private.
+      - name: Check out
+        working-directory: .
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+        env:
+          DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test
+
+  pint-ae:
+    name: PINT AE conformance (official XSD + Schematron)
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843).
+      # shortcut: anonymous fetch works for a public repo only; add a token if it becomes private.
+      - name: Check out
+        working-directory: .
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: sudo apt-get update && sudo apt-get install -y libxml2-utils
+      - uses: actions/cache@v4
+        with:
+          path: .cache/pint-ae
+          key: pint-ae-1.0.5
+      - run: ./scripts/validate-pint-ae.sh
+
+  web:
+    name: Web app (types, tests, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843).
+      # shortcut: anonymous fetch works for a public repo only; add a token if it becomes private.
+      - name: Check out
+        working-directory: .
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+
+  docker:
+    name: Container image
+    runs-on: ubuntu-latest
+    needs: [backend, web]
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843).
+      # shortcut: anonymous fetch works for a public repo only; add a token if it becomes private.
+      - name: Check out
+        working-directory: .
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - run: docker build -t fiscenvo:ci .

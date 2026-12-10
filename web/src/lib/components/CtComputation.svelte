@@ -1,0 +1,180 @@
+<script lang="ts">
+	// Corporate Tax computation for one Tax Period, step by step (rules: docs/CORPORATE-TAX.md).
+	// Toggles (basis, relief, continuity) save at once through `onchange`; amounts use the Save button.
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { money } from '#lib/format.ts';
+	import { CT_ADD_BACKS, CT_ADJUSTMENTS, type CtFigures, type CtInputs } from '#lib/types.ts';
+	import Field from './Field.svelte';
+
+	let {
+		cid,
+		ct,
+		editable,
+		adj = $bindable(),
+		adjErrors,
+		inputs = $bindable(),
+		sbr = $bindable(),
+		onchange
+	}: {
+		cid: string;
+		ct: CtFigures;
+		editable: boolean;
+		adj: Record<string, string>;
+		adjErrors: Record<string, string>;
+		inputs: CtInputs;
+		sbr: boolean;
+		onchange: () => void;
+	} = $props();
+
+	const LIMIT = 3_000_000;
+	const overLimit = $derived(Number(ct.revenue_cash) > LIMIT);
+	const autoAddBacks = $derived(CT_ADD_BACKS.filter((k) => !['connected_excess', 'pension_excess', 'other'].includes(k) && Number(ct.add_backs[k]) !== 0));
+	const reason = $derived(ct.warnings.find((w) => w === 'period_before_ct' || w === 'natural_person_below_threshold'));
+
+	function setBasis(b: 'accrual' | 'cash') {
+		if (!editable || inputs.basis === b) return;
+		inputs.basis = b;
+		onchange();
+	}
+</script>
+
+<section class="card stack ctc">
+	<div class="card-title">
+		<h2>{t('ct.title')}</h2>
+		<a class="small" href="/c/{cid}/accounting?tab=reports">{t('ct.open_pl')}</a>
+	</div>
+
+	{#if !ct.taxable_person && reason}
+		<div class="alert">{tc('ct.not_taxable', reason)}</div>
+	{/if}
+
+	<div class="step">
+		<span class="label">{t('ct.basis')}</span>
+		<div class="tabs seg" role="tablist" aria-label={t('ct.basis')}>
+			{#each ['accrual', 'cash'] as const as b (b)}
+				<button role="tab" aria-selected={(inputs.basis ?? 'accrual') === b} disabled={!editable} onclick={() => setBasis(b)}>{tc('ct.basis', b)}</button>
+			{/each}
+		</div>
+		<p class="small muted">{(inputs.basis ?? 'accrual') === 'cash' ? t('ct.basis_cash_hint') : t('ct.basis_accrual_hint')}</p>
+		<p class="small">
+			{t('ct.cash_revenue', { amount: money(ct.revenue_cash) })} ·
+			<span class:over={overLimit}>{overLimit ? t('ct.cash_over') : t('ct.cash_ok')}</span>
+		</p>
+		{#if (inputs.basis ?? 'accrual') === 'cash' && overLimit}
+			<label class="check"><input type="checkbox" bind:checked={inputs.cash_basis_approved} disabled={!editable} onchange={onchange} /><span>{t('ct.cash_approved')}</span></label>
+		{/if}
+		{#if ct.basis !== (inputs.basis ?? 'accrual')}<div class="alert warn">{t('ct.basis_forced')}</div>{/if}
+	</div>
+
+	<dl class="ct">
+		<dt>{t('ct.pnl_revenue')}</dt><dd class="num">{money(ct.pnl.revenue)}</dd>
+		<dt>{t('ct.pnl_cost_of_sales')}</dt><dd class="num">− {money(ct.pnl.cost_of_sales)}</dd>
+		<dt>{t('ct.pnl_operating')}</dt><dd class="num">− {money(ct.pnl.operating_expenses)}</dd>
+		<dt>{t('ct.pnl_other_income')}</dt><dd class="num">{money(ct.pnl.other_income)}</dd>
+		<dt class="strong">{t('ct.accounting_profit')}</dt><dd class="num strong">{money(ct.accounting_profit)}</dd>
+	</dl>
+
+	<h3>{t('ct.adjustments')}</h3>
+	{#if autoAddBacks.length}
+		<dl class="ct">
+			{#each autoAddBacks as k (k)}<dt>{tc('ct.ab', k)}</dt><dd class="num">+ {money(ct.add_backs[k])}</dd>{/each}
+		</dl>
+	{:else}
+		<p class="small muted">{t('ct.no_add_backs')}</p>
+	{/if}
+	{#if Number(ct.add_backs.staff_entertainment) > 0}
+		<p class="small muted">{t('ct.staff_entertainment', { amount: money(ct.add_backs.staff_entertainment) })}</p>
+	{/if}
+	{#if Number(ct.connected_persons_paid) > 0}
+		<p class="small muted">{t('ct.connected_paid', { amount: money(ct.connected_persons_paid) })}</p>
+	{/if}
+	<div class="grid c2">
+		{#each CT_ADJUSTMENTS as k (k)}
+			{#if editable}
+				<Field id="ct-{k}" label={tc('ct.adj', k)} bind:value={adj[k]} inputmode="decimal" dir="ltr" error={adjErrors[k]} optional />
+			{:else if Number(adj[k] ?? 0) !== 0}
+				<div class="stack tight"><span class="label">{tc('ct.adj', k)}</span><span class="num">{money(adj[k])}</span></div>
+			{/if}
+		{/each}
+	</div>
+	<dl class="ct">
+		<dt>{t('ct.total_add_backs')}</dt><dd class="num">+ {money(ct.add_backs.total)}</dd>
+		{#if Number(ct.exempt_income)}<dt>{tc('ct.adj', 'exempt_income')}</dt><dd class="num">− {money(ct.exempt_income)}</dd>{/if}
+		{#if Number(ct.other_deductions)}<dt>{tc('ct.adj', 'other_deductions')}</dt><dd class="num">− {money(ct.other_deductions)}</dd>{/if}
+		<dt class="strong">{t('ct.income_before_losses')}</dt><dd class="num strong">{money(ct.income_before_losses)}</dd>
+	</dl>
+
+	<h3>{t('ct.losses')}</h3>
+	<dl class="ct">
+		<dt>{t('ct.loss.available')}</dt><dd class="num">{money(ct.losses.available)}</dd>
+		{#if Number(ct.losses.used)}<dt>{t('ct.loss.used')}</dt><dd class="num">− {money(ct.losses.used)}</dd>{/if}
+		{#if Number(ct.losses.created)}<dt>{t('ct.loss.created')}</dt><dd class="num">{money(ct.losses.created)}</dd>{/if}
+		{#if Number(ct.losses.forfeited)}<dt>{t('ct.loss.forfeited')}</dt><dd class="num over">{money(ct.losses.forfeited)}</dd>{/if}
+		<dt>{t('ct.loss.carried_forward')}</dt><dd class="num">{money(ct.losses.carried_forward)}</dd>
+	</dl>
+	{#if ct.entity !== 'natural_person'}
+		<label class="check">
+			<input type="checkbox" checked={inputs.loss_continuity ?? true} disabled={!editable} onchange={(e) => ((inputs.loss_continuity = e.currentTarget.checked), onchange())} />
+			<span>{t('ct.continuity')}</span>
+		</label>
+	{/if}
+
+	<h3>{t('ct.sbr')}</h3>
+	{#if ct.sbr_eligible}
+		<div class="alert">{t('ct.sbr_eligible')}</div>
+		<label class="check"><input type="checkbox" bind:checked={sbr} disabled={!editable} onchange={onchange} /><span>{t('ct.sbr_elect')}</span></label>
+		{#if ct.tax_without_sbr !== null}<p class="small">{t('ct.sbr_compare', { amount: money(ct.tax_without_sbr) })}</p>{/if}
+	{:else}
+		<p class="small muted">{t('ct.sbr_blocked')} {ct.sbr_blockers.map((b) => tc('ct.sbrb', b)).join(' · ')}</p>
+	{/if}
+
+	{#if ct.entity === 'natural_person' && editable}
+		<Field id="ct-turnover" label={t('ct.turnover')} hint={t('ct.turnover_hint')} bind:value={inputs.turnover as string} inputmode="decimal" dir="ltr" />
+	{/if}
+
+	<dl class="ct result">
+		<dt>{t('ct.taxable_income')}</dt><dd class="num">{money(ct.taxable_income)}</dd>
+		<dt>{t('ct.zero_rate_band')}</dt><dd class="num">{money(ct.zero_rate_band)}</dd>
+		<dt>{t('ct.tax_due')}</dt><dd class="num">{money(ct.tax_due)}</dd>
+		{#if Number(ct.foreign_tax_credit)}<dt>{t('ct.ftc')}</dt><dd class="num">− {money(ct.foreign_tax_credit)}</dd>{/if}
+		<dt class="strong">{t('ct.payable')}</dt><dd class="num big">{money(ct.payable)}</dd>
+	</dl>
+	<p class="small muted">{t('fw.disclaimer_ct')}</p>
+</section>
+
+<style>
+	.step {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding-block-end: var(--s2);
+		border-block-end: 1px solid var(--border);
+	}
+	.step .tabs {
+		margin: 0;
+	}
+	.ct {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		gap: 8px var(--s2);
+		margin: 0;
+	}
+	.ct :global(dd) {
+		margin: 0;
+	}
+	.result {
+		padding: var(--s2);
+		border-radius: var(--radius);
+		background: var(--surface-2);
+	}
+	.big {
+		font-size: 1.6rem;
+		letter-spacing: -0.02em;
+	}
+	.over {
+		color: var(--warn);
+	}
+	h3 {
+		margin-block-start: var(--s1);
+	}
+</style>

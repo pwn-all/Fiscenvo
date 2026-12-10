@@ -1,0 +1,538 @@
+// Mirrors docs/API.md. Keep in sync with the backend contract.
+
+export type Role = 'owner' | 'admin' | 'accountant' | 'viewer';
+export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
+export type LegalIdType = 'TL' | 'EID' | 'PAS' | 'CD';
+export type TaxCategory = 'S' | 'Z' | 'E' | 'O' | 'AE';
+export type ItemType = 'G' | 'S' | 'B';
+
+export const EMIRATES: Emirate[] = ['AUH', 'DXB', 'SHJ', 'AJM', 'UAQ', 'RAK', 'FUJ'];
+export const LEGAL_ID_TYPES: LegalIdType[] = ['TL', 'EID', 'PAS', 'CD'];
+export const LEGAL_FORMS = [
+	'llc',
+	'sole_establishment',
+	'civil_company',
+	'free_zone_company',
+	'free_zone_establishment',
+	'branch',
+	'pjsc',
+	'private_jsc',
+	'partnership',
+	'other'
+] as const;
+export type LegalForm = (typeof LEGAL_FORMS)[number];
+export const TAX_CATEGORIES: TaxCategory[] = ['S', 'Z', 'E', 'O', 'AE'];
+export const ITEM_TYPES: ItemType[] = ['G', 'S', 'B'];
+export const UNIT_CODES = ['H87', 'C62', 'HUR', 'DAY', 'MON', 'KGM', 'MTR', 'LTR', 'E48'] as const;
+export const EXEMPTION_CODES = ['DL8.46.1', 'DL8.46.2', 'DL8.46.3', 'DL8.46.4'] as const;
+export const RC_GOODS_TYPES = [
+	'DL8.48.3.1',
+	'DL8.48.3.2',
+	'DL8.48.3.3',
+	'DL8.48.8.1',
+	'DL8.48.8.2',
+	'DL8.48.8.3'
+] as const;
+export const CREDIT_REASONS = ['DL8.61.1.A', 'DL8.61.1.B', 'DL8.61.1.C', 'DL8.61.1.D', 'DL8.61.1.E', 'VD'] as const;
+export type CreditReason = (typeof CREDIT_REASONS)[number];
+export const PAYMENT_MEANS = ['30', '42', '10', '48', '54', '55', '49'] as const;
+export type PaymentMeans = (typeof PAYMENT_MEANS)[number];
+export const CURRENCIES = ['AED', 'USD', 'EUR', 'GBP', 'SAR', 'INR', 'CNY', 'OMR', 'QAR', 'KWD', 'BHD'];
+// BTAE-02 flag positions 1..8
+export const TX_FLAGS = [
+	'free_zone',
+	'deemed_supply',
+	'margin_scheme',
+	'summary',
+	'continuous',
+	'disclosed_agent',
+	'ecommerce',
+	'export'
+] as const;
+
+export type User = { id: string; name: string; email: string; totp_enabled: boolean; email_verified?: boolean; passkeys?: number };
+export type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean };
+export type Me = { user: User; companies: CompanyRef[]; features?: { email: boolean } };
+export type Session = {
+	id: string;
+	created_at: string;
+	last_seen_at: string;
+	ip: string;
+	user_agent: string;
+	current: boolean;
+};
+
+export type Address = {
+	street: string;
+	building?: string;
+	additional?: string;
+	city: string;
+	emirate?: Emirate;
+	region?: string; // state/province, required when country != AE
+	po_box?: string;
+	postal_code?: string;
+	country: string;
+};
+
+export type CompanyProfile = {
+	legal_name: string;
+	legal_name_ar?: string;
+	trade_name?: string;
+	legal_form: LegalForm;
+	legal_id_type: LegalIdType;
+	legal_id: string;
+	legal_id_authority?: string;
+	passport_country?: string;
+	licence_expiry?: string;
+	vat_registered: boolean;
+	trn?: string;
+	tin?: string;
+	ct_trn?: string;
+	lei?: string;
+	duns?: string;
+	address: Address;
+	phone?: string;
+	email?: string;
+	website?: string;
+	invoice_prefix: string;
+	credit_note_prefix: string;
+	payment_terms_days: number;
+	bank?: { bank_name?: string; account_name?: string; iban?: string; swift?: string };
+	invoice_footer?: string;
+	brand_color?: string;
+};
+
+export type Company = {
+	id: string;
+	role: Role;
+	key_version: number;
+	created_at: string;
+	profile: CompanyProfile;
+};
+
+export type Customer = {
+	id: string;
+	created_at: string;
+	updated_at: string;
+	kind: 'business' | 'government' | 'individual';
+	name: string;
+	legal_name?: string;
+	legal_name_ar?: string;
+	trn?: string;
+	tin?: string;
+	legal_id_type?: LegalIdType;
+	legal_id?: string;
+	legal_id_authority?: string;
+	passport_country?: string;
+	peppol_endpoint?: string;
+	email?: string;
+	phone?: string;
+	address: Address;
+	notes?: string;
+};
+export type CustomerInput = Omit<Customer, 'id' | 'created_at' | 'updated_at'>;
+
+export type Line = {
+	description: string;
+	name?: string;
+	item_type: ItemType;
+	hs_code?: string;
+	quantity: string;
+	unit_code: string;
+	unit_price: string;
+	discount_percent?: string;
+	tax_category: TaxCategory;
+	exemption_code?: string;
+	rc_goods_type?: string;
+	gtin?: string;
+	/** Catalogue item; stock-tracked items move inventory when the invoice is issued. */
+	item_id?: string;
+	/** Project the line bills (project profitability). */
+	project_id?: string | null;
+};
+
+/** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */
+export type Payment = { id: string; date: string; amount: string; method: string; reference?: string; online?: boolean; applied_with?: string | null };
+
+export type Totals = {
+	line_total: string;
+	tax_exclusive: string;
+	tax_total: string;
+	tax_inclusive: string;
+	paid: string;
+	due: string;
+	breakdown: { category: TaxCategory; rate: string | null; taxable: string; tax: string }[];
+	tax_total_aed: string;
+	tax_inclusive_aed: string;
+	lines: { net: string; tax: string; net_aed: string; tax_aed: string }[];
+};
+
+export type EinvoiceStatus = 'not_sent' | 'submitted' | 'accepted' | 'rejected' | 'failed';
+
+export type CreditNoteInfo = {
+	original_invoice_id?: string;
+	original_number?: string;
+	original_issue_date?: string;
+	reason_code: CreditReason;
+	reason?: string;
+};
+
+export type InvoiceInput = {
+	kind: 'invoice' | 'credit_note';
+	customer_id: string;
+	issue_date: string;
+	due_date?: string;
+	supply_date?: string;
+	currency: string;
+	exchange_rate?: string;
+	transaction_flags: string;
+	purchase_order?: string;
+	buyer_reference?: string;
+	period_start?: string;
+	period_end?: string;
+	payment_means: PaymentMeans;
+	credit_note?: CreditNoteInfo;
+	lines: Line[];
+	notes?: string;
+	terms?: string;
+};
+
+export type Invoice = InvoiceInput & {
+	id: string;
+	status: 'draft' | 'issued';
+	payment_status: 'unpaid' | 'partial' | 'paid';
+	number: string | null;
+	uuid: string | null;
+	type_code: string | null;
+	customer: Customer | null;
+	payments: Payment[];
+	totals: Totals;
+	einvoice: { status: EinvoiceStatus; asp_ref?: string; message?: string; updated_at?: string };
+	online_payment?: OnlinePayment;
+	created_at: string;
+	updated_at: string;
+	issued_at?: string;
+};
+
+export type InvoiceSummary = {
+	id: string;
+	kind: 'invoice' | 'credit_note';
+	status: 'draft' | 'issued';
+	payment_status: 'unpaid' | 'partial' | 'paid';
+	number: string | null;
+	issue_date: string;
+	due_date?: string;
+	currency: string;
+	customer_id?: string | null;
+	customer_name: string;
+	total: string;
+	due: string;
+	total_aed: string;
+	einvoice_status: EinvoiceStatus;
+	overdue: boolean;
+};
+
+export type Member = {
+	user_id: string;
+	name: string;
+	email: string;
+	role: Role;
+	joined_at: string;
+	has_key: boolean;
+};
+export type Invitation = { id: string; email: string; role: Role; invited_by: string; expires_at: string };
+export type AuditEntry = { id: string | number; at: string; actor: string; action: string; ip: string; details: unknown };
+
+export type Dashboard = {
+	receivable: string;
+	overdue: string;
+	overdue_count: number;
+	draft_count: number;
+	revenue_month: string;
+	vat_month: string;
+	revenue_year: string;
+	expenses_month: string;
+	monthly: { month: string; revenue: string; vat: string; expenses: string }[];
+	aging: { current: string; days_1_30: string; days_31_60: string; days_61_plus: string };
+	top_customers: { id: string; name: string; revenue: string }[];
+	recent: InvoiceSummary[];
+	recent_expenses: { id: string; date: string; supplier_name: string; category: string; total: string }[];
+};
+
+export type VatReport = {
+	from: string;
+	to: string;
+	emirate: Emirate;
+	rows: { category: TaxCategory; rate: string | null; taxable_aed: string; tax_aed: string; documents: number }[];
+	totals: { taxable_aed: string; tax_aed: string };
+	boxes: {
+		box1_standard: { taxable: string; vat: string };
+		box4_zero: string;
+		box5_exempt: string;
+		out_of_scope: string;
+		reverse_charge: string;
+	};
+};
+
+export type EinvoicingSettings = { provider: 'none' | 'sandbox' | 'http'; endpoint_url?: string; has_api_key: boolean };
+
+// Phase 2 ------------------------------------------------------------------------------
+
+export const EXPENSE_TREATMENTS = ['standard', 'zero', 'exempt', 'out_of_scope', 'reverse_charge', 'import_goods'] as const;
+export type ExpenseTreatment = (typeof EXPENSE_TREATMENTS)[number];
+export const EXPENSE_CATEGORIES = [
+	'cost_of_sales',
+	'rent',
+	'utilities',
+	'salaries',
+	'travel',
+	'entertainment',
+	'vehicles',
+	'professional_fees',
+	'software',
+	'marketing',
+	'office',
+	'bank_charges',
+	'other'
+] as const;
+export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
+/** Categories where UAE input VAT is normally blocked (Art. 53 Executive Regulation). */
+export const BLOCKED_CATEGORIES: ExpenseCategory[] = ['entertainment', 'vehicles'];
+
+export type ExpenseInput = {
+	date: string;
+	supplier_name: string;
+	supplier_trn?: string;
+	supplier_country: string;
+	document_number?: string;
+	description: string;
+	category: ExpenseCategory;
+	currency: string;
+	exchange_rate?: string;
+	net_amount: string;
+	vat_amount: string;
+	treatment: ExpenseTreatment;
+	recoverable_percent: string;
+	notes?: string;
+	// Ledger and Corporate Tax (see docs/LEDGER.md).
+	service_start?: string;
+	service_end?: string;
+	capitalize?: boolean;
+	useful_life_months?: number;
+	paid_at?: string;
+	payment_method?: 'bank_transfer' | 'card' | 'credit_card' | 'cheque' | 'cash';
+	deductibility?: string;
+	private_percent?: string;
+	connected_person?: boolean;
+	/** A supplier credit note: amounts as printed, counted negative. */
+	credit_note?: boolean;
+	/** Project the cost belongs to (profitability, re-billing). */
+	project_id?: string | null;
+};
+export type Expense = ExpenseInput & {
+	id: string;
+	created_at: string;
+	updated_at: string;
+	has_attachment: boolean;
+	attachment_type?: string;
+	totals: { net_aed: string; vat_aed: string; recoverable_vat_aed: string; total_aed: string };
+	locked: boolean;
+	/** Expense approvals (docs/PURCHASING.md): null when booked. */
+	approval?: 'pending' | 'rejected' | null;
+	submitted_by?: string | null;
+	decision?: { status: 'approved' | 'rejected'; by_name: string; at: string; comment?: string | null } | null;
+};
+export type ExtractResult = { suggestion: Partial<ExpenseInput>; confidence: 'high' | 'medium' | 'low'; notes?: string };
+
+export type TaxSettings = {
+	configured: boolean;
+	vat_period_months: 1 | 3;
+	vat_first_period_start: string;
+	ct_year_end_month: number;
+	reminders: boolean;
+	ct_first_period_start?: string | null;
+	ct_first_period_end?: string | null;
+};
+export type FilingProvider = { provider: 'manual' | 'http'; endpoint_url?: string; has_api_key: boolean };
+
+export type FilingKind = 'vat' | 'ct';
+export type FilingStatus = 'open' | 'in_review' | 'approved' | 'submitted' | 'filed';
+export type FilingState = 'upcoming' | 'current' | 'due' | 'overdue' | 'done';
+export type FilingSummary = {
+	kind: FilingKind;
+	period_start: string;
+	period_end: string;
+	due_date: string;
+	status: FilingStatus;
+	days_left: number;
+	state: FilingState;
+};
+export type FilingNotice = { code: string; date: string };
+export type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSummary[]; notices: FilingNotice[] };
+
+export type ChecklistItem = { item: string; confirmed_by?: string; confirmed_at?: string; note?: string };
+export type AiFinding = { severity: 'info' | 'warning' | 'error'; title: string; detail: string };
+export const VAT_BOXES = ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14'] as const;
+export type VatBoxId = (typeof VAT_BOXES)[number];
+/** Boxes the FTA prefills on EmaraTax: our figure is an estimate for reconciliation. */
+export const FTA_PREFILLED_BOXES: VatBoxId[] = ['2', '6'];
+/** Adjustments on boxes 1a–1g reduce output tax (bad debt relief etc.), so they must be ≤ 0. */
+export const NON_POSITIVE_ADJUSTMENT_BOXES: VatBoxId[] = ['1a', '1b', '1c', '1d', '1e', '1f', '1g'];
+export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null; adjustment: string | null };
+export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'foreign_tax_credit'] as const;
+export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
+
+export type Filing = {
+	kind: FilingKind;
+	period_start: string;
+	period_end: string;
+	due_date: string;
+	status: FilingStatus;
+	checklist: ChecklistItem[];
+	checks: { code: string; severity: 'info' | 'warning' | 'error'; count: number; refs: string[] }[];
+	adjustments: Record<string, string>;
+	notes?: string;
+	ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
+	approved?: { by: string; at: string };
+	changed_since_approval: boolean;
+	filing?: { reference?: string; filed_at?: string; paid_at?: string; via: 'manual' | 'integrator'; message?: string };
+	vat?: {
+		emirate: string;
+		boxes: VatBox[];
+		payable: string;
+		documents: { invoices: number; credit_notes: number; expenses: number };
+		reverse_charge_sales: string;
+		refund_requested?: boolean; // box 15, only meaningful when payable < 0
+	};
+	ct?: CtFigures;
+};
+
+export type CtBasis = 'accrual' | 'cash';
+export type CtInputs = { basis?: CtBasis | null; cash_basis_approved?: boolean; loss_continuity?: boolean | null; turnover?: string | null };
+export const CT_ADD_BACKS = [
+	'client_entertainment_addback',
+	'fines',
+	'donations_non_qualifying',
+	'bribes',
+	'distributions',
+	'corporate_tax',
+	'foreign_tax',
+	'owner_drawings',
+	'private_use',
+	'connected_excess',
+	'pension_excess',
+	'other'
+] as const;
+/** Corporate Tax computation for one Tax Period (backend/src/corporate_tax.rs). */
+export type CtFigures = {
+	taxable_person: boolean;
+	entity: 'juridical' | 'natural_person';
+	first_period: boolean;
+	basis: CtBasis;
+	basis_requested: CtBasis;
+	revenue: string;
+	revenue_accrual: string;
+	revenue_cash: string;
+	pnl: { revenue: string; cost_of_sales: string; gross_profit: string; operating_expenses: string; other_income: string; profit_before_tax: string };
+	accounting_profit: string;
+	add_backs: Record<(typeof CT_ADD_BACKS)[number] | 'client_entertainment' | 'staff_entertainment' | 'total', string>;
+	connected_persons_paid: string;
+	exempt_income: string;
+	other_deductions: string;
+	income_before_losses: string;
+	sbr_eligible: boolean;
+	sbr_elected: boolean;
+	sbr_blockers: string[];
+	tax_without_sbr: string | null;
+	losses: { available: string; used: string; created: string; forfeited: string; carried_forward: string };
+	taxable_income: string;
+	zero_rate_band: string;
+	tax_due: string;
+	foreign_tax_credit: string;
+	payable: string;
+	warnings: string[];
+	inputs: CtInputs;
+};
+export type CtProfile = {
+	entity: 'juridical' | 'natural_person';
+	resident: boolean;
+	qualifying_free_zone: boolean;
+	mne_member: boolean;
+	basis: CtBasis;
+	opening_losses: { origin_end: string; amount: string }[];
+	history: { start: string; end: string; revenue: string }[];
+};
+
+export const AI_PROVIDERS = ['none', 'anthropic', 'openai', 'xai', 'google'] as const;
+export type AiProvider = (typeof AI_PROVIDERS)[number];
+// Economy defaults: the cheapest model of each provider (users can knowingly pick a stronger one).
+export const AI_DEFAULT_MODELS: Record<Exclude<AiProvider, 'none'>, string> = {
+	anthropic: 'claude-haiku-5-5',
+	openai: 'gpt-6-luna',
+	xai: 'grok-4.3',
+	google: 'gemini-3.5-flash-lite'
+};
+export type AiTier = 'economy' | 'balanced' | 'best';
+export type AiModel = { id: string; tier: AiTier; input_per_mtok: number | null; output_per_mtok: number | null };
+export type AiSettings = {
+	provider: AiProvider;
+	model: string;
+	has_api_key: boolean;
+	consent: boolean;
+	catalog?: Record<Exclude<AiProvider, 'none'>, AiModel[]>;
+};
+
+// Phase 3: trash, document inbox, import/export ---------------------------------------------------
+
+export type TrashType = 'customer' | 'invoice' | 'expense' | 'document';
+export type TrashItem = { type: TrashType; id: string; label: string; deleted_at: string; deleted_by: string | null; purge_at: string };
+
+export type DocumentStatus = 'new' | 'parsed' | 'failed' | 'converted';
+export type DocumentItem = {
+	id: string;
+	status: DocumentStatus;
+	filename: string;
+	mime: string;
+	size: number;
+	uploaded_by: string;
+	created_at: string;
+	parsed?: { suggestion: Partial<ExpenseInput>; confidence: 'high' | 'medium' | 'low'; notes?: string; at: string };
+	error?: string;
+	expense_id?: string;
+};
+
+export type ImportResult = {
+	dry_run: boolean;
+	created: { customers?: number; invoices?: number; expenses?: number };
+	skipped: number;
+	errors: { row: number; fields: Record<string, string> }[];
+};
+
+// Phase 4: online payments, AI agent ---------------------------------------------------------------
+
+export type OnlinePayment = {
+	provider: 'stripe';
+	url: string;
+	amount: string;
+	currency: string;
+	active: boolean;
+	created_at: string;
+	last_checked_at?: string;
+};
+export type PaymentSettings = { provider: 'none' | 'stripe'; has_secret_key: boolean; mode: 'test' | 'live' | null };
+
+export type ChatAction = { tool: string; ok: boolean; summary: string; link?: string };
+/** A critical action the assistant prepared; the user confirms or cancels it. */
+export type PendingAction = { id: string; tool: string; summary: string; state: 'pending' | 'confirmed' | 'cancelled' };
+export type ChatMessage = { role: 'user' | 'assistant'; text: string; at: string; actions?: ChatAction[]; pending?: PendingAction[] };
+export type Chat = {
+	id: string;
+	title: string;
+	created_at: string;
+	updated_at: string;
+	expires_at: string;
+	provider: string;
+	model: string;
+	messages: ChatMessage[];
+};
+export type ChatSummary = Pick<Chat, 'id' | 'title' | 'updated_at' | 'expires_at'>;

@@ -1,0 +1,213 @@
+//! Budgets against actuals, and a group of two companies of one user consolidated with the sale
+//! between them eliminated. Rules: docs/BUDGETS.md, docs/CONSOLIDATION.md.
+mod common;
+
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+
+const PW: &str = "correct horse battery staple";
+
+async fn company(b: &mut Browser, name: &str, trn: &str) -> String {
+    let profile = json!({
+        "legal_name": name, "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": trn,
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.ok(
+        "PUT",
+        &format!("/api/companies/{cid}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    cid
+}
+
+async fn sell(b: &mut Browser, cid: &str, name: &str, trn: &str, date: &str, net: &str) {
+    let base = format!("/api/companies/{cid}");
+    let customer = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": name, "legal_name": name, "trn": trn,
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let d = b
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Goods", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": net, "tax_category": "S" }] })),
+        )
+        .await;
+    b.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await;
+}
+
+async fn spend(b: &mut Browser, cid: &str, date: &str, net: &str, category: &str, supplier_trn: Option<&str>) {
+    let vat = (net.parse::<f64>().unwrap() * 0.05).to_string();
+    let mut e = json!({ "date": date, "supplier_name": "Supplier", "supplier_country": "AE", "description": "Cost",
+                        "category": category, "currency": "AED", "net_amount": net, "vat_amount": vat,
+                        "treatment": "standard", "recoverable_percent": "100" });
+    if let Some(trn) = supplier_trn {
+        e["supplier_trn"] = json!(trn);
+    }
+    b.ok("POST", &format!("/api/companies/{cid}/expenses"), Some(e)).await;
+}
+
+fn section<'a>(r: &'a Value, key: &str) -> &'a Value {
+    r["sections"].as_array().unwrap().iter().find(|s| s["key"] == key).unwrap()
+}
+
+fn total<'a>(r: &'a Value, key: &str) -> &'a Value {
+    r["totals"].as_array().unwrap().iter().find(|s| s["key"] == key).unwrap()
+}
+
+#[tokio::test]
+async fn budgets_and_group_consolidation() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let (trn_a, trn_b, trn_out) = ("100123456700003", "100765432100003", "100555666700003");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("group-{run}@falcon.ae"), PW).await;
+    let a = company(&mut ceo, "Falcon Trading LLC", trn_a).await;
+    let b = company(&mut ceo, "Falcon Logistics LLC", trn_b).await;
+
+    // --- Budgets: drafted from last year's actuals, then compared ------------------------------
+    sell(&mut ceo, &a, "Oasis LLC", trn_out, "2025-06-15", "1000").await;
+    spend(&mut ceo, &a, "2025-06-20", "400", "rent", None).await;
+    let budgets = format!("/api/companies/{a}/budgets");
+    let plan = ceo
+        .ok("POST", &budgets, Some(json!({ "name": "2026 plan", "start": "2026-01-01", "from_actuals_percent": "10" })))
+        .await;
+    assert_eq!(plan["is_default"], true, "the first budget of a year is its default");
+    assert_eq!(plan["lines"]["4000"][5], "1100.00", "{plan}");
+    assert_eq!(plan["lines"]["6100"][5], "440.00");
+    assert_eq!((plan["income"].as_str(), plan["profit"].as_str()), (Some("1100.00"), Some("660.00")));
+    let (status, err) = ceo
+        .call("POST", &budgets, Some(json!({ "name": "Bad", "start": "2026-02-01", "lines": { "1010": [] } })))
+        .await;
+    assert_eq!(status.as_u16(), 422);
+    assert_eq!(
+        (err["fields"]["start"].as_str(), err["fields"]["lines.1010"].as_str()),
+        (Some("not_year_start"), Some("invalid_account"))
+    );
+
+    // A second budget made the default takes over; editing keeps 12 months per account.
+    let mut months = vec![json!("0"); 12];
+    months[2] = json!("20000");
+    let stretch = ceo
+        .ok(
+            "POST",
+            &budgets,
+            Some(json!({ "name": "Stretch", "start": "2026-01-01", "is_default": true, "lines": { "4000": months } })),
+        )
+        .await;
+    let list = ceo.ok("GET", &budgets, None).await;
+    let default: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["is_default"] == true)
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(default, ["Stretch"]);
+
+    // March 2026: A sells 10,000 to B (intercompany) and 5,000 outside; B books A's bill.
+    sell(&mut ceo, &a, "Falcon Logistics LLC", trn_b, "2026-03-15", "10000").await;
+    sell(&mut ceo, &a, "Oasis LLC", trn_out, "2026-03-16", "5000").await;
+    spend(&mut ceo, &b, "2026-03-20", "10000", "professional_fees", Some(trn_a)).await;
+
+    let r = ceo
+        .ok(
+            "GET",
+            &format!("{budgets}/{}/report?view=month&month=3&basis=accrual", stretch["id"].as_str().unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!((r["from"].as_str(), r["to"].as_str()), (Some("2026-03-01"), Some("2026-03-31")));
+    let revenue = &r["totals"]["revenue"];
+    assert_eq!((revenue["budget"].as_str(), revenue["actual"].as_str()), (Some("20000"), Some("15000.00")), "{r}");
+    assert_eq!(
+        (revenue["variance"].as_str(), revenue["variance_pct"].as_str(), revenue["adverse"].as_bool()),
+        (Some("-5000.00"), Some("-25.0"), Some(true))
+    );
+    assert_eq!(r["monthly"].as_array().unwrap().len(), 12);
+    let ytd = ceo.ok("GET", &format!("{budgets}/{}/report?view=year", plan["id"].as_str().unwrap()), None).await;
+    let rent = ytd["lines"].as_array().unwrap().iter().find(|l| l["code"] == "6100").unwrap();
+    assert_eq!(
+        (rent["budget"].as_str(), rent["actual"].as_str(), rent["adverse"].as_bool()),
+        (Some("440.00"), Some("0"), Some(false))
+    );
+
+    // --- Consolidation -----------------------------------------------------------------------
+    let group = ceo
+        .ok("POST", "/api/groups", Some(json!({ "name": "Falcon Group", "companies": [a, b], "year_end_month": 12 })))
+        .await;
+    let gid = group["id"].as_str().unwrap().to_string();
+    let pl = ceo.ok("GET", &format!("/api/groups/{gid}/report?kind=pl&from=2026-01-01&to=2026-12-31"), None).await;
+    let rev = &section(&pl, "revenue")["subtotal"];
+    assert_eq!(rev["amounts"], json!(["15000.00", "0"]), "{pl}");
+    assert_eq!((rev["elimination"].as_str(), rev["total"].as_str()), (Some("-10000.00"), Some("5000.00")));
+    let opex = &section(&pl, "operating_expenses")["subtotal"];
+    assert_eq!((opex["amounts"][1].as_str(), opex["total"].as_str()), (Some("10000.00"), Some("0")));
+    assert_eq!(total(&pl, "net_profit")["total"], "5000.00", "the group earned only the outside sale");
+    assert_eq!(pl["mismatches"], json!([]));
+
+    let bs = ceo.ok("GET", &format!("/api/groups/{gid}/report?kind=bs&to=2026-12-31"), None).await;
+    assert_eq!(total(&bs, "total_assets")["total"], total(&bs, "liabilities_and_equity")["total"], "{bs}");
+    let receivables =
+        section(&bs, "assets")["lines"].as_array().unwrap().iter().find(|l| l["code"] == "1100").unwrap().clone();
+    assert_eq!(receivables["elimination"], "-10500.00", "the intercompany receivable is gone");
+    let tb = ceo.ok("GET", &format!("/api/groups/{gid}/report?kind=tb&to=2026-12-31"), None).await;
+    assert_eq!(total(&tb, "balance")["total"], "0");
+
+    // B forgets a second bill: the difference is reported and the group still balances.
+    sell(&mut ceo, &a, "Falcon Logistics LLC", trn_b, "2026-04-02", "2000").await;
+    let pl = ceo.ok("GET", &format!("/api/groups/{gid}/report?kind=pl&from=2026-01-01&to=2026-12-31"), None).await;
+    assert_eq!(pl["mismatches"][0]["difference"], "2000.00", "{}", pl["mismatches"]);
+    let tb = ceo.ok("GET", &format!("/api/groups/{gid}/report?kind=tb&to=2026-12-31"), None).await;
+    assert_eq!(total(&tb, "balance")["total"], "0");
+
+    // --- Access: only companies where the user is an Accountant or above --------------------
+    let mut other = Browser::new(&app);
+    other.register("Omar", &format!("other-{run}@falcon.ae"), PW).await;
+    let c = company(&mut other, "Desert Rose LLC", "100999888700003").await;
+    let invite = other
+        .ok(
+            "POST",
+            &format!("/api/companies/{c}/invitations"),
+            Some(json!({ "email": format!("group-{run}@falcon.ae"), "role": "viewer" })),
+        )
+        .await;
+    ceo.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let (status, err) =
+        ceo.call("POST", "/api/groups", Some(json!({ "name": "With viewer", "companies": [a, c] }))).await;
+    assert_eq!((status.as_u16(), err["fields"]["companies.1"].as_str()), (422, Some("accountant_required")));
+    // Another user neither sees nor opens the group.
+    assert_eq!(other.ok("GET", "/api/groups", None).await, json!([]));
+    let (status, _) = other.call("GET", &format!("/api/groups/{gid}/report"), None).await;
+    assert_eq!(status.as_u16(), 404);
+    // The group is sealed: the database holds no readable name.
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT sealed FROM consolidation_groups WHERE id = $1::uuid")
+        .bind(&gid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!sealed.windows(6).any(|w| w == b"Falcon"));
+    ceo.ok("DELETE", &format!("/api/groups/{gid}"), None).await;
+    assert_eq!(ceo.ok("GET", "/api/groups", None).await, json!([]));
+}

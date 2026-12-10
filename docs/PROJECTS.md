@@ -1,0 +1,131 @@
+# Projects and time tracking
+
+Projects collect the time and costs of a piece of work for a customer. Members log time by hand,
+with a timer or in a weekly timesheet. Expenses and invoice lines can be tagged to a project.
+Unbilled time and expenses become a draft invoice in one step, and each project shows its revenue,
+costs, margin and budget use.
+
+Code: `backend/src/projects.rs`, migration `0016_projects.sql`, UI `web/src/routes/c/[cid]/projects`,
+`web/src/lib/components/{ProjectForm,ProjectTimer,Timesheet,TimeEntryForm}.svelte`, pickers in
+`InvoiceEditor.svelte` and `ExpenseForm.svelte`.
+
+## Billing methods
+
+| `billing` | Time is invoiced | Rate |
+| --------- | ---------------- | ---- |
+| `project_rate` | by the hour | `hourly_rate` (required) |
+| `member_rate` | by the hour | the member's `rate`, else `hourly_rate` |
+| `fixed_fee` | no: invoice instalments of `fixed_fee` | – |
+| `non_billable` | no | – |
+
+Each time entry keeps a snapshot of its billing rate and cost rate when it is logged, so changing a
+rate later does not reprice old work. Billable projects need a customer.
+
+## Data and encryption
+
+| Table | Plaintext | Encrypted (`data`, company key, AAD `table:id`) |
+| ----- | --------- | ----------------------------------------------- |
+| `projects` | id, company, timestamps | name, code, customer, status, billing, currency, rates, fee, budgets, dates, notes, VAT category, member rates |
+| `time_entries` | id, company, project, member, billing invoice, timer start, timestamps | date, minutes, task, description, billable, rate and cost rate snapshots |
+| `project_expense_billings` | expense id, company, invoice id | – |
+
+Both `data` columns are re-encrypted on key rotation (`projects::ROTATED`) and included in the full
+backup. Projects are archived, never deleted.
+
+**Billed is derived, not stored.** An entry or expense counts as billed while the invoice that billed
+it is not in the trash. Deleting the draft releases the work automatically, and restoring it from the
+trash bills it again. Billed entries cannot be edited or deleted.
+
+Expenses gained an optional `project_id`; invoice lines gained an optional `project_id`. Neither is
+validated against the project list: an unknown id is simply never counted.
+
+## Roles
+
+- Every member, viewers included, logs, edits and deletes **their own** time, and runs their own timer
+  and timesheet.
+- Accountants and above manage projects, log or change anyone's time (`user_id`) and create invoices.
+
+## Timer
+
+One running timer per member (a partial unique index), stored as a time entry with `running_since`.
+Starting a timer stops and saves a running one first. Stopping writes the duration rounded up to the
+minute, at least 1 and at most 24 hours (a forgotten timer is capped; edit it afterwards). The timer
+lives on the server, so it survives reloads, other devices and the AI assistant.
+
+## Invoicing unbilled work
+
+`POST /projects/:id/invoice` creates a **draft** invoice for the project's customer in the project
+currency:
+
+- one line per **task and rate** (on `member_rate` projects also per member), in the order the work
+  was first done, quantity in hours (2 decimals), unit `HUR`;
+- one line per selected expense at its net AED amount (converted at `exchange_rate` for non-AED
+  projects);
+- for fixed-fee projects, one line for `fixed_amount`.
+
+Lines carry the project's VAT category and `project_id`. The entries and expenses are marked billed in
+the same step; if another request billed some of them first, the draft is removed and the call fails
+with `409 already_billed`.
+
+## Profitability
+
+All amounts in AED, net of VAT, except where noted.
+
+| Figure | Meaning |
+| ------ | ------- |
+| `revenue` | project lines on issued invoices, minus those on credit notes |
+| `draft` | project lines on draft invoices |
+| `unbilled_time` | unbilled billable time at its rates (project currency) |
+| `unbilled_expenses` | tagged expenses not re-billed yet |
+| `expenses` | all tagged expenses |
+| `time_cost` | hours × each entry's cost rate |
+| `margin` | `revenue − expenses − time_cost` (`margin_percent` of revenue) |
+| `used_amount` | time at its billing rate (or its cost rate when not billed hourly) plus expenses, compared with `budget_amount` |
+| `hours_used_percent`, `amount_used_percent` | budget burn |
+| `fee_remaining` | fixed fee minus project lines invoiced so far, drafts included (project currency) |
+
+## API
+
+All routes are under `/api/companies/:cid`.
+
+| Method | Path | Body | Returns |
+| ------ | ---- | ---- | ------- |
+| GET | `/projects` | – | `{ projects: Project[], members: { id, name }[] }` |
+| POST | `/projects` | `ProjectData` | `201 ProjectDetail` |
+| GET | `/projects/:id` | – | `ProjectDetail`: the project, `figures`, `entries` (newest first), `expenses`, `invoices`, `team` |
+| PUT | `/projects/:id` | `ProjectData` | `ProjectDetail` |
+| POST | `/projects/:id/invoice` | `{ entry_ids, expense_ids, fixed_amount?, issue_date?, exchange_rate? }` | `201 { invoice_id, project }` |
+| GET | `/time-entries?project_id=&from=&to=&mine=true` | – | `TimeEntry[]` (at most 500) |
+| POST | `/time-entries` | `{ project_id, date, minutes, task?, description?, billable?, user_id? }` | `201 TimeEntry` |
+| PUT | `/time-entries/:id` | same | `TimeEntry` |
+| DELETE | `/time-entries/:id` | – | `204` |
+| GET | `/timer` | – | `{ running: TimeEntry \| null }` |
+| POST | `/timer` | `{ project_id, task?, description? }` | `{ running, stopped }` |
+| POST | `/timer/stop` | – | `{ running: null, stopped }` |
+| GET | `/timesheet?week=YYYY-MM-DD` | – | the caller's Monday–Sunday week: `{ start, days, rows, totals, minutes, projects }` |
+| PUT | `/timesheet` | `{ project_id, date, minutes }` | the week; creates, changes or removes the single entry of that day (`409 several_entries` when there are more) |
+
+Errors: `422` with field codes (`project_id: project_closed` for time on a project that is not active,
+`minutes: out_of_range` outside 1–1440); `409 billed` / `running` for entries that are on an invoice
+or still running.
+
+## AI tools (in-app assistant and MCP)
+
+| Tool | Access | Does |
+| ---- | ------ | ---- |
+| `list_projects` | read | projects with figures |
+| `get_project` | read | one project by id or name, with entries, expenses, invoices |
+| `create_project` | write | a new project |
+| `log_time` | write | the user's time: `hours` (1.5) or `minutes` |
+| `start_timer`, `stop_timer` | write | the user's timer |
+| `invoice_project` | write | draft invoice from all unbilled time (and optionally expenses or a fixed amount) |
+
+So "log 2 hours on Website yesterday" or "invoice the unbilled work on Website" work by chat or voice.
+Projects are found by id, exact name or code, or a single partial match among active projects.
+
+## Limits
+
+- The timesheet shows the caller's own week; managers see other members' time in each project.
+- Draft invoices keep their lines when edited: removing a time line from a draft does not unbill the
+  entries (delete the draft to release them).
+- Profitability uses each expense's net amount; non-recoverable VAT is not added to project cost.

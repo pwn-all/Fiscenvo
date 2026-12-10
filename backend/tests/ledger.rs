@@ -1,0 +1,245 @@
+//! Ledger end to end: derived postings from real documents, accrual vs cash basis, journals, fixed
+//! assets, reports that balance, and key rotation.
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+fn dec(v: &str) -> Decimal {
+    v.parse().unwrap()
+}
+
+fn num(v: &Value) -> Decimal {
+    v.as_str().map(dec).unwrap_or_default()
+}
+
+fn amount(lines: &Value, code: &str) -> Decimal {
+    lines.as_array().unwrap().iter().find(|l| l["code"] == code).map(|l| num(&l["amount"])).unwrap_or_default()
+}
+
+fn assert_balanced(bs: &Value) {
+    assert_eq!(num(&bs["total_assets"]), num(&bs["total_liabilities"]) + num(&bs["total_equity"]), "{bs}");
+}
+
+#[tokio::test]
+async fn ledger_end_to_end() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ledger-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let l = format!("{base}/ledger");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+
+    // A year of support for 2027, invoiced and paid in December 2026: deferred revenue.
+    let draft = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-15", "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "period_start": "2027-01-01", "period_end": "2027-12-31",
+                         "lines": [{ "description": "Support 2027", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": "12000", "tax_category": "S" }] })),
+        )
+        .await;
+    let inv = draft["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{inv}/payments"),
+        Some(json!({ "date": "2026-12-20", "amount": "12600", "method": "30" })),
+    )
+    .await;
+
+    // Rent for 2027 paid on 20 Dec 2026; a laptop capitalised; a bill paid in January.
+    let expense = |date: &str, net: &str, category: &str, extra: Value| {
+        let mut e = json!({ "date": date, "supplier_name": "Supplier", "supplier_country": "AE", "description": "Cost",
+                            "category": category, "currency": "AED", "net_amount": net, "vat_amount": "0",
+                            "treatment": "zero", "recoverable_percent": "100" });
+        e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        e
+    };
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(expense(
+            "2026-12-20",
+            "120000",
+            "rent",
+            json!({ "service_start": "2027-01-01", "service_end": "2027-12-31" }),
+        )),
+    )
+    .await;
+    let laptop = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(expense("2026-07-01", "7200", "office", json!({ "capitalize": true, "useful_life_months": 36 }))),
+        )
+        .await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(expense(
+            "2026-12-28",
+            "1000",
+            "utilities",
+            json!({ "paid_at": "2027-01-05", "payment_method": "cheque" }),
+        )),
+    )
+    .await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(expense("2026-12-01", "10", "rent", json!({ "service_start": "2027-01-01" }))),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["service_end"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+
+    // Opening balance by journal; a mistaken journal is reversed, never deleted.
+    ceo.ok(
+        "POST",
+        &format!("{l}/journals"),
+        Some(json!({ "date": "2026-01-01", "memo": "Opening balance", "lines": [
+            { "account": "1010", "debit": "200000" }, { "account": "3000", "credit": "200000" } ] })),
+    )
+    .await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{l}/journals"),
+            Some(json!({ "date": "2026-02-01", "memo": "Bad", "lines": [
+                { "account": "1010", "debit": "10" }, { "account": "3000", "credit": "9" } ] })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["lines"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("unbalanced")));
+    let mistake = ceo
+        .ok(
+            "POST",
+            &format!("{l}/journals"),
+            Some(json!({ "date": "2026-03-01", "memo": "Mistake", "lines": [
+                { "account": "6900", "debit": "500" }, { "account": "1010", "credit": "500" } ] })),
+        )
+        .await;
+    let id = mistake["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{l}/journals/{id}/reverse"), Some(json!({ "date": "2026-03-01" }))).await;
+    let (status, _) = ceo.call("POST", &format!("{l}/journals/{id}/reverse"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A van bought and sold, and the laptop's overlay (residual value).
+    let van = ceo
+        .ok(
+            "POST",
+            &format!("{l}/fixed-assets"),
+            Some(json!({ "name": "Van", "acquired": "2026-01-10", "cost": "60000", "residual": "0", "useful_life_months": 60 })),
+        )
+        .await;
+    let van_id = van["id"].as_str().unwrap();
+    ceo.ok(
+        "PUT",
+        &format!("{l}/fixed-assets/{van_id}"),
+        Some(
+            json!({ "name": "Van", "acquired": "2026-01-10", "cost": "60000", "residual": "0", "useful_life_months": 60,
+                     "disposed": "2026-12-31", "proceeds": "50000" }),
+        ),
+    )
+    .await;
+    let laptop_id = laptop["id"].as_str().unwrap();
+    ceo.ok("PUT", &format!("{l}/fixed-assets/{laptop_id}"), Some(json!({ "residual": "0", "name": "Laptop" }))).await;
+    let register = ceo.ok("GET", &format!("{l}/fixed-assets"), None).await;
+    let laptop_row = register.as_array().unwrap().iter().find(|a| a["source"] == "expense").unwrap();
+    assert_eq!((laptop_row["name"].as_str(), num(&laptop_row["monthly_depreciation"])), (Some("Laptop"), dec("200")));
+
+    // Accrual 2026: no support revenue, no rent; depreciation of laptop (6 months) and van (12 months).
+    let pl = ceo.ok("GET", &format!("{l}/reports/profit-and-loss?from=2026-01-01&to=2026-12-31"), None).await;
+    assert_eq!(num(&pl["revenue"]), Decimal::ZERO);
+    assert_eq!(amount(&pl["lines"], "6100"), dec("0"));
+    assert_eq!(amount(&pl["lines"], "6200"), dec("1000"), "billed in December, paid in January");
+    assert_eq!(amount(&pl["lines"], "7200"), dec("13200.00"), "1,200 laptop + 12,000 van");
+    assert_eq!(amount(&pl["lines"], "4100"), dec("2000.00"), "van sold above book value 48,000");
+    assert_eq!((num(&pl["income_accrual_basis"]), num(&pl["income_cash_basis"])), (dec("2000"), dec("62000")));
+    let pl27 = ceo.ok("GET", &format!("{l}/reports/profit-and-loss?from=2027-01-01&to=2027-12-31"), None).await;
+    assert_eq!((num(&pl27["revenue"]), amount(&pl27["lines"], "6100")), (dec("12000"), dec("120000")));
+
+    // Cash basis 2026: the money that moved.
+    let cash =
+        ceo.ok("GET", &format!("{l}/reports/profit-and-loss?from=2026-01-01&to=2026-12-31&basis=cash"), None).await;
+    assert_eq!(num(&cash["revenue"]), dec("12000"));
+    assert_eq!(amount(&cash["lines"], "6100"), dec("120000"));
+    assert_eq!(amount(&cash["lines"], "7000"), dec("7200"), "capital purchase expensed when paid");
+    assert_eq!(amount(&cash["lines"], "6200"), dec("0"), "the cheque cleared in January");
+
+    for as_of in ["2026-06-30", "2026-12-31", "2027-12-31"] {
+        let tb = ceo.ok("GET", &format!("{l}/reports/trial-balance?as_of={as_of}"), None).await;
+        assert_eq!(tb["total_debit"], tb["total_credit"], "{as_of}");
+        assert_balanced(&ceo.ok("GET", &format!("{l}/reports/balance-sheet?as_of={as_of}"), None).await);
+        assert_balanced(&ceo.ok("GET", &format!("{l}/reports/balance-sheet?as_of={as_of}&basis=cash"), None).await);
+    }
+    let bs = ceo.ok("GET", &format!("{l}/reports/balance-sheet?as_of=2026-12-31"), None).await;
+    assert_eq!(amount(&bs["assets"], "1400"), dec("120000"));
+    assert_eq!(amount(&bs["liabilities"], "2400"), dec("12000"));
+    assert_eq!(amount(&bs["liabilities"], "2000"), dec("1000"));
+    let gl =
+        ceo.ok("GET", &format!("{l}/reports/general-ledger?account=1400&from=2027-01-01&to=2027-03-31"), None).await;
+    assert_eq!((num(&gl["opening"]), gl["lines"].as_array().unwrap().len()), (dec("120000"), 3));
+    assert_eq!(
+        (gl["lines"][0]["date"].as_str(), pl["to"].as_str()),
+        (Some("2027-01-31"), Some("2026-12-31")),
+        "ISO dates"
+    );
+
+    // Settings: custom account and basis.
+    let (status, _) = ceo
+        .call(
+            "POST",
+            &format!("{l}/accounts"),
+            Some(json!({ "code": "6110", "name": "Warehouse rent", "type": "income" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "6xxx is a cost account");
+    ceo.ok(
+        "POST",
+        &format!("{l}/accounts"),
+        Some(json!({ "code": "6110", "name": "Warehouse rent", "type": "expense" })),
+    )
+    .await;
+    let s = ceo.ok("PUT", &format!("{l}/settings"), Some(json!({ "basis": "cash" }))).await;
+    assert_eq!(s["basis"], "cash");
+    let pl = ceo.ok("GET", &format!("{l}/reports/profit-and-loss?from=2026-01-01&to=2026-12-31"), None).await;
+    assert_eq!((pl["basis"].as_str(), num(&pl["revenue"])), (Some("cash"), dec("12000")));
+
+    // Everything decrypts after a key rotation.
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    let tb = ceo.ok("GET", &format!("{l}/reports/trial-balance?as_of=2027-12-31"), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"]);
+    assert_eq!(ceo.ok("GET", &format!("{l}/journals"), None).await.as_array().unwrap().len(), 3);
+    assert_eq!(ceo.ok("GET", &format!("{l}/settings"), None).await["basis"], "cash");
+}

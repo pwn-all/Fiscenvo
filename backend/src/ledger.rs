@@ -1,0 +1,2333 @@
+//! Double-entry ledger. Postings are derived from the source documents (invoices, payments, credit
+//! notes, expenses, fixed assets, stock, bank lines, payroll) plus manual journals, so the books always
+//! agree with the documents. Amounts are AED.
+//!
+//! Accrual basis (default): revenue and costs that cover a service period are recognised by days
+//! over that period. Paid or invoiced ahead, they wait in deferred revenue (2400) or prepaid
+//! expenses (1400); earned or incurred before the document, they sit in accrued income (1150) or
+//! accrued expenses (2500). Capital purchases become fixed assets and are depreciated monthly.
+//! Cash basis (Ministerial Decision No. 114 of 2023, revenue measured on the cash basis up to AED 3
+//! million): revenue when received, costs when paid, capital purchases included (no depreciation).
+//!
+//! Contract for other modules: return balanced `Posting`s from `postings()` (see `registry`), using
+//! the account codes in `acct` (bank accounts may use their own codes from 1010 up).
+use std::collections::{BTreeMap, HashMap};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post, routing::put};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, Month};
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::expenses::{self, StoredExpense};
+use crate::invoices::{self, Stored};
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, registry};
+
+/// Standard account codes (UAE SME chart of accounts).
+pub mod acct {
+    pub const CASH: &str = "1000";
+    pub const BANK: &str = "1010";
+    pub const RECEIVABLES: &str = "1100";
+    pub const ACCRUED_INCOME: &str = "1150";
+    pub const INVENTORY: &str = "1200";
+    pub const VAT_INPUT: &str = "1300";
+    pub const PREPAID: &str = "1400";
+    pub const FIXED_ASSETS: &str = "1500";
+    pub const ACCUMULATED_DEPRECIATION: &str = "1590";
+    pub const PAYABLES: &str = "2000";
+    pub const VAT_OUTPUT: &str = "2100";
+    pub const SALARIES_PAYABLE: &str = "2200";
+    pub const GRATUITY_PROVISION: &str = "2300";
+    pub const DEFERRED_REVENUE: &str = "2400";
+    pub const ACCRUED_EXPENSES: &str = "2500";
+    pub const CORPORATE_TAX_PAYABLE: &str = "2600";
+    pub const SHARE_CAPITAL: &str = "3000";
+    pub const RETAINED_EARNINGS: &str = "3100";
+    pub const OWNER_DRAWINGS: &str = "3200";
+    pub const SALES: &str = "4000";
+    pub const OTHER_INCOME: &str = "4100";
+    pub const COST_OF_SALES: &str = "5000";
+    pub const STOCK_ADJUSTMENTS: &str = "5100";
+    pub const RENT: &str = "6100";
+    pub const UTILITIES: &str = "6200";
+    pub const SALARIES: &str = "6300";
+    pub const GRATUITY: &str = "6310";
+    pub const TRAVEL: &str = "6400";
+    pub const ENTERTAINMENT: &str = "6500";
+    pub const VEHICLES: &str = "6600";
+    pub const PROFESSIONAL_FEES: &str = "6700";
+    pub const SOFTWARE: &str = "6800";
+    pub const MARKETING: &str = "6900";
+    pub const OFFICE: &str = "7000";
+    pub const BANK_CHARGES: &str = "7100";
+    pub const DEPRECIATION: &str = "7200";
+    pub const CAPITAL_PURCHASES: &str = "7250";
+    pub const FX_DIFFERENCES: &str = "7300";
+    pub const OTHER_EXPENSES: &str = "7900";
+    pub const CORPORATE_TAX: &str = "8000";
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountType {
+    Asset,
+    Liability,
+    Equity,
+    Income,
+    Expense,
+}
+
+/// The default chart of accounts every company starts with.
+pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
+    (acct::CASH, "Cash", AccountType::Asset),
+    (acct::BANK, "Bank", AccountType::Asset),
+    (acct::RECEIVABLES, "Accounts receivable", AccountType::Asset),
+    (acct::ACCRUED_INCOME, "Accrued income", AccountType::Asset),
+    (acct::INVENTORY, "Inventory", AccountType::Asset),
+    (acct::VAT_INPUT, "VAT recoverable (input)", AccountType::Asset),
+    (acct::PREPAID, "Prepaid expenses", AccountType::Asset),
+    (acct::FIXED_ASSETS, "Property, plant and equipment", AccountType::Asset),
+    (acct::ACCUMULATED_DEPRECIATION, "Accumulated depreciation", AccountType::Asset),
+    (acct::PAYABLES, "Accounts payable", AccountType::Liability),
+    (acct::VAT_OUTPUT, "VAT payable (output)", AccountType::Liability),
+    (acct::SALARIES_PAYABLE, "Salaries payable", AccountType::Liability),
+    (acct::GRATUITY_PROVISION, "End-of-service gratuity provision", AccountType::Liability),
+    (acct::DEFERRED_REVENUE, "Deferred revenue and customer advances", AccountType::Liability),
+    (acct::ACCRUED_EXPENSES, "Accrued expenses", AccountType::Liability),
+    (acct::CORPORATE_TAX_PAYABLE, "Corporate Tax payable", AccountType::Liability),
+    (acct::SHARE_CAPITAL, "Share capital", AccountType::Equity),
+    (acct::RETAINED_EARNINGS, "Retained earnings", AccountType::Equity),
+    (acct::OWNER_DRAWINGS, "Owner drawings", AccountType::Equity),
+    (acct::SALES, "Sales", AccountType::Income),
+    (acct::OTHER_INCOME, "Other income", AccountType::Income),
+    (acct::COST_OF_SALES, "Cost of sales", AccountType::Expense),
+    (acct::STOCK_ADJUSTMENTS, "Stock adjustments", AccountType::Expense),
+    (acct::RENT, "Rent", AccountType::Expense),
+    (acct::UTILITIES, "Utilities", AccountType::Expense),
+    (acct::SALARIES, "Salaries and wages", AccountType::Expense),
+    (acct::GRATUITY, "End-of-service gratuity", AccountType::Expense),
+    (acct::TRAVEL, "Travel", AccountType::Expense),
+    (acct::ENTERTAINMENT, "Entertainment", AccountType::Expense),
+    (acct::VEHICLES, "Vehicles", AccountType::Expense),
+    (acct::PROFESSIONAL_FEES, "Professional fees", AccountType::Expense),
+    (acct::SOFTWARE, "Software and subscriptions", AccountType::Expense),
+    (acct::MARKETING, "Marketing", AccountType::Expense),
+    (acct::OFFICE, "Office and supplies", AccountType::Expense),
+    (acct::BANK_CHARGES, "Bank charges", AccountType::Expense),
+    (acct::DEPRECIATION, "Depreciation", AccountType::Expense),
+    (acct::CAPITAL_PURCHASES, "Capital purchases expensed (cash basis)", AccountType::Expense),
+    (acct::FX_DIFFERENCES, "Exchange differences", AccountType::Expense),
+    (acct::OTHER_EXPENSES, "Other expenses", AccountType::Expense),
+    (acct::CORPORATE_TAX, "Corporate Tax", AccountType::Expense),
+];
+
+/// Ledger account for an expense category (`expenses::CATEGORIES`).
+pub fn expense_account(category: &str) -> &'static str {
+    match category {
+        "cost_of_sales" => acct::COST_OF_SALES,
+        "rent" => acct::RENT,
+        "utilities" => acct::UTILITIES,
+        "salaries" => acct::SALARIES,
+        "travel" => acct::TRAVEL,
+        "entertainment" => acct::ENTERTAINMENT,
+        "vehicles" => acct::VEHICLES,
+        "professional_fees" => acct::PROFESSIONAL_FEES,
+        "software" => acct::SOFTWARE,
+        "marketing" => acct::MARKETING,
+        "office" => acct::OFFICE,
+        "bank_charges" => acct::BANK_CHARGES,
+        _ => acct::OTHER_EXPENSES,
+    }
+}
+
+/// Dates in API output are `YYYY-MM-DD` (the `time` default would be `[year, ordinal]`).
+fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(d)
+}
+
+fn ymd_opt<S: serde::Serializer>(d: &Option<Date>, s: S) -> Result<S::Ok, S::Error> {
+    match d {
+        Some(d) => s.collect_str(d),
+        None => s.serialize_none(),
+    }
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PostLine {
+    pub account: String,
+    pub debit: Decimal,
+    pub credit: Decimal,
+}
+
+impl PostLine {
+    pub fn debit(account: &str, amount: Decimal) -> Self {
+        Self { account: account.into(), debit: amount, credit: Decimal::ZERO }
+    }
+    pub fn credit(account: &str, amount: Decimal) -> Self {
+        Self { account: account.into(), debit: Decimal::ZERO, credit: amount }
+    }
+}
+
+/// One balanced journal entry.
+#[derive(Serialize, Clone, Debug)]
+pub struct Posting {
+    #[serde(serialize_with = "ymd")]
+    pub date: Date,
+    /// Source kind, e.g. "invoice", "payment", "expense", "stock", "bank", "payroll", "journal".
+    pub source: &'static str,
+    pub source_id: Option<Uuid>,
+    /// Document number or other human reference.
+    pub reference: String,
+    pub memo: String,
+    pub lines: Vec<PostLine>,
+}
+
+impl Posting {
+    pub fn is_balanced(&self) -> bool {
+        let (d, c) = self.lines.iter().fold((Decimal::ZERO, Decimal::ZERO), |(d, c), l| (d + l.debit, c + l.credit));
+        d == c
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings and chart of accounts
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    #[default]
+    Accrual,
+    Cash,
+}
+
+/// The cash basis is only available up to this revenue (Ministerial Decision No. 114 of 2023).
+pub const CASH_BASIS_REVENUE_LIMIT: i64 = 3_000_000;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CustomAccount {
+    pub code: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: AccountType,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct LedgerSettings {
+    pub basis: Basis,
+    pub accounts: Vec<CustomAccount>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Account {
+    pub code: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: AccountType,
+    pub custom: bool,
+}
+
+pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<LedgerSettings> {
+    let row: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM ledger_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    row.map(|d| open_doc(&ctx.dek, "ledger_settings", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+}
+
+async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettings) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO ledger_settings (company_id, data) VALUES ($1, $2) \
+         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "ledger_settings", ctx.id, s))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub fn chart(s: &LedgerSettings) -> Vec<Account> {
+    let mut all: Vec<Account> = DEFAULT_ACCOUNTS
+        .iter()
+        .map(|(code, name, kind)| Account {
+            code: code.to_string(),
+            name: name.to_string(),
+            kind: *kind,
+            custom: false,
+        })
+        .chain(s.accounts.iter().map(|a| Account {
+            code: a.code.clone(),
+            name: a.name.clone(),
+            kind: a.kind,
+            custom: true,
+        }))
+        .collect();
+    all.sort_by(|a, b| a.code.cmp(&b.code));
+    all
+}
+
+/// Account type for a code outside the chart (e.g. a bank module account), by its first digit.
+fn kind_by_code(code: &str) -> AccountType {
+    match code.as_bytes().first() {
+        Some(b'1') => AccountType::Asset,
+        Some(b'2') => AccountType::Liability,
+        Some(b'3') => AccountType::Equity,
+        Some(b'4') => AccountType::Income,
+        _ => AccountType::Expense,
+    }
+}
+
+struct Chart(HashMap<String, Account>);
+
+impl Chart {
+    fn new(s: &LedgerSettings) -> Self {
+        Self(chart(s).into_iter().map(|a| (a.code.clone(), a)).collect())
+    }
+    fn get(&self, code: &str) -> Account {
+        self.0.get(code).cloned().unwrap_or_else(|| Account {
+            code: code.into(),
+            name: code.into(),
+            kind: kind_by_code(code),
+            custom: false,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dates
+// ---------------------------------------------------------------------------
+
+fn month_end(d: Date) -> Date {
+    Date::from_calendar_date(d.year(), d.month(), d.month().length(d.year())).expect("last day of month")
+}
+
+fn same_month(a: Date, b: Date) -> bool {
+    (a.year(), a.month()) == (b.year(), b.month())
+}
+
+/// `amount` split over `[start, end]` by days, one share per calendar month, dated at the last day
+/// of the period inside that month. Rounding goes to the last share so the shares add up exactly.
+pub fn spread(amount: Decimal, start: Date, end: Date) -> Vec<(Date, Decimal)> {
+    let total = Decimal::from((end - start).whole_days() + 1);
+    let (mut out, mut left, mut cursor) = (Vec::new(), amount, start);
+    while cursor <= end {
+        let seg_end = month_end(cursor).min(end);
+        let share = if seg_end == end {
+            left
+        } else {
+            round2(amount * Decimal::from((seg_end - cursor).whole_days() + 1) / total)
+        };
+        left -= share;
+        out.push((seg_end, share));
+        cursor = seg_end + Duration::days(1);
+    }
+    out
+}
+
+/// First day of the financial year containing `d`, for a year ending in `end_month`.
+pub fn year_start(d: Date, end_month: u8) -> Date {
+    let start_month = end_month % 12 + 1;
+    let year = if u8::from(d.month()) >= start_month { d.year() } else { d.year() - 1 };
+    Date::from_calendar_date(year, Month::try_from(start_month).expect("1..=12"), 1).expect("valid date")
+}
+
+// ---------------------------------------------------------------------------
+// Derived postings (pure)
+// ---------------------------------------------------------------------------
+
+fn entry(date: Date, source: &'static str, id: Uuid, reference: &str, memo: &str, lines: Vec<PostLine>) -> Posting {
+    let lines = lines.into_iter().filter(|l| !l.debit.is_zero() || !l.credit.is_zero()).collect();
+    Posting { date, source, source_id: Some(id), reference: reference.into(), memo: memo.into(), lines }
+}
+
+fn flipped(mut p: Posting) -> Posting {
+    for l in &mut p.lines {
+        std::mem::swap(&mut l.debit, &mut l.credit);
+    }
+    p
+}
+
+/// Cash for payment means code 10 (or "cash"), the bank for every other means.
+fn payment_account(method: &str) -> &'static str {
+    if method == "10" || method.eq_ignore_ascii_case("cash") { acct::CASH } else { acct::BANK }
+}
+
+/// When the net revenue of an invoice is earned, if not simply on its issue date: over its service
+/// period, or on an earlier/later date of supply, unless that falls in the issue month anyway.
+fn revenue_schedule(s: &Stored, issue: Date, net: Decimal) -> Option<Vec<(Date, Decimal)>> {
+    let i = &s.doc.input;
+    let date = |x: &Option<String>| x.as_deref().and_then(v::parse_date);
+    if let (Some(start), Some(end)) = (date(&i.period_start), date(&i.period_end)) {
+        return (!(same_month(start, issue) && same_month(end, issue))).then(|| spread(net, start, end));
+    }
+    let supply = date(&i.supply_date)?;
+    (!same_month(supply, issue)).then(|| vec![(supply, net)])
+}
+
+/// Money received on an invoice, or paid back on a credit note, in AED at the document rate; the
+/// payment that settles it takes the rounding.
+fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<(Date, Decimal, &'static str)> {
+    let (fx, n) = (s.doc.fx(), s.doc.payments.len());
+    let mut sum = Decimal::ZERO;
+    let mut out = Vec::new();
+    for (i, p) in s.doc.payments.iter().enumerate() {
+        let mut aed = round2(p.amount * fx);
+        if i + 1 == n && settled {
+            aed = gross_aed - sum;
+        }
+        sum += aed;
+        // Credit applied between an invoice and a credit note moves no money: the credit note's own
+        // entry already reduced the receivable (accrual) and neither side reached cash (cash basis).
+        if p.applied_with.is_some() {
+            continue;
+        }
+        if let Some(d) = v::parse_date(&p.date) {
+            out.push((d, aed, payment_account(&p.method)));
+        }
+    }
+    out
+}
+
+pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
+    let Some(issue) = v::parse_date(&s.doc.input.issue_date) else { return Vec::new() };
+    let t = s.doc.totals();
+    let (gross, vat) = (t.tax_inclusive_aed, t.tax_total_aed);
+    let net = gross - vat;
+    let reference = s.number.clone().unwrap_or_default();
+    let credit_note = s.kind == "credit_note";
+    let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
+    let memo = format!("{} {who}", if credit_note { "Credit note" } else { "Invoice" });
+    let mut out = Vec::new();
+    let source = if credit_note { "credit_note" } else { "invoice" };
+    match basis {
+        Basis::Accrual => {
+            let mut doc = vec![PostLine::debit(acct::RECEIVABLES, gross), PostLine::credit(acct::VAT_OUTPUT, vat)];
+            match revenue_schedule(s, issue, net) {
+                None => doc.push(PostLine::credit(acct::SALES, net)),
+                Some(schedule) => {
+                    let before: Decimal = schedule.iter().filter(|(d, _)| *d < issue).map(|x| x.1).sum();
+                    doc.push(PostLine::credit(acct::ACCRUED_INCOME, before));
+                    doc.push(PostLine::credit(acct::DEFERRED_REVENUE, net - before));
+                    for (d, amount) in schedule {
+                        let contra = if d < issue { acct::ACCRUED_INCOME } else { acct::DEFERRED_REVENUE };
+                        out.push(entry(
+                            d,
+                            "revenue_recognition",
+                            s.id,
+                            &reference,
+                            &format!("Revenue earned: {memo}"),
+                            vec![PostLine::debit(contra, amount), PostLine::credit(acct::SALES, amount)],
+                        ));
+                    }
+                }
+            }
+            out.insert(0, entry(issue, source, s.id, &reference, &memo, doc));
+            if credit_note {
+                let mut out: Vec<Posting> = out.into_iter().map(flipped).collect();
+                for (d, aed, account) in payments_aed(s, gross, t.due.is_zero()) {
+                    out.push(entry(
+                        d,
+                        "refund",
+                        s.id,
+                        &reference,
+                        &format!("Refund paid: {who}"),
+                        vec![PostLine::debit(acct::RECEIVABLES, aed), PostLine::credit(account, aed)],
+                    ));
+                }
+                return out;
+            }
+            for (d, aed, account) in payments_aed(s, gross, t.due.is_zero()) {
+                out.push(entry(
+                    d,
+                    "payment",
+                    s.id,
+                    &reference,
+                    &format!("Payment received: {who}"),
+                    vec![PostLine::debit(account, aed), PostLine::credit(acct::RECEIVABLES, aed)],
+                ));
+            }
+        }
+        Basis::Cash => {
+            // A credit note counts when the money goes back to the customer; credit applied to an
+            // unpaid invoice never reaches cash or revenue on either side.
+            let (kind, memo) = if credit_note { ("refund", "Refund paid") } else { ("payment", "Payment received") };
+            for (d, aed, account) in payments_aed(s, gross, t.due.is_zero()) {
+                let sales = if gross.is_zero() { Decimal::ZERO } else { round2(aed * net / gross) };
+                let p = entry(
+                    d,
+                    kind,
+                    s.id,
+                    &reference,
+                    &format!("{memo}: {who}"),
+                    vec![
+                        PostLine::debit(account, aed),
+                        PostLine::credit(acct::SALES, sales),
+                        PostLine::credit(acct::VAT_OUTPUT, aed - sales),
+                    ],
+                );
+                out.push(if credit_note { flipped(p) } else { p });
+            }
+        }
+    }
+    out
+}
+
+/// Cost of an expense in AED: net plus the VAT that cannot be recovered.
+pub fn expense_cost(e: &StoredExpense) -> Decimal {
+    let t = e.data.totals();
+    t.net_aed + t.vat_aed - t.recoverable_vat_aed
+}
+
+pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
+    if e.data.credit_note {
+        // A supplier credit note: the entries of the same purchase, debits and credits swapped.
+        let purchase = StoredExpense {
+            id: e.id,
+            data: crate::expenses::ExpenseData { credit_note: false, ..e.data.clone() },
+            attachment_type: None,
+            approval: None,
+            submitted_by: None,
+            decision: None,
+            created_at: e.created_at,
+            updated_at: e.updated_at,
+        };
+        return expense_postings(&purchase, basis).into_iter().map(flipped).collect();
+    }
+    let d = &e.data;
+    let (Some(date), Some(paid)) = (v::parse_date(&d.date), d.paid_date()) else { return Vec::new() };
+    let t = d.totals();
+    let cost = expense_cost(e);
+    let account = expense_account(&d.category);
+    let reference = d.document_number.clone().unwrap_or_default();
+    let memo = format!("{}: {}", d.supplier_name, d.description);
+    let money = if d.payment_method.as_deref() == Some("cash") { acct::CASH } else { acct::BANK };
+    let reverse_charge = matches!(d.treatment.as_str(), "reverse_charge" | "import_goods");
+    // Self-assessed VAT is owed to the FTA, not paid to the supplier.
+    let (self_assessed, to_pay) =
+        if reverse_charge { (t.vat_aed, t.net_aed) } else { (Decimal::ZERO, t.net_aed + t.vat_aed) };
+    let mut lines = vec![
+        PostLine::debit(acct::VAT_INPUT, t.recoverable_vat_aed),
+        PostLine::credit(acct::VAT_OUTPUT, self_assessed),
+    ];
+    if basis == Basis::Cash {
+        // Everything, capital purchases included, is a cost of the day it is paid.
+        lines.push(PostLine::debit(account, cost));
+        lines.push(PostLine::credit(money, to_pay));
+        return vec![entry(paid, "expense", e.id, &reference, &memo, lines)];
+    }
+    let mut out = Vec::new();
+    let spread_over =
+        d.service_period().filter(|(s, en)| !d.capitalize && !(same_month(*s, date) && same_month(*en, date)));
+    if d.capitalize {
+        lines.push(PostLine::debit(acct::FIXED_ASSETS, cost));
+    } else if let Some((start, end)) = spread_over {
+        let schedule = spread(cost, start, end);
+        let before: Decimal = schedule.iter().filter(|(w, _)| *w < date).map(|x| x.1).sum();
+        lines.push(PostLine::debit(acct::ACCRUED_EXPENSES, before));
+        lines.push(PostLine::debit(acct::PREPAID, cost - before));
+        for (when, amount) in schedule {
+            let contra = if when < date { acct::ACCRUED_EXPENSES } else { acct::PREPAID };
+            out.push(entry(
+                when,
+                "expense_recognition",
+                e.id,
+                &reference,
+                &format!("Cost incurred: {memo}"),
+                vec![PostLine::debit(account, amount), PostLine::credit(contra, amount)],
+            ));
+        }
+    } else {
+        lines.push(PostLine::debit(account, cost));
+    }
+    if paid == date {
+        lines.push(PostLine::credit(money, to_pay));
+    } else {
+        lines.push(PostLine::credit(acct::PAYABLES, to_pay));
+        out.push(entry(
+            paid,
+            "expense_payment",
+            e.id,
+            &reference,
+            &format!("Paid: {memo}"),
+            vec![PostLine::debit(acct::PAYABLES, to_pay), PostLine::credit(money, to_pay)],
+        ));
+    }
+    out.insert(0, entry(date, "expense", e.id, &reference, &memo, lines));
+    out
+}
+
+/// Corporate Tax tags of an expense, for the P&L tax summary.
+#[derive(Clone, Debug)]
+pub struct ExpenseTax {
+    pub deductibility: String,
+    pub private_percent: Decimal,
+    pub connected_person: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Fixed assets
+// ---------------------------------------------------------------------------
+
+/// Stored register entry. With `expense_id` it only overlays a capitalised expense (name, residual
+/// value, disposal); cost, date and useful life then come from the expense.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct AssetData {
+    pub name: String,
+    pub acquired: String,
+    pub cost: Decimal,
+    pub residual: Decimal,
+    pub useful_life_months: u32,
+    pub paid_from: String,
+    pub disposed: Option<String>,
+    pub proceeds: Option<Decimal>,
+    pub notes: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Asset {
+    pub id: Uuid,
+    /// "manual" or "expense" (a capitalised expense; `id` is the expense id).
+    pub source: &'static str,
+    pub name: String,
+    #[serde(serialize_with = "ymd")]
+    pub acquired: Date,
+    pub cost: Decimal,
+    pub residual: Decimal,
+    pub useful_life_months: u32,
+    pub paid_from: Option<String>,
+    #[serde(serialize_with = "ymd_opt")]
+    pub disposed: Option<Date>,
+    pub proceeds: Decimal,
+    pub notes: Option<String>,
+}
+
+/// Straight-line monthly depreciation from the month of acquisition, dated at month ends; the last
+/// month takes the rounding. Months ending after a disposal are not depreciated.
+pub fn depreciation(a: &Asset) -> Vec<(Date, Decimal)> {
+    let base = a.cost - a.residual;
+    if a.useful_life_months == 0 || base <= Decimal::ZERO {
+        return Vec::new();
+    }
+    let monthly = round2(base / Decimal::from(a.useful_life_months));
+    let (mut out, mut left, mut month) = (Vec::new(), base, a.acquired.replace_day(1).expect("day 1"));
+    for i in 0..a.useful_life_months {
+        let end = month_end(month);
+        if a.disposed.is_some_and(|d| end > d) {
+            break;
+        }
+        let amount = if i + 1 == a.useful_life_months { left } else { monthly.min(left) };
+        left -= amount;
+        out.push((end, amount));
+        month = end + Duration::days(1);
+    }
+    out
+}
+
+pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
+    let mut out = Vec::new();
+    let reference = a.name.clone();
+    if basis == Basis::Cash {
+        // A capitalised expense was already a cost when paid; a register entry is a cost when acquired.
+        if let Some(from) = a.paid_from.as_deref() {
+            out.push(entry(
+                a.acquired,
+                "fixed_asset",
+                a.id,
+                &reference,
+                &format!("Asset acquired: {}", a.name),
+                vec![PostLine::debit(acct::CAPITAL_PURCHASES, a.cost), PostLine::credit(from, a.cost)],
+            ));
+        }
+        if let Some(d) = a.disposed {
+            out.push(entry(
+                d,
+                "disposal",
+                a.id,
+                &reference,
+                &format!("Asset disposed: {}", a.name),
+                vec![PostLine::debit(acct::BANK, a.proceeds), PostLine::credit(acct::OTHER_INCOME, a.proceeds)],
+            ));
+        }
+        return out;
+    }
+    if let Some(from) = &a.paid_from {
+        out.push(entry(
+            a.acquired,
+            "fixed_asset",
+            a.id,
+            &reference,
+            &format!("Asset acquired: {}", a.name),
+            vec![PostLine::debit(acct::FIXED_ASSETS, a.cost), PostLine::credit(from, a.cost)],
+        ));
+    }
+    let schedule = depreciation(a);
+    for (d, amount) in &schedule {
+        out.push(entry(
+            *d,
+            "depreciation",
+            a.id,
+            &reference,
+            &format!("Depreciation: {}", a.name),
+            vec![
+                PostLine::debit(acct::DEPRECIATION, *amount),
+                PostLine::credit(acct::ACCUMULATED_DEPRECIATION, *amount),
+            ],
+        ));
+    }
+    if let Some(d) = a.disposed {
+        let accumulated: Decimal = schedule.iter().map(|x| x.1).sum();
+        let gain = a.proceeds - (a.cost - accumulated);
+        out.push(entry(
+            d,
+            "disposal",
+            a.id,
+            &reference,
+            &format!("Asset disposed: {}", a.name),
+            vec![
+                PostLine::debit(acct::BANK, a.proceeds),
+                PostLine::debit(acct::ACCUMULATED_DEPRECIATION, accumulated),
+                PostLine::credit(acct::FIXED_ASSETS, a.cost),
+                PostLine::credit(acct::OTHER_INCOME, gain.max(Decimal::ZERO)),
+                PostLine::debit(acct::OTHER_EXPENSES, (-gain).max(Decimal::ZERO)),
+            ],
+        ));
+    }
+    out
+}
+
+struct StoredAsset {
+    id: Uuid,
+    expense_id: Option<Uuid>,
+    data: AssetData,
+}
+
+async fn load_assets(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredAsset>> {
+    let rows = sqlx::query("SELECT id, expense_id, data FROM fixed_assets WHERE company_id = $1 ORDER BY created_at")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(StoredAsset {
+                id,
+                expense_id: r.get("expense_id"),
+                data: open_doc(&ctx.dek, "fixed_assets", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+            })
+        })
+        .collect()
+}
+
+/// The register: manual assets plus every capitalised expense (with its overlay, if any).
+fn assets(stored: &[StoredAsset], expenses: &[StoredExpense]) -> Vec<Asset> {
+    let date = |s: &Option<String>| s.as_deref().and_then(v::parse_date);
+    let mut out: Vec<Asset> = stored
+        .iter()
+        .filter(|s| s.expense_id.is_none())
+        .filter_map(|s| {
+            Some(Asset {
+                id: s.id,
+                source: "manual",
+                name: s.data.name.clone(),
+                acquired: v::parse_date(&s.data.acquired)?,
+                cost: s.data.cost,
+                residual: s.data.residual,
+                useful_life_months: s.data.useful_life_months,
+                paid_from: Some(s.data.paid_from.clone()),
+                disposed: date(&s.data.disposed),
+                proceeds: s.data.proceeds.unwrap_or_default(),
+                notes: s.data.notes.clone(),
+            })
+        })
+        .collect();
+    for e in expenses.iter().filter(|e| e.data.capitalize) {
+        let Some(acquired) = v::parse_date(&e.data.date) else { continue };
+        let overlay = stored.iter().find(|s| s.expense_id == Some(e.id)).map(|s| &s.data);
+        out.push(Asset {
+            id: e.id,
+            source: "expense",
+            name: overlay
+                .map(|o| o.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("{}: {}", e.data.supplier_name, e.data.description)),
+            acquired,
+            cost: expense_cost(e),
+            residual: overlay.map(|o| o.residual).unwrap_or_default(),
+            useful_life_months: e.data.useful_life_months.unwrap_or(0),
+            paid_from: None,
+            disposed: overlay.and_then(|o| date(&o.disposed)),
+            proceeds: overlay.and_then(|o| o.proceeds).unwrap_or_default(),
+            notes: overlay.and_then(|o| o.notes.clone()),
+        });
+    }
+    out.sort_by_key(|a| a.acquired);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Manual journals
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct JournalLine {
+    pub account: String,
+    pub debit: Decimal,
+    pub credit: Decimal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct JournalData {
+    pub date: String,
+    pub reference: Option<String>,
+    pub memo: String,
+    pub lines: Vec<JournalLine>,
+    /// The journal this one reverses (journals are never deleted, only reversed).
+    pub reverses: Option<Uuid>,
+}
+
+impl JournalData {
+    fn validate(&self, chart: &Chart) -> AppResult<Date> {
+        let mut e = Errors::default();
+        let date = v::parse_date(&self.date);
+        if date.is_none() {
+            e.add("date", if self.date.is_empty() { "required" } else { "invalid_date" });
+        }
+        e.text("memo", &self.memo, 1, 300);
+        e.opt_text("reference", &self.reference, 100);
+        if self.lines.len() < 2 || self.lines.len() > 100 {
+            e.add("lines", "out_of_range");
+        }
+        let max = Decimal::from(1_000_000_000_000_i64);
+        for (i, l) in self.lines.iter().enumerate() {
+            if !chart.0.contains_key(&l.account) {
+                e.add(format!("lines.{i}.account"), "invalid");
+            }
+            e.decimal(&format!("lines.{i}.debit"), l.debit, Decimal::ZERO, max, 2);
+            e.decimal(&format!("lines.{i}.credit"), l.credit, Decimal::ZERO, max, 2);
+            if l.debit.is_zero() == l.credit.is_zero() {
+                e.add(format!("lines.{i}.debit"), "one_side");
+            }
+        }
+        let (dr, cr) = self.lines.iter().fold((Decimal::ZERO, Decimal::ZERO), |(d, c), l| (d + l.debit, c + l.credit));
+        if dr != cr || dr.is_zero() {
+            e.add("lines", "unbalanced");
+        }
+        e.finish()?;
+        Ok(date.expect("validated"))
+    }
+}
+
+pub struct Journal {
+    pub id: Uuid,
+    pub data: JournalData,
+    pub created_at: time::OffsetDateTime,
+}
+
+async fn load_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal>> {
+    let rows = sqlx::query("SELECT id, data, created_at FROM journals WHERE company_id = $1 ORDER BY created_at")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Journal {
+                id,
+                data: open_doc(&ctx.dek, "journals", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                created_at: r.get("created_at"),
+            })
+        })
+        .collect()
+}
+
+fn journal_posting(j: &Journal) -> Option<Posting> {
+    Some(Posting {
+        date: v::parse_date(&j.data.date)?,
+        source: "journal",
+        source_id: Some(j.id),
+        reference: j.data.reference.clone().unwrap_or_default(),
+        memo: j.data.memo.clone(),
+        lines: j
+            .data
+            .lines
+            .iter()
+            .map(|l| PostLine { account: l.account.clone(), debit: l.debit, credit: l.credit })
+            .collect(),
+    })
+}
+
+async fn insert_journal(st: &AppState, ctx: &CompanyCtx, data: &JournalData) -> AppResult<Uuid> {
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "journals", id, data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "ledger.journal_created", json!({ "journal_id": id, "date": data.date })).await;
+    Ok(id)
+}
+
+// ---------------------------------------------------------------------------
+// All postings
+// ---------------------------------------------------------------------------
+
+/// The source data the books are derived from, loaded once for any number of bases.
+pub struct Sources {
+    invoices: Vec<Stored>,
+    expenses: Vec<StoredExpense>,
+    assets: Vec<StoredAsset>,
+    journals: Vec<Journal>,
+    module: Vec<Posting>,
+}
+
+pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
+    Ok(Sources {
+        invoices: invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect(),
+        expenses: expenses::load_range(st, ctx, None, None).await?,
+        assets: load_assets(st, ctx).await?,
+        journals: load_journals(st, ctx).await?,
+        module: registry::module_postings(st, ctx).await?,
+    })
+}
+
+/// Every posting on `basis`, sorted by date.
+pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
+    let mut out: Vec<Posting> = src.invoices.iter().flat_map(|s| invoice_postings(s, basis)).collect();
+    out.extend(src.expenses.iter().flat_map(|e| expense_postings(e, basis)));
+    out.extend(assets(&src.assets, &src.expenses).iter().flat_map(|a| asset_postings(a, basis)));
+    out.extend(src.journals.iter().filter_map(journal_posting));
+    out.extend(src.module.iter().cloned());
+    out.sort_by_key(|p| p.date);
+    out
+}
+
+fn tags(src: &Sources) -> HashMap<Uuid, ExpenseTax> {
+    src.expenses
+        .iter()
+        .map(|e| {
+            let tax = ExpenseTax {
+                deductibility: e.data.deductibility().to_string(),
+                private_percent: e.data.private_percent,
+                connected_person: e.data.connected_person,
+            };
+            (e.id, tax)
+        })
+        .collect()
+}
+
+/// Every posting of the company on `basis`, sorted by date.
+pub async fn postings(st: &AppState, ctx: &CompanyCtx, basis: Basis) -> AppResult<Vec<Posting>> {
+    Ok(derive(&sources(st, ctx).await?, basis))
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+/// Debit minus credit per account, for postings dated in `[from, to]`.
+fn net_by_account(postings: &[Posting], from: Option<Date>, to: Date) -> BTreeMap<String, Decimal> {
+    let mut out = BTreeMap::new();
+    for p in postings.iter().filter(|p| p.date <= to && from.is_none_or(|f| p.date >= f)) {
+        for l in &p.lines {
+            *out.entry(l.account.clone()).or_insert(Decimal::ZERO) += l.debit - l.credit;
+        }
+    }
+    out
+}
+
+#[derive(Serialize)]
+pub struct TrialBalanceRow {
+    pub code: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: AccountType,
+    pub debit: Decimal,
+    pub credit: Decimal,
+}
+
+#[derive(Serialize)]
+pub struct TrialBalance {
+    #[serde(serialize_with = "ymd")]
+    pub as_of: Date,
+    pub basis: Basis,
+    pub rows: Vec<TrialBalanceRow>,
+    pub total_debit: Decimal,
+    pub total_credit: Decimal,
+}
+
+fn trial_balance(postings: &[Posting], chart: &Chart, as_of: Date, basis: Basis) -> TrialBalance {
+    let rows: Vec<TrialBalanceRow> = net_by_account(postings, None, as_of)
+        .into_iter()
+        .filter(|(_, b)| !b.is_zero())
+        .map(|(code, b)| {
+            let a = chart.get(&code);
+            TrialBalanceRow {
+                code,
+                name: a.name,
+                kind: a.kind,
+                debit: b.max(Decimal::ZERO),
+                credit: (-b).max(Decimal::ZERO),
+            }
+        })
+        .collect();
+    let total_debit = rows.iter().map(|r| r.debit).sum();
+    let total_credit = rows.iter().map(|r| r.credit).sum();
+    TrialBalance { as_of, basis, rows, total_debit, total_credit }
+}
+
+#[derive(Serialize, Clone)]
+pub struct PlLine {
+    pub code: String,
+    pub name: String,
+    /// "revenue", "other_income", "cost_of_sales", "operating_expenses" or "tax".
+    pub group: &'static str,
+    pub amount: Decimal,
+}
+
+/// Profit and loss for a period. Amounts are positive for income and for costs.
+#[derive(Serialize, Clone)]
+pub struct ProfitAndLoss {
+    #[serde(serialize_with = "ymd")]
+    pub from: Date,
+    #[serde(serialize_with = "ymd")]
+    pub to: Date,
+    pub basis: Basis,
+    pub lines: Vec<PlLine>,
+    pub revenue: Decimal,
+    pub cost_of_sales: Decimal,
+    pub gross_profit: Decimal,
+    pub operating_expenses: Decimal,
+    pub other_income: Decimal,
+    pub profit_before_tax: Decimal,
+    pub corporate_tax: Decimal,
+    pub net_profit: Decimal,
+    /// All income (revenue and other income, net of VAT) of the period measured on each basis, for
+    /// the AED 3m cash-basis and Small Business Relief tests and the AED 50m IFRS for SMEs test.
+    pub income_accrual_basis: Decimal,
+    pub income_cash_basis: Decimal,
+    /// Sale proceeds of fixed assets disposed of in the period (part of "revenue" for thresholds).
+    pub disposal_proceeds: Decimal,
+    pub tax: TaxSummary,
+}
+
+/// Expense costs in the P&L of the period, by their Corporate Tax tags (accounting amounts; the CT
+/// computation decides what to add back).
+#[derive(Serialize, Clone, Default, Debug)]
+pub struct TaxSummary {
+    /// Cost per `expenses::DEDUCTIBILITY` code, "normal" included.
+    pub by_deductibility: BTreeMap<String, Decimal>,
+    /// The owner's private-use share of costs.
+    pub private_use: Decimal,
+    /// Costs paid to connected persons.
+    pub connected_persons: Decimal,
+}
+
+fn tax_summary(
+    postings: &[Posting],
+    chart: &Chart,
+    tags: &HashMap<Uuid, ExpenseTax>,
+    from: Date,
+    to: Date,
+) -> TaxSummary {
+    let mut out = TaxSummary::default();
+    for p in postings.iter().filter(|p| p.date >= from && p.date <= to) {
+        let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else { continue };
+        let cost: Decimal = p
+            .lines
+            .iter()
+            .filter(|l| chart.get(&l.account).kind == AccountType::Expense)
+            .map(|l| l.debit - l.credit)
+            .sum();
+        if cost.is_zero() {
+            continue;
+        }
+        *out.by_deductibility.entry(tag.deductibility.clone()).or_default() += cost;
+        out.private_use += cost * tag.private_percent / Decimal::ONE_HUNDRED;
+        if tag.connected_person {
+            out.connected_persons += cost;
+        }
+    }
+    out.private_use = round2(out.private_use);
+    out
+}
+
+fn income_total(postings: &[Posting], chart: &Chart, from: Date, to: Date) -> Decimal {
+    nz(-net_by_account(postings, Some(from), to)
+        .into_iter()
+        .filter(|(code, _)| chart.get(code).kind == AccountType::Income)
+        .map(|(_, b)| b)
+        .sum::<Decimal>())
+}
+
+/// Negating a zero gives "-0" in `Decimal`; reports show plain 0.
+fn nz(d: Decimal) -> Decimal {
+    if d.is_zero() { Decimal::ZERO } else { d }
+}
+
+impl ProfitAndLoss {
+    /// Amount of one account (0 when it has no activity).
+    pub fn account(&self, code: &str) -> Decimal {
+        self.lines.iter().find(|l| l.code == code).map(|l| l.amount).unwrap_or_default()
+    }
+}
+
+pub fn pl_group(a: &Account) -> Option<&'static str> {
+    match a.kind {
+        AccountType::Income if a.code.starts_with("40") => Some("revenue"),
+        AccountType::Income => Some("other_income"),
+        AccountType::Expense if a.code.starts_with('5') => Some("cost_of_sales"),
+        AccountType::Expense if a.code.starts_with('8') => Some("tax"),
+        AccountType::Expense => Some("operating_expenses"),
+        _ => None,
+    }
+}
+
+/// The P&L of `[from, to]` on `basis`, with the income of the period on both bases.
+/// The books loaded once, for computing many periods (the Corporate Tax loss and revenue history).
+pub struct Books {
+    src: Sources,
+    chart: Chart,
+}
+
+impl Books {
+    pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
+        Ok(Self { chart: Chart::new(&settings(st, ctx).await?), src: sources(st, ctx).await? })
+    }
+
+    pub fn profit_and_loss(&self, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
+        profit_and_loss_of(&self.src, &self.chart, from, to, basis)
+    }
+}
+
+/// Building blocks for reports over many periods or companies (budgets, consolidation).
+impl Books {
+    pub fn postings(&self, basis: Basis) -> Vec<Posting> {
+        derive(&self.src, basis)
+    }
+    /// The P&L of `[from, to]` from postings already derived (no income-by-basis or tax summary).
+    pub fn pl(&self, postings: &[Posting], from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
+        pl_of(postings, &self.chart, from, to, basis)
+    }
+    pub fn account(&self, code: &str) -> Account {
+        self.chart.get(code)
+    }
+    pub fn invoices(&self) -> &[Stored] {
+        &self.src.invoices
+    }
+    pub fn expenses(&self) -> &[StoredExpense] {
+        &self.src.expenses
+    }
+}
+
+fn profit_and_loss_of(src: &Sources, chart: &Chart, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
+    let postings = derive(src, basis);
+    let other = derive(src, if basis == Basis::Cash { Basis::Accrual } else { Basis::Cash });
+    let (accrual, cash) = if basis == Basis::Cash { (&other, &postings) } else { (&postings, &other) };
+    let mut pl = pl_of(&postings, chart, from, to, basis);
+    pl.income_accrual_basis = income_total(accrual, chart, from, to);
+    pl.income_cash_basis = income_total(cash, chart, from, to);
+    pl.disposal_proceeds = accrual
+        .iter()
+        .filter(|p| p.source == "disposal" && p.date >= from && p.date <= to)
+        .flat_map(|p| p.lines.iter().filter(|l| l.account == acct::BANK).map(|l| l.debit))
+        .sum();
+    pl.tax = tax_summary(&postings, chart, &tags(src), from, to);
+    pl
+}
+
+fn pl_of(postings: &[Posting], chart: &Chart, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
+    let lines: Vec<PlLine> = net_by_account(postings, Some(from), to)
+        .into_iter()
+        .filter_map(|(code, b)| {
+            let a = chart.get(&code);
+            let group = pl_group(&a)?;
+            let amount = if a.kind == AccountType::Income { -b } else { b };
+            (!amount.is_zero()).then_some(PlLine { code, name: a.name, group, amount })
+        })
+        .collect();
+    let sum = |g: &str| lines.iter().filter(|l| l.group == g).map(|l| l.amount).sum::<Decimal>();
+    let (revenue, cost_of_sales, operating_expenses, other_income, corporate_tax) =
+        (sum("revenue"), sum("cost_of_sales"), sum("operating_expenses"), sum("other_income"), sum("tax"));
+    let gross_profit = revenue - cost_of_sales;
+    let profit_before_tax = gross_profit - operating_expenses + other_income;
+    ProfitAndLoss {
+        from,
+        to,
+        basis,
+        lines,
+        revenue: nz(revenue),
+        cost_of_sales: nz(cost_of_sales),
+        gross_profit: nz(gross_profit),
+        operating_expenses: nz(operating_expenses),
+        other_income: nz(other_income),
+        profit_before_tax: nz(profit_before_tax),
+        corporate_tax: nz(corporate_tax),
+        net_profit: nz(profit_before_tax - corporate_tax),
+        income_accrual_basis: Decimal::ZERO,
+        income_cash_basis: Decimal::ZERO,
+        disposal_proceeds: Decimal::ZERO,
+        tax: TaxSummary::default(),
+    }
+}
+
+/// Profit and loss from the books, for the Corporate Tax computation and reports.
+pub async fn profit_and_loss(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+    basis: Basis,
+) -> AppResult<ProfitAndLoss> {
+    let chart = Chart::new(&settings(st, ctx).await?);
+    Ok(profit_and_loss_of(&sources(st, ctx).await?, &chart, from, to, basis))
+}
+
+#[derive(Serialize)]
+pub struct BsLine {
+    pub code: String,
+    pub name: String,
+    pub amount: Decimal,
+}
+
+#[derive(Serialize)]
+pub struct BalanceSheet {
+    #[serde(serialize_with = "ymd")]
+    pub as_of: Date,
+    pub basis: Basis,
+    #[serde(serialize_with = "ymd")]
+    pub year_start: Date,
+    pub assets: Vec<BsLine>,
+    pub liabilities: Vec<BsLine>,
+    pub equity: Vec<BsLine>,
+    /// Profit of earlier financial years not yet closed to retained earnings by a journal.
+    pub prior_years_earnings: Decimal,
+    pub current_year_earnings: Decimal,
+    pub total_assets: Decimal,
+    pub total_liabilities: Decimal,
+    pub total_equity: Decimal,
+}
+
+fn balance_sheet_of(postings: &[Posting], chart: &Chart, as_of: Date, year_start: Date, basis: Basis) -> BalanceSheet {
+    let (mut assets, mut liabilities, mut equity) = (Vec::new(), Vec::new(), Vec::new());
+    let mut earnings = Decimal::ZERO;
+    for (code, b) in net_by_account(postings, None, as_of) {
+        let a = chart.get(&code);
+        match a.kind {
+            AccountType::Asset => assets.push(BsLine { code, name: a.name, amount: b }),
+            AccountType::Liability => liabilities.push(BsLine { code, name: a.name, amount: -b }),
+            AccountType::Equity => equity.push(BsLine { code, name: a.name, amount: -b }),
+            AccountType::Income | AccountType::Expense => earnings -= b,
+        }
+    }
+    let current: Decimal = net_by_account(postings, Some(year_start), as_of)
+        .into_iter()
+        .filter(|(code, _)| matches!(chart.get(code).kind, AccountType::Income | AccountType::Expense))
+        .map(|(_, b)| -b)
+        .sum();
+    for list in [&mut assets, &mut liabilities, &mut equity] {
+        list.retain(|l| !l.amount.is_zero());
+    }
+    let total = |l: &Vec<BsLine>| l.iter().map(|x| x.amount).sum::<Decimal>();
+    let (total_assets, total_liabilities) = (total(&assets), total(&liabilities));
+    let total_equity = total(&equity) + earnings;
+    BalanceSheet {
+        as_of,
+        basis,
+        year_start,
+        assets,
+        liabilities,
+        equity,
+        prior_years_earnings: nz(earnings - current),
+        current_year_earnings: nz(current),
+        total_assets: nz(total_assets),
+        total_liabilities: nz(total_liabilities),
+        total_equity: nz(total_equity),
+    }
+}
+
+#[derive(Serialize)]
+pub struct GlLine {
+    #[serde(serialize_with = "ymd")]
+    pub date: Date,
+    pub source: &'static str,
+    pub source_id: Option<Uuid>,
+    pub reference: String,
+    pub memo: String,
+    pub debit: Decimal,
+    pub credit: Decimal,
+    /// In the account's natural direction (debit for assets and costs, credit otherwise).
+    pub balance: Decimal,
+}
+
+#[derive(Serialize)]
+pub struct GeneralLedger {
+    pub account: Account,
+    #[serde(serialize_with = "ymd")]
+    pub from: Date,
+    #[serde(serialize_with = "ymd")]
+    pub to: Date,
+    pub opening: Decimal,
+    pub lines: Vec<GlLine>,
+    pub closing: Decimal,
+}
+
+fn general_ledger_of(postings: &[Posting], account: Account, from: Date, to: Date) -> GeneralLedger {
+    let sign = if matches!(account.kind, AccountType::Asset | AccountType::Expense) {
+        Decimal::ONE
+    } else {
+        Decimal::NEGATIVE_ONE
+    };
+    let mut balance = Decimal::ZERO;
+    let mut lines = Vec::new();
+    for p in postings.iter().filter(|p| p.date <= to) {
+        for l in p.lines.iter().filter(|l| l.account == account.code) {
+            balance += sign * (l.debit - l.credit);
+            if p.date >= from {
+                lines.push(GlLine {
+                    date: p.date,
+                    source: p.source,
+                    source_id: p.source_id,
+                    reference: p.reference.clone(),
+                    memo: p.memo.clone(),
+                    debit: l.debit,
+                    credit: l.credit,
+                    balance: nz(balance),
+                });
+            }
+        }
+    }
+    let moved: Decimal = lines.iter().map(|l| sign * (l.debit - l.credit)).sum();
+    GeneralLedger { account, from, to, opening: nz(balance - moved), lines, closing: nz(balance) }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct ReportQuery {
+    from: Option<String>,
+    to: Option<String>,
+    as_of: Option<String>,
+    basis: Option<Basis>,
+    account: Option<String>,
+}
+
+fn opt_date(field: &'static str, s: &Option<String>) -> AppResult<Option<Date>> {
+    s.as_deref().map(|d| v::parse_date(d).ok_or_else(|| AppError::field(field, "invalid_date"))).transpose()
+}
+
+pub async fn year_end_month(st: &AppState, ctx: &CompanyCtx) -> AppResult<u8> {
+    let m: Option<i32> = sqlx::query_scalar("SELECT ct_year_end_month FROM companies WHERE id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    Ok(m.and_then(|m| u8::try_from(m).ok()).filter(|m| (1..=12).contains(m)).unwrap_or(12))
+}
+
+/// Everything a report needs, with defaults: `to`/`as_of` today, `from` the start of that financial year.
+struct ReportCtx {
+    chart: Chart,
+    basis: Basis,
+    sources: Sources,
+    postings: Vec<Posting>,
+    from: Date,
+    to: Date,
+    year_start: Date,
+}
+
+async fn report_ctx(st: &AppState, ctx: &CompanyCtx, q: &ReportQuery) -> AppResult<ReportCtx> {
+    let s = settings(st, ctx).await?;
+    let basis = q.basis.unwrap_or(s.basis);
+    let to = opt_date("to", &q.to)?.or(opt_date("as_of", &q.as_of)?).unwrap_or_else(invoices::today);
+    let year_start = year_start(to, year_end_month(st, ctx).await?);
+    let from = opt_date("from", &q.from)?.unwrap_or(year_start);
+    if from > to {
+        return Err(AppError::field("from", "out_of_range"));
+    }
+    let sources = sources(st, ctx).await?;
+    let postings = derive(&sources, basis);
+    Ok(ReportCtx { chart: Chart::new(&s), basis, sources, postings, from, to, year_start })
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let s = settings(&st, &ctx).await?;
+    Ok(Json(json!({ "basis": s.basis, "accounts": chart(&s), "cash_basis_limit": CASH_BASIS_REVENUE_LIMIT })))
+}
+
+#[derive(Deserialize)]
+struct SettingsIn {
+    basis: Basis,
+}
+
+/// Income measured on the cash basis over the last 12 months, for the cash-basis limit.
+async fn recent_cash_income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Decimal> {
+    let (chart, today) = (Chart::new(&settings(st, ctx).await?), invoices::today());
+    Ok(income_total(&postings(st, ctx, Basis::Cash).await?, &chart, today - Duration::days(365), today))
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(body): Input<SettingsIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    if body.basis == Basis::Cash && recent_cash_income(&st, &ctx).await? > Decimal::from(CASH_BASIS_REVENUE_LIMIT) {
+        return Err(AppError::field("basis", "cash_basis_over_limit"));
+    }
+    let mut s = settings(&st, &ctx).await?;
+    s.basis = body.basis;
+    save_settings(&st, &ctx, &s).await?;
+    ctx.audit(&st.db, "ledger.settings_updated", json!({ "basis": s.basis })).await;
+    get_settings(State(st), ctx).await
+}
+
+async fn add_account(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(a): Input<CustomAccount>,
+) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    let mut s = settings(&st, &ctx).await?;
+    let mut e = Errors::default();
+    if a.code.len() != 4 || !a.code.bytes().all(|b| b.is_ascii_digit()) || a.code.starts_with('0') {
+        e.add("code", "invalid");
+    } else if chart(&s).iter().any(|x| x.code == a.code) {
+        e.add("code", "taken");
+    } else if kind_by_code(&a.code) != a.kind {
+        e.add("type", "invalid"); // 1xxx assets, 2xxx liabilities, 3xxx equity, 4xxx income, 5xxx-9xxx costs
+    }
+    e.text("name", &a.name, 1, 100);
+    e.finish()?;
+    s.accounts.push(a.clone());
+    save_settings(&st, &ctx, &s).await?;
+    ctx.audit(&st.db, "ledger.account_added", json!({ "code": a.code })).await;
+    Ok((StatusCode::CREATED, Json(json!(chart(&s)))).into_response())
+}
+
+async fn accounts(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ReportQuery>) -> AppResult<Json<Value>> {
+    let r = report_ctx(&st, &ctx, &q).await?;
+    let balances = net_by_account(&r.postings, None, r.to);
+    let s = settings(&st, &ctx).await?;
+    Ok(Json(json!(
+        chart(&s)
+            .into_iter()
+            .map(|a| {
+                let b = balances.get(&a.code).copied().unwrap_or_default();
+                let natural = if matches!(a.kind, AccountType::Asset | AccountType::Expense) { b } else { -b };
+                json!({ "code": a.code, "name": a.name, "type": a.kind, "custom": a.custom, "balance": natural })
+            })
+            .collect::<Vec<_>>()
+    )))
+}
+
+async fn trial_balance_report(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<ReportQuery>,
+) -> AppResult<Json<TrialBalance>> {
+    let r = report_ctx(&st, &ctx, &q).await?;
+    Ok(Json(trial_balance(&r.postings, &r.chart, r.to, r.basis)))
+}
+
+async fn profit_and_loss_report(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<ReportQuery>,
+) -> AppResult<Json<ProfitAndLoss>> {
+    let r = report_ctx(&st, &ctx, &q).await?;
+    Ok(Json(profit_and_loss_of(&r.sources, &r.chart, r.from, r.to, r.basis)))
+}
+
+async fn balance_sheet_report(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<ReportQuery>,
+) -> AppResult<Json<BalanceSheet>> {
+    let r = report_ctx(&st, &ctx, &q).await?;
+    Ok(Json(balance_sheet_of(&r.postings, &r.chart, r.to, r.year_start, r.basis)))
+}
+
+async fn general_ledger_report(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<ReportQuery>,
+) -> AppResult<Json<GeneralLedger>> {
+    let r = report_ctx(&st, &ctx, &q).await?;
+    let code = q.account.as_deref().ok_or_else(|| AppError::field("account", "required"))?;
+    Ok(Json(general_ledger_of(&r.postings, r.chart.get(code), r.from, r.to)))
+}
+
+async fn list_postings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<ReportQuery>,
+) -> AppResult<Json<Vec<Posting>>> {
+    let r = report_ctx(&st, &ctx, &q).await?;
+    Ok(Json(r.postings.into_iter().filter(|p| p.date >= r.from && p.date <= r.to).collect()))
+}
+
+fn journal_json(j: &Journal) -> Value {
+    let mut out = serde_json::to_value(&j.data).expect("journal serialises");
+    out["id"] = json!(j.id);
+    out["created_at"] = json!(crate::rfc3339(j.created_at));
+    out
+}
+
+async fn list_journals(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let mut all = load_journals(&st, &ctx).await?;
+    all.sort_by(|a, b| b.data.date.cmp(&a.data.date).then(b.created_at.cmp(&a.created_at)));
+    let reversed: Vec<Uuid> = all.iter().filter_map(|j| j.data.reverses).collect();
+    Ok(Json(
+        all.iter()
+            .map(|j| {
+                let mut out = journal_json(j);
+                out["reversed"] = json!(reversed.contains(&j.id));
+                out
+            })
+            .collect(),
+    ))
+}
+
+async fn create_journal(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut data): Input<JournalData>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    data.reverses = None;
+    data.validate(&Chart::new(&settings(&st, &ctx).await?))?;
+    let id = insert_journal(&st, &ctx, &data).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReverseIn {
+    date: Option<String>,
+}
+
+async fn reverse_journal(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(body): Input<ReverseIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let all = load_journals(&st, &ctx).await?;
+    let j = all.iter().find(|j| j.id == id).ok_or_else(AppError::not_found)?;
+    if all.iter().any(|x| x.data.reverses == Some(id)) || j.data.reverses.is_some() {
+        return Err(AppError::conflict("already_reversed", "This journal is already reversed"));
+    }
+    let data = JournalData {
+        date: body.date.unwrap_or_else(|| invoices::today().to_string()),
+        reference: j.data.reference.clone(),
+        memo: format!("Reversal: {}", j.data.memo).chars().take(300).collect(),
+        lines: j
+            .data
+            .lines
+            .iter()
+            .map(|l| JournalLine { account: l.account.clone(), debit: l.credit, credit: l.debit })
+            .collect(),
+        reverses: Some(id),
+    };
+    data.validate(&Chart::new(&settings(&st, &ctx).await?))?;
+    let new_id = insert_journal(&st, &ctx, &data).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": new_id }))).into_response())
+}
+
+fn asset_json(a: &Asset, today: Date) -> Value {
+    let schedule = depreciation(a);
+    let accumulated: Decimal = schedule.iter().filter(|(d, _)| *d <= today).map(|x| x.1).sum();
+    let mut out = serde_json::to_value(a).expect("asset serialises");
+    out["accumulated_depreciation"] = json!(accumulated);
+    out["net_book_value"] =
+        json!(if a.disposed.is_some_and(|d| d <= today) { Decimal::ZERO } else { a.cost - accumulated });
+    out["monthly_depreciation"] = json!(schedule.first().map(|x| x.1).unwrap_or_default());
+    out["schedule"] =
+        json!(schedule.iter().map(|(d, x)| json!({ "date": d.to_string(), "amount": x })).collect::<Vec<_>>());
+    out
+}
+
+async fn list_assets(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let expenses = expenses::load_range(&st, &ctx, None, None).await?;
+    let today = invoices::today();
+    Ok(Json(assets(&load_assets(&st, &ctx).await?, &expenses).iter().map(|a| asset_json(a, today)).collect()))
+}
+
+fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal)>) -> AppResult<()> {
+    let mut e = Errors::default();
+    let max = Decimal::from(1_000_000_000_000_i64);
+    let (acquired, cost) = match linked {
+        Some(x) => (Some(x.0), x.1),
+        None => {
+            e.text("name", &a.name, 1, 200);
+            let acquired = v::parse_date(&a.acquired);
+            if acquired.is_none() {
+                e.add("acquired", if a.acquired.is_empty() { "required" } else { "invalid_date" });
+            }
+            e.decimal("cost", a.cost, Decimal::new(1, 2), max, 2);
+            if !(1..=600).contains(&a.useful_life_months) {
+                e.add("useful_life_months", "out_of_range");
+            }
+            if !chart.0.contains_key(&a.paid_from) {
+                e.add("paid_from", "invalid");
+            }
+            (acquired, a.cost)
+        }
+    };
+    if linked.is_some() {
+        e.opt_text("name", &Some(a.name.clone()).filter(|n| !n.is_empty()), 200);
+    }
+    e.decimal("residual", a.residual, Decimal::ZERO, cost, 2);
+    if let Some(d) = &a.disposed {
+        match (v::parse_date(d), acquired) {
+            (None, _) => e.add("disposed", "invalid_date"),
+            (Some(d), Some(acq)) if d < acq => e.add("disposed", "out_of_range"),
+            _ => {}
+        }
+        e.decimal("proceeds", a.proceeds.unwrap_or_default(), Decimal::ZERO, max, 2);
+    }
+    e.opt_text("notes", &a.notes, 1000);
+    e.finish()
+}
+
+async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -> AppResult<Uuid> {
+    if a.paid_from.is_empty() {
+        a.paid_from = acct::BANK.into();
+    }
+    validate_asset(&a, &Chart::new(&settings(st, ctx).await?), None)?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO fixed_assets (id, company_id, data) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "fixed_assets", id, &a))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "ledger.asset_created", json!({ "asset_id": id })).await;
+    Ok(id)
+}
+
+async fn create_asset(State(st): State<AppState>, ctx: CompanyCtx, Input(a): Input<AssetData>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let id = create_asset_inner(&st, &ctx, a).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
+}
+
+/// Edits a manual asset, or saves the overlay (name, residual value, disposal) of a capitalised expense.
+async fn update_asset(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut a): Input<AssetData>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let chart = Chart::new(&settings(&st, &ctx).await?);
+    let stored = load_assets(&st, &ctx).await?;
+    let (row_id, expense_id) = if let Some(s) = stored.iter().find(|s| s.id == id && s.expense_id.is_none()) {
+        if a.paid_from.is_empty() {
+            a.paid_from = s.data.paid_from.clone();
+        }
+        validate_asset(&a, &chart, None)?;
+        (s.id, None)
+    } else {
+        let e = expenses::load_range(&st, &ctx, None, None)
+            .await?
+            .into_iter()
+            .find(|e| e.id == id && e.data.capitalize)
+            .ok_or_else(AppError::not_found)?;
+        let acquired = v::parse_date(&e.data.date).ok_or_else(AppError::not_found)?;
+        validate_asset(&a, &chart, Some((acquired, expense_cost(&e))))?;
+        (stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7), Some(id))
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO fixed_assets (id, company_id, expense_id, data) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    )
+    .bind(row_id)
+    .bind(ctx.id)
+    .bind(expense_id)
+    .bind(seal_doc(&ctx.dek, "fixed_assets", row_id, &a))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "ledger.asset_updated", json!({ "asset_id": id, "disposed": a.disposed })).await;
+    Ok(Json(json!({ "id": id })))
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/ledger/settings", get(get_settings).put(put_settings))
+        .route("/api/companies/{cid}/ledger/accounts", get(accounts).post(add_account))
+        .route("/api/companies/{cid}/ledger/journals", get(list_journals).post(create_journal))
+        .route("/api/companies/{cid}/ledger/journals/{id}/reverse", post(reverse_journal))
+        .route("/api/companies/{cid}/ledger/postings", get(list_postings))
+        .route("/api/companies/{cid}/ledger/fixed-assets", get(list_assets).post(create_asset))
+        .route("/api/companies/{cid}/ledger/fixed-assets/{id}", put(update_asset))
+        .route("/api/companies/{cid}/ledger/reports/trial-balance", get(trial_balance_report))
+        .route("/api/companies/{cid}/ledger/reports/profit-and-loss", get(profit_and_loss_report))
+        .route("/api/companies/{cid}/ledger/reports/balance-sheet", get(balance_sheet_report))
+        .route("/api/companies/{cid}/ledger/reports/general-ledger", get(general_ledger_report))
+}
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "ledger_settings.data",
+        aad: "ledger_settings",
+        select: "SELECT company_id AS id, data FROM ledger_settings WHERE company_id = $1",
+        update: "UPDATE ledger_settings SET data = $2 WHERE company_id = $1",
+    },
+    Rotated {
+        column: "journals.data",
+        aad: "journals",
+        select: "SELECT id, data FROM journals WHERE company_id = $1",
+        update: "UPDATE journals SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "fixed_assets.data",
+        aad: "fixed_assets",
+        select: "SELECT id, data FROM fixed_assets WHERE company_id = $1",
+        update: "UPDATE fixed_assets SET data = $2 WHERE id = $1",
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+const DATE: &str = "YYYY-MM-DD";
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "get_profit_and_loss",
+        description: "Profit and loss from the books for a period (defaults to the current financial year to date): revenue, cost of sales, operating expenses by account, net profit. Basis defaults to the company setting (accrual or cash).",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "from": { "type": "string", "description": DATE }, "to": { "type": "string", "description": DATE },
+                        "basis": { "type": "string", "enum": ["accrual", "cash"] } }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "get_balance_sheet",
+        description: "Balance sheet as of a date (default today): assets, liabilities, equity and earnings.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "as_of": { "type": "string", "description": DATE } }), &[]),
+    },
+    Tool {
+        name: "get_trial_balance",
+        description: "Trial balance as of a date (default today): debit or credit balance of every account.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "as_of": { "type": "string", "description": DATE } }), &[]),
+    },
+    Tool {
+        name: "get_account_ledger",
+        description: "General ledger of one account (code such as 1010 Bank, 1100 Receivables, 6100 Rent): opening balance, every posting with running balance, closing balance.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "account": { "type": "string", "description": "4-digit account code" },
+                        "from": { "type": "string", "description": DATE }, "to": { "type": "string", "description": DATE } }),
+                &["account"],
+            )
+        },
+    },
+    Tool {
+        name: "create_journal_entry",
+        description: "Post a manual journal entry (opening balances, accruals, corrections). Lines must balance: total debits = total credits; each line is either a debit or a credit on an account code from get_trial_balance or the chart.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "date": { "type": "string", "description": DATE },
+                    "memo": { "type": "string" },
+                    "reference": { "type": "string" },
+                    "lines": { "type": "array", "items": { "type": "object", "properties": {
+                        "account": { "type": "string" }, "debit": { "type": "string" }, "credit": { "type": "string" } },
+                        "required": ["account"] } }
+                }),
+                &["date", "memo", "lines"],
+            )
+        },
+    },
+    Tool {
+        name: "list_fixed_assets",
+        description: "Fixed asset register: cost, monthly depreciation, accumulated depreciation and net book value of each asset.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "create_fixed_asset",
+        description: "Add an asset to the fixed asset register (straight-line monthly depreciation). Use for equipment, vehicles, furniture or IT bought outside the expenses list; for a purchase already recorded as an expense, mark that expense as a capital asset instead.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "name": { "type": "string" }, "acquired": { "type": "string", "description": DATE },
+                    "cost": { "type": "string", "description": "AED" }, "residual": { "type": "string", "description": "AED, default 0" },
+                    "useful_life_months": { "type": "integer" },
+                    "paid_from": { "type": "string", "description": "account code it was paid from, default 1010 Bank" }
+                }),
+                &["name", "acquired", "cost", "useful_life_months"],
+            )
+        },
+    },
+];
+
+fn text(input: &Value, key: &str) -> Option<String> {
+    input[key].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string)
+}
+
+fn dec(v: &Value) -> Decimal {
+    match v {
+        Value::String(s) => s.trim().replace(',', "").parse().unwrap_or_default(),
+        Value::Number(n) => n.to_string().parse().unwrap_or_default(),
+        _ => Decimal::ZERO,
+    }
+}
+
+fn query_from(input: &Value) -> AppResult<ReportQuery> {
+    Ok(ReportQuery {
+        from: text(input, "from"),
+        to: text(input, "to"),
+        as_of: text(input, "as_of"),
+        basis: text(input, "basis").map(|b| if b == "cash" { Basis::Cash } else { Basis::Accrual }),
+        account: text(input, "account"),
+    })
+}
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let link = Some(format!("/c/{}/accounting", ctx.id));
+    let result: AppResult<ToolOutput> = async {
+        let q = query_from(input)?;
+        match name {
+            "get_profit_and_loss" => {
+                let r = report_ctx(st, ctx, &q).await?;
+                Ok((json!(profit_and_loss_of(&r.sources, &r.chart, r.from, r.to, r.basis)), None))
+            }
+            "get_balance_sheet" => {
+                let r = report_ctx(st, ctx, &q).await?;
+                Ok((json!(balance_sheet_of(&r.postings, &r.chart, r.to, r.year_start, r.basis)), None))
+            }
+            "get_trial_balance" => {
+                let r = report_ctx(st, ctx, &q).await?;
+                Ok((json!(trial_balance(&r.postings, &r.chart, r.to, r.basis)), None))
+            }
+            "get_account_ledger" => {
+                let r = report_ctx(st, ctx, &q).await?;
+                let code = q.account.ok_or_else(|| AppError::field("account", "required"))?;
+                let mut gl = general_ledger_of(&r.postings, r.chart.get(&code), r.from, r.to);
+                gl.lines = gl.lines.split_off(gl.lines.len().saturating_sub(200)); // the latest 200 are enough for a chat
+                Ok((json!(gl), None))
+            }
+            "create_journal_entry" => {
+                let data = JournalData {
+                    date: text(input, "date").unwrap_or_default(),
+                    reference: text(input, "reference"),
+                    memo: text(input, "memo").unwrap_or_default(),
+                    lines: input["lines"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|l| JournalLine {
+                            account: text(l, "account").unwrap_or_default(),
+                            debit: dec(&l["debit"]),
+                            credit: dec(&l["credit"]),
+                        })
+                        .collect(),
+                    reverses: None,
+                };
+                data.validate(&Chart::new(&settings(st, ctx).await?))?;
+                let total: Decimal = data.lines.iter().map(|l| l.debit).sum();
+                let id = insert_journal(st, ctx, &data).await?;
+                let summary = format!("Journal entry {}: {} (AED {total})", data.date, data.memo);
+                Ok((
+                    json!({ "journal_id": id, "posted": true }),
+                    Some(ChatAction { tool: name.into(), ok: true, summary, link }),
+                ))
+            }
+            "list_fixed_assets" => {
+                let expenses = expenses::load_range(st, ctx, None, None).await?;
+                let today = invoices::today();
+                let list: Vec<Value> = assets(&load_assets(st, ctx).await?, &expenses)
+                    .iter()
+                    .map(|a| {
+                        let mut j = asset_json(a, today);
+                        j.as_object_mut().map(|o| o.remove("schedule"));
+                        j
+                    })
+                    .collect();
+                Ok((json!({ "assets": list }), None))
+            }
+            "create_fixed_asset" => {
+                let a = AssetData {
+                    name: text(input, "name").unwrap_or_default(),
+                    acquired: text(input, "acquired").unwrap_or_default(),
+                    cost: dec(&input["cost"]),
+                    residual: dec(&input["residual"]),
+                    useful_life_months: input["useful_life_months"]
+                        .as_u64()
+                        .or_else(|| text(input, "useful_life_months").and_then(|s| s.parse().ok()))
+                        .and_then(|m| u32::try_from(m).ok())
+                        .unwrap_or(0),
+                    paid_from: text(input, "paid_from").unwrap_or_default(),
+                    ..Default::default()
+                };
+                let summary = format!("Fixed asset {}: AED {}", a.name, a.cost);
+                let id = create_asset_inner(st, ctx, a).await?;
+                Ok((json!({ "asset_id": id }), Some(ChatAction { tool: name.into(), ok: true, summary, link })))
+            }
+            _ => Ok((json!({ "error": "unknown tool" }), None)),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expenses::ExpenseData;
+    use crate::invoices::{InvoiceDoc, InvoiceInput, Payment};
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+    fn day(s: &str) -> Date {
+        v::parse_date(s).unwrap()
+    }
+
+    fn invoice(
+        kind: &str,
+        issue: &str,
+        amount: &str,
+        period: Option<(&str, &str)>,
+        payments: &[(&str, &str)],
+    ) -> Stored {
+        let line = crate::invoices::Line {
+            description: "Service".into(),
+            name: None,
+            item_type: "S".into(),
+            hs_code: None,
+            quantity: d("1"),
+            unit_code: "C62".into(),
+            unit_price: d(amount),
+            discount_percent: None,
+            tax_category: "S".into(),
+            exemption_code: None,
+            item_id: None,
+            rc_goods_type: None,
+            gtin: None,
+            project_id: None,
+        };
+        Stored {
+            id: Uuid::now_v7(),
+            kind: kind.into(),
+            status: "issued".into(),
+            number: Some("INV-1".into()),
+            doc: InvoiceDoc {
+                input: InvoiceInput {
+                    kind: kind.into(),
+                    issue_date: issue.into(),
+                    period_start: period.map(|p| p.0.into()),
+                    period_end: period.map(|p| p.1.into()),
+                    lines: vec![line],
+                    ..Default::default()
+                },
+                payments: payments
+                    .iter()
+                    .map(|(date, a)| Payment {
+                        id: Uuid::now_v7(),
+                        date: (*date).into(),
+                        amount: d(a),
+                        method: "30".into(),
+                        reference: None,
+                        online: false,
+                        applied_with: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            created_at: time::OffsetDateTime::now_utc(),
+            updated_at: time::OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn expense(date: &str, net: &str, category: &str, f: impl FnOnce(&mut ExpenseData)) -> StoredExpense {
+        let mut data = ExpenseData {
+            date: date.into(),
+            supplier_name: "Landlord".into(),
+            description: "Office rent".into(),
+            category: category.into(),
+            net_amount: d(net),
+            vat_amount: round2(d(net) * d("0.05")),
+            ..Default::default()
+        };
+        f(&mut data);
+        StoredExpense {
+            id: Uuid::now_v7(),
+            data,
+            attachment_type: None,
+            approval: None,
+            submitted_by: None,
+            decision: None,
+            created_at: time::OffsetDateTime::now_utc(),
+            updated_at: time::OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn chart0() -> Chart {
+        Chart::new(&LedgerSettings::default())
+    }
+
+    fn all_balanced(ps: &[Posting]) {
+        for p in ps {
+            assert!(p.is_balanced(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn spread_by_days_adds_up() {
+        let s = spread(d("120000"), day("2027-01-01"), day("2027-12-31"));
+        assert_eq!(s.len(), 12);
+        assert_eq!(s[0], (day("2027-01-31"), d("10191.78"))); // 31/365
+        assert_eq!(s.iter().map(|x| x.1).sum::<Decimal>(), d("120000"));
+        assert_eq!(spread(d("100"), day("2026-12-20"), day("2026-12-20")), vec![(day("2026-12-20"), d("100"))]);
+    }
+
+    #[test]
+    fn rent_paid_in_advance_accrual_vs_cash() {
+        // AED 120,000 rent for 2027 paid on 20 Dec 2026 (VAT recoverable).
+        let rent = expense("2026-12-20", "120000", "rent", |e| {
+            e.service_start = Some("2027-01-01".into());
+            e.service_end = Some("2027-12-31".into());
+        });
+        let ch = chart0();
+        let acc = expense_postings(&rent, Basis::Accrual);
+        all_balanced(&acc);
+        let pl26 = pl_of(&acc, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual);
+        assert_eq!(pl26.account(acct::RENT), Decimal::ZERO);
+        let bs = balance_sheet_of(&acc, &ch, day("2026-12-31"), day("2026-01-01"), Basis::Accrual);
+        assert_eq!(bs.assets.iter().find(|l| l.code == acct::PREPAID).unwrap().amount, d("120000"));
+        assert_eq!(bs.total_assets, bs.total_liabilities + bs.total_equity);
+        let pl27 = pl_of(&acc, &ch, day("2027-01-01"), day("2027-12-31"), Basis::Accrual);
+        assert_eq!(pl27.account(acct::RENT), d("120000"));
+
+        let cash = expense_postings(&rent, Basis::Cash);
+        all_balanced(&cash);
+        let pl26 = pl_of(&cash, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Cash);
+        assert_eq!(pl26.account(acct::RENT), d("120000"));
+    }
+
+    #[test]
+    fn cost_incurred_before_payment_is_accrued() {
+        // December 2026 consultancy, paid 10 January 2027.
+        let fee = expense("2027-01-10", "5000", "professional_fees", |e| {
+            e.service_start = Some("2026-12-01".into());
+            e.service_end = Some("2026-12-31".into());
+        });
+        let ps = expense_postings(&fee, Basis::Accrual);
+        all_balanced(&ps);
+        let ch = chart0();
+        assert_eq!(
+            pl_of(&ps, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual).account(acct::PROFESSIONAL_FEES),
+            d("5000")
+        );
+        let bs = balance_sheet_of(&ps, &ch, day("2026-12-31"), day("2026-01-01"), Basis::Accrual);
+        assert_eq!(bs.liabilities.iter().find(|l| l.code == acct::ACCRUED_EXPENSES).unwrap().amount, d("5000"));
+        let bs = balance_sheet_of(&ps, &ch, day("2027-01-31"), day("2027-01-01"), Basis::Accrual);
+        assert!(bs.liabilities.iter().all(|l| l.code != acct::ACCRUED_EXPENSES), "cleared on payment");
+    }
+
+    #[test]
+    fn service_invoice_issued_upfront_is_deferred() {
+        // 12 months of support from 1 Jan 2027, invoiced and paid 15 Dec 2026: AED 12,000 + VAT.
+        let inv =
+            invoice("invoice", "2026-12-15", "12000", Some(("2027-01-01", "2027-12-31")), &[("2026-12-20", "12600")]);
+        let ps = invoice_postings(&inv, Basis::Accrual);
+        all_balanced(&ps);
+        let ch = chart0();
+        let pl26 = pl_of(&ps, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual);
+        assert_eq!(pl26.revenue, Decimal::ZERO);
+        let bs = balance_sheet_of(&ps, &ch, day("2026-12-31"), day("2026-01-01"), Basis::Accrual);
+        assert_eq!(bs.liabilities.iter().find(|l| l.code == acct::DEFERRED_REVENUE).unwrap().amount, d("12000"));
+        assert_eq!(bs.liabilities.iter().find(|l| l.code == acct::VAT_OUTPUT).unwrap().amount, d("600"));
+        assert_eq!(bs.total_assets, bs.total_liabilities + bs.total_equity);
+        let h1 = pl_of(&ps, &ch, day("2027-01-01"), day("2027-06-30"), Basis::Accrual);
+        assert_eq!(h1.revenue, round2(d("12000") * d("181") / d("365")) + d("0.01")); // monthly shares round up here
+        assert_eq!(pl_of(&ps, &ch, day("2027-01-01"), day("2027-12-31"), Basis::Accrual).revenue, d("12000"));
+        // Cash basis: revenue when the money arrived.
+        let cash = invoice_postings(&inv, Basis::Cash);
+        all_balanced(&cash);
+        assert_eq!(pl_of(&cash, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Cash).revenue, d("12000"));
+    }
+
+    #[test]
+    fn invoice_in_arrears_accrues_income_before_issue() {
+        let inv = invoice("invoice", "2027-01-05", "3000", Some(("2026-10-01", "2026-12-31")), &[]);
+        let ps = invoice_postings(&inv, Basis::Accrual);
+        all_balanced(&ps);
+        let ch = chart0();
+        assert_eq!(pl_of(&ps, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual).revenue, d("3000"));
+        let bs = balance_sheet_of(&ps, &ch, day("2026-12-31"), day("2026-01-01"), Basis::Accrual);
+        assert_eq!(bs.assets.iter().find(|l| l.code == acct::ACCRUED_INCOME).unwrap().amount, d("3000"));
+        let bs = balance_sheet_of(&ps, &ch, day("2027-01-31"), day("2027-01-01"), Basis::Accrual);
+        assert!(bs.assets.iter().all(|l| l.code != acct::ACCRUED_INCOME));
+        assert_eq!(bs.assets.iter().find(|l| l.code == acct::RECEIVABLES).unwrap().amount, d("3150"));
+    }
+
+    #[test]
+    fn credit_note_reverses_and_payments_clear_receivables() {
+        let inv = invoice("invoice", "2026-11-01", "1000", None, &[("2026-11-10", "1050")]);
+        let cn = invoice("credit_note", "2026-11-20", "200", None, &[]);
+        let mut ps = invoice_postings(&inv, Basis::Accrual);
+        ps.extend(invoice_postings(&cn, Basis::Accrual));
+        all_balanced(&ps);
+        let ch = chart0();
+        let pl = pl_of(&ps, &ch, day("2026-11-01"), day("2026-11-30"), Basis::Accrual);
+        assert_eq!(pl.revenue, d("800"));
+        let tb = trial_balance(&ps, &ch, day("2026-11-30"), Basis::Accrual);
+        assert_eq!(tb.total_debit, tb.total_credit);
+        let ar = tb.rows.iter().find(|r| r.code == acct::RECEIVABLES).unwrap();
+        assert_eq!((ar.debit, ar.credit), (Decimal::ZERO, d("210")), "the credit note is owed back");
+    }
+
+    #[test]
+    fn credit_note_refund_counts_when_paid_back() {
+        let inv = invoice("invoice", "2026-11-01", "1000", None, &[("2026-11-10", "1050")]);
+        let cn = invoice("credit_note", "2026-11-20", "200", None, &[("2026-12-05", "210")]);
+        let ch = chart0();
+        let ps = |basis| [invoice_postings(&inv, basis), invoice_postings(&cn, basis)].concat();
+        for basis in [Basis::Accrual, Basis::Cash] {
+            all_balanced(&ps(basis));
+            let tb = trial_balance(&ps(basis), &ch, day("2026-12-31"), basis);
+            let bank = tb.rows.iter().find(|r| r.code == acct::BANK).unwrap();
+            assert_eq!(bank.debit - bank.credit, d("840"), "{basis:?}");
+            assert!(tb.rows.iter().all(|r| r.code != acct::RECEIVABLES), "{basis:?}: nothing left owed either way");
+        }
+        let revenue = |basis, from, to| pl_of(&ps(basis), &ch, day(from), day(to), basis).revenue;
+        assert_eq!(revenue(Basis::Accrual, "2026-11-01", "2026-11-30"), d("800"));
+        assert_eq!(revenue(Basis::Cash, "2026-11-01", "2026-11-30"), d("1000"));
+        assert_eq!(revenue(Basis::Cash, "2026-12-01", "2026-12-31"), d("-200"), "the refund month");
+    }
+
+    #[test]
+    fn applied_credit_moves_no_money() {
+        let mut inv = invoice("invoice", "2026-11-01", "1000", None, &[("2026-11-20", "210"), ("2026-11-28", "840")]);
+        let mut cn = invoice("credit_note", "2026-11-20", "200", None, &[("2026-11-20", "210")]);
+        inv.doc.payments[0].applied_with = Some(cn.id);
+        cn.doc.payments[0].applied_with = Some(inv.id);
+        assert!(cn.doc.totals().due.is_zero() && inv.doc.totals().due.is_zero());
+        let ch = chart0();
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let ps = [invoice_postings(&inv, basis), invoice_postings(&cn, basis)].concat();
+            all_balanced(&ps);
+            let tb = trial_balance(&ps, &ch, day("2026-11-30"), basis);
+            let bank = tb.rows.iter().find(|r| r.code == acct::BANK).unwrap();
+            assert_eq!(bank.debit - bank.credit, d("840"), "{basis:?}");
+            assert!(tb.rows.iter().all(|r| r.code != acct::RECEIVABLES), "{basis:?}");
+            assert_eq!(pl_of(&ps, &ch, day("2026-11-01"), day("2026-11-30"), basis).revenue, d("800"), "{basis:?}");
+        }
+    }
+
+    #[test]
+    fn supplier_credit_note_reverses_the_purchase() {
+        let bill = expense("2026-11-05", "1000", "rent", |_| {});
+        let credit = expense("2026-11-15", "200", "rent", |e| e.credit_note = true);
+        assert_eq!(credit.data.totals().recoverable_vat_aed, d("-10"), "input VAT falls");
+        let ch = chart0();
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let ps = [expense_postings(&bill, basis), expense_postings(&credit, basis)].concat();
+            all_balanced(&ps);
+            assert!(
+                ps[1..].iter().flat_map(|p| &p.lines).all(|l| l.debit >= Decimal::ZERO && l.credit >= Decimal::ZERO)
+            );
+            let pl = pl_of(&ps, &ch, day("2026-11-01"), day("2026-11-30"), basis);
+            assert_eq!(pl.operating_expenses, d("800"), "{basis:?}");
+        }
+    }
+
+    #[test]
+    fn depreciation_schedule_and_disposal() {
+        let mut a = Asset {
+            id: Uuid::now_v7(),
+            source: "manual",
+            name: "Laptop".into(),
+            acquired: day("2026-03-15"),
+            cost: d("10000"),
+            residual: d("1000"),
+            useful_life_months: 36,
+            paid_from: Some(acct::BANK.into()),
+            disposed: None,
+            proceeds: Decimal::ZERO,
+            notes: None,
+        };
+        let s = depreciation(&a);
+        assert_eq!(s.len(), 36);
+        assert_eq!(s[0], (day("2026-03-31"), d("250")));
+        assert_eq!(s.iter().map(|x| x.1).sum::<Decimal>(), d("9000"));
+        a.disposed = Some(day("2027-03-10"));
+        a.proceeds = d("7500");
+        let ps = asset_postings(&a, Basis::Accrual);
+        all_balanced(&ps);
+        assert_eq!(depreciation(&a).len(), 12, "Mar 2026 to Feb 2027");
+        let ch = chart0();
+        let pl = pl_of(&ps, &ch, day("2027-01-01"), day("2027-12-31"), Basis::Accrual);
+        assert_eq!(pl.account(acct::OTHER_INCOME), d("500")); // NBV 7,000 sold for 7,500
+        let bs = balance_sheet_of(&ps, &ch, day("2027-12-31"), day("2027-01-01"), Basis::Accrual);
+        assert!(bs.assets.iter().all(|l| l.code != acct::FIXED_ASSETS && l.code != acct::ACCUMULATED_DEPRECIATION));
+    }
+
+    #[test]
+    fn capitalised_expense_is_an_asset_not_a_cost() {
+        let e = expense("2026-06-01", "6000", "office", |x| {
+            x.capitalize = true;
+            x.useful_life_months = Some(24);
+        });
+        let mut ps = expense_postings(&e, Basis::Accrual);
+        let reg = assets(&[], std::slice::from_ref(&e));
+        ps.extend(reg.iter().flat_map(|a| asset_postings(a, Basis::Accrual)));
+        all_balanced(&ps);
+        let ch = chart0();
+        let pl = pl_of(&ps, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual);
+        assert_eq!(pl.account(acct::OFFICE), Decimal::ZERO);
+        assert_eq!(pl.account(acct::DEPRECIATION), d("1750")); // 7 months x 250
+        let tb = trial_balance(&ps, &ch, day("2026-12-31"), Basis::Accrual);
+        assert_eq!(tb.total_debit, tb.total_credit);
+    }
+
+    #[test]
+    fn cash_basis_expenses_capital_purchases_when_paid() {
+        let e = expense("2026-06-01", "6000", "office", |x| {
+            x.capitalize = true;
+            x.useful_life_months = Some(24);
+            x.paid_at = Some("2026-07-15".into());
+        });
+        let src = sources_of(vec![], vec![e]);
+        let ch = chart0();
+        let cash = derive(&src, Basis::Cash);
+        all_balanced(&cash);
+        let pl = pl_of(&cash, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Cash);
+        assert_eq!(pl.account(acct::OFFICE), d("6000"), "whole cost when paid");
+        assert_eq!(pl.account(acct::DEPRECIATION), Decimal::ZERO);
+        assert!(cash.iter().all(|p| p.date == day("2026-07-15")), "dated on payment");
+    }
+
+    #[test]
+    fn paid_later_goes_through_payables_and_cash_basis_follows_payment() {
+        let e = expense("2026-12-28", "1000", "utilities", |x| x.paid_at = Some("2027-01-05".into()));
+        let src = sources_of(vec![], vec![e]);
+        let ch = chart0();
+        let acc = derive(&src, Basis::Accrual);
+        all_balanced(&acc);
+        assert_eq!(
+            pl_of(&acc, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual).account(acct::UTILITIES),
+            d("1000")
+        );
+        let bs = balance_sheet_of(&acc, &ch, day("2026-12-31"), day("2026-01-01"), Basis::Accrual);
+        assert_eq!(bs.liabilities.iter().find(|l| l.code == acct::PAYABLES).unwrap().amount, d("1050"));
+        let cash = derive(&src, Basis::Cash);
+        assert_eq!(
+            pl_of(&cash, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Cash).account(acct::UTILITIES),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            pl_of(&cash, &ch, day("2027-01-01"), day("2027-12-31"), Basis::Cash).account(acct::UTILITIES),
+            d("1000")
+        );
+    }
+
+    #[test]
+    fn tax_summary_and_income_on_both_bases() {
+        let client = expense("2026-05-01", "1000", "entertainment", |x| x.recoverable_percent = Decimal::ZERO);
+        let staff = expense("2026-05-02", "400", "entertainment", |x| {
+            x.recoverable_percent = Decimal::ZERO;
+            x.deductibility = Some("staff_entertainment".into());
+        });
+        let car = expense("2026-05-03", "2000", "vehicles", |x| {
+            x.recoverable_percent = Decimal::ZERO;
+            x.private_percent = d("25");
+            x.connected_person = true;
+        });
+        // Invoiced in 2026, paid in 2027: accrual income 2026, cash income 2027.
+        let inv = invoice("invoice", "2026-11-01", "5000", None, &[("2027-01-10", "5250")]);
+        let src = sources_of(vec![inv], vec![client, staff, car]);
+        let ch = chart0();
+        let pl = profit_and_loss_of(&src, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual);
+        assert_eq!(
+            pl.tax.by_deductibility["client_entertainment"],
+            d("1050"),
+            "VAT on entertainment is blocked, so a cost"
+        );
+        assert_eq!(pl.tax.by_deductibility["staff_entertainment"], d("420"));
+        assert_eq!(pl.tax.private_use, d("525.00")); // 25% of 2,100 (vehicle VAT is blocked)
+        assert_eq!(pl.tax.connected_persons, d("2100"));
+        assert_eq!((pl.income_accrual_basis, pl.income_cash_basis), (d("5000"), Decimal::ZERO));
+    }
+
+    fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {
+        Sources { invoices, expenses, assets: vec![], journals: vec![], module: vec![] }
+    }
+
+    #[test]
+    fn year_start_follows_year_end_month() {
+        assert_eq!(year_start(day("2026-12-10"), 12), day("2026-01-01"));
+        assert_eq!(year_start(day("2026-03-10"), 3), day("2025-04-01"));
+        assert_eq!(year_start(day("2026-04-01"), 3), day("2026-04-01"));
+    }
+
+    #[test]
+    fn default_chart_has_unique_codes_and_maps_every_category() {
+        let mut codes: Vec<&str> = DEFAULT_ACCOUNTS.iter().map(|a| a.0).collect();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), DEFAULT_ACCOUNTS.len());
+        for c in crate::expenses::CATEGORIES {
+            assert!(codes.contains(&expense_account(c)), "{c}");
+        }
+        for (code, _, kind) in DEFAULT_ACCOUNTS {
+            assert_eq!(kind_by_code(code), *kind, "{code}");
+        }
+    }
+}

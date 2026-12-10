@@ -1,0 +1,288 @@
+//! Document inbox: photos of receipts, supplier invoices and PDFs are uploaded, optionally read by
+//! the AI assistant, reviewed, and converted into expenses (the file becomes the expense attachment).
+
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::crypto;
+use crate::error::{AppError, AppResult};
+use crate::expenses::{self, ExpenseData};
+use crate::validate::{Errors, Input};
+use crate::{AppState, rfc3339};
+
+/// Encrypted part of a document row.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct DocData {
+    pub filename: String,
+    pub uploaded_by: String,
+    pub parsed: Option<Value>,
+    pub error: Option<String>,
+    pub expense_id: Option<Uuid>,
+}
+
+struct Doc {
+    id: Uuid,
+    status: String,
+    mime: String,
+    size: i32,
+    data: DocData,
+    created_at: OffsetDateTime,
+}
+
+fn out(d: &Doc) -> Value {
+    json!({
+        "id": d.id, "status": d.status, "filename": d.data.filename, "mime": d.mime, "size": d.size,
+        "uploaded_by": d.data.uploaded_by, "created_at": rfc3339(d.created_at),
+        "parsed": d.data.parsed, "error": d.data.error, "expense_id": d.data.expense_id,
+    })
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/documents", get(list).post(upload))
+        .route("/api/companies/{cid}/documents/{id}", get(read).delete(remove))
+        .route("/api/companies/{cid}/documents/{id}/file", get(file))
+        .route("/api/companies/{cid}/documents/{id}/parse", post(parse))
+        .route("/api/companies/{cid}/documents/{id}/parsed", axum::routing::put(store_parsed))
+        .route("/api/companies/{cid}/documents/{id}/convert", post(convert))
+}
+
+fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Doc> {
+    let id: Uuid = r.get("id");
+    Ok(Doc {
+        id,
+        status: r.get("status"),
+        mime: r.get("mime"),
+        size: r.get("size"),
+        data: open_doc(&ctx.dek, "documents", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: r.get("created_at"),
+    })
+}
+
+async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Doc> {
+    let r = sqlx::query(
+        "SELECT id, status, mime, size, data, created_at FROM documents WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
+async fn load_file(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<u8>> {
+    let enc: Vec<u8> =
+        sqlx::query_scalar("SELECT file_enc FROM documents WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    Ok(crypto::decrypt(&ctx.dek, format!("documents-file:{id}").as_bytes(), &enc)?.to_vec())
+}
+
+async fn save(st: &AppState, ctx: &CompanyCtx, d: &Doc) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE documents SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(d.id)
+        .bind(ctx.id)
+        .bind(&d.status)
+        .bind(seal_doc(&ctx.dek, "documents", d.id, &d.data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, status, mime, size, data, created_at FROM documents WHERE company_id = $1 AND deleted_at IS NULL \
+         ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode(&ctx, r).map(|d| out(&d))).collect::<AppResult<Vec<_>>>().map(Json)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UploadIn {
+    filename: String,
+    file: Option<String>,
+}
+
+async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<UploadIn>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    st.guard.hit(&format!("doc-upload:{}", ctx.auth.user_id), 300, 3600)?;
+    // Keep only the base name: clients may send a path.
+    let filename: String = req.filename.rsplit(['/', '\\']).next().unwrap_or_default().chars().take(200).collect();
+    let mut e = Errors::default();
+    e.text("filename", &filename, 1, 200);
+    e.finish()?;
+    let (bytes, mime) = expenses::parse_file(req.file.as_deref().ok_or_else(|| AppError::field("file", "required"))?)?;
+    let id = Uuid::now_v7();
+    let doc = Doc {
+        id,
+        status: "new".into(),
+        mime: mime.into(),
+        size: bytes.len() as i32,
+        data: DocData { filename, uploaded_by: ctx.auth.name.clone(), ..Default::default() },
+        created_at: OffsetDateTime::now_utc(),
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO documents (id, company_id, status, mime, size, file_enc, data) VALUES ($1, $2, 'new', $3, $4, $5, $6)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(mime)
+        .bind(doc.size)
+        .bind(crypto::encrypt(&ctx.dek, format!("documents-file:{id}").as_bytes(), &bytes))
+        .bind(seal_doc(&ctx.dek, "documents", id, &doc.data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "document.uploaded", json!({ "document_id": id, "mime": mime })).await;
+    Ok((StatusCode::CREATED, Json(out(&doc))).into_response())
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(out(&load(&st, &ctx, id).await?)))
+}
+
+async fn file(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
+    let doc = load(&st, &ctx, id).await?;
+    let bytes = load_file(&st, &ctx, id).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, doc.mime),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, "inline".into()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// Runs the AI reader. AI failures are recorded on the document (status `failed`) instead of being lost.
+async fn parse(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut doc = load(&st, &ctx, id).await?;
+    if doc.status == "converted" {
+        return Err(AppError::conflict("conflict", "Already saved as an expense"));
+    }
+    let bytes = load_file(&st, &ctx, id).await?;
+    match expenses::suggest(&st, &ctx, bytes, &doc.mime).await {
+        Ok(mut result) => {
+            result["at"] = json!(rfc3339(OffsetDateTime::now_utc()));
+            doc.data.parsed = Some(result);
+            doc.data.error = None;
+            doc.status = "parsed".into();
+        }
+        Err(AppError::Api { code: "ai_error", message, .. }) => {
+            doc.data.error = Some(message);
+            doc.status = "failed".into();
+        }
+        Err(AppError::Validation(fields)) if fields.iter().any(|(_, c)| *c == "unsupported_for_provider") => {
+            doc.data.error = Some("This AI provider cannot read PDFs; upload a photo or use Claude or Gemini".into());
+            doc.status = "failed".into();
+        }
+        Err(e) => return Err(e),
+    }
+    save(&st, &ctx, &doc).await?;
+    Ok(Json(out(&doc)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ParsedIn {
+    raw: Value,
+    engine: String,
+}
+
+/// Stores a result read on the user's device (OCR / Chrome built-in model). Re-validated here like AI output.
+async fn store_parsed(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ParsedIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    if !["ocr", "gemini-nano"].contains(&req.engine.as_str()) {
+        return Err(AppError::field("engine", "invalid"));
+    }
+    let mut doc = load(&st, &ctx, id).await?;
+    if doc.status == "converted" {
+        return Err(AppError::conflict("conflict", "Already saved as an expense"));
+    }
+    let mut result = expenses::sanitize(&req.raw);
+    result["at"] = json!(rfc3339(OffsetDateTime::now_utc()));
+    result["engine"] = json!(req.engine);
+    doc.data.parsed = Some(result);
+    doc.data.error = None;
+    doc.status = "parsed".into();
+    save(&st, &ctx, &doc).await?;
+    ctx.audit(&st.db, "document.read_on_device", json!({ "document_id": id, "engine": req.engine })).await;
+    Ok(Json(out(&doc)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ConvertIn {
+    expense: ExpenseData,
+}
+
+async fn convert(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ConvertIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut doc = load(&st, &ctx, id).await?;
+    if doc.status == "converted" {
+        return Err(AppError::conflict("conflict", "Already saved as an expense"));
+    }
+    let mut data = req.expense;
+    data.normalize();
+    let date = data.validate().map_err(|e| match e {
+        AppError::Validation(fields) => {
+            AppError::Validation(fields.into_iter().map(|(f, c)| (format!("expense.{f}"), c)).collect())
+        }
+        other => other,
+    })?;
+    let bytes = load_file(&st, &ctx, id).await?;
+    let expense = expenses::insert(&st, &ctx, data, date, Some((&bytes, &doc.mime))).await?;
+    doc.data.expense_id = Some(expense.id);
+    doc.status = "converted".into();
+    save(&st, &ctx, &doc).await?;
+    ctx.audit(&st.db, "document.converted", json!({ "document_id": id, "expense_id": expense.id })).await;
+    Ok(Json(json!({ "document": out(&doc), "expense": expenses::to_json(&expense) })))
+}
+
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    crate::trash::move_to_trash(&st, &ctx, "document", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
