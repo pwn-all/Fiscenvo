@@ -7,7 +7,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{Browser, test_config};
+use common::{Browser, emailed_code, fake_smtp, test_config, verify_email};
 use fiscenvo::crypto;
 use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
@@ -38,7 +38,10 @@ async fn full_business_and_security_flow() {
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let cfg = test_config(url);
+    let mut cfg = test_config(url);
+    // Email is on: account recovery needs a code sent to the owner's address.
+    let (smtp, inbox) = fake_smtp().await;
+    cfg.smtp_url = Some(smtp);
     let app = app(AppState::new(db.clone(), cfg));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let owner_email = format!("ceo-{run}@falcon.ae");
@@ -48,6 +51,7 @@ async fn full_business_and_security_flow() {
     // --- Registration and session basics ------------------------------------------------------
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha CEO", &owner_email, password).await;
+    verify_email(&mut ceo, &inbox, &owner_email).await;
     assert_eq!(ceo.ok("GET", "/api/me", None).await["companies"], json!([]));
 
     // A request without device headers (e.g. typed in the address bar) is refused but keeps the session.
@@ -225,6 +229,7 @@ async fn full_business_and_security_flow() {
     assert_eq!(preview["company_name"], "Falcon");
 
     acct.register("Omar Accountant", &acct_email, password).await;
+    verify_email(&mut acct, &inbox, &acct_email).await;
     acct.ok("POST", "/api/invitations/accept", Some(json!({ "token": token }))).await;
     assert_eq!(acct.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), 2);
     let (status, _) =
@@ -246,15 +251,16 @@ async fn full_business_and_security_flow() {
     let (status, err) = thief.call("GET", "/api/me", None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("session_binding_mismatch")));
     assert_eq!(ceo.call("GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED, "hijacked session is burned");
-    assert_eq!(ceo.login(&owner_email, password, None).await.0, StatusCode::OK);
+    assert_eq!(ceo.login_mfa(&owner_email, password).await.0, StatusCode::OK);
 
     // A cookie + fingerprint copied without the non-extractable device key cannot sign requests.
     let mut copycat = Browser::new(&app);
     copycat.cookie = ceo.cookie.clone();
     copycat.fingerprint = ceo.fingerprint.clone();
+    copycat.ip = ceo.ip.clone();
     let (status, err) = copycat.call("GET", "/api/me", None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("bad_signature")));
-    assert_eq!(ceo.login(&owner_email, password, None).await.0, StatusCode::OK);
+    assert_eq!(ceo.login_mfa(&owner_email, password).await.0, StatusCode::OK);
 
     // Replaying an exact signed request is refused.
     let req = ceo.request("GET", "/api/me", "", true);
@@ -263,6 +269,7 @@ async fn full_business_and_security_flow() {
         .uri("/api/me")
         .header("cookie", req.headers()["cookie"].clone())
         .header("user-agent", "test-browser/1.0")
+        .header("x-forwarded-for", req.headers()["x-forwarded-for"].clone())
         .header("x-einv-ts", req.headers()["x-einv-ts"].clone())
         .header("x-einv-fp", req.headers()["x-einv-fp"].clone())
         .header("x-einv-sig", req.headers()["x-einv-sig"].clone())
@@ -285,11 +292,17 @@ async fn full_business_and_security_flow() {
     body["email"] = json!(owner_email);
     body["recovery_key"] = json!(recovery_key);
     body["new_password"] = json!("a brand new passphrase");
+    // The recovery key alone is one factor: the server emails a code for the second.
+    let (status, res) = recovered.send(recovered.request("POST", "/api/auth/recover", &body.to_string(), false)).await;
+    assert_eq!((status, res["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("email_code_required")));
+    body["email_code"] = json!(emailed_code(&inbox, &owner_email).await);
     let (status, res) = recovered.send(recovered.request("POST", "/api/auth/recover", &body.to_string(), false)).await;
     assert_eq!(status, StatusCode::OK, "{res}");
-    assert_eq!(recovered.ok("GET", &format!("{base}/invoices/{inv}"), None).await["number"], "INV-00001");
     assert_eq!(ceo.call("GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED, "recovery ends all sessions");
     assert_eq!(Browser::new(&app).login(&owner_email, password, None).await.0, StatusCode::UNAUTHORIZED);
+    // The old factors were bound to the old keys: the recovered session must enrol a new one first.
+    let (status, err) = recovered.call("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("mfa_setup_required")));
 
     // --- TOTP: enabling burns the code's time step, so the same code cannot be replayed at login ---
     let setup = recovered.ok("POST", "/api/auth/totp/setup", None).await;
@@ -302,6 +315,7 @@ async fn full_business_and_security_flow() {
             Some(json!({ "secret": setup["secret"], "code": code, "password": "a brand new passphrase" })),
         )
         .await;
+    assert_eq!(recovered.ok("GET", &format!("{base}/invoices/{inv}"), None).await["number"], "INV-00001");
     let mut device = Browser::new(&app);
     let (status, err) = device.login(&owner_email, "a brand new passphrase", None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("totp_required")));

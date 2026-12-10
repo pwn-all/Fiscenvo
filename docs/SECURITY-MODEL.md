@@ -33,7 +33,7 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
 | Symmetric encryption | XChaCha20-Poly1305 with random 192-bit nonces | `chacha20poly1305` |
 | Public-key sealing | X25519 ECDH → HKDF-SHA256 → XChaCha20-Poly1305 (ephemeral sender key, contributory check) | `x25519-dalek` |
 | Request signatures | ECDSA P-256 / SHA-256 (WebCrypto, non-extractable key) | `p256` |
-| Two-factor | TOTP (RFC 6238, SHA-1, 6 digits, ±1 step, each step usable once) | `totp-rs` |
+| Two-factor (mandatory) | TOTP (RFC 6238, SHA-1, 6 digits, ±1 step, each step usable once) or a passkey with user verification | `totp-rs`, own WebAuthn checks |
 
 Every ciphertext carries **associated data** that binds it to its place, for example `invoices:<id>` or
 `dek:<company>:<user>:<key version>`. A ciphertext copied into another row or another member's slot
@@ -52,7 +52,7 @@ flowchart TD
     K -->|encrypts| T[TOTP secret]
     D[Company key DEK<br/><i>random, per company, versioned</i>] -->|sealed to| U
     D -->|sealed to| R[Recovery key pair<br/><i>seed shown once to the owner</i>]
-    D -->|encrypts| X[Company profile, logo, ASP credentials,<br/>customers, invoices, payments]
+    D -->|encrypts| X[Company profile, logo, ASP and SMTP credentials,<br/>customers, invoices, payments]
     S[Session key<br/><i>lives only in the cookie</i>] -->|encrypts| U2[Copy of user secret key<br/>in the session row]
 ```
 
@@ -67,7 +67,7 @@ flowchart TD
 | **A member is revoked** | Their sealed DEK is deleted **and the company key is rotated in the same transaction**: a new DEK re-encrypts every record, is sealed to the remaining members and the recovery key, and pending invitations are dropped. A copy of the old DEK, for example from an old backup, no longer matches current data. |
 | **Key rotation races** | Writers lock the company row `FOR KEY SHARE` and verify the key version; rotation locks it `FOR UPDATE`. A request that unwrapped the old key gets `409 key_rotated` and retries. |
 | **Password change** | The user secret and TOTP secret are re-encrypted under the new KEK; other sessions are revoked. |
-| **Forgotten password** | The owner uses the company recovery key: a new password and key pair are created, and the recovered companies are re-sealed. Every other membership of that user is marked *waiting for re-grant* until an owner or admin of that company re-grants it. |
+| **Forgotten password** | The owner uses the company recovery key **and a code emailed to the account**: a new password and key pair are created, and the recovered companies are re-sealed. Every other membership of that user is marked *waiting for re-grant* until an owner or admin of that company re-grants it. The old TOTP and passkeys are removed, so the new session must enrol a new factor first. |
 
 ## Session protection (cookie theft)
 
@@ -93,10 +93,47 @@ address-bar visit to an API URL) is refused without revoking. Users can list and
 CSRF is impossible by construction: the cookie is `SameSite=Strict`, and every API call needs custom
 signed headers that a cross-site page cannot set.
 
+## Multi-factor authentication
+
+A second factor is mandatory for every account: TOTP or a passkey. No single-factor path reaches company
+data or keys.
+
+- **Factors.** A TOTP code (each 30-second step accepted once) after the password, or a passkey with
+  user verification, which is possession plus biometrics/PIN on its own. A passkey-only account cannot
+  sign in with the password alone (`passkey_required`).
+- **Restricted sessions.** `sessions.mfa` records whether the session proved or enrolled a factor. Until
+  it does, the middleware answers only `/api/me` (without company names), logout, the TOTP and passkey
+  enrolment endpoints and the verification-email resend; everything else is `403 mfa_setup_required`.
+  API tokens and OAuth grants can therefore only be created from full sessions; token-authenticated
+  requests count as full because their token came from one. Sessions that existed before this control
+  start restricted.
+- **First factor only.** A restricted session can enrol a factor only while the account has none
+  (`mfa_reauth_required` otherwise), so a stolen password cannot add an attacker's authenticator next
+  to the owner's.
+- **Enrolment.** A new account enrols before it can create or join a company, so there is no data
+  behind the password alone yet. An account that already holds company keys but has no factor (created
+  before MFA was mandatory) must also enter a 6-digit code emailed to its address before the restricted
+  session opens.
+- **Recovery** needs the recovery key **and** a code emailed to the account. The code is sent only
+  after the recovery key checks out. TOTP cannot serve as the second proof here: its secret is
+  encrypted under the forgotten password.
+- **Password reset by email** opens a restricted session and keeps every company key paused until an
+  owner or admin re-grants it after checking the person out of band.
+- **Email codes** are random 6-digit numbers, stored as a SHA-256 hash bound to the user and purpose,
+  valid for 10 minutes and 5 attempts; at most 5 are sent per account per hour. Without SMTP, the
+  steps that need one return `email_code_unavailable`: an administrator must configure email; there is
+  no single-factor fallback.
+- **Removing factors.** The last factor cannot be removed (`422 last_factor`): disabling TOTP needs a
+  passkey, removing the last passkey needs TOTP. Both lock the user row, so two parallel removals cannot
+  both pass the check.
+- **Audit.** `user.login` (with `method` and `mfa`), `user.totp_enabled`, `user.totp_disabled`,
+  `user.passkey_added`, `user.passkey_removed`, `user.email_code_sent`, `user.email_code_failed`,
+  `user.recovered`, `user.recover_failed`.
+
 ## Other controls
 
-- **Brute force:** per-IP and per-account rate limits on login, registration, recovery, TOTP and
-  password confirmation. Argon2id runs on a bounded blocking pool. Unknown emails still cost one KDF
+- **Brute force:** per-IP and per-account rate limits on login, registration, recovery, TOTP, emailed
+  codes and password confirmation. Argon2id runs on a bounded blocking pool. Unknown emails still cost one KDF
   run, so timing does not reveal which accounts exist.
 - **Re-authentication** (password) for TOTP changes and for issuing a new recovery key.
 - **Input validation at the trust boundary:** every write is validated server-side, including TRN, TIN,
@@ -116,21 +153,93 @@ signed headers that a cross-site page cannot set.
   invitations, joins, revocations, re-grants, key rotations, recovery, issued documents, payments and
   e-invoice submissions. Each entry records the actor, IP and time; owners and admins can read it.
 
+## Encryption in transit
+
+With `COOKIE_SECURE=true` (production, the default) the server refuses to start on a plaintext link,
+and lists every problem it found:
+
+| Link | Rule |
+| --- | --- |
+| Browser → server | `PUBLIC_URL` must be `https`, except `localhost`. TLS ends at your reverse proxy; HSTS (2 years, subdomains) and `Secure` cookies keep browsers on https. |
+| Server → PostgreSQL | `DATABASE_URL` must use `sslmode=require`, `verify-ca` or `verify-full`, except a unix socket or a loopback address. Use `verify-full` with `sslrootcert=` when the database is on another machine you do not fully control. |
+| Server → AI, speech, Stripe | `AI_*_URL` and `STRIPE_API_URL` must be `https`, except loopback (a local gateway or test fake). |
+| Server → ASP, filing bridge | `https` only, public addresses only (`ALLOW_INSECURE_ASP` is for development). |
+| Server → SMTP | See the email settings: TLS is required. |
+
+Every outgoing HTTP call goes through one function (`AppState::outbound`), which refuses plain `http`
+to anything but this machine; the clients require TLS 1.2 or later. The Docker Compose setup runs
+PostgreSQL with TLS (a self-signed certificate made on first start, TLS 1.2 minimum, `hostssl` only for
+network clients) and connects the app with `sslmode=require`. At start-up the server logs one line
+with its security posture: the transport checks, the database link and the data residency mode.
+
+## Data residency
+
+Self-hosting decides where the data is stored: run the server, PostgreSQL and the backups in a UAE
+region (for example AWS me-central-1, Azure UAE North, or a UAE data centre) and the stored data stays in
+the UAE. Encrypt the database volume and the backups at rest as well (LUKS, or the cloud provider's
+KMS-backed disk encryption): business data is already encrypted with company keys, but users' emails and
+names, document numbers, statuses and dates are plaintext metadata. IP addresses are kept in plaintext on
+purpose, for the security logs.
+
+What can make data leave the country is processing by outside services. With `DATA_RESIDENCY=ae` the
+server sends company data only to the hosts listed in `RESIDENCY_ALLOWED_HOSTS` (exact host names, for
+example an in-country AI gateway, your ASP and your SMTP server):
+
+- every outgoing call (AI, speech, Stripe, GLEIF, ASP, filing bridge, email) is checked against the list
+  in one place (`Config::residency_check`); a call to any other host fails with `403 residency_blocked`
+  before a connection is opened;
+- settings refuse such providers when saved (`422`, field error `residency_blocked`), and the web app
+  disables them with an explanation and shows a "Data stays in the UAE" badge;
+- the browser's own speech recognition and network voices are switched off, because browsers send the
+  audio or text to their vendor's cloud. On-device voices still work;
+- `GET /api/health` reports the mode and which built-in services are allowed.
+
+Connections that AI assistants open to the MCP server are inbound and are not covered by this list:
+whoever connects an assistant decides where that data goes.
+
 ## Email, AI and data export
 
-- **Email** (optional, SMTP) carries only dates, roles and links, never business data. Invitation and
-  password-reset tokens sit in the link's URL fragment. Reset links expire after 1 hour and work once.
+- **Email** (optional, SMTP). System mail goes through the instance server (`SMTP_URL`) and carries only
+  dates, roles and links, never business data: registration, verification, password reset,
+  invitations, security notices and the tax deadline reminders sent with nobody logged in. Invitation
+  and password-reset tokens sit in the link's URL fragment. Reset links expire after 1 hour and work
+  once. In production (`COOKIE_SECURE=true`) the server refuses to start with a plaintext `SMTP_URL`
+  to a network host: it must be `smtps://` or `smtp://…?tls=required` (a loopback relay is exempt).
+- **Company mail server.** Owners and admins can set the company's own SMTP server (Settings → Email
+  server). Everything sent on behalf of the company while its key is available then goes through it:
+  documents to customers, payment reminders, purchase orders, review requests and team notifications.
+  - The settings are sealed with the company key (`companies.smtp_enc`, AAD bound to the company id)
+    and re-encrypted on key rotation. They are not part of backups or exports.
+  - The password is write-only: the API only says whether one is stored, and it is never logged or
+    audited. API tokens cannot read or change the settings (session only), and accountants and viewers
+    get 403.
+  - TLS is mandatory, either STARTTLS required or implicit TLS, with certificate verification against
+    the configured host name and TLS 1.2 or later. There is no plaintext option. `ALLOW_INSECURE_SMTP`
+    allows plaintext to loopback only, for development and tests.
+  - The host is resolved and must be a public address (unless `ALLOW_PRIVATE_SMTP` for on-premises
+    servers). This is checked on save and again before every connection, which dials the checked
+    address, so DNS rebinding cannot point it at internal services. Only ports 25, 465, 587 and 2525
+    are accepted.
+  - Errors come back as categories (`smtp_connect_failed`, `smtp_tls_failed`, `smtp_auth_failed`,
+    `smtp_rejected`), never as the server's own text. Test messages are rate-limited, and changes are
+    audited (`smtp.settings_updated`, `smtp.settings_removed`, `smtp.test_sent`) without secrets.
 - **Password reset by email cannot unlock company data.** The old private key is gone, so every
   membership of that user is paused until an owner or admin uses *Restore access*. Those owners and
   admins get an email telling them to verify the person out of band first: this human check is the
-  security boundary. TOTP is switched off by a reset.
+  security boundary. TOTP and passkeys are switched off by a reset, and the new session must enrol a
+  new second factor before anything else.
 - **Receipt reading runs on the user's device by default.** The open-source OCR engine Tesseract.js
   (WebAssembly in a Web Worker, models served from our own origin) reads the photo. Chrome's built-in
   model (Gemini Nano) structures the result when it is already installed, and a rule-based parser
   handles it otherwise. The photo is uploaded only when the user saves the expense, and the result is
   re-validated by the server. The CSP allows `'wasm-unsafe-eval'`, which permits WebAssembly
   compilation only, not JavaScript `eval`.
-- **AI assistant** (Claude, ChatGPT, Grok or Gemini) is off by default, per company. An admin must give explicit
+- **AI is switched on per company** by an owner or admin, who confirms they take responsibility for it
+  (stored with who and when, audited `ai.enabled`). It is off by default, there is no account-wide
+  switch, and while it is off no AI feature, AI connector or API token can reach the company
+  (`403 ai_disabled`, or 404 for a token). Switching it off revokes every token's grant for the company
+  and rotates the company key. Details in [INTEGRATIONS.md](INTEGRATIONS.md#ai-is-switched-on-per-company).
+- **AI assistant** (Claude, ChatGPT, Grok or Gemini) then needs a provider chosen by an admin with explicit
   consent, because decrypted content leaves the server:
   - a receipt image or PDF when reading an expense;
   - the figures plus an anonymised document list when reviewing a return (no counterparty names or
@@ -185,18 +294,23 @@ None of these gives the server a way to read company data on its own:
     company with that user's membership key and needs the Accountant role there.
   - Budgets ([BUDGETS.md](BUDGETS.md)) are company data under the company key, like journals.
 - **API tokens and OAuth** ([INTEGRATIONS.md](INTEGRATIONS.md)).
-  - A token is a "headless session": the user's secret key is encrypted under a key derived from the
-    token secret, and only a hash of the secret is stored.
-  - Tokens are bound to one company and a scope:
+  - A token is a "headless session" with an X25519 key pair of its own; its private key is encrypted
+    under a key derived from the token secret, and only a hash of the secret is stored.
+  - It never holds the member's key. The key of each company the member granted it (AI must be on
+    there) is sealed to its public key, so it cannot open any other company of the member: the
+    isolation is cryptographic, not only a permission check.
+  - Tokens are limited to their companies and a scope:
     - read: GET only;
     - write: no critical actions;
     - full: what the role allows.
-  - Account, team and key endpoints are never reachable with a token.
-  - Key rotation keeps tokens working, and removing a member kills them.
+  - Account, team, key and AI-switch endpoints are never reachable with a token.
+  - Key rotation re-seals the new key to granted tokens. Removing a member deletes their tokens' grants
+    for the company; switching AI off deletes every grant and rotates the key; a password reset or
+    recovery deletes the user's tokens.
   - OAuth access-token secrets are kept only under the one-time code until it is exchanged, and PKCE S256
     is required.
-  - OAuth access tokens last one hour. A refresh token renews them: it wraps the user's key under its own
-    secret (only a hash is stored), is bound to its client, works once and is replaced on every use.
+  - OAuth access tokens last one hour. A refresh token renews them: it wraps the grant's private key under
+    its own secret (only a hash is stored), is bound to its client, works once and is replaced on every use.
     Replaying a used refresh token revokes the whole grant (a same-client retry within 60 seconds is
     only refused). Grants end after a year at most.
   - Tokens are only issued for this server (RFC 8707 `resource` is checked on authorization and token
@@ -216,7 +330,8 @@ None of these gives the server a way to read company data on its own:
     private key is encrypted with the company key, so the server cannot read deliveries until a member
     opens the inbox.
 - **Voice** ([VOICE.md](VOICE.md)).
-  - Audio is relayed to the company's provider under the same AI consent and is never stored.
+  - Audio is relayed to the company's provider under the same AI consent, only while AI is switched on
+    for the company, and is never stored.
   - Browser speech recognition, used when no key is set, may send audio to the browser vendor. It can be
     switched off per device.
   - The microphone permission is limited to the app's own origin.
@@ -229,14 +344,18 @@ None of these gives the server a way to read company data on its own:
 
 - Run behind a TLS-terminating reverse proxy and set `TRUST_PROXY=true` so the client IP is correct.
 - Keep `COOKIE_SECURE=true` in production. WebCrypto requires a secure context: HTTPS, or `localhost`.
+  It also turns on the transport checks above.
+- Host the server, the database and the backups in the UAE, and encrypt their disks; set
+  `DATA_RESIDENCY=ae` when company data must not be processed abroad.
 - Back up PostgreSQL normally: backups are already encrypted at the data level. **Without a member's
   password or the recovery key, nobody, including you as the operator, can restore a company's data.**
-- Rate limits and the replay cache are in-process. Run a single instance, or move them to a shared
-  store before scaling horizontally.
+- Rate limits, the request replay cache and background jobs are shared through PostgreSQL, so several
+  instances can run behind a load balancer. See [OPERATIONS.md](OPERATIONS.md) for high availability,
+  backups, monitoring and security alerts.
 
 ## Known limitations and roadmap
 
-- No email verification at registration yet.
-- Passkeys/WebAuthn (including PRF-based key unwrapping) are planned to replace passwords.
+- Metadata listed under [Non-goals](#non-goals-read-this-before-deploying) is plaintext in the
+  database; protect it with disk encryption of the database volume and backups.
 - Device Bound Session Credentials (DBSC) can replace the custom request signatures once broadly supported.
 - A self-hosted operator can modify the server. Choose an operator you trust, or host it yourself.

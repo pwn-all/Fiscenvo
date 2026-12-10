@@ -38,6 +38,10 @@ Merge notes: the "Security model" sections below belong in `docs/SECURITY-MODEL.
 - The resulting session is created exactly like a password sign-in (device key, fingerprint, IP
   binding, audit `user.login` with `method: passkey`). Because a passkey with user verification is
   possession + biometrics/PIN, TOTP is not asked.
+- A second factor is mandatory (docs/SECURITY-MODEL.md, "Multi-factor authentication"). An account
+  whose only factor is passkeys cannot sign in with the password alone (`401 passkey_required`), and
+  its last passkey cannot be removed unless TOTP is on (`422 last_factor`). Registering a passkey in a
+  restricted session (no factor yet) turns it into a full one.
 - Adding a passkey requires the password again; every add/remove is audited. Password reset by
   email and recovery-key restore create a new key pair, so they delete the user's passkeys (they
   wrap the old secret). A password change does not affect passkeys.
@@ -50,7 +54,7 @@ PRF works with: iCloud Keychain (Safari 18+, iOS/macOS 15+), Google Password Man
 Android, macOS, Windows, Linux), 1Password and other providers that implement PRF, and FIDO2
 security keys with `hmac-secret` (YubiKey 5 etc.) in Chromium browsers. Windows Hello's own
 authenticator and Firefox support depend on the version; when PRF is missing the user sees a clear
-message and keeps using the password. If an authenticator returns PRF only during assertions, the
+message and sets up an authenticator app instead. If an authenticator returns PRF only during assertions, the
 client asks once more right after creation.
 
 Not supported: RS256 (RSA) credentials, attestation verification, conditional UI (autofill), a

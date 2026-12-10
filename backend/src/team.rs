@@ -15,7 +15,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::auth::{self, Auth, ReqMeta};
-use crate::company::{CompanyCtx, CompanyProfile, Role, member_aad, open_doc, recovery_aad};
+use crate::company::{CompanyCtx, CompanyProfile, Role, member_aad, open_doc, recovery_aad, token_aad};
 use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
 use crate::validate::{Errors, Input, is_email};
@@ -227,7 +227,7 @@ async fn preview(
     meta: ReqMeta,
     Input(req): Input<TokenIn>,
 ) -> AppResult<Json<serde_json::Value>> {
-    st.guard.hit(&format!("invite:{}", meta.ip), 30, 900)?;
+    st.guard.hit(&format!("invite:{}", meta.ip), 30, 900).await?;
     let inv = open_invite(&st, &req.token).await?;
     let data: Vec<u8> =
         sqlx::query_scalar("SELECT data FROM companies WHERE id = $1").bind(inv.company_id).fetch_one(&st.db).await?;
@@ -243,7 +243,7 @@ async fn accept(
     auth: Auth,
     Input(req): Input<TokenIn>,
 ) -> AppResult<Json<serde_json::Value>> {
-    st.guard.hit(&format!("invite-accept:{}", auth.user_id), 20, 900)?;
+    st.guard.hit(&format!("invite-accept:{}", auth.user_id), 20, 900).await?;
     crate::passkeys::require_verified_email(&st, auth.user_id).await?;
     let inv = open_invite(&st, &req.token).await?;
     if inv.email != auth.email {
@@ -308,6 +308,16 @@ async fn revoke(
     if !can_manage(ctx.role, role) {
         return Err(AppError::forbidden()); // dropping `tx` rolls the delete back
     }
+    // Their tokens lose this company too (and disappear when it was the last one).
+    sqlx::query(
+        "DELETE FROM token_company_keys WHERE company_id = $1 \
+         AND token_id IN (SELECT id FROM api_tokens WHERE user_id = $2)",
+    )
+    .bind(ctx.id)
+    .bind(uid)
+    .execute(&mut *tx)
+    .await?;
+    crate::integrations::drop_orphans(&mut tx).await?;
     let version = rotate(&mut tx, &ctx).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "member.revoked", json!({ "user_id": uid, "role": role.as_str(), "key_version": version })).await;
@@ -346,10 +356,10 @@ fn reencrypt(old: &[u8; 32], new: &[u8; 32], aad: &str, data: &[u8]) -> AppResul
     Ok(crypto::encrypt(new, aad.as_bytes(), &crypto::decrypt(old, aad.as_bytes(), data)?))
 }
 
-/// Replaces the company key: re-encrypts every record, re-seals it to the remaining members and the
-/// recovery key, and drops pending invitations (they carry the old key).
+/// Replaces the company key: re-encrypts every record, re-seals it to the remaining members, their
+/// tokens and the recovery key, and drops pending invitations (they carry the old key).
 // shortcut: re-encrypts everything in one transaction; fine for SME volumes, batch it for very large tenants.
-async fn rotate(tx: &mut PgConnection, ctx: &CompanyCtx) -> AppResult<i32> {
+pub(crate) async fn rotate(tx: &mut PgConnection, ctx: &CompanyCtx) -> AppResult<i32> {
     let row = sqlx::query(
         "SELECT key_version, data, logo_enc, asp_enc, filing_enc, ai_enc, payments_enc, recovery_public_key FROM companies \
          WHERE id = $1 FOR UPDATE",
@@ -416,6 +426,24 @@ async fn rotate(tx: &mut PgConnection, ctx: &CompanyCtx) -> AppResult<i32> {
             .bind(cid)
             .bind(uid)
             .bind(crypto::seal(&pk, &member_aad(cid, uid, version), new.as_ref())?)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let tokens = sqlx::query(
+        "SELECT k.token_id, t.public_key FROM token_company_keys k JOIN api_tokens t ON t.id = k.token_id \
+         WHERE k.company_id = $1",
+    )
+    .bind(cid)
+    .fetch_all(&mut *tx)
+    .await?;
+    for t in tokens {
+        let tid: Uuid = t.get("token_id");
+        let pk: [u8; 32] =
+            t.get::<Vec<u8>, _>("public_key").try_into().map_err(|_| AppError::internal("bad token public key"))?;
+        sqlx::query("UPDATE token_company_keys SET sealed_dek = $3 WHERE token_id = $1 AND company_id = $2")
+            .bind(tid)
+            .bind(cid)
+            .bind(crypto::seal(&pk, &token_aad(cid, tid, version), new.as_ref())?)
             .execute(&mut *tx)
             .await?;
     }

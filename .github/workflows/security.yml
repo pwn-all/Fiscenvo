@@ -1,0 +1,60 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1" # weekly, so new advisories surface without a push
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Dependency audit (RustSec, npm)
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843).
+      # shortcut: anonymous fetch works for a public repo only; add a token if it becomes private.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Fails on vulnerabilities. "Unmaintained" warnings are reviewed in docs/OPERATIONS.md.
+      - run: cargo audit
+        working-directory: backend
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm audit --audit-level=high
+        working-directory: web
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, rust]
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}

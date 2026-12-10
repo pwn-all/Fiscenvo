@@ -4,7 +4,7 @@
 	import { del, forgetLogo, get, logoUrl, post, put } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { emptyProfile, normalizeProfile, profileErrors, validateStep } from '#lib/profile.ts';
-	import { app, errorText, fieldErrors, isAdmin, loadMe, toast, toastError } from '#lib/state.svelte.ts';
+	import { allowed, app, errorText, fieldErrors, isAdmin, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
 	import { applyLocale, i18n, intlLocale, t, tc, type Locale } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
@@ -24,10 +24,14 @@
 	import Integrations from '#lib/components/Integrations.svelte';
 	import CtProfileCard from '#lib/components/CtProfileCard.svelte';
 	import AutonomySetting from '#lib/components/AutonomySetting.svelte';
+	import AiSwitch from '#lib/components/AiSwitch.svelte';
 	import Pager from '#lib/components/Pager.svelte';
+	import SecurityEvents from '#lib/components/SecurityEvents.svelte';
 	import { paginate } from '#lib/paging.ts';
 
-	type Tab = 'company' | 'einvoicing' | 'payments' | 'tax' | 'ai' | 'integrations' | 'data' | 'security' | 'preferences';
+	import SmtpSettings from '#lib/components/SmtpSettings.svelte';
+
+	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'integrations' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
 	let tab = $state<Tab>((page.url.searchParams.get('tab') as Tab) || 'company');
 
@@ -365,6 +369,7 @@
 	const tabs = $derived<{ id: Tab; label: string }[]>([
 		{ id: 'company', label: t('set.tab_company') },
 		{ id: 'einvoicing', label: t('set.tab_einvoicing') },
+		...(isAdmin() ? [{ id: 'email' as const, label: t('smtp.tab') }] : []),
 		{ id: 'payments', label: t('set.tab_payments') },
 		{ id: 'tax', label: t('set.tab_tax') },
 		{ id: 'ai', label: t('set.tab_ai') },
@@ -385,6 +390,8 @@
 		{ value: 1, label: t('ts.monthly') }
 	]);
 	const peppolId = $derived(app.company?.profile.tin ? `0235:${app.company.profile.tin}` : null);
+	// MFA is mandatory: the authenticator app cannot go while it is the only second factor.
+	const totpIsLast = $derived(!!app.me?.user.totp_enabled && (app.me?.user.passkeys ?? 0) === 0);
 	const groupedSecret = $derived(totpSetup?.secret.replace(/(.{4})/g, '$1 ').trim() ?? '');
 </script>
 
@@ -392,7 +399,10 @@
 
 <div class="page">
 	<div class="page-head">
-		<h1>{t('set.title')}</h1>
+		<div class="row">
+			<h1>{t('set.title')}</h1>
+			{#if residency.mode === 'ae'}<span class="badge ok" title={t('res.note')}><Icon name="globe" size={14} />{t('res.badge')}</span>{/if}
+		</div>
 		<a class="btn ghost" href="/c/{cid}/trash"><Icon name="trash" size={18} />{t('nav.trash')}</a>
 	</div>
 
@@ -436,7 +446,7 @@
 					</fieldset>
 					{#if einv.provider === 'http'}
 						<div class="grid c2">
-							<Field id="einv-endpoint" label={t('einv.endpoint')} type="url" bind:value={endpoint} dir="ltr" placeholder="https://" error={einvErrs.endpoint_url} disabled={!isAdmin()} />
+							<Field id="einv-endpoint" label={t('einv.endpoint')} type="url" bind:value={endpoint} dir="ltr" placeholder="https://" hint={residency.mode === 'ae' ? t('res.endpoint_hint') : undefined} error={einvErrs.endpoint_url} disabled={!isAdmin()} />
 							<Field
 								id="einv-key"
 								label={t('einv.api_key')}
@@ -464,8 +474,11 @@
 					<fieldset class="stack tight" disabled={!isAdmin()}>
 						<legend class="label">{t('paym.provider')}</legend>
 						{#each ['none', 'stripe'] as const as p (p)}
-							<label class="check"><input type="radio" name="pay-provider" value={p} bind:group={paySet.provider} /><span>{tc('payprov', p)}</span></label>
+							{@const off = p !== 'none' && !allowed(p)}
+							<label class="check"><input type="radio" name="pay-provider" value={p} bind:group={paySet.provider} disabled={off} /><span>{tc('payprov', p)}{#if off}<span class="muted">{` · ${t('res.blocked')}`}</span>{/if}</span></label>
 						{/each}
+						{#if !allowed('stripe')}<p class="small muted">{t('res.note')}</p>{/if}
+						{#if payErrs.provider}<span class="err" role="alert">{tc('v', payErrs.provider)}</span>{/if}
 					</fieldset>
 					{#if paySet.provider === 'stripe'}
 						<div class="row">
@@ -532,7 +545,7 @@
 						</fieldset>
 						{#if fprov.provider === 'http'}
 							<div class="grid c2">
-								<Field id="fprov-endpoint" label={t('einv.endpoint')} type="url" bind:value={fprovEndpoint} dir="ltr" placeholder="https://" error={fprovErrs.endpoint_url} disabled={!isAdmin()} />
+								<Field id="fprov-endpoint" label={t('einv.endpoint')} type="url" bind:value={fprovEndpoint} dir="ltr" placeholder="https://" hint={residency.mode === 'ae' ? t('res.endpoint_hint') : undefined} error={fprovErrs.endpoint_url} disabled={!isAdmin()} />
 								<Field
 									id="fprov-key"
 									label={t('einv.api_key')}
@@ -552,17 +565,24 @@
 			</div>
 		{/if}
 	{:else if tab === 'ai'}
-		<section class="card stack">
-			<p class="muted">{t('ai.intro')}</p>
-			{#if !ai}
-				<div class="skeleton" style="height: 160px"></div>
-			{:else}
+		<div class="stack loose">
+		{#if !ai}
+			<section class="card stack"><div class="skeleton" style="height: 160px"></div></section>
+		{:else}
+			<AiSwitch {cid} value={ai} onchange={(v) => (ai = { ...ai!, ...v })} />
+		{/if}
+		{#if ai?.ai_enabled}
+			<section class="card stack">
+				<p class="muted">{t('ai.intro')}</p>
 				<form class="stack" onsubmit={saveAi} novalidate>
 					<fieldset class="stack tight" disabled={!isAdmin()}>
 						<legend class="label">{t('ai.provider')}</legend>
 						{#each AI_PROVIDERS as p (p)}
-							<label class="check"><input type="radio" name="ai-provider" value={p} checked={ai.provider === p} onchange={() => pickProvider(p)} /><span>{tc('aiprov', p)}</span></label>
+							{@const off = p !== 'none' && !allowed(p)}
+							<label class="check"><input type="radio" name="ai-provider" value={p} checked={ai.provider === p} onchange={() => pickProvider(p)} disabled={off} /><span>{tc('aiprov', p)}{#if off}<span class="muted">{` · ${t('res.blocked')}`}</span>{/if}</span></label>
 						{/each}
+						{#if residency.mode === 'ae'}<p class="small muted">{t('res.note')}</p>{/if}
+						{#if aiErrs.provider}<span class="err" role="alert">{tc('v', aiErrs.provider)}</span>{/if}
 					</fieldset>
 					{#if ai.provider !== 'none'}
 						<div class="grid c2">
@@ -600,9 +620,12 @@
 					{/if}
 					{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
 				</form>
-			{/if}
-		</section>
-		<AutonomySetting {cid} />
+			</section>
+			<AutonomySetting {cid} />
+		{/if}
+		</div>
+	{:else if tab === 'email'}
+		{#if isAdmin()}<SmtpSettings {cid} />{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
 	{:else if tab === 'integrations'}
 		<Integrations {cid} />
 	{:else if tab === 'security'}
@@ -639,12 +662,17 @@
 							<div class="secret">{groupedSecret}</div>
 							<a class="small" href={totpSetup.otpauth_url}>{t('sec.totp_link')}</a>
 						{/if}
+						{#if totpIsLast}<p class="small muted">{t('mfa.last_factor_hint')}</p>{/if}
 						<div class="grid c2">
 							<Field id="totp-code" label={t('auth.totp')} bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" maxlength={6} dir="ltr" />
 							<Field id="totp-pw" label={t('auth.password')} type="password" bind:value={totpPassword} autocomplete="current-password" />
 						</div>
 						<div class="row end">
-							<button class="btn {app.me?.user.totp_enabled ? 'danger' : 'primary'}" type="submit" disabled={totpCode.length < 6 || !totpPassword}>
+							<button
+								class="btn {app.me?.user.totp_enabled ? 'danger' : 'primary'}"
+								type="submit"
+								disabled={totpCode.length < 6 || !totpPassword || totpIsLast}
+							>
 								{app.me?.user.totp_enabled ? t('sec.totp_disable') : t('sec.totp_enable')}
 							</button>
 						</div>
@@ -677,6 +705,8 @@
 					<Pager total={sessions.length} bind:page={sessionsPage} bind:size={sessionsSize} storageKey={SESSIONS_SIZE_KEY} />
 				{/if}
 			</section>
+
+			<SecurityEvents />
 		</div>
 	{:else if tab === 'data'}
 		<ImportExport {cid} />

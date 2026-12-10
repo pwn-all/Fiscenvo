@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod ai;
+pub mod alerts;
 pub mod asp;
 pub mod auth;
 pub mod bank;
@@ -33,6 +34,7 @@ pub mod projects;
 pub mod purchasing;
 pub mod registry;
 pub mod sales;
+pub mod smtp;
 pub mod team;
 pub mod trash;
 pub mod validate;
@@ -57,8 +59,8 @@ use crate::error::AppError;
 pub struct AppState {
     pub db: PgPool,
     pub cfg: Arc<Config>,
-    /// Client for fixed, trusted hosts (GLEIF).
-    pub http: reqwest::Client,
+    /// Client for fixed, trusted hosts. Call it through `outbound`, which enforces https and residency.
+    http: reqwest::Client,
     /// Client for admin-configured ASP endpoints (public addresses only).
     pub asp_http: reqwest::Client,
     pub guard: Arc<auth::Guard>,
@@ -69,16 +71,31 @@ impl AppState {
     pub fn new(db: PgPool, cfg: Config) -> Self {
         let http = reqwest::Client::builder()
             .user_agent(concat!("Fiscenvo/", env!("CARGO_PKG_VERSION")))
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
+            // A redirect would skip the https and residency checks `outbound` made on the first URL.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("HTTP client");
         Self {
+            guard: Arc::new(auth::Guard::new(db.clone())),
             db,
-            mailer: mail::Mailer::from_config(cfg.smtp_url.as_deref(), &cfg.mail_from).map(Arc::new),
+            mailer: mail::Mailer::from_config(cfg.smtp_url.as_deref(), &cfg.mail_from, cfg.cookie_secure).map(Arc::new),
             asp_http: asp::client(cfg.allow_insecure_asp),
             cfg: Arc::new(cfg),
             http,
-            guard: Arc::new(auth::Guard::new()),
         }
+    }
+
+    /// Every call to an outside service (AI, speech, Stripe, GLEIF) starts here: https only (plain
+    /// http just for this machine) and, in data residency mode, only to approved in-country hosts.
+    pub fn outbound(&self, method: reqwest::Method, url: &str) -> Result<reqwest::RequestBuilder, AppError> {
+        let parsed = reqwest::Url::parse(url).map_err(|_| AppError::internal(format!("bad outbound URL {url}")))?;
+        let host = parsed.host_str().unwrap_or_default();
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && config::is_local(host)) {
+            return Err(AppError::internal(format!("refusing plaintext outbound call to {host}")));
+        }
+        self.cfg.residency_check(host)?;
+        Ok(self.http.request(method, parsed))
     }
 }
 
@@ -86,7 +103,9 @@ pub fn rfc3339(t: OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
 }
 
-/// Appends to the audit log. Failures are logged, never surfaced: auditing must not block work.
+/// Appends to the audit log and to the `security` log target (for a SIEM). Actions listed in
+/// `alerts::ALERTS` are flagged for a security email. Failures are logged, never surfaced: auditing
+/// must not block work.
 pub async fn audit(
     db: &PgPool,
     company: Option<Uuid>,
@@ -95,14 +114,25 @@ pub async fn audit(
     details: serde_json::Value,
     ip: &str,
 ) {
+    // Identifiers only: details can hold names or document numbers.
+    tracing::info!(
+        target: "security",
+        action,
+        user = user.map(|u| u.to_string()),
+        company = company.map(|c| c.to_string()),
+        ip,
+        outcome = alerts::outcome(action),
+    );
     let res = sqlx::query(
-        "INSERT INTO audit_log (company_id, user_id, action, details, ip) VALUES ($1, $2, $3, $4::jsonb, $5)",
+        "INSERT INTO audit_log (company_id, user_id, action, details, ip, alert_pending) \
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6)",
     )
     .bind(company)
     .bind(user)
     .bind(action)
     .bind(details.to_string())
     .bind(ip)
+    .bind(alerts::find(action).is_some())
     .execute(db)
     .await;
     if let Err(e) = res {
@@ -110,8 +140,63 @@ pub async fn audit(
     }
 }
 
+/// A lease on `key` for up to 10 minutes: `None` when another instance (or request) holds it. Keep the
+/// returned guard alive for the critical section. Unlike an advisory lock it holds no pool connection
+/// while the work runs (many companies automating at once could otherwise exhaust the pool). Released
+/// when dropped; expires on its own if the instance dies.
+pub async fn try_lock(db: &PgPool, key: &str) -> Result<Option<Lease>, AppError> {
+    let got: Option<String> = sqlx::query_scalar(
+        "INSERT INTO job_leases (key, until) VALUES ($1, now() + interval '10 minutes') \
+         ON CONFLICT (key) DO UPDATE SET until = EXCLUDED.until WHERE job_leases.until < now() RETURNING key",
+    )
+    .bind(key)
+    .fetch_optional(db)
+    .await?;
+    Ok(got.map(|key| Lease { db: db.clone(), key }))
+}
+
+pub struct Lease {
+    db: PgPool,
+    key: String,
+}
+
+impl Lease {
+    /// Releases the lease now; dropping it releases it in the background.
+    pub async fn release(mut self) {
+        let key = std::mem::take(&mut self.key);
+        let _ = sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(key).execute(&self.db).await;
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.key.is_empty() {
+            return; // already released
+        }
+        let (db, key) = (self.db.clone(), std::mem::take(&mut self.key));
+        tokio::spawn(async move {
+            let _ = sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(key).execute(&db).await;
+        });
+    }
+}
+
 async fn health(axum::extract::State(st): axum::extract::State<AppState>) -> Json<serde_json::Value> {
-    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "email": st.mailer.is_some() }))
+    let c = &st.cfg;
+    // Which outside services may receive company data, so the UI can switch the others off.
+    let residency = json!({
+        "mode": if c.residency_ae { "ae" } else { "off" },
+        "services": {
+            "anthropic": c.url_allowed(&c.ai_anthropic_url),
+            "openai": c.url_allowed(&c.ai_openai_url),
+            "xai": c.url_allowed(&c.ai_xai_url),
+            "google": c.url_allowed(&c.ai_google_url),
+            "stripe": c.url_allowed(&c.stripe_api_url),
+            "gleif": c.url_allowed(config::GLEIF_API),
+        },
+    });
+    Json(
+        json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "email": st.mailer.is_some(), "residency": residency }),
+    )
 }
 
 pub fn app(state: AppState) -> Router {
@@ -130,6 +215,7 @@ pub fn app(state: AppState) -> Router {
         .merge(payments::routes())
         .merge(agent::routes())
         .merge(registry::private_routes())
+        .merge(alerts::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_session));
     let headers = Arc::new(web::Headers::new(&state.cfg.web_dir, state.cfg.cookie_secure));
     Router::new()
@@ -147,32 +233,41 @@ pub fn app(state: AppState) -> Router {
 }
 
 /// Hourly: deletes expired sessions, stale invitations and reset tokens, and sends deadline reminders.
+/// With several instances one of them runs each round (a lease); the others skip it.
 pub async fn housekeeping(st: AppState) {
     loop {
-        let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < now()").execute(&st.db).await;
-        let _ =
-            sqlx::query("DELETE FROM invitations WHERE expires_at < now() - interval '30 days'").execute(&st.db).await;
-        let _ = sqlx::query("DELETE FROM password_resets WHERE expires_at < now()").execute(&st.db).await;
-        let _ = sqlx::query("DELETE FROM email_verifications WHERE expires_at < now()").execute(&st.db).await;
-        let _ = sqlx::query("DELETE FROM webauthn_challenges WHERE expires_at < now()").execute(&st.db).await;
-        let _ =
-            sqlx::query("DELETE FROM oauth_codes WHERE expires_at < now() - interval '1 day'").execute(&st.db).await;
-        let _ = sqlx::query("DELETE FROM oauth_refresh_tokens WHERE expires_at < now()").execute(&st.db).await;
-        match agent::purge(&st.db).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!("deleted {n} chat(s) older than 90 days"),
-            Err(e) => tracing::warn!("chat purge failed: {e:?}"),
-        }
-        match trash::purge(&st.db).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!("purged {n} item(s) older than 30 days from the trash"),
-            Err(e) => tracing::warn!("trash purge failed: {e:?}"),
-        }
-        match filings::send_reminders(&st).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!("sent {n} tax deadline reminder(s)"),
-            Err(e) => tracing::warn!("reminders failed: {e:?}"),
+        match try_lock(&st.db, "housekeeping").await {
+            Ok(Some(_lock)) => housekeeping_round(&st).await,
+            Ok(None) => tracing::debug!("housekeeping runs on another instance"),
+            Err(e) => tracing::warn!("housekeeping lock failed: {e:?}"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }
+}
+
+async fn housekeeping_round(st: &AppState) {
+    let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < now()").execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM invitations WHERE expires_at < now() - interval '30 days'").execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM password_resets WHERE expires_at < now()").execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM email_codes WHERE expires_at < now()").execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM email_verifications WHERE expires_at < now()").execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM webauthn_challenges WHERE expires_at < now()").execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM oauth_codes WHERE expires_at < now() - interval '1 day'").execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM oauth_refresh_tokens WHERE expires_at < now()").execute(&st.db).await;
+    match agent::purge(&st.db).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("deleted {n} chat(s) older than 90 days"),
+        Err(e) => tracing::warn!("chat purge failed: {e:?}"),
+    }
+    match trash::purge(&st.db).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("purged {n} item(s) older than 30 days from the trash"),
+        Err(e) => tracing::warn!("trash purge failed: {e:?}"),
+    }
+    match filings::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} tax deadline reminder(s)"),
+        Err(e) => tracing::warn!("reminders failed: {e:?}"),
+    }
+    st.guard.purge().await;
 }

@@ -202,6 +202,18 @@ async fn passkeys_unlock_keys_and_reject_forgeries() {
     let challenge = login_options(&mut eve).await;
     let (status, res) = passkey_login(&mut eve, authn.get(&challenge, ORIGIN, 0x05)).await;
     assert_eq!((status, res["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("passkey_unknown")));
+
+    // A passkey enrolled as the first factor turns a restricted session into a full one.
+    let other = format!("pk-new-{run}@falcon.ae");
+    let mut newcomer = Browser::new(&app);
+    newcomer.register_raw("Nour", &other, pw).await;
+    assert_eq!(newcomer.ok("GET", "/api/me", None).await["user"]["mfa"], false);
+    let options = newcomer.ok("POST", "/api/auth/passkeys/options", Some(json!({ "password": pw }))).await;
+    newcomer.ok("POST", "/api/auth/passkeys", Some(Authenticator::new().create(&options, true))).await;
+    assert_eq!(newcomer.ok("GET", "/api/me", None).await["user"]["mfa"], true);
+    // With a passkey and no TOTP, a password alone is refused.
+    let (status, err) = Browser::new(&app).login(&other, pw, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("passkey_required")));
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@
 	import { onNavigate } from '$app/navigation';
 	import { applyLocale, t } from '#lib/i18n/index.svelte.ts';
 	import { applyTheme } from '#lib/theme.svelte.ts';
-	import { app } from '#lib/state.svelte.ts';
+	import { app, loadResidency } from '#lib/state.svelte.ts';
 	import Toasts from '#lib/components/Toasts.svelte';
 	import ConfirmHost from '#lib/components/ConfirmHost.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -29,6 +29,7 @@
 
 	onMount(() => {
 		applyLocale();
+		loadResidency();
 		const update = () => (app.online = navigator.onLine);
 		addEventListener('online', update);
 		addEventListener('offline', update);

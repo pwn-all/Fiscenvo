@@ -3,8 +3,10 @@
 //!
 //! Used for two narrow tasks with JSON-schema-constrained output:
 //! reading a purchase invoice into an expense suggestion, and reviewing a tax return before approval.
-//! It is off by default, per company, and needs explicit consent because decrypted documents are sent to
-//! the provider. Every call is audited.
+//! It is off by default, per company: an owner or admin switches AI on for the company and accepts
+//! responsibility for it (`put_switch`), then picks a provider with explicit consent because decrypted
+//! documents are sent to it. While AI is off nothing reaches a model: `load` refuses every AI feature,
+//! and API tokens and AI connectors cannot open the company at all. Every call is audited.
 
 use std::time::Duration;
 
@@ -12,8 +14,10 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use base64::Engine;
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::Row;
 
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
@@ -130,6 +134,16 @@ pub fn default_stt_model(provider: &str) -> &'static str {
     }
 }
 
+/// Base URL of a provider's API, to check it against data residency.
+fn provider_url<'a>(cfg: &'a crate::config::Config, provider: &str) -> &'a str {
+    match provider {
+        "anthropic" => &cfg.ai_anthropic_url,
+        "openai" => &cfg.ai_openai_url,
+        "xai" => &cfg.ai_xai_url,
+        _ => &cfg.ai_google_url,
+    }
+}
+
 /// Default voice for spoken replies.
 pub fn default_voice(output: &str) -> &'static str {
     if output == "google" { "Kore" } else { "eve" }
@@ -185,10 +199,113 @@ impl AiSettings {
     }
 }
 
+/// Version of the responsibility statement an owner or admin accepts when switching AI on.
+pub const CONSENT_VERSION: i32 = 1;
+
+pub fn ai_disabled() -> AppError {
+    AppError::new(
+        StatusCode::FORBIDDEN,
+        "ai_disabled",
+        "AI is switched off for this company. An owner or admin can switch it on in Settings → AI.",
+    )
+}
+
+/// Settings for an AI feature: refused while AI is switched off for the company.
 pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<AiSettings> {
+    if !ctx.ai_enabled {
+        return Err(ai_disabled());
+    }
+    stored(st, ctx).await
+}
+
+async fn stored(st: &AppState, ctx: &CompanyCtx) -> AppResult<AiSettings> {
     let enc: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT ai_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
     enc.map(|d| open_doc(&ctx.dek, "companies-ai", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+}
+
+/// Whether AI is on, who switched it on and when.
+async fn switch_json(st: &AppState, company: uuid::Uuid) -> AppResult<Value> {
+    let r = sqlx::query(
+        "SELECT c.ai_enabled, c.ai_enabled_at, c.ai_consent_version, u.name FROM companies c \
+         LEFT JOIN users u ON u.id = c.ai_enabled_by WHERE c.id = $1",
+    )
+    .bind(company)
+    .fetch_one(&st.db)
+    .await?;
+    let on: bool = r.get("ai_enabled");
+    Ok(json!({
+        "ai_enabled": on,
+        "ai_enabled_by": if on { r.get::<Option<String>, _>("name") } else { None },
+        "ai_enabled_at": if on { r.get::<Option<time::OffsetDateTime>, _>("ai_enabled_at").map(rfc3339) } else { None },
+        "ai_consent_version": r.get::<Option<i32>, _>("ai_consent_version"),
+    }))
+}
+
+async fn with_switch(st: &AppState, ctx: &CompanyCtx, s: &AiSettings) -> AppResult<Json<Value>> {
+    let mut out = settings_out(s);
+    if let (Some(o), Value::Object(sw)) = (out.as_object_mut(), switch_json(st, ctx.id).await?) {
+        o.extend(sw);
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+pub struct SwitchIn {
+    /// Required: an empty or misspelled body must not switch AI off (which revokes grants and rotates).
+    enabled: bool,
+    /// The owner or admin accepts responsibility for AI in this company (required to switch it on).
+    #[serde(default)]
+    consent: bool,
+}
+
+/// Switches AI on or off for the company: an owner's or admin's decision (never a token's). Switching
+/// off revokes every token and AI connector grant for the company and rotates the company key, so a
+/// copy of a token secret plus an old database dump cannot read anything written afterwards.
+pub async fn put_switch(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<SwitchIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    if ctx.auth.token.is_some() {
+        return Err(AppError::forbidden());
+    }
+    if req.enabled {
+        if !req.consent {
+            return Err(AppError::field("consent", "required"));
+        }
+        sqlx::query(
+            "UPDATE companies SET ai_enabled = true, ai_enabled_by = $2, ai_enabled_at = now(), ai_consent_version = $3 \
+             WHERE id = $1",
+        )
+        .bind(ctx.id)
+        .bind(ctx.auth.user_id)
+        .bind(CONSENT_VERSION)
+        .execute(&st.db)
+        .await?;
+        ctx.audit(&st.db, "ai.enabled", json!({ "consent_version": CONSENT_VERSION })).await;
+    } else if ctx.ai_enabled {
+        let mut tx = st.db.begin().await?;
+        sqlx::query(
+            "UPDATE companies SET ai_enabled = false, ai_enabled_by = NULL, ai_enabled_at = NULL, \
+             ai_consent_version = NULL WHERE id = $1",
+        )
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+        let revoked: i64 = sqlx::query_scalar(
+            "WITH d AS (DELETE FROM token_company_keys WHERE company_id = $1 RETURNING 1) SELECT count(*) FROM d",
+        )
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        crate::integrations::drop_orphans(&mut tx).await?;
+        let version = crate::team::rotate(&mut tx, &ctx).await?;
+        tx.commit().await?;
+        ctx.audit(&st.db, "ai.disabled", json!({ "grants_revoked": revoked, "key_version": version })).await;
+    }
+    Ok(Json(switch_json(&st, ctx.id).await?))
 }
 
 fn settings_out(s: &AiSettings) -> Value {
@@ -209,7 +326,7 @@ fn settings_out(s: &AiSettings) -> Value {
 }
 
 pub async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
-    Ok(Json(settings_out(&load(&st, &ctx).await?)))
+    with_switch(&st, &ctx, &stored(&st, &ctx).await?).await
 }
 
 pub async fn put_settings(
@@ -218,11 +335,19 @@ pub async fn put_settings(
     Input(req): Input<AiSettings>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let mut current = load(&st, &ctx).await?;
+    let cloud_voice = req.voice.as_ref().is_some_and(|v| {
+        SPEECH_PROVIDERS.contains(&v.input.as_str()) || ["xai", "google"].contains(&v.output.as_str())
+    });
+    if (req.provider != "none" || cloud_voice) && !ctx.ai_enabled {
+        return Err(ai_disabled()); // a provider is chosen after someone took responsibility for AI
+    }
+    let mut current = stored(&st, &ctx).await?;
     let previous = current.clone();
     let mut e = Errors::default();
     if !PROVIDERS.contains(&req.provider.as_str()) {
         e.add("provider", "invalid");
+    } else if req.provider != "none" && !st.cfg.url_allowed(provider_url(&st.cfg, &req.provider)) {
+        e.add("provider", "residency_blocked");
     }
     if req.provider != "none" && !req.consent {
         e.add("consent", "required");
@@ -256,6 +381,18 @@ pub async fn put_settings(
         e.opt_text("voice.api_key", &v.api_key, 4096);
         if SPEECH_PROVIDERS.contains(&v.input.as_str()) && !req.consent {
             e.add("consent", "required");
+        }
+        // Browser speech recognition sends the audio to the browser vendor's cloud.
+        let input_blocked = match v.input.as_str() {
+            "browser" => st.cfg.residency_ae,
+            p if SPEECH_PROVIDERS.contains(&p) => !st.cfg.url_allowed(provider_url(&st.cfg, p)),
+            _ => false,
+        };
+        if input_blocked {
+            e.add("voice.input", "residency_blocked");
+        }
+        if ["xai", "google"].contains(&v.output.as_str()) && !st.cfg.url_allowed(provider_url(&st.cfg, &v.output)) {
+            e.add("voice.output", "residency_blocked");
         }
     }
     e.finish()?;
@@ -323,7 +460,7 @@ pub async fn put_settings(
         json!({ "provider": current.provider, "model": current.model(), "voice": current.voice_input() }),
     )
     .await;
-    Ok(Json(settings_out(&current)))
+    with_switch(&st, &ctx, &current).await
 }
 
 /// A piece of user content: text, or a base64 file the model should read.
@@ -355,8 +492,7 @@ pub async fn anthropic_post(st: &AppState, s: &AiSettings, mut body: Value, effo
     let model = s.model();
     body["model"] = json!(model);
     let mut req = st
-        .http
-        .post(format!("{}/v1/messages", st.cfg.ai_anthropic_url))
+        .outbound(Method::POST, &format!("{}/v1/messages", st.cfg.ai_anthropic_url))?
         .header("x-api-key", s.api_key.as_deref().unwrap_or_default())
         .header("anthropic-version", "2026-10-21")
         .timeout(Duration::from_secs(180));
@@ -384,8 +520,7 @@ pub async fn openai_post(st: &AppState, s: &AiSettings, mut body: Value) -> AppR
     let base = if s.provider == "openai" { &st.cfg.ai_openai_url } else { &st.cfg.ai_xai_url };
     body["model"] = json!(s.model());
     let res = st
-        .http
-        .post(format!("{base}/v1/chat/completions"))
+        .outbound(Method::POST, &format!("{base}/v1/chat/completions"))?
         .bearer_auth(s.api_key.as_deref().unwrap_or_default())
         .timeout(Duration::from_secs(180))
         .json(&body)
@@ -407,8 +542,7 @@ pub async fn openai_post(st: &AppState, s: &AiSettings, mut body: Value) -> AppR
 /// `POST /v1beta/models/{model}:generateContent` (Google Gemini).
 pub async fn google_post(st: &AppState, key: &str, model: &str, body: &Value) -> AppResult<Value> {
     let res = st
-        .http
-        .post(format!("{}/v1beta/models/{model}:generateContent", st.cfg.ai_google_url))
+        .outbound(Method::POST, &format!("{}/v1beta/models/{model}:generateContent", st.cfg.ai_google_url))?
         .header("x-goog-api-key", key)
         .timeout(Duration::from_secs(180))
         .json(body)
@@ -503,7 +637,7 @@ pub async fn json_call(
     if !s.enabled() {
         return Err(AppError::conflict("ai_not_configured", "Enable an AI provider in Settings → AI assistant"));
     }
-    st.guard.hit(&format!("ai:{}", ctx.id), 60, 3600)?;
+    st.guard.hit(&format!("ai:{}", ctx.id), 60, 3600).await?;
     let model = s.model();
     let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
 

@@ -101,6 +101,7 @@ async fn gemini_reads_documents_runs_tools_and_speaks() {
     let base = format!("/api/companies/{cid}");
 
     // Gemini with the economy default; auto voice uses it for speech.
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
     let ai = ceo
         .ok("PUT", &format!("{base}/ai"), Some(json!({ "provider": "google", "api_key": "g-key", "consent": true })))
         .await;

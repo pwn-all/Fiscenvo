@@ -1,15 +1,21 @@
 use std::net::SocketAddr;
 
-use fiscenvo::{AppState, app, config::Config, housekeeping};
+use fiscenvo::{AppState, alerts, app, config::Config, housekeeping};
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tower_http=info")))
-        .init();
+    let logs = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tower_http=info")));
+    // One JSON object per line for a SIEM or log shipper; security events use the `security` target.
+    if std::env::var("LOG_FORMAT").is_ok_and(|f| f == "json") {
+        logs.json().flatten_event(true).with_current_span(false).init();
+    } else {
+        logs.init();
+    }
     let cfg = Config::from_env();
+    tracing::info!("{}", cfg.posture());
     let db = PgPoolOptions::new()
         .max_connections(20)
         .connect(&cfg.database_url)
@@ -27,6 +33,7 @@ async fn main() {
         tracing::warn!("SMTP_URL not set: email (invitations, password reset, reminders) is disabled");
     }
     tokio::spawn(housekeeping(state.clone()));
+    tokio::spawn(alerts::worker(state.clone()));
     axum::serve(listener, app(state).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

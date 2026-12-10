@@ -75,6 +75,10 @@ async function request(method: string, path: string, body?: unknown, retried = f
 		const err = new ApiError(res.status, data.error ?? 'http_' + res.status, data.message ?? res.statusText, data.fields);
 		// A stale timestamp is rejected without revoking the session: retry once with the corrected clock.
 		if (err.error === 'bad_signature' && clockChanged && !retried) return request(method, path, body, true);
+		// A session without a second factor can only set one up.
+		if (res.status === 403 && err.error === 'mfa_setup_required' && location.pathname !== '/mfa') {
+			await goto('/mfa');
+		}
 		if (res.status === 401 && SESSION_ERRORS.has(err.error)) {
 			unauthorizedHook?.();
 			const here = location.pathname;

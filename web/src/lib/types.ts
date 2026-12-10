@@ -50,8 +50,17 @@ export const TX_FLAGS = [
 	'export'
 ] as const;
 
-export type User = { id: string; name: string; email: string; totp_enabled: boolean; email_verified?: boolean; passkeys?: number };
-export type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean };
+export type User = {
+	id: string;
+	name: string;
+	email: string;
+	totp_enabled: boolean;
+	email_verified?: boolean;
+	passkeys?: number;
+	/** This session proved a second factor; without it only the MFA setup page works. */
+	mfa?: boolean;
+};
+export type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean; ai_enabled: boolean };
 export type Me = { user: User; companies: CompanyRef[]; features?: { email: boolean } };
 export type Session = {
 	id: string;
@@ -474,7 +483,9 @@ export const AI_DEFAULT_MODELS: Record<Exclude<AiProvider, 'none'>, string> = {
 };
 export type AiTier = 'economy' | 'balanced' | 'best';
 export type AiModel = { id: string; tier: AiTier; input_per_mtok: number | null; output_per_mtok: number | null };
-export type AiSettings = {
+/** The company's AI switch: on only by an owner's or admin's decision. */
+export type AiSwitch = { ai_enabled: boolean; ai_enabled_by: string | null; ai_enabled_at: string | null; ai_consent_version: number | null };
+export type AiSettings = AiSwitch & {
 	provider: AiProvider;
 	model: string;
 	has_api_key: boolean;

@@ -13,6 +13,11 @@ import * as voice from './modules/voice';
 import * as reporting from './modules/reporting';
 import * as projects from './modules/projects';
 import * as purchasing from './modules/purchasing';
+import * as residency from './modules/residency';
+import * as smtp from './modules/smtp';
+import * as security from './modules/security';
+import * as mfa from './modules/mfa';
+import * as aiscope from './modules/aiscope';
 
 const en = {
 	...coreEn,
@@ -27,7 +32,12 @@ const en = {
 	...voice.en,
 	...reporting.en,
 	...projects.en,
-	...purchasing.en
+	...purchasing.en,
+	...residency.en,
+	...smtp.en,
+	...security.en,
+	...mfa.en,
+	...aiscope.en,
 };
 
 export type Locale = 'en' | 'ar';
@@ -46,7 +56,12 @@ const ar: Record<Key, string> = {
 	...voice.ar,
 	...reporting.ar,
 	...projects.ar,
-	...purchasing.ar
+	...purchasing.ar,
+	...residency.ar,
+	...smtp.ar,
+	...security.ar,
+	...mfa.ar,
+	...aiscope.ar,
 };
 
 const dicts: Record<Locale, Record<Key, string>> = { en, ar };

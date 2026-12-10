@@ -113,7 +113,7 @@ async fn transcribe(
 ) -> AppResult<Json<Value>> {
     let s = ai::load(&st, &ctx).await?;
     let (provider, key) = s.speech_provider().ok_or_else(not_configured)?;
-    st.guard.hit(&format!("voice:{}", ctx.auth.user_id), 120, 3600)?;
+    st.guard.hit(&format!("voice:{}", ctx.auth.user_id), 120, 3600).await?;
     let (audio, mime, ext) = parse_audio(&req.audio)?;
     let model = s.voice().model.unwrap_or_else(|| ai::default_stt_model(&provider).into());
     let text = if provider == "google" {
@@ -189,8 +189,7 @@ async fn cloud_transcribe(
     };
     let (content_type, body) = multipart(&fields, audio, mime, ext);
     let res = st
-        .http
-        .post(url)
+        .outbound(reqwest::Method::POST, &url)?
         .bearer_auth(key)
         .header(header::CONTENT_TYPE, content_type)
         .body(body)
@@ -222,7 +221,7 @@ async fn speak(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sp
     if req.text.chars().count() > MAX_SPEECH_CHARS {
         return Err(AppError::field("text", "too_long"));
     }
-    st.guard.hit(&format!("voice:{}", ctx.auth.user_id), 120, 3600)?;
+    st.guard.hit(&format!("voice:{}", ctx.auth.user_id), 120, 3600).await?;
     let voice = s.voice().voice.unwrap_or_else(|| ai::default_voice(&provider).into());
     let b64 = base64::engine::general_purpose::STANDARD;
     let (mime, audio) = if provider == "google" {
@@ -295,8 +294,7 @@ async fn xai_speech(
     let body = json!({ "text": text, "voice_id": voice, "language": lang,
                        "output_format": { "codec": "mp3", "bit_rate": 64000 } });
     let res = st
-        .http
-        .post(format!("{}/v1/tts", st.cfg.ai_xai_url))
+        .outbound(reqwest::Method::POST, &format!("{}/v1/tts", st.cfg.ai_xai_url))?
         .bearer_auth(key)
         .json(&body)
         .timeout(Duration::from_secs(90))

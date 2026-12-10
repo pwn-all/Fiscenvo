@@ -3,6 +3,7 @@
 	import { get } from '#lib/api.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { isLei, isTrn } from '#lib/validators.ts';
+	import { allowed } from '#lib/state.svelte.ts';
 	import type { CompanyProfile } from '#lib/types.ts';
 	import Field from './Field.svelte';
 
@@ -67,12 +68,16 @@
 				<div class="grow">
 					<Field id="co-lei" label={t('f.lei')} bind:value={profile.lei} optional maxlength={20} dir="ltr" hint={t('h.lei')} error={errors.lei} oninput={() => (gleif = null)} />
 				</div>
-				<button type="button" class="btn" onclick={verifyLei} disabled={!isLei((profile.lei ?? '').toUpperCase()) || gleifState === 'busy'}>
-					{gleifState === 'busy' ? t('lei.verifying') : t('lei.verify')}
-				</button>
+				{#if allowed('gleif')}
+					<button type="button" class="btn" onclick={verifyLei} disabled={!isLei((profile.lei ?? '').toUpperCase()) || gleifState === 'busy'}>
+						{gleifState === 'busy' ? t('lei.verifying') : t('lei.verify')}
+					</button>
+				{/if}
 			</div>
 			<div aria-live="polite">
-				{#if gleif}
+				{#if !allowed('gleif')}
+					<p class="small muted">{t('res.lei_off')}</p>
+				{:else if gleif}
 					<div class="alert {mismatch ? 'warn' : 'ok'} stack tight">
 						<span>{t('lei.found', { name: gleif.legal_name, country: gleif.country, status: gleif.status })}</span>
 						{#if mismatch}

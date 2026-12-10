@@ -110,7 +110,7 @@ struct TokenIn {
 }
 
 async fn verify_email(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<TokenIn>) -> AppResult<StatusCode> {
-    st.guard.hit(&format!("verify-email:{}", meta.ip), 20, 3600)?;
+    st.guard.hit(&format!("verify-email:{}", meta.ip), 20, 3600).await?;
     let token =
         crypto::b64u_decode(&req.token).filter(|t| t.len() == 32).ok_or_else(|| AppError::field("token", "invalid"))?;
     let user: Uuid = sqlx::query_scalar(
@@ -132,7 +132,7 @@ async fn resend_verification(State(st): State<AppState>, auth: Auth) -> AppResul
     if email_verified(&st, auth.user_id).await? {
         return Ok(StatusCode::NO_CONTENT);
     }
-    st.guard.hit(&format!("verify-resend:{}", auth.user_id), 3, 3600)?;
+    st.guard.hit(&format!("verify-resend:{}", auth.user_id), 3, 3600).await?;
     send_verification(&st, auth.user_id, &auth.email).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -316,8 +316,9 @@ async fn register_options(
     auth: Auth,
     Input(req): Input<PasswordIn>,
 ) -> AppResult<Json<Value>> {
-    st.guard.hit(&format!("passkey-options:{}", auth.user_id), 10, 3600)?;
+    st.guard.hit(&format!("passkey-options:{}", auth.user_id), 10, 3600).await?;
     confirm_password(&st, auth.user_id, &req.password).await?;
+    crate::auth::may_enrol(&st, &auth).await?;
     let rp = rp(&st)?;
     let existing: Vec<Vec<u8>> = sqlx::query_scalar("SELECT credential_id FROM passkeys WHERE user_id = $1")
         .bind(auth.user_id)
@@ -353,7 +354,7 @@ async fn register(
     auth: Auth,
     Input(req): Input<RegisterIn>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
-    st.guard.hit(&format!("passkey-register:{}", auth.user_id), 10, 3600)?;
+    st.guard.hit(&format!("passkey-register:{}", auth.user_id), 10, 3600).await?;
     let mut e = Errors::default();
     let name = req.name.trim();
     e.text("name", name, 1, 60);
@@ -389,6 +390,7 @@ async fn register(
         return Err(invalid("passkey_invalid"));
     }
     let (alg, _) = parse_cose(&cose)?;
+    crate::auth::may_enrol(&st, &auth).await?;
 
     let id = Uuid::now_v7();
     let wrapped = crypto::encrypt(
@@ -415,6 +417,7 @@ async fn register(
     }
     audit(&st.db, None, Some(auth.user_id), "user.passkey_added", json!({ "passkey_id": id, "name": name }), &auth.ip)
         .await;
+    crate::auth::enrolled_factor(&st, &auth).await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": id, "name": name }))))
 }
 
@@ -469,14 +472,31 @@ async fn rename(
 }
 
 async fn remove(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<StatusCode> {
+    let mut tx = st.db.begin().await?;
+    // The user row lock serialises removals with TOTP changes, so the last factor cannot go.
+    // Lock first, then count in a separate statement: a subquery in the locking statement would use the
+    // snapshot taken before waiting and miss a passkey removed concurrently.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE").bind(auth.user_id).execute(&mut *tx).await?;
+    let other_factor: bool = sqlx::query_scalar(
+        "SELECT totp_enc IS NOT NULL OR EXISTS (SELECT 1 FROM passkeys WHERE user_id = $1 AND id <> $2) \
+         FROM users WHERE id = $1",
+    )
+    .bind(auth.user_id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
     let done = sqlx::query("DELETE FROM passkeys WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(auth.user_id)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
+    if !other_factor {
+        return Err(crate::auth::last_factor());
+    }
+    tx.commit().await?;
     audit(&st.db, None, Some(auth.user_id), "user.passkey_removed", json!({ "passkey_id": id }), &auth.ip).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -486,7 +506,7 @@ async fn remove(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) ->
 // ---------------------------------------------------------------------------
 
 async fn login_options(State(st): State<AppState>, meta: ReqMeta) -> AppResult<Json<Value>> {
-    st.guard.hit(&format!("passkey-login-ip:{}", meta.ip), 30, 900)?;
+    st.guard.hit(&format!("passkey-login-ip:{}", meta.ip), 30, 900).await?;
     let challenge = new_challenge(&st, "login", None).await?;
     Ok(Json(json!({
         "challenge": challenge,
@@ -511,7 +531,7 @@ struct LoginIn {
 }
 
 async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<LoginIn>) -> AppResult<Response> {
-    st.guard.hit(&format!("passkey-login-ip:{}", meta.ip), 30, 900)?;
+    st.guard.hit(&format!("passkey-login-ip:{}", meta.ip), 30, 900).await?;
     let mut e = Errors::default();
     let device_key = req.device.check(&mut e);
     let credential_id = decode_field(&mut e, "credential_id", &req.credential_id);
@@ -570,9 +590,9 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
         .execute(&st.db)
         .await?;
     // A passkey with user verification is two factors at once, so TOTP is not asked.
-    let cookie = create_session(&st, user, &secret, &device_key, &req.device.fingerprint, &meta).await?;
-    audit(&st.db, None, Some(user), "user.login", json!({ "method": "passkey", "passkey_id": passkey_id }), &meta.ip)
-        .await;
+    let cookie = create_session(&st, user, &secret, &device_key, &req.device.fingerprint, &meta, true).await?;
+    let details = json!({ "method": "passkey", "passkey_id": passkey_id });
+    crate::alerts::signed_in(&st, user, &req.device.fingerprint, &meta.ip, details).await;
     let out = UserOut { id: user, name: row.get("name"), email: row.get("email"), totp_enabled: row.get("totp") };
     Ok(with_cookie(StatusCode::OK, cookie, json!({ "user": out })))
 }

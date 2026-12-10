@@ -38,8 +38,8 @@ export const en = {
 	'err.passkey_origin': 'This passkey belongs to another website.',
 	'err.passkey_user_verification': 'Your device did not verify you (PIN or biometrics). Try again.',
 	'err.passkey_unknown': 'This passkey is not registered for any account.',
-	'err.passkey_cloned': 'This passkey looks copied and was refused. Sign in with your password.',
-	'err.passkey_unlock_failed': 'This passkey could not unlock your data. Sign in with your password.',
+	'err.passkey_cloned': 'This passkey looks copied and was refused. Use another passkey, or your password with your authenticator code.',
+	'err.passkey_unlock_failed': 'This passkey could not unlock your data. Use another passkey, or your password with your authenticator code.',
 	'err.passkey_prf_unsupported': 'This passkey cannot unlock encrypted data (no PRF support).',
 	'err.passkey_exists': 'This passkey is already registered.',
 	'err.passkey_algorithm': 'This type of passkey is not supported.'
@@ -84,8 +84,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.passkey_origin': 'مفتاح المرور هذا يخص موقعًا آخر.',
 	'err.passkey_user_verification': 'لم يتحقق جهازك من هويتك (الرمز أو البصمة). حاول مرة أخرى.',
 	'err.passkey_unknown': 'مفتاح المرور هذا غير مسجّل لأي حساب.',
-	'err.passkey_cloned': 'يبدو أن مفتاح المرور هذا منسوخ فتم رفضه. سجّل الدخول بكلمة المرور.',
-	'err.passkey_unlock_failed': 'تعذّر على مفتاح المرور فتح بياناتك. سجّل الدخول بكلمة المرور.',
+	'err.passkey_cloned': 'يبدو أن مفتاح المرور هذا منسوخ فتم رفضه. استخدم مفتاح مرور آخر، أو كلمة المرور مع رمز تطبيق المصادقة.',
+	'err.passkey_unlock_failed': 'تعذّر على مفتاح المرور فتح بياناتك. استخدم مفتاح مرور آخر، أو كلمة المرور مع رمز تطبيق المصادقة.',
 	'err.passkey_prf_unsupported': 'لا يستطيع مفتاح المرور هذا فتح البيانات المشفرة (لا يدعم PRF).',
 	'err.passkey_exists': 'مفتاح المرور هذا مسجّل بالفعل.',
 	'err.passkey_algorithm': 'هذا النوع من مفاتيح المرور غير مدعوم.'

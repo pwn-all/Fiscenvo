@@ -97,7 +97,7 @@ async fn trash_documents_import_export() {
     assert_eq!((doc["status"].as_str(), doc["filename"].as_str()), (Some("new"), Some("dewa.png")));
     let doc_id = doc["id"].as_str().unwrap().to_string();
     let (status, _) = ceo.call("POST", &format!("{base}/documents/{doc_id}/parse"), None).await;
-    assert_eq!(status, StatusCode::CONFLICT, "AI must be enabled first");
+    assert_eq!(status, StatusCode::FORBIDDEN, "AI must be switched on first");
     // Results read on the user's device are re-validated by the server like cloud AI output.
     let raw = json!({ "supplier_name": "DEWA", "supplier_trn": "12345", "date": "2026-10-05", "net_amount": "1,000.00",
                       "vat_amount": "50.00", "category": "utilities", "confidence": "high", "notes": "ok" });
@@ -111,6 +111,7 @@ async fn trash_documents_import_export() {
     assert_eq!(local["parsed"]["engine"], "ocr");
     assert_eq!(local["parsed"]["suggestion"]["net_amount"], "1000.00");
     assert!(local["parsed"]["suggestion"].get("supplier_trn").is_none(), "invalid TRN dropped");
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
     ceo.ok(
         "PUT",
         &format!("{base}/ai"),

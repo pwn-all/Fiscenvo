@@ -1,9 +1,9 @@
 // Strings for the integrations feature (API tokens, OAuth consent, MCP, assistant autonomy). `ar` must cover every key of `en`.
 export const en = {
 	'intg.tab': 'Integrations',
-	'intg.intro': 'Connect ChatGPT, Claude, Grok, Gemini CLI or your own scripts. They act as you, in this company only, within the scope you choose.',
+	'intg.intro': 'Connect ChatGPT, Claude, Grok, Gemini CLI or your own scripts. They act as you, only in the companies you choose where AI is switched on, within the scope you choose.',
 	'intg.tokens': 'API tokens',
-	'intg.tokens_intro': 'A token works like a password for programs. It acts with your role, only in this company, and can be revoked at any time.',
+	'intg.tokens_intro': 'A token works like a password for programs. It acts with your role, only in the companies you choose, and can be revoked at any time.',
 	'intg.name': 'Name',
 	'intg.name_hint': 'Where it will be used, e.g. “Claude Code on my laptop”',
 	'intg.scope': 'Scope',
@@ -18,7 +18,7 @@ export const en = {
 	'intg.never': 'Never',
 	'intg.create': 'Create token',
 	'intg.created_title': 'Copy your token now',
-	'intg.created_body': 'It is shown only once. Anyone with it can act as you in this company within its scope.',
+	'intg.created_body': 'It is shown only once. Anyone with it can act as you in the chosen companies within its scope.',
 	'intg.done': 'Done',
 	'intg.none': 'No tokens yet.',
 	'intg.api_token': 'API token',
@@ -67,20 +67,20 @@ export const en = {
 	'intg.autonomy_saved': 'Assistant setting saved',
 	'oauth.title': 'Connect an app',
 	'oauth.sub': '{client} wants to work in Fiscenvo as {user}.',
-	'oauth.company': 'Company',
+	'oauth.company': 'Companies it may work in',
 	'oauth.redirect': 'After approval you return to {host}.',
 	'oauth.approve': 'Approve',
 	'oauth.deny': 'Deny',
 	'oauth.invalid': 'This connection request is invalid or has expired. Start again from the app you are connecting.',
-	'oauth.no_company': 'You need a company with key access to connect an app.',
+	'oauth.no_company': 'None of your companies has AI switched on. An owner or admin can switch it on in Settings → AI assistant; then start again from the app you are connecting.',
 	'oauth.full_warning': 'Full control lets the app issue invoices and move records to the trash. Most AI apps ask you before running such tools.'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
 	'intg.tab': 'التكاملات',
-	'intg.intro': 'اربط ChatGPT أو Claude أو Grok أو Gemini CLI أو برامجك الخاصة. تعمل باسمك، في هذه الشركة فقط، وضمن الصلاحية التي تختارها.',
+	'intg.intro': 'اربط ChatGPT أو Claude أو Grok أو Gemini CLI أو برامجك الخاصة. تعمل باسمك، في الشركات التي تختارها والمفعّل فيها الذكاء الاصطناعي فقط، وضمن الصلاحية التي تختارها.',
 	'intg.tokens': 'رموز API',
-	'intg.tokens_intro': 'الرمز يعمل ككلمة مرور للبرامج. يعمل بدورك، في هذه الشركة فقط، ويمكن إلغاؤه في أي وقت.',
+	'intg.tokens_intro': 'الرمز يعمل ككلمة مرور للبرامج. يعمل بدورك، في الشركات التي تختارها فقط، ويمكن إلغاؤه في أي وقت.',
 	'intg.name': 'الاسم',
 	'intg.name_hint': 'أين سيُستخدم، مثل «Claude Code على حاسوبي»',
 	'intg.scope': 'الصلاحية',
@@ -95,7 +95,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'intg.never': 'أبدًا',
 	'intg.create': 'إنشاء رمز',
 	'intg.created_title': 'انسخ الرمز الآن',
-	'intg.created_body': 'يُعرض مرة واحدة فقط. من يملكه يمكنه العمل باسمك في هذه الشركة ضمن صلاحيته.',
+	'intg.created_body': 'يُعرض مرة واحدة فقط. من يملكه يمكنه العمل باسمك في الشركات المختارة ضمن صلاحيته.',
 	'intg.done': 'تم',
 	'intg.none': 'لا توجد رموز بعد.',
 	'intg.api_token': 'رمز API',
@@ -144,11 +144,11 @@ export const ar: Record<keyof typeof en, string> = {
 	'intg.autonomy_saved': 'تم حفظ إعداد المساعد',
 	'oauth.title': 'ربط تطبيق',
 	'oauth.sub': 'يريد {client} العمل في Fiscenvo باسم {user}.',
-	'oauth.company': 'الشركة',
+	'oauth.company': 'الشركات التي يمكنه العمل فيها',
 	'oauth.redirect': 'بعد الموافقة تعود إلى {host}.',
 	'oauth.approve': 'موافقة',
 	'oauth.deny': 'رفض',
 	'oauth.invalid': 'طلب الربط هذا غير صالح أو انتهت صلاحيته. ابدأ من جديد من التطبيق الذي تربطه.',
-	'oauth.no_company': 'تحتاج إلى شركة لديك صلاحية مفتاحها لربط تطبيق.',
+	'oauth.no_company': 'لا توجد لديك شركة مفعّل فيها الذكاء الاصطناعي. يمكن للمالك أو المسؤول تفعيله من الإعدادات ← المساعد الذكي، ثم ابدأ من جديد من التطبيق الذي تربطه.',
 	'oauth.full_warning': 'التحكم الكامل يتيح للتطبيق إصدار الفواتير ونقل السجلات إلى سلة المحذوفات. معظم تطبيقات الذكاء الاصطناعي تسألك قبل تشغيل هذه الأدوات.'
 };

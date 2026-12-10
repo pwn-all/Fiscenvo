@@ -33,6 +33,19 @@ pub fn recovery_aad(company: Uuid, version: i32) -> Vec<u8> {
     format!("dek:{company}:recovery:{version}").into_bytes()
 }
 
+/// The company key sealed to an API token or OAuth grant (`token_company_keys`).
+pub fn token_aad(company: Uuid, token: Uuid, version: i32) -> Vec<u8> {
+    format!("dek:{company}:token:{token}:{version}").into_bytes()
+}
+
+/// The label of the sealed company key this session opens: the member's own, or the token's.
+fn session_aad(auth: &Auth, company: Uuid, version: i32) -> Vec<u8> {
+    match &auth.token {
+        Some(t) => token_aad(company, t.id, version),
+        None => member_aad(company, auth.user_id, version),
+    }
+}
+
 /// Every encrypted record is bound to `table:id`, so ciphertexts cannot be swapped between rows.
 pub fn seal_doc<T: Serialize>(dek: &[u8; 32], table: &str, id: Uuid, value: &T) -> Vec<u8> {
     let json = zeroize::Zeroizing::new(serde_json::to_vec(value).expect("documents serialise"));
@@ -81,6 +94,8 @@ pub struct CompanyCtx {
     pub key_version: i32,
     pub dek: Secret32,
     pub auth: Auth,
+    /// An owner or admin switched AI on for this company (`ai::load` refuses otherwise).
+    pub ai_enabled: bool,
 }
 
 impl FromRequestParts<AppState> for CompanyCtx {
@@ -96,28 +111,34 @@ impl FromRequestParts<AppState> for CompanyCtx {
 }
 
 impl CompanyCtx {
-    /// Unwraps the company key for a member. An API token only ever reaches its own company.
+    /// Unwraps the company key for a member. An API token holds no member key: it opens only the
+    /// companies whose key was sealed to it, and only while AI is on there.
     pub async fn load(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Self> {
-        if auth.token.as_ref().is_some_and(|t| t.company != id) {
-            return Err(AppError::not_found());
-        }
+        let token = auth.token.as_ref().map(|t| t.id);
         let row = sqlx::query(
-            "SELECT m.role, m.wrapped_dek, c.key_version FROM memberships m JOIN companies c ON c.id = m.company_id \
+            "SELECT m.role, c.key_version, c.ai_enabled, \
+                    CASE WHEN $3::uuid IS NULL THEN m.wrapped_dek ELSE k.sealed_dek END AS wrapped \
+             FROM memberships m JOIN companies c ON c.id = m.company_id \
+             LEFT JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $3 \
              WHERE m.company_id = $1 AND m.user_id = $2",
         )
         .bind(id)
         .bind(auth.user_id)
+        .bind(token)
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(AppError::not_found)?; // non-members cannot even learn that the company exists
-        let key_version: i32 = row.get("key_version");
-        let wrapped: Option<Vec<u8>> = row.get("wrapped_dek");
+        let (key_version, ai_enabled): (i32, bool) = (row.get("key_version"), row.get("ai_enabled"));
+        let wrapped: Option<Vec<u8>> = row.get("wrapped");
+        if token.is_some() && (wrapped.is_none() || !ai_enabled) {
+            return Err(AppError::not_found()); // not shared with this token: it learns nothing more
+        }
         let wrapped = wrapped.ok_or_else(|| {
             AppError::new(StatusCode::FORBIDDEN, "no_key_access", "Ask an owner or admin to restore your access")
         })?;
-        let dek = crypto::open_sealed_key(&auth.secret, &member_aad(id, auth.user_id, key_version), &wrapped)?;
+        let dek = crypto::open_sealed_key(&auth.secret, &session_aad(&auth, id, key_version), &wrapped)?;
         let role = Role::parse(row.get("role")).ok_or_else(|| AppError::internal("unknown role"))?;
-        Ok(Self { id, role, key_version, dek, auth })
+        Ok(Self { id, role, key_version, dek, auth, ai_enabled })
     }
 
     pub fn require(&self, min: Role) -> AppResult<()> {
@@ -478,13 +499,20 @@ pub fn routes() -> Router<AppState> {
         .route("/api/lookup/lei/{lei}", get(lookup_lei))
 }
 
-/// Companies visible in the switcher. Names are encrypted, so each one is decrypted with its key.
+/// Companies visible in the switcher (for a token: only the ones shared with it). Names are
+/// encrypted, so each one is decrypted with its key.
 pub async fn list_for_user(st: &AppState, auth: &Auth) -> AppResult<Vec<serde_json::Value>> {
+    let token = auth.token.as_ref().map(|t| t.id);
     let rows = sqlx::query(
-        "SELECT c.id, c.key_version, c.data, c.logo_enc IS NOT NULL AS has_logo, m.role, m.wrapped_dek \
-         FROM memberships m JOIN companies c ON c.id = m.company_id WHERE m.user_id = $1 ORDER BY c.created_at",
+        "SELECT c.id, c.key_version, c.data, c.logo_enc IS NOT NULL AS has_logo, c.ai_enabled, m.role, \
+                CASE WHEN $2::uuid IS NULL THEN m.wrapped_dek ELSE k.sealed_dek END AS wrapped_dek \
+         FROM memberships m JOIN companies c ON c.id = m.company_id \
+         LEFT JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $2 \
+         WHERE m.user_id = $1 AND ($2::uuid IS NULL OR (k.token_id IS NOT NULL AND c.ai_enabled)) \
+         ORDER BY c.created_at",
     )
     .bind(auth.user_id)
+    .bind(token)
     .fetch_all(&st.db)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -493,8 +521,7 @@ pub async fn list_for_user(st: &AppState, auth: &Auth) -> AppResult<Vec<serde_js
         let wrapped: Option<Vec<u8>> = r.get("wrapped_dek");
         let name = match &wrapped {
             Some(w) => {
-                let dek =
-                    crypto::open_sealed_key(&auth.secret, &member_aad(id, auth.user_id, r.get("key_version")), w)?;
+                let dek = crypto::open_sealed_key(&auth.secret, &session_aad(auth, id, r.get("key_version")), w)?;
                 open_doc::<CompanyProfile>(&dek, "companies", id, r.get::<Vec<u8>, _>("data").as_slice())?
                     .display_name()
                     .to_string()
@@ -504,6 +531,7 @@ pub async fn list_for_user(st: &AppState, auth: &Auth) -> AppResult<Vec<serde_js
         out.push(json!({
             "id": id, "name": name, "role": r.get::<String, _>("role"),
             "has_logo": r.get::<bool, _>("has_logo"), "has_key": wrapped.is_some(),
+            "ai_enabled": r.get::<bool, _>("ai_enabled"),
         }));
     }
     Ok(out)
@@ -519,7 +547,7 @@ struct CreateIn {
 /// Creates a company and generates its keys: a random company key (DEK) sealed to the owner,
 /// and a recovery key pair whose secret is shown once and never stored.
 async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<CreateIn>) -> AppResult<Response> {
-    st.guard.hit(&format!("company-create:{}", auth.user_id), 10, 3600)?;
+    st.guard.hit(&format!("company-create:{}", auth.user_id), 10, 3600).await?;
     crate::passkeys::require_verified_email(&st, auth.user_id).await?;
     req.profile.normalize();
     let mut e = Errors::default();
@@ -652,6 +680,7 @@ async fn put_asp(
             Some(u) if !(v::is_https_url(u) || (st.cfg.allow_insecure_asp && u.starts_with("http://"))) => {
                 e.add("endpoint_url", "invalid_url")
             }
+            Some(u) if !st.cfg.url_allowed(u) => e.add("endpoint_url", "residency_blocked"),
             _ => {}
         }
     }
@@ -679,14 +708,13 @@ async fn lookup_lei(
     auth: Auth,
     Path(lei): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    st.guard.hit(&format!("lei:{}", auth.user_id), 30, 60)?;
+    st.guard.hit(&format!("lei:{}", auth.user_id), 30, 60).await?;
     let lei = v::compact_upper(&lei);
     if !v::is_lei(&lei) {
         return Err(AppError::field("lei", "invalid_lei"));
     }
     let res = st
-        .http
-        .get(format!("https://api.gleif.org/api/v1/lei-records/{lei}"))
+        .outbound(reqwest::Method::GET, &format!("{}/api/v1/lei-records/{lei}", crate::config::GLEIF_API))?
         .header("Accept", "application/vnd.api+json")
         .timeout(std::time::Duration::from_secs(10))
         .send()

@@ -745,14 +745,14 @@ async fn inbox_delete(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
 async fn receive(State(st): State<AppState>, Path(token): Path<String>, req: Request) -> AppResult<Response> {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let ip = auth::client_ip(req.headers(), peer, &st.cfg);
-    st.guard.hit(&format!("inbox-ip:{ip}"), 120, 3600)?;
+    st.guard.hit(&format!("inbox-ip:{ip}"), 120, 3600).await?;
     let row = sqlx::query("SELECT company_id, public_key FROM inboxes WHERE token_hash = $1")
         .bind(crypto::sha256(token.as_bytes()).to_vec())
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(AppError::not_found)?;
     let company: Uuid = row.get("company_id");
-    st.guard.hit(&format!("inbox:{company}"), 1000, 86_400)?;
+    st.guard.hit(&format!("inbox:{company}"), 1000, 86_400).await?;
     let bytes = axum::body::to_bytes(req.into_body(), XML_MAX)
         .await
         .map_err(|_| AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The document is larger than 2 MB"))?;

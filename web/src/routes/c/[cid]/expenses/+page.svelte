@@ -42,7 +42,7 @@
 		untrack(() => {
 			items = null;
 			load();
-			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.provider !== 'none'), () => {});
+			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
 		});
 	});
 

@@ -41,7 +41,9 @@ on the device, not on the server.
 - Audio is relayed to the provider and **never stored**; the server keeps no transcript either (the
   text only becomes a chat message when it is sent). Every call is audited as `ai.voice` with the
   provider, model and size — not the audio or the words.
-- Cloud speech needs the same explicit AI consent as the assistant. A voice key belongs to one
+- Cloud speech works only while AI is switched on for the company (`403 ai_disabled` otherwise, see
+  [INTEGRATIONS.md](INTEGRATIONS.md#ai-is-switched-on-per-company)) and needs the same explicit AI
+  consent as the assistant. A voice key belongs to one
   provider: switching provider drops it, and keys are never returned by the API.
 - Uploads are limited to 5 MB and must be real audio (WebM, Ogg, MP4/M4A, MP3 or WAV, checked by
   magic bytes). Rate limit: 120 voice requests per user per hour.

@@ -3,6 +3,7 @@
 // aloud (on the device, or by xAI or Gemini through the server).
 import { post } from './api.ts';
 import { speakable } from './chat.ts';
+import { residency } from './state.svelte.ts';
 
 /** Company voice settings as returned with GET /ai. */
 export type VoiceInfo = {
@@ -147,7 +148,8 @@ type Recognizer = {
 type RecognizerCtor = new () => Recognizer;
 
 export function browserRecognizer(): RecognizerCtor | null {
-	const w = globalThis as { SpeechRecognition?: RecognizerCtor; webkitSpeechRecognition?: RecognizerCtor };
+	if (residency.mode !== 'off') return null; // it uploads the audio to the browser vendor's cloud
+	const w =globalThis as { SpeechRecognition?: RecognizerCtor; webkitSpeechRecognition?: RecognizerCtor };
 	return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
@@ -186,7 +188,8 @@ export function recognize(lang: 'en' | 'ar', onInterim: (text: string) => void):
 
 export function voicesFor(lang: 'en' | 'ar'): SpeechSynthesisVoice[] {
 	if (typeof speechSynthesis === 'undefined') return [];
-	return speechSynthesis.getVoices().filter((v) => v.lang.toLowerCase().startsWith(lang));
+	// Network voices send the text to the vendor's cloud: data residency keeps the on-device ones.
+	return speechSynthesis.getVoices().filter((v) => v.lang.toLowerCase().startsWith(lang) && (residency.mode === 'off' || v.localService));
 }
 
 let audio: HTMLAudioElement | null = null;
@@ -226,6 +229,7 @@ export async function speak(cid: string, text: string, lang: 'en' | 'ar', speake
 	const u = new SpeechSynthesisUtterance(text);
 	u.lang = lang === 'ar' ? 'ar-AE' : 'en-US';
 	const voices = voicesFor(lang);
+	if (residency.mode !== 'off' && !voices.length) return; // the default voice may be a network one
 	u.voice = voices.find((v) => v.voiceURI === voiceURI) ?? voices.find((v) => v.localService) ?? voices[0] ?? null;
 	await new Promise<void>((resolve) => {
 		const done = () => (clearTimeout(timer), resolve());

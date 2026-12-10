@@ -69,8 +69,9 @@ pub fn client(allow_insecure: bool) -> reqwest::Client {
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("Fiscenvo/", env!("CARGO_PKG_VERSION")));
-    let builder = if allow_insecure { builder } else { builder.dns_resolver(Arc::new(PublicOnly)) };
+        .user_agent(concat!("Fiscenvo/", env!("CARGO_PKG_VERSION")))
+        .min_tls_version(reqwest::tls::Version::TLS_1_2);
+    let builder = if allow_insecure { builder } else { builder.https_only(true).dns_resolver(Arc::new(PublicOnly)) };
     builder.build().expect("HTTP client")
 }
 
@@ -96,6 +97,7 @@ pub fn checked_url(st: &AppState, base: Option<&str>, path: &str) -> AppResult<r
     if !st.cfg.allow_insecure_asp && (url.scheme() != "https" || literal.is_some_and(|ip| !is_public(ip))) {
         return Err(asp_error("Endpoint must be a public https URL"));
     }
+    st.cfg.residency_check(url.host_str().unwrap_or_default())?;
     Ok(url)
 }
 

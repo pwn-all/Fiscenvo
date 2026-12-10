@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
-	import { canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num } from '#lib/format.ts';
 	import type { Item, ItemDetail, StockSummary } from '#lib/items.ts';
@@ -13,6 +13,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 
 	const cid = $derived(page.params.cid!);
+	const aiOn = $derived(!!app.me?.companies.find((c) => c.id === cid)?.ai_enabled);
 	let items = $state<Item[] | null>(null);
 	let stock = $state<StockSummary | null>(null);
 	let error = $state('');
@@ -113,7 +114,7 @@
 		</div>
 		{#if canWrite()}
 			<div class="row">
-				<button class="btn" onclick={() => (aiOpen = true)}><Icon name="chat" size={18} />{t('items.add_ai')}</button>
+				{#if aiOn}<button class="btn" onclick={() => (aiOpen = true)}><Icon name="chat" size={18} />{t('items.add_ai')}</button>{/if}
 				<button class="btn primary" onclick={() => (creating = true)}><Icon name="plus" size={18} />{t('items.new')}</button>
 			</div>
 		{/if}
@@ -151,7 +152,7 @@
 				<p>{t('items.empty_sub')}</p>
 				{#if canWrite() && !archived}
 					<div class="row" style="justify-content: center; margin-top: 16px">
-						<button class="btn" onclick={() => (aiOpen = true)}><Icon name="chat" size={18} />{t('items.add_ai')}</button>
+						{#if aiOn}<button class="btn" onclick={() => (aiOpen = true)}><Icon name="chat" size={18} />{t('items.add_ai')}</button>{/if}
 						<button class="btn primary" onclick={() => (creating = true)}><Icon name="plus" size={18} />{t('items.new')}</button>
 					</div>
 				{/if}

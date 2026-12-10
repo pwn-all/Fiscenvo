@@ -10,6 +10,7 @@
 	onMount(async () => {
 		try {
 			const me = await loadMe();
+			if (!me.user.mfa) return goto('/mfa', { replaceState: true });
 			if (sessionStorage.getItem('invite_token')) return goto('/invite', { replaceState: true });
 			const last = localStorage.getItem('last_company');
 			const target = me.companies.find((c) => c.id === last) ?? me.companies[0];

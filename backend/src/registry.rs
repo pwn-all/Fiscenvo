@@ -15,7 +15,7 @@ use crate::error::AppResult;
 use crate::ledger::Posting;
 use crate::{
     AppState, agent, bank, budgets, consolidation, corporate_tax, inbound, integrations, items, ledger, passkeys,
-    payroll, projects, purchasing, sales, voice,
+    payroll, projects, purchasing, sales, smtp, voice,
 };
 
 // ---------------------------------------------------------------------------
@@ -190,6 +190,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     projects::ROTATED,
     purchasing::ROTATED,
     budgets::ROTATED,
+    smtp::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -263,6 +264,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(purchasing::routes())
         .merge(budgets::routes())
         .merge(consolidation::routes())
+        .merge(smtp::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {

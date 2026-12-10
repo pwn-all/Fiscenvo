@@ -124,7 +124,7 @@ struct UploadIn {
 
 async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<UploadIn>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    st.guard.hit(&format!("doc-upload:{}", ctx.auth.user_id), 300, 3600)?;
+    st.guard.hit(&format!("doc-upload:{}", ctx.auth.user_id), 300, 3600).await?;
     // Keep only the base name: clients may send a path.
     let filename: String = req.filename.rsplit(['/', '\\']).next().unwrap_or_default().chars().take(200).collect();
     let mut e = Errors::default();

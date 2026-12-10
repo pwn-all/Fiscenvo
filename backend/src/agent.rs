@@ -1146,7 +1146,7 @@ async fn converse(st: &AppState, ctx: &CompanyCtx, data: &mut ChatData, message:
     if !settings.enabled() {
         return Err(AppError::conflict("ai_not_configured", "Enable an AI provider in Settings → AI assistant"));
     }
-    st.guard.hit(&format!("agent:{}", ctx.auth.user_id), 60, 3600)?;
+    st.guard.hit(&format!("agent:{}", ctx.auth.user_id), 60, 3600).await?;
     let autonomy = autonomy(st, ctx).await?;
     let outcome = run(st, ctx, &settings, &data.messages, &message, &autonomy).await?;
     let now = rfc3339(OffsetDateTime::now_utc());

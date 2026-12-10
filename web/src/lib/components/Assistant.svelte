@@ -51,7 +51,7 @@
 		if (ready === null) {
 			try {
 				const ai = await get<AiSettings & { voice?: VoiceInfo }>(`/api/companies/${cid}/ai`);
-				ready = ai.provider !== 'none' && ai.has_api_key && ai.consent;
+				ready = ai.ai_enabled && ai.provider !== 'none' && ai.has_api_key && ai.consent;
 				voice = ai.voice ?? null;
 			} catch {
 				ready = false;

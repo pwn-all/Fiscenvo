@@ -301,7 +301,7 @@ async fn quotes_sharing_email_recurring_and_reminders() {
         .await;
     let wid = weekly["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
     let mut second = Browser::new(&app);
-    let (status, _) = second.login(&format!("ceo-{run}@falcon.ae"), pw, None).await;
+    let (status, _) = second.login_mfa(&format!("ceo-{run}@falcon.ae"), pw).await;
     assert_eq!(status, StatusCode::OK);
     let path = format!("{base}/automation/run");
     let (a, b) = tokio::join!(ceo.ok("POST", &path, None), second.ok("POST", &path, None));

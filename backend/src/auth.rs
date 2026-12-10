@@ -8,10 +8,9 @@
 //! The user's private key is stored in the session row encrypted with the session key that lives
 //! only in the cookie, so a database dump contains no usable key material.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Request, State};
@@ -39,62 +38,64 @@ pub const BODY_LIMIT: usize = 8 * 1024 * 1024; // 5 MiB receipts arrive base64-e
 const SIGNATURE_WINDOW_MS: i64 = 5 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
-// In-memory guards: rate limiting, signature replay cache, KDF concurrency
+// Guards: rate limiting and the signature replay cache (shared by all instances through
+// PostgreSQL, see migrations/0018_shared_state.sql), and KDF concurrency (per process, CPU-bound)
 // ---------------------------------------------------------------------------
 
-// shortcut: guards are per process; run one instance or move them to Redis/Postgres when scaling out.
 pub struct Guard {
-    hits: Mutex<HashMap<String, (i64, u32)>>,
-    seen: Mutex<HashMap<[u8; 32], i64>>,
+    db: sqlx::PgPool,
     kdf: Semaphore,
 }
 
-fn now_secs() -> i64 {
-    OffsetDateTime::now_utc().unix_timestamp()
-}
-
-impl Default for Guard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Guard {
-    pub fn new() -> Self {
+    pub fn new(db: sqlx::PgPool) -> Self {
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-        Self { hits: Mutex::default(), seen: Mutex::default(), kdf: Semaphore::new(cpus.max(2)) }
+        Self { db, kdf: Semaphore::new(cpus.max(2)) }
     }
 
-    /// Fixed-window counter: at most `max` hits per `window` seconds for `key`.
-    pub fn hit(&self, key: &str, max: u32, window: i64) -> AppResult<()> {
-        let now = now_secs();
-        let mut hits = self.hits.lock().unwrap();
-        if hits.len() > 100_000 {
-            hits.retain(|_, (start, _)| now - *start < 3600);
-        }
-        let entry = hits.entry(key.to_string()).or_insert((now, 0));
-        if now - entry.0 >= window {
-            *entry = (now, 0);
-        }
-        entry.1 += 1;
-        if entry.1 > max {
+    /// Fixed-window counter: at most `max` hits per `window` seconds for `key`, across all instances.
+    pub async fn hit(&self, key: &str, max: u32, window: i64) -> AppResult<()> {
+        let hits: i32 = sqlx::query_scalar(
+            "INSERT INTO rate_limits AS r (key, hits, expires_at) VALUES ($1, 1, now() + make_interval(secs => $2)) \
+             ON CONFLICT (key) DO UPDATE SET \
+                hits = CASE WHEN r.expires_at <= now() THEN 1 ELSE r.hits + 1 END, \
+                expires_at = CASE WHEN r.expires_at <= now() THEN EXCLUDED.expires_at ELSE r.expires_at END \
+             RETURNING hits",
+        )
+        .bind(key)
+        .bind(window as f64)
+        .fetch_one(&self.db)
+        .await?;
+        if hits as u32 > max {
             return Err(AppError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many attempts, try later"));
         }
         Ok(())
     }
 
-    pub fn reset(&self, key: &str) {
-        self.hits.lock().unwrap().remove(key);
+    pub async fn reset(&self, key: &str) {
+        if let Err(e) = sqlx::query("DELETE FROM rate_limits WHERE key = $1").bind(key).execute(&self.db).await {
+            tracing::warn!("rate limit reset failed: {e}");
+        }
     }
 
-    /// Returns false when this (normalised) signature was already used.
-    fn fresh_signature(&self, sig: &[u8], ts_ms: i64) -> bool {
-        let now = now_secs();
-        let mut seen = self.seen.lock().unwrap();
-        if seen.len() > 50_000 {
-            seen.retain(|_, exp| *exp > now);
-        }
-        seen.insert(crypto::sha256(sig), ts_ms / 1000 + SIGNATURE_WINDOW_MS / 1000 + 1).is_none()
+    /// False when this (normalised) signature was already used, on any instance.
+    async fn fresh_signature(&self, sig: &[u8], ts_ms: i64) -> AppResult<bool> {
+        let expires = ts_ms / 1000 + SIGNATURE_WINDOW_MS / 1000 + 1;
+        let inserted = sqlx::query(
+            "INSERT INTO seen_signatures (hash, expires_at) VALUES ($1, to_timestamp($2)) ON CONFLICT DO NOTHING",
+        )
+        .bind(crypto::sha256(sig).as_slice())
+        .bind(expires as f64)
+        .execute(&self.db)
+        .await?
+        .rows_affected();
+        Ok(inserted == 1)
+    }
+
+    /// Deletes expired counters and signatures (hourly housekeeping).
+    pub async fn purge(&self) {
+        let _ = sqlx::query("DELETE FROM rate_limits WHERE expires_at < now()").execute(&self.db).await;
+        let _ = sqlx::query("DELETE FROM seen_signatures WHERE expires_at < now()").execute(&self.db).await;
     }
 }
 
@@ -136,7 +137,20 @@ pub struct Session {
     pub ip: String,
     /// Set when the request authenticated with an API token instead of a browser session.
     pub token: Option<crate::integrations::TokenInfo>,
+    /// A second factor was proven or enrolled in this session. Without it only `MFA_SETUP_PATHS` answer.
+    pub mfa: bool,
 }
+
+/// Everything a session without a second factor may reach: enough to enrol one, nothing with company data.
+const MFA_SETUP_PATHS: &[&str] = &[
+    "/api/me",
+    "/api/auth/logout",
+    "/api/auth/totp/setup",
+    "/api/auth/totp/enable",
+    "/api/auth/passkeys/options",
+    "/api/auth/passkeys",
+    "/api/auth/verify-email/resend",
+];
 
 #[derive(Clone)]
 pub struct Auth(pub Arc<Session>);
@@ -229,7 +243,7 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
 
     let row = sqlx::query(
         "SELECT s.user_id, s.secret_enc, s.device_key, s.fingerprint, s.user_agent, s.ip, s.last_seen_at, \
-                s.expires_at, u.email, u.name, u.public_key \
+                s.expires_at, s.mfa, u.email, u.name, u.public_key \
          FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = $1",
     )
     .bind(&id_hash)
@@ -287,8 +301,16 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
         revoke_session(st, &id_hash, user_id, &ip, "signature").await;
         return Err(AppError::unauthorized("bad_signature"));
     }
-    if !st.guard.fresh_signature(&sig.to_bytes(), ts) {
+    if !st.guard.fresh_signature(&sig.to_bytes(), ts).await? {
         return Err(AppError::unauthorized("bad_signature"));
+    }
+    let mfa: bool = row.get("mfa");
+    if !mfa && !MFA_SETUP_PATHS.contains(&parts.uri.path()) {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "mfa_setup_required",
+            "Set up a passkey or an authenticator app first",
+        ));
     }
 
     let secret = crypto::decrypt_key(&skey, &session_aad(&id_hash), row.get::<Vec<u8>, _>("secret_enc").as_slice())
@@ -309,6 +331,7 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
         id_hash,
         ip,
         token: None,
+        mfa,
     })));
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }
@@ -404,13 +427,14 @@ pub(crate) async fn create_session(
     device_key: &[u8],
     fingerprint: &str,
     meta: &ReqMeta,
+    mfa: bool,
 ) -> AppResult<HeaderValue> {
     let sid: [u8; 32] = crypto::random_bytes();
     let skey = crypto::random_key();
     let id_hash = crypto::sha256(&sid);
     sqlx::query(
-        "INSERT INTO sessions (id_hash, user_id, secret_enc, device_key, fingerprint, user_agent, ip, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))",
+        "INSERT INTO sessions (id_hash, user_id, secret_enc, device_key, fingerprint, user_agent, ip, expires_at, mfa) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9)",
     )
     .bind(id_hash.as_slice())
     .bind(user)
@@ -420,6 +444,7 @@ pub(crate) async fn create_session(
     .bind(&meta.user_agent)
     .bind(&meta.ip)
     .bind(st.cfg.session_ttl_secs as f64)
+    .bind(mfa)
     .execute(&st.db)
     .await?;
     let value = zeroize::Zeroizing::new(crypto::b64u(&[sid.as_slice(), skey.as_slice()].concat()));
@@ -443,7 +468,7 @@ struct RegisterIn {
 }
 
 async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<RegisterIn>) -> AppResult<Response> {
-    st.guard.hit(&format!("register:{}", meta.ip), 10, 3600)?;
+    st.guard.hit(&format!("register:{}", meta.ip), 10, 3600).await?;
     let email = req.email.to_lowercase();
     let mut e = Errors::default();
     e.text("name", &req.name, 1, 100);
@@ -475,8 +500,10 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     if inserted.rows_affected() == 0 {
         return Err(AppError::conflict("email_taken", "An account with this email already exists"));
     }
-    let cookie = create_session(&st, id, &secret, &device_key, &req.device.fingerprint, &meta).await?;
-    audit(&st.db, None, Some(id), "user.registered", json!({}), &meta.ip).await;
+    // No factor yet: the session can only enrol one, before any company exists.
+    let cookie = create_session(&st, id, &secret, &device_key, &req.device.fingerprint, &meta, false).await?;
+    let first_device = crate::alerts::device(&req.device.fingerprint, &meta.ip);
+    audit(&st.db, None, Some(id), "user.registered", first_device, &meta.ip).await;
     crate::passkeys::send_verification(&st, id, &email).await?;
     Ok(with_cookie(
         StatusCode::CREATED,
@@ -491,6 +518,7 @@ struct LoginIn {
     email: String,
     password: String,
     totp: Option<String>,
+    email_code: Option<String>,
     #[serde(flatten)]
     device: DeviceIn,
 }
@@ -571,8 +599,8 @@ async fn check_totp(st: &AppState, user: Uuid, secret: &[u8], code: &str, last_s
 
 async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<LoginIn>) -> AppResult<Response> {
     let email = req.email.to_lowercase();
-    st.guard.hit(&format!("login-ip:{}", meta.ip), 30, 900)?;
-    st.guard.hit(&format!("login:{email}"), 10, 900)?;
+    st.guard.hit(&format!("login-ip:{}", meta.ip), 30, 900).await?;
+    st.guard.hit(&format!("login:{email}"), 10, 900).await?;
     let mut e = Errors::default();
     let device_key = req.device.check(&mut e);
     e.finish()?;
@@ -584,16 +612,34 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
         return Err(AppError::new(StatusCode::UNAUTHORIZED, "invalid_credentials", "Wrong email or password"));
     };
     let secret = crypto::decrypt_key(&keys.kek, &user_secret_aad(user.id), &user.secret_enc)?;
-    if let Some(totp_enc) = &user.totp_enc {
+    let mfa = if let Some(totp_enc) = &user.totp_enc {
         let Some(code) = &req.totp else {
             return Err(AppError::new(StatusCode::UNAUTHORIZED, "totp_required", "Enter your authenticator code"));
         };
         let totp_secret = crypto::decrypt(&keys.kek, &totp_aad(user.id), totp_enc)?;
         check_totp(&st, user.id, &totp_secret, code, user.totp_last_step).await?;
-    }
-    st.guard.reset(&format!("login:{email}"));
-    let cookie = create_session(&st, user.id, &secret, &device_key, &req.device.fingerprint, &meta).await?;
-    audit(&st.db, None, Some(user.id), "user.login", json!({}), &meta.ip).await;
+        true
+    } else if crate::passkeys::count(&st, user.id).await? > 0 {
+        // The passkey is the second factor; a password alone never opens a full session.
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, "passkey_required", "Sign in with your passkey"));
+    } else {
+        // No factor yet: a restricted session that can only enrol one. An account that already holds
+        // company keys (created before MFA was mandatory) must first prove its email address too.
+        if holds_keys(&st, user.id).await? {
+            email_code(&st, user.id, &user.email, "enrol", req.email_code.as_deref(), &meta.ip).await?;
+        }
+        false
+    };
+    st.guard.reset(&format!("login:{email}")).await;
+    let cookie = create_session(&st, user.id, &secret, &device_key, &req.device.fingerprint, &meta, mfa).await?;
+    crate::alerts::signed_in(
+        &st,
+        user.id,
+        &req.device.fingerprint,
+        &meta.ip,
+        json!({ "method": "password", "mfa": mfa }),
+    )
+    .await;
     let out = UserOut { id: user.id, name: user.name, email: user.email, totp_enabled: user.totp_enc.is_some() };
     Ok(with_cookie(StatusCode::OK, cookie, json!({ "user": out })))
 }
@@ -604,6 +650,7 @@ struct RecoverIn {
     email: String,
     recovery_key: String,
     new_password: String,
+    email_code: Option<String>,
     #[serde(flatten)]
     device: DeviceIn,
 }
@@ -611,7 +658,7 @@ struct RecoverIn {
 /// Restores an owner's account with a company recovery key: new password, new key pair,
 /// the recovered companies re-granted, every other membership waits for an admin re-grant.
 async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<RecoverIn>) -> AppResult<Response> {
-    st.guard.hit(&format!("recover:{}", meta.ip), 10, 3600)?;
+    st.guard.hit(&format!("recover:{}", meta.ip), 10, 3600).await?;
     let email = req.email.to_lowercase();
     let mut e = Errors::default();
     password_rules(&mut e, "new_password", &req.new_password);
@@ -646,6 +693,8 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
         audit(&st.db, None, Some(user.id), "user.recover_failed", json!({}), &meta.ip).await;
         return Err(invalid());
     }
+    // The recovery key is one factor; a code sent to the account's email is the second.
+    email_code(&st, user.id, &user.email, "recover", req.email_code.as_deref(), &meta.ip).await?;
 
     let salt: [u8; 16] = crypto::random_bytes();
     let keys = derive_keys(&st, &req.new_password, &salt, st.cfg.kdf).await?;
@@ -653,7 +702,7 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     let mut tx = st.db.begin().await?;
     sqlx::query(
         "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, public_key = $5, secret_key_enc = $6, \
-         totp_enc = NULL WHERE id = $1",
+         totp_enc = NULL, totp_last_step = 0 WHERE id = $1",
     )
     .bind(user.id)
     .bind(salt.as_slice())
@@ -676,12 +725,15 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
             .await?;
     }
     sqlx::query("DELETE FROM sessions WHERE user_id = $1").bind(user.id).execute(&mut *tx).await?;
+    // Tokens hold company keys of their own: a recovered account starts without them, like sessions.
+    sqlx::query("DELETE FROM api_tokens WHERE user_id = $1").bind(user.id).execute(&mut *tx).await?;
     tx.commit().await?;
 
     for (cid, ..) in &recovered {
         audit(&st.db, Some(*cid), Some(user.id), "user.recovered", json!({}), &meta.ip).await;
     }
-    let cookie = create_session(&st, user.id, &secret, &device_key, &req.device.fingerprint, &meta).await?;
+    // TOTP and passkeys were bound to the old keys and are gone: the session must enrol a new factor.
+    let cookie = create_session(&st, user.id, &secret, &device_key, &req.device.fingerprint, &meta, false).await?;
     let out = UserOut { id: user.id, name: user.name, email: user.email, totp_enabled: false };
     Ok(with_cookie(StatusCode::OK, cookie, json!({ "user": out })))
 }
@@ -695,8 +747,8 @@ struct ForgotIn {
 /// Emails a single-use reset link. Always answers 204 so it cannot be used to probe for accounts.
 async fn forgot(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<ForgotIn>) -> AppResult<StatusCode> {
     let email = req.email.to_lowercase();
-    st.guard.hit(&format!("forgot-ip:{}", meta.ip), 10, 3600)?;
-    if st.guard.hit(&format!("forgot:{email}"), 3, 3600).is_err() || st.mailer.is_none() {
+    st.guard.hit(&format!("forgot-ip:{}", meta.ip), 10, 3600).await?;
+    if st.guard.hit(&format!("forgot:{email}"), 3, 3600).await.is_err() || st.mailer.is_none() {
         return Ok(StatusCode::NO_CONTENT);
     }
     let user: Option<Uuid> =
@@ -731,7 +783,7 @@ struct ResetIn {
 /// Completes an email reset. The old private key is unrecoverable, so every company membership
 /// waits for an owner/admin re-grant; they are notified and should verify the person first.
 async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<ResetIn>) -> AppResult<Response> {
-    st.guard.hit(&format!("reset:{}", meta.ip), 10, 3600)?;
+    st.guard.hit(&format!("reset:{}", meta.ip), 10, 3600).await?;
     let mut e = Errors::default();
     password_rules(&mut e, "new_password", &req.new_password);
     let device_key = req.device.check(&mut e);
@@ -753,7 +805,7 @@ async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Rese
     let mut tx = st.db.begin().await?;
     sqlx::query(
         "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, public_key = $5, secret_key_enc = $6, \
-         totp_enc = NULL WHERE id = $1",
+         totp_enc = NULL, totp_last_step = 0 WHERE id = $1",
     )
     .bind(user)
     .bind(salt.as_slice())
@@ -775,6 +827,7 @@ async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Rese
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM sessions WHERE user_id = $1").bind(user).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM api_tokens WHERE user_id = $1").bind(user).execute(&mut *tx).await?;
     tx.commit().await?;
 
     let who = format!("{} <{}>", stored.name, stored.email);
@@ -790,7 +843,8 @@ async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Rese
         let (subject, body) = crate::mail::access_lost(&who, &format!("{}/c/{cid}/team", st.cfg.public_url));
         crate::mail::send_later(&st, admins, subject, body);
     }
-    let cookie = create_session(&st, user, &secret, &device_key, &req.device.fingerprint, &meta).await?;
+    // Restricted until a new factor is enrolled; company keys wait for an admin re-grant anyway.
+    let cookie = create_session(&st, user, &secret, &device_key, &req.device.fingerprint, &meta, false).await?;
     let out = UserOut { id: user, name: stored.name, email: stored.email, totp_enabled: false };
     Ok(with_cookie(StatusCode::OK, cookie, json!({ "user": out })))
 }
@@ -807,9 +861,11 @@ async fn me(State(st): State<AppState>, auth: Auth) -> AppResult<Json<serde_json
         .bind(auth.user_id)
         .fetch_one(&st.db)
         .await?;
-    let companies = crate::company::list_for_user(&st, &auth).await?;
+    // Company names are company data: a session without a second factor sees none.
+    let companies = if auth.mfa { json!(crate::company::list_for_user(&st, &auth).await?) } else { json!([]) };
     let mut user =
         json!(UserOut { id: auth.user_id, name: auth.name.clone(), email: auth.email.clone(), totp_enabled });
+    user["mfa"] = json!(auth.mfa);
     user["email_verified"] = json!(crate::passkeys::email_verified(&st, auth.user_id).await?);
     user["passkeys"] = json!(crate::passkeys::count(&st, auth.user_id).await?);
     Ok(Json(json!({
@@ -832,7 +888,7 @@ async fn change_password(
     meta: ReqMeta,
     Input(req): Input<PasswordIn>,
 ) -> AppResult<StatusCode> {
-    st.guard.hit(&format!("password:{}", auth.user_id), 10, 900)?;
+    st.guard.hit(&format!("password:{}", auth.user_id), 10, 900).await?;
     let mut e = Errors::default();
     password_rules(&mut e, "new_password", &req.new_password);
     e.finish()?;
@@ -912,10 +968,14 @@ async fn revoke_one_session(State(st): State<AppState>, auth: Auth, Path(id): Pa
 async fn totp_setup(auth: Auth) -> AppResult<Json<serde_json::Value>> {
     let secret = data_encoding::BASE32_NOPAD.encode(&crypto::random_bytes::<20>());
     let label = format!("Fiscenvo:{}", auth.email).replace('@', "%40").replace(' ', "%20");
-    Ok(Json(json!({
-        "secret": secret,
-        "otpauth_url": format!("otpauth://totp/{label}?secret={secret}&issuer=Fiscenvo&algorithm=SHA1&digits=6&period=30"),
-    })))
+    let url = format!("otpauth://totp/{label}?secret={secret}&issuer=Fiscenvo&algorithm=SHA1&digits=6&period=30");
+    // Rendered here so the browser needs no QR library; it holds nothing the URL does not.
+    let qr = qrcode::QrCode::new(url.as_bytes())
+        .map_err(|e| AppError::internal(format!("qr: {e}")))?
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(200, 200)
+        .build();
+    Ok(Json(json!({ "secret": secret, "otpauth_url": url, "qr_svg": qr })))
 }
 
 #[derive(Deserialize, Default)]
@@ -932,7 +992,8 @@ async fn totp_enable(
     meta: ReqMeta,
     Input(req): Input<TotpIn>,
 ) -> AppResult<StatusCode> {
-    st.guard.hit(&format!("totp:{}", auth.user_id), 10, 900)?;
+    st.guard.hit(&format!("totp:{}", auth.user_id), 10, 900).await?;
+    may_enrol(&st, &auth).await?;
     let secret = data_encoding::BASE32_NOPAD
         .decode(req.secret.to_ascii_uppercase().as_bytes())
         .ok()
@@ -951,6 +1012,7 @@ async fn totp_enable(
         .execute(&st.db)
         .await?;
     audit(&st.db, None, Some(user.id), "user.totp_enabled", json!({}), &meta.ip).await;
+    enrolled_factor(&st, &auth).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -960,7 +1022,7 @@ async fn totp_disable(
     meta: ReqMeta,
     Input(req): Input<TotpIn>,
 ) -> AppResult<StatusCode> {
-    st.guard.hit(&format!("totp:{}", auth.user_id), 10, 900)?;
+    st.guard.hit(&format!("totp:{}", auth.user_id), 10, 900).await?;
     let user = load_user(&st, None, Some(auth.user_id)).await?.ok_or_else(AppError::not_found)?;
     let keys = verify_password(&st, Some(&user), &req.password)
         .await?
@@ -971,14 +1033,134 @@ async fn totp_disable(
     check_totp(&st, user.id, &secret, &req.code, user.totp_last_step)
         .await
         .map_err(|_| AppError::field("code", "invalid"))?;
-    sqlx::query("UPDATE users SET totp_enc = NULL WHERE id = $1").bind(user.id).execute(&st.db).await?;
+    let mut tx = st.db.begin().await?;
+    // The user row lock serialises this with passkey removal, so the last factor cannot go.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE").bind(user.id).execute(&mut *tx).await?;
+    let passkeys: i64 = sqlx::query_scalar("SELECT count(*) FROM passkeys WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if passkeys == 0 {
+        return Err(last_factor());
+    }
+    sqlx::query("UPDATE users SET totp_enc = NULL, totp_last_step = 0 WHERE id = $1")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     audit(&st.db, None, Some(user.id), "user.totp_disabled", json!({}), &meta.ip).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub(crate) fn last_factor() -> AppError {
+    AppError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "last_factor",
+        "This is your last second factor. Add another passkey or an authenticator app first.",
+    )
+}
+
+/// True when the user has at least one company key (a membership not waiting for a re-grant).
+async fn holds_keys(st: &AppState, user: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memberships WHERE user_id = $1 AND wrapped_dek IS NOT NULL)")
+        .bind(user)
+        .fetch_one(&st.db)
+        .await?)
+}
+
+/// A session without a second factor may enrol a first one only: a user who already has a factor must
+/// sign in again with it instead of adding another.
+pub(crate) async fn may_enrol(st: &AppState, auth: &Auth) -> AppResult<()> {
+    if auth.mfa {
+        return Ok(());
+    }
+    let has_factor: bool = sqlx::query_scalar(
+        "SELECT totp_enc IS NOT NULL OR EXISTS (SELECT 1 FROM passkeys WHERE user_id = $1) FROM users WHERE id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_one(&st.db)
+    .await?;
+    if has_factor {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "mfa_reauth_required",
+            "Sign in again with your passkey or authenticator code",
+        ));
+    }
+    Ok(())
+}
+
+/// The session that just enrolled a first factor becomes a full one.
+pub(crate) async fn enrolled_factor(st: &AppState, auth: &Auth) -> AppResult<()> {
+    if !auth.mfa && auth.token.is_none() {
+        sqlx::query("UPDATE sessions SET mfa = true WHERE id_hash = $1").bind(&auth.id_hash).execute(&st.db).await?;
+    }
+    Ok(())
+}
+
+/// The second proof for recovery and for enrolling a first factor on an account that holds company
+/// keys: a 6-digit code sent to the account's email. Without `code`, a new one is sent and
+/// `email_code_required` returned. A code expires after 10 minutes or 5 wrong attempts.
+async fn email_code(
+    st: &AppState,
+    user: Uuid,
+    email: &str,
+    purpose: &str,
+    code: Option<&str>,
+    ip: &str,
+) -> AppResult<()> {
+    if st.mailer.is_none() {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "email_code_unavailable",
+            "This step needs a code by email, and this server cannot send email. Ask the administrator to set up email.",
+        ));
+    }
+    let hash = |code: &str| crypto::sha256(format!("{user}:{purpose}:{code}").as_bytes());
+    let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
+        st.guard.hit(&format!("email-code:{user}"), 5, 3600).await?;
+        let code = format!("{:06}", u32::from_le_bytes(crypto::random_bytes()) % 1_000_000);
+        sqlx::query(
+            "INSERT INTO email_codes (user_id, purpose, code_hash, expires_at) \
+             VALUES ($1, $2, $3, now() + interval '10 minutes') \
+             ON CONFLICT (user_id, purpose) DO UPDATE SET code_hash = EXCLUDED.code_hash, attempts = 0, \
+             expires_at = EXCLUDED.expires_at",
+        )
+        .bind(user)
+        .bind(purpose)
+        .bind(hash(&code).as_slice())
+        .execute(&st.db)
+        .await?;
+        let (subject, body) = crate::mail::email_code(&code);
+        crate::mail::send_later(st, vec![email.to_string()], subject, body);
+        audit(&st.db, None, Some(user), "user.email_code_sent", json!({ "purpose": purpose }), ip).await;
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, "email_code_required", "Enter the code we emailed you"));
+    };
+    // One statement validates and consumes the code, so two concurrent requests cannot both use it.
+    let used = sqlx::query(
+        "DELETE FROM email_codes WHERE user_id = $1 AND purpose = $2 AND expires_at > now() AND attempts < 5 \
+         AND code_hash = $3",
+    )
+    .bind(user)
+    .bind(purpose)
+    .bind(hash(code).as_slice())
+    .execute(&st.db)
+    .await?;
+    if used.rows_affected() == 1 {
+        return Ok(());
+    }
+    sqlx::query("UPDATE email_codes SET attempts = attempts + 1 WHERE user_id = $1 AND purpose = $2")
+        .bind(user)
+        .bind(purpose)
+        .execute(&st.db)
+        .await?;
+    audit(&st.db, None, Some(user), "user.email_code_failed", json!({ "purpose": purpose }), ip).await;
+    Err(AppError::new(StatusCode::UNAUTHORIZED, "invalid_email_code", "Wrong or expired code"))
+}
+
 /// Re-checks the caller's password for sensitive actions (e.g. new recovery key).
 pub async fn confirm_password(st: &AppState, user: Uuid, password: &str) -> AppResult<()> {
-    st.guard.hit(&format!("password:{user}"), 10, 900)?;
+    st.guard.hit(&format!("password:{user}"), 10, 900).await?;
     let stored = load_user(st, None, Some(user)).await?.ok_or_else(AppError::not_found)?;
     verify_password(st, Some(&stored), password).await?.ok_or_else(|| AppError::field("password", "invalid"))?;
     Ok(())
@@ -996,24 +1178,5 @@ mod tests {
         assert!(ip_matches(IpBinding::Subnet, "2001:db8:1::1", "2001:db8:1:ffff::2"));
         assert!(!ip_matches(IpBinding::Subnet, "2001:db8:1::1", "10.1.2.3"));
         assert!(ip_matches(IpBinding::Off, "1.1.1.1", "8.8.8.8"));
-    }
-
-    #[test]
-    fn rate_limit_window() {
-        let g = Guard::new();
-        for _ in 0..3 {
-            g.hit("k", 3, 60).unwrap();
-        }
-        assert!(g.hit("k", 3, 60).is_err());
-        g.reset("k");
-        assert!(g.hit("k", 3, 60).is_ok());
-    }
-
-    #[test]
-    fn replay_cache() {
-        let g = Guard::new();
-        let ts = now_secs() * 1000;
-        assert!(g.fresh_signature(b"sig", ts));
-        assert!(!g.fresh_signature(b"sig", ts));
     }
 }

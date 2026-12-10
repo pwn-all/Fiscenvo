@@ -6,7 +6,7 @@
 	import { date } from '#lib/format.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { addPasskey, passkeyErrorText, passkeysAvailable } from '#lib/passkeys.ts';
-	import { loadMe, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, loadMe, toast, toastError } from '#lib/state.svelte.ts';
 	import Icon from './Icon.svelte';
 
 	type Passkey = { id: string; name: string; created_at: string; last_used_at: string | null };
@@ -14,6 +14,8 @@
 	let busy = $state(false);
 	let editing = $state<string | null>(null);
 	let draft = $state('');
+	// MFA is mandatory: the last passkey stays unless an authenticator app is on.
+	const lastFactor = $derived(items?.length === 1 && !app.me?.user.totp_enabled);
 
 	const load = async () => (items = await get<Passkey[]>('/api/auth/passkeys').catch(() => []));
 	onMount(load);
@@ -91,11 +93,14 @@
 						</span>
 						<span class="row">
 							<button class="btn sm ghost" onclick={() => ((editing = p.id), (draft = p.name))}>{t('pk.rename')}</button>
-							<button class="btn sm danger" onclick={() => remove(p)}>{t('pk.remove')}</button>
+							<button class="btn sm danger" onclick={() => remove(p)} disabled={lastFactor} title={lastFactor ? t('mfa.last_factor_hint') : undefined}>
+								{t('pk.remove')}
+							</button>
 						</span>
 					</li>
 				{/each}
 			</ul>
+			{#if lastFactor}<p class="small muted">{t('mfa.last_factor_hint')}</p>{/if}
 		{:else}
 			<p class="small muted">{t('pk.none')}</p>
 		{/if}

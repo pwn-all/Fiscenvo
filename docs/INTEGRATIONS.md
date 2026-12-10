@@ -3,16 +3,42 @@
 Fiscenvo can be driven by AI assistants (Claude, ChatGPT, Grok, Gemini CLI) and by your own programs.
 Everything they do goes through the same functions, validation, roles and audit trail as the app.
 
+## AI is switched on per company
+
+AI is optional and **off by default in every company**. Only an owner or admin can switch it on, in
+Settings → AI assistant, after confirming that they decide this and take responsibility for it
+(`PUT /api/companies/:cid/ai/enabled` with `{ "enabled": true, "consent": true }`; who and when is
+stored and shown, and audited as `ai.enabled`). There is no account-wide switch: each company is a
+separate decision. While AI is off in a company:
+
+- no AI feature runs there: the chat assistant, AI receipt and document reading, item suggestions,
+  bank categorisation, return reviews and cloud voice all answer `403 ai_disabled`, and no AI provider
+  can be chosen;
+- no API token or AI connector can reach it, and none can be created or approved for it.
+
+Receipt reading on the device (Tesseract.js, or Chrome's built-in model) sends nothing out and keeps
+working. Browser speech input is the browser's own feature and is not covered by this switch.
+
+Switching AI off (`{ "enabled": false }`, owner or admin, never a token) deletes every token's and
+connector's grant for the company, deletes tokens left with no company, and **rotates the company
+key**, so a token secret copied earlier plus an old database copy cannot read anything written
+afterwards. Audited as `ai.disabled`.
+
 ## Security model
 
-- **A token is a headless session.** On creation the user's X25519 private key is wrapped under a
-  key derived (HKDF) from a 256-bit token secret. The server stores only a hash of the secret and the
-  wrapped key. Presenting the token unlocks the user's key for that request; the company key is then
-  unwrapped from the membership exactly as for a browser session. Consequences:
+- **A token has its own key pair.** On creation the server generates an X25519 key pair for the
+  token and wraps its private key under a key derived (HKDF) from a 256-bit token secret. The server
+  stores only a hash of the secret, the wrapped private key and the public key.
+- **It holds only the companies it was granted.** The member picks the companies (only those where AI
+  is on); each company key is sealed to the token's public key (`token_company_keys`). The token
+  never holds the member's own key, so it **cannot** open any other company of the member: there is
+  no key to open it with, whatever the code or the server does. A company not granted returns 404.
+  Consequences:
   - the server still cannot read company data without a secret a user holds;
-  - key rotation keeps tokens working (they wrap the user's key, not the company key);
-  - removing a member cuts off all their tokens (no membership, no company key).
-- **One company per token.** Any other company returns 404.
+  - key rotation re-seals the new company key to every granted token, as to members;
+  - removing a member deletes their tokens' grants for that company; a token left with no company is
+    deleted; a password reset or account recovery deletes all the user's tokens;
+  - every request also needs the person to still be a member, with their current role.
 - **Scopes** (`read`, `write`, `full`) limit both the HTTP API and MCP tools, on top of the role:
 
   | Scope | HTTP API | MCP tools |
@@ -23,10 +49,14 @@ Everything they do goes through the same functions, validation, roles and audit 
 
 - **Never reachable with a token:** account endpoints (`/api/auth/*`), company creation, team and
   key management (`members`, `invitations`, `rotate-key`, `recovery-key`), token management itself
-  (`tokens`), backup export/import, and the in-app chat (`chats`, whose confirmations are for people).
+  (`tokens`), the AI switch (`ai/enabled`), backup export/import, and the in-app chat (`chats`, whose
+  confirmations are for people).
 - Tokens are shown once (`einv_<id>_<secret>`), can expire after 30, 90 or 365 days or never, record
-  last use (time and IP), and can be revoked by their owner; owners and admins see and can revoke every
-  token in the company. Every action through a token is audited with `via_token: <token name>`.
+  last use (time and IP), and can be revoked by their owner everywhere. Owners and admins see every
+  token that reaches their company and can cut it off from that company. Every action through a token
+  is audited with `via_token: <token name>`; creating or approving one is audited in each granted company.
+- **Upgrading:** tokens and connectors created before this model wrapped the member's own key, so the
+  upgrade (migration 0020) deletes them; AI must be switched on per company and AI apps connected again.
 - Per-token rate limits: 600 requests per minute on the API, 120 MCP tool calls per minute.
 
 ## OAuth 2.1 (for AI connectors)
@@ -39,7 +69,8 @@ AI apps sign in without copying tokens:
 2. Dynamic client registration: `POST /oauth/register` (RFC 7591). Public clients only (no secret);
    redirect URIs must be `https`, or `http` on `localhost` / `127.0.0.1` / `[::1]`.
 3. Authorization code + PKCE `S256` only. `/oauth/authorize` is a page in the app: the user signs in
-   if needed, chooses the company and scope, and approves or denies. Redirect URIs must match exactly,
+   if needed, chooses the companies (only those where AI is on are offered) and the scope, and approves
+   or denies. Redirect URIs must match exactly,
    except the port of a loopback (`http`) redirect, which desktop apps and CLIs choose at run time
    (OAuth 2.1 §8.4.2). Every redirect, including errors, carries `iss` (RFC 9207).
 4. Resource indicators (RFC 8707): a `resource` other than `<PUBLIC_URL>/mcp` or `<PUBLIC_URL>` is
@@ -57,9 +88,10 @@ AI apps sign in without copying tokens:
 7. Revocation: `POST /oauth/revoke` (RFC 7009, form `token=`) with either token ends the grant;
    revoking it in Settings → Integrations does the same.
 
-Like access tokens, a refresh token wraps the user's key under a key derived from its own secret; the
-server stores only hashes, so a database copy cannot use or renew a connection. The token list shows an
-OAuth connection's expiry as its refresh token's.
+Like access tokens, a refresh token wraps the grant's private key under a key derived from its own
+secret, and each refresh re-wraps it under the new secrets; the server stores only hashes, so a database
+copy cannot use or renew a connection. The token list shows an OAuth connection's expiry as its refresh
+token's.
 
 ## MCP server
 
@@ -70,11 +102,18 @@ Authentication: `Authorization: Bearer <token>` (an API token or an OAuth access
 
 Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
 
-- `tools/list` returns the tools the member's role and the token's scope allow, from the shared tool
-  registry (every module contributes its tools). Annotations: `readOnlyHint` for read tools,
+- `tools/list` returns `list_companies` and the tools the token's scope allows for the member's
+  highest role among the granted companies, from the shared tool registry (every module contributes
+  its tools). Every tool takes a `company_id` argument, required when the connection has several
+  companies (one company is the default otherwise). Annotations: `readOnlyHint` for read tools,
   `destructiveHint: true` for critical tools (issue, submit, delete, approve), `idempotentHint` for reads.
-- `tools/call` returns the result as text JSON plus `structuredContent`; failures come back as
-  `isError: true` results. Write and critical calls are audited as `mcp.tool`.
+- `list_companies` returns the granted companies (id, name, role); nothing else is visible.
+- `tools/call` opens the named company with the token's own key and checks the member's role there;
+  a company that was not granted is refused. It returns the result as text JSON plus
+  `structuredContent`; failures come back as `isError: true` results. Write and critical calls are
+  audited as `mcp.tool`.
+- The in-app assistant and MCP tools act in one company per call; no tool reads across companies
+  (group consolidation is not offered to AI).
 
 ## In-app assistant: critical actions
 
@@ -125,12 +164,13 @@ Checked against official documentation on 10 December 2026 unless marked otherwi
 
 | Method | Path | Auth | Notes |
 | ------ | ---- | ---- | ----- |
-| GET / POST | `/api/companies/:cid/tokens` | session | list (own; all for admins) / create `{ name, scope, expires_days: 30\|90\|365\|null }` → `{ token }` once |
-| DELETE | `/api/companies/:cid/tokens/:id` | session | revoke (own; any for admins) |
+| PUT | `/api/companies/:cid/ai/enabled` | session, owner/admin | `{ enabled, consent }` (consent required to switch on) → `{ ai_enabled, ai_enabled_by, ai_enabled_at, ai_consent_version }`; switching off revokes grants and rotates the key |
+| GET / POST | `/api/companies/:cid/tokens` | session | list tokens reaching this company (own; all for admins), each with `companies` / create `{ name, scope, expires_days: 30\|90\|365\|null, company_ids? }` (default: this company; AI must be on in each, else 422 `company_ids: ai_disabled`) → `{ token, companies }` once |
+| DELETE | `/api/companies/:cid/tokens/:id` | session | own token: revoke everywhere; admins: cut another member's token off this company |
 | GET / PUT | `/api/companies/:cid/ai/autonomy` | session | `{ autonomy: "prepare"\|"ask"\|"auto" }`; PUT needs admin |
 | POST | `/api/companies/:cid/chats/:id/actions/:action` | session | `{ confirm }` for a prepared critical action |
 | GET | `/api/oauth/client?client_id&redirect_uri[&resource]` | public | consent screen: `{ client_name, redirect_ok, resource_ok, issuer }` |
-| POST | `/api/oauth/authorize` | session | `{ client_id, company_id, redirect_uri, code_challenge, code_challenge_method: "S256", scope, state, resource? }` → `{ redirect_to }` |
+| POST | `/api/oauth/authorize` | session | `{ client_id, company_ids, redirect_uri, code_challenge, code_challenge_method: "S256", scope, state, resource? }` (AI must be on in each company) → `{ redirect_to }` |
 | POST | `/oauth/register` | public | RFC 7591 |
 | POST | `/oauth/token` | public | form-encoded `authorization_code` + PKCE, or `refresh_token` |
 | POST | `/oauth/revoke` | public | RFC 7009, form `token=`; always 200 |

@@ -73,7 +73,7 @@
 				error = errorText(e);
 			}
 			// Optional context: hide AI / integrator actions when these can't be read.
-			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.provider !== 'none'), () => {});
+			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
 			get<FilingProvider>(`/api/companies/${cid}/filing-provider`).then((s) => (provider = s.provider), () => {});
 		});
 	});

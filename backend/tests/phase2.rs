@@ -203,7 +203,8 @@ async fn expenses_filings_email_and_ai() {
 
     // --- AI: Claude review of the return, ChatGPT reading a receipt -------------------------------------
     let (status, _) = ceo.call("POST", &format!("{fpath}/ai-review"), None).await;
-    assert_eq!(status, StatusCode::CONFLICT, "AI is off by default");
+    assert_eq!(status, StatusCode::FORBIDDEN, "AI is off by default");
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
     let (status, _) =
         ceo.call("PUT", &format!("{base}/ai"), Some(json!({ "provider": "anthropic", "api_key": "sk-test" }))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "consent is required");
@@ -340,6 +341,8 @@ async fn expenses_filings_email_and_ai() {
     assert_eq!(status, StatusCode::OK, "{res}");
     let (status, _) = fresh.send(fresh.request("POST", "/api/auth/reset", &body.to_string(), false)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "reset links are single-use");
+    // The reset wiped the old factor with the old keys: enrol a new one before anything else.
+    fresh.enrol_totp(&format!("acct-{run}@falcon.ae"), "a new long passphrase").await;
     assert_eq!(fresh.ok("GET", "/api/me", None).await["companies"][0]["has_key"], false);
     wait_mail(&inbox, "Restore access").await;
     let acct_id = fresh.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();

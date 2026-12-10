@@ -43,8 +43,8 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | Status | `error` codes |
 | ------ | ------------- |
 | 400 | `bad_request` |
-| 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
-| 403 | `forbidden`, `no_key_access` (membership exists but the company key has not been (re)granted yet) |
+| 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
+| 403 | `forbidden`, `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
 | 409 | `conflict`, `email_taken`, `key_rotated` (retry the request) |
 | 422 | `validation_failed` |
@@ -81,22 +81,38 @@ bound network (`SESSION_IP_BINDING=strict|subnet|off`). A binding mismatch revok
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | POST | `/api/auth/register` | `{name, email, password, device_key, fingerprint}` | `201 {user}` + cookie |
-| POST | `/api/auth/login` | `{email, password, totp?, device_key, fingerprint}` | `200 {user}` + cookie, or `401 totp_required` |
-| POST | `/api/auth/recover` | `{email, recovery_key, new_password, device_key, fingerprint}` | `200 {user}` + cookie |
+| POST | `/api/auth/login` | `{email, password, totp?, email_code?, device_key, fingerprint}` | `200 {user}` + cookie, or `401 totp_required` / `passkey_required` / `email_code_required` |
+| POST | `/api/auth/recover` | `{email, recovery_key, new_password, email_code?, device_key, fingerprint}` | `200 {user}` + cookie, or `401 email_code_required` |
 | POST | `/api/auth/logout` | – | `204` |
-| GET | `/api/me` | – | `{user, companies: [CompanyRef]}` |
+| GET | `/api/me` | – | `{user, companies: [CompanyRef]}` (`companies` is empty while `user.mfa` is false) |
 | POST | `/api/auth/password` | `{current_password, new_password}` | `204` (other sessions revoked) |
 | GET | `/api/auth/sessions` | – | `[Session]`, the 100 most recently used |
 | DELETE | `/api/auth/sessions/:id` | – | `204` |
-| POST | `/api/auth/totp/setup` | – | `{secret, otpauth_url}` (nothing stored yet) |
-| POST | `/api/auth/totp/enable` | `{secret, code, password}` | `204` |
-| POST | `/api/auth/totp/disable` | `{code, password}` | `204` |
+| POST | `/api/auth/totp/setup` | – | `{secret, otpauth_url, qr_svg}` (nothing stored yet) |
+| POST | `/api/auth/totp/enable` | `{secret, code, password}` | `204`; a session without a second factor becomes a full one |
+| POST | `/api/auth/totp/disable` | `{code, password}` | `204`, or `422 last_factor` when no passkey is left |
 
 Passwords must be 12–256 characters.
 
+**Mandatory second factor.** Every account needs TOTP or a passkey (docs/SECURITY-MODEL.md,
+"Multi-factor authentication"). A session is *restricted* until one is proven or enrolled: only
+`GET /api/me`, `POST /api/auth/logout`, the TOTP setup/enable endpoints, the passkey options/register
+endpoints and `POST /api/auth/verify-email/resend` answer; everything else returns
+`403 mfa_setup_required`. Registration, recovery and password reset open restricted sessions; a
+password sign-in opens one only for an account without any factor. A restricted session of a user who
+already has a factor cannot enrol another (`403 mfa_reauth_required`): sign in again with it.
+
+- **Login:** TOTP accounts send `totp`. Passkey-only accounts get `401 passkey_required` and must use
+  the passkey sign-in. An account without a factor that already holds company keys gets
+  `401 email_code_required` and a 6-digit code by email; it repeats the request with `email_code`.
+- **Recover:** the first valid request (correct recovery key) emails a code and returns
+  `401 email_code_required`; repeat it with `email_code`.
+- Codes are valid for 10 minutes and 5 attempts; asking again sends a new one (5 per hour). Without
+  SMTP these steps return `403 email_code_unavailable`: there is no single-factor fallback.
+
 ```ts
-type User = { id: string; name: string; email: string; totp_enabled: boolean };
-type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean };
+type User = { id: string; name: string; email: string; totp_enabled: boolean; email_verified: boolean; passkeys: number; mfa: boolean };
+type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean; ai_enabled: boolean };
 type Role = "owner" | "admin" | "accountant" | "viewer";
 type Session = { id: string; created_at: string; last_seen_at: string; ip: string; user_agent: string; current: boolean };
 ```
@@ -318,6 +334,37 @@ Rounding is half away from zero to 2 decimals (`round2`).
 `provider` is `"none"`, `"sandbox"` (built-in simulator that accepts valid documents) or `"http"`
 (generic connector, see `docs/E-INVOICING.md`). `api_key` is write-only; omit it to keep the stored key.
 
+## Company email server (SMTP)
+
+Owners and admins only (403 otherwise); API tokens are refused. Rules: `docs/SECURITY-MODEL.md`.
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/smtp` | – | `SmtpOut` |
+| PUT | `/api/companies/:cid/smtp` | `SmtpIn` | `SmtpOut`; 422 field errors |
+| DELETE | `/api/companies/:cid/smtp` | – | 204: company mail goes through the instance server again |
+| POST | `/api/companies/:cid/smtp/test` | – | `{ok: true, to}` (the caller's email); 409 `smtp_not_configured`; 502 `smtp_connect_failed` \| `smtp_tls_failed` \| `smtp_auth_failed` \| `smtp_rejected`; 429 after 5 per 10 minutes |
+
+```ts
+type SmtpIn = {
+  host: string;                 // name or IP; must resolve to a public address
+  port: 25 | 465 | 587 | 2525;
+  security: "starttls" | "tls"; // STARTTLS required, or implicit TLS; no plaintext option
+  username?: string;            // both empty: no sign-in
+  password?: string;            // write-only; empty or absent keeps the stored one
+  from_email: string;
+  from_name?: string;           // empty: the company name on documents
+  reply_to?: string;            // empty: the company email
+};
+type SmtpOut = { configured: false } | ({ configured: true; has_password: boolean } & Omit<SmtpIn, "password">);
+```
+
+Field errors: `host` `invalid` \| `private_address` \| `unresolved`, `port` `invalid`, `security` `invalid`,
+`from_email`/`reply_to` `invalid_email`, `password` `required` (a username without a stored password).
+When configured, documents to customers, payment reminders, purchase orders, review requests and team
+notifications go through it, and `email_enabled` on sales cards and settings is true even without
+`SMTP_URL`.
+
 ## Team and keys
 
 | Method | Path | Body | Response |
@@ -380,8 +427,13 @@ Issued invoices minus issued credit notes, by issue date.
 
 ## Instance features
 
-`GET /api/health` → `{ ok, version, email: boolean }`. `email` is `true` when SMTP is configured; the UI
-shows "Forgot password?" only then. `GET /api/me` also returns `features: { email: boolean }`.
+`GET /api/health` → `{ ok, version, email: boolean, residency }`. `email` is `true` when SMTP is configured;
+the UI shows "Forgot password?" only then. `GET /api/me` also returns `features: { email: boolean }`.
+
+`residency` = `{ mode: "off" | "ae", services: { anthropic, openai, xai, google, stripe, gleif: boolean } }`:
+in `ae` mode a service is `true` only when its host is in `RESIDENCY_ALLOWED_HOSTS`; the UI disables the
+others. Saving a provider that is not allowed (AI, voice, Stripe, an ASP or filing endpoint) fails with
+`422` and the field error `residency_blocked`; calling one fails with `403 residency_blocked`.
 
 ## Password reset by email
 
@@ -393,7 +445,8 @@ shows "Forgot password?" only then. `GET /api/me` also returns `features: { emai
 The email contains `{PUBLIC_URL}/reset#{token}` (valid 1 hour, single use). Because company keys are
 sealed to the old key pair, a reset **does not restore data access**: every membership becomes
 `has_key: false` until an owner/admin uses *Restore access* (owners and admins are emailed). Owners can
-instead use `/recover` with the recovery key. Two-factor is switched off by a reset.
+instead use `/recover` with the recovery key. TOTP and passkeys are switched off by a reset, and the
+new session is restricted until a new second factor is enrolled.
 
 Invitations: `POST /api/companies/:cid/invitations` now also returns `emailed: boolean` (the link is
 emailed to the invitee when SMTP is configured; it is still returned for copying).
@@ -540,8 +593,16 @@ Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, 
 
 ## AI assistant settings
 
+AI is switched on per company first: `PUT /api/companies/:cid/ai/enabled` (owner/admin, never a token)
+with `{ enabled: true, consent: true }`, where `consent` confirms that they decide to switch AI on and
+take responsibility. `{ enabled: false }` revokes every API token and AI connector grant for the company
+and rotates the company key. Response: `{ ai_enabled, ai_enabled_by, ai_enabled_at, ai_consent_version }`.
+While AI is off every AI feature answers `403 ai_disabled`, a provider (or cloud voice) cannot be
+chosen, and no token can reach the company ([INTEGRATIONS.md](INTEGRATIONS.md#ai-is-switched-on-per-company)).
+
 `GET/PUT /api/companies/:cid/ai` (PUT admin+):
-`{ provider: "none" | "anthropic" | "openai" | "xai" | "google", model: string, api_key?: string, has_api_key: boolean, consent: boolean, catalog, voice }`.
+`{ provider: "none" | "anthropic" | "openai" | "xai" | "google", model: string, api_key?: string, has_api_key: boolean, consent: boolean, catalog, voice }`,
+plus the switch fields above.
 Default models are the economy tier of `catalog`: `anthropic` → `claude-haiku-5-5`, `openai` → `gpt-6-luna`,
 `xai` → `grok-4.3`, `google` → `gemini-3.5-flash-lite` (any other id can be set). Google is called through
 `generateContent` (`x-goog-api-key`), which keeps no conversation state on Google's side.

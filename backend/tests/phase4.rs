@@ -218,6 +218,9 @@ async fn payments_and_agent() {
 
     // --- AI agent --------------------------------------------------------------------------------
     let (status, err) = ceo.call("POST", &format!("{base}/chats"), Some(json!({ "message": "hi" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("ai_disabled")));
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/chats"), Some(json!({ "message": "hi" }))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("ai_not_configured")));
     ceo.ok(
         "PUT",

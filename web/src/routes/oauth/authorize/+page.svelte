@@ -1,5 +1,6 @@
 <script lang="ts">
-	// OAuth 2.1 consent: an AI assistant (MCP client) asks to act as the signed-in user in one company.
+	// OAuth 2.1 consent: an AI assistant (MCP client) asks to act as the signed-in user, in the
+	// companies they pick among those where AI is switched on.
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -8,7 +9,6 @@
 	import { app, errorText, loadMe } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import AuthShell from '#lib/components/AuthShell.svelte';
-	import Field from '#lib/components/Field.svelte';
 
 	type Scope = 'read' | 'write' | 'full';
 	const q = page.url.searchParams;
@@ -25,10 +25,10 @@
 	let clientName = $state('');
 	let issuer = '';
 	let status = $state<'loading' | 'ready' | 'invalid' | 'busy'>('loading');
-	let company = $state('');
+	let picked = $state<string[]>([]);
 	let error = $state('');
 
-	const companies = $derived((app.me?.companies ?? []).filter((c) => c.has_key));
+	const companies = $derived((app.me?.companies ?? []).filter((c) => c.has_key && c.ai_enabled));
 	const host = $derived.by(() => {
 		try {
 			return new URL(req.redirect_uri).host;
@@ -65,8 +65,11 @@
 			else error = errorText(e);
 			return;
 		}
+		// No second factor yet: set one up first; the MFA page brings the user back here afterwards.
+		if (!app.me?.user.mfa) return void goto('/mfa');
 		sessionStorage.removeItem('oauth_return');
-		company = companies.find((c) => c.id === localStorage.getItem('last_company'))?.id ?? companies[0]?.id ?? '';
+		const last = companies.find((c) => c.id === localStorage.getItem('last_company')) ?? companies[0];
+		picked = last ? [last.id] : [];
 		status = 'ready';
 	});
 
@@ -74,7 +77,7 @@
 		status = 'busy';
 		error = '';
 		try {
-			const r = await post<{ redirect_to: string }>('/api/oauth/authorize', { ...req, scope, company_id: company });
+			const r = await post<{ redirect_to: string }>('/api/oauth/authorize', { ...req, scope, company_ids: picked });
 			location.href = r.redirect_to;
 		} catch (e) {
 			error = errorText(e);
@@ -108,7 +111,13 @@
 	{:else}
 		<div class="stack">
 			{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
-			<Field id="oauth-company" label={t('oauth.company')} bind:value={company} options={companies.map((c) => ({ value: c.id, label: c.name }))} />
+			<fieldset class="stack tight" aria-describedby="oauth-companies-hint">
+				<legend class="label">{t('oauth.company')}</legend>
+				{#each companies as c (c.id)}
+					<label class="check"><input type="checkbox" value={c.id} bind:group={picked} /><span>{c.name}</span></label>
+				{/each}
+				<span id="oauth-companies-hint" class="small muted">{t('aisc.companies_hint')}</span>
+			</fieldset>
 			<fieldset class="stack tight">
 				<legend class="label">{t('intg.scope')}</legend>
 				{#each ['read', 'write', 'full'] as const as s (s)}
@@ -122,7 +131,7 @@
 			<p class="small muted">{t('oauth.redirect', { host })}</p>
 			<div class="row end">
 				<button type="button" class="btn ghost" onclick={deny} disabled={status === 'busy'}>{t('oauth.deny')}</button>
-				<button type="button" class="btn primary" onclick={approve} disabled={status === 'busy' || !company}>
+				<button type="button" class="btn primary" onclick={approve} disabled={status === 'busy' || !picked.length}>
 					{status === 'busy' ? t('common.loading') : t('oauth.approve')}
 				</button>
 			</div>

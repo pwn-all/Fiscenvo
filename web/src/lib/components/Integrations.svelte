@@ -2,7 +2,7 @@
 	// Settings → Integrations: API tokens, the MCP server URL and connection guides for AI assistants.
 	import { del, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
 	import Field from './Field.svelte';
@@ -24,10 +24,16 @@
 		last_used_at: string | null;
 		last_used_ip: string | null;
 		expired: boolean;
+		companies: string[];
 	};
 
 	let tokens = $state<Token[] | null>(null);
-	let form = $state<{ name: string; scope: Scope; expires: string }>({ name: '', scope: 'write', expires: '90' });
+	let form = $state<{ name: string; scope: Scope; expires: string; companies: string[] }>({ name: '', scope: 'write', expires: '90', companies: [] });
+	// A token reaches only companies where AI is switched on (the server checks it again).
+	const mine = $derived(app.me?.companies ?? []);
+	const aiOn = $derived(!!mine.find((c) => c.id === cid)?.ai_enabled);
+	const eligible = $derived(mine.filter((c) => c.has_key && c.ai_enabled));
+	const nameOf = (id: string) => mine.find((c) => c.id === id)?.name || t('aisc.other_company');
 	let errs = $state<Record<string, string>>({});
 	let busy = $state(false);
 	let created = $state<string | null>(null); // the new token, shown once
@@ -39,7 +45,7 @@
 	const CHECKED = '2026-12-10';
 
 	$effect(() => {
-		cid;
+		form.companies = [cid];
 		load();
 	});
 
@@ -53,14 +59,15 @@
 
 	async function create(e: SubmitEvent) {
 		e.preventDefault();
-		errs = form.name.trim() ? {} : { name: 'required' };
-		if (errs.name) return;
+		errs = { ...(form.name.trim() ? {} : { name: 'required' }), ...(form.companies.length ? {} : { company_ids: 'required' }) };
+		if (Object.keys(errs).length) return;
 		busy = true;
 		try {
 			const res = await post<{ token: string }>(`/api/companies/${cid}/tokens`, {
 				name: form.name.trim(),
 				scope: form.scope,
-				expires_days: form.expires === 'never' ? null : Number(form.expires)
+				expires_days: form.expires === 'never' ? null : Number(form.expires),
+				company_ids: form.companies
 			});
 			created = res.token;
 			showCreated = true;
@@ -168,8 +175,19 @@
 			<h2>{t('intg.tokens')}</h2>
 			<p class="small muted">{t('intg.tokens_intro')}</p>
 		</div>
+		{#if !aiOn}
+			<div class="alert info" role="status">{t('aisc.tokens_off')} <a href="/c/{cid}/settings?tab=ai">{t('aisc.tokens_go')}</a></div>
+		{:else}
 		<form class="stack" onsubmit={create} novalidate>
 			<Field id="tok-name" label={t('intg.name')} bind:value={form.name} hint={t('intg.name_hint')} error={errs.name} maxlength={80} />
+			<fieldset class="stack tight" aria-describedby="tok-companies-hint">
+				<legend class="label">{t('aisc.companies')}</legend>
+				{#each eligible as c (c.id)}
+					<label class="check"><input type="checkbox" value={c.id} bind:group={form.companies} /><span>{c.name}</span></label>
+				{/each}
+				<span id="tok-companies-hint" class="small muted">{t('aisc.companies_hint')}</span>
+				{#if errs.company_ids}<span class="err" role="alert">{errs.company_ids === 'ai_disabled' ? t('err.ai_disabled') : t('aisc.pick_one')}</span>{/if}
+			</fieldset>
 			<fieldset class="stack tight">
 				<legend class="label">{t('intg.scope')}</legend>
 				{#each SCOPES as s (s)}
@@ -194,6 +212,7 @@
 				<button class="btn primary create" type="submit" disabled={busy}><Icon name="key" size={18} />{t('intg.create')}</button>
 			</div>
 		</form>
+		{/if}
 
 		{#if !tokens}
 			<div class="skeleton" style="height: 80px"></div>
@@ -215,6 +234,7 @@
 								· {tok.last_used_at ? t('intg.last_used', { date: dateTime(tok.last_used_at), ip: tok.last_used_ip ?? '' }) : t('intg.never_used')}
 								{#if tok.expires_at && !tok.expired} · {t('intg.expires_on', { date: date(tok.expires_at) })}{/if}
 							</span>
+							<span class="small muted">{t('aisc.companies')}: {tok.companies.map(nameOf).join(' · ')}</span>
 						</span>
 						<button type="button" class="btn sm danger" onclick={() => revoke(tok)}>{t('intg.revoke')}</button>
 					</li>

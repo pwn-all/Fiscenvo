@@ -109,7 +109,7 @@ fn now() -> String {
 }
 
 fn email_off() -> AppError {
-    AppError::conflict("email_disabled", "Email is not configured on this server (SMTP_URL)")
+    AppError::conflict("email_disabled", "No SMTP server is configured for this company or this server")
 }
 
 // ---------------------------------------------------------------------------
@@ -796,7 +796,7 @@ async fn revoke_share(
 /// Public: the encrypted snapshot behind a share link. Without the key from the URL fragment it is
 /// unreadable, so this needs no authentication.
 async fn public_share(State(st): State<AppState>, meta: ReqMeta, Path(id): Path<Uuid>) -> AppResult<Response> {
-    st.guard.hit(&format!("share:{}", meta.ip), 120, 3600)?;
+    st.guard.hit(&format!("share:{}", meta.ip), 120, 3600).await?;
     let r = sqlx::query("SELECT doc_kind, nonce, blob, expires_at, revoked_at FROM shares WHERE id = $1")
         .bind(id)
         .fetch_optional(&st.db)
@@ -1015,7 +1015,7 @@ async fn deliver(
     origin: &str,
 ) -> AppResult<EmailLog> {
     req.validate()?;
-    let mailer = st.mailer.clone().ok_or_else(email_off)?;
+    let mailer = crate::smtp::mailer(st, ctx).await?.ok_or_else(email_off)?;
     let doc = load_doc(st, ctx, kind, id).await?;
     let to = if req.to.is_empty() { doc.customer_email.clone().into_iter().collect() } else { req.to.clone() };
     if to.is_empty() {
@@ -1138,7 +1138,7 @@ pub async fn send_document(
     req: &SendReq,
 ) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
-    st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600)?;
+    st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
     let log = deliver(st, ctx, kind, id, req, Purpose::Document, "manual").await?;
     insert_log(st, ctx, kind, id, None, &log).await?;
     if let Some(e) = &log.error {
@@ -1220,7 +1220,7 @@ async fn card(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppRe
         "share": current_share(st, ctx, id).await?,
         "emails": emails,
         "origin": origin,
-        "email_enabled": st.mailer.is_some(),
+        "email_enabled": crate::smtp::enabled(st, ctx.id).await?,
     })))
 }
 
@@ -1834,7 +1834,7 @@ async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<SalesSettin
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let s = load_settings(&st, &ctx).await?;
-    Ok(Json(json!({ "reminders": s.reminders, "email_enabled": st.mailer.is_some() })))
+    Ok(Json(json!({ "reminders": s.reminders, "email_enabled": crate::smtp::enabled(&st, ctx.id).await? })))
 }
 
 async fn put_settings(
@@ -1868,7 +1868,7 @@ async fn put_settings(
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "sales.settings_updated", json!({ "reminders": s.reminders.enabled })).await;
-    Ok(Json(json!({ "reminders": s.reminders, "email_enabled": st.mailer.is_some() })))
+    Ok(Json(json!({ "reminders": s.reminders, "email_enabled": crate::smtp::enabled(&st, ctx.id).await? })))
 }
 
 /// The latest reminder stage an invoice has reached, if any (`offsets` sorted ascending).
@@ -1880,7 +1880,7 @@ fn reminder_stage(offsets: &[u32], days_late: i64) -> Option<u32> {
 /// an invoice found 40 days late), and each stage at most once: the stage is claimed in the log first.
 async fn run_reminders(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let settings = load_settings(st, ctx).await?.reminders;
-    if !settings.enabled || st.mailer.is_none() {
+    if !settings.enabled || !crate::smtp::enabled(st, ctx.id).await? {
         return Ok(json!({ "sent": 0, "failed": 0 }));
     }
     let today = invoices::today();
@@ -1924,6 +1924,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     if ctx.role < Role::Accountant {
         return Ok(json!({}));
     }
+    // Safe on several instances at once: each recurring run and reminder is claimed by a row insert.
     Ok(json!({ "recurring": run_recurring(st, ctx).await?, "reminders": run_reminders(st, ctx).await? }))
 }
 

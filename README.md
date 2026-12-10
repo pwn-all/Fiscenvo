@@ -151,8 +151,11 @@ Fiscenvo is the opposite:
 
 **AI everywhere, with full control**
 
+- **AI is optional and switched on per company** by an owner or admin, who takes responsibility for it.
+  Where it is off, nothing reaches an AI model and no AI app or token can open the company.
 - An **MCP server** with OAuth 2.1 and API tokens, so **ChatGPT, Claude, Grok and Gemini CLI** can work in the app with
-  read, write or full scope ([connection guides](docs/INTEGRATIONS.md)).
+  read, write or full scope ([connection guides](docs/INTEGRATIONS.md)). A connection holds the keys of the
+  companies it was granted only, so it cannot open any other company, even of the same person.
 - Critical actions (issue, send, delete, approve) ask for confirmation in the in-app chat. The autonomy
   level is a setting.
 - **Voice control** in the assistant: speak, hear the answer, or use the hands-free conversation mode.
@@ -169,7 +172,7 @@ Fiscenvo is the opposite:
 
 - A **mandatory 30-day trash** for customers, drafts, expenses and documents: restore anytime, purged
   automatically.
-- **Import/export:** full encrypted-at-rest backup to JSON (password confirmation), CSV exports, and
+- **Import/export:** full JSON backup (it holds decrypted data, so it asks for your password; store it safely), CSV exports, and
   import of customers and expenses from **Zoho Books, QuickBooks, Xero** or any spreadsheet, with column
   mapping and a dry run.
 
@@ -179,6 +182,8 @@ Fiscenvo is the opposite:
   (checksum **and** live GLEIF lookup), D-U-N-S, address with emirate, bank (IBAN check), logo and
   branding.
 - Roles: owner, admin, accountant, viewer. Invite by link; revoke instantly.
+- **Your own mail server**: owners and admins can send the company's mail through its SMTP server, with
+  TLS required and the password encrypted with the company key.
 - **Passkeys** (Face ID, Touch ID, security keys) that also unlock your encryption keys through the WebAuthn
   PRF extension, plus email verification ([details](docs/PASSKEYS.md)).
 - An audit log of every sensitive action.
@@ -237,15 +242,23 @@ Open **http://localhost:8080**, create your account and follow the company wizar
        reverse_proxy 127.0.0.1:8080
    }
    ```
-2. Set `TRUST_PROXY=true` and keep `COOKIE_SECURE=true`.
-3. Back up the PostgreSQL volume. Backups contain only ciphertext for business data.
-4. Run **one** application instance: rate limits and the replay cache are in-process (see the roadmap).
+2. Set `TRUST_PROXY=true` and keep `COOKIE_SECURE=true`. In this mode the server refuses to start on a
+   plaintext link: `PUBLIC_URL` must be https, and PostgreSQL must use TLS (`sslmode=require` or
+   `verify-full`) unless it runs on the same machine. Docker Compose sets this up for you.
+3. Host the server, the database and the backups in a UAE region, and encrypt their disks at rest (LUKS
+   or the cloud provider's KMS). Business data is encrypted with company keys, but users' emails and
+   names, document numbers, statuses and dates are plaintext metadata. To keep processing in the UAE
+   too, set `DATA_RESIDENCY=ae` ([details](docs/SECURITY-MODEL.md#data-residency)).
+4. Back up the PostgreSQL volume. Backups contain only ciphertext for business data.
+5. For high availability, run two or more instances behind the proxy. Rate limits, replay protection and
+   background jobs are shared through PostgreSQL. Topology, backups with point-in-time recovery, restore
+   drills and monitoring are in [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Configuration
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `DATABASE_URL` | – (required) | PostgreSQL connection string. Migrations run at start-up. |
+| `DATABASE_URL` | – (required) | PostgreSQL connection string. Migrations run at start-up. In production it must use TLS (`?sslmode=require` or `verify-full`) unless PostgreSQL is on this machine. |
 | `BIND_ADDR` | `0.0.0.0:8080` | Listen address. |
 | `WEB_DIR` | `../web/build` | Built PWA served at `/`. |
 | `COOKIE_SECURE` | `true` | `Secure` + `__Host-` session cookie. Disable only for plain-http development. |
@@ -256,11 +269,16 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 | `ARGON2_MEMORY_KIB` / `ARGON2_ITERATIONS` / `ARGON2_PARALLELISM` | `65536` / `3` / `1` | Argon2id cost for new passwords. |
 | `ALLOW_INSECURE_ASP` | `false` | Allow `http://` and private-network ASP endpoints (development only). |
 | `PUBLIC_URL` | `http://localhost:8080` | Base URL used in email links. |
-| `SMTP_URL` | – (email off) | `smtp://user:pass@host:587?tls=required` or `smtps://…:465`. Enables invitations, password reset and reminders by email. |
+| `SMTP_URL` | – (email off) | `smtp://user:pass@host:587?tls=required` or `smtps://…:465`. Enables invitations, password reset and reminders by email. In production a plaintext URL to a network host stops the server at start-up (a loopback relay is allowed). Companies can also set their own server in the app. |
+| `ALLOW_PRIVATE_SMTP` | `false` | Allow company SMTP servers on private networks (on-premises mail servers). |
+| `ALLOW_INSECURE_SMTP` | `false` | Allow plaintext company SMTP to loopback addresses (development and tests only). |
 | `MAIL_FROM` | `Fiscenvo <no-reply@localhost>` | Sender address. |
 | `AI_ANTHROPIC_URL` / `AI_OPENAI_URL` / `AI_XAI_URL` / `AI_GOOGLE_URL` | official APIs | Override only for an API gateway; API keys are configured per company in the app. |
 | `STRIPE_API_URL` | `https://api.stripe.com` | Override only for testing; the Stripe key is configured per company in the app. |
+| `DATA_RESIDENCY` | `off` | `ae`: company data is only sent to the hosts in `RESIDENCY_ALLOWED_HOSTS`; other providers are blocked and switched off in the app. |
+| `RESIDENCY_ALLOWED_HOSTS` | – | Comma-separated in-country host names, e.g. an AI gateway, your ASP and your SMTP server. |
 | `RUST_LOG` | `info` | Log filter. |
+| `LOG_FORMAT` | text | `json`: one JSON object per line for a SIEM; security events use the `security` target. |
 
 ## Security
 
@@ -274,14 +292,19 @@ The full design is in [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). In short
   database plus the server's configuration reveal nothing.
 - **Cryptographic revocation.** Revoking a member deletes their sealed key and rotates the company key,
   re-encrypting all data in one transaction.
+- **Mandatory two-step sign-in.** Every account needs a passkey or an authenticator app; a password
+  alone never reaches company data. Recovery needs the recovery key and a code sent by email.
 - **Recovery** with a key shown once to the owner, rather than a backdoor.
 - **Cookie theft protection:**
   - every request is signed by a **non-extractable WebCrypto device key**;
   - sessions are bound to the fingerprint, `User-Agent` and network;
   - signatures cannot be replayed;
   - a mismatch burns the session immediately.
-- **More:** TOTP 2FA (with replay protection); rate limiting and timing-safe login; a strict CSP with
+- **More:** TOTP codes usable once; rate limiting and timing-safe login; a strict CSP with
   hashed bootstrap; HSTS; SSRF-safe outgoing requests; `no-store` API responses; an audit trail.
+- **Monitoring:** security events go to the audit log, to JSON logs for a SIEM and, for sign-ins from a new
+  device, repeated failed sign-ins, factor and team changes, to email alerts. Dependencies and code are
+  scanned in CI ([operations guide](docs/OPERATIONS.md)).
 
 Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
@@ -393,10 +416,11 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Passkeys (WebAuthn PRF) and email verification; MCP server, OAuth and API tokens; voice control
 - [x] Purchase orders with receipts into stock; expense approvals
 - [x] Projects, time tracking and timesheets with invoicing of unbilled work and profitability
+- [x] Multiple instances (shared rate limits and replay protection), security alerts, JSON logs,
+      dependency and code scanning
 - [ ] Native adapters for popular ASPs
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
 - [ ] DBSC device-bound sessions; live bank feeds
-- [ ] Shared rate-limit/replay store for multi-instance deployments
 - [ ] Margin scheme, disclosed agent and self-billing PINT AE scenarios
 - [ ] Historical invoice import from other apps; Tally import
 

@@ -12,7 +12,8 @@ use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::Json;
 use axum::http::HeaderMap;
@@ -25,7 +26,9 @@ pub fn test_config(url: String) -> Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         web_dir: "/nonexistent".into(),
         cookie_secure: false,
-        trust_proxy: false,
+        // Each simulated browser sends its own X-Forwarded-For: rate limits are shared in the database
+        // by every test (and every instance), so per-IP limits must not collide between tests.
+        trust_proxy: true,
         ip_binding: IpBinding::Subnet,
         session_ttl_secs: 3600,
         session_idle_secs: 3600,
@@ -34,11 +37,15 @@ pub fn test_config(url: String) -> Config {
         public_url: "https://books.test".into(),
         smtp_url: None,
         mail_from: "Fiscenvo <no-reply@books.test>".into(),
+        allow_private_smtp: false,
+        allow_insecure_smtp: false,
         ai_anthropic_url: "http://127.0.0.1:9".into(),
         ai_openai_url: "http://127.0.0.1:9".into(),
         ai_xai_url: "http://127.0.0.1:9".into(),
         ai_google_url: "http://127.0.0.1:9".into(),
         stripe_api_url: "http://127.0.0.1:9".into(),
+        residency_ae: false,
+        residency_hosts: vec![],
     }
 }
 
@@ -48,6 +55,14 @@ pub struct Browser {
     pub key: SigningKey,
     pub fingerprint: String,
     pub cookie: Option<String>,
+    /// The client address, sent as X-Forwarded-For.
+    pub ip: String,
+}
+
+/// A random private address, so per-IP rate limits never collide between tests.
+pub fn random_ip() -> String {
+    let [a, b, c] = crypto::random_bytes::<3>();
+    format!("10.{a}.{b}.{}", c.max(1))
 }
 
 impl Browser {
@@ -57,6 +72,7 @@ impl Browser {
             key: SigningKey::from_slice(&crypto::random_bytes::<32>()).unwrap(),
             fingerprint: crypto::hex(&crypto::random_bytes::<32>()),
             cookie: None,
+            ip: random_ip(),
         }
     }
 
@@ -70,7 +86,8 @@ impl Browser {
             .method(method)
             .uri(path)
             .header("content-type", "application/json")
-            .header("user-agent", "test-browser/1.0");
+            .header("user-agent", "test-browser/1.0")
+            .header("x-forwarded-for", &self.ip);
         if let Some(c) = &self.cookie {
             req = req.header("cookie", c);
         }
@@ -111,13 +128,40 @@ impl Browser {
         res
     }
 
+    /// Registers and enrols TOTP, as every user must before reaching company data.
     pub async fn register(&mut self, name: &str, email: &str, password: &str) {
+        self.register_raw(name, email, password).await;
+        self.enrol_totp(email, password).await;
+    }
+
+    /// Registers only: the session stays restricted until a second factor is enrolled.
+    pub async fn register_raw(&mut self, name: &str, email: &str, password: &str) {
         let mut body = self.device();
         body["name"] = json!(name);
         body["email"] = json!(email);
         body["password"] = json!(password);
         let (status, res) = self.send(self.request("POST", "/api/auth/register", &body.to_string(), false)).await;
         assert_eq!(status, StatusCode::CREATED, "{res}");
+    }
+
+    /// Enrols a new TOTP secret in this session; `login_mfa` and `totp_code` use it afterwards.
+    pub async fn enrol_totp(&mut self, email: &str, password: &str) {
+        let setup = self.ok("POST", "/api/auth/totp/setup", None).await;
+        let secret = data_encoding::BASE32_NOPAD.decode(setup["secret"].as_str().unwrap().as_bytes()).unwrap();
+        TOTP.lock().unwrap().insert(email.to_string(), (secret, 0));
+        let code = totp_code(email).await;
+        self.ok(
+            "POST",
+            "/api/auth/totp/enable",
+            Some(json!({ "secret": setup["secret"], "code": code, "password": password })),
+        )
+        .await;
+    }
+
+    /// Password + TOTP sign-in for a user enrolled by `register`.
+    pub async fn login_mfa(&mut self, email: &str, password: &str) -> (StatusCode, Value) {
+        let code = totp_code(email).await;
+        self.login(email, password, Some(&code)).await
     }
 
     pub async fn login(&mut self, email: &str, password: &str, totp: Option<&str>) -> (StatusCode, Value) {
@@ -129,6 +173,48 @@ impl Browser {
         }
         self.send(self.request("POST", "/api/auth/login", &body.to_string(), false)).await
     }
+}
+
+/// TOTP secrets enrolled by `Browser::enrol_totp` and the last time step used, by email.
+type Enrolled = HashMap<String, (Vec<u8>, u64)>;
+static TOTP: LazyLock<Mutex<Enrolled>> = LazyLock::new(Default::default);
+
+/// A TOTP code for `email` that the server has not seen. It accepts each 30-second step once, the next
+/// step early, so this waits for the next step when both are used up.
+pub async fn totp_code(email: &str) -> String {
+    loop {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
+        let current = now / 30;
+        let wait = {
+            let mut map = TOTP.lock().unwrap();
+            let (secret, last) = map.get_mut(email).unwrap_or_else(|| panic!("no TOTP enrolled for {email}"));
+            let step = current.max(*last + 1);
+            if step <= current + 1 {
+                *last = step;
+                let totp = totp_rs::Builder::new().with_secret(secret.clone()).build().unwrap();
+                return totp.generate(step * 30).to_string();
+            }
+            (current + 1) * 30 - now
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
+    }
+}
+
+/// The last one-time code emailed to `email` (account recovery, first-factor enrolment).
+pub async fn emailed_code(inbox: &Arc<Mutex<Vec<String>>>, email: &str) -> String {
+    for _ in 0..200 {
+        let code = inbox.lock().unwrap().iter().rev().find_map(|raw| {
+            let (headers, _) = raw.split_once("\n\n").unwrap_or((raw, ""));
+            let text = decode_mail(raw);
+            let after = text.split("one-time code is ").nth(1)?;
+            headers.contains(email).then(|| after[..6].to_string())
+        });
+        if let Some(code) = code {
+            return code;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no code emailed to {email}");
 }
 
 /// Strictly increasing millisecond timestamps. p256 signatures are deterministic (RFC 6979), so two
@@ -290,22 +376,29 @@ pub fn qp_decode(s: &str) -> String {
 }
 
 /// Confirms `email` through the link in its verification message (SMTP must be on).
+/// Resends replace the token and are mailed in the background, so messages can arrive out of order:
+/// the newest arrived token is tried first, then older ones.
 pub async fn verify_email(b: &mut Browser, inbox: &Arc<Mutex<Vec<String>>>, email: &str) {
-    let mut mail = None;
     for _ in 0..200 {
-        mail = inbox.lock().unwrap().iter().rev().find_map(|raw| {
-            let (headers, _) = raw.split_once("\n\n").unwrap_or((raw, ""));
-            let text = decode_mail(raw);
-            (headers.contains(email) && text.contains("/verify-email#")).then_some(text)
-        });
-        if mail.is_some() {
-            break;
+        let tokens: Vec<String> = inbox
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter_map(|raw| {
+                let (headers, _) = raw.split_once("\n\n").unwrap_or((raw, ""));
+                let text = decode_mail(raw);
+                let token = text.split("/verify-email#").nth(1)?.split_whitespace().next()?.to_string();
+                headers.contains(email).then_some(token)
+            })
+            .collect();
+        for token in tokens {
+            let body = json!({ "token": token }).to_string();
+            if b.send(b.request("POST", "/api/auth/verify-email", &body, false)).await.0 == StatusCode::NO_CONTENT {
+                return;
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let mail = mail.unwrap_or_else(|| panic!("no verification email for {email}"));
-    let token = mail.split("/verify-email#").nth(1).unwrap().split_whitespace().next().unwrap();
-    let body = json!({ "token": token }).to_string();
-    let (status, res) = b.send(b.request("POST", "/api/auth/verify-email", &body, false)).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{res}");
+    panic!("no valid verification email for {email}");
 }

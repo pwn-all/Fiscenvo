@@ -118,6 +118,9 @@ async fn catalogue_ai_and_inventory() {
 
     // --- AI-assisted entry: suggestions are validated, then saved in bulk ------------------------
     let (status, err) = ceo.call("POST", &format!("{items}/suggest"), Some(json!({ "text": "Dell laptops" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("ai_disabled")));
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let (status, err) = ceo.call("POST", &format!("{items}/suggest"), Some(json!({ "text": "Dell laptops" }))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("ai_not_configured")));
     ceo.ok(
         "PUT",

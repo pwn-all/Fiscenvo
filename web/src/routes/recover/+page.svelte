@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { ApiError } from '#lib/api.ts';
 	import { authenticate, afterAuth } from '#lib/auth.ts';
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
@@ -14,9 +15,17 @@
 	let busy = $state(false);
 	let error = $state('');
 	let errors = $state<Record<string, string>>({});
+	let emailCode = $state('');
+	let needEmailCode = $state(false);
 
-	async function submit(e: SubmitEvent) {
-		e.preventDefault();
+	/** An empty code asks the server for a fresh one (after it expired or ran out of attempts). */
+	function resendCode() {
+		emailCode = '';
+		void submit();
+	}
+
+	async function submit(e?: SubmitEvent) {
+		e?.preventDefault();
 		errors = clean({
 			email: !email.trim() ? 'required' : isEmail(email.trim()) ? null : 'invalid_email',
 			recovery_key: required(recoveryKey),
@@ -30,13 +39,20 @@
 			await authenticate('/api/auth/recover', {
 				email: email.trim(),
 				recovery_key: recoveryKey.trim(),
-				new_password: password
+				new_password: password,
+				email_code: needEmailCode ? emailCode.trim() : undefined
 			});
 			toast(t('auth.recovered'));
 			await afterAuth();
 		} catch (err) {
+			// The recovery key is one factor; the code sent by email is the second.
+			if (err instanceof ApiError && err.error === 'email_code_required') {
+				needEmailCode = true;
+				return;
+			}
 			error = errorText(err);
 			errors = fieldErrors(err);
+			if (err instanceof ApiError && err.error === 'invalid_email_code') emailCode = '';
 		} finally {
 			busy = false;
 		}
@@ -63,7 +79,20 @@
 			<PasswordMeter {password} />
 		</div>
 		<Field id="repeat" label={t('auth.password_repeat')} type="password" bind:value={repeat} autocomplete="new-password" error={errors.repeat} />
-		<button class="btn primary block" type="submit" disabled={busy}>{busy ? t('common.loading') : t('auth.recover')}</button>
+		{#if needEmailCode}
+			<Field
+				id="email_code"
+				label={t('mfa.email_code')}
+				hint={t('mfa.email_code_hint')}
+				bind:value={emailCode}
+				autocomplete="one-time-code"
+				inputmode="numeric"
+				maxlength={6}
+				dir="ltr"
+			/>
+			<button type="button" class="btn ghost sm" onclick={resendCode} disabled={busy}>{t('mfa.resend_code')}</button>
+		{/if}
+		<button class="btn primary block" type="submit" disabled={busy || (needEmailCode && emailCode.trim().length < 6)}>{busy ? t('common.loading') : t('auth.recover')}</button>
 	</form>
 
 	{#snippet footer()}

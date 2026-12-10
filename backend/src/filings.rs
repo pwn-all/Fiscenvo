@@ -888,6 +888,7 @@ async fn put_provider(
             Some(u) if !(v::is_https_url(u) || (st.cfg.allow_insecure_asp && u.starts_with("http://"))) => {
                 e.add("endpoint_url", "invalid_url")
             }
+            Some(u) if !st.cfg.url_allowed(u) => e.add("endpoint_url", "residency_blocked"),
             _ => {}
         }
     }
@@ -1106,7 +1107,8 @@ pub async fn request_review(
     save(&st, &ctx, &f).await?;
     let link = format!("{}/c/{}/tax/{kind}/{start}", st.cfg.public_url, ctx.id);
     let (subject, body) = mail::review_request(&kind, &p.start.to_string(), &p.end.to_string(), &ctx.auth.name, &link);
-    let emailed = mail::send_later(&st, recipients(&st.db, ctx.id).await?, subject, body);
+    let mailer = crate::smtp::mailer(&st, &ctx).await?;
+    let emailed = mail::send_later_with(mailer, recipients(&st.db, ctx.id).await?, subject, body);
     ctx.audit(&st.db, "filing.review_requested", json!({ "kind": kind, "period_start": start, "emailed": emailed }))
         .await;
     Ok(Json(render(&st, &ctx, &f).await?))

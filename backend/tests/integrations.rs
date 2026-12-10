@@ -13,7 +13,9 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value, axum::http::HeaderMap) {
+async fn send(app: &Router, mut req: Request<Body>) -> (StatusCode, Value, axum::http::HeaderMap) {
+    // Per-IP limits are shared in the database across tests: give each call its own address.
+    req.headers_mut().entry("x-forwarded-for").or_insert(common::random_ip().parse().unwrap());
     let res = app.clone().oneshot(req).await.unwrap();
     let (status, headers) = (res.status(), res.headers().clone());
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
@@ -142,7 +144,15 @@ async fn tokens_oauth_mcp_and_confirmations() {
         )
         .await;
 
-    // --- Tokens: scope, company isolation, account endpoints --------------------------------------
+    // --- Tokens: AI must be on, scope, company isolation, account endpoints ------------------------
+    let (status, err) = ceo
+        .call("POST", &format!("{base}/tokens"), Some(json!({ "name": "Early", "scope": "read", "expires_days": 30 })))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["company_ids"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("ai_disabled"))
+    );
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
     let read = token(&mut ceo, &base, "Reader", "read").await;
     let write = token(&mut ceo, &base, "Writer", "write").await;
     let full = token(&mut ceo, &base, "Full", "full").await;
@@ -203,7 +213,7 @@ async fn tokens_oauth_mcp_and_confirmations() {
     let tampered = format!("{}x", &full[..full.len() - 1]);
     assert_eq!(bearer(&app, &tampered, "GET", &base, None).await.0, StatusCode::UNAUTHORIZED);
 
-    // Key rotation re-wraps the company key for members; the token wraps the user's key, so it still works.
+    // Key rotation re-seals the company key to members and to tokens, so the token still works.
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
     assert_eq!(bearer(&app, &full, "GET", &format!("{base}/invoices/{d1}"), None).await.0, StatusCode::OK);
 
@@ -219,7 +229,11 @@ async fn tokens_oauth_mcp_and_confirmations() {
     assert_eq!(bearer(&app, &acct_token, "GET", &format!("{base}/customers"), None).await.0, StatusCode::OK);
     let acct_id = acct.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
     ceo.ok("DELETE", &format!("{base}/members/{acct_id}"), None).await;
-    assert_eq!(bearer(&app, &acct_token, "GET", &format!("{base}/customers"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        bearer(&app, &acct_token, "GET", &format!("{base}/customers"), None).await.0,
+        StatusCode::UNAUTHORIZED,
+        "the token lost its only company, so it is gone"
+    );
 
     // --- MCP --------------------------------------------------------------------------------------
     let req = Request::builder().method("POST").uri("/mcp").body(Body::from("{}")).unwrap();
@@ -317,7 +331,7 @@ async fn tokens_oauth_mcp_and_confirmations() {
     let verifier = crypto::b64u(&crypto::random_bytes::<32>());
     let challenge = crypto::b64u(&crypto::sha256(verifier.as_bytes()));
     let authorize = |redirect_uri: &str| {
-        json!({ "client_id": client_id, "company_id": cid, "redirect_uri": redirect_uri, "code_challenge": challenge,
+        json!({ "client_id": client_id, "company_ids": [cid], "redirect_uri": redirect_uri, "code_challenge": challenge,
                 "code_challenge_method": "S256", "scope": "write", "state": "xyz" })
     };
     let (status, _) = ceo.call("POST", "/api/oauth/authorize", Some(authorize("https://claude.ai/other"))).await;

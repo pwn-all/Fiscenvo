@@ -682,11 +682,10 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
     if to.is_empty() {
         return Err(AppError::field("to", "required"));
     }
-    let mailer = st
-        .mailer
-        .clone()
-        .ok_or_else(|| AppError::conflict("email_disabled", "Email is not configured on this server (SMTP_URL)"))?;
-    st.guard.hit(&format!("supplier-email:{}", ctx.id), 200, 3600)?;
+    let mailer = crate::smtp::mailer(st, ctx)
+        .await?
+        .ok_or_else(|| AppError::conflict("email_disabled", "No SMTP server is configured for this company"))?;
+    st.guard.hit(&format!("supplier-email:{}", ctx.id), 200, 3600).await?;
     let profile = ctx.profile(&st.db).await?;
     let (subject, body) = compose(profile.display_name(), &po, req.message.as_deref());
     let doc = pdf_doc(&po, profile.clone());
@@ -1056,7 +1055,7 @@ pub async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense
         date = e.data.date,
         footer = mail::FOOTER,
     );
-    mail::send_later(st, to, subject, body);
+    mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), to, subject, body);
 }
 
 async fn notify_decided(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense, approved: bool, comment: Option<&str>) {
@@ -1083,7 +1082,8 @@ async fn notify_decided(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense, appr
             format!("رفض {who} مصروفك {supplier}، {total} درهم. عدّله لإرساله مرة أخرى."),
         )
     };
-    mail::send_later(st, vec![email], subject, format!("{en}{why}\n{link}\n\n{ar}\n{link}{}", mail::FOOTER));
+    let body = format!("{en}{why}\n{link}\n\n{ar}\n{link}{}", mail::FOOTER);
+    mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), vec![email], subject, body);
 }
 
 #[derive(Deserialize, Default)]

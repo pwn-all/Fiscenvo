@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { loadPrefs, savePrefs, voicesFor, type VoiceInfo } from '#lib/voice.ts';
+	import { allowed, residency } from '#lib/state.svelte.ts';
 	import Field from './Field.svelte';
 
 	let {
@@ -34,6 +35,9 @@
 	});
 	const keep = () => savePrefs(prefs);
 
+	// Data residency: cloud engines outside the UAE, and browser recognition (it uploads the audio), are off.
+	const blocked = (v: string) => (v === 'browser' ? residency.mode !== 'off' : CLOUD.includes(v) && !allowed(v));
+
 	function pickInput(v: VoiceInfo['input']) {
 		voice.input = v;
 		voice.model = ''; // a model id belongs to one provider: the server picks the default
@@ -49,8 +53,9 @@
 	<fieldset class="stack tight" {disabled}>
 		<legend class="label">{t('voice.input')}</legend>
 		{#each INPUTS as v (v)}
-			<label class="check"><input type="radio" name="voice-input" value={v} checked={voice.input === v} onchange={() => pickInput(v)} /><span>{tc('vin', v)}</span></label>
+			<label class="check"><input type="radio" name="voice-input" value={v} checked={voice.input === v} onchange={() => pickInput(v)} disabled={blocked(v)} /><span>{tc('vin', v)}{#if blocked(v)}<span class="muted">{` · ${t('res.blocked')}`}</span>{/if}</span></label>
 		{/each}
+		{#if errors['voice.input']}<span class="err" role="alert">{tc('v', errors['voice.input'])}</span>{/if}
 	</fieldset>
 	{#if cloud}
 		<div class="grid c2">
@@ -69,14 +74,14 @@
 				/>
 			{/if}
 		</div>
-	{:else if browserStt}
+	{:else if browserStt && residency.mode === 'off'}
 		<p class="small muted">{t('voice.browser_privacy')}</p>
 	{/if}
 
 	<fieldset class="stack tight" {disabled}>
 		<legend class="label">{t('voice.output')}</legend>
 		{#each ['browser', 'xai', 'google'] as const as v (v)}
-			<label class="check"><input type="radio" name="voice-output" value={v} bind:group={voice.output} onchange={() => (voice.voice = '')} /><span>{tc('vout', v)}</span></label>
+			<label class="check"><input type="radio" name="voice-output" value={v} bind:group={voice.output} onchange={() => (voice.voice = '')} disabled={v !== 'browser' && blocked(v)} /><span>{tc('vout', v)}{#if v !== 'browser' && blocked(v)}<span class="muted">{` · ${t('res.blocked')}`}</span>{/if}</span></label>
 		{/each}
 		{#if errors['voice.output']}<span class="err" role="alert">{tc('v', errors['voice.output'])}</span>{/if}
 	</fieldset>
@@ -98,7 +103,9 @@
 				options={[{ value: '', label: t('voice.default_voice') }, ...deviceVoices.map((v) => ({ value: v.voiceURI, label: `${v.name} (${v.lang})` }))]}
 			/>
 		{/if}
-		<label class="check"><input type="checkbox" bind:checked={prefs.browserStt} onchange={keep} /><span>{t('voice.browser_stt')}</span></label>
+		{#if residency.mode === 'off'}
+			<label class="check"><input type="checkbox" bind:checked={prefs.browserStt} onchange={keep} /><span>{t('voice.browser_stt')}</span></label>
+		{/if}
 	</fieldset>
 </section>
 

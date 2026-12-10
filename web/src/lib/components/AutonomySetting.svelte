@@ -49,9 +49,6 @@
 </section>
 
 <style>
-	section {
-		margin-block-start: var(--s3);
-	}
 	.mode {
 		align-items: flex-start;
 		padding-block: 6px;

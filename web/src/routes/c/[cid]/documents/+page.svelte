@@ -30,7 +30,7 @@
 		untrack(() => {
 			items = null;
 			load(id);
-			get<AiSettings>(`/api/companies/${id}/ai`).then((s) => (aiEnabled = s.provider !== 'none'), () => {});
+			get<AiSettings>(`/api/companies/${id}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
 		});
 	});
 

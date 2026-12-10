@@ -18,6 +18,20 @@ export async function loadMe(): Promise<Me> {
 	return app.me;
 }
 
+/** Data residency set by the operator: in `ae` mode company data only goes to approved in-country services. */
+// `unknown` until /api/health answers: treated as restrictive, so nothing reaches a blocked service meanwhile.
+export const residency = $state<{ mode: 'unknown' | 'off' | 'ae'; services: Record<string, boolean> }>({ mode: 'unknown', services: {} });
+let residencyLoaded: Promise<void> | null = null;
+export function loadResidency(): Promise<void> {
+	residencyLoaded ??= get<{ residency?: typeof residency }>('/api/health').then(
+		(h) => void (h.residency && Object.assign(residency, h.residency)),
+		() => void (residencyLoaded = null)
+	);
+	return residencyLoaded;
+}
+/** False when data residency forbids sending company data to this service (anthropic, stripe, gleif…). */
+export const allowed = (service: string) => residency.mode === 'off' || residency.services[service] === true;
+
 export type Toast = { id: number; kind: 'ok' | 'err'; text: string };
 export const toasts = $state<Toast[]>([]);
 let seq = 0;

@@ -1,0 +1,176 @@
+# Compliance with UAE e-invoicing accreditation requirements
+
+This document maps each security requirement of the accreditation checklist to how Fiscenvo meets it,
+what the organization operating it must do, and where an auditor finds the evidence.
+
+> [!IMPORTANT]
+> Software alone cannot be certified. ISO/IEC 27001 and ISO 22301 certify the **organization** that
+> operates the service, with a scope covering this product. Fiscenvo provides the technical controls
+> and the evidence those certifications rely on. Read the [disclaimer](../README.md#disclaimer).
+
+## Summary
+
+| Requirement | Mandatory | Product controls | Operator |
+| --- | :---: | --- | --- |
+| Multi-Factor Authentication (MFA) | Yes | MFA is mandatory for every user and cannot be switched off: passkey (with user verification) or password + TOTP. No single-factor path to company data or keys. | Nothing to enable; keep SMTP configured for email codes. |
+| Encryption at rest | Yes | All business data and every credential (ASP, payment, AI, SMTP, filing) is sealed with per-company keys held by members (XChaCha20-Poly1305); no server master key; database backups hold only ciphertext. | Encrypt the database volume and backups (LUKS or cloud KMS) to cover plaintext metadata. |
+| Encryption in transit | Yes | In production the server refuses to start with plaintext links: `PUBLIC_URL` https, PostgreSQL TLS, SMTP TLS, https for every API; HSTS; TLS 1.2+ outbound; company SMTP TLS-only with certificate checks. | TLS certificates on the reverse proxy; TLS on PostgreSQL (Compose does it). |
+| Regular security monitoring | Yes | Every security event is audited and logged on target `security` (JSON for a SIEM); email alerts to users and admins; per-user security activity; weekly `cargo audit`, `npm audit`, CodeQL; Dependabot. | Ship logs to a SIEM, review alerts, act on scan results. |
+| ISO/IEC 27001 (scope covers the product) | Yes | Technical controls mapped to Annex A [below](#5-isoiec-27001). | Certify the ISMS with this product in scope. |
+| Data residency and storage | Yes | `DATA_RESIDENCY=ae` blocks every outbound connection to a host not declared in-country; AI is off by default and switched on per company; AI tokens hold keys only for granted companies. | Host servers, database and backups in the UAE; declare allowed hosts. |
+| ISO 22301 business continuity | Yes | Several instances share state through PostgreSQL; background jobs run once across instances; backup, point-in-time recovery, RTO/RPO and restore drills in [OPERATIONS.md](OPERATIONS.md). | Certify the BCMS; run and record restore drills. |
+
+## 1. Multi-Factor Authentication
+
+Design: [SECURITY-MODEL.md → Multi-factor authentication](SECURITY-MODEL.md#multi-factor-authentication).
+
+- **Factors.** A passkey with user verification counts as two factors on its own. Otherwise password +
+  TOTP. A password alone never opens a full session (`passkey_required`, `totp_required`).
+- **Restricted sessions.** A session without a proven second factor reaches only the enrolment
+  endpoints; everything else answers `403 mfa_setup_required`. New accounts, invitations, password
+  resets and recoveries start restricted. Sessions created before the upgrade start restricted too.
+- **No bypass through recovery.** Account recovery needs the recovery key **and** a code sent to the
+  account's email. Accounts created before MFA was mandatory prove their email before enrolling.
+- **The last factor cannot be removed** (`422 last_factor`, checked under a row lock).
+- **Tokens.** API tokens and OAuth grants can be created only from a full multi-factor session.
+- **Evidence:** `backend/tests/mfa.rs` (every path and bypass attempt), `backend/tests/passkeys.rs`.
+
+## 2. Encryption at rest
+
+Design: [SECURITY-MODEL.md → Key hierarchy](SECURITY-MODEL.md#key-hierarchy).
+
+- **Encrypted with the company key:** customers, invoices, expenses, documents and attachments, ledger,
+  bank, payroll, items, projects, budgets, chats, filings, the company profile and logo, and every
+  credential: ASP, payment provider, AI provider, filing bridge and the **company SMTP password**
+  (`companies.smtp_enc`, write-only through the API, never logged).
+- **Key custody:** the company key is sealed to each member's X25519 key, which only the member's
+  password, passkey or recovery key unlocks. There is no server master key: a stolen database plus the
+  server configuration reveals no business data.
+- **AI tokens** hold their own key pair; the company key is sealed to them only for granted companies.
+- **Rotation:** revoking a member or switching AI off rotates the company key and re-encrypts all data
+  in one transaction (covered columns are checked against the schema by a test).
+- **Backups:** database backups contain only ciphertext for business data. The JSON export is a
+  decrypted copy for portability: only an admin can make it, after re-entering the password.
+- **Plaintext metadata** (needed to run the service): user emails and names, document numbers,
+  statuses and dates, the tax calendar, and IP addresses (kept for security logs). The operator
+  encrypts the database volume and backups to cover it.
+- **Evidence:** `backend/tests/smtp.rs` (no plaintext in the raw column, readable after rotation),
+  `backend/tests/ai_scope.rs`, `registry::rotated_columns` schema guard test.
+
+## 3. Encryption in transit
+
+Design: [SECURITY-MODEL.md → Encryption in transit](SECURITY-MODEL.md#encryption-in-transit).
+
+- **Browser ↔ server:** HTTPS through the reverse proxy, HSTS (2 years), `Secure` + `__Host-` session
+  cookie, strict CSP. Every request is also signed by a non-extractable device key.
+- **Enforced at start-up in production** (`COOKIE_SECURE=true`): the server refuses to start if
+  `PUBLIC_URL` is not https, if PostgreSQL is reached without TLS (unless on the same machine), if an
+  API override (AI, Stripe) is not https, or if `SMTP_URL` would send mail without TLS.
+- **Outbound:** HTTP clients use TLS 1.2 or later; the ASP client is https-only and SSRF-safe.
+- **Company SMTP:** STARTTLS required or implicit TLS, certificate verified against the host name,
+  connection to the checked IP (no DNS rebinding), private addresses refused unless the operator allows
+  them.
+- **Docker Compose** runs PostgreSQL with TLS and the app with `sslmode=require`.
+- **Evidence:** unit tests in `backend/src/config.rs` and `backend/src/mail.rs`; `backend/tests/smtp.rs`.
+
+## 4. Regular security monitoring
+
+Design: [OPERATIONS.md → Monitoring and alerting](OPERATIONS.md#monitoring-and-alerting).
+
+- **Audit trail:** sign-ins, failures, MFA and passkey changes, recoveries, suspicious sessions, token
+  and OAuth events, member and key changes, SMTP and AI switches, settings changes, filings. Each entry
+  has the actor, company, IP and time.
+- **SIEM feed:** every audit event is also written to the log on target `security`;
+  `LOG_FORMAT=json` gives one JSON object per line. No secrets or business data in log lines.
+- **Alerts by email** (English and Arabic, rate-limited, sent once across instances): new device or
+  network, repeated failed sign-ins, password, MFA and passkey changes, recovery, suspicious sessions,
+  OAuth token reuse, new API tokens; to owners and admins: member changes, key rotation, recovery key
+  replaced, SMTP changes, AI switched on or off.
+- **User view:** Settings → Security lists the user's recent security activity.
+- **Vulnerability management:** `.github/workflows/security.yml` runs `cargo audit`, `npm audit` and
+  CodeQL on every change and weekly; `.github/dependabot.yml` proposes dependency updates.
+- **Evidence:** `backend/tests/shared_state.rs` (alerts sent once, failed-login threshold), CI history.
+
+## 5. ISO/IEC 27001
+
+Fiscenvo supports these Annex A (2022) controls. The others (policies, people, physical security,
+supplier management) are the operator's.
+
+| Control | How the product supports it |
+| --- | --- |
+| 5.15 Access control, 5.18 Access rights | Roles owner, admin, accountant, viewer; token scopes read, write, full; revocation is immediate and rotates the key. |
+| 5.16 Identity management | Accounts with verified email; invitations; audit of membership changes. |
+| 5.17 Authentication information | Argon2id; TOTP and passkeys; recovery keys shown once. |
+| 5.23 Information security for cloud services | Self-hosted; data residency mode; per-company encryption. |
+| 5.24–5.28 Incident management, evidence | Security alerts, audit trail with IP and time, incident procedure in OPERATIONS.md. |
+| 5.30 ICT readiness for business continuity | Multi-instance, PITR backups, restore drills. |
+| 5.33 Protection of records | Issued documents are immutable; filed periods are locked; 30-day trash. |
+| 5.34 Privacy and protection of PII | Encryption of personal data in customer, employee and payroll records; data export. |
+| 8.2 Privileged access rights | Admin-only settings (SMTP, AI, ASP, payments); critical actions need confirmation or full scope. |
+| 8.3 Information access restriction | Company isolation by key; AI tokens limited to granted companies cryptographically. |
+| 8.5 Secure authentication | Mandatory MFA; device-bound signed sessions; rate-limited, timing-safe login. |
+| 8.8 Management of technical vulnerabilities | cargo audit, npm audit, CodeQL, Dependabot. |
+| 8.9 Configuration management | Start-up checks refuse insecure configuration; posture line in the log. |
+| 8.10 Information deletion | Trash purge after 30 days; chats after 90 days; token and session expiry. |
+| 8.12 Data leakage prevention | Data residency allow-list; AI off by default; no business data in logs. |
+| 8.13 Information backup | Database backups hold ciphertext; PITR guidance; admin-only JSON export. |
+| 8.14 Redundancy | Several instances behind a load balancer; PostgreSQL replica. |
+| 8.15 Logging, 8.16 Monitoring activities | Audit trail, `security` log target, JSON logs, alerts. |
+| 8.20–8.21 Network security | TLS everywhere, HSTS, SSRF-safe outbound connections. |
+| 8.24 Use of cryptography | XChaCha20-Poly1305, X25519, Argon2id, HKDF-SHA256, ECDSA P-256 signatures; key rotation. |
+| 8.25–8.29 Secure development and testing | CI with tests, clippy, type checks, PINT AE conformance, security scans. |
+| 8.32 Change management | Git history, pull requests, CI gates. |
+
+## 6. Data residency and storage
+
+Design: [SECURITY-MODEL.md → Data residency](SECURITY-MODEL.md#data-residency).
+
+- **Storage:** the operator hosts the servers, PostgreSQL and backups in a UAE region.
+- **Processing:** with `DATA_RESIDENCY=ae`, every outbound connection (AI providers, voice, Stripe,
+  GLEIF, ASP, filing bridge, company and instance SMTP) must target a host listed in
+  `RESIDENCY_ALLOWED_HOSTS`; anything else fails with `residency_blocked`, and Settings shows which
+  features are unavailable.
+- **AI is opt-in per company.** Only an owner or admin can switch it on, with recorded consent (who,
+  when, consent version). In a company where AI is off, no AI feature runs and no AI token can reach its
+  data: tokens hold the key only for the companies they were granted. Switching AI off revokes every
+  grant and rotates the company key.
+- **Inbound AI connections** (ChatGPT, Claude, Grok, Gemini through MCP) are authorized per company
+  by a person and can be revoked at any time.
+- **Evidence:** `backend/tests/residency.rs`, `backend/tests/ai_scope.rs`.
+
+## 7. ISO 22301 business continuity
+
+Details: [OPERATIONS.md](OPERATIONS.md).
+
+- **No single point of failure in the application:** rate limits and replay protection live in
+  PostgreSQL; background jobs take advisory locks, so any number of instances can run.
+- **Backups and recovery:** WAL archiving with point-in-time recovery, encrypted, kept in the UAE;
+  suggested RTO and RPO; a restore drill procedure.
+- **Key continuity:** company recovery keys and their custody, so data stays recoverable if owners
+  leave.
+- **Evidence:** `backend/tests/shared_state.rs` (two instances on one database), restore drill records
+  kept by the operator.
+
+## Production configuration checklist
+
+| Setting | Value |
+| --- | --- |
+| `COOKIE_SECURE` | `true` (turns on the transport checks) |
+| `TRUST_PROXY` | `true` behind the reverse proxy |
+| `PUBLIC_URL` | `https://…` |
+| `DATABASE_URL` | `…?sslmode=verify-full` (or `require`) |
+| `SMTP_URL` | `smtps://…:465` or `smtp://…:587?tls=required` |
+| `DATA_RESIDENCY` / `RESIDENCY_ALLOWED_HOSTS` | `ae` / the in-country hosts you use (ASP, SMTP, AI gateway) |
+| `LOG_FORMAT` | `json`, shipped to the SIEM |
+| Instances | 2 or more behind the load balancer |
+| Storage | Encrypted database volume and backups in a UAE region |
+
+## Evidence for auditors
+
+- Tests: `backend/tests/mfa.rs`, `smtp.rs`, `ai_scope.rs`, `residency.rs`, `shared_state.rs`,
+  `integrations.rs`, `passkeys.rs`, `api_flow.rs` (stolen cookies, replay, brute force, recovery).
+- CI: `.github/workflows/ci.yml` (tests, clippy, PINT AE conformance, container build) and
+  `.github/workflows/security.yml` (cargo audit, npm audit, CodeQL); run history on GitHub.
+- Design documents: [SECURITY-MODEL.md](SECURITY-MODEL.md), [OPERATIONS.md](OPERATIONS.md),
+  [INTEGRATIONS.md](INTEGRATIONS.md).
+- Runtime: the audit log, the `security` log stream and the start-up posture line.

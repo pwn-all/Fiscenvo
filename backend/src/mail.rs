@@ -1,40 +1,93 @@
-//! Outgoing email over SMTP (invitations, password reset, filing reviews, deadline reminders).
+//! Outgoing email over SMTP.
 //!
-//! Messages are bilingual plain text (English, then Arabic). They never contain business data from
-//! encrypted records, only dates, roles and links, because reminders are sent with nobody logged in.
+//! Two transports. The instance server (`SMTP_URL`) carries system mail: registration, email
+//! verification, password reset, invitations, security notices and the tax deadline reminders sent
+//! with nobody logged in. A company's own server (`smtp.rs`), when an owner or admin configured one,
+//! carries everything sent on behalf of the company while its key is available: documents to
+//! customers, payment reminders, purchase orders, review requests and team notifications.
+//! System messages are bilingual plain text and never contain business data from encrypted records.
+
+use std::sync::Arc;
 
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::AppState;
 
+enum Transport {
+    Instance(AsyncSmtpTransport<Tokio1Executor>),
+    Company(crate::smtp::Server),
+}
+
 pub struct Mailer {
-    transport: AsyncSmtpTransport<Tokio1Executor>,
+    transport: Transport,
     from: Mailbox,
+    /// The company's reply-to setting; wins over the one a message asks for.
+    reply_to: Option<Mailbox>,
+}
+
+/// In production `SMTP_URL` must not carry mail in clear text over a network: `smtps://`, or
+/// `smtp://` with `tls=required`. A loopback host (local relay or mail catcher) is exempt.
+pub fn check_instance_url(url: &str, production: bool) -> Result<(), String> {
+    let u = reqwest::Url::parse(url).map_err(|e| format!("SMTP_URL is invalid: {e}"))?;
+    let tls = u.scheme() == "smtps" || u.query_pairs().any(|(k, v)| k == "tls" && v == "required");
+    let loopback = match u.host_str() {
+        Some("localhost") => true,
+        Some(h) => h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    };
+    if production && !tls && !loopback {
+        return Err("SMTP_URL would send mail without TLS: use smtps://host:465 or smtp://host:587?tls=required".into());
+    }
+    Ok(())
 }
 
 impl Mailer {
-    /// `None` when `SMTP_URL` is not set: email features are then hidden in the UI.
-    pub fn from_config(smtp_url: Option<&str>, from: &str) -> Option<Self> {
+    /// `None` when `SMTP_URL` is not set: email features are then hidden in the UI. An invalid or (in
+    /// production) plaintext URL stops the server at start-up.
+    pub fn from_config(smtp_url: Option<&str>, from: &str, production: bool) -> Option<Self> {
         let url = smtp_url?;
+        if let Err(e) = check_instance_url(url, production) {
+            panic!("{e}");
+        }
         let transport = match AsyncSmtpTransport::<Tokio1Executor>::from_url(url) {
             Ok(t) => t.build(),
             Err(e) => panic!("SMTP_URL is invalid: {e}"),
         };
         let from = from.parse().unwrap_or_else(|e| panic!("MAIL_FROM is invalid: {e}"));
-        Some(Self { transport, from })
+        Some(Self { transport: Transport::Instance(transport), from, reply_to: None })
+    }
+
+    pub fn company(server: crate::smtp::Server, from: Mailbox, reply_to: Option<Mailbox>) -> Self {
+        Self { transport: Transport::Company(server), from, reply_to }
+    }
+
+    /// A company server's failures come back as a category (`connect_failed`, `tls_failed`,
+    /// `auth_failed`, `rejected`), never as the server's own text.
+    async fn deliver(&self, message: Message) -> Result<(), String> {
+        match &self.transport {
+            Transport::Instance(t) => t.send(message).await.map(|_| ()).map_err(|e| e.to_string()),
+            Transport::Company(s) => s.send(message).await.map_err(String::from),
+        }
+    }
+
+    /// The sender: a company server's configured name wins, else the name the message asks for.
+    fn sender(&self, name: Option<&String>) -> Mailbox {
+        match (&self.transport, name) {
+            (Transport::Company(_), _) if self.from.name.is_some() => self.from.clone(),
+            (_, Some(name)) => Mailbox::new(Some(name.clone()), self.from.email.clone()),
+            _ => self.from.clone(),
+        }
     }
 
     pub async fn send(&self, to: &str, subject: &str, body: String) -> Result<(), String> {
         let to: Mailbox = to.parse().map_err(|e| format!("bad recipient: {e}"))?;
-        let message = Message::builder()
-            .from(self.from.clone())
-            .to(to)
-            .subject(subject)
-            .header(ContentType::TEXT_PLAIN)
-            .body(body)
-            .map_err(|e| e.to_string())?;
-        self.transport.send(message).await.map(|_| ()).map_err(|e| e.to_string())
+        let mut b = Message::builder().from(self.from.clone()).to(to).subject(subject);
+        if let Some(r) = &self.reply_to {
+            b = b.reply_to(r.clone());
+        }
+        let message = b.header(ContentType::TEXT_PLAIN).body(body).map_err(|e| e.to_string())?;
+        self.deliver(message).await
     }
 }
 
@@ -53,18 +106,16 @@ pub struct Outgoing {
 impl Mailer {
     pub async fn send_full(&self, m: &Outgoing) -> Result<(), String> {
         let bad = |e: String| format!("bad address: {e}");
-        let from = match &m.from_name {
-            Some(name) => Mailbox::new(Some(name.clone()), self.from.email.clone()),
-            None => self.from.clone(),
-        };
-        let mut b = Message::builder().from(from).subject(&m.subject);
+        let mut b = Message::builder().from(self.sender(m.from_name.as_ref())).subject(&m.subject);
         for to in &m.to {
             b = b.to(to.parse().map_err(|e: lettre::address::AddressError| bad(e.to_string()))?);
         }
         for cc in &m.cc {
             b = b.cc(cc.parse().map_err(|e: lettre::address::AddressError| bad(e.to_string()))?);
         }
-        if let Some(r) = &m.reply_to {
+        if let Some(r) = &self.reply_to {
+            b = b.reply_to(r.clone());
+        } else if let Some(r) = &m.reply_to {
             b = b.reply_to(r.parse().map_err(|e: lettre::address::AddressError| bad(e.to_string()))?);
         }
         let text = SinglePart::plain(m.body.clone());
@@ -79,13 +130,19 @@ impl Mailer {
             b.multipart(parts)
         }
         .map_err(|e| e.to_string())?;
-        self.transport.send(message).await.map(|_| ()).map_err(|e| e.to_string())
+        self.deliver(message).await
     }
 }
 
-/// Sends in the background; failures are logged, never block the request that triggered them.
+/// Sends system mail in the background through the instance server; failures are logged, never
+/// block the request that triggered them.
 pub fn send_later(st: &AppState, to: Vec<String>, subject: String, body: String) -> bool {
-    let Some(mailer) = st.mailer.clone() else { return false };
+    send_later_with(st.mailer.clone(), to, subject, body)
+}
+
+/// Like `send_later`, through a given mailer (a company's: see `smtp::mailer`).
+pub fn send_later_with(mailer: Option<Arc<Mailer>>, to: Vec<String>, subject: String, body: String) -> bool {
+    let Some(mailer) = mailer else { return false };
     tokio::spawn(async move {
         for addr in to {
             if let Err(e) = mailer.send(&addr, &subject, body.clone()).await {
@@ -105,6 +162,19 @@ pub fn invitation(company: &str, inviter: &str, role: &str, link: &str) -> (Stri
             "{inviter} invited you to join {company} as {role}.\n\
              Open this link to accept (valid for 7 days, single use):\n{link}\n\n\
              دعاك {inviter} للانضمام إلى {company}.\nافتح الرابط لقبول الدعوة (صالح لمدة 7 أيام ولمرة واحدة):\n{link}{FOOTER}"
+        ),
+    )
+}
+
+pub fn email_code(code: &str) -> (String, String) {
+    (
+        format!("{code} is your Fiscenvo code / رمز التحقق"),
+        format!(
+            "Your one-time code is {code}. It is valid for 10 minutes.\n\
+             We ask for it to recover your account or to set up two-step sign-in. If you did not ask for it,\n\
+             someone knows your password or recovery key: change them now.\n\n\
+             رمز التحقق لمرة واحدة هو {code}، وهو صالح لمدة 10 دقائق.\n\
+             نطلبه لاستعادة حسابك أو لإعداد تسجيل الدخول بخطوتين. إذا لم تطلبه، فهناك من يعرف كلمة مرورك أو مفتاح الاسترداد: غيّرهما الآن.{FOOTER}"
         ),
     )
 }
@@ -196,4 +266,22 @@ pub fn reminder(kind: &str, stage: &str, start: &str, end: &str, due: &str, link
         }
     };
     (format!("{subject} / {ar}"), format!("{lead_en}\n{link}\n\n{lead_ar}\n{link}{FOOTER}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_instance_url as check;
+
+    #[test]
+    fn instance_smtp_needs_tls_in_production() {
+        assert!(check("smtps://u:p@mail.example.ae:465", true).is_ok());
+        assert!(check("smtp://u:p@mail.example.ae:587?tls=required", true).is_ok());
+        assert!(check("smtp://mail.example.ae:587", true).is_err());
+        assert!(check("smtp://mail.example.ae:587?tls=opportunistic", true).is_err());
+        assert!(check("smtp://127.0.0.1:1025", true).is_ok(), "local mail catcher");
+        assert!(check("smtp://localhost:25", true).is_ok());
+        assert!(check("smtp://[::1]:25", true).is_ok());
+        assert!(check("smtp://mail.example.ae:587", false).is_ok(), "development");
+        assert!(check("not a url", false).is_err());
+    }
 }

@@ -164,6 +164,7 @@ async fn projects_time_and_billing() {
     assert_eq!(list["projects"][0]["figures"]["revenue"], "1700.00");
 
     // --- The agent (MCP) logs time by project name ---------------------------------------------------
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
     let token = ceo
         .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "Bot", "scope": "write", "expires_days": 30 })))
         .await["token"]

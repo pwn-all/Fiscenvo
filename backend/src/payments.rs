@@ -94,6 +94,9 @@ async fn put_settings(
     if req.provider == "stripe" && req.secret_key.is_none() && current.secret_key.is_none() {
         e.add("secret_key", "required");
     }
+    if req.provider == "stripe" && !st.cfg.url_allowed(&st.cfg.stripe_api_url) {
+        e.add("provider", "residency_blocked");
+    }
     e.finish()?;
     current.provider = req.provider;
     if req.secret_key.is_some() {
@@ -139,7 +142,7 @@ async fn stripe(
     } else {
         format!("{}{path}", st.cfg.stripe_api_url)
     };
-    let mut req = st.http.request(method, url).bearer_auth(key).timeout(std::time::Duration::from_secs(30));
+    let mut req = st.outbound(method, &url)?.bearer_auth(key).timeout(std::time::Duration::from_secs(30));
     if !get {
         req = req.header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(encoded);
     }

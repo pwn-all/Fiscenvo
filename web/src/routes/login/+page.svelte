@@ -14,6 +14,8 @@
 	let password = $state('');
 	let totp = $state('');
 	let needTotp = $state(false);
+	let emailCode = $state('');
+	let needEmailCode = $state(false);
 	let busy = $state(false);
 	let error = $state('');
 	const reason = page.url.searchParams.get('reason');
@@ -39,20 +41,34 @@
 		}
 	}
 
-	async function submit(e: SubmitEvent) {
-		e.preventDefault();
+	/** An empty code asks the server for a fresh one (after it expired or ran out of attempts). */
+	function resendCode() {
+		emailCode = '';
+		void submit();
+	}
+
+	async function submit(e?: SubmitEvent) {
+		e?.preventDefault();
 		busy = true;
 		error = '';
 		try {
-			await authenticate('/api/auth/login', { email: email.trim(), password, totp: needTotp ? totp.trim() : undefined });
+			await authenticate('/api/auth/login', {
+				email: email.trim(),
+				password,
+				totp: needTotp ? totp.trim() : undefined,
+				email_code: needEmailCode ? emailCode.trim() : undefined
+			});
 			sessionStorage.setItem('offer_passkey', '1'); // suggest a passkey once, after a password sign-in
 			await afterAuth();
 		} catch (err) {
 			if (err instanceof ApiError && err.error === 'totp_required') {
 				needTotp = true;
+			} else if (err instanceof ApiError && err.error === 'email_code_required') {
+				needEmailCode = true;
 			} else {
 				error = errorText(err);
 				if (err instanceof ApiError && err.error === 'invalid_totp') totp = '';
+				if (err instanceof ApiError && err.error === 'invalid_email_code') emailCode = '';
 			}
 		} finally {
 			busy = false;
@@ -67,7 +83,19 @@
 		{#if reason && !error}<div class="alert warn" role="status">{tc('err', reason)}</div>{/if}
 		{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
-		{#if !needTotp}
+		{#if needEmailCode}
+			<Field
+				id="email_code"
+				label={t('mfa.email_code')}
+				hint={t('mfa.email_code_hint')}
+				bind:value={emailCode}
+				autocomplete="one-time-code"
+				inputmode="numeric"
+				maxlength={6}
+				dir="ltr"
+			/>
+			<button type="button" class="btn ghost sm" onclick={resendCode} disabled={busy}>{t('mfa.resend_code')}</button>
+		{:else if !needTotp}
 			<Field id="email" label={t('auth.email')} type="email" bind:value={email} autocomplete="username" inputmode="email" />
 			<div class="stack tight">
 				<Field id="password" label={t('auth.password')} type="password" bind:value={password} autocomplete="current-password" />
@@ -89,10 +117,14 @@
 			/>
 		{/if}
 
-		<button class="btn primary block" type="submit" disabled={busy || !email || !password || (needTotp && totp.length < 6)}>
+		<button
+			class="btn primary block"
+			type="submit"
+			disabled={busy || !email || !password || (needTotp && totp.length < 6) || (needEmailCode && emailCode.length < 6)}
+		>
 			{busy ? t('common.loading') : t('auth.sign_in')}
 		</button>
-		{#if canPasskey && !needTotp}
+		{#if canPasskey && !needTotp && !needEmailCode}
 			<div class="or small muted" aria-hidden="true"><span>{t('pk.or')}</span></div>
 			<button class="btn block" type="button" onclick={withPasskey} disabled={busy}><Icon name="key" size={18} />{t('pk.sign_in')}</button>
 		{/if}

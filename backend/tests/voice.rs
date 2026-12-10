@@ -107,6 +107,11 @@ async fn voice_input_and_spoken_replies() {
     let (status, body) = ceo
         .call("POST", &format!("{base}/voice/transcribe"), transcribe(data_url("audio/webm", &webm(100)), "en"))
         .await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("ai_disabled")));
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let (status, body) = ceo
+        .call("POST", &format!("{base}/voice/transcribe"), transcribe(data_url("audio/webm", &webm(100)), "en"))
+        .await;
     assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("voice_not_configured")));
 
     // A cloud engine needs consent.

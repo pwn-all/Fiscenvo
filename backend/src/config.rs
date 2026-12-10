@@ -1,9 +1,13 @@
 //! Runtime configuration, read once from environment variables (see `.env.example`).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
+use axum::http::StatusCode;
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
+
 use crate::crypto::KdfParams;
+use crate::error::{AppError, AppResult};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IpBinding {
@@ -32,6 +36,10 @@ pub struct Config {
     /// `smtp://user:pass@host:587?tls=required` or `smtps://…:465`; email is disabled when unset.
     pub smtp_url: Option<String>,
     pub mail_from: String,
+    /// Lets company SMTP servers sit on private networks (on-premises mail servers).
+    pub allow_private_smtp: bool,
+    /// Allows plaintext company SMTP to loopback addresses. Development and tests only.
+    pub allow_insecure_smtp: bool,
     /// AI provider base URLs (override for gateways or tests).
     pub ai_anthropic_url: String,
     pub ai_openai_url: String,
@@ -39,7 +47,14 @@ pub struct Config {
     pub ai_google_url: String,
     /// Stripe API base URL (override for tests).
     pub stripe_api_url: String,
+    /// `DATA_RESIDENCY=ae`: company data may only be sent to the hosts in `residency_hosts`.
+    pub residency_ae: bool,
+    /// `RESIDENCY_ALLOWED_HOSTS`: in-country hosts (lowercase) the operator allows outbound calls to.
+    pub residency_hosts: Vec<String>,
 }
+
+/// GLEIF's public LEI API (company wizard lookup).
+pub const GLEIF_API: &str = "https://api.gleif.org";
 
 fn var(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
@@ -64,7 +79,12 @@ impl Config {
             "subnet" => IpBinding::Subnet,
             other => panic!("SESSION_IP_BINDING must be strict, subnet or off (got {other})"),
         };
-        Self {
+        let residency_ae = match var("DATA_RESIDENCY", "off").as_str() {
+            "off" => false,
+            "ae" => true,
+            other => panic!("DATA_RESIDENCY must be off or ae (got {other})"),
+        };
+        let cfg = Self {
             database_url: std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             bind: var("BIND_ADDR", "0.0.0.0:8080").parse().expect("BIND_ADDR must be host:port"),
             web_dir: var("WEB_DIR", "../web/build").into(),
@@ -82,15 +102,205 @@ impl Config {
             public_url: var("PUBLIC_URL", "http://localhost:8080").trim_end_matches('/').to_string(),
             smtp_url: std::env::var("SMTP_URL").ok().filter(|s| !s.is_empty()),
             mail_from: var("MAIL_FROM", "Fiscenvo <no-reply@localhost>"),
+            allow_private_smtp: flag("ALLOW_PRIVATE_SMTP", false),
+            allow_insecure_smtp: flag("ALLOW_INSECURE_SMTP", false),
             ai_anthropic_url: var("AI_ANTHROPIC_URL", "https://api.anthropic.com"),
             ai_openai_url: var("AI_OPENAI_URL", "https://api.openai.com"),
             ai_xai_url: var("AI_XAI_URL", "https://api.x.ai"),
             ai_google_url: var("AI_GOOGLE_URL", "https://generativelanguage.googleapis.com"),
             stripe_api_url: var("STRIPE_API_URL", "https://api.stripe.com"),
+            residency_ae,
+            residency_hosts: var("RESIDENCY_ALLOWED_HOSTS", "")
+                .split(',')
+                .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+        };
+        if let Err(problems) = cfg.check_transport() {
+            panic!("insecure configuration: {problems}");
         }
+        cfg
+    }
+
+    /// Data residency: may company data be sent to this host? Always true outside residency mode.
+    /// Every outbound call (HTTP and SMTP) goes through this check, via `residency_check`.
+    pub fn outbound_allowed(&self, host: &str) -> bool {
+        let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+        !self.residency_ae || self.residency_hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+    }
+
+    /// `outbound_allowed` as a handler error.
+    pub fn residency_check(&self, host: &str) -> AppResult<()> {
+        if self.outbound_allowed(host) {
+            return Ok(());
+        }
+        Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "residency_blocked",
+            format!("Data residency: {host} is not an approved in-country host"),
+        ))
+    }
+
+    /// Whether the service at this URL may receive company data (shown in the UI).
+    pub fn url_allowed(&self, url: &str) -> bool {
+        url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| self.outbound_allowed(h))).unwrap_or(false)
+    }
+
+    /// Production (`COOKIE_SECURE=true`) refuses plaintext links: the public URL and the AI and Stripe
+    /// overrides must be https, and PostgreSQL must use TLS, unless they are on this machine.
+    pub fn check_transport(&self) -> Result<(), String> {
+        let mut bad = Vec::new();
+        // The instance mail server is an outbound processor too: data residency applies in every mode.
+        let smtp_host = self.smtp_url.as_deref().and_then(|u| url::Url::parse(u).ok()?.host_str().map(str::to_string));
+        if let Some(host) = smtp_host.filter(|h| !is_local(h) && !self.outbound_allowed(h)) {
+            bad.push(format!("SMTP_URL host {host} is not in RESIDENCY_ALLOWED_HOSTS"));
+        }
+        if !self.cookie_secure {
+            return if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) };
+        }
+        for (name, url) in [
+            ("PUBLIC_URL", &self.public_url),
+            ("AI_ANTHROPIC_URL", &self.ai_anthropic_url),
+            ("AI_OPENAI_URL", &self.ai_openai_url),
+            ("AI_XAI_URL", &self.ai_xai_url),
+            ("AI_GOOGLE_URL", &self.ai_google_url),
+            ("STRIPE_API_URL", &self.stripe_api_url),
+        ] {
+            if !https_or_local(url) {
+                bad.push(format!("{name} must be https unless it points to this machine (got {url})"));
+            }
+        }
+        if !db_secure(&self.database_url) {
+            bad.push(
+                "DATABASE_URL must use TLS (sslmode=require or verify-full) unless PostgreSQL runs on this machine"
+                    .into(),
+            );
+        }
+        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+    }
+
+    /// One line for the start-up log: transport checks, database link and data residency.
+    pub fn posture(&self) -> String {
+        let transport = if self.cookie_secure { "enforced" } else { "off (development)" };
+        let db = match self.database_url.parse::<PgConnectOptions>() {
+            Ok(o) if o.get_socket().is_some() => "unix socket".to_string(),
+            Ok(o) => format!("{} (sslmode={:?})", o.get_host(), o.get_ssl_mode()).to_lowercase(),
+            Err(_) => "unparsable URL".into(),
+        };
+        let residency = match (self.residency_ae, self.residency_hosts.is_empty()) {
+            (false, _) => "off".to_string(),
+            (true, true) => "UAE, no outbound hosts allowed".into(),
+            (true, false) => format!("UAE, allowed hosts: {}", self.residency_hosts.join(", ")),
+        };
+        format!("security posture: TLS checks {transport}; database {db}; data residency {residency}")
     }
 
     pub fn cookie_name(&self) -> &'static str {
         if self.cookie_secure { "__Host-einv_sid" } else { "einv_sid" }
+    }
+}
+
+/// `localhost` or a loopback address: traffic that never leaves this machine.
+pub fn is_local(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn https_or_local(url: &str) -> bool {
+    url::Url::parse(url)
+        .is_ok_and(|u| u.scheme() == "https" || (u.scheme() == "http" && u.host_str().is_some_and(is_local)))
+}
+
+/// TLS to PostgreSQL, or a connection that stays on this machine (unix socket or loopback).
+fn db_secure(url: &str) -> bool {
+    url.parse::<PgConnectOptions>().is_ok_and(|o| {
+        o.get_socket().is_some()
+            || is_local(o.get_host())
+            || matches!(o.get_ssl_mode(), PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        Config {
+            database_url: "postgres://u:p@localhost/db".into(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            web_dir: "/nonexistent".into(),
+            cookie_secure: true,
+            trust_proxy: false,
+            ip_binding: IpBinding::Subnet,
+            session_ttl_secs: 1,
+            session_idle_secs: 1,
+            kdf: KdfParams { m_kib: 64, t: 1, p: 1 },
+            allow_insecure_asp: false,
+            public_url: "https://books.example.ae".into(),
+            smtp_url: None,
+            mail_from: "x <x@example.ae>".into(),
+            ai_anthropic_url: "https://api.anthropic.com".into(),
+            ai_openai_url: "https://api.openai.com".into(),
+            ai_xai_url: "https://api.x.ai".into(),
+            ai_google_url: "https://generativelanguage.googleapis.com".into(),
+            stripe_api_url: "https://api.stripe.com".into(),
+            residency_ae: false,
+            residency_hosts: vec![],
+            allow_private_smtp: false,
+            allow_insecure_smtp: false,
+        }
+    }
+
+    #[test]
+    fn production_refuses_plaintext_links() {
+        assert_eq!(cfg().check_transport(), Ok(()));
+        let c = Config { public_url: "http://books.example.ae".into(), ..cfg() };
+        assert!(c.check_transport().unwrap_err().contains("PUBLIC_URL"));
+        let c = Config { public_url: "http://localhost:8080".into(), ..cfg() };
+        assert_eq!(c.check_transport(), Ok(()), "localhost may stay on http");
+        let c = Config { ai_openai_url: "http://gateway.example.ae".into(), ..cfg() };
+        assert!(c.check_transport().unwrap_err().contains("AI_OPENAI_URL"));
+        let c = Config { stripe_api_url: "http://127.0.0.1:9".into(), ..cfg() };
+        assert_eq!(c.check_transport(), Ok(()), "a local fake is fine");
+        let c = Config { public_url: "http://x.ae".into(), cookie_secure: false, ..cfg() };
+        assert_eq!(c.check_transport(), Ok(()), "development mode is not checked");
+        let mut c = cfg();
+        (c.residency_ae, c.smtp_url) = (true, Some("smtps://mail.example.com:465".into()));
+        assert!(c.check_transport().unwrap_err().contains("SMTP_URL host mail.example.com"));
+        c.residency_hosts = vec!["mail.example.com".into()];
+        assert_eq!(c.check_transport(), Ok(()), "an allowed mail server");
+    }
+
+    #[test]
+    fn production_requires_tls_to_a_remote_database() {
+        for (url, ok) in [
+            ("postgres://u:p@db.example.ae/books", false),
+            ("postgres://u:p@db.example.ae/books?sslmode=prefer", false),
+            ("postgres://u:p@db.example.ae/books?sslmode=require", true),
+            ("postgres://u:p@db.example.ae/books?sslmode=verify-full", true),
+            ("postgres://u:p@127.0.0.1:5432/books", true),
+            ("postgres://u:p@[::1]/books", true),
+            ("postgres:///books?host=/var/run/postgresql", true),
+        ] {
+            let c = Config { database_url: url.into(), ..cfg() };
+            assert_eq!(c.check_transport().is_ok(), ok, "{url}");
+        }
+    }
+
+    #[test]
+    fn residency_allows_only_listed_hosts() {
+        let off = cfg();
+        assert!(off.outbound_allowed("api.anthropic.com"));
+        let ae =
+            Config { residency_ae: true, residency_hosts: vec!["ai.gateway.ae".into(), "127.0.0.1".into()], ..cfg() };
+        assert!(ae.outbound_allowed("ai.gateway.ae"));
+        assert!(ae.outbound_allowed("AI.Gateway.ae."));
+        assert!(ae.outbound_allowed("127.0.0.1"));
+        assert!(!ae.outbound_allowed("api.anthropic.com"));
+        assert!(!ae.outbound_allowed("gateway.ae"));
+        assert!(ae.url_allowed("https://ai.gateway.ae/v1"));
+        assert!(!ae.url_allowed("https://api.stripe.com"));
+        assert!(!ae.url_allowed("not a url"));
+        assert!(matches!(ae.residency_check("api.x.ai"), Err(AppError::Api { code: "residency_blocked", .. })));
     }
 }
