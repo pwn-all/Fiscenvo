@@ -244,6 +244,9 @@ pub fn unique_ts() -> i64 {
 }
 
 /// Minimal SMTP sink: accepts every message and stores the raw DATA section.
+/// Messages received by `fake_smtp`.
+pub type Inbox = Arc<Mutex<Vec<String>>>;
+
 pub async fn fake_smtp() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -294,7 +297,11 @@ pub async fn fake_smtp() -> (String, Arc<Mutex<Vec<String>>>) {
 pub async fn fake_ai() -> (String, Arc<Mutex<Vec<(HeaderMap, Value)>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let answer = |body: &Value| -> Value {
-        let system = body["system"].as_str().or(body["messages"][0]["content"].as_str()).unwrap_or_default();
+        let system = body["system"]
+            .as_str()
+            .or(body["instructions"].as_str())
+            .or(body["messages"][0]["content"].as_str())
+            .unwrap_or_default();
         if system.contains("purchase invoices") {
             json!({
                 "supplier_name": "Dubai Electricity & Water Authority", "supplier_trn": "100 1112 2233 3003",
@@ -308,6 +315,7 @@ pub async fn fake_ai() -> (String, Arc<Mutex<Vec<(HeaderMap, Value)>>>) {
     };
     let s1 = seen.clone();
     let s2 = seen.clone();
+    let s3 = seen.clone();
     let router = axum::Router::new()
         .route(
             "/v1/messages",
@@ -327,6 +335,17 @@ pub async fn fake_ai() -> (String, Arc<Mutex<Vec<(HeaderMap, Value)>>>) {
                 s2.lock().unwrap().push((headers, body));
                 async move {
                     Json(json!({ "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": reply.to_string() } }] }))
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let reply = answer(&body);
+                s3.lock().unwrap().push((headers, body));
+                async move {
+                    Json(json!({ "status": "completed", "output": [{ "type": "message", "role": "assistant",
+                                 "content": [{ "type": "output_text", "text": reply.to_string() }] }] }))
                 }
             }),
         );

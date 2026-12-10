@@ -248,15 +248,19 @@ async fn expenses_filings_email_and_ai() {
         let seen = ai_seen.lock().unwrap();
         let (headers, body) = seen.last().unwrap();
         assert_eq!(headers["authorization"], "Bearer sk-openai");
-        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
-        assert!(body["messages"][1]["content"].to_string().contains("data:image/png;base64,"));
+        // OpenAI goes through the Responses API (structured output, nothing stored).
+        assert_eq!((body["text"]["format"]["strict"].as_bool(), body["store"].as_bool()), (Some(true), Some(false)));
+        assert!(body["input"][0]["content"].to_string().contains("data:image/png;base64,"));
     }
+    // PDFs go to OpenAI as a file.
     let pdf = "data:application/pdf;base64,JVBERi0xLjQKJSVFT0YK";
-    let (status, err) = ceo.call("POST", &format!("{base}/expenses/extract"), Some(json!({ "file": pdf }))).await;
-    assert_eq!(
-        (status, err["fields"]["file"].as_str()),
-        (StatusCode::UNPROCESSABLE_ENTITY, Some("unsupported_for_provider"))
-    );
+    let ext = ceo.ok("POST", &format!("{base}/expenses/extract"), Some(json!({ "file": pdf }))).await;
+    assert_eq!(ext["suggestion"]["net_amount"], "1000.00");
+    {
+        let seen = ai_seen.lock().unwrap();
+        let file = &seen.last().unwrap().1["input"][0]["content"];
+        assert!(file.to_string().contains("input_file") && file.to_string().contains("data:application/pdf;base64,"));
+    }
 
     // --- Export, file, period lock -----------------------------------------------------------------------
     let (status, csv) = ceo.call("GET", &format!("{fpath}/export?format=csv"), None).await;

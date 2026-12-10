@@ -707,8 +707,45 @@ pub async fn json_call(
             },
         });
         google_text(&google_post(st, s.api_key.as_deref().unwrap_or_default(), &model, &body).await?)?
+    } else if s.provider == "openai" {
+        // The Responses API takes PDFs as files (chat completions only takes images).
+        let content: Vec<Value> = parts
+            .iter()
+            .map(|p| match p {
+                Part::Text(t) => json!({ "type": "input_text", "text": t }),
+                Part::Image { mime, data } => {
+                    json!({ "type": "input_image", "image_url": format!("data:{mime};base64,{}", b64(data)) })
+                }
+                Part::Pdf(data) => json!({ "type": "input_file", "filename": "document.pdf",
+                                           "file_data": format!("data:application/pdf;base64,{}", b64(data)) }),
+            })
+            .collect();
+        let body = json!({
+            "instructions": system,
+            "input": [{ "role": "user", "content": content }],
+            "text": { "format": { "type": "json_schema", "name": "result", "strict": true, "schema": schema } },
+        });
+        let v = openai_responses(st, s, body).await?;
+        if v["status"] == "incomplete" {
+            return Err(ai_error("The model response was cut off"));
+        }
+        let content: Vec<Value> = v["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["type"] == "message")
+            .flat_map(|o| o["content"].as_array().cloned().unwrap_or_default())
+            .collect();
+        if let Some(refusal) = content.iter().find_map(|c| c["refusal"].as_str()) {
+            return Err(ai_error(format!("The model declined: {refusal}")));
+        }
+        content
+            .iter()
+            .find_map(|c| c["text"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| ai_error("The model returned no content"))?
     } else {
-        // OpenAI and xAI share the Chat Completions shape.
+        // xAI: the Chat Completions shape.
         let mut content: Vec<Value> = Vec::new();
         for p in &parts {
             match p {
