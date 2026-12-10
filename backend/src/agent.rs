@@ -208,7 +208,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "create_expense",
-        description: "Record a purchase/expense. treatment: standard (UAE supplier charged 5%), zero, exempt, out_of_scope, reverse_charge (imported services), import_goods.",
+        description: "Record a purchase/expense. treatment: standard (UAE supplier charged 5%), zero, exempt, out_of_scope, reverse_charge (imported services), import_goods. Set paid_at/payment_method when the user says how and when it was paid; service_start/service_end for a cost covering a period (rent, subscriptions); deductibility for Corporate Tax (client entertainment, fines, donations…); project_id (from list_projects) to charge it to a project; credit_note for a supplier credit note.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -221,7 +221,17 @@ pub const TOOLS: &[Tool] = &[
                     "treatment": { "type": "string", "enum": expenses::TREATMENTS },
                     "currency": { "type": "string" }, "exchange_rate": { "type": "string" },
                     "net_amount": { "type": "string", "description": "excl. VAT" }, "vat_amount": { "type": "string" },
-                    "recoverable_percent": { "type": "string", "description": "0-100, 0 for entertainment and private vehicles" }
+                    "recoverable_percent": { "type": "string", "description": "0-100, 0 for entertainment and private vehicles" },
+                    "paid_at": { "type": "string", "description": "YYYY-MM-DD the money left; default the expense date" },
+                    "payment_method": { "type": "string", "enum": expenses::PAYMENT_METHODS },
+                    "service_start": { "type": "string", "description": "YYYY-MM-DD, first day the cost covers" },
+                    "service_end": { "type": "string", "description": "YYYY-MM-DD, last day the cost covers" },
+                    "deductibility": { "type": "string", "enum": expenses::DEDUCTIBILITY, "description": "Corporate Tax tag; omit for the category default" },
+                    "private_percent": { "type": "string", "description": "0-100 share of the owner's private use" },
+                    "connected_person": { "type": "boolean", "description": "paid to the owner, a director or their relatives" },
+                    "project_id": { "type": "string", "description": "id from list_projects" },
+                    "credit_note": { "type": "boolean", "description": "a supplier credit note: enter amounts as printed" },
+                    "notes": { "type": "string" }
                 }),
                 &["date", "supplier_name", "description", "net_amount"],
             )
@@ -823,6 +833,8 @@ async fn system_prompt(st: &AppState, ctx: &CompanyCtx, autonomy: &str) -> AppRe
         "You are the assistant inside Fiscenvo, an accounting and UAE e-invoicing app.\n\
          You help {user} (role: {role}) at {company} ({emirate}; VAT registered: {vat}{trn}). Today is {today} (Gulf Standard Time).\n\
          Use the tools to look up real data before answering; never invent customers, numbers or dates. \
+         Refer to documents by their number and to people by name, never by internal id; a draft has no number until it is issued. \
+         When one request needs several steps, do them all in order and then report once. \
          {abilities} \
          Ask one short question when something required is missing (for example which customer or the price) instead of guessing. \
          UAE VAT is 5% (category S); Z zero-rated, E exempt, O out of scope. Amounts are AED unless stated. \
@@ -1001,7 +1013,46 @@ async fn run(
             }
             contents.push(json!({ "role": "user", "parts": results }));
         }
+    } else if settings.provider == "openai" {
+        // The Responses API: OpenAI's reasoning models refuse function tools on chat completions.
+        let tool_defs: Vec<Value> = tools
+            .iter()
+            .map(|t| json!({ "type": "function", "name": t.name, "description": t.description, "parameters": (t.schema)(), "strict": false }))
+            .collect();
+        let mut input: Vec<Value> = turns.iter().map(|(r, t)| json!({ "role": r, "content": t })).collect();
+        for _ in 0..MAX_STEPS {
+            let body = json!({ "instructions": system, "input": input, "tools": tool_defs,
+                               "include": ["reasoning.encrypted_content"] });
+            let v = ai::openai_responses(st, settings, body).await?;
+            let output = v["output"].as_array().cloned().unwrap_or_default();
+            let calls: Vec<Value> = output.iter().filter(|o| o["type"] == "function_call").cloned().collect();
+            if calls.is_empty() {
+                // Text or a refusal, from the message items.
+                let text = output
+                    .iter()
+                    .filter(|o| o["type"] == "message")
+                    .flat_map(|o| o["content"].as_array().cloned().unwrap_or_default())
+                    .filter_map(|c| c["text"].as_str().or(c["refusal"].as_str()).map(str::to_string))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok(Outcome { text, actions, pending, tools_used: used });
+            }
+            // Reasoning and calls go back unchanged (stateless: nothing is stored at OpenAI).
+            input.extend(output);
+            for call in calls {
+                let name = call["name"].as_str().unwrap_or_default().to_string();
+                let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+                let (result, card, prepared) = execute(st, ctx, &name, args, autonomy).await;
+                used.push(name);
+                actions.extend(card);
+                pending.extend(prepared);
+                input.push(
+                    json!({ "type": "function_call_output", "call_id": call["call_id"], "output": result.to_string() }),
+                );
+            }
+        }
     } else {
+        // xAI: chat completions with tools.
         let tool_defs: Vec<Value> = tools
             .iter()
             .map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": (t.schema)() } }))

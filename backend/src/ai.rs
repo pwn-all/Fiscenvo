@@ -539,6 +539,30 @@ pub async fn openai_post(st: &AppState, s: &AiSettings, mut body: Value) -> AppR
     Ok(v)
 }
 
+/// `POST /v1/responses` (OpenAI): the only OpenAI endpoint where reasoning models take function tools.
+/// Called with `store: false`, so OpenAI keeps no copy of the conversation.
+pub async fn openai_responses(st: &AppState, s: &AiSettings, mut body: Value) -> AppResult<Value> {
+    body["model"] = json!(s.model());
+    body["store"] = json!(false);
+    let res = st
+        .outbound(Method::POST, &format!("{}/v1/responses", st.cfg.ai_openai_url))?
+        .bearer_auth(s.api_key.as_deref().unwrap_or_default())
+        .timeout(Duration::from_secs(180))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| ai_error(format!("openai unreachable: {e}")))?;
+    let status = res.status();
+    let v: Value = res.json().await.map_err(|e| ai_error(format!("openai sent invalid JSON: {e}")))?;
+    if !status.is_success() {
+        return Err(ai_error(format!(
+            "openai error {status}: {}",
+            v["error"]["message"].as_str().unwrap_or("unknown")
+        )));
+    }
+    Ok(v)
+}
+
 /// `POST /v1beta/models/{model}:generateContent` (Google Gemini).
 pub async fn google_post(st: &AppState, key: &str, model: &str, body: &Value) -> AppResult<Value> {
     let res = st

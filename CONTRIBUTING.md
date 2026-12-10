@@ -56,6 +56,21 @@ Checklist:
 - [ ] New stored business data is encrypted with the company key (`seal_doc`), never as a plaintext column.
 - [ ] Docs updated (`docs/API.md` for API changes).
 
+## Live checks (optional, they cost money)
+
+Normal tests never call outside services. Two ignored tests run against real ones; credentials come
+from the environment only:
+
+```bash
+cd backend
+# The chat agent: one prompt per scenario, checked against the data, plus company isolation.
+LIVE_PROVIDER=anthropic LIVE_KEY=… DATABASE_URL_TEST=… cargo test --test live_ai -- --ignored --nocapture
+# A company SMTP server through the production path (TLS with certificate checks).
+LIVE_SMTP_HOST=… LIVE_SMTP_USER=… LIVE_SMTP_PASS=… DATABASE_URL_TEST=… cargo test --test live_smtp -- --ignored --nocapture
+```
+
+`LIVE_PROVIDER` is `anthropic`, `openai`, `google` or `xai`; `LIVE_MODEL` picks another model.
+
 ## Commit messages
 
 We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `docs:`,

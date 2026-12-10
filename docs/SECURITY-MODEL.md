@@ -247,7 +247,9 @@ whoever connects an assistant decides where that data goes.
 
   With Gemini the app uses the stateless `generateContent` API, not the Interactions API (which stores
   conversations by default); what Google keeps for abuse monitoring follows the Gemini API terms of the
-  company's own Google account and its billing tier.
+  company's own Google account and its billing tier. With OpenAI the chat agent uses the Responses API
+  with `store: false`: the conversation and the model's encrypted reasoning travel with each request,
+  and OpenAI keeps no stored copy of the conversation.
   API keys are stored encrypted with the company key. Every call is audited (`ai.request`). AI output is
   treated as untrusted: every suggested field passes the same validators as manual input, and nothing is
   saved until a person confirms it.
