@@ -61,12 +61,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
       - run: sudo apt-get update && sudo apt-get install -y libxml2-utils
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .cache/pint-ae
           key: pint-ae-1.0.5
@@ -87,7 +87,7 @@ jobs:
           git init -q --object-format=sha256 .
           git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm

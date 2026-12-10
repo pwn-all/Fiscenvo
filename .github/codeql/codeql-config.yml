@@ -1,0 +1,4 @@
+# Test code holds fixed passwords and keys on purpose (fixtures), which CodeQL reports as hard-coded
+# secrets. Production code under backend/src and web/src is scanned in full; see docs/OPERATIONS.md.
+paths-ignore:
+  - backend/tests
