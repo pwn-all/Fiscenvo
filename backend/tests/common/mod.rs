@@ -202,19 +202,35 @@ pub async fn totp_code(email: &str) -> String {
 
 /// The last one-time code emailed to `email` (account recovery, first-factor enrolment).
 pub async fn emailed_code(inbox: &Arc<Mutex<Vec<String>>>, email: &str) -> String {
+    // Codes already handed out per address: mail is sent in the background, so the newest code in the
+    // inbox may still be the previous one; wait for a code mail that has not been returned yet.
+    static SEEN: Mutex<Option<std::collections::HashMap<String, usize>>> = Mutex::new(None);
     for _ in 0..200 {
-        let code = inbox.lock().unwrap().iter().rev().find_map(|raw| {
-            let (headers, _) = raw.split_once("\n\n").unwrap_or((raw, ""));
-            let text = decode_mail(raw);
-            let after = text.split("one-time code is ").nth(1)?;
-            headers.contains(email).then(|| after[..6].to_string())
-        });
-        if let Some(code) = code {
+        let codes: Vec<String> = inbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|raw| {
+                let (headers, _) = raw.split_once("\n\n").unwrap_or((raw, ""));
+                let text = decode_mail(raw);
+                let after = text.split("one-time code is ").nth(1)?;
+                headers.contains(email).then(|| after[..6].to_string())
+            })
+            .collect();
+        let fresh = {
+            let mut map = SEEN.lock().unwrap();
+            let seen = map.get_or_insert_with(Default::default).entry(email.to_string()).or_default();
+            (codes.len() > *seen).then(|| {
+                *seen = codes.len();
+                codes.last().unwrap().clone()
+            })
+        };
+        if let Some(code) = fresh {
             return code;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    panic!("no code emailed to {email}");
+    panic!("no new code emailed to {email}");
 }
 
 /// Strictly increasing millisecond timestamps. p256 signatures are deterministic (RFC 6979), so two
