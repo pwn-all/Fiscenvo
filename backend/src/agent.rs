@@ -255,6 +255,19 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "delete_payment",
+        description: "Cancel a payment recorded on an invoice (or a refund on a credit note), e.g. a bounced cheque or a payment booked on the wrong invoice. Omit payment_id when the invoice has one payment; with several, the tool lists them so you can ask which one.",
+        access: Access::Critical,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "invoice": { "type": "string", "description": "id or number" },
+                        "payment_id": { "type": "string", "description": "from get_invoice; optional when there is only one" } }),
+                &["invoice"],
+            )
+        },
+    },
+    Tool {
         name: "apply_credit_note",
         description: "Apply credit left on an issued credit note to an open invoice of the same customer and currency; no money moves. Defaults: the invoice the credit note corrects, the largest possible amount, today.",
         access: Access::Write,
@@ -447,7 +460,63 @@ async fn autonomy(st: &AppState, ctx: &CompanyCtx) -> AppResult<String> {
 }
 
 /// A one-line description of a prepared action for the confirmation card.
+/// The payment a request means: the given id, or the only one. Otherwise the choices, for the model to
+/// ask the user about (never guessed).
+fn one_payment<'a>(inv: &'a invoices::Stored, id: Option<&str>) -> Result<&'a invoices::Payment, Value> {
+    let payments = &inv.doc.payments;
+    let listed = || {
+        payments
+            .iter()
+            .map(|p| json!({ "payment_id": p.id, "date": p.date, "amount": p.amount, "method": p.method, "reference": p.reference }))
+            .collect::<Vec<_>>()
+    };
+    match id {
+        Some(id) => payments
+            .iter()
+            .find(|p| p.id.to_string() == id)
+            .ok_or_else(|| json!({ "error": "no such payment on this invoice", "payments": listed() })),
+        None if payments.len() == 1 => Ok(&payments[0]),
+        None if payments.is_empty() => Err(json!({ "error": "this invoice has no payments" })),
+        None => Err(json!({ "needs_choice": "payment_id", "payments": listed(),
+                            "note": "Several payments: ask the user which one to cancel (date and amount). Do not pick one." })),
+    }
+}
+
+/// Checks a critical action before it is offered for confirmation: fills in what is unambiguous and
+/// returns a question for the model when the user must choose or something is missing.
+async fn before_confirm(st: &AppState, ctx: &CompanyCtx, name: &str, input: &mut Value) -> Result<(), Value> {
+    match name {
+        "delete_payment" => {
+            let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await.map_err(failure)?;
+            let pid = one_payment(&inv, s(input, "payment_id").as_deref())?.id;
+            input["payment_id"] = json!(pid);
+        }
+        "send_invoice_email" => {
+            let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await.map_err(failure)?;
+            let given =
+                input["to"].as_array().is_some_and(|a| a.iter().any(|t| t.as_str().is_some_and(|t| t.contains('@'))));
+            let on_file =
+                inv.doc.customer.as_ref().is_some_and(|c| c.data.email.as_deref().is_some_and(|e| !e.is_empty()));
+            if !given && !on_file {
+                return Err(
+                    json!({ "needs": "to", "note": "The customer has no email address on file: ask the user where to send it." }),
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> String {
+    if name == "delete_payment"
+        && let (Some(key), Some(pid)) = (s(input, "invoice"), s(input, "payment_id"))
+        && let Ok(inv) = find_invoice(st, ctx, &key).await
+        && let Some(p) = inv.doc.payments.iter().find(|p| p.id.to_string() == pid)
+    {
+        let number = inv.number.clone().unwrap_or_default();
+        return format!("Cancel payment: {number}, {} {} on {}", inv.doc.input.currency, p.amount, p.date);
+    }
     let what = match s(input, "invoice") {
         Some(key) => match find_invoice(st, ctx, &key).await {
             Ok(inv) => inv.number.clone().unwrap_or_else(|| {
@@ -655,6 +724,19 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     action(true, format!("Payment {} on {number}", amount), Some(format!("{base}/invoices/{}", inv.id))),
                 ))
             }
+            "delete_payment" => {
+                let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
+                let pid = match one_payment(&inv, s(&input, "payment_id").as_deref()) {
+                    Ok(p) => p.id,
+                    Err(choice) => return Ok((choice, None)),
+                };
+                let saved = invoices::delete_payment(st, ctx, inv.id, pid).await?;
+                let number = saved.number.clone().unwrap_or_default();
+                Ok((
+                    json!({ "deleted_payment": pid, "invoice": number, "due": saved.doc.totals().due }),
+                    action(true, format!("Payment cancelled on {number}"), Some(format!("{base}/invoices/{}", inv.id))),
+                ))
+            }
             "apply_credit_note" => {
                 stringify_numbers(&mut input);
                 let cn = find_invoice(st, ctx, &s(&input, "credit_note").unwrap_or_default()).await?;
@@ -791,6 +873,11 @@ async fn execute(
     let Some(tool) = available(ctx, autonomy).into_iter().find(|t| t.name == name) else {
         return (json!({ "error": "unknown or not permitted tool" }), None, None);
     };
+    // Settle what is ambiguous or missing before the user sees a Confirm button.
+    let mut input = input;
+    if let Err(ask) = before_confirm(st, ctx, name, &mut input).await {
+        return (ask, None, None);
+    }
     if tool.access == Access::Critical && autonomy != "auto" {
         let pending = PendingAction {
             id: Uuid::now_v7(),
@@ -835,6 +922,8 @@ async fn system_prompt(st: &AppState, ctx: &CompanyCtx, autonomy: &str) -> AppRe
          Use the tools to look up real data before answering; never invent customers, numbers or dates. \
          Refer to documents by their number and to people by name, never by internal id; a draft has no number until it is issued. \
          When one request needs several steps, do them all in order and then report once. \
+         When a request could mean more than one record (several unpaid invoices of a customer, several payments), \
+         ask which one instead of choosing. \
          {abilities} \
          Ask one short question when something required is missing (for example which customer or the price) instead of guessing. \
          UAE VAT is 5% (category S); Z zero-rated, E exempt, O out of scope. Amounts are AED unless stated. \
