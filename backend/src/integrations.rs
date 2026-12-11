@@ -344,7 +344,9 @@ const SETTINGS: &[&str] =
 /// Last path segments of critical POSTs (irreversible or with an external effect). `email` sends a
 /// document to a customer or supplier, `paid` books a payroll run as paid.
 // `override`: letting goods out without their digital tax stamps (excise) is a person's exceptional decision.
-const CRITICAL_VERBS: &[&str] = &["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid", "override"];
+// `refunds`: money back to a card through its payment provider.
+const CRITICAL_VERBS: &[&str] =
+    &["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid", "override", "refunds"];
 
 fn insufficient(scope: Scope) -> AppError {
     AppError::new(

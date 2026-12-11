@@ -1,6 +1,7 @@
 //! Test plugin: every extension point, and an action that runs the host calls in its `script` setting
 //! (a JSON array of `{ "fn": "read", "arg": {…} }`) and returns their answers. Widgets, background work,
-//! `payment_status`, the card-terminal exports and a customer's on-demand `payment_create` run the script too.
+//! `payment_status`, the card-terminal exports and a customer's on-demand `payment_create` run the script too;
+//! `payment_refund` passes the host's input to the fake provider.
 
 use extism_pdk::*;
 use serde_json::{Value, json};
@@ -117,6 +118,17 @@ pub fn payment_capture(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         &json!({ "method": "POST", "url": url, "body": input.to_string(), "headers": { "content-type": "application/json" } }),
     );
     Ok(Json(res["ok"]["body"].as_str().and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default()))
+}
+
+/// A refund at the fake provider: the host's input goes there and its answer comes back as is.
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<Value>) -> FnResult<Json<Value>> {
+    let res = host(
+        "http",
+        &json!({ "method": "POST", "url": "https://pay.probe.test/refunds", "body": input.to_string(),
+                 "headers": { "content-type": "application/json" } }),
+    );
+    Ok(Json(res["ok"]["body"].as_str().and_then(|b| serde_json::from_str(b).ok()).unwrap_or(json!({ "http": res }))))
 }
 
 #[plugin_fn]

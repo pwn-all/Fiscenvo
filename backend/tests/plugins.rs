@@ -54,12 +54,15 @@ struct Fake {
     /// Card-terminal calls (`{ op, body }`) and the transaction answer to give them.
     terminal: Mutex<Vec<Value>>,
     answer: Mutex<Value>,
+    /// What `payment_refund` sent, per call, and the status to answer (`refunded` when empty).
+    refunds: Mutex<Vec<Value>>,
+    refund: Mutex<String>,
 }
 
 async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
     let f = Arc::new(Fake::default());
-    let (a, b, c, d, e, g, h, i) =
-        (f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone());
+    let (a, b, c, d, e, g, h, i, j) =
+        (f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone());
     let router = Router::new()
         .route(
             "/api/time/current/zone",
@@ -76,7 +79,8 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
                     let mut links = f.links.lock().unwrap();
                     let id = format!("L-{}", links.len() + 1);
                     links.push(json!({ "id": id, "amount": body["amount"], "currency": body["currency"], "buyer": body["buyer"],
-                                       "return_url": body["return_url"], "lang": body["lang"] }));
+                                       "return_url": body["return_url"], "lang": body["lang"], "due_date": body["due_date"],
+                                       "today": body["today"], "now": body["now"] }));
                     axum::Json(json!({ "id": id, "url": format!("https://pay.probe.test/l/{id}") }))
                 }
             }),
@@ -113,6 +117,21 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
                     f.captures.lock().unwrap().push(body.clone());
                     axum::Json(json!({ "status": "paid", "amount": body["amount"], "currency": body["currency"],
                                        "date": "2026-12-05", "reference": body["reference"] }))
+                }
+            }),
+        )
+        .route(
+            "/refunds",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let f = j.clone();
+                async move {
+                    let mut refunds = f.refunds.lock().unwrap();
+                    refunds.push(body.clone());
+                    // One refund per refund_id, however often it is asked.
+                    let n = refunds.iter().position(|r| r["refund_id"] == body["refund_id"]).unwrap() + 1;
+                    let status = Some(f.refund.lock().unwrap().clone()).filter(|s| !s.is_empty());
+                    axum::Json(json!({ "status": status.as_deref().unwrap_or("refunded"), "refund_reference": format!("RF-{n}"),
+                                       "message": "Refund accepted" }))
                 }
             }),
         )
@@ -818,6 +837,142 @@ async fn each_payment_link_is_checked_with_its_own_provider() {
     w.owner.ok("PUT", &format!("{base}/plugins/{a}/enabled"), Some(json!({ "enabled": false }))).await;
     let replaced = w.owner.ok("POST", &path, Some(json!({ "provider": b }))).await;
     assert_eq!(replaced["online_payment"]["url"], "https://pay.probe.test/l/L-4");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_is_refunded_through_its_provider() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let perms = ["payments.provider", "payments.refund", "net:pay.probe.test"];
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&probe("1.0.0", &perms), PROBE, &TRUSTED, &granted).await;
+    let customer = w.customer().await;
+    let inv = w.invoice(&customer).await;
+
+    // --- payment_create gets the due date and the time; a payment reported without a date is dated today -
+    let issued =
+        w.owner.ok("POST", &format!("{base}/invoices/{inv}/payment-link"), Some(json!({ "provider": id }))).await;
+    let link = w.fake.links.lock().unwrap()[0].clone();
+    let today = fiscenvo::invoices::today().to_string();
+    assert!(issued["due_date"].is_string());
+    assert_eq!((&link["due_date"], link["today"].as_str()), (&issued["due_date"], Some(today.as_str())));
+    let now = link["now"].as_str().unwrap();
+    assert!(time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339).is_ok(), "{now}");
+    *w.fake.report.lock().unwrap() = json!({ "date": null });
+    w.fake.paid.store(true, Ordering::SeqCst);
+    let paid = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(
+        (paid["payment_status"].as_str(), paid["payments"][0]["date"].as_str()),
+        (Some("paid"), Some(today.as_str()))
+    );
+    let receipt = paid["payments"][0]["id"].as_str().unwrap().to_string();
+
+    // --- A credit note refunds part of it to the card: recorded once the provider confirms ------------
+    let cn = w.owner.ok("POST", &format!("{base}/invoices/{inv}/credit-note"), None).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    w.owner.ok("POST", &format!("{base}/invoices/{cn}/issue"), None).await;
+    let refunds = format!("{base}/invoices/{cn}/refunds");
+    for (body, field) in [
+        (json!({ "payment_id": Uuid::now_v7(), "amount": "100" }), "payment_id"),
+        (json!({ "payment_id": receipt, "amount": "1050.01" }), "amount"),
+        (json!({ "payment_id": receipt, "amount": "0.001" }), "amount"),
+    ] {
+        let (status, err) = w.owner.call("POST", &refunds, Some(body)).await;
+        assert_eq!(
+            (status, err["fields"][field].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(field_code(field))),
+            "{err}"
+        );
+    }
+    let (status, _) = w
+        .owner
+        .call("POST", &format!("{base}/invoices/{inv}/refunds"), Some(json!({ "payment_id": receipt, "amount": "1" })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "a refund comes from a credit note");
+    *w.fake.refund.lock().unwrap() = "pending".into();
+    let rid = Uuid::now_v7();
+    let ask = json!({ "payment_id": receipt, "amount": "400", "refund_id": rid });
+    let out = w.owner.ok("POST", &refunds, Some(ask.clone())).await;
+    assert_eq!(
+        (out["online_refunds"][0]["status"].as_str(), out["payments"].as_array().unwrap().len()),
+        (Some("pending"), 0)
+    );
+    let sent = w.fake.refunds.lock().unwrap()[0].clone();
+    assert_eq!(
+        (sent["reference"].as_str(), sent["amount"].as_str(), sent["currency"].as_str(), sent["refund_id"].as_str()),
+        (Some("PAY-L-1"), Some("400.00"), Some("AED"), Some(rid.to_string().as_str()))
+    );
+    // The pending refund holds its part of the credit; the same request again refunds nothing more.
+    let by_hand = json!({ "date": today, "amount": "650.01", "method": "10" });
+    let (status, _) = w.owner.call("POST", &format!("{base}/invoices/{cn}/payments"), Some(by_hand)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = w.owner.call("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "650.01" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    w.owner.ok("POST", &refunds, Some(ask)).await;
+    let asked = w.fake.refunds.lock().unwrap().clone();
+    assert_eq!(
+        (asked.len(), asked[1]["refund_reference"].as_str()),
+        (2, Some("RF-1")),
+        "asked again about the same one"
+    );
+    *w.fake.refund.lock().unwrap() = "refunded".into();
+    let done = w.owner.ok("GET", &format!("{base}/invoices/{cn}"), None).await;
+    assert_eq!(
+        (
+            done["payments"][0]["amount"].as_str(),
+            done["payments"][0]["reference"].as_str(),
+            done["totals"]["due"].as_str()
+        ),
+        (Some("400.00"), Some("RF-1"), Some("650.00"))
+    );
+    assert_eq!(
+        (done["payments"][0]["online"].as_bool(), done["online_refunds"][0]["status"].as_str()),
+        (Some(true), Some("refunded"))
+    );
+    let again = w.owner.ok("GET", &format!("{base}/invoices/{cn}"), None).await;
+    assert_eq!(again["payments"].as_array().unwrap().len(), 1, "recorded once");
+    let original = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(original["online_refunds"][0]["recorded"], done["payments"][0]["id"]);
+
+    // --- Refused by the provider: nothing recorded, the amount is free again ----------------------------
+    *w.fake.refund.lock().unwrap() = "failed".into();
+    let out = w.owner.ok("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "650" }))).await;
+    assert_eq!(
+        (out["online_refunds"][1]["status"].as_str(), out["totals"]["due"].as_str()),
+        (Some("failed"), Some("650.00"))
+    );
+    // Without `payments.refund` the plugin cannot refund.
+    let (to, without) = (
+        format!("{base}/plugins/{id}/permissions"),
+        json!({ "granted": ["ui.extend", "payments.provider", "net:pay.probe.test"] }),
+    );
+    w.owner.ok("PUT", &to, Some(without)).await;
+    let (status, err) = w.owner.call("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "650" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("refund_unavailable")));
+    w.owner.ok("PUT", &to, Some(json!({ "granted": granted }))).await;
+    *w.fake.refund.lock().unwrap() = "refunded".into();
+    let out = w.owner.ok("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "650" }))).await;
+    assert_eq!((out["payments"].as_array().unwrap().len(), out["totals"]["due"].as_str()), (2, Some("0.00")));
+    let (status, _) = w.owner.call("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "0.01" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "the payment and the credit are used up");
+    for action in ["payments.refund_started", "payments.refund_recorded", "payments.refund_failed"] {
+        assert!(w.audit_has_plain(action).await, "{action}");
+    }
+    let amounts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1 AND action LIKE 'payments.refund%' AND details ? 'amount'",
+    )
+    .bind(w.cid.parse::<Uuid>().unwrap())
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert_eq!(amounts, 0, "identifiers only");
+}
+
+fn field_code(field: &str) -> &'static str {
+    if field == "amount" { "out_of_range" } else { "invalid" }
 }
 
 /// A public request to the pay page from `ip`.

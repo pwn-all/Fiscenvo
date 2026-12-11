@@ -42,16 +42,11 @@ admin ticks when installing it.
   amount due; the payment is recorded once Fiscenvo has captured it. See
   [On-demand payment providers](#on-demand-payment-providers).
 
-Checkout.com Payment Links are not offered: each merchant's API is on its own subdomain
-(`<prefix>.api.checkout.com`), which a plugin could reach only through a host template that does not exist
-yet, Payment Links must be switched on by Checkout.com for the account, and a link expires after 24 hours
-unless set otherwise.
-
-There is no Nomod or Tap plugin, nor an Adyen online payment-link one (the Adyen plugin above drives card
-terminals), yet. Nomod documents no sandbox or test mode. Tap's invoices and Adyen's payment links need an absolute expiry
-time (Adyen's default is 24 hours), which a plugin cannot compute without the invoice's due date or a clock;
-Adyen's live API is also on a per-company host (`<prefix>-checkout-live.adyenpayments.com`), which needs a
-host template.
+There is no Nomod, Tap, Checkout.com Payment Links or Adyen Pay by Link plugin yet (the Adyen plugin above
+drives card terminals). Nomod documents no sandbox or test mode; Checkout.com must switch Payment Links on
+for the account. What the others need is in place: `payment_create` gets the invoice's due date, today's
+date and the time for an absolute link expiry, and the per-merchant API hosts are host templates
+(`<prefix>-checkout-live.adyenpayments.com`, `<prefix>.api.checkout.com`, `<prefix>.api.sandbox.checkout.com`).
 
 Sales channels:
 
@@ -96,8 +91,10 @@ anything is shown:
 4. **Internet.** Each site the plugin may call is listed as its own checkbox (exact host names, no wildcards,
    no IP addresses, never private networks). In data-residency mode only hosts on `RESIDENCY_ALLOWED_HOSTS`
    can be ticked. **Host templates:** a manifest may ask for `net:*.<suffix>` only for a suffix on the
-   host's list, where every subdomain belongs to one customer of one platform (today `myshopify.com`;
-   `HOST_TEMPLATES` in `backend/src/plugins/manifest.rs`). The dialog then asks for the exact site (one
+   host's list, where every subdomain belongs to one customer of one platform (`HOST_TEMPLATES` in
+   `backend/src/plugins/manifest.rs`): `myshopify.com` (a Shopify shop), `adyenpayments.com` (Adyen's live
+   API prefix, `<prefix>-checkout-live`), `api.checkout.com` and `api.sandbox.checkout.com` (Checkout.com's
+   per-merchant API, the first 8 characters of the client id). The dialog then asks for the exact site (one
    name in front of the suffix, `your-store.myshopify.com`), shows it, and the grant stores that host
    only (`net:your-store.myshopify.com`); one host per template. The plugin can call no other
    subdomain. Changing the site is a new grant, under the same consent rules.
@@ -163,8 +160,10 @@ plugin's id; installs, updates and new permissions are emailed to owners and adm
 | `ui.extend` | Interface | low | Add buttons, a settings page and dashboard widgets |
 | `secrets.store` | Secrets | medium | Keep its own API keys (encrypted, only it can read them) |
 
-`export.bulk`, `files.write` and `payments.refund` are part of the catalogue so manifests can ask for them,
-but no host function uses them yet: granting them gives nothing today.
+`export.bulk` and `files.write` are part of the catalogue so manifests can ask for them, but no host function
+uses them yet: granting them gives nothing today. `payments.refund` lets a payment provider refund its own
+payments through `payment_refund` when a member refunds a credit note to the original payment
+([Refunds](#refunds-to-the-original-payment)).
 
 **Never grantable:** the company key or any member's key, passwords, sessions or tokens, the company's own
 bank, Stripe, SMTP, AI or ASP credentials (the host uses them on the plugin's behalf), the audit log, other
@@ -182,7 +181,8 @@ template grants one named site) or private network access, and acting as a membe
   exports (`terminal_*`) may use `http` and `secret` for any member, a cashier included, while
   `pos.terminal` is granted; `write` and `notify` keep their role rules there.
 - **Showing is read-only.** `widget` (on every dashboard load), `payment_status`, `payment_capture`,
-  `filing_status`, `terminal_list` and `terminal_status` run with `write` and `notify` refused
+  `payment_refund` when asked again about a pending refund, `filing_status`, `terminal_list` and
+  `terminal_status` run with `write` and `notify` refused
   (`permission_denied`); they may read, keep their own storage and call their sites. A payment
   `payment_status` reports is recorded by Fiscenvo itself, after its checks. So does a customer's click on
   an on-demand provider's pay link (`payment_create`), which runs on the plugin's background grant.
@@ -233,7 +233,8 @@ fiscenvo-plugin verify plugin.fpk                 # signature, id, version, perm
 
 `pack` writes the key's public half into the manifest's `publisher.key`, checks the manifest as the server
 does and signs the exact bytes it packs. With the Rust SDK, bring its PDK into scope for `#[plugin_fn]`:
-`use fiscenvo_plugin_sdk::{self as fiscenvo, extism_pdk, plugin_fn, FnResult, Json};`.
+`use fiscenvo_plugin_sdk::{self as fiscenvo, extism_pdk, plugin_fn, FnResult, Json};`. The SDK also types
+the payment exports' input and answer (`PaymentCreate`, `PaymentRefund`, `RefundAnswer`).
 
 ### Manifest
 
@@ -272,7 +273,7 @@ does and signs the exact bytes it packs. With the Rust SDK, bring its PDK into s
 | Events | `on_event` | After a matching event (the webhook catalogue in [WEBHOOKS.md](WEBHOOKS.md)) |
 | Schedules | `on_schedule` | When due, during the automation run |
 | Webhooks | `on_webhook` | A call to `/api/plugin-hooks/:install/:name/:secret` (the plugin verifies the sender's signature) |
-| Payment provider | `payment_create`, `payment_status`, `payment_capture` (optional) | *Pay online* on an invoice; payments found are recorded on it (authorised ones once captured) |
+| Payment provider | `payment_create`, `payment_status`, `payment_capture` (optional), `payment_refund` (optional, with `payments.refund`) | *Pay online* on an invoice; payments found are recorded on it (authorised ones once captured); a credit note refunds them to where they came from |
 | Filing integrator | `filing_submit`, `filing_status` | *Submit* on an approved return |
 | Card terminals | `terminal_list`, `terminal_sale`, `terminal_status`, `terminal_cancel`, `terminal_refund` | The till charges a card on a terminal, follows the payment, cancels it or refunds it ([Card terminals](#card-terminals)) |
 | AI tools | `ai_tool` | The in-app assistant calls a tool the plugin declares |
@@ -286,7 +287,8 @@ from [WEBHOOKS.md](WEBHOOKS.md)) `events.receive`, `schedules` (5 minutes to a w
 `provides.terminal` (`{ "currencies": ["AED", …], "refunds": true }`) `pos.terminal`,
 `ai_tools` (`{ name, description, input_schema }`, an object schema) `ai.tools`, `provides.payment.on_demand`
 `jobs.background`. A `net:` permission is an
-exact host or a host template `net:*.<suffix>` for a suffix on `HOST_TEMPLATES` (`myshopify.com`).
+exact host or a host template `net:*.<suffix>` for a suffix on `HOST_TEMPLATES` (`myshopify.com`,
+`adyenpayments.com`, `api.checkout.com`, `api.sandbox.checkout.com`).
 
 ### Exports
 
@@ -296,9 +298,10 @@ All exports take and return JSON.
 | --- | --- | --- |
 | `action` | `{ action, context, record_id?, role }`; `record_id` is the record's UUID, or `"<kind>/<period_start>"` for a tax return (e.g. `vat/2026-01-01`), absent on the dashboard | `{ message?, link?, table?: { columns, rows } }`: text up to 2,000 characters, an https link, up to 200 rows of scalars |
 | `widget` | `{ widget }` | a number or string, or `{ value, caption? }` (a big number); an array of strings or flat objects (a list, 20 items); `{ columns, rows }` (a table, 20 rows). Anything else shows nothing |
-| `payment_create` | `{ invoice_id, number, amount, currency, description, buyer }` (`amount`: the amount due, a decimal string; `buyer`: `{ name, email, phone, address, since }` as frozen on the invoice (`address`: the customer's address object, `since`: when the customer was added to the books), or `null`); for an on-demand provider also `return_url` (the pay page to send the customer back to; add `?result=success`, `cancel` or `failure`) and `lang` (`en` or `ar`) | `{ reference, url }`: the provider's reference and an https link on one of its granted hosts |
-| `payment_status` | `{ reference }` | `{ status: "paid" \| "authorized" \| …, amount, currency, date: "YYYY-MM-DD", reference }`: a `paid` answer in the invoice's currency is recorded once per plugin and `reference` (method 54); a `paid` or `authorized` answer without a valid amount, currency, date and reference counts as a link that could not be checked (a new link waits for it), never as unpaid. It is recorded as a manual payment, never above the amount due and only when dated from the invoice's issue date to today (UAE time) and after any import cut-over; others are written to the audit log and emailed to owners and admins (`payments.overpayment_skipped`, `payments.misdated_skipped`). `authorized` (the customer paid, the provider waits for the merchant's capture) passes the same checks, then Fiscenvo calls `payment_capture` and records the payment only once that answers `paid`; until then the amount stays due and no new link or session is made. Each link is checked with the provider that made it, also after the invoice moved to another one; a provider switched off or uninstalled does not block a new link |
+| `payment_create` | `{ invoice_id, number, amount, currency, description, buyer, due_date, today, now }` (`amount`: the amount due, a decimal string; `buyer`: `{ name, email, phone, address, since }` as frozen on the invoice (`address`: the customer's address object, `since`: when the customer was added to the books), or `null`; `due_date`: the invoice's, `YYYY-MM-DD` or `null`; `today`: the UAE date, `YYYY-MM-DD`; `now`: RFC 3339 UTC, as the sandbox has no clock: for a link expiry); for an on-demand provider also `return_url` (the pay page to send the customer back to; add `?result=success`, `cancel` or `failure`) and `lang` (`en` or `ar`) | `{ reference, url }`: the provider's reference and an https link on one of its granted hosts |
+| `payment_status` | `{ reference }` | `{ status: "paid" \| "authorized" \| …, amount, currency, date?: "YYYY-MM-DD", reference }`: a `paid` answer in the invoice's currency is recorded once per plugin and `reference` (method 54); without `date` (the provider gives none) Fiscenvo dates it with the UAE date of the check that sees it paid and records it; a `paid` or `authorized` answer without a valid amount, currency, date (when given) and reference counts as a link that could not be checked (a new link waits for it), never as unpaid. It is recorded as a manual payment, never above the amount due and only when dated from the invoice's issue date to today (UAE time) and after any import cut-over; others are written to the audit log and emailed to owners and admins (`payments.overpayment_skipped`, `payments.misdated_skipped`). `authorized` (the customer paid, the provider waits for the merchant's capture) passes the same checks, then Fiscenvo calls `payment_capture` and records the payment only once that answers `paid`; until then the amount stays due and no new link or session is made. Each link is checked with the provider that made it, also after the invoice moved to another one; a provider switched off or uninstalled does not block a new link |
 | `payment_capture` | `{ reference, amount, currency, now }` (`now`: RFC 3339, plugins have no clock) | as `payment_status`, `paid` once captured (the same `reference`). Asked only for an `authorized` payment that would be recorded: never for more than is due |
+| `payment_refund` | `{ reference, amount, currency, reason, refund_id, refund_reference }` (`reference`: the payment's, as `payment_status` reported it; `amount`: a decimal string, never more than the payment took less its other refunds; `reason`: the credit note's, or `null`; `refund_id`: Fiscenvo's UUID for this refund; `refund_reference`: what an earlier answer about it gave, or `null`) | `{ status: "refunded" \| "pending" \| "failed", refund_reference?, message? }`. Asked again with the same `refund_id` while `pending`: **one `refund_id` must never refund twice** (use it as the provider's idempotency key, or look the refund up by `refund_reference`). See [Refunds](#refunds-to-the-original-payment) |
 | `filing_submit` | the return's export JSON (`GET …/export?format=json`) | `{ status: "submitted" \| "filed" \| "rejected", id?, reference?, message? }` |
 | `filing_status` | `{ id }` (the `id` `filing_submit` returned) | as `filing_submit`; asked when someone opens a submitted return |
 | `terminal_list` | `{}` | `[{ id, name }]`: the terminals this company can use (50 at most; ids up to 64 characters) |
@@ -310,6 +313,25 @@ All exports take and return JSON.
 | `on_schedule` | `{ schedule }` | ignored |
 | `on_webhook` | `{ webhook, headers, body }` (the body as text) | ignored |
 | `ai_tool` | `{ tool, input }` | any JSON: the assistant receives it as untrusted data under the plugin's name |
+
+### Refunds to the original payment
+
+A credit note for an invoice paid online can give the money back to where it came from (the card, the
+wallet): on the credit note, *Record refund* → *Refund to* picks one of the invoice's online payments
+(`POST …/invoices/:credit_note/refunds`, [API.md](API.md#online-payments-stripe)). Stripe payments are
+refunded with Stripe's Refunds API, a plugin's through its `payment_refund` export, which needs
+`payments.refund` (critical, granted by an owner) besides `payments.provider`; the member's request is the
+confirmation. Fiscenvo checks the amount first (more than zero, two decimals, never more than that payment
+took less its other refunds, nor than the credit left on the credit note less refunds still pending),
+stores the refund as `pending` and only then asks the provider, so no refund exists that the books do not
+know of. `refunded` is recorded on the credit note as a refund (method 54, the provider's
+`refund_reference`, the UAE date of that answer); `pending` is asked again (as showing) when someone opens
+the credit note, its invoice or the list, at most once a minute; `failed` records nothing and frees the
+amount. An error that leaves it unknown whether the provider refunded keeps it `pending`; one that proves
+the plugin never ran (no `payment_refund` export, switched off, `payments.refund` revoked) fails it.
+Each refund is written to the audit log with identifiers only (`payments.refund_started`,
+`payments.refund_recorded`, `payments.refund_failed`). One refund of an invoice is made or checked at a
+time.
 
 ### Card terminals
 
@@ -479,4 +501,5 @@ Limitations: compiled modules are cached per package (32 at most per instance), 
 plugin's payment link (or an on-demand session) is not cancelled at its provider when a newer one replaces
 it (it is still checked for a day, like Stripe's); an authorised payment above the amount due is left
 uncaptured for the admin to cancel at the provider; an action that stopped for a confirmation runs again from the start
-once confirmed, so its earlier, non-critical steps run twice.
+once confirmed, so its earlier, non-critical steps run twice; a refund stays `pending` (holding its amount)
+while its provider cannot be asked (switched off, uninstalled): check it in the provider's dashboard.

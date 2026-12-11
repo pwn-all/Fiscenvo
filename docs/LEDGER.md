@@ -182,8 +182,8 @@ Agent and MCP tools: `get_profit_and_loss`, `get_balance_sheet`, `get_trial_bala
 AAD `table:id`; settings use the company id), re-encrypted on key rotation (`ledger::ROTATED`).
 Only ids, `expense_id` links and timestamps are plaintext. `revisions` keeps the kind, record id, user
 and time in plaintext (like the audit log) and the previous and new version sealed (AAD `revisions:id`,
-`revisions::ROTATED`); a record purged from the trash, or the lines of an undone bank import, take
-their revisions with them.
+`revisions::ROTATED`); a record purged from the trash takes its revisions with it. The lines of an undone
+bank import that have revisions are voided and kept with them ([BANK.md](BANK.md)).
 
 ## Known limits
 

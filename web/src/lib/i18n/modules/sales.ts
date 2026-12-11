@@ -149,7 +149,19 @@ export const en = {
 	'b2c.issued': 'Not an e-invoice: a sale to a consumer. UAE e-invoicing covers business and government buyers only, so it is never sent to your e-invoicing provider. It is numbered and counted in your VAT return like any tax invoice.',
 	'b2c.draft': 'Sold to a consumer: issuing makes it a simplified tax invoice, numbered and counted in your VAT return, but not an e-invoice (never sent to your provider).',
 	'b2c.customer': 'Consumer (B2C): an individual without a TRN or TIN. Invoices to this customer are simplified tax invoices: numbered and counted in your VAT return, but not e-invoices. Add the TRN if this customer is registered for VAT.',
-	'err.not_einvoice': 'A sale to a consumer is a simplified tax invoice, not an e-invoice: it is not sent to your provider.'
+	'err.not_einvoice': 'A sale to a consumer is a simplified tax invoice, not an e-invoice: it is not sent to your provider.',
+
+	// A credit note refunded to the original online payment, through its provider (docs/PLUGINS.md)
+	'rf.to': 'Refund to',
+	'rf.other': 'Paid back another way',
+	'rf.other_hint': 'A refund made by bank transfer, in cash or in the provider’s dashboard',
+	'rf.payment': '{amount} · {reference}',
+	'rf.payment_hint': 'Back to the card or wallet · up to {left}',
+	'rf.explain': 'The payment provider is asked to refund this amount to the original payment. The refund is recorded here once the provider confirms it.',
+	'rf.send': 'Refund to the card',
+	'rf.sent': 'Refund sent to the payment provider',
+	'rf.pending': 'Waiting for the payment provider',
+	'rf.failed': 'Not refunded by the payment provider'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -300,5 +312,16 @@ export const ar: Record<keyof typeof en, string> = {
 	'b2c.issued': 'ليست فاتورة إلكترونية: بيع لمستهلك. يشمل نظام الفوترة الإلكترونية في الإمارات المشترين من الشركات والجهات الحكومية فقط، لذلك لا تُرسل أبدًا إلى مزوّد الفوترة الإلكترونية. وهي مرقّمة وتُحتسب في إقرار ضريبة القيمة المضافة مثل أي فاتورة ضريبية.',
 	'b2c.draft': 'بيع لمستهلك: عند إصدارها تصبح فاتورة ضريبية مبسطة، مرقّمة وتُحتسب في إقرار ضريبة القيمة المضافة، لكنها ليست فاتورة إلكترونية (لا تُرسل إلى مزوّدك).',
 	'b2c.customer': 'مستهلك (B2C): فرد بلا رقم تسجيل ضريبي (TRN) أو رقم تعريف ضريبي (TIN). الفواتير لهذا العميل فواتير ضريبية مبسطة: مرقّمة وتُحتسب في إقرار ضريبة القيمة المضافة، لكنها ليست فواتير إلكترونية. أضف رقم التسجيل الضريبي إذا كان العميل مسجّلًا في ضريبة القيمة المضافة.',
-	'err.not_einvoice': 'البيع لمستهلك فاتورة ضريبية مبسطة وليس فاتورة إلكترونية: لا يُرسل إلى مزوّدك.'
+	'err.not_einvoice': 'البيع لمستهلك فاتورة ضريبية مبسطة وليس فاتورة إلكترونية: لا يُرسل إلى مزوّدك.',
+
+	'rf.to': 'الاسترداد إلى',
+	'rf.other': 'رُدّ بطريقة أخرى',
+	'rf.other_hint': 'استرداد تم بتحويل بنكي أو نقدًا أو من لوحة تحكم المزوّد',
+	'rf.payment': '{amount} · {reference}',
+	'rf.payment_hint': 'إلى البطاقة أو المحفظة · حتى {left}',
+	'rf.explain': 'يُطلب من مزوّد الدفع ردّ هذا المبلغ إلى الدفعة الأصلية، ويُسجَّل الاسترداد هنا بعد أن يؤكده المزوّد.',
+	'rf.send': 'الاسترداد إلى البطاقة',
+	'rf.sent': 'أُرسل الاسترداد إلى مزوّد الدفع',
+	'rf.pending': 'بانتظار مزوّد الدفع',
+	'rf.failed': 'لم يردّه مزوّد الدفع'
 };
