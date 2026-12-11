@@ -119,7 +119,8 @@ Notes:
 - A deduction equals the tax previously paid (Executive Regulation Art. 16). Fiscenvo computes it at the
   rate and price of the deduction date. **Limit:** when the rate or price changed between payment and
   deduction, correct box 7 on the return: the entered amount may be negative, as long as box 7 stays at
-  zero or more (`422 adjustments.7: out_of_range`).
+  zero or more (`422 adjustments.7: out_of_range`). Approval checks it again on the live figures
+  (`409 deductible_negative`), as a derived deduction under the correction can disappear later.
 - Only documents that move goods count: invoices, and credit notes for a cancelled supply or returned
   goods (VAT Law Art. 61(1)(a) and (d)). Debit notes and credit notes that only change the price or the
   tax are no release, deduction, zone movement or stamp need. This is decided once when the document

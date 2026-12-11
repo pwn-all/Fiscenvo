@@ -887,11 +887,17 @@ pub async fn check_adjustments(
     adj: &std::collections::BTreeMap<String, Decimal>,
 ) -> AppResult<()> {
     let (fig, _) = figures(st, ctx, p, adj).await?;
-    let box7 = fig["boxes"].as_array().and_then(|b| b.iter().find(|x| x["box"] == "7")).map(|x| &x["tax"]);
-    if box7.and_then(Value::as_str).and_then(|t| t.parse::<Decimal>().ok()).is_some_and(|t| t < Decimal::ZERO) {
+    if deductible_negative(&fig) {
         return Err(AppError::field("adjustments.7", "out_of_range"));
     }
     Ok(())
+}
+
+/// Box 7 of computed figures is below zero (also checked at approval: the derived deductions under a
+/// negative correction can shrink after it was saved).
+pub fn deductible_negative(fig: &Value) -> bool {
+    let box7 = fig["boxes"].as_array().and_then(|b| b.iter().find(|x| x["box"] == "7")).map(|x| &x["tax"]);
+    box7.and_then(Value::as_str).and_then(|t| t.parse::<Decimal>().ok()).is_some_and(|t| t < Decimal::ZERO)
 }
 
 /// The return as a table (CSV, XLSX or PDF): the EX200 boxes, then every declaration line.
