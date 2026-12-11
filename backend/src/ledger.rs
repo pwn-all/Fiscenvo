@@ -74,6 +74,8 @@ pub mod acct {
     pub const DEPRECIATION: &str = "7200";
     pub const CAPITAL_PURCHASES: &str = "7250";
     pub const FX_DIFFERENCES: &str = "7300";
+    /// Differences between counted and expected cash when a register session closes (docs/POS.md).
+    pub const CASH_OVER_SHORT: &str = "7350";
     pub const OTHER_EXPENSES: &str = "7900";
     pub const CORPORATE_TAX: &str = "8000";
 }
@@ -128,6 +130,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::DEPRECIATION, "Depreciation", AccountType::Expense),
     (acct::CAPITAL_PURCHASES, "Capital purchases expensed (cash basis)", AccountType::Expense),
     (acct::FX_DIFFERENCES, "Exchange differences", AccountType::Expense),
+    (acct::CASH_OVER_SHORT, "Cash over and short", AccountType::Expense),
     (acct::OTHER_EXPENSES, "Other expenses", AccountType::Expense),
     (acct::CORPORATE_TAX, "Corporate Tax", AccountType::Expense),
 ];
@@ -264,6 +267,8 @@ async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettings) -> A
 pub fn chart(s: &LedgerSettings) -> Vec<Account> {
     let mut all: Vec<Account> = DEFAULT_ACCOUNTS
         .iter()
+        // A default added later never duplicates a custom account a company already made with its code.
+        .filter(|(code, ..)| !s.accounts.iter().any(|a| a.code == *code))
         .map(|(code, name, kind)| Account {
             code: code.to_string(),
             name: name.to_string(),

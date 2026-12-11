@@ -62,11 +62,13 @@ pub fn open_doc<T: DeserializeOwned>(dek: &[u8; 32], table: &str, id: Uuid, data
 // Roles and the company context extractor
 // ---------------------------------------------------------------------------
 
-/// Ordered by privilege: `Viewer < Accountant < Admin < Owner`.
+/// Ordered by privilege: `Viewer < Cashier < Accountant < Admin < Owner`. A cashier reads like a viewer
+/// and may only sell (and, when allowed, refund) at the point of sale (docs/POS.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Viewer,
+    Cashier,
     Accountant,
     Admin,
     Owner,
@@ -79,6 +81,7 @@ impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Role::Viewer => "viewer",
+            Role::Cashier => "cashier",
             Role::Accountant => "accountant",
             Role::Admin => "admin",
             Role::Owner => "owner",

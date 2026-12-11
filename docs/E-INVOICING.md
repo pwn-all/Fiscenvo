@@ -87,7 +87,8 @@ Invoices and credit notes to a consumer (not deemed supplies):
   transfers) and the seller's Peppol endpoint (TIN). The VAT rules stay: the seller's TRN on a VAT
   document, VAT registration for taxed lines, and never the reverse charge (it needs the buyer's TRN;
   Art. 59(5) excludes simplified invoices for it);
-- are numbered in the same series as other invoices and counted in the VAT return;
+- are numbered in the same series as other invoices (sales at the [point of sale](POS.md) in the POS series)
+  and counted in the VAT return;
 - are never sent to the ASP, have no XML (`409 not_einvoice`) and are left out of the return's
   "not sent as e-invoices" check;
 - print as **Simplified Tax Invoice** / فاتورة ضريبية مبسطة (a credit note keeps its *Tax Credit Note*

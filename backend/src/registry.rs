@@ -222,6 +222,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::calls::ROTATED,
     crate::outreach::ROTATED,
     crate::plugins::ROTATED,
+    crate::pos::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -251,12 +252,13 @@ pub fn rotated_columns() -> Vec<String> {
 // Ledger and automation
 // ---------------------------------------------------------------------------
 
-/// Postings contributed by modules other than the ledger core (stock, bank lines, payroll).
+/// Postings contributed by modules other than the ledger core (stock, bank lines, payroll, POS cash over/short).
 /// Postings derived from module data, each with the only basis it belongs to (`None`: both).
 pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     let mut all: Vec<_> = items::postings(st, ctx).await?.into_iter().map(|p| (None, p)).collect();
     all.extend(bank::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     all.extend(payroll::postings(st, ctx).await?);
+    all.extend(crate::pos::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     Ok(all)
 }
 
@@ -322,6 +324,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(contracts::routes())
         .merge(crate::calls::routes())
         .merge(crate::plugins::routes())
+        .merge(crate::pos::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {

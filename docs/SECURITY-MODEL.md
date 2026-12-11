@@ -449,6 +449,10 @@ None of these gives the server a way to read company data on its own:
   - Browser speech recognition, used when no key is set, may send audio to the browser vendor. It can be
     switched off per device.
   - The microphone permission is limited to the app's own origin.
+- **Point of sale** ([POS.md](POS.md)). The cashier role reads like a viewer and changes nothing but sales,
+  refunds (when an admin allows them) and its own register session; discounts are capped server-side.
+  Prices always come from the catalogue. Barcode frames from the camera are read in the browser and never
+  uploaded; the camera permission is limited to the app's own origin.
 - **Payroll.** Salary data is visible only to owners and admins, in the API, tools and UI.
 - **Projects and time** ([PROJECTS.md](PROJECTS.md)). Project details and time entries are encrypted like
   other records; the plaintext links (project, member, billing invoice, timer start) reveal who logged

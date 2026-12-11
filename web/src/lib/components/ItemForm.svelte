@@ -32,7 +32,9 @@
 			cost: s.cost,
 			track_stock: s.track_stock,
 			reorder_level: s.reorder_level,
-			archived: s.archived
+			archived: s.archived,
+			category: s.category,
+			barcode: s.barcode
 		};
 	};
 	let d = $state<ItemData>(initial());
@@ -48,6 +50,8 @@
 		return clean({
 			name: length(d.name, 1, 200),
 			sku: length(d.sku, 1, 64, false),
+			category: length(d.category, 1, 60, false),
+			barcode: d.barcode?.trim() && !/^[\x21-\x7e]{1,64}$/.test(d.barcode.trim()) ? 'invalid' : null,
 			price: dec(d.price),
 			cost: dec(d.cost),
 			reorder_level: dec(d.reorder_level),
@@ -65,6 +69,8 @@
 			name: d.name.trim(),
 			description: opt(d.description),
 			sku: opt(d.sku),
+			category: opt(d.category),
+			barcode: opt(d.barcode),
 			price: d.price?.trim() || '0',
 			hs_code: goods ? hsDigits(d.hs_code) || undefined : undefined,
 			cost: opt(d.cost),
@@ -103,6 +109,8 @@
 			<Field id="it-desc" label={t('items.description')} type="textarea" rows={2} bind:value={d.description} optional maxlength={1000} hint={t('items.description_hint')} error={errors.description} />
 		</div>
 		<Field id="it-cost" label={t('items.cost')} bind:value={d.cost} optional inputmode="decimal" dir="ltr" hint={t('items.cost_hint')} error={errors.cost} />
+		<Field id="it-category" label={t('items.category')} bind:value={d.category} optional maxlength={60} hint={t('items.category_hint')} error={errors.category} />
+		<Field id="it-barcode" label={t('items.barcode')} bind:value={d.barcode} optional dir="ltr" maxlength={64} hint={t('items.barcode_hint')} error={errors.barcode} />
 	</div>
 
 	{#if d.item_type !== 'S'}

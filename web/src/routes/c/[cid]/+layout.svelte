@@ -14,6 +14,8 @@
 	import Assistant from '#lib/components/Assistant.svelte';
 
 	let { children }: { children: Snippet } = $props();
+	// Viewers and cashiers keep no books (a cashier only sells at the point of sale).
+	const readOnly = (role: string) => role === 'viewer' || role === 'cashier';
 
 	const cid = $derived(page.params.cid!);
 	let status = $state<'loading' | 'ready' | 'nokey' | 'error'>('loading');
@@ -39,7 +41,7 @@
 			localStorage.setItem('last_company', id);
 			status = 'ready';
 			// Due automation (recurring invoices, bank rules…) needs the company key, so it runs while a member is here.
-			if (app.company.role !== 'viewer') post(`/api/companies/${id}/automation/run`).catch(() => {});
+			if (!readOnly(app.company.role)) post(`/api/companies/${id}/automation/run`).catch(() => {});
 			refreshApprovals(id);
 			if (app.me?.companies.find((c) => c.id === id)?.has_logo) logo = await logoUrl(id);
 		} catch (e) {
@@ -60,7 +62,7 @@
 	}
 
 	function refreshApprovals(id: string) {
-		if (app.company?.role === 'viewer') return void (approvalCount = 0);
+		if (!app.company || readOnly(app.company.role)) return void (approvalCount = 0);
 		get<{ pending: number; rejected: number }>(`/api/companies/${id}/expense-approvals/count`).then(
 			(c) => (approvalCount = c.pending + c.rejected),
 			() => {}
@@ -80,7 +82,7 @@
 			key: 'sales',
 			label: t('nav.sales'),
 			icon: 'file',
-			items: [invoices, link('/quotes', t('nav.quotes'), 'clipboard'), link('/recurring', t('nav.recurring'), 'repeat'), customers, link('/crm', t('crm.nav'), 'kanban'), link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
+			items: [invoices, link('/pos', t('pos.nav'), 'cart'), link('/quotes', t('nav.quotes'), 'clipboard'), link('/recurring', t('nav.recurring'), 'repeat'), customers, link('/crm', t('crm.nav'), 'kanban'), link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
 		},
 		{
 			key: 'purchases',
@@ -231,7 +233,7 @@
 		<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>
 		<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>
 		<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>
-		{#if (app.me?.companies.filter((c) => c.role !== 'viewer' && c.has_key).length ?? 0) >= 2}
+		{#if (app.me?.companies.filter((c) => !readOnly(c.role) && c.has_key).length ?? 0) >= 2}
 			<a class="menu-item" href="/c/{cid}/group"><Icon name="chart" />{t('grp.menu')}</a>
 		{/if}
 		{@render themeButton()}

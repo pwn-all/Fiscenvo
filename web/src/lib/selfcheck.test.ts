@@ -9,6 +9,8 @@ import { addMonths, licenceNotice } from './notices.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
+import { byCode, cartTotals, compound, lineGross, quickCash, shelfPrice, tenderState, tenders } from './pos.ts';
+import type { Item } from './items.ts';
 import { readFileSync } from 'node:fs';
 import { en } from './i18n/dicts.ts';
 import { ru } from './i18n/locales/ru.ts';
@@ -497,4 +499,37 @@ test('panel translations: real keys, the same placeholders, official labels left
 			assert.ok(v.trim(), `${name}: ${k} is empty`);
 		}
 	}
+});
+
+test('point of sale: compounded discounts, shelf prices and the cart as the invoice computes them', () => {
+	assert.equal(compound('10', '5'), '14.50'); // 100 − 90 × 95 / 100
+	assert.equal(compound('12.5', '7.5'), '19.06'); // 19.0625 → 19.06
+	assert.equal(compound('', ''), '');
+	assert.equal(compound('', '100'), '100.00');
+	assert.equal(compound('1.234', ''), '', 'at most 2 decimals');
+	const item = (id: string, price: string, tax_category: 'S' | 'Z', extra: Partial<Item> = {}): Item => ({
+		id, name: id, item_type: 'G', unit_code: 'H87', price, currency: 'AED', tax_category, track_stock: false, archived: false,
+		created_at: '', updated_at: '', stock: null, ...extra
+	});
+	const beans = item('beans', '40', 'S', { barcode: '6291234567890', sku: 'BN-1' });
+	const water = item('water', '9.5238', 'S');
+	assert.equal(shelfPrice(beans), '42.00');
+	assert.equal(shelfPrice(water), '10.00'); // 9.52 + 0.48: the 10.00 shelf price survives the engine's rounding
+	const t = cartTotals([{ item: beans, quantity: '2', discount: '5' }, { item: item('pack', '10', 'Z'), quantity: '1', discount: '' }], '');
+	assert.deepEqual([t.tax_exclusive, t.tax_total, t.tax_inclusive], ['86.00', '3.80', '89.80']);
+	assert.equal(lineGross(t, 0), '79.80');
+	assert.equal(byCode([water, beans], '6291234567890')?.id, 'beans');
+	assert.equal(byCode([water, beans], 'bn-1')?.id, 'beans', 'SKU, any case');
+	assert.equal(byCode([water, beans], 'nope'), undefined);
+});
+
+test('point of sale: tenders, change and banknotes', () => {
+	assert.deepEqual(tenderState('110.80', '', '120'), { left: '0.00', change: '9.20', error: null });
+	assert.deepEqual(tenderState('63.00', '40', '20'), { left: '3.00', change: '0.00', error: null });
+	assert.equal(tenderState('63.00', '70', '').error, 'card_over');
+	assert.equal(tenderState('63.00', '', '1.234').error, 'invalid');
+	assert.deepEqual(tenders('40', '30'), [{ method: 'card', amount: '40' }, { method: 'cash', amount: '30' }]);
+	assert.deepEqual(tenders('', '0'), []);
+	assert.deepEqual(quickCash('110.80'), ['115.00', '120.00', '150.00', '200.00']);
+	assert.deepEqual(quickCash('0.00'), []);
 });

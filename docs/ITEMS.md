@@ -11,7 +11,7 @@ Code: `backend/src/items.rs`, migration `0006_items.sql`, UI `web/src/routes/c/[
 
 | Table | Plaintext | Encrypted (`data`, company key, AAD `table:id`) |
 | ----- | --------- | ----------------------------------------------- |
-| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, HS code, cost, stock flags, archived |
+| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, HS code, cost, stock flags, archived, category, barcode |
 | `stock_movements` | id, company, item id, timestamp | kind, date, quantity, unit cost, linked expense, reason |
 
 Both columns are re-encrypted on key rotation (`items::ROTATED`). Items are archived, never
@@ -26,7 +26,7 @@ All routes are under `/api/companies/:cid`. Reading needs any role; changes need
 
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
-| GET | `/items?q=&archived=true` | – | `Item[]` (active by default; `q` searches name, SKU, description) |
+| GET | `/items?q=&archived=true` | – | `Item[]` (active by default; `q` searches name, SKU, description, barcode) |
 | POST | `/items` | `ItemData` | `201 Item` |
 | POST | `/items/bulk` | `{ items: ItemData[] }` (1–200) | `Item[]`; errors as `items.<i>.<field>` |
 | POST | `/items/suggest` | `{ text?, file? }` | `{ suggestions: Suggestion[], notes }` |
@@ -50,6 +50,8 @@ type ItemData = {
   track_stock: boolean;         // goods only
   reorder_level?: string;
   archived: boolean;
+  category?: string;            // ≤ 60, groups items into tiles at the point of sale
+  barcode?: string;             // ≤ 64 printable characters: EAN/UPC or a shop code (POS scanning)
 };
 type Item = ItemData & { id; created_at; updated_at;
   stock: { on_hand: string; average: string; value: string; low: boolean } | null };
@@ -113,6 +115,9 @@ table and saves them (`/items/bulk`).
 | `adjust_stock` | write | accountant |
 
 Items can be referred to by id, exact name or SKU. Action cards link to `/c/:cid/items?open=:id`.
+
+The [point of sale](POS.md) sells catalogue items: its sales and refunds are invoices and credit notes,
+so they move stock and cost of sales exactly as above.
 
 ## Limits
 

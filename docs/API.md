@@ -17,6 +17,7 @@ Each module documents its own endpoints and behaviour:
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover }`) |
 | Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `GET/PUT /filings/ct/:start/classification`, `GET /filings/ct/:start/transfer-pricing`, `PUT/DELETE /api/groups/:id/tax-group`, `GET /api/groups/:id/corporate-tax`) |
 | Items and inventory | [ITEMS.md](ITEMS.md) |
+| Point of sale: register sessions, sales, refunds, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
 | CRM (deals, pipeline, tasks, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
@@ -224,7 +225,7 @@ already has a factor cannot enrol another (`403 mfa_reauth_required`): sign in a
 ```ts
 type User = { id: string; name: string; email: string; totp_enabled: boolean; email_verified: boolean; passkeys: number; mfa: boolean };
 type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean; ai_enabled: boolean };
-type Role = "owner" | "admin" | "accountant" | "viewer";
+type Role = "owner" | "admin" | "accountant" | "cashier" | "viewer";
 type Session = { id: string; created_at: string; last_seen_at: string; ip: string; user_agent: string; current: boolean };
 ```
 
@@ -237,12 +238,13 @@ re-grant by one of their admins.
 
 ## Roles
 
-| Capability | owner | admin | accountant | viewer |
-| ---------- | :---: | :---: | :--------: | :----: |
-| Read everything in the company | ✓ | ✓ | ✓ | ✓ |
-| Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | |
-| Edit company profile and e-invoicing settings, invite and revoke accountant/viewer, audit log | ✓ | ✓ | | |
-| Invite and revoke admins, rotate keys, new recovery key | ✓ | | | |
+| Capability | owner | admin | accountant | cashier | viewer |
+| ---------- | :---: | :---: | :--------: | :-----: | :----: |
+| Read everything in the company | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Point of sale: sessions, sales (discounts up to the POS limit), refunds when allowed ([POS.md](POS.md)) | ✓ | ✓ | ✓ | ✓ | |
+| Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | | |
+| Edit company profile and e-invoicing settings, invite and revoke accountant/cashier/viewer, audit log | ✓ | ✓ | | | |
+| Invite and revoke admins, rotate keys, new recovery key | ✓ | | | | |
 
 ## Companies
 

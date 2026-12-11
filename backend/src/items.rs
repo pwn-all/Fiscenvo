@@ -58,6 +58,10 @@ pub struct ItemData {
     pub track_stock: bool,
     pub reorder_level: Option<Decimal>,
     pub archived: bool,
+    /// Groups items into tiles at the point of sale.
+    pub category: Option<String>,
+    /// What a scanner reads (EAN/UPC or the shop's own code); the point of sale finds items by it or the SKU.
+    pub barcode: Option<String>,
 }
 
 impl Default for ItemData {
@@ -76,6 +80,8 @@ impl Default for ItemData {
             track_stock: false,
             reorder_level: None,
             archived: false,
+            category: None,
+            barcode: None,
         }
     }
 }
@@ -94,6 +100,8 @@ impl ItemData {
             .take()
             .map(|h| h.chars().filter(char::is_ascii_alphanumeric).collect())
             .filter(|h: &String| !h.is_empty());
+        self.category = self.category.take().map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+        self.barcode = self.barcode.take().map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
     }
 
     /// Field errors, so suggestions can carry them without failing the whole request.
@@ -130,6 +138,8 @@ impl ItemData {
         if self.track_stock && self.item_type == "S" {
             e.add("track_stock", "invalid"); // services carry no stock
         }
+        e.opt_text("category", &self.category, 60);
+        e.opt("barcode", &self.barcode, |b| b.len() <= 64 && b.bytes().all(|c| c.is_ascii_graphic()), "invalid");
         e.0
     }
 
@@ -715,7 +725,7 @@ struct ListQuery {
 fn matches(i: &Item, q: &str) -> bool {
     let q = q.trim().to_lowercase();
     q.is_empty()
-        || [Some(&i.data.name), i.data.sku.as_ref(), i.data.description.as_ref()]
+        || [Some(&i.data.name), i.data.sku.as_ref(), i.data.description.as_ref(), i.data.barcode.as_ref()]
             .into_iter()
             .flatten()
             .any(|f| f.to_lowercase().contains(&q))
@@ -855,7 +865,9 @@ fn item_props() -> Value {
         "hs_code": { "type": "string", "description": "customs tariff code for goods" },
         "cost": { "type": "string", "description": "purchase cost per unit in AED" },
         "track_stock": { "type": "boolean", "description": "keep inventory for this goods item" },
-        "reorder_level": { "type": "string" }
+        "reorder_level": { "type": "string" },
+        "category": { "type": "string", "description": "group shown as a tile at the point of sale" },
+        "barcode": { "type": "string", "description": "EAN/UPC or shop code a scanner reads" }
     })
 }
 

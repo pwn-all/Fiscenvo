@@ -383,10 +383,15 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
     }
     let last = tail.rsplit('/').next().unwrap_or("");
     // Automation issues and emails due invoices and syncs bank feeds; a new inbox URL breaks deliveries
-    // and reveals its secret; a REST hook sends events out: all need the full scope.
+    // and reveals its secret; a REST hook sends events out; the point of sale issues documents and moves
+    // the cash drawer: all need the full scope.
     let critical = *method == Method::DELETE
         || (*method == Method::POST
-            && (CRITICAL_VERBS.contains(&last) || tail == "automation/run" || tail == "inbox" || tail == "hooks"))
+            && (CRITICAL_VERBS.contains(&last)
+                || tail == "automation/run"
+                || tail == "inbox"
+                || tail == "hooks"
+                || first == "pos"))
         || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));
     match t.scope {
         Scope::Read if !read => Err(insufficient(t.scope)),

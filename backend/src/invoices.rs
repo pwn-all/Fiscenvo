@@ -724,6 +724,12 @@ pub async fn issue(
 /// Freezes a draft into a legal document: PINT AE checks, gapless number, UUID, snapshots.
 /// Used by the API and by automation (recurring invoices).
 pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    issue_in_series(st, ctx, id, None).await
+}
+
+/// [`issue_one`], numbering an invoice in the point-of-sale series (`pos_prefix` and its own counter,
+/// docs/POS.md) instead of the profile's invoice series. Credit notes always use the credit note series.
+pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, pos_prefix: Option<&str>) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = load(st, ctx, id).await?;
     if s.issued() {
@@ -776,18 +782,20 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     s.doc.customer = Some(customer);
     pint_ae::check(&s.doc)?;
 
-    let (next_number, prefix) = if s.kind == "invoice" {
-        (
+    let seller = s.doc.seller.as_ref().unwrap();
+    let (next_number, prefix) = match (s.kind.as_str(), pos_prefix) {
+        ("invoice", Some(p)) => {
+            ("UPDATE companies SET pos_seq = pos_seq + 1 WHERE id = $1 RETURNING pos_seq", p.to_string())
+        }
+        ("invoice", None) => (
             "UPDATE companies SET invoice_seq = invoice_seq + 1 WHERE id = $1 RETURNING invoice_seq",
-            &s.doc.seller.as_ref().unwrap().invoice_prefix,
-        )
-    } else {
-        (
+            seller.invoice_prefix.clone(),
+        ),
+        _ => (
             "UPDATE companies SET credit_note_seq = credit_note_seq + 1 WHERE id = $1 RETURNING credit_note_seq",
-            &s.doc.seller.as_ref().unwrap().credit_note_prefix,
-        )
+            seller.credit_note_prefix.clone(),
+        ),
     };
-    let prefix = prefix.clone();
     s.doc.uuid = Some(Uuid::new_v4());
     s.doc.issued_at = Some(rfc3339(OffsetDateTime::now_utc()));
 
@@ -871,27 +879,7 @@ pub async fn credit_note_draft(
     if !orig.issued() || orig.kind != "invoice" {
         return Err(AppError::conflict("conflict", "Credit notes can only be created from issued invoices"));
     }
-    let o = &orig.doc.input;
-    let mut input = InvoiceInput {
-        kind: "credit_note".into(),
-        customer_id: o.customer_id,
-        issue_date: today().to_string(),
-        currency: o.currency.clone(),
-        exchange_rate: o.exchange_rate,
-        transaction_flags: o.transaction_flags.clone(),
-        period_start: o.period_start.clone(),
-        period_end: o.period_end.clone(),
-        payment_means: o.payment_means.clone(),
-        lines: lines.unwrap_or_else(|| o.lines.clone()),
-        credit_note: Some(CreditNoteRef {
-            original_invoice_id: Some(orig.id),
-            original_number: orig.number.clone(),
-            original_issue_date: Some(o.issue_date.clone()),
-            reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
-            reason,
-        }),
-        ..Default::default()
-    };
+    let mut input = credit_note_input(&orig, lines, reason_code, reason);
     normalize(&mut input);
     validate(&input)?;
     let new_id = Uuid::now_v7();
@@ -919,6 +907,37 @@ pub async fn credit_note_draft(
         updated_at: r.get("updated_at"),
     };
     Ok((s, orig.doc.customer))
+}
+
+/// A credit note for the issued invoice `orig`, dated today: its buyer, currency, rate and flags, all its lines
+/// unless `lines` are given, for a reason of Art. 61(1) of the VAT law (default C, the consideration altered).
+pub fn credit_note_input(
+    orig: &Stored,
+    lines: Option<Vec<Line>>,
+    reason_code: Option<String>,
+    reason: Option<String>,
+) -> InvoiceInput {
+    let o = &orig.doc.input;
+    InvoiceInput {
+        kind: "credit_note".into(),
+        customer_id: o.customer_id,
+        issue_date: today().to_string(),
+        currency: o.currency.clone(),
+        exchange_rate: o.exchange_rate,
+        transaction_flags: o.transaction_flags.clone(),
+        period_start: o.period_start.clone(),
+        period_end: o.period_end.clone(),
+        payment_means: o.payment_means.clone(),
+        lines: lines.unwrap_or_else(|| o.lines.clone()),
+        credit_note: Some(CreditNoteRef {
+            original_invoice_id: Some(orig.id),
+            original_number: orig.number.clone(),
+            original_issue_date: Some(o.issue_date.clone()),
+            reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
+            reason,
+        }),
+        ..Default::default()
+    }
 }
 
 #[derive(Deserialize, Default)]

@@ -79,10 +79,10 @@ async fn voice_input_and_spoken_replies() {
     cfg.ai_xai_url = fake;
     let app = app(AppState::new(db.clone(), cfg));
 
-    // Security headers: the microphone is allowed for this origin only; audio plays from blob: URLs.
+    // Security headers: the microphone (and the POS barcode camera) for this origin only; audio plays from blob: URLs.
     let res = app.clone().oneshot(Request::get("/api/health").body(Body::empty()).unwrap()).await.unwrap();
     let pp = res.headers()["permissions-policy"].to_str().unwrap();
-    assert!(pp.contains("microphone=(self)") && pp.contains("camera=()"), "{pp}");
+    assert!(pp.contains("microphone=(self)") && pp.contains("camera=(self)") && pp.contains("geolocation=()"), "{pp}");
     assert!(res.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("media-src 'self' blob:"));
 
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());

@@ -131,6 +131,12 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 
 - A **product and service catalogue** with stock, moving-average cost and cost of sales. Items can be
   **added with AI** from text, a photo, a PDF or a price list ([details](docs/ITEMS.md)).
+- A **point of sale** for shops and counters, full screen on a tablet, phone or desktop: category tiles,
+  barcode scanners and the camera, VAT-inclusive prices, discounts within a cashier limit, cash with change,
+  card and split payments, refunds as credit notes, register sessions with cash in/out, the count at
+  closing (over/short to the ledger) and a Z report; each sale is a numbered simplified tax invoice (or a
+  full one to a business) with an 80 mm receipt in English and Arabic, and a **cashier** role
+  ([details](docs/POS.md)).
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
   **payment reminders** ([details](docs/SALES.md)).
@@ -429,6 +435,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/inbound.rs                      incoming supplier e-invoices, sealed provider inbox
   src/documents.rs                    document inbox (photos/PDF → expenses)
   src/items.rs                        catalogue, stock, moving-average cost
+  src/pos.rs                          point of sale: register sessions, sales, refunds, X/Z reports
   src/ledger.rs                       double-entry books, accruals, fixed assets, reports
   src/bank.rs                         statement import, reconciliation, rules
   src/payroll.rs                      payroll runs, WPS files, gratuity
@@ -507,6 +514,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Zapier and Make apps with instant triggers (REST hooks) and actions
 - [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example
+- [x] Point of sale with register sessions, barcode scanning, 80 mm receipts and Z reports
 - [ ] Native adapters for popular ASPs
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
 - [ ] DBSC device-bound sessions

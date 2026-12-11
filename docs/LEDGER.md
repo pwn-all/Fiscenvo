@@ -16,7 +16,8 @@ Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Acc
 2600 Corporate Tax payable, 3000 Share capital, 3100 Retained earnings, 3200 Owner drawings,
 4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 6100–7900 operating
 costs (one per expense category, 7200 Depreciation, 7250 Capital purchases expensed on the cash
-basis), 8000 Corporate Tax. Admins add custom 4-digit accounts; the first digit fixes the type
+basis, 7350 Cash over and short: the counted minus the expected cash when a [POS](POS.md) register
+session closes), 8000 Corporate Tax. Admins add custom 4-digit accounts; the first digit fixes the type
 (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
 
 ## Two bases

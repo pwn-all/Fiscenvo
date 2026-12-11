@@ -80,8 +80,8 @@ pub async fn security_headers(State(cfg): State<std::sync::Arc<Headers>>, req: R
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(
         "permissions-policy",
-        // The assistant's voice input records from this origin only.
-        HeaderValue::from_static("camera=(), microphone=(self), geolocation=(), payment=(), usb=()"),
+        // The assistant's voice input records, and the point of sale scans barcodes, from this origin only.
+        HeaderValue::from_static("camera=(self), microphone=(self), geolocation=(), payment=(), usb=()"),
     );
     h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
     h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));

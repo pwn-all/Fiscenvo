@@ -63,6 +63,7 @@ export function fieldErrors(e: unknown): Record<string, string> {
 	return e instanceof ApiError ? e.fields : {};
 }
 
-export const canWrite = () => !!app.company && app.company.role !== 'viewer';
+// A cashier reads like a viewer and only sells at the point of sale (docs/POS.md).
+export const canWrite = () => !!app.company && app.company.role !== 'viewer' && app.company.role !== 'cashier';
 export const isAdmin = () => !!app.company && (app.company.role === 'owner' || app.company.role === 'admin');
 export const isOwner = () => app.company?.role === 'owner';
