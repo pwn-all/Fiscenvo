@@ -107,7 +107,7 @@ export class ShareError extends Error {
 	}
 }
 
-function b64uDecode(s: string): Uint8Array<ArrayBuffer> {
+export function b64uDecode(s: string): Uint8Array<ArrayBuffer> {
 	const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4));
 	return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }

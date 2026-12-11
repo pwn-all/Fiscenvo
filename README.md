@@ -134,6 +134,9 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
   **payment reminders** ([details](docs/SALES.md)).
+- A **customer portal**: one private, encrypted link per customer with every issued invoice and credit
+  note, quotes to accept or decline, a statement of account, PDF downloads and online payment; English
+  and Arabic, revocable, with an expiry ([details](docs/PORTAL.md)).
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running
   on the server, a weekly timesheet, expenses tagged to projects, one-click invoicing of unbilled work
   and project profitability with budget burn ([details](docs/PROJECTS.md)).
@@ -423,6 +426,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/registry.rs                     extension points: agent/MCP tools, key rotation, ledger postings, routes
   src/invoices.rs                     drafts, issuing, payments, credit notes and refunds, dashboard
   src/sales.rs                        quotes, recurring invoices, email with PDF, share links, reminders
+  src/portal.rs                       customer portal: encrypted per-customer page, statement, quote answers
   src/pdf.rs                          bilingual PDF documents
   src/expenses.rs                     purchases, input VAT, receipt attachments, approvals
   src/purchasing.rs                   purchase orders and receipts into stock

@@ -370,6 +370,13 @@ async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored]) -> 
     for (s, t) in docs.iter_mut().zip(stamps) {
         s.updated_at = t;
     }
+    // The customer portal shows issued documents: payments, applied credit and payment links change it.
+    let mut customers: Vec<Uuid> = docs.iter().filter(|s| s.issued()).filter_map(|s| s.doc.input.customer_id).collect();
+    customers.sort();
+    customers.dedup();
+    for c in customers {
+        crate::portal::touch(st, ctx, Some(c)).await;
+    }
     Ok(())
 }
 
@@ -842,6 +849,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
             }
         }
     }
+    crate::portal::touch(st, ctx, s.doc.input.customer_id).await;
     Ok(s)
 }
 

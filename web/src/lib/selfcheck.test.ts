@@ -498,3 +498,25 @@ test('panel translations: real keys, the same placeholders, official labels left
 		}
 	}
 });
+
+import { statement as portalStatement, type Entry } from './portal.ts';
+
+test('portal statement: opening before the period, running balance, closing, per currency', () => {
+	const e = (date: string, kind: Entry['kind'], amount: string, currency = 'AED'): Entry => ({ date, kind, number: 'X', currency, amount });
+	const entries = [
+		e('2026-01-05', 'invoice', '1050.00'),
+		e('2026-01-20', 'payment', '-300.00'),
+		e('2026-02-01', 'credit_note', '-210.00'),
+		e('2026-02-03', 'invoice', '100.10'),
+		e('2026-03-01', 'refund', '50.00'),
+		e('2026-02-10', 'invoice', '10.00', 'USD')
+	];
+	const [aed, usd] = portalStatement(entries, '2026-02-01', '2026-02-28');
+	assert.equal(aed.currency, 'AED');
+	assert.equal(aed.opening, '750.00', 'everything before the period');
+	assert.deepEqual(aed.lines.map((l) => l.balance), ['540.00', '640.10']);
+	assert.equal(aed.closing, '640.10', 'lines after the period are left out');
+	assert.equal(usd.opening, '0.00');
+	assert.equal(usd.closing, '10.00');
+	assert.equal(portalStatement(entries, '2026-01-01', '2026-12-31')[0].closing, '690.10', 'the whole history adds up');
+});

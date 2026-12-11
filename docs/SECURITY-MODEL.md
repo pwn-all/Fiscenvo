@@ -439,6 +439,10 @@ None of these gives the server a way to read company data on its own:
     company key, so recurring emails and reminders can reuse the link.
   - In plain form the key exists only in the link's `#fragment`, and the public endpoint serves only
     ciphertext.
+- **Customer portal** ([PORTAL.md](PORTAL.md)). The same design for a customer's whole account: the
+  snapshot and the PDFs are encrypted with the link key, refreshed only while a member's request holds the
+  company key. The page also proves it holds the key (a hash of it, never the key) before the server
+  serves ciphertext or records a quote answer, so the link id alone, as in access logs, opens nothing.
 - **Sealed inbox for incoming e-invoices** ([INBOUND.md](INBOUND.md)).
   - Providers deliver to a secret URL. Each delivery is sealed to an inbox X25519 public key whose
     private key is encrypted with the company key, so the server cannot read deliveries until a member
