@@ -30,8 +30,8 @@ the customer, so you can try a goal before anyone's phone rings.
 4. The assistant introduces itself as an AI calling on behalf of the company, says why it calls and that
    the call is transcribed (and recorded, when chosen), and pursues the goal. If nobody has spoken when
    a person is detected (at least 2.5 seconds into the call), it greets.
-5. The call ends when either side hangs up, after the time limit (`CALL_MAX_MINUTES`, also sent to
-   Twilio as `TimeLimit`), or after 40 seconds of silence.
+5. The call ends when either side hangs up, after the time limit (the company's longest call, else
+   `CALL_MAX_MINUTES`; also sent to Twilio as `TimeLimit`), or after 40 seconds of silence.
 6. Afterwards: the transcript and an AI summary are sealed with the company key, the outcome is stored,
    a "call" note is added to the CRM timeline, the call token is deleted, the audit log records
    `call.ended` (no content) and the `call.ended` webhook fires. A call that ends before anyone answers
@@ -46,9 +46,9 @@ and the call goes on, so try again.
 assistant stays silent until it reports a person. A machine or fax verdict never opens the conversation;
 only when no verdict arrives within 32 seconds does the call go on as answered. When a machine answers,
 the call hangs up, or, if you wrote a voicemail message, Twilio waits for the beep and reads it
-(`<Say>`), then hangs up. The outcome is `voicemail`. The message is sealed with a key of its own that
-only the detection callback URL given to Twilio carries (`?k=`; the callback arrives with no company
-key), and the text is deleted when the call ends. Like the call token in the media stream URL, that key
+(`<Say>`), then hangs up. The outcome is `voicemail`. The message is sealed with the call's own key, which
+the callback URLs given to Twilio carry (`?k=`; the callback arrives with no company key, see
+[per company](#operator-account-or-per-company)), and the text is deleted when the call ends. Like the call token in the media stream URL, that key
 is a secret in a URL: do not log query strings on `/api/calls/*` at a reverse proxy or load balancer.
 
 **Languages:** the form offers every language the company's realtime model documents (OpenAI about
@@ -64,8 +64,8 @@ Live interrupts itself and the server clears the line).
 
 ## Setup
 
-Calls need two things: a realtime-capable AI provider for the company, and a telephony account for the
-server.
+Calls need two things: a realtime-capable AI provider for the company, and a Twilio account: the
+company's own, set in the panel, or the server's.
 
 **AI provider.** Settings → AI assistant must be **OpenAI**, **Google** or **xAI**. Other providers have
 no realtime voice model and are refused (`409 realtime_unsupported`).
@@ -79,21 +79,39 @@ no realtime voice model and are refused (`409 realtime_unsupported`).
 Transcription of the caller uses the provider's own (OpenAI `gpt-4o-mini-transcribe`, Gemini input
 transcription, xAI `grok-transcribe`). The summary afterwards uses the company's normal text model.
 
-**Twilio Programmable Voice** (operator environment):
+**Twilio Programmable Voice, in the panel.** An owner or admin opens **Settings → Services → Phone
+calls** and, step by step:
+
+1. *Account*: the company's own Twilio account (account SID `AC…`, auth token, and one or more caller
+   numbers of that account in E.164), or the server's account if the operator set one up.
+2. *Calling rules*: calling hours in UAE time and the longest call (1–60 minutes). Left empty, the
+   server's defaults apply.
+3. *Check*, then **Test connection** fetches the account from Twilio with the SID and token
+   (`GET /2010-04-01/Accounts/{sid}.json`) and shows whether Twilio accepts them.
+
+The auth token is write-only: it is never shown again, and saving without it keeps the stored one only
+for the same account SID. Everything is sealed with the company key (`companies.calls_enc`, re-sealed by
+key rotation); API tokens cannot reach these settings. Each call uses the caller number sharing the
+longest prefix with the number called (a UAE number for UAE calls), else the first. Changes are audited
+as `call.settings_updated` / `call.settings_removed` (no SID, token or numbers).
+
+**The server's default** (operator environment), used by companies that set no account of their own:
 
 | Variable | Description |
 | --- | --- |
 | `TWILIO_ACCOUNT_SID` | Account SID (`AC…`). |
 | `TWILIO_AUTH_TOKEN` | Auth token: authenticates REST calls and verifies `X-Twilio-Signature` on callbacks. |
-| `TWILIO_FROM_NUMBER` | The caller ID, a number of the account in E.164 (`+9714…`). |
-| `CALL_MAX_MINUTES` | Longest call, 1–60 minutes. Default 10. |
+| `TWILIO_FROM_NUMBER` | The caller ID: a number of the account in E.164 (`+9714…`), or several, comma-separated. |
+| `CALL_MAX_MINUTES` | Longest call, 1–60 minutes. Default 10. On the server's account it is also the most a company can set (the operator pays for those minutes). |
 | `CALL_HOURS` | Calling hours in UAE time, `start-end`. Default `9-18` (see [Compliance](#compliance-uae)). |
 
-The three `TWILIO_*` variables go together; without them only browser test calls are available.
-`PUBLIC_URL` must be the https address Twilio can reach: it builds the `wss://` stream URL and the
-callback URLs, and it is part of every signature check. With `DATA_RESIDENCY=ae`, both the AI
-provider's host and Twilio's API host (`api.twilio.com`) must be listed in `RESIDENCY_ALLOWED_HOSTS`;
-the number being called is sent to Twilio, the conversation to the AI provider.
+The three `TWILIO_*` variables go together; without them, and without a company account, only browser
+test calls are available. `TWILIO_API_URL` (tests) points every account, the server's and companies',
+at another REST base. `PUBLIC_URL` must be the https address Twilio can reach: it builds the `wss://`
+stream URL and the callback URLs, and it is part of every signature check. With `DATA_RESIDENCY=ae`,
+both the AI provider's host and Twilio's API host (`api.twilio.com`) must be listed in
+`RESIDENCY_ALLOWED_HOSTS` (saving a company account is refused otherwise); the number being called is
+sent to Twilio, the conversation to the AI provider.
 
 In the Twilio console: buy or port a number, enable the destination countries under *Voice → Settings →
 Geo permissions*, and keep the auth token secret. Nothing else needs configuring: every call carries its
@@ -101,16 +119,29 @@ own TwiML and callback URLs.
 
 ### Operator account or per company
 
-Calls use **one Twilio account per server**, set by the operator. This was chosen because Twilio's
-callbacks (status, answering machine) arrive with nobody signed in: verifying their signature needs the
-auth token, and the server has no company key at that moment to open a company's sealed credentials.
-The trade-off is that every company calls from numbers of the operator's account.
+Twilio's callbacks (status, answering machine) arrive with nobody signed in: verifying their
+`X-Twilio-Signature` needs the auth token of the account that placed the call, and the server holds no
+company key at that moment to open the company's sealed settings. So each call carries what its
+callbacks need:
 
-Per-company accounts remain possible without changing the call flow: `calls::Twilio` (SID, token,
-number, API base) is the only seam. A company's credentials would be sealed in its settings and copied
-into the call's sealed data when the call is placed; callbacks would then be verified with a per-call
-secret in the callback URL in addition to the signature. Other providers (Vonage, Telnyx, a SIP trunk)
-fit the same adapter: dial with a stream URL, deliver 8 kHz audio over a WebSocket, sign callbacks.
+1. Placing a call creates a random **per-call key**. On the company's own account, the account (SID and
+   auth token) is encrypted under it into `calls.account_sealed`; the voicemail text, if any, too.
+2. The key goes into the call's two callback URLs (`/api/calls/status/{call}?k=…`,
+   `/api/calls/amd/{call}?k=…`) and into the call's data, which is sealed with the company key.
+3. A callback opens the copy with the key from its URL, then checks the signature with that token. The
+   signature covers the full URL, key included, so the key cannot be swapped. Without the key, or with
+   another account's token, the callback gets `403`. The same copy hangs up and leaves the voicemail;
+   a member hanging up from the app (or the media stream ending the call) opens the key from the
+   call's sealed data instead.
+4. The copy is deleted an hour after the call ends (late status callbacks arrive within that time).
+
+The token is therefore never stored in plaintext: in the company's settings it is sealed with the
+company key; in a call, encrypted under a key that only Twilio's callback URLs and the company's sealed
+call data hold. Like the call token, the per-call key is a secret in a URL: do not log query strings on
+`/api/calls/*`. A call on the server's account stores no copy (its callbacks use `TWILIO_AUTH_TOKEN`).
+Changing or removing the company's settings does not affect calls already running: they keep their
+copy. Other providers (Vonage, Telnyx, a SIP trunk) fit the same seam (`calls::Twilio`): dial with a
+stream URL, deliver 8 kHz audio over a WebSocket, sign callbacks.
 
 ### Alternative: OpenAI Realtime over SIP
 
@@ -146,7 +177,8 @@ working after the request that placed it returns, on whichever instance Twilio's
   - the stream exposes only the call tools (below), for that call's customer;
   - it dies with the call.
 - Twilio's callbacks are verified with `X-Twilio-Signature` (HMAC-SHA1 of the URL and the sorted form
-  fields, keyed with the auth token); unsigned or mismatched callbacks get `403`.
+  fields, keyed with the auth token of the call's account, see
+  [above](#operator-account-or-per-company)); unsigned or mismatched callbacks get `403`.
 - A token is created only while AI is switched on for the company. Switching AI off deletes its grant:
   a call whose stream has not started can no longer open the company; a call already running finishes
   with the key it opened. A key rotation during a call is followed (the grant is resealed).
@@ -187,11 +219,11 @@ The UAE regulates telemarketing by **Cabinet Resolution No. 56 of 2024 on regula
 
 | Rule | In Fiscenvo |
 | --- | --- |
-| Marketing calls only between **9:00 and 18:00** | `CALL_HOURS` (default `9-18`, UAE time); calls outside are refused with `409 quiet_hours`. |
+| Marketing calls only between **9:00 and 18:00** | The company's calling hours (Settings → Services), else `CALL_HOURS` (default `9-18`, UAE time); calls outside are refused with `409 quiet_hours`. |
 | Do not call numbers on the national **Do Not Call Registry (DNCR)** | Not checked against the registry: check the DNCR through your telecom provider and set the customer's **DNCR** flag in the CRM (`409 dncr`). The company's own **do-not-call list** blocks numbers (`409 do_not_call`); people who say no are added by the assistant. The customer's other contact restrictions ([OUTREACH.md](OUTREACH.md#compliance-uae)) stop every call, manual ones included: do not contact (`409 do_not_contact`), declined calls (`409 call_rejected`) and an opt-out (`409 opted_out`). |
 | Stop when the person refuses; no repeated calls | The assistant ends after the first clear "no" and blocks the number. |
 | An unanswered number at most **once a day and twice a week** | One call per number per UAE day and two per 7 days (`409 attempt_limit`). Browser test calls do not count. |
-| Calls from numbers registered locally in the company's name, with prior approval | The operator's Twilio number is the caller ID: use a UAE number licensed for the purpose and obtain the approvals before calling. |
+| Calls from numbers registered locally in the company's name, with prior approval | With its own Twilio account the company calls from its own numbers; on the server's account, from the operator's. Use a UAE number licensed for the purpose and obtain the approvals before calling. |
 | Disclose who is calling and why; recorded calls must be announced | The assistant's opening line; audio is recorded only when chosen, and then announced. |
 
 Penalties under Resolution 57 reach **AED 150,000** per violation, for example AED 10,000, 25,000 and

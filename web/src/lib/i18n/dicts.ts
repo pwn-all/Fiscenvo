@@ -44,6 +44,7 @@ import * as marketplaces from './modules/marketplaces.ts';
 import * as excise from './modules/excise.ts';
 import * as pos from './modules/pos.ts';
 import * as printer from './modules/printer.ts';
+import * as services from './modules/services.ts';
 
 export const en = {
 	...coreEn,
@@ -87,6 +88,7 @@ export const en = {
 	...excise.en,
 	...pos.en,
 	...printer.en,
+	...services.en,
 	...marketplaces.en,
 };
 
@@ -136,5 +138,6 @@ export const ar: Record<Key, string> = {
 	...excise.ar,
 	...pos.ar,
 	...printer.ar,
+	...services.ar,
 	...marketplaces.ar,
 };

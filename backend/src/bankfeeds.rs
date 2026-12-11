@@ -36,6 +36,7 @@ use crate::validate::Input;
 use crate::{AppState, crypto, invoices, rfc3339};
 
 const AAD: &str = "bank_feeds";
+const BRIDGE_AAD: &str = "companies-bridge";
 /// A redirect consent must come back within this time.
 const PENDING_SECS: i64 = 15 * 60;
 /// Automation syncs a connection again after this long.
@@ -48,15 +49,24 @@ const MAX_PAGES: usize = 200;
 /// (`crate::try_lock`) must outlast it, or a second sync could overwrite the sealed row.
 const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);
 
-pub const ROTATED: &[Rotated] = &[Rotated {
-    column: "bank_feeds.data",
-    aad: AAD,
-    select: "SELECT id, data FROM bank_feeds WHERE company_id = $1",
-    update: "UPDATE bank_feeds SET data = $2 WHERE id = $1",
-}];
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "bank_feeds.data",
+        aad: AAD,
+        select: "SELECT id, data FROM bank_feeds WHERE company_id = $1",
+        update: "UPDATE bank_feeds SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "companies.bridge_enc",
+        aad: BRIDGE_AAD,
+        select: "SELECT id, bridge_enc AS data FROM companies WHERE id = $1 AND bridge_enc IS NOT NULL",
+        update: "UPDATE companies SET bridge_enc = $2 WHERE id = $1",
+    },
+];
 
-/// The operator's bank bridge: `BANK_BRIDGE_URL` and `BANK_BRIDGE_TOKEN`, both or neither.
-#[derive(Clone)]
+/// A bank bridge: the operator's (`BANK_BRIDGE_URL` and `BANK_BRIDGE_TOKEN`, both or neither), the
+/// default; or a company's own, set in Settings (`companies.bridge_enc`).
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Bridge {
     pub url: String,
     pub token: String,
@@ -186,14 +196,38 @@ fn known(code: &str) -> &'static str {
     }
 }
 
-fn bridge(st: &AppState) -> AppResult<&Bridge> {
-    st.cfg.bank_bridge.as_ref().ok_or_else(AppError::not_found)
+async fn own_bridge(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Bridge>> {
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT bridge_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    enc.map(|d| open_doc(&ctx.dek, BRIDGE_AAD, ctx.id, &d)).transpose()
 }
 
-async fn call(st: &AppState, method: Method, path: &str, body: Option<&Value>) -> Result<Value, Fail> {
-    let b = bridge(st)?;
-    let mut req =
-        st.outbound(method, &format!("{}{path}", b.url))?.bearer_auth(&b.token).timeout(Duration::from_secs(60));
+/// The bridge a company uses and whether it is its own. An own bridge is a URL an admin entered: it
+/// is dialled like an e-invoicing endpoint, public https addresses only (`asp::checked_url`).
+async fn bridge(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Bridge, bool)> {
+    match own_bridge(st, ctx).await? {
+        Some(b) => Ok((b, true)),
+        None => st.cfg.bank_bridge.clone().map(|b| (b, false)).ok_or_else(AppError::not_found),
+    }
+}
+
+fn request(st: &AppState, (b, own): &(Bridge, bool), method: Method, path: &str) -> AppResult<reqwest::RequestBuilder> {
+    Ok(if *own {
+        st.asp_http.request(method, crate::asp::checked_url(st, Some(&b.url), path)?)
+    } else {
+        st.outbound(method, &format!("{}{path}", b.url))?
+    })
+}
+
+async fn call(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, Fail> {
+    let b = bridge(st, ctx).await?;
+    let mut req = request(st, &b, method, path)?.bearer_auth(&b.0.token).timeout(Duration::from_secs(60));
     if let Some(body) = body {
         req = req.json(body);
     }
@@ -203,20 +237,21 @@ async fn call(st: &AppState, method: Method, path: &str, body: Option<&Value>) -
     if status.is_success() { Ok(v) } else { Err(Fail::Bridge(known(v["error"].as_str().unwrap_or_default()))) }
 }
 
-/// The providers the bridge offers, cached for five minutes.
-async fn providers(st: &AppState) -> Result<Vec<Value>, Fail> {
+/// The providers the bridge offers, cached for five minutes (per bridge and token).
+async fn providers(st: &AppState, ctx: &CompanyCtx) -> Result<Vec<Value>, Fail> {
     static CACHE: Mutex<Option<(String, Instant, Vec<Value>)>> = Mutex::new(None);
-    let b = bridge(st)?;
-    let _ = st.outbound(Method::GET, &b.url)?; // residency and transport hold for cached answers too
-    if let Some((url, at, list)) = CACHE.lock().unwrap().as_ref()
-        && *url == b.url
+    let b = bridge(st, ctx).await?;
+    let _ = request(st, &b, Method::GET, "")?; // residency and transport hold for cached answers too
+    let which = crypto::hex(&crypto::sha256(format!("{}\n{}", b.0.url, b.0.token).as_bytes()));
+    if let Some((w, at, list)) = CACHE.lock().unwrap().as_ref()
+        && *w == which
         && at.elapsed() < Duration::from_secs(300)
     {
         return Ok(list.clone());
     }
-    let v = call(st, Method::GET, "/v1/providers", None).await?;
+    let v = call(st, ctx, Method::GET, "/v1/providers", None).await?;
     let list = v["providers"].as_array().cloned().unwrap_or_default();
-    *CACHE.lock().unwrap() = Some((b.url.clone(), Instant::now(), list.clone()));
+    *CACHE.lock().unwrap() = Some((which, Instant::now(), list.clone()));
     Ok(list)
 }
 
@@ -325,12 +360,13 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Val
     }
     let banks: Vec<Value> =
         banks.iter().map(|(id, name, cur)| json!({ "id": id, "name": name, "currency": cur })).collect();
-    Ok(Json(json!({ "configured": st.cfg.bank_bridge.is_some(), "connections": list, "bank_accounts": banks })))
+    let configured = bridge(&st, &ctx).await.is_ok();
+    Ok(Json(json!({ "configured": configured, "connections": list, "bank_accounts": banks })))
 }
 
 async fn list_providers(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    Ok(Json(json!({ "providers": providers(&st).await? })))
+    Ok(Json(json!({ "providers": providers(&st, &ctx).await? })))
 }
 
 #[derive(Deserialize)]
@@ -365,7 +401,7 @@ fn check_credentials(provider: &Value, given: &Map<String, Value>) -> AppResult<
 async fn connect(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<ConnectIn>) -> AppResult<Json<Value>> {
     session_admin(&ctx)?;
     st.guard.hit(&format!("bankfeed-connect:{}", ctx.id), 20, 3600).await?;
-    let list = providers(&st).await?;
+    let list = providers(&st, &ctx).await?;
     let provider = list
         .iter()
         .find(|p| p["id"].as_str() == Some(req.provider.as_str()))
@@ -382,7 +418,7 @@ async fn connect(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
         body["redirect_uri"] = json!(format!("{}/bank-feeds/callback", st.cfg.public_url));
         body["state"] = json!(state);
     }
-    let v = call(&st, Method::POST, "/v1/connections", Some(&body)).await?;
+    let v = call(&st, &ctx, Method::POST, "/v1/connections", Some(&body)).await?;
     let mut data = FeedData::default();
     let status = match v["status"].as_str() {
         Some("connected") => {
@@ -452,7 +488,7 @@ async fn complete(
         return Err(AppError::field("state", "expired"));
     }
     let body = json!({ "provider": f.provider, "pending": f.data.pending, "callback": req.callback });
-    let v = call(&st, Method::POST, "/v1/connections/complete", Some(&body)).await?;
+    let v = call(&st, &ctx, Method::POST, "/v1/connections/complete", Some(&body)).await?;
     let connection =
         v["connection"].as_str().filter(|_| v["status"] == "connected").ok_or(Fail::Bridge("provider_unavailable"))?;
     f.data = FeedData { connection: Some(connection.to_string()), ..Default::default() };
@@ -486,7 +522,7 @@ async fn accounts(
 async fn load_accounts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Feed> {
     let mut f = load(st, ctx, id).await?;
     let body = json!({ "provider": f.provider, "connection": connected(&f)? });
-    let v = match call(st, Method::POST, "/v1/accounts", Some(&body)).await {
+    let v = match call(st, ctx, Method::POST, "/v1/accounts", Some(&body)).await {
         Ok(v) => v,
         Err(e) => return Err(failed(st, ctx, &mut f, e).await),
     };
@@ -657,7 +693,7 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
             if let Some(c) = &cursor {
                 body["cursor"] = json!(c);
             }
-            let v = match call(st, Method::POST, "/v1/statements", Some(&body)).await {
+            let v = match call(st, ctx, Method::POST, "/v1/statements", Some(&body)).await {
                 Ok(v) => v,
                 Err(e) => return Err(failed(st, ctx, &mut f, e).await),
             };
@@ -741,7 +777,7 @@ fn feed_line(l: &Value) -> Option<FeedLine> {
 /// The bank's balance against the app's for one mapped account; `null` when the bridge has none.
 async fn balance_check(st: &AppState, ctx: &CompanyCtx, f: &mut Feed, ext: &str, app: Uuid) -> Value {
     let body = json!({ "provider": f.provider, "connection": f.data.connection, "account": ext });
-    let Ok(v) = call(st, Method::POST, "/v1/balances", Some(&body)).await else {
+    let Ok(v) = call(st, ctx, Method::POST, "/v1/balances", Some(&body)).await else {
         return Value::Null; // optional feature: a provider may not offer balances
     };
     refresh(&mut f.data, &v);
@@ -778,7 +814,7 @@ async fn disconnect(
     if f.data.connection.is_some() || f.data.pending.is_some() {
         let body =
             json!({ "provider": f.provider, "connection": f.data.connection.as_ref().or(f.data.pending.as_ref()) });
-        let _ = call(&st, Method::POST, "/v1/connections/revoke", Some(&body)).await;
+        let _ = call(&st, &ctx, Method::POST, "/v1/connections/revoke", Some(&body)).await;
     }
     sqlx::query("DELETE FROM bank_feeds WHERE id = $1 AND company_id = $2")
         .bind(id)
@@ -792,7 +828,7 @@ async fn disconnect(
 /// When a member opens the company: sync connections not synced for six hours, and drop abandoned
 /// consent pages.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
-    if st.cfg.bank_bridge.is_none() || ctx.role < Role::Accountant {
+    if ctx.role < Role::Accountant || bridge(st, ctx).await.is_err() {
         return Ok(json!({}));
     }
     sqlx::query(
@@ -820,10 +856,107 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     Ok(json!({ "imported": imported }))
 }
 
+// ---------------------------------------------------------------------------
+// Settings → Services → the company's own bridge (owners and admins, in the app)
+// ---------------------------------------------------------------------------
+
+/// Never the token.
+fn bridge_json(st: &AppState, own: Option<&Bridge>) -> Value {
+    json!({
+        "own": own.is_some(), "url": own.map(|b| &b.url), "has_token": own.is_some(),
+        "instance": st.cfg.bank_bridge.is_some(), "allowed": own.is_none_or(|b| st.cfg.url_allowed(&b.url)),
+    })
+}
+
+async fn get_bridge(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    session_admin(&ctx)?;
+    Ok(Json(bridge_json(&st, own_bridge(&st, &ctx).await?.as_ref())))
+}
+
+/// Connections belong to the bridge that made them: their opaque strings never go to another bridge.
+async fn bridge_change(st: &AppState, ctx: &CompanyCtx, from: Option<&str>, to: Option<&str>) -> AppResult<()> {
+    let connected: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM bank_feeds WHERE company_id = $1)")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    if from != to && connected {
+        return Err(AppError::conflict("bank_feeds_connected", "Disconnect the bank feeds before changing the bridge"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BridgeIn {
+    url: String,
+    /// Write-only. Empty keeps the stored one for the same URL.
+    token: Option<String>,
+}
+
+async fn put_bridge(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<BridgeIn>,
+) -> AppResult<Json<Value>> {
+    session_admin(&ctx)?;
+    let current = own_bridge(&st, &ctx).await?;
+    let url = req.url.trim().trim_end_matches('/').to_string();
+    let token = req.token.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let token = token.or_else(|| current.as_ref().filter(|b| b.url == url).map(|b| b.token.clone()));
+    let mut e = crate::validate::Errors::default();
+    match crate::asp::checked_url(&st, Some(&url), "") {
+        _ if url.is_empty() => e.add("url", "required"),
+        Err(AppError::Api { code: "residency_blocked", .. }) => e.add("url", "residency_blocked"),
+        Err(_) => e.add("url", "public_https"),
+        Ok(u) if u.host_str().is_none() || !u.username().is_empty() || u.query().is_some() => e.add("url", "invalid"),
+        Ok(_) => {}
+    }
+    match &token {
+        None => e.add("token", "required"),
+        Some(t) if t.len() > 1000 || !t.bytes().all(|b| b.is_ascii_graphic()) => e.add("token", "invalid"),
+        _ => {}
+    }
+    e.finish()?;
+    let effective = current.as_ref().or(st.cfg.bank_bridge.as_ref()).map(|b| b.url.as_str());
+    bridge_change(&st, &ctx, effective, Some(&url)).await?;
+    let b = Bridge { url, token: token.unwrap_or_default() };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE companies SET bridge_enc = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, BRIDGE_AAD, ctx.id, &b))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "bankfeed.bridge_saved", json!({})).await;
+    Ok(Json(bridge_json(&st, Some(&b))))
+}
+
+async fn remove_bridge(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<StatusCode> {
+    session_admin(&ctx)?;
+    let current = own_bridge(&st, &ctx).await?.ok_or_else(AppError::not_found)?;
+    bridge_change(&st, &ctx, Some(&current.url), st.cfg.bank_bridge.as_ref().map(|b| b.url.as_str())).await?;
+    sqlx::query("UPDATE companies SET bridge_enc = NULL WHERE id = $1").bind(ctx.id).execute(&st.db).await?;
+    ctx.audit(&st.db, "bankfeed.bridge_removed", json!({})).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Lists the providers of the company's own bridge with its token (no cache).
+async fn test_bridge(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    session_admin(&ctx)?;
+    st.guard.hit(&format!("bankfeed-bridge-test:{}", ctx.id), 10, 600).await?;
+    if own_bridge(&st, &ctx).await?.is_none() {
+        return Err(AppError::conflict("bridge_not_configured", "Save the company's own bridge first"));
+    }
+    let v = call(&st, &ctx, Method::GET, "/v1/providers", None).await?;
+    Ok(Json(json!({ "ok": true, "providers": v["providers"].as_array().map_or(0, Vec::len) })))
+}
+
 pub fn routes() -> Router<AppState> {
     let p = "/api/companies/{cid}/bank-feeds";
     Router::new()
         .route(p, get(list).post(connect))
+        .route(&format!("{p}/bridge"), get(get_bridge).put(put_bridge).delete(remove_bridge))
+        .route(&format!("{p}/bridge/test"), post(test_bridge))
         .route(&format!("{p}/providers"), get(list_providers))
         .route(&format!("{p}/{{id}}"), axum::routing::delete(disconnect))
         .route(&format!("{p}/{{id}}/complete"), post(complete))

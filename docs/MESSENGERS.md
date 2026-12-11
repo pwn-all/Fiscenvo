@@ -12,8 +12,9 @@ role, and the same rule that actions which issue, send or delete wait for a pers
 
 ## How it works
 
-1. **The operator** configures a bot (Telegram, WhatsApp or both) with the environment variables
-   below. Without them the feature is hidden.
+1. **A bot exists** for the company: its own, added by an owner or admin in Settings → Services
+   ([below](#a-companys-own-bot)), or the operator's, set with the environment variables below. Without
+   either the feature is hidden.
 2. **An owner or admin** switches AI on for the company, then switches on *Assistant in Telegram and
    WhatsApp* in Settings → Integrations, with an explicit consent. Who and when are recorded.
 3. **Each member** links their own chat in Settings → Integrations: *Connect Telegram* opens
@@ -81,6 +82,41 @@ With `DATA_RESIDENCY=ae` the bots only work when their API hosts are in `RESIDEN
 usually `lookaside.fbsbx.com`). Telegram and Meta process messages outside the UAE, so a deployment
 that must keep data in the country should leave messengers off.
 
+## A company's own bot
+
+Owners and admins can give the company its own Telegram bot and WhatsApp number in **Settings →
+Services → Telegram and WhatsApp bots**, so members talk to a bot with the company's name instead of the
+operator's. The operator's bots stay the default for companies without their own.
+
+- **Telegram:** create the bot with @BotFather and paste its token. The server checks it (`getMe`, which
+  also gives the username for `t.me` links), creates a random webhook secret and registers the webhook
+  at the company's own URL `PUBLIC_URL/api/messengers/telegram/{bot}` (`setWebhook`). **Test connection**
+  checks the token again and re-registers the webhook, for example after `PUBLIC_URL` changed.
+- **WhatsApp:** enter the phone number ID, a permanent access token and the app secret (the Meta app
+  steps are as for the operator, [below](#whatsapp-meta-whatsapp-cloud-api)). The server reads the
+  business number from Meta (`GET /{phone number id}?fields=display_phone_number`, which also proves the
+  token) and generates a verify token. The panel then shows the company's callback URL
+  `PUBLIC_URL/api/messengers/whatsapp/{bot}` and the verify token to enter in Meta's webhook settings.
+  The verify token is shown because it only answers Meta's subscription check; the access token and app
+  secret are write-only and kept, when not entered again, only for the same phone number ID.
+
+**Webhooks arrive with no company key.** The bot's settings are therefore stored encrypted under a key
+derived from `MESSENGER_KEY` and the bot id (`messenger_bots.wrapped`, with the key's fingerprint), like
+link secrets. The bot id in the webhook URL only finds the row; each delivery is still authenticated by
+the bot's own secret (Telegram's secret-token header, WhatsApp's `X-Hub-Signature-256` with the
+company's app secret). Without `MESSENGER_KEY` on the server a company cannot add a bot (`409
+messenger_key_missing`) and the panel says that the operator must set it.
+
+**Linking and rotation work as for the operator's bot.** A company with its own bot links new chats
+through it (the link code only works on that bot); chats already linked through the operator's bot keep
+working. A person's chat with the company's bot is a different chat from their chat with the operator's
+bot (chat hashes are keyed by the bot). Removing the bot disconnects the chats linked through it and
+deletes the webhook at Telegram; replacing its token keeps them. After `MESSENGER_KEY` is replaced, links
+are revoked at start-up as always, and each company bot shows *enter it again*: its settings were
+wrapped under the old key. If the old key leaked, the bots' tokens should also be replaced at BotFather
+and Meta. Changes are audited as `messenger.bot_saved` and `messenger.bot_removed` (platform and bot id
+only).
+
 ## Operator setup
 
 Generate the server key once: `openssl rand -hex 32` → `MESSENGER_KEY`.
@@ -123,7 +159,8 @@ Business-initiated messages need approved templates; the bot only ever **replies
 member sent, within WhatsApp's 24-hour service window, so no template is needed.
 
 All variables of a platform must be set together, and `MESSENGER_KEY` whenever any platform is set;
-otherwise the server refuses to start. `TELEGRAM_API_URL` and `WHATSAPP_API_URL` exist for tests.
+otherwise the server refuses to start. `TELEGRAM_API_URL` and `WHATSAPP_API_URL` (tests, or a newer Graph
+API version) apply to companies' own bots too.
 
 ## Webhooks
 
@@ -132,13 +169,14 @@ otherwise the server refuses to start. `TELEGRAM_API_URL` and `WHATSAPP_API_URL`
 | POST | `/api/messengers/telegram` | header `X-Telegram-Bot-Api-Secret-Token` (constant-time) |
 | GET | `/api/messengers/whatsapp` | `hub.verify_token` (Meta's subscription check; echoes `hub.challenge`) |
 | POST | `/api/messengers/whatsapp` | `X-Hub-Signature-256`: HMAC-SHA256 of the raw body with the app secret |
+| POST, GET | `/api/messengers/telegram/{bot}`, `/api/messengers/whatsapp/{bot}` | the same checks, with the company bot's own secret, verify token and app secret; `404` for an unknown bot or one wrapped under another `MESSENGER_KEY` |
 
 Bodies are limited to 256 KB. WhatsApp deliveries for other business numbers of the same Meta app are
 ignored (`metadata.phone_number_id` must be `WHATSAPP_PHONE_NUMBER_ID`).
 
 Each delivery is **stored before it is acknowledged**, encrypted under a key derived from
 `MESSENGER_KEY`; if the database is unavailable the webhook answers `503` and the platform retries.
-Each Telegram `update_id` and WhatsApp message id is stored once (platforms retry deliveries), then
+Each Telegram `update_id` and WhatsApp message id is stored once per bot (platforms retry deliveries), then
 answered in the background, and its payload is deleted once handled. Deliveries of one chat run in
 arrival order, one at a time across instances (a lease per link). A worker on every instance picks up
 deliveries not handled at once, every few seconds. A delivery interrupted mid-turn by a restart is not

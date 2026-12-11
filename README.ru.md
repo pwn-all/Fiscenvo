@@ -267,6 +267,11 @@ ASP вы платите напрямую. Готовые адаптеры для
 
 **Интеграции**
 
+- **Сервисные аккаунты в панели**: владельцы и администраторы подключают собственный аккаунт Twilio
+  компании (номера, часы звонков, максимальная длительность), бота Telegram и номер WhatsApp,
+  OAuth-приложения для переезда и банковский мост в Настройки → Сервисы, с проверкой подключения, где её
+  даёт провайдер. Секреты только для записи; настройки сервера остаются значениями по умолчанию для
+  компаний, которые ничего не задали ([что остаётся на сервере](docs/OPERATIONS.md#set-in-the-panel-vs-set-on-the-server)).
 - **Переезд из Zoho Books, QuickBooks Online, Xero** (вход через OAuth) **или Tally** (XML) на дату перехода:
   начальные остатки, клиенты, товары, открытые документы с исходными номерами и архив закрытых
   ([подробнее](docs/MIGRATION.md)).
@@ -430,6 +435,12 @@ docker compose up -d --build
 
 ## Конфигурация
 
+Владельцы и администраторы задают для своей компании аккаунт Twilio и правила звонков, ботов Telegram и
+WhatsApp, OAuth-приложения для переезда и банковский мост в **Настройки → Сервисы**; переменные ниже с
+пометкой *по умолчанию* служат общим запасным вариантом для компаний, которые ничего не задали. Ключи,
+транспорт, политика резидентности и доверия остаются на сервере
+([почему](docs/OPERATIONS.md#set-in-the-panel-vs-set-on-the-server)).
+
 | Переменная | По умолчанию | Описание |
 | -------- | ------- | ----------- |
 | `DATABASE_URL` | – (обязательна) | Строка подключения к PostgreSQL. Миграции выполняются при запуске. |
@@ -449,15 +460,15 @@ docker compose up -d --build
 | `MAIL_FROM` | `Fiscenvo <no-reply@localhost>` | Адрес отправителя. |
 | `AI_ANTHROPIC_URL` / `AI_OPENAI_URL` / `AI_XAI_URL` / `AI_GOOGLE_URL` / `AI_QWEN_URL` / `AI_DEEPSEEK_URL` | официальные API | Переопределяйте только для API-шлюза, а для Qwen — чтобы указать регион, где создан ключ (`https://<region>.maas.qwencloudapi.com/compatible-mode`); API-ключи настраиваются для каждой компании в приложении. |
 | `STRIPE_API_URL` | `https://api.stripe.com` | Переопределяйте только для тестирования; ключ Stripe настраивается для каждой компании в приложении. |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_USERNAME` / `TELEGRAM_WEBHOOK_SECRET` | – (выкл.) | Бот Telegram для ассистента ([настройка](docs/MESSENGERS.md#telegram)). |
-| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` / `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_NUMBER` | – (выкл.) | Номер WhatsApp Cloud API для ассистента ([настройка](docs/MESSENGERS.md#whatsapp-meta-whatsapp-cloud-api)). |
-| `MESSENGER_KEY` | – | 32 байта в hex (`openssl rand -hex 32`), обязателен вместе с Telegram или WhatsApp: шифрует секреты привязанных чатов. Храните в хранилище секретов. |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_USERNAME` / `TELEGRAM_WEBHOOK_SECRET` | – (выкл.) | По умолчанию: бот Telegram для ассистента ([настройка](docs/MESSENGERS.md#telegram)); компании могут добавить своего. |
+| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` / `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_NUMBER` | – (выкл.) | По умолчанию: номер WhatsApp Cloud API для ассистента ([настройка](docs/MESSENGERS.md#whatsapp-meta-whatsapp-cloud-api)); компании могут добавить свой. |
+| `MESSENGER_KEY` | – | 32 байта в hex (`openssl rand -hex 32`), обязателен вместе с Telegram или WhatsApp, общим или собственным ботом компании: шифрует секреты привязанных чатов и учётные данные ботов компаний. Храните в хранилище секретов. |
 | `WEBHOOK_KEY` / `ALLOW_PRIVATE_WEBHOOKS` | – (выкл.) / `false` | 32 байта в hex, которыми шифруются секреты подписи вебхуков; разрешить http и частные адреса для локального n8n ([подробнее](docs/WEBHOOKS.md)). |
-| `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET`, `QBO_CLIENT_ID` / `QBO_CLIENT_SECRET`, `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET` | – (выкл.) | OAuth-приложения для переезда из этих систем; адрес возврата `${PUBLIC_URL}/migrate/callback` ([подробнее](docs/MIGRATION.md)). |
+| `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET`, `QBO_CLIENT_ID` / `QBO_CLIENT_SECRET`, `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET` | – (выкл.) | OAuth-приложения по умолчанию для переезда из этих систем; адрес возврата `${PUBLIC_URL}/migrate/callback` ([подробнее](docs/MIGRATION.md)); компании могут зарегистрировать свои. |
 | `AGENT_KEY` | – (выкл.) | 32 байта в hex для автономного ассистента ИИ-кампаний ([компромисс](docs/OUTREACH.md)). |
 | `PLUGINS` / `PLUGIN_TRUSTED_KEYS` / `PLUGIN_REVOKED` / `PLUGIN_KEY` | `any` / – / – / – (без фоновой работы) | Какие плагины можно ставить (`off`, `verified`, `any`), дополнительные доверенные ключи издателей, отозванные ключи или пакеты и 32 байта в hex для фоновой работы плагинов ([подробнее](docs/PLUGINS.md#configuration)). |
-| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (выкл.) | Звонки ИИ; `CALL_HOURS` (по умолчанию `9-18`, время ОАЭ) и `CALL_MAX_MINUTES` (по умолчанию `10`) их ограничивают ([подробнее](docs/CALLS.md)). |
-| `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (выкл.) | Банковский мост для живых банковских лент ([протокол](docs/BANK-CONNECTORS.md)). |
+| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (выкл.) | Аккаунт Twilio по умолчанию для звонков ИИ (несколько номеров через запятую); `CALL_HOURS` (по умолчанию `9-18`, время ОАЭ) и `CALL_MAX_MINUTES` (по умолчанию `10`, это же предел на этом аккаунте) их ограничивают ([подробнее](docs/CALLS.md)). Компании могут задать свой аккаунт и правила. |
+| `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (выкл.) | Банковский мост по умолчанию для живых банковских лент ([протокол](docs/BANK-CONNECTORS.md)); компании могут задать свой. |
 | `RUST_LOG` | `info` | Фильтр логов. |
 | `LOG_FORMAT` | текст | `json`: по одному JSON-объекту на строку для SIEM; события безопасности идут с target `security`. |
 

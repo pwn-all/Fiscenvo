@@ -23,7 +23,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 use time::OffsetDateTime;
@@ -34,7 +34,7 @@ use crate::company::{CompanyCtx, Role};
 use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
 use crate::integrations::{Scope, insert_token_tx, open_token};
-use crate::validate::Input;
+use crate::validate::{Errors, Input};
 use crate::{AppState, agent, rfc3339, voice};
 
 /// Bumped when the consent text changes.
@@ -50,23 +50,41 @@ const MAX_TEXT: usize = 3500;
 // Configuration (operator environment)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Default)]
+/// The operator's bots (environment). A company can set its own bot in Settings (`messenger_bots`);
+/// its chats then use that bot, at its own webhook URL.
+#[derive(Clone)]
 pub struct MessengerConfig {
-    /// `MESSENGER_KEY`: wraps link secrets. Required when a platform is configured.
+    /// `MESSENGER_KEY`: wraps link secrets and companies' own bots. Required when a platform is configured.
     pub key: Option<Secret32>,
     pub telegram: Option<Telegram>,
     pub whatsapp: Option<WhatsApp>,
+    /// `TELEGRAM_API_URL`, `WHATSAPP_API_URL`: the platforms' API bases, also for companies' own bots.
+    pub telegram_api: String,
+    pub whatsapp_api: String,
 }
 
-#[derive(Clone)]
+impl Default for MessengerConfig {
+    fn default() -> Self {
+        Self {
+            key: None,
+            telegram: None,
+            whatsapp: None,
+            telegram_api: "https://api.telegram.org".into(),
+            whatsapp_api: "https://graph.facebook.com/v24.0".into(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Telegram {
     pub token: String,
     pub username: String,
     pub secret: String,
+    #[serde(skip)]
     pub api: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WhatsApp {
     pub token: String,
     pub phone_id: String,
@@ -74,6 +92,7 @@ pub struct WhatsApp {
     pub verify_token: String,
     /// Digits only, for wa.me links.
     pub number: String,
+    #[serde(skip)]
     pub api: String,
 }
 
@@ -105,6 +124,9 @@ fn together(names: &[&str]) -> Option<Vec<String>> {
 impl MessengerConfig {
     /// Reads the operator's settings; an incomplete platform or a missing key stops the server.
     pub fn from_env() -> Self {
+        let d = Self::default();
+        let telegram_api = env("TELEGRAM_API_URL").unwrap_or(d.telegram_api);
+        let whatsapp_api = env("WHATSAPP_API_URL").unwrap_or(d.whatsapp_api);
         let telegram = together(&["TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "TELEGRAM_WEBHOOK_SECRET"]).map(|v| {
             let secret_ok =
                 v[2].len() <= 256 && v[2].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
@@ -113,7 +135,7 @@ impl MessengerConfig {
                 token: v[0].clone(),
                 username: v[1].trim_start_matches('@').to_string(),
                 secret: v[2].clone(),
-                api: env("TELEGRAM_API_URL").unwrap_or_else(|| "https://api.telegram.org".into()),
+                api: telegram_api.clone(),
             }
         });
         let whatsapp = together(&[
@@ -129,7 +151,7 @@ impl MessengerConfig {
             app_secret: v[2].clone(),
             verify_token: v[3].clone(),
             number: v[4].chars().filter(char::is_ascii_digit).collect(),
-            api: env("WHATSAPP_API_URL").unwrap_or_else(|| "https://graph.facebook.com/v24.0".into()),
+            api: whatsapp_api.clone(),
         });
         let key = env("MESSENGER_KEY").map(|k| {
             let bytes = data_encoding::HEXLOWER_PERMISSIVE.decode(k.as_bytes()).ok().filter(|b| b.len() == 32);
@@ -142,12 +164,89 @@ impl MessengerConfig {
         if (telegram.is_some() || whatsapp.is_some()) && key.is_none() {
             panic!("MESSENGER_KEY (openssl rand -hex 32) is required when Telegram or WhatsApp is configured");
         }
-        Self { key, telegram, whatsapp }
+        Self { key, telegram, whatsapp, telegram_api, whatsapp_api }
     }
 }
 
 fn messenger_key(st: &AppState) -> AppResult<&Secret32> {
     st.cfg.messengers.key.as_ref().ok_or_else(|| AppError::internal("MESSENGER_KEY is not set"))
+}
+
+/// The bot a chat talks to: the operator's (`bot: None`) or a company's own.
+#[derive(Clone, Copy)]
+struct Chan<'a> {
+    platform: &'a str,
+    bot: Option<Uuid>,
+}
+
+impl Chan<'_> {
+    /// What chat hashes are keyed by: a chat of a company's bot is another chat than the same person's
+    /// chat with the operator's bot (and the operator's keep their hashes from before company bots).
+    fn scope(&self) -> String {
+        match self.bot {
+            None => self.platform.to_string(),
+            Some(b) => format!("{}/{b}", self.platform),
+        }
+    }
+
+    /// A delivery's key in `messenger_updates`: update ids are only unique per bot.
+    fn update_key(&self, id: &str) -> String {
+        match self.bot {
+            None => id.to_string(),
+            Some(b) => format!("{b}:{id}"),
+        }
+    }
+}
+
+/// The key that wraps a company's own bot settings.
+fn bot_key(key: &Secret32, bot: Uuid) -> Secret32 {
+    crypto::hkdf32(key.as_slice(), bot.as_bytes(), b"fiscenvo messenger bot")
+}
+fn bot_aad(bot: Uuid) -> Vec<u8> {
+    format!("messenger-bot:{bot}").into_bytes()
+}
+
+/// A company's own bot as stored: `None` when there is none, or it was wrapped under another
+/// `MESSENGER_KEY` (it must be entered again).
+async fn own_bot(st: &AppState, bot: Uuid) -> AppResult<Option<(Uuid, String, Value)>> {
+    let key = messenger_key(st)?;
+    let row: Option<(Uuid, String, Vec<u8>)> =
+        sqlx::query_as("SELECT company_id, platform, wrapped FROM messenger_bots WHERE id = $1 AND key_fp = $2")
+            .bind(bot)
+            .bind(key_fp(key).as_slice())
+            .fetch_optional(&st.db)
+            .await?;
+    Ok(row.and_then(|(company, platform, wrapped)| {
+        let plain = crypto::decrypt(&bot_key(key, bot), &bot_aad(bot), &wrapped).ok()?;
+        Some((company, platform, serde_json::from_slice(&plain).ok()?))
+    }))
+}
+
+/// The platform API of a chat's bot (one of the two is set when the bot exists).
+async fn bot_api(st: &AppState, ch: Chan<'_>) -> AppResult<(Option<Telegram>, Option<WhatsApp>)> {
+    let m = &st.cfg.messengers;
+    let Some(bot) = ch.bot else {
+        return Ok(match ch.platform {
+            "telegram" => (m.telegram.clone(), None),
+            _ => (None, m.whatsapp.clone()),
+        });
+    };
+    let Some((_, platform, v)) = own_bot(st, bot).await? else { return Ok((None, None)) };
+    Ok(match platform.as_str() {
+        "telegram" => (serde_json::from_value(v).ok().map(|t| Telegram { api: m.telegram_api.clone(), ..t }), None),
+        _ => (None, serde_json::from_value(v).ok().map(|w| WhatsApp { api: m.whatsapp_api.clone(), ..w })),
+    })
+}
+
+/// The company's own bot for a platform, when it has a usable one.
+async fn company_bot(st: &AppState, cid: Uuid, platform: &str) -> AppResult<Option<Uuid>> {
+    let Some(key) = st.cfg.messengers.key.as_ref() else { return Ok(None) };
+    Ok(sqlx::query_scalar("SELECT id FROM messenger_bots WHERE company_id = $1 AND platform = $2 AND key_fp = $3")
+        .bind(cid)
+        .bind(platform)
+        .bind(key_fp(key).as_slice())
+        .fetch_optional(&st.db)
+        .await?)
 }
 
 /// The key that wraps one link's access secret.
@@ -189,19 +288,26 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/messengers/enabled", put(switch))
         .route("/api/companies/{cid}/messengers/links", post(create_link))
         .route("/api/companies/{cid}/messengers/links/{id}", delete(remove_link))
+        .route("/api/companies/{cid}/messengers/bots", get(bots))
+        .route("/api/companies/{cid}/messengers/bots/{platform}", put(put_bot).delete(remove_bot))
+        .route("/api/companies/{cid}/messengers/bots/{platform}/test", post(test_bot))
 }
 
 pub fn public_routes() -> Router<AppState> {
     Router::new()
         .route("/api/messengers/telegram", post(telegram_hook))
         .route("/api/messengers/whatsapp", get(whatsapp_verify).post(whatsapp_hook))
+        .route("/api/messengers/telegram/{bot}", post(company_telegram_hook))
+        .route("/api/messengers/whatsapp/{bot}", get(company_whatsapp_verify).post(company_whatsapp_hook))
         .layer(DefaultBodyLimit::max(MAX_UPDATE))
 }
 
-fn api_of(st: &AppState, platform: &str) -> Option<String> {
+/// The API base of a platform when the company has a bot on it (`own`, or the operator's).
+fn api_of(st: &AppState, platform: &str, own: bool) -> Option<String> {
+    let m = &st.cfg.messengers;
     match platform {
-        "telegram" => st.cfg.messengers.telegram.as_ref().map(|t| t.api.clone()),
-        "whatsapp" => st.cfg.messengers.whatsapp.as_ref().map(|w| w.api.clone()),
+        "telegram" => (own || m.telegram.is_some()).then(|| m.telegram_api.clone()),
+        "whatsapp" => (own || m.whatsapp.is_some()).then(|| m.whatsapp_api.clone()),
         _ => None,
     }
 }
@@ -224,17 +330,20 @@ async fn overview_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     .bind(ctx.role >= Role::Admin)
     .fetch_all(&st.db)
     .await?;
-    let platform = |id: &str| {
-        let api = api_of(st, id);
-        json!({ "id": id, "configured": api.is_some(), "allowed": api.is_some_and(|a| st.cfg.url_allowed(&a)) })
-    };
+    let mut platforms = Vec::new();
+    for id in ["telegram", "whatsapp"] {
+        let own = company_bot(st, ctx.id, id).await?.is_some();
+        let api = api_of(st, id, own);
+        platforms.push(json!({ "id": id, "configured": api.is_some(), "own": own,
+                               "allowed": api.is_some_and(|a| st.cfg.url_allowed(&a)) }));
+    }
     Ok(json!({
         "enabled": c.get::<bool, _>("messenger_enabled"),
         "enabled_by": c.get::<Option<String>, _>("enabled_by"),
         "enabled_at": c.get::<Option<OffsetDateTime>, _>("messenger_enabled_at").map(rfc3339),
         "ai_enabled": ctx.ai_enabled,
         "can_manage": ctx.role >= Role::Admin,
-        "platforms": [platform("telegram"), platform("whatsapp")],
+        "platforms": platforms,
         "links": links.iter().map(|r| json!({
             "id": r.get::<Uuid, _>("id"), "platform": r.get::<String, _>("platform"),
             "user_name": r.get::<String, _>("user_name"), "mine": r.get::<Uuid, _>("user_id") == ctx.auth.user_id,
@@ -322,7 +431,9 @@ struct LinkIn {
 async fn create_link(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<LinkIn>) -> AppResult<Json<Value>> {
     session_only(&ctx)?;
     let platform = req.platform.as_str();
-    let api = api_of(&st, platform).ok_or_else(|| AppError::field("platform", "invalid"))?;
+    // The company's own bot when it has one, else the operator's.
+    let bot = company_bot(&st, ctx.id, platform).await?;
+    let api = api_of(&st, platform, bot.is_some()).ok_or_else(|| AppError::field("platform", "invalid"))?;
     messenger_key(&st)?;
     st.cfg.residency_check(reqwest::Url::parse(&api).ok().as_ref().and_then(|u| u.host_str()).unwrap_or_default())?;
     st.guard.hit(&format!("messenger-link:{}", ctx.auth.user_id), 10, 3600).await?;
@@ -365,8 +476,8 @@ async fn create_link(State(st): State<AppState>, ctx: CompanyCtx, Input(req): In
     .await?;
     let code = crypto::b64u(&crypto::random_bytes::<12>());
     sqlx::query(
-        "INSERT INTO messenger_links (id, company_id, user_id, platform, wrapped_secret, code_hash, code_expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7))",
+        "INSERT INTO messenger_links (id, company_id, user_id, platform, wrapped_secret, code_hash, code_expires_at, bot_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7), $8)",
     )
     .bind(id)
     .bind(ctx.id)
@@ -375,14 +486,15 @@ async fn create_link(State(st): State<AppState>, ctx: CompanyCtx, Input(req): In
     .bind(crypto::encrypt(&code_key(&code, id), &link_aad(id), secret.as_slice()))
     .bind(crypto::sha256(code.as_bytes()).as_slice())
     .bind(CODE_MINUTES)
+    .bind(bot)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
-    let url = match (&st.cfg.messengers.telegram, &st.cfg.messengers.whatsapp, platform) {
-        (Some(t), _, "telegram") => format!("https://t.me/{}?start={code}", t.username),
-        (_, Some(w), _) => format!("https://wa.me/{}?text=link%20{code}", w.number),
+    let url = match bot_api(&st, Chan { platform, bot }).await? {
+        (Some(t), _) => format!("https://t.me/{}?start={code}", t.username),
+        (_, Some(w)) => format!("https://wa.me/{}?text=link%20{code}", w.number),
         _ => return Err(AppError::field("platform", "invalid")),
     };
+    tx.commit().await?;
     let qr = qrcode::QrCode::new(url.as_bytes())
         .map_err(|e| AppError::internal(format!("qr: {e}")))?
         .render::<qrcode::render::svg::Color>()
@@ -418,6 +530,276 @@ async fn remove_link(
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// A company's own bots (Settings → Services; owners and admins, in the app)
+// ---------------------------------------------------------------------------
+
+fn platform_of(p: &str) -> AppResult<&'static str> {
+    match p {
+        "telegram" => Ok("telegram"),
+        "whatsapp" => Ok("whatsapp"),
+        _ => Err(AppError::not_found()),
+    }
+}
+
+fn bot_admin(ctx: &CompanyCtx) -> AppResult<()> {
+    session_only(ctx)?;
+    ctx.require(Role::Admin)
+}
+
+/// Own bots are wrapped under `MESSENGER_KEY`: without it there is nothing to wrap them with.
+fn bot_key_required(st: &AppState) -> AppResult<&Secret32> {
+    st.cfg
+        .messengers
+        .key
+        .as_ref()
+        .ok_or_else(|| AppError::conflict("messenger_key_missing", "The server operator must set MESSENGER_KEY first"))
+}
+
+fn webhook_url(st: &AppState, platform: &str, bot: Uuid) -> String {
+    format!("{}/api/messengers/{platform}/{bot}", st.cfg.public_url)
+}
+
+/// What the panel shows: never a bot token, access token, app secret or webhook secret. The WhatsApp
+/// verify token is shown: it only answers Meta's subscription check, and the admin types it into Meta.
+async fn bots_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let m = &st.cfg.messengers;
+    let mut out = json!({
+        "server_key": m.key.is_some(),
+        "instance": { "telegram": m.telegram.is_some(), "whatsapp": m.whatsapp.is_some() },
+        "telegram": null, "whatsapp": null,
+    });
+    let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, platform FROM messenger_bots WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    for (id, platform) in rows {
+        let url = webhook_url(st, &platform, id);
+        out[&platform] = match own_bot(st, id).await {
+            Ok(Some((_, _, v))) if platform == "telegram" => {
+                json!({ "id": id, "usable": true, "username": v["username"], "webhook_url": url })
+            }
+            Ok(Some((_, _, v))) => json!({ "id": id, "usable": true, "phone_number_id": v["phone_id"],
+                                            "number": v["number"], "verify_token": v["verify_token"], "webhook_url": url }),
+            // Wrapped under another MESSENGER_KEY (or none is set now): it must be entered again.
+            _ => json!({ "id": id, "usable": false }),
+        };
+    }
+    Ok(out)
+}
+
+async fn bots(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    bot_admin(&ctx)?;
+    Ok(Json(bots_json(&st, &ctx).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BotIn {
+    /// Telegram: the token from BotFather.
+    token: Option<String>,
+    /// WhatsApp Cloud API. The access token and app secret are write-only: empty keeps the stored ones
+    /// for the same phone number ID.
+    phone_number_id: String,
+    access_token: Option<String>,
+    app_secret: Option<String>,
+}
+
+/// The platform refusing credentials, as a field error (the platform's text goes to the log only);
+/// residency and transport refusals pass through.
+fn rejected(e: AppError, field: &'static str) -> AppError {
+    match e {
+        AppError::Internal(m) => {
+            tracing::info!("messenger bot check failed: {m}");
+            AppError::field(field, "rejected")
+        }
+        other => other,
+    }
+}
+
+/// The business number of a WhatsApp phone number ID (digits), which also proves the access token.
+async fn whatsapp_number(st: &AppState, wa: &WhatsApp) -> AppResult<String> {
+    let url = format!("{}/{}?fields=display_phone_number", wa.api, wa.phone_id);
+    let v = wa_call(st, wa, Method::GET, &url, None).await?;
+    let n: String =
+        v["display_phone_number"].as_str().unwrap_or_default().chars().filter(char::is_ascii_digit).collect();
+    if n.is_empty() { Err(AppError::internal("whatsapp: no display_phone_number")) } else { Ok(n) }
+}
+
+/// Saves the company's own Telegram bot or WhatsApp number after checking it with the platform. A
+/// Telegram bot gets a fresh webhook secret and its webhook is pointed at the company's URL.
+async fn put_bot(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, platform)): Path<(Uuid, String)>,
+    Input(req): Input<BotIn>,
+) -> AppResult<Json<Value>> {
+    bot_admin(&ctx)?;
+    let platform = platform_of(&platform)?;
+    let key = bot_key_required(&st)?;
+    st.guard.hit(&format!("messenger-bot:{}", ctx.id), 20, 3600).await?;
+    let mut tx = st.db.begin().await?;
+    // One change of the company's bots at a time (the id must stay the same for its links and URL).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("msgbot:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let existing: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM messenger_bots WHERE company_id = $1 AND platform = $2")
+            .bind(ctx.id)
+            .bind(platform)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let id = existing.unwrap_or_else(Uuid::now_v7);
+    let current = match existing {
+        Some(b) => own_bot(&st, b).await?.map(|(_, _, v)| v),
+        None => None,
+    };
+    let filled = |o: &Option<String>| o.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    let m = &st.cfg.messengers;
+    let doc = if platform == "telegram" {
+        let token = filled(&req.token).ok_or_else(|| AppError::field("token", "required"))?;
+        let ok = token.len() <= 100
+            && token.contains(':')
+            && token.bytes().all(|b| b.is_ascii_alphanumeric() || b":_-".contains(&b));
+        if !ok {
+            return Err(AppError::field("token", "invalid"));
+        }
+        let secret = crypto::b64u(&crypto::random_bytes::<24>());
+        let mut tg = Telegram { token, username: String::new(), secret, api: m.telegram_api.clone() };
+        let me = tg_call(&st, &tg, "getMe", json!({})).await.map_err(|e| rejected(e, "token"))?;
+        let username = me["username"].as_str().unwrap_or_default();
+        if username.is_empty() || !username.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(AppError::field("token", "rejected"));
+        }
+        tg.username = username.to_string();
+        set_webhook(&st, &tg, &webhook_url(&st, platform, id)).await.map_err(|e| rejected(e, "token"))?;
+        serde_json::to_value(&tg)
+    } else {
+        let phone_id = req.phone_number_id.trim().to_string();
+        let same = current.as_ref().filter(|c| c["phone_id"] == phone_id.as_str());
+        let kept = |k: &str| same.and_then(|c| c[k].as_str()).map(str::to_string);
+        let token = filled(&req.access_token).or_else(|| kept("token"));
+        let app_secret = filled(&req.app_secret).or_else(|| kept("app_secret"));
+        let mut e = Errors::default();
+        if phone_id.is_empty() || phone_id.len() > 32 || !phone_id.bytes().all(|b| b.is_ascii_digit()) {
+            e.add("phone_number_id", if phone_id.is_empty() { "required" } else { "invalid" });
+        }
+        let printable = |s: &str| s.bytes().all(|b| b.is_ascii_graphic());
+        match &token {
+            None => e.add("access_token", "required"),
+            Some(t) if t.len() > 1000 || !printable(t) => e.add("access_token", "invalid"),
+            _ => {}
+        }
+        match &app_secret {
+            None => e.add("app_secret", "required"),
+            Some(t) if t.len() > 200 || !printable(t) => e.add("app_secret", "invalid"),
+            _ => {}
+        }
+        e.finish()?;
+        let verify_token = current
+            .as_ref()
+            .and_then(|c| c["verify_token"].as_str())
+            .map_or_else(|| crypto::b64u(&crypto::random_bytes::<18>()), str::to_string);
+        let mut wa = WhatsApp {
+            token: token.unwrap_or_default(),
+            phone_id,
+            app_secret: app_secret.unwrap_or_default(),
+            verify_token,
+            number: String::new(),
+            api: m.whatsapp_api.clone(),
+        };
+        wa.number = whatsapp_number(&st, &wa).await.map_err(|e| rejected(e, "access_token"))?;
+        serde_json::to_value(&wa)
+    }
+    .map_err(|e| AppError::internal(format!("bot settings: {e}")))?;
+    let wrapped = crypto::encrypt(&bot_key(key, id), &bot_aad(id), doc.to_string().as_bytes());
+    sqlx::query(
+        "INSERT INTO messenger_bots (id, company_id, platform, wrapped, key_fp, updated_by) VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (company_id, platform) DO UPDATE SET wrapped = EXCLUDED.wrapped, key_fp = EXCLUDED.key_fp, \
+         updated_by = EXCLUDED.updated_by, updated_at = now()",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(platform)
+    .bind(wrapped)
+    .bind(key_fp(key).as_slice())
+    .bind(ctx.auth.user_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "messenger.bot_saved", json!({ "platform": platform, "bot_id": id })).await;
+    Ok(Json(bots_json(&st, &ctx).await?))
+}
+
+/// Removes the company's own bot: its chats are disconnected; the company falls back to the operator's
+/// bot, if any. Works without `MESSENGER_KEY`, so a bot can always be removed.
+async fn remove_bot(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, platform)): Path<(Uuid, String)>,
+) -> AppResult<StatusCode> {
+    bot_admin(&ctx)?;
+    let platform = platform_of(&platform)?;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM messenger_bots WHERE company_id = $1 AND platform = $2")
+        .bind(ctx.id)
+        .bind(platform)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    // Best effort: the bot stops calling this server.
+    if let Ok((Some(tg), _)) = bot_api(&st, Chan { platform, bot: Some(id) }).await {
+        let _ = tg_call(&st, &tg, "deleteWebhook", json!({})).await;
+    }
+    let mut tx = st.db.begin().await?;
+    let revoked: i64 = sqlx::query_scalar(
+        "WITH d AS (DELETE FROM api_tokens WHERE id IN (SELECT id FROM messenger_links WHERE bot_id = $1) RETURNING 1) \
+         SELECT count(*) FROM d",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM messenger_bots WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "messenger.bot_removed", json!({ "platform": platform, "bot_id": id, "links_revoked": revoked }))
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Checks the saved bot with the platform; a Telegram webhook is pointed at this server again (after a
+/// change of `PUBLIC_URL`, for example).
+async fn test_bot(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, platform)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    bot_admin(&ctx)?;
+    let platform = platform_of(&platform)?;
+    bot_key_required(&st)?;
+    st.guard.hit(&format!("messenger-bot-test:{}", ctx.id), 10, 600).await?;
+    let id = company_bot(&st, ctx.id, platform)
+        .await?
+        .ok_or_else(|| AppError::conflict("bot_not_configured", "Save the company's own bot first"))?;
+    let refused = |e: AppError| match e {
+        AppError::Internal(m) => {
+            tracing::info!("messenger bot test failed: {m}");
+            AppError::new(StatusCode::BAD_GATEWAY, "messenger_rejected", "The platform refused the bot's credentials")
+        }
+        other => other,
+    };
+    match bot_api(&st, Chan { platform, bot: Some(id) }).await? {
+        (Some(tg), _) => {
+            tg_call(&st, &tg, "getMe", json!({})).await.map_err(refused)?;
+            set_webhook(&st, &tg, &webhook_url(&st, platform, id)).await.map_err(refused)?;
+        }
+        (_, Some(wa)) => {
+            whatsapp_number(&st, &wa).await.map_err(refused)?;
+        }
+        _ => return Err(AppError::not_found()),
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 // ---------------------------------------------------------------------------
@@ -488,8 +870,8 @@ fn replies(r: AppResult<Vec<Out>>) -> Vec<Out> {
     })
 }
 
-async fn find(st: &AppState, platform: &str, chat: &str) -> AppResult<Option<Link>> {
-    let hash = chat_hash(messenger_key(st)?, platform, chat);
+async fn find(st: &AppState, ch: Chan<'_>, chat: &str) -> AppResult<Option<Link>> {
+    let (platform, hash) = (ch.platform, chat_hash(messenger_key(st)?, &ch.scope(), chat));
     let row = sqlx::query(
         "SELECT l.id, l.company_id, l.chat_id, l.wrapped_secret FROM messenger_links l JOIN api_tokens t ON t.id = l.id \
          WHERE l.platform = $1 AND l.chat_hash = $2 AND t.active",
@@ -524,27 +906,29 @@ async fn open(st: &AppState, platform: &str, link: &Link) -> AppResult<CompanyCt
 }
 
 /// A text message: a command, a link code, or a question for the assistant.
-async fn on_text(st: &AppState, platform: &str, chat: &str, text: &str) -> Vec<Out> {
+async fn on_text(st: &AppState, ch: Chan<'_>, chat: &str, text: &str) -> Vec<Out> {
     let text = text.trim();
     let words: Vec<&str> = text.split_whitespace().collect();
     match words.as_slice() {
-        ["/start" | "link" | "Link" | "LINK", code] if is_code(code) => replies(link(st, platform, chat, code).await),
-        ["/stop" | "stop" | "Stop" | "STOP"] => replies(unlink(st, platform, chat).await),
+        ["/start" | "link" | "Link" | "LINK", code] if is_code(code) => replies(link(st, ch, chat, code).await),
+        ["/stop" | "stop" | "Stop" | "STOP"] => replies(unlink(st, ch, chat).await),
         ["/help" | "help" | "Help" | "/start"] => vec![Out::Text(HELP.into())],
-        _ => replies(converse(st, platform, chat, text.to_string()).await),
+        _ => replies(converse(st, ch, chat, text.to_string()).await),
     }
 }
 
-async fn link(st: &AppState, platform: &str, chat: &str, code: &str) -> AppResult<Vec<Out>> {
-    let key = messenger_key(st)?;
-    let hash = chat_hash(key, platform, chat);
+async fn link(st: &AppState, ch: Chan<'_>, chat: &str, code: &str) -> AppResult<Vec<Out>> {
+    let (platform, key) = (ch.platform, messenger_key(st)?);
+    let hash = chat_hash(key, &ch.scope(), chat);
     let mut tx = st.db.begin().await?;
+    // A code only works on the bot it was made for.
     let row: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
         "SELECT id, wrapped_secret FROM messenger_links \
-         WHERE code_hash = $1 AND platform = $2 AND code_expires_at > now() FOR UPDATE",
+         WHERE code_hash = $1 AND platform = $2 AND bot_id IS NOT DISTINCT FROM $3 AND code_expires_at > now() FOR UPDATE",
     )
     .bind(crypto::sha256(code.as_bytes()).as_slice())
     .bind(platform)
+    .bind(ch.bot)
     .fetch_optional(&mut *tx)
     .await?;
     // Only now, with the code from the person's own chat, can the server open the grant; from here on it
@@ -573,15 +957,16 @@ async fn link(st: &AppState, platform: &str, chat: &str, code: &str) -> AppResul
     .await?;
     sqlx::query("UPDATE api_tokens SET active = true WHERE id = $1").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
-    let link = find(st, platform, chat).await?.ok_or_else(AppError::not_found)?;
+    let link = find(st, ch, chat).await?.ok_or_else(AppError::not_found)?;
     let ctx = open(st, platform, &link).await?;
     let company = ctx.profile(&st.db).await?.display_name().to_string();
     ctx.audit(&st.db, "messenger.linked", json!({ "platform": platform })).await;
     Ok(vec![Out::Text(format!("Connected to **{company}** as {} ({}). {HELP}", ctx.auth.name, ctx.role.as_str()))])
 }
 
-async fn unlink(st: &AppState, platform: &str, chat: &str) -> AppResult<Vec<Out>> {
-    let Some(link) = find(st, platform, chat).await? else {
+async fn unlink(st: &AppState, ch: Chan<'_>, chat: &str) -> AppResult<Vec<Out>> {
+    let platform = ch.platform;
+    let Some(link) = find(st, ch, chat).await? else {
         return Ok(vec![Out::Text(not_linked(platform))]);
     };
     if let Ok(ctx) = open(st, platform, &link).await {
@@ -595,8 +980,9 @@ async fn unlink(st: &AppState, platform: &str, chat: &str) -> AppResult<Vec<Out>
     )])
 }
 
-async fn converse(st: &AppState, platform: &str, chat: &str, text: String) -> AppResult<Vec<Out>> {
-    let Some(link) = find(st, platform, chat).await? else {
+async fn converse(st: &AppState, ch: Chan<'_>, chat: &str, text: String) -> AppResult<Vec<Out>> {
+    let platform = ch.platform;
+    let Some(link) = find(st, ch, chat).await? else {
         return Ok(vec![Out::Text(not_linked(platform))]);
     };
     let Ok(ctx) = open(st, platform, &link).await else {
@@ -647,13 +1033,14 @@ async fn talk(st: &AppState, ctx: &CompanyCtx, link: &Link, text: String) -> App
 /// or an exhausted quota costs no download and no speech-to-text.
 async fn on_voice(
     st: &AppState,
-    platform: &str,
+    ch: Chan<'_>,
     chat: &str,
     fetch: impl std::future::Future<Output = AppResult<Vec<u8>>>,
 ) -> Vec<Out> {
+    let platform = ch.platform;
     replies(
         async {
-            let Some(link) = find(st, platform, chat).await? else {
+            let Some(link) = find(st, ch, chat).await? else {
                 return Ok(vec![Out::Text(not_linked(platform))]);
             };
             let Ok(ctx) = open(st, platform, &link).await else {
@@ -681,7 +1068,8 @@ async fn on_voice(
 
 /// A Confirm or Cancel button: `c:<action>` or `x:<action>`. The action must be in this chat's own
 /// conversation, so a button cannot act from another chat.
-async fn on_button(st: &AppState, platform: &str, chat: &str, data: &str) -> Vec<Out> {
+async fn on_button(st: &AppState, ch: Chan<'_>, chat: &str, data: &str) -> Vec<Out> {
+    let platform = ch.platform;
     let (confirm, action) = match data.split_once(':') {
         Some(("c", a)) => (true, a),
         Some(("x", a)) => (false, a),
@@ -690,7 +1078,7 @@ async fn on_button(st: &AppState, platform: &str, chat: &str, data: &str) -> Vec
     let Ok(action) = action.parse::<Uuid>() else { return vec![] };
     replies(
         async {
-            let Some(link) = find(st, platform, chat).await? else {
+            let Some(link) = find(st, ch, chat).await? else {
                 return Ok(vec![Out::Text(not_linked(platform))]);
             };
             let Ok(ctx) = open(st, platform, &link).await else {
@@ -729,17 +1117,26 @@ it again: part of it may already be done.\n\
 
 /// Saves a delivery before it is acknowledged, encrypted under a key derived from `MESSENGER_KEY`.
 /// `Ok(false)`: already stored (the platform delivered it again).
-pub async fn accept(st: &AppState, platform: &str, update: &str, chat: &str, payload: &Value) -> AppResult<bool> {
-    let key = messenger_key(st)?;
+/// `bot`: a company's own bot, `None` for the operator's.
+pub async fn accept(
+    st: &AppState,
+    platform: &str,
+    bot: Option<Uuid>,
+    update: &str,
+    chat: &str,
+    payload: &Value,
+) -> AppResult<bool> {
+    let (ch, key) = (Chan { platform, bot }, messenger_key(st)?);
     let sealed = crypto::encrypt(&work_key(key), &work_aad(platform, update), payload.to_string().as_bytes());
     let r = sqlx::query(
-        "INSERT INTO messenger_updates (platform, update_key, state, chat_hash, payload) \
-         VALUES ($1, $2, 'pending', $3, $4) ON CONFLICT DO NOTHING",
+        "INSERT INTO messenger_updates (platform, update_key, state, chat_hash, payload, bot_id) \
+         VALUES ($1, $2, 'pending', $3, $4, $5) ON CONFLICT DO NOTHING",
     )
     .bind(platform)
     .bind(update)
-    .bind(chat_hash(key, platform, chat).as_slice())
+    .bind(chat_hash(key, &ch.scope(), chat).as_slice())
     .bind(sealed)
+    .bind(ch.bot)
     .execute(&st.db)
     .await?;
     Ok(r.rows_affected() == 1)
@@ -762,25 +1159,29 @@ pub async fn process(st: &AppState, platform: &str, update: &str) {
     }
 }
 
+/// A claimed delivery: attempts, sealed payload, chat hash, bot.
+type Claimed = (i32, Vec<u8>, Vec<u8>, Option<Uuid>);
+
 /// One delivery. Deliveries of a chat run in arrival order, one at a time across instances (a lease
 /// per link). One interrupted mid-turn by a restart is not run again, because its actions may already
 /// be done: the chat is told instead. Returns the chat's next waiting delivery.
 async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<Option<String>> {
     // Only rows stored by `accept` can be claimed: they always have a payload and a chat hash.
-    let claimed: Option<(i32, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+    let claimed: Option<Claimed> = sqlx::query_as(
         "UPDATE messenger_updates u SET state = 'processing', attempts = attempts + 1, \
            lease_until = now() + interval '5 minutes' \
          WHERE platform = $1 AND update_key = $2 \
            AND (state = 'pending' OR (state = 'processing' AND lease_until < now())) \
            AND NOT EXISTS (SELECT 1 FROM messenger_updates o WHERE o.platform = u.platform AND o.chat_hash = u.chat_hash \
                            AND o.state <> 'done' AND o.seen_at < u.seen_at) \
-         RETURNING attempts, payload, chat_hash",
+         RETURNING attempts, payload, chat_hash, bot_id",
     )
     .bind(platform)
     .bind(update)
     .fetch_optional(&st.db)
     .await?;
-    let Some((attempts, sealed, chat_key)) = claimed else { return Ok(None) };
+    let Some((attempts, sealed, chat_key, bot)) = claimed else { return Ok(None) };
+    let ch = Chan { platform, bot };
     let done = async || -> AppResult<Option<String>> {
         sqlx::query(
             "UPDATE messenger_updates SET state = 'done', payload = NULL, lease_until = NULL \
@@ -802,12 +1203,11 @@ async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<O
     let plain = crypto::decrypt(&work_key(messenger_key(st)?), &work_aad(platform, update), &sealed)
         .map_err(|_| AppError::internal("stored delivery does not open (MESSENGER_KEY changed?)"));
     let Some(payload) = plain.ok().and_then(|p| serde_json::from_slice::<Value>(&p).ok()) else { return done().await };
-    let tg = st.cfg.messengers.telegram.clone();
-    let wa = st.cfg.messengers.whatsapp.clone();
+    let (tg, wa) = bot_api(st, ch).await?;
     let chat = match (platform, &tg, &wa) {
         ("telegram", Some(_), _) => telegram_chat(&payload).map(|c| c.to_string()),
         ("whatsapp", _, Some(_)) => payload["from"].as_str().map(str::to_string),
-        _ => None, // the platform is no longer configured
+        _ => None, // the bot is no longer configured
     };
     let Some(chat) = chat else { return done().await };
     if attempts > 1 {
@@ -820,7 +1220,7 @@ async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<O
         return done().await;
     }
     // One turn per link at a time, across instances: a busy link leaves this delivery for the next round.
-    let _lease = match find(st, platform, &chat).await? {
+    let _lease = match find(st, ch, &chat).await? {
         Some(link) => match crate::try_lock(&st.db, &format!("msg-link:{}", link.id)).await? {
             Some(lease) => Some(lease),
             None => {
@@ -838,8 +1238,8 @@ async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<O
         None => None,
     };
     match (platform, tg, wa) {
-        ("telegram", Some(tg), _) => telegram_update(st, &tg, &payload).await,
-        (_, _, Some(wa)) => whatsapp_message(st, &wa, &payload).await,
+        ("telegram", Some(tg), _) => telegram_update(st, &tg, ch, &payload).await,
+        (_, _, Some(wa)) => whatsapp_message(st, &wa, ch, &payload).await,
         _ => {}
     }
     done().await
@@ -1028,10 +1428,34 @@ fn telegram_chat(u: &Value) -> Option<i64> {
     m["chat"]["id"].as_i64()
 }
 
-/// `POST /api/messengers/telegram`: checked against the webhook secret and stored before it is
-/// acknowledged, then answered in the background (an agent turn can take longer than Telegram waits).
+/// `POST /api/messengers/telegram`: the operator's bot.
 async fn telegram_hook(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> StatusCode {
-    let Some(tg) = &st.cfg.messengers.telegram else { return StatusCode::NOT_FOUND };
+    let tg = st.cfg.messengers.telegram.clone();
+    telegram_in(&st, Chan { platform: "telegram", bot: None }, tg, &headers, body).await
+}
+
+/// `POST /api/messengers/telegram/{bot}`: a company's own bot.
+async fn company_telegram_hook(
+    State(st): State<AppState>,
+    Path(bot): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let ch = Chan { platform: "telegram", bot: Some(bot) };
+    let tg = bot_api(&st, ch).await.ok().and_then(|(tg, _)| tg);
+    telegram_in(&st, ch, tg, &headers, body).await
+}
+
+/// A Telegram delivery: checked against the bot's webhook secret and stored before it is acknowledged,
+/// then answered in the background (an agent turn can take longer than Telegram waits).
+async fn telegram_in(
+    st: &AppState,
+    ch: Chan<'_>,
+    tg: Option<Telegram>,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let Some(tg) = tg else { return StatusCode::NOT_FOUND };
     let given = headers.get("x-telegram-bot-api-secret-token").map(|v| v.as_bytes()).unwrap_or_default();
     if !crypto::ct_eq(given, tg.secret.as_bytes()) {
         return StatusCode::UNAUTHORIZED;
@@ -1040,8 +1464,8 @@ async fn telegram_hook(State(st): State<AppState>, headers: HeaderMap, body: Byt
     let (Some(update_id), Some(chat)) = (update["update_id"].as_i64(), telegram_chat(&update)) else {
         return StatusCode::OK; // nothing to answer
     };
-    let key = update_id.to_string();
-    let stored = accept(&st, "telegram", &key, &chat.to_string(), &update).await;
+    let key = ch.update_key(&update_id.to_string());
+    let stored = accept(st, "telegram", ch.bot, &key, &chat.to_string(), &update).await;
     if matches!(stored, Ok(true)) {
         let st = st.clone();
         tokio::spawn(async move { process(&st, "telegram", &key).await });
@@ -1049,19 +1473,19 @@ async fn telegram_hook(State(st): State<AppState>, headers: HeaderMap, body: Byt
     ack(&stored)
 }
 
-async fn telegram_update(st: &AppState, tg: &Telegram, u: &Value) {
+async fn telegram_update(st: &AppState, tg: &Telegram, ch: Chan<'_>, u: &Value) {
     let Some(chat) = telegram_chat(u) else { return };
     let out = if let Some(cb) = u.get("callback_query") {
         if let Err(e) = tg_call(st, tg, "answerCallbackQuery", json!({ "callback_query_id": cb["id"] })).await {
             tracing::warn!("{}", error_text(&e));
         }
-        on_button(st, "telegram", &chat.to_string(), cb["data"].as_str().unwrap_or_default()).await
+        on_button(st, ch, &chat.to_string(), cb["data"].as_str().unwrap_or_default()).await
     } else {
         let m = &u["message"];
         if let Some(text) = m["text"].as_str() {
-            on_text(st, "telegram", &chat.to_string(), text).await
+            on_text(st, ch, &chat.to_string(), text).await
         } else if let Some(file) = m["voice"]["file_id"].as_str() {
-            on_voice(st, "telegram", &chat.to_string(), tg_download(st, tg, file)).await
+            on_voice(st, ch, &chat.to_string(), tg_download(st, tg, file)).await
         } else {
             return;
         }
@@ -1083,12 +1507,18 @@ async fn tg_reply(st: &AppState, tg: &Telegram, chat: i64, out: Vec<Out>) {
     }
 }
 
-/// Registers the webhook at start-up when Telegram is configured. Logs the outcome, never the token.
+/// Points a bot's webhook at `url` with its secret.
+async fn set_webhook(st: &AppState, tg: &Telegram, url: &str) -> AppResult<Value> {
+    let body = json!({ "url": url, "secret_token": tg.secret, "allowed_updates": ["message", "callback_query"] });
+    tg_call(st, tg, "setWebhook", body).await
+}
+
+/// Registers the operator bot's webhook at start-up when Telegram is configured. Logs the outcome, never
+/// the token. Companies' own bots register when saved or tested in Settings.
 pub async fn register_webhook(st: AppState) {
     let Some(tg) = st.cfg.messengers.telegram.clone() else { return };
     let url = format!("{}/api/messengers/telegram", st.cfg.public_url);
-    let body = json!({ "url": url, "secret_token": tg.secret, "allowed_updates": ["message", "callback_query"] });
-    match tg_call(&st, &tg, "setWebhook", body).await {
+    match set_webhook(&st, &tg, &url).await {
         Ok(_) => tracing::info!("telegram webhook set to {url}"),
         Err(AppError::Internal(m)) => tracing::warn!("telegram webhook not set: {m}"),
         Err(e) => tracing::warn!("telegram webhook not set: {}", error_text(&e)),
@@ -1180,7 +1610,21 @@ struct VerifyQuery {
 
 /// `GET /api/messengers/whatsapp`: Meta's subscription check.
 async fn whatsapp_verify(State(st): State<AppState>, Query(q): Query<VerifyQuery>) -> Response {
-    let Some(wa) = &st.cfg.messengers.whatsapp else { return StatusCode::NOT_FOUND.into_response() };
+    verify_subscription(st.cfg.messengers.whatsapp.clone(), q)
+}
+
+/// `GET /api/messengers/whatsapp/{bot}`: the same for a company's own number.
+async fn company_whatsapp_verify(
+    State(st): State<AppState>,
+    Path(bot): Path<Uuid>,
+    Query(q): Query<VerifyQuery>,
+) -> Response {
+    let wa = bot_api(&st, Chan { platform: "whatsapp", bot: Some(bot) }).await.ok().and_then(|(_, wa)| wa);
+    verify_subscription(wa, q)
+}
+
+fn verify_subscription(wa: Option<WhatsApp>, q: VerifyQuery) -> Response {
+    let Some(wa) = wa else { return StatusCode::NOT_FOUND.into_response() };
     match (q.mode.as_deref(), q.token, q.challenge) {
         (Some("subscribe"), Some(token), Some(challenge))
             if crypto::ct_eq(token.as_bytes(), wa.verify_token.as_bytes())
@@ -1193,10 +1637,34 @@ async fn whatsapp_verify(State(st): State<AppState>, Query(q): Query<VerifyQuery
     }
 }
 
-/// `POST /api/messengers/whatsapp`: the body must carry Meta's HMAC-SHA256 signature with the app
-/// secret; messages are then answered in the background.
+/// `POST /api/messengers/whatsapp`: the operator's number.
 async fn whatsapp_hook(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> StatusCode {
-    let Some(wa) = st.cfg.messengers.whatsapp.clone() else { return StatusCode::NOT_FOUND };
+    let wa = st.cfg.messengers.whatsapp.clone();
+    whatsapp_in(&st, Chan { platform: "whatsapp", bot: None }, wa, &headers, body).await
+}
+
+/// `POST /api/messengers/whatsapp/{bot}`: a company's own number.
+async fn company_whatsapp_hook(
+    State(st): State<AppState>,
+    Path(bot): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let ch = Chan { platform: "whatsapp", bot: Some(bot) };
+    let wa = bot_api(&st, ch).await.ok().and_then(|(_, wa)| wa);
+    whatsapp_in(&st, ch, wa, &headers, body).await
+}
+
+/// A WhatsApp delivery: the body must carry Meta's HMAC-SHA256 signature with the app secret; messages
+/// are then answered in the background.
+async fn whatsapp_in(
+    st: &AppState,
+    ch: Chan<'_>,
+    wa: Option<WhatsApp>,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let Some(wa) = wa else { return StatusCode::NOT_FOUND };
     let signature = headers
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok())
@@ -1220,27 +1688,28 @@ async fn whatsapp_hook(State(st): State<AppState>, headers: HeaderMap, body: Byt
         .collect();
     for m in messages {
         let (Some(id), Some(from)) = (m["id"].as_str(), m["from"].as_str()) else { continue };
-        let stored = accept(&st, "whatsapp", id, from, &m).await;
+        let id = ch.update_key(id);
+        let stored = accept(st, "whatsapp", ch.bot, &id, from, &m).await;
         if stored.is_err() {
             return ack(&stored); // Meta redelivers the whole batch; stored ones are skipped then
         }
         if matches!(stored, Ok(true)) {
-            let (st, id) = (st.clone(), id.to_string());
+            let st = st.clone();
             tokio::spawn(async move { process(&st, "whatsapp", &id).await });
         }
     }
     StatusCode::OK
 }
 
-async fn whatsapp_message(st: &AppState, wa: &WhatsApp, m: &Value) {
+async fn whatsapp_message(st: &AppState, wa: &WhatsApp, ch: Chan<'_>, m: &Value) {
     let Some(from) = m["from"].as_str() else { return };
     let out = match m["type"].as_str() {
-        Some("text") => on_text(st, "whatsapp", from, m["text"]["body"].as_str().unwrap_or_default()).await,
+        Some("text") => on_text(st, ch, from, m["text"]["body"].as_str().unwrap_or_default()).await,
         Some("interactive") => {
-            on_button(st, "whatsapp", from, m["interactive"]["button_reply"]["id"].as_str().unwrap_or_default()).await
+            on_button(st, ch, from, m["interactive"]["button_reply"]["id"].as_str().unwrap_or_default()).await
         }
         Some("audio") => {
-            on_voice(st, "whatsapp", from, wa_download(st, wa, m["audio"]["id"].as_str().unwrap_or_default())).await
+            on_voice(st, ch, from, wa_download(st, wa, m["audio"]["id"].as_str().unwrap_or_default())).await
         }
         _ => return,
     };

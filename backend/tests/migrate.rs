@@ -281,6 +281,43 @@ async fn moving_from_other_apps() {
     let (status, _) =
         acct.call("POST", &format!("{base}/migrate"), Some(json!({ "source": "xero", "cutover": "2026-06-30" }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // ---- The company's own OAuth app, set in the panel, replaces the operator's ---------------------------
+    let apps = format!("{base}/migrate/apps");
+    let own = json!({ "client_id": "own-xero-client", "client_secret": "own-xero-secret" });
+    assert_eq!(acct.call("GET", &apps, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(acct.call("PUT", &format!("{apps}/xero"), Some(own.clone())).await.0, StatusCode::FORBIDDEN);
+    let listed = ceo.ok("GET", &apps, None).await;
+    assert_eq!(
+        (listed["apps"]["xero"]["own"].as_bool(), listed["apps"]["xero"]["instance"].as_bool()),
+        (Some(false), Some(true))
+    );
+    assert!(listed["redirect_uri"].as_str().unwrap().ends_with("/migrate/callback"));
+    let saved = ceo.ok("PUT", &format!("{apps}/xero"), Some(own)).await;
+    assert_eq!(saved["apps"]["xero"]["client_id"], "own-xero-client");
+    assert!(!saved.to_string().contains("own-xero-secret"), "the secret is never returned");
+    let (status, err) = ceo.call("PUT", &format!("{apps}/xero"), Some(json!({ "client_id": "another" }))).await;
+    assert_eq!((status, err["fields"]["client_secret"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    ceo.ok("PUT", &format!("{apps}/xero"), Some(json!({ "client_id": "own-xero-client" }))).await; // secret kept
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_eq!(ceo.ok("GET", &apps, None).await["apps"]["xero"]["own"], true, "re-sealed by key rotation");
+    let authorize = async |b: &mut Browser| {
+        let started =
+            b.ok("POST", &format!("{base}/migrate"), Some(json!({ "source": "xero", "cutover": "2026-06-30" }))).await;
+        started["authorize_url"].as_str().unwrap().to_string()
+    };
+    assert!(authorize(&mut ceo).await.contains("client_id=own-xero-client"));
+    assert_eq!(ceo.call("DELETE", &format!("{apps}/xero"), None).await.0, StatusCode::NO_CONTENT);
+    assert!(authorize(&mut ceo).await.contains("client_id=client&"), "the operator's app again");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action IN ('migration.app_saved', 'migration.app_removed') \
+         AND details::text NOT LIKE '%secret%'",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 3);
     // A forged state is refused.
     let started =
         ceo.ok("POST", &format!("{base}/migrate"), Some(json!({ "source": "xero", "cutover": "2026-06-30" }))).await;

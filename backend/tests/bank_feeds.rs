@@ -365,3 +365,89 @@ async fn bank_feeds_through_the_bridge() {
     let (status, err) = again.call("GET", &format!("{feeds}/providers"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("residency_blocked")));
 }
+
+#[tokio::test]
+async fn a_company_bridge_set_in_the_panel() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = fake_bridge().await;
+    // No operator bridge. The fake listens on loopback: allowed only with the development switch, as for
+    // every URL an admin enters (a second instance below runs without it).
+    let mut cfg = test_config(url.clone());
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let ceo_email = format!("bridge-{run}@falcon.ae");
+    ceo.register("Aisha", &ceo_email, "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let feeds = format!("{base}/bank-feeds");
+    let bridge = format!("{feeds}/bridge");
+    let mut acct = member(&app, &mut ceo, &base, "accountant", &run).await;
+    assert_eq!(ceo.ok("GET", &feeds, None).await["configured"], false);
+    assert_eq!(acct.call("GET", &bridge, None).await.0, StatusCode::FORBIDDEN);
+    let own = json!({ "url": bridge_url, "token": TOKEN });
+    assert_eq!(acct.call("PUT", &bridge, Some(own.clone())).await.0, StatusCode::FORBIDDEN);
+
+    // Saved write-only; Test connection lists the providers with the company's token.
+    let (status, err) = ceo.call("PUT", &bridge, Some(json!({ "url": bridge_url }))).await;
+    assert_eq!((status, err["fields"]["token"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    ceo.ok("PUT", &bridge, Some(json!({ "url": bridge_url, "token": "wrong" }))).await;
+    let (status, _) = ceo.call("POST", &format!("{bridge}/test"), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "the bridge refused the token");
+    let saved = ceo.ok("PUT", &bridge, Some(own)).await;
+    assert_eq!((saved["own"].as_bool(), saved["has_token"].as_bool()), (Some(true), Some(true)));
+    assert!(!ceo.ok("GET", &bridge, None).await.to_string().contains(TOKEN), "the token is never returned");
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_eq!(ceo.ok("POST", &format!("{bridge}/test"), None).await["providers"], 2, "re-sealed by key rotation");
+    ceo.ok("PUT", &bridge, Some(json!({ "url": bridge_url }))).await; // the token is kept for the same URL
+    assert_eq!(ceo.ok("GET", &feeds, None).await["configured"], true);
+    let connect = json!({ "provider": "demo", "credentials": { "client_id": "C-1", "client_secret": SECRET } });
+    let c = ceo.ok("POST", &feeds, Some(connect)).await;
+    assert!(fake.lock().unwrap().calls.iter().any(|c| c.0 == "connect"), "through the company's bridge");
+
+    // A connection belongs to its bridge: no change of bridge while one exists.
+    let elsewhere = json!({ "url": "https://bridge.example.ae", "token": "t" });
+    let (status, err) = ceo.call("PUT", &bridge, Some(elsewhere)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bank_feeds_connected")));
+    let (status, err) = ceo.call("DELETE", &bridge, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bank_feeds_connected")));
+    ceo.ok("DELETE", &format!("{feeds}/{}", c["id"].as_str().unwrap()), None).await;
+    assert_eq!(ceo.call("DELETE", &bridge, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(ceo.ok("GET", &feeds, None).await["configured"], false);
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT details::text FROM audit_log WHERE company_id = $1::uuid AND action IN ('bankfeed.bridge_saved', 'bankfeed.bridge_removed')",
+    )
+    .bind(&cid)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited.len(), 4, "three saves and the removal");
+    assert!(audited.iter().all(|d| !d.contains(TOKEN)));
+
+    // Without the development switch only public https addresses are accepted.
+    let strict = fiscenvo::app(AppState::new(db.clone(), test_config(url)));
+    let mut again = Browser::new(&strict);
+    assert_eq!(again.login_mfa(&ceo_email, "correct horse battery staple").await.0, StatusCode::OK);
+    for url in [bridge_url.as_str(), "http://bridge.example.ae", "https://10.0.0.7"] {
+        let (status, err) = again.call("PUT", &bridge, Some(json!({ "url": url, "token": TOKEN }))).await;
+        assert_eq!(
+            (status, err["fields"]["url"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("public_https")),
+            "{url}"
+        );
+    }
+}

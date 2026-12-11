@@ -46,6 +46,7 @@ const ZOHO_DCS: [(&str, &str, &str); 8] = [
     ("uk", "https://accounts.zoho.uk", "https://www.zohoapis.uk"),
 ];
 const CLEARING: &str = "3999";
+const APPS_AAD: &str = "companies-migrate";
 
 pub const ROTATED: &[Rotated] = &[
     Rotated {
@@ -53,6 +54,12 @@ pub const ROTATED: &[Rotated] = &[
         aad: "data_migrations",
         select: "SELECT id, data FROM data_migrations WHERE company_id = $1",
         update: "UPDATE data_migrations SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "companies.migrate_enc",
+        aad: APPS_AAD,
+        select: "SELECT id, migrate_enc AS data FROM companies WHERE id = $1 AND migrate_enc IS NOT NULL",
+        update: "UPDATE companies SET migrate_enc = $2 WHERE id = $1",
     },
     Rotated {
         column: "archived_documents.data",
@@ -66,7 +73,8 @@ pub const ROTATED: &[Rotated] = &[
 // Configuration
 // ---------------------------------------------------------------------------
 
-/// The operator's OAuth apps (env). A source without its app is offered as "not configured".
+/// The operator's OAuth apps (env), the default for companies that set none of their own in Settings
+/// (`companies.migrate_enc`). A source without either is offered as "not configured".
 #[derive(Clone, Default)]
 pub struct MigrateConfig {
     pub zoho: Option<OAuthApp>,
@@ -76,7 +84,7 @@ pub struct MigrateConfig {
     pub test_base: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthApp {
     pub client_id: String,
     pub client_secret: String,
@@ -125,6 +133,20 @@ impl MigrateConfig {
             None => real.to_string(),
         }
     }
+}
+
+/// A company's own OAuth apps, by source.
+type Apps = BTreeMap<String, OAuthApp>;
+
+async fn own_apps(st: &AppState, ctx: &CompanyCtx) -> AppResult<Apps> {
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT migrate_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    Ok(enc.map(|d| open_doc(&ctx.dek, APPS_AAD, ctx.id, &d)).transpose()?.unwrap_or_default())
+}
+
+/// The app a company signs in with: its own, else the operator's.
+async fn app_for(st: &AppState, ctx: &CompanyCtx, source: &str) -> AppResult<Option<OAuthApp>> {
+    Ok(own_apps(st, ctx).await?.remove(source).or_else(|| st.cfg.migrate.app(source).cloned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -306,6 +328,8 @@ pub fn routes() -> Router<AppState> {
     let base = "/api/companies/{cid}/migrate";
     Router::new()
         .route(base, get(overview).post(start))
+        .route(&format!("{base}/apps"), get(apps))
+        .route(&format!("{base}/apps/{{source}}"), axum::routing::put(put_app).delete(remove_app))
         .route(&format!("{base}/{{id}}"), get(status).delete(cancel))
         .route(&format!("{base}/{{id}}/callback"), post(callback))
         .route(&format!("{base}/{{id}}/tally"), post(tally_upload))
@@ -326,9 +350,10 @@ async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         .bind(ctx.id)
         .fetch_one(&st.db)
         .await?;
-    let m = &st.cfg.migrate;
+    let (own, m) = (own_apps(&st, &ctx).await?, &st.cfg.migrate);
+    let has = |s: &str| own.contains_key(s) || m.app(s).is_some();
     Ok(Json(json!({
-        "sources": { "zoho": m.zoho.is_some(), "qbo": m.qbo.is_some(), "xero": m.xero.is_some(), "tally": true },
+        "sources": { "zoho": has("zoho"), "qbo": has("qbo"), "xero": has("xero"), "tally": true },
         "zoho_dcs": ZOHO_DCS.iter().map(|d| d.0).collect::<Vec<_>>(),
         "redirect_uri": redirect_uri(&st),
         "current": current.map(|(id, source, status)| json!({ "id": id, "source": source, "status": status })),
@@ -356,9 +381,10 @@ async fn start(
 ) -> AppResult<(StatusCode, Json<Value>)> {
     guard(&ctx)?;
     let mut e = v::Errors::default();
+    let app = app_for(&st, &ctx, &req.source).await?;
     if !SOURCES.contains(&req.source.as_str()) {
         e.add("source", "invalid");
-    } else if req.source != "tally" && st.cfg.migrate.app(&req.source).is_none() {
+    } else if req.source != "tally" && app.is_none() {
         e.add("source", "not_configured");
     }
     match v::parse_date(&req.cutover) {
@@ -395,13 +421,12 @@ async fn start(
     .execute(&st.db)
     .await?;
     ctx.audit(&st.db, "migration.started", json!({ "source": req.source, "cutover": req.cutover })).await;
-    let authorize_url = oauth.then(|| authorize_url(&st, &req.source, &dc, &state));
+    let authorize_url = app.filter(|_| oauth).map(|app| authorize_url(&st, &app, &req.source, &dc, &state));
     Ok((StatusCode::CREATED, Json(json!({ "id": id, "authorize_url": authorize_url }))))
 }
 
-fn authorize_url(st: &AppState, source: &str, dc: &str, state: &str) -> String {
+fn authorize_url(st: &AppState, app: &OAuthApp, source: &str, dc: &str, state: &str) -> String {
     let m = &st.cfg.migrate;
-    let app = m.app(source).expect("checked by the caller");
     let enc = |s: &str| url_encode(s);
     let redirect = enc(&redirect_uri(st));
     match source {
@@ -483,7 +508,8 @@ async fn callback(
         save_move(&st, &ctx, &m).await?;
         return Err(AppError::conflict("access_denied", "Access was not granted in the other app"));
     }
-    if let Err(e) = exchange(&st, &mut m, &req).await {
+    let app = app_for(&st, &ctx, &m.source).await?;
+    if let Err(e) = exchange(&st, app.as_ref(), &mut m, &req).await {
         fail(&st, &ctx, &mut m, reason(&e)).await;
         save_move(&st, &ctx, &m).await?;
         return Err(e);
@@ -514,6 +540,91 @@ async fn callback(
         }
     });
     Ok(Json(json!({ "id": id, "status": "fetching" })))
+}
+
+// ---------------------------------------------------------------------------
+// Settings → Services → the company's own OAuth apps (owners and admins, in the app)
+// ---------------------------------------------------------------------------
+
+/// Never a client secret.
+fn apps_json(st: &AppState, own: &Apps) -> Value {
+    let app = |s: &str| {
+        let mine = own.get(s);
+        json!({ "own": mine.is_some(), "client_id": mine.map(|a| &a.client_id), "has_secret": mine.is_some(),
+                "instance": st.cfg.migrate.app(s).is_some() })
+    };
+    json!({ "redirect_uri": redirect_uri(st), "apps": { "zoho": app("zoho"), "qbo": app("qbo"), "xero": app("xero") } })
+}
+
+async fn apps(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    guard(&ctx)?;
+    Ok(Json(apps_json(&st, &own_apps(&st, &ctx).await?)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AppIn {
+    client_id: String,
+    /// Write-only. Empty keeps the stored one for the same client ID.
+    client_secret: Option<String>,
+}
+
+async fn put_app(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, source)): Path<(Uuid, String)>,
+    Input(req): Input<AppIn>,
+) -> AppResult<Json<Value>> {
+    guard(&ctx)?;
+    if !["zoho", "qbo", "xero"].contains(&source.as_str()) {
+        return Err(AppError::not_found());
+    }
+    let mut own = own_apps(&st, &ctx).await?;
+    let client_id = req.client_id.trim().to_string();
+    let secret = req.client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let secret =
+        secret.or_else(|| own.get(&source).filter(|a| a.client_id == client_id).map(|a| a.client_secret.clone()));
+    let printable = |s: &str| s.bytes().all(|b| b.is_ascii_graphic());
+    let mut e = v::Errors::default();
+    if client_id.is_empty() || client_id.len() > 200 || !printable(&client_id) {
+        e.add("client_id", if client_id.is_empty() { "required" } else { "invalid" });
+    }
+    match &secret {
+        None => e.add("client_secret", "required"),
+        Some(s) if s.len() > 500 || !printable(s) => e.add("client_secret", "invalid"),
+        _ => {}
+    }
+    e.finish()?;
+    own.insert(source.clone(), OAuthApp { client_id, client_secret: secret.unwrap_or_default() });
+    save_apps(&st, &ctx, &own).await?;
+    ctx.audit(&st.db, "migration.app_saved", json!({ "source": source })).await;
+    Ok(Json(apps_json(&st, &own)))
+}
+
+async fn remove_app(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, source)): Path<(Uuid, String)>,
+) -> AppResult<StatusCode> {
+    guard(&ctx)?;
+    let mut own = own_apps(&st, &ctx).await?;
+    if own.remove(&source).is_none() {
+        return Err(AppError::not_found());
+    }
+    save_apps(&st, &ctx, &own).await?;
+    ctx.audit(&st.db, "migration.app_removed", json!({ "source": source })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn save_apps(st: &AppState, ctx: &CompanyCtx, own: &Apps) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE companies SET migrate_enc = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind((!own.is_empty()).then(|| seal_doc(&ctx.dek, APPS_AAD, ctx.id, own)))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// What the wizard shows when a move fails; internal errors stay in the server log.
@@ -666,10 +777,9 @@ async fn import(
 // OAuth
 // ---------------------------------------------------------------------------
 
-async fn exchange(st: &AppState, m: &mut Move, req: &CallbackIn) -> AppResult<()> {
+async fn exchange(st: &AppState, app: Option<&OAuthApp>, m: &mut Move, req: &CallbackIn) -> AppResult<()> {
     let cfg = &st.cfg.migrate;
-    let app =
-        cfg.app(&m.source).ok_or_else(|| AppError::conflict("not_configured", "This source is not configured"))?;
+    let app = app.ok_or_else(|| AppError::conflict("not_configured", "This source is not configured"))?;
     let redirect = redirect_uri(st);
     let form = [
         ("grant_type", "authorization_code"),

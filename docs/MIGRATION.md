@@ -86,8 +86,21 @@ document's balance. Tally works from the vouchers in the export.
 
 ## Server setup (operator)
 
-Each provider needs one OAuth app registered by the operator of this server. A source without its app
-shows as "Not set up on this server". Tally needs nothing.
+Each provider needs an OAuth app: the company's own, or the operator's for every company. A source
+without either shows as "Not set up". Tally needs nothing.
+
+**The company's own app (panel).** An owner or admin registers the app with the provider (steps below,
+same redirect URI) and enters its client ID and secret in **Settings → Services → Apps for moving**,
+which also shows the redirect URI to copy. The company's app replaces the operator's for that provider;
+removing it brings the operator's back. The apps are sealed with the company key
+(`companies.migrate_enc`, re-sealed by key rotation), the secret is write-only (kept, when not entered
+again, only for the same client ID), API tokens cannot reach them, and changes are audited as
+`migration.app_saved` / `migration.app_removed` (the provider only). There is no connection test: these
+providers have no call an app can make without a user signing in, so the move checks the app when it
+starts (the provider's sign-in page refuses an unknown client ID; the code exchange, a wrong secret).
+The OAuth callback runs in the member's session, which opens the company's app with the company key.
+
+**The operator's apps (environment)**, the default for companies without their own:
 
 The redirect URI for all three is:
 

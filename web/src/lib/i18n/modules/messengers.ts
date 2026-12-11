@@ -8,7 +8,7 @@ export const en = {
 		'Chat with the assistant from Telegram or WhatsApp, by text or voice note. Actions that issue, send or delete still wait for your Confirm.',
 	'msg.consent':
 		'I am an owner or administrator of this company and accept that: messages to the bot pass through Telegram or Meta (WhatsApp) servers, which are not end-to-end encrypted for bots; once a chat is linked with its one-time code, and for as long as it stays linked, this Fiscenvo server can open this company’s data to answer it, without anyone signed in (a code that is never used gives the server nothing); links can be revoked at any time, and switching this off disconnects every chat and rotates the company key.',
-	'msg.no_bot': 'No Telegram or WhatsApp bot is configured on this server now, so new chats cannot be linked. Linked chats no longer get answers; you can still disconnect them or switch this off.',
+	'msg.no_bot': 'No Telegram or WhatsApp bot is set up now (Settings → Services, or by the server operator), so new chats cannot be linked. Linked chats no longer get answers; you can still disconnect them or switch this off.',
 	'msg.turn_on': 'Switch on for this company',
 	'msg.turn_off': 'Switch off for this company',
 	'msg.admin_only': 'Only an owner or admin can switch the assistant in messengers on or off.',
@@ -47,7 +47,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'msg.off_intro': 'تحدّث مع المساعد من تيليجرام أو واتساب، بالنص أو برسالة صوتية. الإجراءات التي تُصدر أو ترسل أو تحذف تنتظر تأكيدك دائمًا.',
 	'msg.consent':
 		'أنا مالك هذه الشركة أو مسؤولها وأقبل ما يلي: تمر الرسائل إلى البوت عبر خوادم تيليجرام أو Meta (واتساب)، وهي غير مشفّرة من طرف إلى طرف بالنسبة للبوتات؛ وبمجرد ربط محادثة برمزها لمرة واحدة، وما دامت مرتبطة، يستطيع خادم Fiscenvo هذا فتح بيانات الشركة للرد عليها دون أن يكون أحد مسجّلًا للدخول (أما الرمز الذي لا يُستخدم فلا يمنح الخادم شيئًا)؛ ويمكن إلغاء الربط في أي وقت، وإيقاف هذه الميزة يفصل كل المحادثات ويدوّر مفتاح الشركة.',
-	'msg.no_bot': 'لا يوجد حاليًا بوت تيليجرام أو واتساب مُعدّ على هذا الخادم، لذا لا يمكن ربط محادثات جديدة. لم تعد المحادثات المرتبطة تتلقى ردودًا، ويمكنك مع ذلك فصلها أو إيقاف هذه الميزة.',
+	'msg.no_bot': 'لا يوجد حاليًا بوت تيليجرام أو واتساب مُعدّ (من الإعدادات ← الخدمات أو من مشغّل الخادم)، لذا لا يمكن ربط محادثات جديدة. لم تعد المحادثات المرتبطة تتلقى ردودًا، ويمكنك مع ذلك فصلها أو إيقاف هذه الميزة.',
 	'msg.turn_on': 'تفعيل لهذه الشركة',
 	'msg.turn_off': 'إيقاف لهذه الشركة',
 	'msg.admin_only': 'يستطيع المالك أو المسؤول فقط تفعيل المساعد في تطبيقات المراسلة أو إيقافه.',

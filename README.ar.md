@@ -238,6 +238,10 @@
 
 **التكاملات**
 
+- **حسابات الخدمات في لوحة التحكم**: يربط المالكون والمسؤولون حساب Twilio الخاص بالشركة (أرقام المتصل
+  وساعات الاتصال وأطول مكالمة) وبوت تيليجرام ورقم واتساب وتطبيقات OAuth للانتقال والجسر البنكي من
+  الإعدادات ← الخدمات، مع اختبار للاتصال حيث يتيحه المزوّد. الأسرار للكتابة فقط، وتبقى إعدادات الخادم
+  هي الافتراضية للشركات التي لم تضبط شيئًا ([ما يبقى على الخادم](docs/OPERATIONS.md#set-in-the-panel-vs-set-on-the-server)).
 - **الانتقال من Zoho Books وQuickBooks Online وXero** (تسجيل الدخول عبر OAuth) **أو من Tally** (ملف XML) في تاريخ
   انتقال محدد: الأرصدة الافتتاحية والعملاء والأصناف والمستندات المفتوحة بأرقامها الأصلية وأرشيف للمستندات المسددة
   ([التفاصيل](docs/MIGRATION.md)).
@@ -384,6 +388,11 @@ docker compose up -d --build
 
 ## التهيئة
 
+يضبط المالكون والمسؤولون لكل شركة حساب Twilio الخاص بها وقواعد الاتصال وبوتات تيليجرام وواتساب
+وتطبيقات OAuth للانتقال والجسر البنكي من **الإعدادات ← الخدمات**؛ والمتغيرات أدناه الموسومة بـ *افتراضي*
+هي البديل العام للشركات التي لم تضبط شيئًا. أما المفاتيح والنقل وسياسة إقامة البيانات والثقة فتبقى على
+الخادم ([السبب](docs/OPERATIONS.md#set-in-the-panel-vs-set-on-the-server)).
+
 | المتغير | القيمة الافتراضية | الوصف |
 | -------- | ------- | ----------- |
 | `DATABASE_URL` | – (إلزامي) | سلسلة الاتصال بقاعدة بيانات PostgreSQL. تُنفَّذ عمليات الترحيل (migrations) عند بدء التشغيل. |
@@ -403,15 +412,15 @@ docker compose up -d --build
 | `MAIL_FROM` | `Fiscenvo <no-reply@localhost>` | عنوان المرسل. |
 | `AI_ANTHROPIC_URL` / `AI_OPENAI_URL` / `AI_XAI_URL` / `AI_GOOGLE_URL` / `AI_QWEN_URL` / `AI_DEEPSEEK_URL` | واجهات API الرسمية | لا تغيّرها إلا عند استخدام بوابة API، أو لتحديد منطقة مفتاح Qwen (`https://<region>.maas.qwencloudapi.com/compatible-mode`)؛ تُضبط مفاتيح API لكل شركة داخل التطبيق. |
 | `STRIPE_API_URL` | `https://api.stripe.com` | لا تغيّره إلا لأغراض الاختبار؛ يُضبط مفتاح Stripe لكل شركة داخل التطبيق. |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_USERNAME` / `TELEGRAM_WEBHOOK_SECRET` | – (متوقف) | بوت تيليجرام للمساعد ([الإعداد](docs/MESSENGERS.md#telegram)). |
-| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` / `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_NUMBER` | – (متوقف) | رقم WhatsApp Cloud API للمساعد ([الإعداد](docs/MESSENGERS.md#whatsapp-meta-whatsapp-cloud-api)). |
-| `MESSENGER_KEY` | – | ‏32 بايت بصيغة hex (`openssl rand -hex 32`)، مطلوب مع تيليجرام أو واتساب: يشفّر أسرار المحادثات المرتبطة. احفظه في مخزن أسرار. |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_USERNAME` / `TELEGRAM_WEBHOOK_SECRET` | – (متوقف) | افتراضي: بوت تيليجرام للمساعد ([الإعداد](docs/MESSENGERS.md#telegram))؛ ويمكن للشركات إضافة بوتها الخاص. |
+| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` / `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_NUMBER` | – (متوقف) | افتراضي: رقم WhatsApp Cloud API للمساعد ([الإعداد](docs/MESSENGERS.md#whatsapp-meta-whatsapp-cloud-api))؛ ويمكن للشركات إضافة رقمها الخاص. |
+| `MESSENGER_KEY` | – | ‏32 بايت بصيغة hex (`openssl rand -hex 32`)، مطلوب مع تيليجرام أو واتساب، سواء بوت الخادم أو بوت الشركة الخاص: يشفّر أسرار المحادثات المرتبطة وبيانات اعتماد بوتات الشركات. احفظه في مخزن أسرار. |
 | `WEBHOOK_KEY` / `ALLOW_PRIVATE_WEBHOOKS` | – (متوقف) / `false` | 32 بايت بصيغة hex لتشفير أسرار توقيع الـ webhooks؛ والسماح بـ http والعناوين الخاصة لـ n8n محلي ([التفاصيل](docs/WEBHOOKS.md)). |
-| `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET`، `QBO_CLIENT_ID` / `QBO_CLIENT_SECRET`، `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET` | – (متوقف) | تطبيقات OAuth للانتقال من تلك الأنظمة؛ عنوان إعادة التوجيه `${PUBLIC_URL}/migrate/callback` ([التفاصيل](docs/MIGRATION.md)). |
+| `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET`، `QBO_CLIENT_ID` / `QBO_CLIENT_SECRET`، `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET` | – (متوقف) | تطبيقات OAuth الافتراضية للانتقال من تلك الأنظمة؛ عنوان إعادة التوجيه `${PUBLIC_URL}/migrate/callback` ([التفاصيل](docs/MIGRATION.md))؛ ويمكن للشركات تسجيل تطبيقاتها الخاصة. |
 | `AGENT_KEY` | – (متوقف) | 32 بايت بصيغة hex للمساعد المستقل في حملات الذكاء الاصطناعي ([المفاضلة](docs/OUTREACH.md)). |
 | `PLUGINS` / `PLUGIN_TRUSTED_KEYS` / `PLUGIN_REVOKED` / `PLUGIN_KEY` | `any` / – / – / – (بلا عمل في الخلفية) | الإضافات المسموح بتثبيتها (`off` أو `verified` أو `any`)، ومفاتيح ناشرين موثوقة إضافية، والمفاتيح أو الحزم الملغاة، و32 بايت بصيغة hex لعمل الإضافات في الخلفية ([التفاصيل](docs/PLUGINS.md#configuration)). |
-| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (متوقف) | مكالمات الذكاء الاصطناعي؛ ويحدّها `CALL_HOURS` (افتراضيًا `9-18` بتوقيت الإمارات) و`CALL_MAX_MINUTES` (افتراضيًا `10`) ([التفاصيل](docs/CALLS.md)). |
-| `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (متوقف) | الجسر البنكي للربط البنكي المباشر ([البروتوكول](docs/BANK-CONNECTORS.md)). |
+| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (متوقف) | حساب Twilio الافتراضي لمكالمات الذكاء الاصطناعي (عدة أرقام مفصولة بفواصل)؛ ويحدّها `CALL_HOURS` (افتراضيًا `9-18` بتوقيت الإمارات) و`CALL_MAX_MINUTES` (افتراضيًا `10`، وهو أيضًا الحد الأقصى على هذا الحساب) ([التفاصيل](docs/CALLS.md)). ويمكن للشركات ضبط حسابها وقواعدها الخاصة. |
+| `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (متوقف) | الجسر البنكي الافتراضي للربط البنكي المباشر ([البروتوكول](docs/BANK-CONNECTORS.md))؛ ويمكن للشركات ضبط جسرها الخاص. |
 | `RUST_LOG` | `info` | مرشّح السجلات. |
 | `LOG_FORMAT` | نص | `json`: كائن JSON واحد في كل سطر لنظام SIEM؛ الأحداث الأمنية تحمل الهدف `security`. |
 
