@@ -303,7 +303,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     let content = W - 2.0 * M;
 
     // Header: seller on the left, title on the right.
-    let left_w = content - 200.0;
+    let left_w = seller_width(&l.sh, (title_en, title_ar));
     let mut y = M + 14.0;
     y = l.para(y, left_w, 13.0, true, INK, &s.legal_name);
     if let Some(ar) = s.legal_name_ar.as_deref() {
@@ -586,6 +586,8 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
     match (d.kind.as_str(), d.type_code.as_deref()) {
         ("quote", _) => ("Quotation", "عرض سعر"),
         ("purchase_order", _) => ("Purchase Order", "أمر شراء"),
+        // Only a VAT document is a tax credit note (Executive Regulation Art. 60): 81, like 480, has no VAT.
+        ("credit_note", Some("81")) => ("Credit Note", "إشعار دائن"),
         ("credit_note", _) => ("Tax Credit Note", "إشعار دائن ضريبي"),
         (_, Some("480")) => ("Invoice", "فاتورة"),
         // Executive Regulation Art. 59(2)(a) wants the words "Tax Invoice" on it, which this title keeps;
@@ -593,6 +595,11 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
         _ if d.simplified => ("Simplified Tax Invoice", "فاتورة ضريبية مبسطة"),
         _ => ("Tax Invoice", "فاتورة ضريبية"),
     }
+}
+
+/// The header's seller column: what the title on the right leaves, keeping at least 200 points for it.
+fn seller_width(sh: &Shaper, (en, ar): (&str, &str)) -> f32 {
+    W - 2.0 * M - (sh.width(en, 20.0, true).max(sh.width(ar, 16.0, true)) + 16.0).max(200.0)
 }
 
 /// `1234.5` → `1,234.50`, `12` → `12`; anything that is not a number stays as it is.
@@ -607,7 +614,7 @@ fn figure(v: &str) -> String {
 /// Cuts `text` with an ellipsis to fit `max` points.
 fn fit(sh: &Shaper, text: &str, size: f32, bold: bool, max: f32) -> String {
     let width = sh.width(text, size, bold);
-    if width <= max {
+    if width <= max || text.is_empty() {
         return text.to_string();
     }
     // Start from the proportional length and step back: shaping every prefix would be quadratic.
@@ -976,6 +983,18 @@ mod tests {
         assert_eq!(title(&doc).0, "Tax Invoice");
         assert_eq!(title(&Doc { simplified: true, ..doc.clone() }).0, "Simplified Tax Invoice");
         assert_eq!(title(&Doc { simplified: true, type_code: Some("480".into()), ..doc.clone() }).0, "Invoice");
+        let credit =
+            |code: &str| title(&Doc { kind: "credit_note".into(), type_code: Some(code.into()), ..doc.clone() });
+        assert_eq!(
+            (credit("381"), credit("81")),
+            (("Tax Credit Note", "إشعار دائن ضريبي"), ("Credit Note", "إشعار دائن"))
+        );
+        // The seller column never runs under the title.
+        let sh = Shaper::new();
+        for t in [("Simplified Tax Invoice", "فاتورة ضريبية مبسطة"), ("Tax Credit Note", "إشعار دائن ضريبي")]
+        {
+            assert!(M + seller_width(&sh, t) < W - M - sh.width(t.0, 20.0, true), "{t:?}");
+        }
         let pdf = render(&doc).unwrap();
         if let Ok(path) = std::env::var("PDF_SAMPLE") {
             std::fs::write(path, &pdf).unwrap(); // to look at the layout
@@ -994,6 +1013,7 @@ mod tests {
         );
         let sh = Shaper::new();
         assert_eq!(fit(&sh, "short", 9.0, false, 200.0), "short");
+        assert_eq!(fit(&sh, "", 9.0, false, -3.0), "", "an empty cell in a squeezed column stays empty");
         let cut = fit(&sh, &"Consulting services ".repeat(10), 9.0, false, 80.0);
         assert!(cut.ends_with('…') && sh.width(&cut, 9.0, false) <= 80.0, "{cut}");
         let sheet = |title: &str, n: usize| Sheet {

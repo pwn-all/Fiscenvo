@@ -458,6 +458,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'p.tax_invoice': 'فاتورة ضريبية',
 	'p.credit_note': 'إشعار دائن ضريبي',
 	'p.invoice_out_of_scope': 'فاتورة',
+	'p.credit_note_out_of_scope': 'إشعار دائن',
 	'p.draft': 'مسودة',
 	'p.number': 'الرقم',
 	'p.date': 'التاريخ',

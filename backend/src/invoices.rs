@@ -744,6 +744,9 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     }
     // A credit note settles its invoice on issue: at another exchange rate that would leave AED behind in
     // receivables, so it must use the invoice's rate (refused before anything is issued).
+    // It is also an e-invoice exactly when that invoice was, whatever the customer is now (documents brought
+    // over at cut-over never recorded it).
+    let mut inherited_b2c = None;
     if let Some(original) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
         let o = load(st, ctx, original).await?;
         if o.doc.input.currency == s.doc.input.currency && o.doc.fx() != s.doc.fx() {
@@ -752,6 +755,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
                 format!("Use the exchange rate of the invoice it corrects ({})", o.doc.fx()),
             ));
         }
+        inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
     }
     // Documents cannot be issued into a VAT period that is already filed.
     let tax_date = s.doc.input.supply_date.as_deref().unwrap_or(&s.doc.input.issue_date);
@@ -759,7 +763,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
     }
     s.doc.type_code = Some(pint_ae::type_code(&s.kind, &s.doc.input.lines).into());
-    s.doc.b2c = pint_ae::consumer(&s.doc.input, &customer.data);
+    s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
     s.doc.seller = Some(seller);
     s.doc.customer = Some(customer);
     pint_ae::check(&s.doc)?;
@@ -867,6 +871,8 @@ pub async fn credit_note_draft(
         currency: o.currency.clone(),
         exchange_rate: o.exchange_rate,
         transaction_flags: o.transaction_flags.clone(),
+        period_start: o.period_start.clone(),
+        period_end: o.period_end.clone(),
         payment_means: o.payment_means.clone(),
         lines: lines.unwrap_or_else(|| o.lines.clone()),
         credit_note: Some(CreditNoteRef {

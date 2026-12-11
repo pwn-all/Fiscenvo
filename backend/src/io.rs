@@ -355,13 +355,14 @@ const STYLES: &str = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spre
 /// A workbook with one worksheet per sheet. Numeric cells are numbers, everything else inline text.
 pub fn xlsx(sheets: &[Sheet]) -> Vec<u8> {
     let n = sheets.len();
-    // Sheet names: at most 31 characters, none of []:*?/\ and unique (the number prefix).
+    // Sheet names: at most 31 characters, none of []:*?/\, not ending in ' and unique (the number prefix).
     let names: Vec<String> = sheets
         .iter()
         .enumerate()
         .map(|(i, s)| {
             let clean: String = s.title.chars().filter(|c| !"[]:*?/\\".contains(*c) && !c.is_control()).collect();
-            format!("{}. {clean}", i + 1).chars().take(31).collect()
+            let name: String = format!("{}. {clean}", i + 1).chars().take(31).collect();
+            name.trim_end_matches('\'').to_string()
         })
         .collect();
     let overrides: String = (1..=n)
@@ -963,6 +964,19 @@ mod tests {
         );
         assert!(text.contains("<c r=\"B6\" s=\"1\" t=\"inlineStr\"><is><t>n/a</t>"), "a non-number stays text");
         assert!(text.contains("<sheet name=\"1. Sales  month\""), "sheet names drop / and get a number");
+        let quoted = Sheet {
+            title: "Top customer by 'Dubai Mall' revenue".into(),
+            note: String::new(),
+            header: Vec::new(),
+            numeric: Vec::new(),
+            rows: Vec::new(),
+            strong: Vec::new(),
+        };
+        let text = String::from_utf8_lossy(&xlsx(&[quoted])).into_owned();
+        assert!(
+            text.contains("<sheet name=\"1. Top customer by 'Dubai Mall\""),
+            "no trailing apostrophe after the cut"
+        );
     }
 
     #[test]

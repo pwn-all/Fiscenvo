@@ -50,7 +50,7 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | -------- | --- | --------------- |
 | Standard tax invoice | `kind=invoice`, lines in `S` | `InvoiceTypeCode 380`, 5% only (ibr-190-ae) |
 | Zero-rated, exempt, out-of-scope lines | `Z`, `E` (+ exemption code `DL8.46.1`–`.4`), `O` | VAT breakdown per category |
-| Invoice that is entirely exempt or out of scope | automatic | `480` (or `81` for credit notes) |
+| Invoice that is entirely exempt or out of scope | automatic, printed as *Invoice* / *Credit Note* (no VAT, so not a tax invoice or tax credit note) | `480` (or `81` for credit notes) |
 | Domestic reverse charge | `AE` + goods type (`DL8.48.x`, BTAE-09) + GTIN | buyer TRN required, line VAT 0 |
 | Tax credit note | from an issued invoice, with reason `DL8.61.1.A`–`E` or `VD` | `CreditNote` document, `381`/`81`, `BillingReference` |
 | Foreign currency | currency + exchange rate (≤ 6 decimals) | `TaxCurrencyCode AED`, `TaxExchangeRate`, VAT total in AED, BTAE-20 total in AED |
@@ -94,7 +94,7 @@ Invoices and credit notes to a consumer (not deemed supplies):
   title), still with every particular of a full tax invoice.
 
 The status is frozen when the document is issued (`b2c` in the API): editing the customer later does
-not change an issued document. A simplified tax invoice is due on the date of supply (Art. 59(13)(a)),
+not change an issued document, and a credit note takes the status of the invoice it corrects. A simplified tax invoice is due on the date of supply (Art. 59(13)(a)),
 not within the 14 days of a full one.
 
 ## Validation
