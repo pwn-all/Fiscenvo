@@ -15,6 +15,9 @@ COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src
 COPY backend/migrations ./migrations
 COPY backend/assets ./assets
+# Build identity (backend/src/version.rs). Only the release workflow sets FISCENVO_OFFICIAL_BUILD=1;
+# a build without it reports itself as a community build.
+ARG FISCENVO_COMMIT= FISCENVO_BUILD_DATE= FISCENVO_OFFICIAL_BUILD=
 RUN cargo build --release --locked
 
 # 3. Minimal runtime: no shell, no package manager, non-root

@@ -1,0 +1,1144 @@
+<!-- Source of the user and auditor manual. Render to PDF with scripts/manual-pdf.mjs. The Arabic version (docs/manual/ar.md) is produced from this file with DeepL; keep the headings and structure in step. -->
+
+# Fiscenvo user and auditor manual
+
+**About this manual.** This manual explains how to use Fiscenvo for UAE accounting, VAT, Corporate Tax
+and e-invoicing. It is written for the people who use the software every day and for the internal and
+government auditors who review its records. Each section describes what the software does and how you
+do a task, step by step. It meets the Federal Tax Authority (FTA) requirement for "a user manual
+(printed and/or web-based)" in section 3.2.1 of the *Requirements Document for Tax Accounting
+Software* (2017). Fiscenvo prepares figures; it does not give tax advice. A qualified accountant or tax
+adviser must review every return before it is filed.
+
+## Contents
+
+1. [About this manual and the accredited product](#1-about-this-manual-and-the-accredited-product)
+2. [Getting started](#2-getting-started)
+3. [Roles and access](#3-roles-and-access)
+4. [Sales](#4-sales)
+5. [Purchases](#5-purchases)
+6. [VAT return preparation and approval](#6-vat-return-preparation-and-approval)
+7. [Corporate Tax](#7-corporate-tax)
+8. [The FTA Audit File (FAF)](#8-the-fta-audit-file-faf)
+9. [Audit trail and history](#9-audit-trail-and-history)
+10. [Period lock](#10-period-lock)
+11. [Backup and restore](#11-backup-and-restore)
+12. [Data retention in the UAE](#12-data-retention-in-the-uae)
+13. [Security](#13-security)
+14. [For auditors](#14-for-auditors)
+15. [Appendix: glossary](#appendix-glossary)
+
+---
+
+## 1. About this manual and the accredited product
+
+### Who this manual is for
+
+| Reader | What to read first |
+| ------ | ------------------ |
+| Business owners and administrators | Sections 2, 3, 6, 10, 11 and 13 |
+| Accountants and bookkeepers | Sections 4 to 9 |
+| Internal auditors and FTA auditors | Sections 1, 8, 9, 10, 12 and 14 |
+
+Menu paths are written in bold, for example **Tax → FTA Audit File (FAF)**. They match the English
+interface. The interface is also available in Arabic and other languages; the menu structure is the
+same in every language.
+
+### The accredited product
+
+Fiscenvo is open-source software. Anyone can build and change it. For this reason the accredited
+product is defined precisely:
+
+- **Accredited:** the vendor's official signed release, and the vendor's hosted service that runs it
+  ([HOSTING.md](../HOSTING.md)).
+- **Not accredited:** any copy built from the source code by someone else, or changed in any way.
+  Fiscenvo calls these copies **community builds**, and says so in the app.
+
+### How to see which build you are using
+
+Open **Settings → Preferences** and look at **About Fiscenvo**. It shows the version (for example
+`0.1.0`), **Official build** or **Community build**, the **Commit** the program was built from, the
+date it was **Built**, and the **Program SHA-256** (the checksum of the server program that is
+running). The same details appear in other places; `GET /api/health` needs no sign-in:
+
+| Where | What it shows |
+| ----- | ------------- |
+| `GET /api/health` (no sign-in needed) | The `build` object: `version`, `commit`, `built`, `official`, `product` and `binary_sha256` |
+| PDF copies (invoices, reports) | The build in the document's Creator metadata |
+| The FTA Audit File (FAF) | The `ProductVersion` field, for example `Fiscenvo 0.1.0 (official build 1a2b3c4d5e6f)` |
+| Tax return export files and the full backup | The `generator` field |
+
+"Official build" is a label set when the program is built; a label alone is not proof. The proof is the
+Program SHA-256: it must match the checksum list published and signed with the official release.
+
+### Verifying a release
+
+Each official release publishes a list of SHA-256 checksums, signed in the release workflow with a
+keyless Sigstore (cosign) signature. The commands to verify a download, and to compare it with a
+running server, are in [RELEASES.md](../RELEASES.md). **About Fiscenvo** links to them as **How to
+verify a release**.
+
+---
+
+## 2. Getting started
+
+### 2.1 Create your account
+
+1. Open the Fiscenvo address your company uses and choose **Create account**.
+2. Enter your **Full name**, **Email** and **Password**, then repeat the password.
+3. Choose **Create account**.
+
+Password rules:
+
+| Rule | What Fiscenvo does |
+| ---- | ------------------ |
+| Length | At least 12 and at most 256 characters. The server refuses anything else. |
+| Strength | The form shows a strength indicator (Weak, Good, Strong). It is advice only; the length rule is the only rule the server enforces. A passphrase of several words works well. |
+| Complexity, history, expiry | Fiscenvo has no character-class rules, no password history and no forced password expiry. |
+| First sign-in | Nobody else ever sets your password. Invitations do not contain a password, and a reset link lets you choose a new one. So there is no "change your password at first sign-in" step. |
+| Storage | The server never stores your password. It stores only a value derived from it with Argon2id. |
+| Changing it | **Settings → Security → Change password**. You must enter the current password. Your other sessions are signed out. |
+| Guessing | Sign-in attempts are rate-limited per network address and per account. |
+
+### 2.2 Confirm your email address
+
+When the server can send email, Fiscenvo emails you a confirmation link. The link works once and
+expires after 48 hours. Until you confirm your address, you can sign in but you cannot create a
+company or accept an invitation. If the server has no email configured, this step is skipped.
+
+### 2.3 Set up two-step sign-in (mandatory)
+
+Every account must have a second step at sign-in. You cannot skip it. Until you set it up, Fiscenvo
+shows only the **Protect your account** page.
+
+Choose one:
+
+- **Passkey** (recommended): Face ID, Touch ID, Windows Hello or a security key.
+  1. Choose **Create a passkey**.
+  2. Confirm with your password.
+  3. Follow your device's prompt.
+- **Authenticator app**: Google Authenticator, Microsoft Authenticator, 1Password or any app that
+  shows 6-digit codes.
+  1. Choose **Set up an authenticator app**.
+  2. Scan the QR code, or type the key into the app.
+  3. Enter the 6-digit code the app shows and your password, then choose **Turn on**.
+
+You can add more passkeys later in **Settings → Security**. You cannot remove your last second step:
+add another one first.
+
+### 2.4 Create a company
+
+Choose **Add a company**. The wizard has five steps:
+
+1. **Legal identity**: legal name (also in Arabic), legal form, trade licence or other legal ID and
+   the issuing authority.
+2. **Tax & identifiers**: VAT registration, TRN, Corporate Tax TRN, LEI and D-U-N-S. Each number is
+   checked: a TRN must have 15 digits in the FTA format, and an LEI is checked against its check digits
+   and, when allowed, against the GLEIF register.
+3. **Address & contact**: the address, including the emirate. The emirate decides which VAT return box
+   (1a to 1g) your standard-rated sales go to.
+4. **Branding & invoicing**: logo, invoice and credit note prefixes (default `INV-` and `CN-`),
+   payment terms and bank details. The IBAN is checked.
+5. **Review**: check everything and create the company.
+
+At the end, Fiscenvo shows the company **recovery key** once. See 2.7. You become the company's
+**owner**.
+
+### 2.5 Set up the tax calendar
+
+Before you prepare returns, open **Settings → Tax & filing** and enter:
+
+| Setting | Where to find it |
+| ------- | ---------------- |
+| VAT period (monthly or quarterly) | Your VAT registration certificate |
+| First day of any VAT period | Your VAT registration certificate. It fixes your FTA "stagger". |
+| Financial year end month | Your Corporate Tax registration (most companies: December) |
+| Email reminders | On by default. Sent to owners, admins and accountants. |
+
+The VAT return is due 28 days after the period ends. The Corporate Tax return is due on the last day
+of the 9th month after the financial year ends. If a due date falls on the UAE weekend, Fiscenvo moves
+it to Monday. Public holidays are not taken into account: check them yourself.
+
+### 2.6 Invite your team
+
+1. Open **Team** and choose **Invite a member**.
+2. Enter the person's **Email** and choose a **Role** (see section 3).
+3. Choose **Create invitation**.
+
+Fiscenvo shows an invitation link and, when email is configured, emails it to the person. The link
+works once and expires after 7 days. The person must sign in (or create an account) with the same email
+address, confirm the address, set up two-step sign-in, and then accept the invitation.
+
+### 2.7 The recovery key and forgotten passwords
+
+Company data is encrypted with a key that only the company's members hold (see section 13). The
+**recovery key** is the only way back to the data if every owner loses their password.
+
+To store it:
+
+1. When **Save your recovery key** appears, choose **Download .txt** or print the key.
+2. Keep two copies in separate, locked places. Never send the key by email or chat.
+3. Tick **I stored the recovery key in a safe place** and choose **Continue to dashboard**.
+
+An owner can create a new key in **Team → New recovery key**. The old key stops working at once.
+
+If you forget your password:
+
+- **Any member:** choose **Forgot password?** on the sign-in page. The reset link is valid for 1 hour.
+  After the reset, your access to each company is paused until an owner or admin chooses **Restore
+  access** for you on the **Team** page. They should first confirm it is really you, by phone or in
+  person.
+- **An owner:** choose **Use a recovery key** instead. Enter the recovery key, a new password and the
+  6-digit code Fiscenvo emails to you. Your access to that company is restored at once; other
+  companies wait for **Restore access**.
+
+A reset or recovery removes your passkeys and authenticator app. Set up two-step sign-in again.
+
+> Screenshot: the Protect your account page with the Passkey and Authenticator app choices
+
+---
+
+## 3. Roles and access
+
+Each member of a company has one role. The person who creates the company is the **owner**. The owner
+role cannot be given by invitation.
+
+| Task | Owner | Admin | Accountant | Viewer |
+| ---- | :---: | :---: | :--------: | :----: |
+| Read customers, invoices, expenses, returns, reports and the books (payroll excluded) | Yes | Yes | Yes | Yes |
+| Download VAT return exports (JSON, CSV) | Yes | Yes | Yes | Yes |
+| Create and edit customers, quotes, draft invoices and expenses | Yes | Yes | Yes | |
+| Issue invoices and credit notes, record payments, send e-invoices | Yes | Yes | Yes | |
+| Purchase orders, document inbox, bank import and reconciliation | Yes | Yes | Yes | |
+| Journal entries and fixed assets | Yes | Yes | Yes | |
+| Move records to the trash and restore them | Yes | Yes | Yes | |
+| Prepare returns: adjustments, request review, confirm checklist items | Yes | Yes | Yes | |
+| Download the FTA Audit File (FAF) and CSV exports | Yes | Yes | Yes | |
+| Approve, reopen, submit and mark returns as filed | Yes | Yes | | |
+| Approve or reject expenses | Yes | Yes | | |
+| Payroll (employees, pay runs, WPS files) | Yes | Yes | | |
+| Company settings: profile, e-invoicing, tax and filing, email server, AI, accounting basis, chart of accounts | Yes | Yes | | |
+| Read the company audit log | Yes | Yes | | |
+| Full backup export and restore | Yes | Yes | | |
+| Invite and revoke accountants and viewers | Yes | Yes | | |
+| Restore a member's access after a password reset | Yes | Yes | | |
+| Invite and revoke admins | Yes | | | |
+| Rotate the company key, create a new recovery key | Yes | | | |
+
+Notes:
+
+- Accountants never see employees or salaries. Reports they open leave payroll postings out.
+- When expense approvals are on, nobody decides on their own expense except the owner (see 5.4).
+- A Tax Group (section 7) needs the owner role in every member company.
+
+### Changing or removing access
+
+1. Open **Team**.
+2. Next to the member, choose **Revoke access** and confirm.
+
+The person loses access at once. Fiscenvo then rotates the company key and re-encrypts all data, so an
+old copy of their key no longer works. Pending invitations must be sent again. There is no separate
+role change: to give someone a different role, revoke their access and invite them again.
+
+### API tokens
+
+Programs and AI assistants connect with API tokens. A token acts as you, with your role, only in the
+companies you choose.
+
+1. Open **Settings → Integrations → API tokens**.
+2. Enter a **Name** that says where the token is used.
+3. Choose a **Scope**:
+
+   | Scope | What it allows |
+   | ----- | -------------- |
+   | **Read only** | Look up data. No changes. |
+   | **Read and write** | Also create and change customers, drafts, expenses and payments. Nothing irreversible: no issuing, sending, deleting, approving, filing or settings changes. |
+   | **Full control** | Everything your role allows, including issuing invoices, sending e-invoices, moving records to the trash and approving returns. |
+
+4. Choose when it **Expires** (30, 90 or 365 days, or never) and choose **Create token**.
+5. Copy the token now. It is shown only once.
+
+Tokens can reach only companies where AI is switched on (section 13). A token can never manage the
+team, keys, tokens, the AI switch or backups. Every action through a token is in the audit log with
+the token's name. To stop a token, choose **Revoke** next to it. Owners and admins see every token
+that reaches their company and can cut any of them off.
+
+---
+
+## 4. Sales
+
+### 4.1 Customers
+
+1. Open **Sales → Customers** and choose **New customer**.
+2. Choose the **Customer type**: **Business**, **Government** or **Individual**.
+3. Enter the legal name (also in Arabic if you have it), the TRN, the address and contact details.
+
+Fiscenvo checks every identifier when you save, for example the TRN format, email and phone. A customer of type
+**Individual** with no TRN, TIN or Peppol address is a **consumer**. Sales to consumers are made on a
+simplified tax invoice and are not sent as e-invoices (see 4.4).
+
+Deleting a customer moves it to the trash. Issued invoices are not affected: each one keeps a frozen
+copy of the customer's details from the day it was issued.
+
+### 4.2 Quotes
+
+1. Open **Sales → Quotes** and create a quote like an invoice. Quotes are numbered `QUO-00001` and up.
+2. Send it by email, or mark it as sent.
+3. Record the customer's answer: accepted or declined.
+4. To bill it, convert it. Fiscenvo creates a draft invoice that shows "From quote QUO-…".
+
+A quote is never revenue or VAT. Quotes cannot be deleted: decline them instead.
+
+### 4.3 Tax invoices
+
+To create and issue an invoice:
+
+1. Open **Sales → Invoices** and choose **New invoice**.
+2. Choose the customer, the issue date and, if different, the **date of supply**. The date of supply
+   (or the issue date when there is none) decides the VAT period.
+3. Add lines: description, goods or services, quantity, unit, unit price, discount and VAT category:
+
+   | Category | Meaning |
+   | -------- | ------- |
+   | Standard 5% | Standard-rated supply |
+   | Zero-rated 0% | Zero-rated supply, for example an export |
+   | Exempt | Exempt supply; choose the exemption reason |
+   | Out of scope | Not a supply for VAT |
+   | Reverse charge | Domestic reverse charge (gold, electronic devices, hydrocarbons); needs the customer's TRN |
+
+4. For a foreign currency, enter the exchange rate to AED (up to 6 decimals).
+5. Save. The draft is checked on every save, and problems are shown next to the field to fix.
+6. Choose **Issue** and confirm.
+
+Issuing does three things at once: it assigns the next number, it freezes the seller and buyer details,
+and it locks the document. The confirmation says: "Issuing assigns the next number and locks the
+document. Corrections then require a credit note."
+
+**Numbering.** Invoices and credit notes have separate number series per company, for example
+`INV-00001` and `CN-00001`. A number is given only at issue, and the counter and the issue are saved
+together, so there are no gaps. Two documents can never share a number: if a number is already in use
+(for example after an import), Fiscenvo refuses to issue and asks you to change the prefix in
+**Settings → Company**.
+
+**Printed tax invoice.** Choose **Print** or **Download PDF**. The document is bilingual (English and
+Arabic) and shows the particulars of a tax invoice (Executive Regulation of the VAT Decree-Law,
+Article 59(1)):
+
+| Particular | On the Fiscenvo invoice |
+| ---------- | ----------------------- |
+| The words "Tax Invoice" | Title "Tax Invoice / فاتورة ضريبية" |
+| Supplier name, address and TRN | Seller block |
+| Recipient name, address and TRN (if registered) | Bill to block |
+| Sequential number | Number |
+| Date of issue, and date of supply if different | Date, Date of supply |
+| Description, quantity, unit price, VAT rate, discount | Line table |
+| Amounts, VAT and total in AED, and the exchange rate | Totals; AED totals and Exchange rate for foreign currency |
+
+Other titles are used where they apply: **Simplified Tax Invoice** for consumers, **Tax Credit Note**
+for credit notes, and **Invoice** or **Credit Note** when no line carries VAT. Drafts are marked DRAFT.
+For a reverse-charge line, the VAT breakdown says **Reverse charge**. Fiscenvo does not add a separate
+sentence that the customer must account for the VAT. If you want that sentence on the invoice, put it
+in the invoice notes.
+
+### 4.4 E-invoicing (PINT AE)
+
+UAE e-invoicing is mandatory from 1 January 2027 for businesses with revenue of AED 50 million or more,
+and from 1 July 2027 for the others. Fiscenvo produces each invoice and credit note as a PINT AE 1.0.5
+XML file and hands it to your Accredited Service Provider (ASP).
+
+To connect your ASP (owner or admin):
+
+1. Open **Settings → E-invoicing**.
+2. Choose the provider: none (download the XML and upload it yourself), the built-in sandbox (for
+   training: nothing is sent), or the HTTP bridge to your ASP. Enter the address and key.
+
+To send an issued invoice:
+
+1. Open the invoice.
+2. In **E-invoice (PINT AE)**, choose **Send e-invoice**.
+3. Choose **Refresh status** to see the ASP's answer: submitted, accepted, rejected or failed. A
+   rejection shows the ASP's message.
+
+You can always choose **Download XML**. Invoices to consumers are not e-invoices: they have no XML and
+are never sent to the ASP, but they are numbered in the same series and counted in the VAT return.
+Details: [E-INVOICING.md](../E-INVOICING.md).
+
+### 4.5 Credit notes
+
+To correct or cancel an issued invoice:
+
+1. Open the issued invoice and choose **Create credit note**. Fiscenvo copies the invoice into a draft
+   credit note.
+2. Change the lines to the amounts you are crediting.
+3. Choose the reason:
+
+   | Reason | Meaning |
+   | ------ | ------- |
+   | A | Supply cancelled |
+   | B | Tax treatment changed |
+   | C | Consideration changed |
+   | D | Goods or services returned |
+   | E | Tax charged in error |
+   | VD | Volume discount (no original invoice needed) |
+
+4. Issue the credit note.
+
+When issued, the credit note is applied at once to what is still due on the original invoice. Credit
+left over can be used with **Apply to invoice** (another open invoice of the same customer, currency
+and exchange rate) or paid back with **Record refund**. Credit notes reduce the VAT return in the
+period of their own date.
+
+Fiscenvo has no debit note. If you need to charge a customer more, issue a further tax invoice.
+
+### 4.6 Payments
+
+1. Open an issued invoice and choose **Record payment**.
+2. Enter the date, amount, method and reference. The amount cannot be more than what is due.
+
+Accountants, admins and owners can remove a recorded payment. The removal is recorded in the audit log as
+`invoice.payment_removed`. Online card payments (Stripe or a payment plugin) are recorded
+automatically when the provider reports them paid.
+
+### 4.7 Recurring invoices
+
+1. Open **Sales → Recurring** and create a schedule from an invoice template.
+2. Choose the frequency (weekly, monthly, quarterly or yearly), the interval, the start date and,
+   optionally, an end date or a maximum number of runs.
+3. Choose whether each invoice is issued automatically, and whether it is emailed automatically.
+
+Each run creates an invoice dated on its run date. Runs happen when a member opens the company (or a
+program calls the automation); missed dates are caught up then, and no date is ever billed twice.
+Deleting a schedule keeps the invoices it created.
+
+A draft can be edited or moved to the trash. An issued invoice or credit note can never be edited or
+deleted, by anyone: every correction is a new document (section 9.3).
+
+> Screenshot: an issued tax invoice with the Record payment, Create credit note and Send e-invoice actions
+
+---
+
+## 5. Purchases
+
+### 5.1 Suppliers
+
+Fiscenvo has no separate supplier list. The supplier's name, TRN and country are recorded on each
+expense and purchase order. Forms suggest suppliers you used before.
+
+### 5.2 Expenses
+
+To record a purchase:
+
+1. Open **Purchases → Expenses** and add an expense, or upload the receipt in **Purchases →
+   Documents** and choose **Save as expense**.
+2. Enter the **date of the tax invoice** (it decides the VAT period), the supplier, the supplier's TRN,
+   the document number, a description and a category.
+3. Enter the net amount and the VAT.
+4. Choose the **VAT treatment**:
+
+   | Treatment | Use it for | VAT return box |
+   | --------- | ---------- | -------------- |
+   | Standard-rated (5%) | A UAE supplier's tax invoice with 5% VAT | 9 |
+   | Zero-rated, Exempt, Out of scope / no VAT | Purchases without input VAT | – |
+   | Reverse charge | Imported services, domestic reverse-charge goods (gold, electronics) | 3 and 10 |
+   | Imported goods (customs) | Goods imported through customs | 6 and 10 |
+
+5. Set **Recoverable VAT (%)**. It is 100 by default. Entertainment and vehicle costs default to 0,
+   because their input tax is blocked.
+6. Attach the receipt (JPEG, PNG, WebP or PDF, up to 5 MB) and save.
+
+Standard-rated VAT can only be recovered with a valid tax invoice: enter the supplier's TRN. The VAT
+return warns you when the TRN is missing.
+
+Photos of receipts can be read on your device to fill the form. Nothing is saved until you check the
+fields and save.
+
+### 5.3 Supplier credit notes
+
+Record a supplier's credit note as an expense and tick **Supplier credit note**. Enter the amounts as
+printed. Fiscenvo counts them as negative, so they reduce your costs and your input VAT.
+
+### 5.4 Expense approvals
+
+Approvals are off by default. To switch them on, an admin opens **Purchases → Approvals**.
+
+| Who records the expense | Needs approval |
+| ----------------------- | -------------- |
+| Accountant | Always |
+| Admin | Only above the threshold you set (AED, VAT included) |
+| Owner | Never |
+
+Admins and the owner decide. Nobody decides on their own expense, except the owner. Rejecting needs a
+reason. Until an expense is approved, it stays out of the VAT return, the books, Corporate Tax and the
+FAF. An approved expense that is edited by someone who needs approval goes back to pending. An expense
+dated in a filed VAT period cannot be approved.
+
+### 5.5 Purchase orders
+
+1. Open **Purchases → Purchase orders** and choose **New purchase order**. Orders are numbered
+   `PO-00001` and up.
+2. Send the order to the supplier by email (with a PDF), or mark it as sent.
+3. When goods arrive, record what was received. Stock items go into stock.
+4. When the supplier's bill arrives, bill the order. Fiscenvo creates the purchase (expense). A
+   foreign supplier is booked as reverse charge.
+
+A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
+Billed orders are final.
+
+### 5.6 Incoming e-invoices
+
+You import supplier e-invoices in UBL or PINT AE format in **Purchases → Incoming e-invoices**. Fiscenvo
+checks the arithmetic and looks for duplicates. You review each one and convert it to an expense. When
+it matches an open purchase order, Fiscenvo offers to bill that order.
+
+---
+
+## 6. VAT return preparation and approval
+
+The VAT return (VAT 201) is prepared from your issued invoices, credit notes and approved expenses. You
+review it with your team, approve it, file it on EmaraTax and record the filing in Fiscenvo.
+
+### 6.1 Open a return
+
+1. Make sure the tax calendar is set (2.5).
+2. Open **Tax**. The **Returns** tab lists **VAT returns** and **Corporate Tax** periods with their due
+   dates and status.
+3. Open the VAT period.
+
+### 6.2 The boxes
+
+The return follows the EmaraTax VAT 201 layout:
+
+| Box | Source |
+| --- | ------ |
+| 1a–1g | Standard-rated sales minus credit notes, in the emirate of your address |
+| 2 | Tourist refunds. Filled by the FTA on EmaraTax; shown as 0 |
+| 3 | Expenses with treatment Reverse charge (self-assessed VAT) |
+| 4 | Zero-rated sales |
+| 5 | Exempt sales |
+| 6 | Expenses with treatment Imported goods. The FTA prefills this from customs; Fiscenvo's figure is for checking |
+| 7 | Your adjustment to imports |
+| 8 | Total of outputs |
+| 9 | Standard-rated expenses, recoverable share |
+| 10 | Recovery of the VAT in boxes 3 and 6 |
+| 11 | Total of inputs |
+| 12–14 | Due tax, recoverable tax and payable tax. A negative box 14 is refundable; then choose whether to request a refund |
+
+Out-of-scope sales are not reported. Domestic reverse-charge supplies you made are shown for
+information only; ask your adviser how to report them.
+
+### 6.3 Adjustments
+
+You can enter adjustments while the return is **Open** or **In review**:
+
+- boxes 1a to 1g: negative amounts only (for example bad debt relief);
+- boxes 7, 9 and 10: any sign.
+
+Totals are always calculated. Write the reason in **Notes for the team**.
+
+### 6.4 Data checks
+
+Fiscenvo checks the period's data and lists what it finds:
+
+| Check | What to do |
+| ----- | ---------- |
+| Draft documents dated in this period | Issue them or delete them. Drafts are not in the return. |
+| Standard-rated expenses without a supplier TRN | Add the TRN, or set recoverable VAT to 0. |
+| Expenses whose VAT is not 5% of the net amount | Correct the amounts. |
+| Input VAT claimed on blocked categories | Set recoverable VAT to 0 for entertainment and vehicles, unless your adviser agrees otherwise. |
+| Invoices to business customers without a TRN | Add the customer's TRN if they are registered. |
+| Issued invoices not yet sent as e-invoices | Send them to your ASP (from 1 January 2027). |
+| Foreign-currency documents without an exchange rate | Add the rate. |
+| Expenses pending approval in the period | Approve or reject them. |
+| Domestic reverse-charge supplies made | Check with your adviser how to report them. |
+
+### 6.5 Review and approval
+
+1. **Request review** (accountant, admin or owner). The status becomes **In review**, and owners,
+   admins and accountants are emailed.
+2. **Confirm the Team checklist.** An accountant, admin or owner ticks each item, with an optional
+   note:
+   - all sales invoices and credit notes for the period are issued;
+   - all purchase tax invoices and expenses are recorded with supplier TRNs;
+   - imports and reverse-charge purchases are recorded;
+   - bad debts and other adjustments are reviewed;
+   - figures are reconciled with bank statements and the ledger.
+3. **AI review** (optional). If AI is switched on, the assistant reads the figures and an anonymised
+   list of documents and reports findings. It never approves or files anything.
+4. **Approve** (owner or admin). Every checklist item must be confirmed first. Approval freezes a
+   snapshot of the figures and records who approved and when.
+
+If data changes after approval, the return shows "Figures changed after approval. Reopen and approve
+again before filing." An owner or admin chooses **Reopen**, and the return goes back to **Open**.
+
+### 6.6 Filing
+
+There is no public FTA filing interface, so the default is manual filing:
+
+1. Choose **Export JSON** or **Export CSV**. The figures are in EmaraTax box order.
+2. File the return on EmaraTax.
+3. In Fiscenvo, choose **Mark as filed** (owner or admin). Enter the **FTA reference number**, the
+   date filed and, if paid, the date paid.
+
+If your company uses an FTA-approved tax integrator, an admin sets it in **Settings → Tax & filing**.
+Then **Submit to tax integrator** sends the approved figures, and the integrator's answer updates the
+status.
+
+| Status | Meaning |
+| ------ | ------- |
+| Open | Being prepared |
+| In review | The team was asked to confirm the checklist |
+| Approved | A snapshot is frozen |
+| Submitted | Sent to the integrator |
+| Filed | Filed with the FTA; the period is locked |
+
+### 6.7 After filing
+
+- The VAT period is locked (section 10).
+- A filed return cannot be reopened, by anyone.
+- Corrections go into a later period: a net difference up to AED 10,000 in a later return, above that
+  a voluntary disclosure on EmaraTax.
+
+Every step is in the audit log: `filing.updated`, `filing.review_requested`, `filing.checklist`,
+`filing.approved`, `filing.reopened`, `filing.exported`, `filing.submitted` and `filing.filed`.
+
+> Screenshot: a VAT 201 return with the boxes, data checks, Team checklist and Approve button
+
+---
+
+## 7. Corporate Tax
+
+Fiscenvo prepares a Corporate Tax computation for each financial year from the ledger. It is a
+starting point for your tax adviser, not a filed return and not tax advice. The rules and their legal
+sources are in [CORPORATE-TAX.md](../CORPORATE-TAX.md).
+
+To prepare it:
+
+1. Set the Corporate Tax profile in **Settings → Tax & filing** (residency, Qualifying Free Zone
+   Person, Exempt Person and similar).
+2. Open **Tax**, then the year under **Corporate Tax**.
+3. Choose the accounting basis for the return: accrual, or cash when revenue on the cash basis is
+   AED 3 million or less.
+4. Review the add-backs that come from expense tags (for example 50% of client entertainment, fines,
+   non-qualifying donations, private use) and enter other adjustments.
+5. Decide on **Small Business Relief**. Fiscenvo offers it when revenue is AED 3 million or less in this
+   and every earlier Tax Period, and the period ends by 31 December 2029. It is not available to
+   Qualifying Free Zone Persons or members of multinational groups. The return shows the tax with and
+   without the relief.
+6. Follow the same review flow as the VAT return (6.5): request review, confirm the checklist (revenue
+   complete, expenses complete, adjustments reviewed, Small Business Relief decision, financial
+   statements ready), approve, file on EmaraTax and **Mark as filed**.
+
+What the computation includes:
+
+- tax losses carried forward: used oldest first, at most 75% of taxable income, lost when the
+  ownership continuity test fails;
+- 0% on the first AED 375,000 and 9% above;
+- for a Qualifying Free Zone Person: income classified as qualifying, non-qualifying or excluded, the
+  de minimis test (5% of revenue or AED 5 million, whichever is lower) and 0% or 9%;
+- **Tax → Related parties**: transactions with related parties and payments to connected persons, and
+  whether the transfer pricing disclosure is required; export to CSV, Excel or PDF;
+- **Tax → Tax group** (when you have several companies): a parent and its subsidiaries of 95% or more
+  computed as one return, with trade between members removed. Defining a group needs the owner role in
+  every member.
+
+The Corporate Tax return is due nine months after the financial year ends. Marking a Corporate Tax
+return as filed does not lock any period.
+
+---
+
+## 8. The FTA Audit File (FAF)
+
+The FTA can ask a VAT-registered business for an FTA Audit File (FAF) during a tax audit. The FAF is
+one CSV file with the company details, the purchase and supply listings and the general ledger for a
+period, in the format of Appendix 5 of the FTA *Requirements Document for Tax Accounting Software*
+(version `FAFv1.0.0`).
+
+### 8.1 Who can generate it
+
+Owners, admins and accountants. Viewers cannot. An accountant's file leaves out payroll (see the
+warnings below); an owner or admin gets a complete file.
+
+### 8.2 How to generate it
+
+1. Open **Tax → FTA Audit File (FAF)**.
+2. Choose the period: **From** and **To**. The period can be up to five years long.
+3. Choose **Check**. Fiscenvo builds the file and shows the validation summary. Nothing is downloaded
+   or recorded yet.
+4. Read the summary and the warnings (8.4 and 8.5). Fix what needs fixing and check again.
+5. Choose **Download FAF**. The file is named `<TRN>_FAF_<from>_<to>.csv`.
+
+Each download is recorded in the audit log as `faf.exported`, with the period and whether the file
+reconciled. A check without a download is not recorded.
+
+### 8.3 What the file contains
+
+| Table | Contents |
+| ----- | -------- |
+| 1. Company information | Legal name in English and Arabic, TRN, the period, the date the file was made, `ProductVersion` and `FAFVersion` |
+| 2. Purchase listing | One row per approved expense or supplier credit note in the period: supplier, supplier TRN, date, invoice number, description, value and VAT in AED, tax code, foreign currency amounts. A footer row holds the totals and the count. |
+| 3. Supply listing | One row per invoice or credit note line in the period, by date of supply: customer, customer TRN, date, number, line, description, value and VAT in AED, tax code, country (for exports), foreign currency amounts. Footer row with totals and count. |
+| 4. General ledger | One row per posting line in the period: date, account, description, customer or supplier, transaction and source document, source type, debit, credit and running balance. Footer row with total debits, total credits, count and currency (AED). |
+
+Tax codes: `SR` standard rated, `ZR` zero rated, `EX` exempt, `RC` reverse charge (also imports of
+goods), `OS` out of scope. Dates are DD-MM-YYYY, amounts have two decimals and credit notes are
+negative. The full field list is in [FAF.md](../FAF.md).
+
+**ProductVersion identifies the build.** It reads, for example,
+`Fiscenvo 0.1.0 (official build 1a2b3c4d5e6f)` or `Fiscenvo 0.1.0 (community build …)`. Section 1
+explains how to check it.
+
+### 8.4 The validation summary
+
+| Part | Reconciles when |
+| ---- | --------------- |
+| **Sales (supplies)** | The standard-rated, zero-rated and exempt values in the file equal VAT return boxes 1a–1g, 4 and 5, and the VAT equals the VAT in boxes 1a–1g. |
+| **Purchases** | The recoverable VAT on the listed purchases equals boxes 9 and 10. |
+| **General ledger** | Debits equal credits, and every account's closing balance equals the trial balance at the end of the period. |
+
+Each part shows **Reconciles** or **Differs**. The return figures are computed live for the period,
+from the same documents as the VAT return, before any manual adjustments. If you entered adjustments
+in a return, the filed figures differ from the file by exactly those adjustments.
+
+### 8.5 Warnings
+
+| Warning | Meaning | What to do |
+| ------- | ------- | ---------- |
+| There are draft invoices in this period | Drafts are not in the file. | Issue or delete them, then check again. |
+| Some expenses in this period are awaiting approval | Pending expenses are not in the file. | Approve or reject them, then check again. |
+| Payroll entries are left out | An accountant is exporting, and only owners and admins can see payroll. | Ask an owner or admin to download the file if the auditor needs payroll. |
+| The company has no TRN yet | The TRN field is empty. | Add the TRN in **Settings → Company**. |
+
+### 8.6 Points an auditor should know
+
+These points were checked against the FTA document and other sources on 10 and 11 December 2026:
+
+1. **No column header rows.** The FTA document defines only the start and end marker rows. Some vendors
+   add a row of column names; Fiscenvo does not.
+2. **No extra purchase columns.** The FTA purchase table has no supplier country or transaction ID, so
+   Fiscenvo adds none.
+3. **`OS` (out of scope)** is Fiscenvo's code. The FTA document gives tax codes only as examples.
+4. **Domestic reverse charge** is reported as `RC`, like imports. The document does not separate them.
+5. **PermitNo** (customs permit) is empty, because Fiscenvo does not record it. You can put a permit in
+   the expense's document number if an auditor needs it.
+6. **Tax agency and tax agent fields** are empty, because they are not in the company profile yet.
+7. **General ledger order** is by transaction date, then account. The FTA text says "sorted by
+   InvoiceDate", which appears to be copied from the other tables.
+8. **Payroll** is left out of an accountant's file; the ledger then matches the trial balance that
+   accountant sees.
+9. **Excise tax** (Appendix 6 of the FTA document) is not produced. Fiscenvo does not handle excise
+   goods.
+
+> Screenshot: the FTA Audit File (FAF) card after Check, with the three parts reconciled
+
+---
+
+## 9. Audit trail and history
+
+### 9.1 What is recorded
+
+Every important action writes an audit entry with:
+
+- the action, for example `invoice.issued`;
+- the person who did it (name and email), and the token name when a program did it;
+- the company;
+- the network (IP) address;
+- the date and time;
+- details such as document IDs, statuses and counts.
+
+To protect business data, the details hold only IDs, statuses, counts and similar facts, never amounts
+or document contents. The audit log records that a record was created, changed or deleted, and by whom. It does not keep the old
+and new values of a change.
+
+Some of the recorded actions:
+
+| Area | Actions |
+| ---- | ------- |
+| Sign-in and security | `user.login`, `user.login_failed`, `user.password_changed`, `user.totp_enabled`, `user.passkey_added`, `user.recovered`, `session.revoked_suspicious` |
+| Team and keys | `member.invited`, `member.revoked`, `member.regranted`, `company.key_rotated`, `company.recovery_key_replaced` |
+| Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `customer.updated` |
+| Purchases | `expense.created`, `expense.updated`, `expense.attachment_updated`, `purchase_order.billed` |
+| Trash | `<record>.trashed`, `<record>.restored`, for example `expense.trashed` |
+| Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.settings_updated` |
+| Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `tax.settings_updated` |
+| Data | `data.exported`, `data.imported` |
+| Access | `token.created`, `token.revoked`, `ai.enabled`, `ai.disabled` |
+
+### 9.2 Where to see it
+
+- **Team → Audit log** (owners and admins): the 100 most recent events of the company, newest first,
+  10, 25 or 50 per page.
+- **Settings → Security → Recent security activity** (every user): your own sign-ins and security
+  changes.
+- **The full history**: the application never deletes audit entries. For events older than the last
+  100, ask the operator (the vendor for the hosted service). The operator also receives every event in
+  the server's security log.
+
+### 9.3 How corrections keep the history
+
+Fiscenvo is built so that the record of what happened is not overwritten:
+
+| Record | How to correct it |
+| ------ | ----------------- |
+| Issued invoice or credit note | Never edited or deleted. Issue a credit note, or a new invoice. |
+| Manual journal entry | Never deleted. Choose **Reverse**: Fiscenvo posts the opposite entry. |
+| Filed VAT return | Never reopened. Correct in a later return or by voluntary disclosure. |
+| Approved return | A snapshot is kept. Later changes are flagged as "changed since approval". |
+| Expense | Can be edited until its VAT period is filed. Each change is in the audit log. |
+| Draft invoice | Can be edited until it is issued. |
+
+The books (**Accounting**) are not typed separately. Fiscenvo builds the postings from the documents
+each time you open a report. So the books always agree with the documents, and a correction to a
+document corrects the books.
+
+### 9.4 The trash
+
+Deleting a customer, a draft invoice, an expense, an uploaded document, or a CRM record (deal, note,
+task, contract) moves it to **Trash**. It stays there for 30 days and can be restored with **Restore**.
+After 30 days it is deleted automatically. There is no "delete forever" button: the 30 days always
+apply.
+
+What cannot go to the trash:
+
+- issued invoices and credit notes: they can never be deleted;
+- expenses dated in a filed VAT period: they cannot be deleted or restored.
+
+---
+
+## 10. Period lock
+
+### 10.1 How a period is closed
+
+A VAT period is closed when its VAT return is **marked as filed** (6.6). There is no separate "close
+period" command.
+
+### 10.2 What is blocked afterwards
+
+For any date inside a filed VAT period, Fiscenvo refuses:
+
+- issuing an invoice or credit note whose date of supply (or issue date, when there is no date of
+  supply) is in the period;
+- creating, editing or deleting an expense dated in the period, or moving an expense into or out of
+  it;
+- changing an expense's attachment;
+- approving an expense;
+- restoring an expense from the trash;
+- importing expenses, or invoices from a backup, into the period.
+
+The message is "This date is in a VAT period that is already filed". Expenses in the period are shown
+as read-only.
+
+### 10.3 What is not blocked
+
+The lock protects the documents that make up the VAT return. It does not block:
+
+- manual journal entries and fixed asset changes;
+- recording or removing payments and refunds;
+- bank imports and reconciliation;
+- payroll;
+- drafts (they are blocked only when you try to issue them).
+
+Marking a Corporate Tax return as filed does not lock anything.
+
+### 10.4 Who can reopen
+
+Nobody. A filed VAT return cannot be reopened by an owner, an admin or the vendor through the
+application. Before filing, an owner or admin can **Reopen** an approved or submitted return.
+
+---
+
+## 11. Backup and restore
+
+### 11.1 Backups you make in the app
+
+Open **Settings → Import / Export**.
+
+**Full backup (JSON)** (owner or admin):
+
+1. Choose **Full backup (JSON)**.
+2. Enter your password.
+3. Store the file safely. It contains your company data **unencrypted**.
+
+The backup contains the company profile, the tax settings, customers, invoices with their frozen
+details, expenses with their approval state, and the records of the other modules (ledger, items,
+quotes, bank, payroll and others). It does **not** contain the logo, receipt files and uploaded
+documents, chats, or the passwords of live connections (bank feeds, migrations). Each backup is
+recorded in the audit log as `data.exported`.
+
+**CSV exports** (accountant and above): customers, invoices and expenses, readable in Excel.
+
+### 11.2 Restoring from a backup
+
+1. Open **Settings → Import / Export** and find **Restore from a backup** (owner or admin).
+2. Choose the backup file. Fiscenvo checks it first and shows what will be imported, what is a
+   duplicate and what has errors.
+3. Choose **Confirm import**.
+
+The restore imports customers, invoices and expenses. Duplicates (same number, same TRN or name, same
+supplier, document number and date) are skipped. Issued invoices keep their numbers. The other parts
+of the backup file are not restored by this function. Nothing can be imported into a filed VAT period.
+
+### 11.3 Database backups (for the operator)
+
+The operator (the vendor for the hosted service, or your IT team for your own server) is responsible
+for database backups. The recommended set-up, described in [OPERATIONS.md](../OPERATIONS.md):
+
+- continuous backup with point-in-time recovery: a full backup weekly, a differential backup daily,
+  and the database log archived every minute;
+- encrypted backups, stored in a second location inside the UAE;
+- a database replica in another zone for automatic failover;
+- monthly full backups kept for as long as your retention policy requires.
+
+Business data in database backups is already encrypted with company keys. A backup cannot be read
+without a member's password or the company recovery key. This is why the recovery key must be kept
+safe (2.7).
+
+### 11.4 How to verify a restore
+
+The operator runs a **restore drill** every quarter and after major upgrades:
+
+1. Restore the backup to a separate, isolated server, to a chosen point in time.
+2. Start Fiscenvo against it with email switched off, so no reminders are sent.
+3. Check `GET /api/health`, sign in with a drill account and open the drill company. The data must
+   decrypt; this proves the keys and the data were restored together.
+4. Compare the number of invoices, expenses and audit entries with production at that time.
+5. Record the time it took and the newest restored audit entry. Destroy the restored copy.
+
+After you restore a JSON backup yourself, open the VAT return and run the FAF **Check** for a filed
+period, and compare the figures with what was filed.
+
+---
+
+## 12. Data retention in the UAE
+
+### 12.1 What the law requires
+
+| Records | Minimum period | Legal source |
+| ------- | -------------- | ------------ |
+| Obligation to keep VAT records (supplies, imports, tax invoices, credit notes, adjustments, the tax record) | Periods set by the Executive Regulation | Federal Decree-Law No. 8 of 2017 on VAT, Article 78 |
+| General VAT records | As in the Tax Procedures Law and its Executive Regulation | Executive Regulation of the VAT Decree-Law (Cabinet Decision No. 52 of 2017), Article 71(1) |
+| Accounting records, books and tax information of a Taxable Person | 5 years following the Tax Period they relate to | Federal Decree-Law No. 28 of 2022 on Tax Procedures, Article 4; its Executive Regulation (Cabinet Decision No. 74 of 2023), Article 3(1)(a) |
+| Records of persons who are not Taxable Persons | 5 years from the end of the calendar year the document was created | Cabinet Decision No. 74 of 2023, Article 3(1)(b) |
+| Real estate records (general rule) | 7 years from the end of the calendar year the document was created | Cabinet Decision No. 74 of 2023, Article 3(1)(c) |
+| Real estate records required for VAT | 15 years after the end of the Tax Period they relate to | Cabinet Decision No. 52 of 2017, Article 71(2) (as amended by Cabinet Decision No. 100 of 2024) |
+| Capital asset records (VAT) | At least 10 years | Federal Decree-Law No. 8 of 2017, Article 60(2) |
+| Corporate Tax records | 7 years following the end of the Tax Period they relate to | Federal Decree-Law No. 47 of 2022, Article 56(1) |
+| Electronic invoices, electronic credit notes and associated data | The Tax Procedures Law period | Ministerial Decision No. 243 of 2025, Article 11 (as described in the MoF Electronic Invoicing Guidelines, section 5.4) |
+
+Longer periods apply in some cases (Cabinet Decision No. 74 of 2023, Article 3(2)):
+
+- 4 more years, or until a dispute is settled, if you are in a dispute with the FTA;
+- 4 more years during a tax audit, or if the FTA told you it intends to audit;
+- 1 more year after a voluntary disclosure made in the fifth year.
+
+The Ministry of Finance announced on 1 April 2026 a further 2 years for tax periods covered by a
+refund claim the FTA has not yet decided.
+
+The general rule for real estate (7 years) applies "unless the Tax Law states otherwise". The VAT
+Executive Regulation states 15 years for real estate records. If you deal in real estate, keep those
+records for 15 years.
+
+In practice: keep everything for at least 7 years after the end of each financial year (Corporate
+Tax), 10 years for capital assets, and 15 years for real estate. Keep records longer while an audit,
+dispute or refund claim is open.
+
+### 12.2 What Fiscenvo does
+
+- Fiscenvo never deletes issued invoices, credit notes, filed returns, journal entries or the audit log
+  automatically. There is no function to delete a company.
+- The trash deletes records 30 days after a person deleted them (9.4). This can include an expense or
+  an uploaded document that was deleted before its VAT period was filed. Issued invoices, credit notes
+  and expenses in filed periods can never be deleted.
+- Assistant chats are deleted 90 days after the last message. They are not accounting records.
+- Receipt files stay attached to their expenses for as long as the expense exists.
+
+### 12.3 What you must do
+
+- Keep your subscription or your server running for the whole retention period, or keep database
+  backups and the company recovery key for that period. Without the recovery key or a member's
+  password, nobody can read the data.
+- Before you close an account or stop using Fiscenvo, download:
+  - the **Full backup (JSON)**;
+  - the FAF for each year;
+  - the VAT return exports for each period;
+  - the receipt and document files. The backup does not include them, so keep the originals or
+    download them from each expense.
+- The FTA may ask for records in Arabic (Federal Decree-Law No. 28 of 2022, Article 5). Fiscenvo prints
+  invoices in English and Arabic; other records may need a translation.
+
+### 12.4 Sources
+
+All read on 11 December 2026:
+
+| Source | Address |
+| ------ | ------- |
+| Federal Decree-Law No. 8 of 2017 on VAT and its amendments (FTA, unofficial translation) | https://tax.gov.ae/DataFolder/Files/Legislation/Federal%20Decree-Law%20No.%208%20of%202017%20and%20amendments%20-%20For%20Publishing.pdf |
+| Cabinet Decision No. 52 of 2017, Executive Regulation of the VAT Decree-Law, and its amendments (MoF) | https://mof.gov.ae/wp-content/uploads/2026/10/Cabinet-Decision-No.-52-of-2017-of-the-Executive-Regulation-of-Federal-Decree-Law-No-8-of-2017-and-its-amendments_En.pdf |
+| Federal Decree-Law No. 28 of 2022 on Tax Procedures and its amendments (FTA) | https://tax.gov.ae/Datafolder/Files/Legislation/2025/Federal%20Decree-Law%20No.%2028%20of%202022%20-%20publishing%2003%2012%202025.pdf |
+| Cabinet Decision No. 74 of 2023, Executive Regulation of the Tax Procedures Law (FTA) | https://tax.gov.ae/Datafolder/Files/Legislation/Cabinet%20Decision%20No.%2074%20of%202023%20on%20Executive%20Regulation%20of%20Federal%20Decree-Law%20No.%2028%20of%202022%20on%20Tax%20Procedures%20-%20For%20Publishing.pdf |
+| MoF announcement of the 2026 amendments to Cabinet Decision No. 74 of 2023 | https://mof.gov.ae/en/news/ministry-of-finance-announces-amendments-to-tax-procedures-executive-regulations-effective-april-2026/ |
+| Federal Decree-Law No. 47 of 2022 on Corporate Tax and its amendments (MoF) | https://mof.gov.ae/wp-content/uploads/2026/01/Federal-Decree-Law-No.-47-of-2022-and-its-amendments-en-v13.1.26.pdf |
+| UAE Electronic Invoicing Guidelines, version 2.1, 25 November 2026 (MoF) | https://mof.gov.ae/wp-content/uploads/2026/10/UAE-Electronic-Invoicing-Guidelines_En.pdf |
+
+The English texts are unofficial translations; the Arabic text is authoritative. Laws change: check
+the current text before you rely on these periods.
+
+---
+
+## 13. Security
+
+### 13.1 Two-step sign-in
+
+Every account has a second step: a passkey, or a password plus a code from an authenticator app. A
+password alone never opens company data. You manage your methods in **Settings → Security**:
+**Change password**, **Two-factor authentication**, **Passkeys** and **Active sessions**.
+
+### 13.2 Passkeys
+
+A passkey signs you in with Face ID, Touch ID, Windows Hello, your phone or a security key. It also
+unlocks your encrypted data, so it replaces both the password and the code. Fiscenvo accepts only
+passkeys that can do this (the WebAuthn PRF extension); if your browser cannot, it tells you to use an
+authenticator app instead. Adding a passkey needs your password. Details:
+[PASSKEYS.md](../PASSKEYS.md).
+
+### 13.3 Sessions
+
+- Each session is bound to one browser and one network. A copied session cookie does not work on
+  another device: Fiscenvo ends the session and records the attempt.
+- A session ends after 12 hours, or after 60 minutes without activity (the operator can change these).
+- **Settings → Security → Active sessions** lists your sessions. Choose **Sign out** on any you do not
+  recognise.
+
+### 13.4 Encryption per company
+
+- Each company has its own random encryption key. It encrypts customers, invoices, expenses,
+  documents, the books, bank, payroll, returns, the company profile and every stored password.
+- The company key is locked separately for each member, with that member's own key. There is no
+  master key on the server: a stolen database, even with the server's settings, reveals no business
+  data.
+- When a member is removed, the company key is replaced and all data is re-encrypted.
+- Some information is not encrypted, because the service needs it: users' names and emails, document
+  numbers, statuses and dates, the tax calendar and network addresses for the security log. The
+  operator protects it with disk encryption.
+
+### 13.5 Data residency in the UAE
+
+The operator decides where data is stored: the server, the database and the backups should be in a UAE
+region. With the server setting `DATA_RESIDENCY=ae`, Fiscenvo also sends company data only to services
+the operator has approved as in-country. Other services (for example an AI provider abroad) are
+switched off, and the app shows the badge **Data stays in the UAE**. `GET /api/health` reports the
+mode.
+
+AI is off by default in every company. Only an owner or admin can switch it on, in **Settings → AI
+assistant**, and their decision is recorded.
+
+### 13.6 Security alerts
+
+Fiscenvo emails you, in English and Arabic, about a sign-in from a new device or network, 5 failed
+sign-ins within 15 minutes, a password change or reset, a change to your passkeys or authenticator
+app, an account recovery, a session ended for use from another device, a new API token, and a reused
+connected-app token. Owners and admins are also emailed when a member is invited, joins or is removed,
+when the company key is rotated or the recovery key is replaced, and when the AI provider refuses the
+company's key.
+
+### 13.7 If you suspect misuse
+
+1. Open **Settings → Security**. Check **Recent security activity** and **Active sessions**.
+2. Choose **Sign out** for every session you do not recognise.
+3. Change your password.
+4. In **Settings → Integrations**, revoke any token you do not recognise.
+5. Tell an owner or admin. They can check **Team → Audit log** and remove a member with **Revoke
+   access**, which also replaces the company key.
+6. If you think the recovery key was exposed, an owner creates a new one in **Team → New recovery
+   key**.
+7. Report it to the operator, who can review the server's security log.
+
+---
+
+## 14. For auditors
+
+### 14.1 Get access
+
+1. Ask an owner or admin to invite you with the **Viewer** role (2.6).
+2. Create your account, confirm your email and set up two-step sign-in.
+
+A viewer can read everything except payroll, and cannot change anything. A viewer cannot download the
+FAF, open the audit log, or make the CSV exports and the full backup. Ask the company for those.
+
+### 14.2 What to request
+
+| Item | Who can produce it | Where |
+| ---- | ------------------ | ----- |
+| FTA Audit File (FAF) for the audit period | Owner or admin (complete); accountant (without payroll) | **Tax → FTA Audit File (FAF)** |
+| VAT returns with filing references | Any member | **Tax → Returns**; **Export JSON** or **Export CSV** |
+| VAT summary report | Any member | **Tax → VAT summary report** |
+| Trial balance, general ledger, profit and loss, balance sheet | Any member (payroll only for owner and admin) | **Accounting → Reports** |
+| Audit log | Owner or admin (latest 100); the operator (full history) | **Team → Audit log** |
+| Invoices, credit notes and expenses | Accountant and above | **Settings → Import / Export** (CSV) |
+
+### 14.3 Confirm the build
+
+1. Open **Settings → Preferences → About**, or `GET /api/health`.
+2. Check that it says **Official build**.
+3. Compare the SHA-256 checksum of the running server program with the signed checksum list of that
+   release, as described in [RELEASES.md](../RELEASES.md).
+4. Check that the `ProductVersion` field in the FAF names the same version and commit.
+
+A community build is not the accredited product (section 1).
+
+### 14.4 Checks you can perform
+
+- **Numbering:** invoice and credit note numbers run without gaps in each series.
+- **Immutability:** an issued invoice has no edit or delete action.
+- **Period lock:** issuing an invoice dated in a filed VAT period is refused.
+- **Reconciliation:** the FAF check shows **Reconciles** for sales, purchases and the ledger, and any
+  difference between the file and the filed return equals the adjustments entered in that return.
+- **Approval trail:** each filed return shows who approved it and when, and the FTA reference; the
+  audit log has the matching `filing.approved` and `filing.filed` entries.
+- **Exports:** each FAF download appears as `faf.exported`.
+
+### 14.5 Where the evidence is
+
+| Topic | Evidence |
+| ----- | -------- |
+| Security requirements (MFA, encryption, monitoring, residency, continuity) | [COMPLIANCE.md](../COMPLIANCE.md) and its tests: `backend/tests/mfa.rs`, `passkeys.rs`, `smtp.rs`, `ai_scope.rs`, `residency.rs`, `shared_state.rs`, `integrations.rs`, `api_flow.rs` |
+| Audit file | [FAF.md](../FAF.md), `backend/tests/faf.rs` |
+| Filing workflow and period lock | [TAX-FILING.md](../TAX-FILING.md), `backend/tests/phase2.rs` |
+| Corporate Tax rules and sources | [CORPORATE-TAX.md](../CORPORATE-TAX.md) |
+| E-invoices | [E-INVOICING.md](../E-INVOICING.md); every scenario checked against the official schema and rules in CI |
+| Encryption, sessions, backups, incidents | [SECURITY-MODEL.md](../SECURITY-MODEL.md), [OPERATIONS.md](../OPERATIONS.md) |
+| Release integrity | [RELEASES.md](../RELEASES.md); the CI history on GitHub |
+
+---
+
+## Appendix: glossary
+
+| Term | Meaning |
+| ---- | ------- |
+| **ASP** | Accredited Service Provider. The company that exchanges your e-invoices over the Peppol network and reports them to the FTA. |
+| **Audit log** | The list of recorded actions in a company: who, what, when and from which network address. |
+| **B2C** | A sale to a consumer: an individual without a TRN. It gets a simplified tax invoice and is not an e-invoice. |
+| **Community build** | A copy of Fiscenvo built from the source code by anyone other than the vendor's release workflow, or changed. Not the accredited product. |
+| **Company key** | The random key that encrypts one company's data. Each member holds a locked copy of it. |
+| **Credit note** | A document that reduces or cancels an issued invoice. In VAT terms, a tax credit note. |
+| **Date of supply** | The date the goods or services were supplied. It decides the VAT period when it differs from the issue date. |
+| **EmaraTax** | The FTA's online portal, where returns are filed. |
+| **FAF** | FTA Audit File: a CSV file with company details, purchases, supplies and the general ledger for a period, in the FTA's format. |
+| **FTA** | Federal Tax Authority of the UAE. |
+| **Official build** | The vendor's signed release, built by the release workflow. Its checksum matches the signed checksum list. |
+| **Passkey** | A sign-in method that uses your device's biometrics, PIN or a security key instead of a password and code. |
+| **Peppol** | The international network over which e-invoices are exchanged. |
+| **Period lock** | After a VAT return is marked as filed, documents dated in that period can no longer be issued, changed or deleted. |
+| **PINT AE** | The UAE e-invoice format, based on Peppol PINT and UBL 2.1. |
+| **QFZP** | Qualifying Free Zone Person: a free zone company that can pay 0% Corporate Tax on qualifying income. |
+| **Recovery key** | The key shown once when a company is created. It restores owner access to the company's encrypted data after a lost password. |
+| **Reverse charge** | The buyer, not the seller, accounts for the VAT. Used for imported services and for some domestic goods (gold, electronic devices, hydrocarbons). |
+| **Scope (API token)** | What a token may do: Read only, Read and write, or Full control. |
+| **Simplified tax invoice** | A shorter tax invoice allowed when the buyer is not VAT-registered. |
+| **Small Business Relief (SBR)** | A Corporate Tax relief that treats taxable income as nil when revenue is AED 3 million or less, for periods ending by 31 December 2029. |
+| **Stagger** | Which months your VAT periods start in, set by the FTA on your registration certificate. |
+| **Tax Group** | A parent company and its subsidiaries of 95% or more that file one Corporate Tax return. |
+| **TIN** | Tax Identification Number: the first 10 digits of the TRN. Used as the e-invoicing address. |
+| **TOTP** | Time-based one-time password: the 6-digit code from an authenticator app. |
+| **TRN** | Tax Registration Number: the 15-digit number the FTA gives a registered business. |
+| **VAT 201** | The UAE VAT return form. |
+| **Voluntary disclosure** | The FTA form to correct a return that was already filed, when the error is larger than a later return may correct. |

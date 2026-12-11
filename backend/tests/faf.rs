@@ -160,6 +160,9 @@ async fn fta_audit_file() {
     assert_eq!(c.len(), 12);
     assert_eq!((c[0], c[1], c[2]), ("Falcon Trading  LLC", "فالكون للتجارة", "100123456700003"), "commas removed");
     assert_eq!((c[7], c[8], c[11]), ("01-10-2026", "31-12-2026", "FAFv1.0.0"));
+    // ProductVersion names the build: a test binary is never the official release.
+    assert_eq!(c[10], fiscenvo::version::product());
+    assert!(c[10].starts_with(&format!("Fiscenvo {} (community build", env!("CARGO_PKG_VERSION"))), "{}", c[10]);
 
     let (purchases, pend) = table(&rows, "PurcDataStart", "PurcDataEnd");
     assert_eq!(purchases.len(), 3);

@@ -705,7 +705,7 @@ pub fn tables(company: &str, title: &str, sheets: &[Sheet]) -> Result<Vec<u8>, S
 
 fn finish(l: &Layout, title: &str) -> Result<Vec<u8>, String> {
     let mut doc = Document::new();
-    doc.set_metadata(Metadata::new().title(title.trim().to_string()).creator("Fiscenvo".into()));
+    doc.set_metadata(Metadata::new().title(title.trim().to_string()).creator(crate::version::product()));
     draw(&mut doc, l);
     doc.finish().map_err(|e| format!("PDF: {e:?}"))
 }
@@ -768,7 +768,7 @@ pub fn bundle(c: &Cover, attachments: &[Attachment]) -> Result<Vec<u8>, String> 
         }
     }
     let mut doc = Document::new();
-    doc.set_metadata(Metadata::new().title(c.title.trim().to_string()).creator("Fiscenvo".into()));
+    doc.set_metadata(Metadata::new().title(c.title.trim().to_string()).creator(crate::version::product()));
     draw(&mut doc, &l);
     let size = PageSettings::from_wh(W, H).expect("A4 is a valid size");
     for a in attachments {
@@ -1056,5 +1056,7 @@ mod tests {
         let text = String::from_utf8_lossy(&pdf);
         assert!(pdf.starts_with(b"%PDF"));
         assert!(text.matches("/Type/Page").count() - text.matches("/Type/Pages").count() > 1);
+        // The document metadata names the build that made it (docs/RELEASES.md).
+        assert!(text.contains(&format!("/Creator({})", crate::version::product())), "creator in /Info");
     }
 }

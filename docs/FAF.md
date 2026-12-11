@@ -44,7 +44,7 @@ The file has four tables, in this order.
 | TaxAgencyName, TAN, TaxAgentName, TAAN | Empty (see open points) |
 | PeriodStart, PeriodEnd | The chosen period |
 | FAFCreationDate | Today (UAE) |
-| ProductVersion | `Fiscenvo <version>` |
+| ProductVersion | The build: `Fiscenvo <version> (official build <commit>)`, or `community build` for any copy not made by the release workflow ([RELEASES.md](RELEASES.md)) |
 | FAFVersion | `FAFv1.0.0` |
 
 ### 2. Purchase listing

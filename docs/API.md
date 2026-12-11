@@ -586,7 +586,7 @@ Issued invoices minus issued credit notes, by issue date.
 
 ## Misc
 
-`GET /api/health` → `{ "ok": true, "version": "x.y.z" }` (no auth).
+`GET /api/health` → `{ "ok": true, "version": "x.y.z", "build": {…}, … }` (no auth; `build` below).
 
 ---
 
@@ -594,8 +594,15 @@ Issued invoices minus issued credit notes, by issue date.
 
 ## Instance features
 
-`GET /api/health` → `{ ok, version, email: boolean, residency }`. `email` is `true` when SMTP is configured;
+`GET /api/health` → `{ ok, version, build, email: boolean, residency }`. `email` is `true` when SMTP is configured;
 the UI shows "Forgot password?" only then. `GET /api/me` also returns `features: { email: boolean }`.
+
+`build` = `{ version, commit, built, official: boolean, product, binary_sha256 }`: which build runs
+([RELEASES.md](RELEASES.md)). `commit` and `built` are empty strings unless the build set them; `official` is
+`true` only for the release workflow's builds; `product` is the text used in the FAF `ProductVersion`, PDF
+metadata and export `generator` fields (`Fiscenvo 0.1.0 (official build 1a2b3c4d5e6f)`); `binary_sha256` is
+the SHA-256 of the running program (`null` if it cannot be read), to compare with the release's signed
+`SHA256SUMS`.
 
 `residency` = `{ mode: "off" | "ae", services: { anthropic, openai, xai, google, qwen, deepseek, stripe, gleif: boolean } }`:
 in `ae` mode a service is `true` only when its host is in `RESIDENCY_ALLOWED_HOSTS`; the UI disables the

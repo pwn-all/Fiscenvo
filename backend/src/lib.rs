@@ -53,6 +53,7 @@ pub mod team;
 pub mod transfer_pricing;
 pub mod trash;
 pub mod validate;
+pub mod version;
 pub mod voice;
 pub mod web;
 pub mod webhooks;
@@ -223,7 +224,7 @@ async fn health(axum::extract::State(st): axum::extract::State<AppState>) -> Jso
         },
     });
     Json(
-        json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "email": st.mailer.is_some(), "residency": residency }),
+        json!({ "ok": true, "version": version::VERSION, "build": version::info().await, "email": st.mailer.is_some(), "residency": residency }),
     )
 }
 
