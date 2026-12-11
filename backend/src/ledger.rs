@@ -1192,6 +1192,10 @@ impl Books {
     pub fn pl(&self, postings: &[Posting], from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
         pl_of(postings, &self.chart, from, to, basis)
     }
+    /// The balance sheet at `as_of` from postings already derived; `year_start` splits the earnings.
+    pub fn balance_sheet(&self, postings: &[Posting], as_of: Date, year_start: Date, basis: Basis) -> BalanceSheet {
+        balance_sheet_of(postings, &self.chart, as_of, year_start, basis)
+    }
     pub fn account(&self, code: &str) -> Account {
         self.chart.get(code)
     }

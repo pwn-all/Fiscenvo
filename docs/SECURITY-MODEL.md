@@ -21,7 +21,8 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
   observe data of users who log in during that time.
 - **Metadata is plaintext:** user emails and display names, row counts, timestamps, invoice numbers,
   draft/issued status, membership roles, expense dates, document file types and sizes, trash timestamps,
-  the tax calendar (VAT period length, period start, financial year end) and filing statuses. Reminders
+  the tax calendar (VAT period length, period start, financial year end), filing statuses, and the next
+  send day and delivery history (status, period, recipient count) of management packs. Reminders
   need the calendar while nobody is logged in. Everything a customer, line item, amount, address,
   identifier, note, receipt, logo, tax figure or credential contains is encrypted.
   The audit log (`audit_log.details`) is plaintext too, so it holds only row ids, statuses, counts

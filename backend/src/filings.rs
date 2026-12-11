@@ -171,7 +171,7 @@ pub const CT_CHECKLIST: [&str; 5] =
     ["revenue_complete", "expenses_complete", "adjustments_reviewed", "sbr_decision", "financials_ready"];
 
 /// EmaraTax VAT 201 box labels (used in exports).
-const VAT_LABELS: [(&str, &str); 20] = [
+pub(crate) const VAT_LABELS: [(&str, &str); 20] = [
     ("1a", "Standard rated supplies in Abu Dhabi"),
     ("1b", "Standard rated supplies in Dubai"),
     ("1c", "Standard rated supplies in Sharjah"),

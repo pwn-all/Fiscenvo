@@ -11,9 +11,10 @@
 	import Accounts from '#lib/components/ledger/Accounts.svelte';
 	import FixedAssets from '#lib/components/ledger/FixedAssets.svelte';
 	import Budgets from '#lib/components/ledger/Budgets.svelte';
+	import CustomReports from '#lib/components/CustomReports.svelte';
 
-	type Tab = 'reports' | 'budgets' | 'journal' | 'accounts' | 'assets' | 'settings';
-	const TABS: Tab[] = ['reports', 'budgets', 'journal', 'accounts', 'assets', 'settings'];
+	type Tab = 'reports' | 'custom' | 'budgets' | 'journal' | 'accounts' | 'assets' | 'settings';
+	const TABS: Tab[] = ['reports', 'custom', 'budgets', 'journal', 'accounts', 'assets', 'settings'];
 	const cid = $derived(page.params.cid!);
 	let tab = $state<Tab>(TABS.includes(page.url.searchParams.get('tab') as Tab) ? (page.url.searchParams.get('tab') as Tab) : 'reports');
 	let settings = $state<LedgerSettings | null>(null);
@@ -53,6 +54,8 @@
 		<div class="skeleton" style="height: 320px"></div>
 	{:else if tab === 'reports'}
 		<Reports {cid} {accounts} basis={settings.basis} />
+	{:else if tab === 'custom'}
+		<CustomReports {cid} />
 	{:else if tab === 'budgets'}
 		<Budgets {cid} {accounts} basis={settings.basis} />
 	{:else if tab === 'journal'}

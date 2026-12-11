@@ -31,6 +31,7 @@ import * as crm from './modules/crm.ts';
 import * as calls from './modules/calls.ts';
 import * as outreach from './modules/outreach.ts';
 import * as setup from './modules/setup.ts';
+import * as reports from './modules/reports.ts';
 
 export const en = {
 	...coreEn,
@@ -62,6 +63,7 @@ export const en = {
 	...calls.en,
 	...outreach.en,
 	...setup.en,
+	...reports.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -98,4 +100,5 @@ export const ar: Record<Key, string> = {
 	...calls.ar,
 	...outreach.ar,
 	...setup.ar,
+	...reports.ar,
 };

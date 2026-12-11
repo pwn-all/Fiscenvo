@@ -361,7 +361,7 @@ async fn billed_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<U
 }
 
 /// Member names of the company (also of people who left but still own entries).
-async fn member_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
+pub(crate) async fn member_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
     let rows = sqlx::query(
         "SELECT u.id, u.name FROM users u WHERE u.id IN \
          (SELECT user_id FROM memberships WHERE company_id = $1 UNION SELECT user_id FROM time_entries WHERE company_id = $1)",

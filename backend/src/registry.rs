@@ -15,7 +15,7 @@ use crate::error::AppResult;
 use crate::ledger::{Basis, Posting};
 use crate::{
     AppState, agent, bank, bankfeeds, budgets, consolidation, contracts, corporate_tax, crm, faf, inbound,
-    integrations, items, ledger, migrate, passkeys, payroll, projects, purchasing, sales, smtp, voice,
+    integrations, items, ledger, migrate, packs, passkeys, payroll, projects, purchasing, reports, sales, smtp, voice,
 };
 
 // ---------------------------------------------------------------------------
@@ -213,6 +213,8 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     projects::ROTATED,
     purchasing::ROTATED,
     budgets::ROTATED,
+    reports::ROTATED,
+    packs::ROTATED,
     smtp::ROTATED,
     migrate::ROTATED,
     crm::ROTATED,
@@ -257,13 +259,15 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     Ok(all)
 }
 
-/// Due work that needs the company key: recurring invoices, reminders, bank rules.
+/// Due work that needs the company key: recurring invoices, reminders, bank rules, management packs.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     Ok(json!({
         "sales": sales::automate(st, ctx).await?,
         // Feeds first, so rules and matching below also see the lines that just arrived.
         "bank_feeds": bankfeeds::automate(st, ctx).await?,
         "bank": bank::automate(st, ctx).await?,
+        // Last: a pack reports on the books as the steps above left them.
+        "packs": packs::automate(st, ctx).await?,
     }))
 }
 
@@ -300,6 +304,8 @@ pub fn private_routes() -> Router<AppState> {
         .merge(projects::routes())
         .merge(purchasing::routes())
         .merge(budgets::routes())
+        .merge(reports::routes())
+        .merge(packs::routes())
         .merge(consolidation::routes())
         .merge(crate::messengers::routes())
         .merge(crate::outreach::routes())

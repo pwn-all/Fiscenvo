@@ -12,6 +12,7 @@ Each module documents its own endpoints and behaviour:
 | ------ | -------- |
 | Ledger, reports, fixed assets | [LEDGER.md](LEDGER.md) |
 | Budgets against actuals | [BUDGETS.md](BUDGETS.md) |
+| Custom reports and scheduled management packs | [REPORTS.md](REPORTS.md) (`/custom-reports`, `/custom-reports/:id/run`, `/custom-reports/:id/export?format=csv\|xlsx\|pdf`, `/report-packs`, `/report-packs/:id/email`) |
 | Group consolidation (account-level `/api/groups`) | [CONSOLIDATION.md](CONSOLIDATION.md) |
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover }`) |
 | Items and inventory | [ITEMS.md](ITEMS.md) |
@@ -32,7 +33,7 @@ Each module documents its own endpoints and behaviour:
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
-reminders and bank rules. The app calls it when a member opens it; an API token with the full scope can
+reminders, bank rules and management packs (`packs: {sent, failed}`, [REPORTS.md](REPORTS.md)). The app calls it when a member opens it; an API token with the full scope can
 call it from a scheduler (it issues and emails due invoices). The server never holds a company key on its own, except for companies with linked messenger
 chats ([MESSENGERS.md](MESSENGERS.md)) or the autonomous assistant on ([OUTREACH.md](OUTREACH.md)).
 When an owner or admin opens a company whose messenger links or assistant grant were revoked because

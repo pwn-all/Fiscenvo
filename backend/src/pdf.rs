@@ -19,6 +19,7 @@ use crate::calc::Totals;
 use crate::company::{Address, CompanyProfile};
 use crate::customers::Customer;
 use crate::invoices::InvoiceInput;
+use crate::io::Sheet;
 use crate::sales::grouped;
 
 const REGULAR: &[u8] = include_bytes!("../assets/fonts/IBMPlexSansArabic-Regular.ttf");
@@ -584,6 +585,107 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     finish(&l, &format!("{title_en} {}", d.number))
 }
 
+/// `1234.5` → `1,234.50`, `12` → `12`; anything that is not a number stays as it is.
+fn figure(v: &str) -> String {
+    match v.parse::<Decimal>() {
+        Ok(d) if v.contains('.') => grouped(d),
+        Ok(d) => grouped(d).trim_end_matches(".00").to_string(),
+        Err(_) => v.to_string(),
+    }
+}
+
+/// Cuts `text` with an ellipsis to fit `max` points.
+fn fit(sh: &Shaper, text: &str, size: f32, bold: bool, max: f32) -> String {
+    let width = sh.width(text, size, bold);
+    if width <= max {
+        return text.to_string();
+    }
+    // Start from the proportional length and step back: shaping every prefix would be quadratic.
+    let mut keep = (text.chars().count() as f32 * max / width) as usize;
+    loop {
+        let cut = format!("{}…", text.chars().take(keep).collect::<String>().trim_end());
+        if keep == 0 || sh.width(&cut, size, bold) <= max {
+            return cut;
+        }
+        keep -= 1;
+    }
+}
+
+/// Report tables (custom reports, management packs). Each sheet starts a page with its title and note,
+/// the header row repeats on every page, numeric columns are right-aligned with thousands separators,
+/// and columns share the page width by their content (text too wide is cut with an ellipsis).
+pub fn tables(company: &str, title: &str, sheets: &[Sheet]) -> Result<Vec<u8>, String> {
+    let mut l = Layout { sh: Shaper::new(), pages: Vec::new() };
+    let content = W - 2.0 * M;
+    let top = M + 20.0;
+    for s in sheets {
+        l.pages.push(Vec::new());
+        let mut y = top;
+        l.text(M, y, 14.0, true, INK, &s.title);
+        l.text(M, y + 18.0, 9.0, false, MUTED, &s.note);
+        y += 40.0;
+        let size = if s.header.len() > 6 { 7.0 } else { 8.5 };
+        let (row_h, pad) = (size * 1.9, 8.0);
+        let numeric = |c: usize| s.numeric.get(c) == Some(&true);
+        let shown = |c: usize, v: &str| if numeric(c) { figure(v) } else { v.to_string() };
+        let mut widths: Vec<f32> = s.header.iter().map(|h| l.sh.width(h, size, true)).collect();
+        for r in s.rows.iter().take(100) {
+            for (c, v) in r.iter().enumerate().take(widths.len()) {
+                widths[c] = widths[c].max(l.sh.width(&shown(c, v), size, false).min(content / 2.0));
+            }
+        }
+        let scale = content / widths.iter().map(|w| w + pad).sum::<f32>().max(1.0);
+        let widths: Vec<f32> = widths.iter().map(|w| (w + pad) * scale).collect();
+        let draw_row = |l: &mut Layout, y: f32, cells: &[String], bold: bool| {
+            let mut x = M;
+            for (c, w) in widths.iter().enumerate() {
+                let text = fit(&l.sh, &cells.get(c).map(|v| shown(c, v)).unwrap_or_default(), size, bold, w - pad);
+                if numeric(c) {
+                    l.right(x + w - pad / 2.0, y, size, bold, INK, &text);
+                } else {
+                    l.text(x + pad / 2.0, y, size, bold, INK, &text);
+                }
+                x += w;
+            }
+        };
+        let header = |l: &mut Layout, y: f32| {
+            l.rect(M, y - size - 3.0, content, row_h, SHADE);
+            draw_row(l, y, &s.header, true);
+        };
+        header(&mut l, y);
+        y += row_h;
+        if s.rows.is_empty() {
+            l.text(M + pad / 2.0, y, size, false, MUTED, &bi("No rows", "لا توجد بيانات"));
+        }
+        for (i, r) in s.rows.iter().enumerate() {
+            if y + row_h > BOTTOM {
+                l.pages.push(Vec::new());
+                y = top;
+                header(&mut l, y);
+                y += row_h;
+            }
+            let strong = s.strong.contains(&i);
+            if strong {
+                l.rect(M, y - size - 3.0, content, 0.6, RULE);
+            }
+            draw_row(&mut l, y, r, strong);
+            y += row_h;
+        }
+    }
+    if l.pages.is_empty() {
+        l.pages.push(Vec::new());
+    }
+    let pages = l.pages.len();
+    for (p, page) in l.pages.iter_mut().enumerate() {
+        let mut footer = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+        footer.rect(M, H - 40.0, content, 0.6, RULE);
+        footer.text(M, H - 26.0, 7.5, false, MUTED, &format!("{company} · {title}"));
+        footer.right(W - M, H - 26.0, 7.5, false, MUTED, &format!("{} / {pages}", p + 1));
+        page.extend(footer.pages.pop().unwrap_or_default());
+    }
+    finish(&l, title)
+}
+
 fn finish(l: &Layout, title: &str) -> Result<Vec<u8>, String> {
     let mut doc = Document::new();
     doc.set_metadata(Metadata::new().title(title.trim().to_string()).creator("Fiscenvo".into()));
@@ -811,6 +913,35 @@ mod tests {
         let text = String::from_utf8_lossy(&pdf);
         let pages = text.matches("/Type/Page").count() - text.matches("/Type/Pages").count();
         assert!(pages > 1, "expected several pages, found {pages}");
+    }
+
+    #[test]
+    fn report_tables_paginate_and_format_figures() {
+        assert_eq!(
+            (figure("1234567.5"), figure("-12"), figure("1.50"), figure("n/a")),
+            ("1,234,567.50".into(), "-12".into(), "1.50".into(), "n/a".into())
+        );
+        let sh = Shaper::new();
+        assert_eq!(fit(&sh, "short", 9.0, false, 200.0), "short");
+        let cut = fit(&sh, &"Consulting services ".repeat(10), 9.0, false, 80.0);
+        assert!(cut.ends_with('…') && sh.width(&cut, 9.0, false) <= 80.0, "{cut}");
+        let sheet = |title: &str, n: usize| Sheet {
+            title: title.into(),
+            note: "1 Jan 2026 – 31 Mar 2026".into(),
+            header: vec!["Customer".into(), "Invoices".into(), "Net (AED)".into()],
+            numeric: vec![false, true, true],
+            rows: (0..n).map(|i| vec![format!("شركة النور {i}"), i.to_string(), format!("{i}000.50")]).collect(),
+            strong: vec![n.saturating_sub(1)],
+        };
+        let pdf = tables("Falcon Trading LLC", "Monthly pack", &[sheet("Sales by customer", 120), sheet("Empty", 0)])
+            .unwrap();
+        if let Ok(path) = std::env::var("PDF_TABLES_SAMPLE") {
+            std::fs::write(path, &pdf).unwrap(); // to look at the layout
+        }
+        assert!(pdf.starts_with(b"%PDF-"));
+        let text = String::from_utf8_lossy(&pdf);
+        let pages = text.matches("/Type/Page").count() - text.matches("/Type/Pages").count();
+        assert!(pages >= 4, "120 rows span pages and the second sheet starts its own: {pages}");
     }
 
     #[test]

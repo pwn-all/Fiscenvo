@@ -387,6 +387,16 @@ async fn load_runs(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Run>> {
     rows.iter().map(|r| decode_run(ctx, r)).collect()
 }
 
+/// Every run line with its month (first day) and the run's status, for custom reports. Admins only.
+pub(crate) async fn report_lines(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Date, String, RunLine)>> {
+    ctx.require(Role::Admin)?;
+    Ok(load_runs(st, ctx)
+        .await?
+        .into_iter()
+        .flat_map(|r| r.data.lines.into_iter().map(move |l| (r.month, r.status.clone(), l)))
+        .collect())
+}
+
 async fn load_run(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Run> {
     let r = sqlx::query("SELECT id, month, status, data FROM payroll_runs WHERE id = $1 AND company_id = $2")
         .bind(id)

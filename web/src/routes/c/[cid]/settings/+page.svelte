@@ -30,8 +30,9 @@
 	import SmtpSettings from '#lib/components/SmtpSettings.svelte';
 	import AgentSettings from '#lib/components/AgentSettings.svelte';
 	import MailboxSettings from '#lib/components/MailboxSettings.svelte';
+	import ReportPacks from '#lib/components/ReportPacks.svelte';
 
-	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'integrations' | 'data' | 'security' | 'preferences';
+	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
 	let tab = $state<Tab>((page.url.searchParams.get('tab') as Tab) || 'company');
 
@@ -294,6 +295,7 @@
 		{ id: 'payments', label: t('set.tab_payments') },
 		{ id: 'tax', label: t('set.tab_tax') },
 		{ id: 'ai', label: t('set.tab_ai') },
+		...(isAdmin() ? [{ id: 'packs' as const, label: t('mp.tab') }] : []),
 		{ id: 'integrations', label: t('intg.tab') },
 		{ id: 'data', label: t('set.tab_data') },
 		{ id: 'security', label: t('set.tab_security') },
@@ -495,6 +497,8 @@
 				<AgentSettings {cid} />
 			</div>
 		{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
+	{:else if tab === 'packs'}
+		{#if isAdmin()}<ReportPacks {cid} />{:else}<div class="alert">{t('mp.admin_only')}</div>{/if}
 	{:else if tab === 'integrations'}
 		<Integrations {cid} />
 		{#if isAdmin()}<Webhooks {cid} />{/if}

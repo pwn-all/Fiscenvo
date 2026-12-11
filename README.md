@@ -139,6 +139,10 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   - profit and loss, balance sheet, trial balance and general ledger, on the accrual or cash basis.
 - **Budgets** by account and month, drafted from last year's figures, with budget against actual
   by month, quarter or year to date ([details](docs/BUDGETS.md)).
+- **Custom reports**: your own tables and charts from invoices, expenses, payments, customers, ledger
+  postings, VAT lines or time, with relative periods, grouping and totals, exported to CSV, Excel and PDF.
+  **Management packs** email them with the P&L, balance sheet, cash flow, aged receivables and VAT
+  summary on a weekly or monthly schedule ([details](docs/REPORTS.md)).
 - **Group consolidation** of your companies: profit and loss, balance sheet and trial balance with
   the trade between them eliminated by TRN ([details](docs/CONSOLIDATION.md)).
 - **Bank** ([details](docs/BANK.md)):

@@ -45,7 +45,7 @@ struct PasswordIn {
     password: String,
 }
 
-fn download(content_type: &str, filename: String, body: String) -> Response {
+pub(crate) fn download(content_type: &str, filename: String, body: impl IntoResponse) -> Response {
     (
         [
             (header::CONTENT_TYPE, content_type.to_string()),
@@ -122,7 +122,7 @@ async fn export_backup(
     Ok(download("application/json", name, serde_json::to_string_pretty(&backup).expect("serialises")))
 }
 
-fn csv(header: &[&str], rows: impl Iterator<Item = Vec<Value>>) -> String {
+pub(crate) fn csv(header: &[&str], rows: impl Iterator<Item = Vec<Value>>) -> String {
     // The BOM makes Excel open UTF-8 (Arabic names) correctly.
     let mut out = String::from("\u{feff}");
     out += &header.join(",");
@@ -273,6 +273,198 @@ async fn export_csv(
     };
     ctx.audit(&st.db, "data.exported", json!({ "format": file })).await;
     Ok(download("text/csv; charset=utf-8", file, body))
+}
+
+// ---------------------------------------------------------------------------
+// Report tables as XLSX (the PDF is in pdf.rs)
+// ---------------------------------------------------------------------------
+
+/// One report table for spreadsheet and PDF exports (custom reports, management packs).
+pub struct Sheet {
+    pub title: String,
+    /// A line under the title: period, basis.
+    pub note: String,
+    pub header: Vec<String>,
+    /// Columns holding numbers: numbers in XLSX, right-aligned in PDF.
+    pub numeric: Vec<bool>,
+    pub rows: Vec<Vec<String>>,
+    /// Rows drawn in bold (subtotals and totals).
+    pub strong: Vec<usize>,
+}
+
+pub const XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+fn xml_text(s: &str) -> String {
+    // XML 1.0 forbids most control characters, even escaped.
+    s.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Column letters of a 0-based index: 0 → A, 26 → AA.
+fn column_name(mut i: usize) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push(b'A' + (i % 26) as u8);
+        if i < 26 {
+            break;
+        }
+        i = i / 26 - 1;
+    }
+    out.reverse();
+    String::from_utf8(out).expect("ASCII")
+}
+
+/// One worksheet: title (row 1), note (row 2), header (row 4), then the rows.
+fn worksheet(s: &Sheet) -> String {
+    let mut xml = String::new();
+    let mut row = |r: usize, cells: Vec<(bool, &str)>, bold: bool| {
+        xml += &format!("<row r=\"{r}\">");
+        let style = if bold { " s=\"1\"" } else { "" };
+        for (i, (numeric, value)) in cells.into_iter().enumerate() {
+            let at = format!("{}{r}", column_name(i));
+            if numeric && value.parse::<rust_decimal::Decimal>().is_ok() {
+                xml += &format!("<c r=\"{at}\"{style}><v>{value}</v></c>");
+            } else if !value.is_empty() {
+                // Inline strings are never evaluated: a cell cannot become a formula.
+                xml += &format!("<c r=\"{at}\"{style} t=\"inlineStr\"><is><t>{}</t></is></c>", xml_text(value));
+            }
+        }
+        xml += "</row>";
+    };
+    row(1, vec![(false, &s.title)], true);
+    row(2, vec![(false, &s.note)], false);
+    row(4, s.header.iter().map(|h| (false, h.as_str())).collect(), true);
+    for (i, r) in s.rows.iter().enumerate() {
+        let cells = r.iter().enumerate().map(|(c, v)| (s.numeric.get(c) == Some(&true), v.as_str())).collect();
+        row(i + 5, cells, s.strong.contains(&i));
+    }
+    format!(
+        "{XML_HEAD}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{xml}</sheetData></worksheet>"
+    )
+}
+
+const XML_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const STYLES: &str = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"2\"><xf/><xf fontId=\"1\" applyFont=\"1\"/></cellXfs></styleSheet>";
+
+/// A workbook with one worksheet per sheet. Numeric cells are numbers, everything else inline text.
+pub fn xlsx(sheets: &[Sheet]) -> Vec<u8> {
+    let n = sheets.len();
+    // Sheet names: at most 31 characters, none of []:*?/\ and unique (the number prefix).
+    let names: Vec<String> = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let clean: String = s.title.chars().filter(|c| !"[]:*?/\\".contains(*c) && !c.is_control()).collect();
+            format!("{}. {clean}", i + 1).chars().take(31).collect()
+        })
+        .collect();
+    let overrides: String = (1..=n)
+        .map(|i| format!("<Override PartName=\"/xl/worksheets/sheet{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"))
+        .collect();
+    let list: String = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>", xml_text(name), i + 1, i + 1))
+        .collect();
+    let links: String = (1..=n)
+        .map(|i| format!("<Relationship Id=\"rId{i}\" Type=\"{REL}/worksheet\" Target=\"worksheets/sheet{i}.xml\"/>"))
+        .collect();
+    let mut files = vec![
+        (
+            "[Content_Types].xml".to_string(),
+            format!(
+                "{XML_HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>{overrides}</Types>"
+            ),
+        ),
+        (
+            "_rels/.rels".to_string(),
+            format!(
+                "{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{REL}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+            ),
+        ),
+        (
+            "xl/workbook.xml".to_string(),
+            format!(
+                "{XML_HEAD}<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{REL}\"><sheets>{list}</sheets></workbook>"
+            ),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels".to_string(),
+            format!(
+                "{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{links}<Relationship Id=\"rId{}\" Type=\"{REL}/styles\" Target=\"styles.xml\"/></Relationships>",
+                n + 1
+            ),
+        ),
+        ("xl/styles.xml".to_string(), format!("{XML_HEAD}{STYLES}")),
+    ];
+    files.extend(sheets.iter().enumerate().map(|(i, s)| (format!("xl/worksheets/sheet{}.xml", i + 1), worksheet(s))));
+    zip_stored(&files)
+}
+
+/// CRC-32 (IEEE 802.3), as zip needs it.
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 == 1 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// A zip of uncompressed entries, which is all an XLSX needs.
+// shortcut: stored, not deflated; a pack of a few thousand rows stays well under a megabyte. Deflate
+// (flate2 is already in the tree) if large exports become common.
+fn zip_stored(files: &[(String, String)]) -> Vec<u8> {
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    let le16 = |v: &mut Vec<u8>, n: usize| v.extend_from_slice(&(n as u16).to_le_bytes());
+    let le32 = |v: &mut Vec<u8>, n: u32| v.extend_from_slice(&n.to_le_bytes());
+    for (name, body) in files {
+        let (data, offset) = (body.as_bytes(), out.len() as u32);
+        let (crc, size) = (crc32(data), data.len() as u32);
+        // Local header: version 2.0, no flags, stored, dated 1980-01-01 00:00.
+        le32(&mut out, 0x0403_4b50);
+        for n in [20, 0, 0, 0, 0x21] {
+            le16(&mut out, n);
+        }
+        for n in [crc, size, size] {
+            le32(&mut out, n);
+        }
+        le16(&mut out, name.len());
+        le16(&mut out, 0);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        le32(&mut central, 0x0201_4b50);
+        for n in [20, 20, 0, 0, 0, 0x21] {
+            le16(&mut central, n);
+        }
+        for n in [crc, size, size] {
+            le32(&mut central, n);
+        }
+        for n in [name.len(), 0, 0, 0, 0] {
+            le16(&mut central, n);
+        }
+        le32(&mut central, 0);
+        le32(&mut central, offset);
+        central.extend_from_slice(name.as_bytes());
+    }
+    let (start, size) = (out.len() as u32, central.len() as u32);
+    out.extend_from_slice(&central);
+    le32(&mut out, 0x0605_4b50);
+    for n in [0, 0, files.len(), files.len()] {
+        le16(&mut out, n);
+    }
+    le32(&mut out, size);
+    le32(&mut out, start);
+    le16(&mut out, 0);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -693,6 +885,30 @@ mod tests {
     fn sequence_after_import() {
         assert_eq!(max_sequence(["INV-00007", "INV-00042", "CN-00003", "X"].into_iter(), "INV-"), 42);
         assert_eq!(max_sequence(std::iter::empty(), "INV-"), 0);
+    }
+
+    #[test]
+    fn xlsx_is_a_zip_with_typed_cells() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!([0, 25, 26, 27, 701].map(column_name), ["A", "Z", "AA", "AB", "ZZ"]);
+        let sheet = Sheet {
+            title: "Sales / month".into(),
+            note: "2026-01-01 – 2026-03-31".into(),
+            header: vec!["Month".into(), "Net (AED)".into()],
+            numeric: vec![false, true],
+            rows: vec![vec!["2026-01".into(), "1250.50".into()], vec!["=1+2 <b>".into(), "n/a".into()]],
+            strong: vec![1],
+        };
+        let file = xlsx(&[sheet]);
+        assert!(file.starts_with(b"PK\x03\x04") && file.windows(4).any(|w| w == b"PK\x05\x06"));
+        let text = String::from_utf8_lossy(&file);
+        assert!(text.contains("<c r=\"B5\"><v>1250.50</v></c>"), "numbers stay numbers");
+        assert!(
+            text.contains("<c r=\"A6\" s=\"1\" t=\"inlineStr\"><is><t>=1+2 &lt;b&gt;</t>"),
+            "text is never a formula"
+        );
+        assert!(text.contains("<c r=\"B6\" s=\"1\" t=\"inlineStr\"><is><t>n/a</t>"), "a non-number stays text");
+        assert!(text.contains("<sheet name=\"1. Sales  month\""), "sheet names drop / and get a number");
     }
 
     #[test]
