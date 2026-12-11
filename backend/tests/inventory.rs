@@ -445,3 +445,80 @@ async fn notes_billed_receipts_and_old_transfers() {
     let stock = ceo.ok("GET", &laptop_url, None).await["stock"].clone();
     assert_eq!((stock["locations"][&shop].as_str(), stock["locations"][&main].as_str()), (Some("3"), Some("6")));
 }
+
+/// Goods paid for in a filed period are reclassified when they arrive, in the open period; a link whose
+/// clearing entry would land in a filed period is refused.
+#[tokio::test]
+async fn a_purchase_in_a_filed_period_settles_when_the_goods_arrive() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let monitor = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Monitor", "item_type": "G", "unit_code": "H87", "price": "3000", "hs_code": "852852", "track_stock": true })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Paid in advance in March; March is filed before the goods arrive.
+    let bill = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-03-10", "supplier_name": "Gulf IT", "supplier_country": "AE", "description": "Monitors",
+                          "category": "cost_of_sales", "currency": "AED", "net_amount": "8000", "vat_amount": "0",
+                          "treatment": "zero", "recoverable_percent": "100" })),
+        )
+        .await;
+    let march = format!("{base}/filings/vat/2026-03-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{march}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{march}/approve"), None).await;
+    ceo.ok("POST", &format!("{march}/mark-filed"), Some(json!({ "reference": "FTA-VAT-3", "filed_at": "2026-04-20" })))
+        .await;
+    let l = format!("{base}/ledger/reports");
+    let filed_pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-03-01&to=2026-03-31"), None).await;
+    let filed_bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-03-31"), None).await;
+
+    let receipt = |date: &str| json!({ "kind": "receipt", "date": date, "quantity": "4", "unit_cost": "2000", "expense_id": bill["id"] });
+    let movements = format!("{base}/items/{monitor}/movements");
+    // Received in February, before a purchase in a filed month: the clearing would land in March.
+    let (status, err) = ceo.call("POST", &movements, Some(receipt("2026-02-20"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    ceo.ok("POST", &movements, Some(receipt("2026-05-04"))).await;
+
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-03-01&to=2026-03-31"), None).await;
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-03-31"), None).await;
+    assert_eq!(
+        (&pl["lines"], &bs["assets"], &bs["liabilities"]),
+        (&filed_pl["lines"], &filed_bs["assets"], &filed_bs["liabilities"]),
+        "the filed month is untouched"
+    );
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-05-01&to=2026-05-31"), None).await;
+    assert_eq!(line(&pl["lines"], "5000"), Decimal::from(-8000), "the cost moves into stock on arrival: {pl}");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-05-31"), None).await;
+    assert_eq!((line(&bs["assets"], "1200"), line(&bs["liabilities"], "2000")), (Decimal::from(8000), Decimal::ZERO));
+}
