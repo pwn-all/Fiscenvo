@@ -47,9 +47,8 @@ assistant stays silent until it reports a person. A machine or fax verdict never
 only when no verdict arrives within 32 seconds does the call go on as answered. When a machine answers,
 the call hangs up, or, if you wrote a voicemail message, Twilio waits for the beep and reads it
 (`<Say>`), then hangs up. The outcome is `voicemail`. The message is sealed with the call's own key, which
-the callback URLs given to Twilio carry (`?k=`; the callback arrives with no company key, see
-[per company](#operator-account-or-per-company)), and the text is deleted when the call ends. Like the call token in the media stream URL, that key
-is a secret in a URL: do not log query strings on `/api/calls/*` at a reverse proxy or load balancer.
+Twilio sends back as the callback's Basic credentials (the callback arrives with no company key, see
+[per company](#operator-account-or-per-company)), and the text is deleted when the call ends.
 
 **Languages:** the form offers every language the company's realtime model documents (OpenAI about
 57, Gemini 3.8 Live about 80, Grok Voice 16; `GET …/calls/info` lists them). The assistant starts in the
@@ -126,19 +125,38 @@ callbacks need:
 
 1. Placing a call creates a random **per-call key**. On the company's own account, the account (SID and
    auth token) is encrypted under it into `calls.account_sealed`; the voicemail text, if any, too.
-2. The key goes into the call's two callback URLs (`/api/calls/status/{call}?k=…`,
-   `/api/calls/amd/{call}?k=…`) and into the call's data, which is sealed with the company key.
-3. A callback opens the copy with the key from its URL, then checks the signature with that token. The
-   signature covers the full URL, key included, so the key cannot be swapped. Without the key, or with
-   another account's token, the callback gets `403`. The same copy hangs up and leaves the voicemail;
-   a member hanging up from the app (or the media stream ending the call) opens the key from the
-   call's sealed data instead.
+2. The key (64 hex characters) is the **HTTP Basic password** of the call's two callback URLs given to
+   Twilio, `https://calls:<key>@PUBLIC_HOST/api/calls/status/{call}` and `…/api/calls/amd/{call}`,
+   and goes into the call's data, which is sealed with the company key. Twilio calls a callback first
+   without credentials; the server answers `401` with `WWW-Authenticate: Basic realm="fiscenvo-calls"`,
+   and Twilio repeats the request with `Authorization: Basic` ([Twilio: HTTP
+   authentication](https://www.twilio.com/docs/usage/security)). The key is therefore never in a request
+   line, so access logs of proxies and load balancers do not hold it (do not log `Authorization`
+   headers, as for any request).
+3. A callback opens the copy with the key from `Authorization`, then checks `X-Twilio-Signature` with
+   that token over the URL as Twilio documents it: without the credentials (Twilio drops them before
+   signing) and, over https, without a port. Any other form is refused. A missing key gets the `401`
+   challenge; a wrong key, an unsigned request or another account's token get `403`. A call with nothing
+   sealed under its key (the server's account, no voicemail) is checked by the signature alone. The same
+   copy hangs up and leaves the voicemail; a member hanging up from the app (or the media stream ending
+   the call) opens the key from the call's sealed data instead.
 4. The copy is deleted an hour after the call ends (late status callbacks arrive within that time).
 
 The token is therefore never stored in plaintext: in the company's settings it is sealed with the
-company key; in a call, encrypted under a key that only Twilio's callback URLs and the company's sealed
-call data hold. Like the call token, the per-call key is a secret in a URL: do not log query strings on
-`/api/calls/*`. A call on the server's account stores no copy (its callbacks use `TWILIO_AUTH_TOKEN`).
+company key; in a call, encrypted under a key that only Twilio (as callback credentials) and the
+company's sealed call data hold. A call on the server's account stores no copy (its callbacks use
+`TWILIO_AUTH_TOKEN`). The media stream URL (`wss://PUBLIC_HOST/api/calls/stream/{call}`) holds no
+secret either: the call token travels as a TwiML `<Parameter>` inside the stream's `start` message.
+Calls placed before Basic-auth callbacks carry the key (base64url) in a `?k=` query instead; that form
+is still accepted, signed with the query, until those calls have ended, and goes away in the next release.
+
+**Twilio's Webhooks configuration API.** An account that has *Rules* matching these URLs sends webhooks
+with the Rule's Setting, and Twilio then "ignores anything the webhook URL carries", credentials
+included (only the *system* Setting reads them from the URL). The callbacks then never present the key:
+calls on the company's own account (and voicemails on any account) get `401`, so call statuses are not
+recorded (calls end as `failed` by housekeeping after two hours) and voicemails are not left. If the
+company uses such Rules, exclude `PUBLIC_URL/api/calls/` from them (no Rule matching it, or one using
+the system Setting); accounts without Rules use the URL's credentials as described.
 Changing or removing the company's settings does not affect calls already running: they keep their
 copy. Other providers (Vonage, Telnyx, a SIP trunk) fit the same seam (`calls::Twilio`): dial with a
 stream URL, deliver 8 kHz audio over a WebSocket, sign callbacks.

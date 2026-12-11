@@ -447,8 +447,9 @@ pub struct CallData {
     pub customer_name: String,
     /// The provider records the audio (announced at the start of the call).
     pub record: bool,
-    /// The call's own key (base64url) when it runs on the company's own Twilio account: it opens
-    /// `calls.account_sealed` for hanging up. The callbacks carry it in their URL.
+    /// The call's own key (hex; base64url in calls placed before Basic-auth callbacks) when it runs on
+    /// the company's own Twilio account: it opens `calls.account_sealed` for hanging up. The callbacks
+    /// carry it as their Basic password.
     pub key: Option<String>,
 }
 
@@ -671,7 +672,7 @@ async fn open_call_row(
         },
         customer_name: customer.data.name.clone(),
         record: req.context["record"] == true && provider != "browser",
-        key: key.filter(|_| rules.own).map(|k| crypto::b64u(k.as_slice())),
+        key: key.filter(|_| rules.own).map(|k| crypto::hex(k.as_slice())),
     };
     // The voicemail text (name, invoice, balance) is not kept in clear while the call runs.
     let voicemail = req.context["voicemail"].as_str().map(|v| v.chars().take(400).collect::<String>());
@@ -714,10 +715,10 @@ pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> App
         return Err(AppError::field("goal", "required"));
     }
     st.guard.hit(&format!("calls:{}", ctx.id), 60, 3600).await?;
-    // The call's own key, carried only by the callback URLs: the callbacks have no company key, and open
-    // the voicemail and the company's own account with it.
+    // The call's own key, carried only by the callback URLs (as their Basic password): the callbacks have
+    // no company key, and open the voicemail and the company's own account with it.
     let key = crypto::random_key();
-    let k = crypto::b64u(key.as_slice());
+    let k = crypto::hex(key.as_slice());
     let voicemail = req.context["voicemail"].is_string();
     let req = CallRequest { phone: phone.clone(), ..req };
     let (id, token) = open_call_row(st, &ctx, "twilio", &req, &rules, Some(&key)).await?;
@@ -727,8 +728,8 @@ pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> App
     let twiml = format!(
         "<Response><Connect><Stream url=\"{stream}\"><Parameter name=\"t\" value=\"{token}\"/></Stream></Connect></Response>"
     );
-    let status_cb = format!("{base}/api/calls/status/{id}?k={k}");
-    let amd_cb = format!("{base}/api/calls/amd/{id}?k={k}");
+    let status_cb = callback_url(base, &format!("/api/calls/status/{id}"), &k);
+    let amd_cb = callback_url(base, &format!("/api/calls/amd/{id}"), &k);
     let max = rules.max_seconds.to_string();
     let form: Vec<(&str, &str)> = vec![
         ("To", &phone),
@@ -874,37 +875,113 @@ pub fn twilio_signature(token: &str, url: &str, params: &BTreeMap<String, String
     B64.encode(mac.finalize().into_bytes())
 }
 
-/// The Twilio account a call runs on: the company's own, opened from the call's copy with the call's
-/// key (`k`), or the operator's. `None`: unknown call, or a copy the key does not open.
-async fn call_account(st: &AppState, id: Uuid, k: Option<&str>) -> Option<Twilio> {
+/// The Basic username of the callback URLs; the password is the call's key. Twilio first calls a
+/// callback without credentials and sends those of the URL in `Authorization` after a 401 carrying
+/// `WWW-Authenticate` (twilio.com/docs/usage/security), so the key never appears in a request line.
+const CALLBACK_USER: &str = "calls";
+const CALLBACK_CHALLENGE: &str = "Basic realm=\"fiscenvo-calls\"";
+
+/// A callback URL with the call's key as its Basic password (hex: no character Twilio's URL
+/// credentials could trip on).
+fn callback_url(public: &str, path: &str, k: &str) -> String {
+    let plain = format!("{}{path}", public.trim_end_matches('/'));
+    let Ok(mut u) = url::Url::parse(&plain) else { return plain };
+    if u.set_username(CALLBACK_USER).is_err() || u.set_password(Some(k)).is_err() {
+        return plain;
+    }
+    u.into()
+}
+
+/// The URL Twilio signs for a callback: the URL it was given without its credentials and, over https,
+/// without a port (twilio.com/docs/usage/security, "voice over HTTPS"). `path` includes the query.
+fn signed_url(public: &str, path: &str) -> String {
+    let base = public.trim_end_matches('/');
+    match url::Url::parse(base) {
+        Ok(mut u) if u.scheme() == "https" && u.port().is_some() => {
+            let _ = u.set_port(None);
+            format!("{}{path}", u.as_str().trim_end_matches('/'))
+        }
+        _ => format!("{base}{path}"),
+    }
+}
+
+/// The call's key from `Authorization: Basic` with the callback user.
+fn basic_key(headers: &HeaderMap) -> Option<String> {
+    let (scheme, value) = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let pair = String::from_utf8(B64.decode(value.trim()).ok()?).ok()?;
+    let (user, k) = pair.split_once(':')?;
+    (user == CALLBACK_USER).then(|| k.to_string())
+}
+
+/// A call's key from its text: hex, or base64url in calls placed before Basic-auth callbacks.
+fn parse_key(k: &str) -> Option<[u8; 32]> {
+    let bytes = match k.len() {
+        64 => data_encoding::HEXLOWER_PERMISSIVE.decode(k.as_bytes()).ok()?,
+        _ => crypto::b64u_decode(k)?,
+    };
+    bytes.try_into().ok()
+}
+
+/// The Twilio account of a call: the company's own, opened from the call's copy with its key, or the
+/// operator's. `None`: a copy the key does not open.
+fn account_of(st: &AppState, sealed: Option<&[u8]>, key: Option<&[u8; 32]>) -> Option<Twilio> {
+    let Some(sealed) = sealed else { return st.cfg.calls.twilio.clone() };
+    serde_json::from_slice(&crypto::decrypt(key?, ACCOUNT_AAD, sealed).ok()?).ok()
+}
+
+async fn call_account(st: &AppState, id: Uuid, key: Option<&[u8; 32]>) -> Option<Twilio> {
     let row: Option<Vec<u8>> = sqlx::query_scalar("SELECT account_sealed FROM calls WHERE id = $1")
         .bind(id)
         .fetch_optional(&st.db)
         .await
         .ok()??;
-    let Some(sealed) = row else { return st.cfg.calls.twilio.clone() };
-    let key = <[u8; 32]>::try_from(crypto::b64u_decode(k?)?).ok()?;
-    serde_json::from_slice(&crypto::decrypt(&key, ACCOUNT_AAD, &sealed).ok()?).ok()
+    account_of(st, row.as_deref(), key)
 }
 
-/// Checks `X-Twilio-Signature` with the auth token of the call's account. `path` includes the query.
+/// A Twilio callback, checked: the call's key from the Basic credentials, then `X-Twilio-Signature`
+/// with the auth token of the call's account over the URL Twilio signs. Returns the account and the
+/// key; `Err` is the answer: `401` asks Twilio for the URL's credentials, `403` refuses.
 async fn verified(
     st: &AppState,
     headers: &HeaderMap,
     id: Uuid,
-    k: Option<&str>,
-    path: &str,
+    q: &CallbackQ,
+    path: String,
     params: &BTreeMap<String, String>,
-) -> Option<Twilio> {
-    let tw = call_account(st, id, k).await?;
-    let url = format!("{}{path}", st.cfg.public_url.trim_end_matches('/'));
+) -> Result<(Twilio, Option<[u8; 32]>), Response> {
+    let forbidden = || StatusCode::FORBIDDEN.into_response();
+    let row: Option<(Option<Vec<u8>>, bool)> =
+        sqlx::query_as("SELECT account_sealed, voicemail IS NOT NULL FROM calls WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    let Some((sealed, voicemail)) = row else { return Err(forbidden()) };
+    let key = match basic_key(headers).or_else(|| q.k.clone()) {
+        Some(k) => Some(parse_key(&k).ok_or_else(forbidden)?),
+        None => None,
+    };
+    // Only a call with something sealed under its key needs it; others are checked by signature alone.
+    if key.is_none() && (sealed.is_some() || voicemail) {
+        let challenge = [(axum::http::header::WWW_AUTHENTICATE, CALLBACK_CHALLENGE)];
+        return Err((StatusCode::UNAUTHORIZED, challenge).into_response());
+    }
+    let tw = account_of(st, sealed.as_deref(), key.as_ref()).ok_or_else(forbidden)?;
+    let url = signed_url(&st.cfg.public_url, &q.path(path));
     let given = headers.get("x-twilio-signature").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    crypto::ct_eq(given.as_bytes(), twilio_signature(&tw.token, &url, params).as_bytes()).then_some(tw)
+    if !crypto::ct_eq(given.as_bytes(), twilio_signature(&tw.token, &url, params).as_bytes()) {
+        return Err(forbidden());
+    }
+    Ok((tw, key))
 }
 
 #[derive(Deserialize)]
 struct CallbackQ {
-    /// The call's own key (base64url): opens the voicemail and the company's own account.
+    // shortcut: `?k=` (base64url) is the callback URL of calls placed before Basic-auth callbacks; drop it
+    // in the next release (a call lives at most two hours).
     k: Option<String>,
 }
 
@@ -924,11 +1001,8 @@ async fn status_hook(
     Query(q): Query<CallbackQ>,
     headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
-) -> StatusCode {
-    let path = q.path(format!("/api/calls/status/{id}"));
-    if verified(&st, &headers, id, q.k.as_deref(), &path, &params).await.is_none() {
-        return StatusCode::FORBIDDEN;
-    }
+) -> Result<StatusCode, Response> {
+    verified(&st, &headers, id, &q, format!("/api/calls/status/{id}"), &params).await?;
     let status = match params.get("CallStatus").map(String::as_str) {
         Some("queued" | "initiated") => "queued",
         Some("ringing") => "ringing",
@@ -938,7 +1012,7 @@ async fn status_hook(
         Some("no-answer") => "no_answer",
         Some("canceled") => "canceled",
         Some(_) => "failed",
-        None => return StatusCode::BAD_REQUEST,
+        None => return Ok(StatusCode::BAD_REQUEST),
     };
     let duration: Option<i32> = params.get("CallDuration").and_then(|d| d.parse().ok());
     let r = if ["completed", "busy", "no_answer", "canceled", "failed"].contains(&status) {
@@ -961,9 +1035,9 @@ async fn status_hook(
     };
     if let Err(e) = r {
         tracing::warn!("call status update failed: {e:?}");
-        return StatusCode::SERVICE_UNAVAILABLE;
+        return Ok(StatusCode::SERVICE_UNAVAILABLE);
     }
-    StatusCode::NO_CONTENT
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Answering-machine detection: a person lets the assistant speak (`converse` waits for this); for a
@@ -974,11 +1048,8 @@ async fn amd_hook(
     Query(q): Query<CallbackQ>,
     headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
-) -> StatusCode {
-    let path = q.path(format!("/api/calls/amd/{id}"));
-    let Some(tw) = verified(&st, &headers, id, q.k.as_deref(), &path, &params).await else {
-        return StatusCode::FORBIDDEN;
-    };
+) -> Result<StatusCode, Response> {
+    let (tw, key) = verified(&st, &headers, id, &q, format!("/api/calls/amd/{id}"), &params).await?;
     let answered = params.get("AnsweredBy").map(String::as_str).unwrap_or_default();
     let Ok(Some(row)) = sqlx::query(
         "UPDATE calls SET answered_by = $2 WHERE id = $1 AND ended_at IS NULL RETURNING provider_ref, voicemail",
@@ -988,13 +1059,12 @@ async fn amd_hook(
     .fetch_optional(&st.db)
     .await
     else {
-        return StatusCode::NO_CONTENT;
+        return Ok(StatusCode::NO_CONTENT);
     };
     if !answered.starts_with("machine") && answered != "fax" {
-        return StatusCode::NO_CONTENT;
+        return Ok(StatusCode::NO_CONTENT);
     }
     let sid: Option<String> = row.get("provider_ref");
-    let key = q.k.as_deref().and_then(crypto::b64u_decode).and_then(|k| <[u8; 32]>::try_from(k).ok());
     let text = row
         .get::<Option<Vec<u8>>, _>("voicemail")
         .zip(key)
@@ -1010,7 +1080,7 @@ async fn amd_hook(
         let _ = twilio(&st, &tw, &format!("Calls/{sid}.json"), &[("Twiml", &twiml)]).await;
     }
     let _ = sqlx::query("UPDATE calls SET outcome = 'voicemail' WHERE id = $1").bind(id).execute(&st.db).await;
-    StatusCode::NO_CONTENT
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -1019,7 +1089,7 @@ fn xml_escape(s: &str) -> String {
 
 /// Ends a call at Twilio, on the account it was placed with (`key`: the call's own, from its data).
 async fn hang_up(st: &AppState, id: Uuid, key: Option<&str>, sid: &str) -> AppResult<()> {
-    if let Some(tw) = call_account(st, id, key).await {
+    if let Some(tw) = call_account(st, id, key.and_then(parse_key).as_ref()).await {
         twilio(st, &tw, &format!("Calls/{sid}.json"), &[("Status", "completed")]).await?;
     }
     Ok(())
@@ -2219,6 +2289,34 @@ mod tests {
         for v in ["machine_start", "machine_end_beep", "machine_end_other", "fax"] {
             assert!(!conversation_open(Some(v), late), "{v}");
         }
+    }
+
+    #[test]
+    fn callback_keys_travel_as_basic_credentials() {
+        let k = crypto::hex(&[0xab; 32]);
+        let url = callback_url("https://books.example.ae/", "/api/calls/status/1", &k);
+        assert_eq!(url, format!("https://calls:{k}@books.example.ae/api/calls/status/1"));
+        // Twilio signs the URL without the credentials, and without the port over https.
+        assert_eq!(
+            signed_url("https://books.example.ae", "/api/calls/status/1"),
+            "https://books.example.ae/api/calls/status/1"
+        );
+        assert_eq!(signed_url("https://books.example.ae:8443", "/x?k=1"), "https://books.example.ae/x?k=1");
+        assert_eq!(signed_url("http://localhost:8080", "/x"), "http://localhost:8080/x");
+        let header = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(axum::http::header::AUTHORIZATION, v.parse().unwrap());
+            h
+        };
+        let basic = |pair: &str| format!("Basic {}", B64.encode(pair));
+        assert_eq!(basic_key(&header(&basic(&format!("calls:{k}")))).as_deref(), Some(k.as_str()));
+        assert_eq!(basic_key(&header(&basic(&format!("other:{k}")))), None, "the callback user only");
+        assert_eq!(basic_key(&header(&format!("Bearer {k}"))), None);
+        assert_eq!(basic_key(&HeaderMap::new()), None);
+        // Hex now; base64url in the URLs of calls placed before.
+        assert_eq!(parse_key(&k), Some([0xab; 32]));
+        assert_eq!(parse_key(&crypto::b64u(&[0xab; 32])), Some([0xab; 32]));
+        assert_eq!(parse_key("nonsense"), None);
     }
 
     #[test]

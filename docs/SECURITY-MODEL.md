@@ -404,7 +404,8 @@ in by the host, not trusted:
   - Twilio, OAuth apps and the bridge are sealed with the company key (`companies.calls_enc`,
     `migrate_enc`, `bridge_enc`) and re-encrypted on key rotation. Twilio's callbacks arrive with no
     company key: a call on the company's account carries a copy encrypted under a per-call key that only
-    its callback URLs and its sealed data hold ([CALLS.md](CALLS.md#operator-account-or-per-company)).
+    Twilio (as the callbacks' HTTP Basic credentials, never in a URL it requests) and the call's sealed
+    data hold ([CALLS.md](CALLS.md#operator-account-or-per-company)).
   - Bots must answer webhooks with nobody signed in, so their credentials are wrapped under
     `MESSENGER_KEY` like link secrets (`messenger_bots`): the database alone opens nothing.
   - A bridge URL is dialled only at public https addresses (like ASP endpoints); every host entered is
