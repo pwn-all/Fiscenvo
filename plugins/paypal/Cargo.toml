@@ -2,7 +2,7 @@
 name = "paypal"
 version = "1.0.0"
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "MIT"
 description = "PayPal invoice payments for Fiscenvo invoices"
 publish = false
 

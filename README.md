@@ -603,6 +603,10 @@ Rust crates and npm packages are listed in `backend/Cargo.lock` and `web/package
 freely. If you offer a modified version as a network service, you must publish your changes under
 the same licence.
 
+The plugin SDK, the example plugin and the plugins published by Fiscenvo in [plugins/](plugins) are licensed
+under the [MIT License](plugins/LICENSE): plugins built with the SDK may use any licence, including a
+proprietary one.
+
 ## Disclaimer
 
 > [!CAUTION]

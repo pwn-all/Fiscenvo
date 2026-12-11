@@ -2,7 +2,7 @@
 name = "myfatoorah"
 version = "1.0.0"
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "MIT"
 description = "MyFatoorah payment links for Fiscenvo invoices"
 publish = false
 

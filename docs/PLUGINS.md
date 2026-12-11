@@ -63,6 +63,18 @@ each order the partner ships itself (FBPI, not orders fulfilled by noon) to one 
 signature, and an order not acknowledged there is marked *Killed*; its login also needs an RS256 token
 dated within five minutes of noon's clock, which the sandbox (no clock) cannot make.
 
+## Official packages and licence
+
+The plugins in `plugins/` are published by Fiscenvo and signed with the Fiscenvo publisher key, whose public
+half is built into the server (`FISCENVO_KEY` in `backend/src/plugins/mod.rs`), so they install as
+**verified** on every instance. The private key is kept only on the vendor's signing host, outside the
+repository; `scripts/sign-plugins.sh` builds every plugin, signs it and writes `dist/plugins/*.fpk` with a
+`SHA256SUMS` file for the release.
+
+The plugin SDK (`plugins/sdk`), the example and the published plugins are licensed under the
+[MIT License](../plugins/LICENSE) (the rest of Fiscenvo is AGPL-3.0): a plugin built with the SDK may use any
+licence, including a proprietary one.
+
 ## Installing
 
 Settings → **Plugins** → *Add plugin* → upload the package (`.fpk`). The server checks the package before

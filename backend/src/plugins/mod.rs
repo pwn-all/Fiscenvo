@@ -44,7 +44,7 @@ use runtime::Trigger;
 
 /// Fiscenvo's publisher key (Ed25519, base64): packages signed with it are verified on every instance.
 /// The operator's `PLUGIN_TRUSTED_KEYS` extends this list; it never replaces it.
-pub const FISCENVO_KEY: &str = "1PF5FGXr8gjnQB8QKEH0XeTguDE+izru6pY8T9JGktY=";
+pub const FISCENVO_KEY: &str = "uF0LWXOR7wx3X+5PvG5etf3EKvTSh736F+QwY/vPQo4=";
 
 pub const ROTATED: &[Rotated] = &[
     Rotated {

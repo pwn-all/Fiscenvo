@@ -2,7 +2,7 @@
 name = "adyen-terminal"
 version = "1.0.0"
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "MIT"
 description = "Adyen card terminals (Terminal API, cloud) at the Fiscenvo till"
 publish = false
 

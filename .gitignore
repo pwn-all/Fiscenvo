@@ -19,3 +19,4 @@
 /integrations/zapier/build/
 /integrations/make/.secrets/
 /integrations/zapier/.zapierapprc
+/dist/
