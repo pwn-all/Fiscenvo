@@ -508,7 +508,7 @@ test('plugin strings: every catalogue permission of docs/PLUGINS.md, group and r
 });
 
 // Official VAT 201 and Corporate Tax labels, tax categories and printed-document labels stay in English.
-const KEEP_ENGLISH = ['box.', 'ct.', 'tax.', 'p.'];
+const KEEP_ENGLISH = ['box.', 'ct.', 'tax.', 'p.', 'ex.box.', 'ex.decl.'];
 const holes = (s: string) => (s.match(/\{[a-z_]+\}/g) ?? []).sort().join();
 
 test('panel translations: real keys, the same placeholders, official labels left in English', () => {
