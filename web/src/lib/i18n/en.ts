@@ -1038,7 +1038,7 @@ export const en = {
 	'paymode.live': "Live",
 	'paym.secret_key': "Stripe secret key",
 	'paym.key_hint': "Starts with rk_live_ or rk_test_ (a restricted key is recommended).",
-	'paym.guidance': "Use a restricted key with write access to Prices and Payment Links and read access to Checkout Sessions. Payments are recorded automatically when you open invoices.",
+	'paym.guidance': "Use a restricted key with write access to Prices, Payment Links and Refunds and read access to Checkout Sessions. Payments are recorded automatically when you open invoices; a credit note can refund to the card.",
 	'paym.saved': "Payment settings saved",
 	'olp.title': "Online payment",
 	'olp.intro': "Create a secure Stripe link your customer can pay by card, Apple Pay or Google Pay.",

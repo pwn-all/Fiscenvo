@@ -1066,8 +1066,6 @@ export const es: Record<string, string> = {
   "paym.secret_key": "Clave secreta de Stripe",
   "paym.key_hint":
     "Empieza por rk_live_ o rk_test_ (se recomienda una clave restringida).",
-  "paym.guidance":
-    "Use una clave restringida con acceso de escritura a Prices y Payment Links y acceso de lectura a Checkout Sessions. Los pagos se registran automáticamente al abrir las facturas.",
   "paym.saved": "Configuración de pagos guardada",
   "olp.title": "Pago en línea",
   "olp.intro":

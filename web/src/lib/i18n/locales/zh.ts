@@ -980,8 +980,6 @@ export const zh: Record<string, string> = {
   "paymode.live": "正式",
   "paym.secret_key": "Stripe 秘密密钥",
   "paym.key_hint": "以 rk_live_ 或 rk_test_ 开头（建议使用受限密钥）。",
-  "paym.guidance":
-    "请使用受限密钥，并授予 Prices 和 Payment Links 的写入权限以及 Checkout Sessions 的读取权限。打开发票时，付款会自动登记。",
   "paym.saved": "收款设置已保存",
   "olp.title": "在线支付",
   "olp.intro":

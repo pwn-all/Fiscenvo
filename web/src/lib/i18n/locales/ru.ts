@@ -1053,8 +1053,6 @@ export const ru: Record<string, string> = {
   "paym.secret_key": "Секретный ключ Stripe",
   "paym.key_hint":
     "Начинается с rk_live_ или rk_test_ (рекомендуется ограниченный ключ).",
-  "paym.guidance":
-    "Используйте ограниченный ключ с правом записи для Prices и Payment Links и правом чтения для Checkout Sessions. Платежи регистрируются автоматически, когда вы открываете счета.",
   "paym.saved": "Настройки платежей сохранены",
   "olp.title": "Онлайн-оплата",
   "olp.intro":

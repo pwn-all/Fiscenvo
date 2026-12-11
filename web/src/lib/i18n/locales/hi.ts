@@ -1024,8 +1024,6 @@ export const hi: Record<string, string> = {
   "paym.secret_key": "Stripe सीक्रेट कुंजी",
   "paym.key_hint":
     "rk_live_ या rk_test_ से शुरू होती है (प्रतिबंधित कुंजी की सलाह दी जाती है)।",
-  "paym.guidance":
-    "Prices और Payment Links पर Write एक्सेस तथा Checkout Sessions पर Read एक्सेस वाली प्रतिबंधित कुंजी इस्तेमाल करें। इनवॉइस खोलने पर भुगतान अपने-आप दर्ज हो जाते हैं।",
   "paym.saved": "भुगतान सेटिंग्स सेव हो गईं",
   "olp.title": "ऑनलाइन भुगतान",
   "olp.intro":
