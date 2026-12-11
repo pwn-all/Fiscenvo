@@ -865,6 +865,10 @@ async fn resolve_refund(
         }
     }
     e.finish()?;
+    if let (true, Some(d)) = (refunded, date) {
+        // The refund is booked on the date given: never into a VAT period already filed.
+        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+    }
     let lease = crate::try_lock(&st.db, &format!("refund:{inv}"))
         .await?
         .ok_or_else(|| AppError::conflict("busy", "A refund of this invoice is being made; try again"))?;
@@ -888,7 +892,7 @@ async fn resolve_refund(
         if refunded {
             r.reference = Some(reference.to_string());
         }
-        store_refund(&st, &ctx, inv, &r, &req.date).await
+        store_refund(&st, &ctx, inv, &r, Some(&req.date)).await
     }
     .await;
     lease.release().await;
@@ -910,7 +914,7 @@ async fn start_refund(st: &AppState, ctx: &CompanyCtx, cn: &Stored, inv_id: Uuid
         }
         let mut r = r.clone();
         if r.status == "pending" && ask_refund(st, ctx, &currency, None, &mut r, true).await? {
-            store_refund(st, ctx, inv_id, &r, &invoices::today().to_string()).await?;
+            store_refund(st, ctx, inv_id, &r, None).await?;
         }
         return Ok(());
     }
@@ -970,7 +974,7 @@ async fn start_refund(st: &AppState, ctx: &CompanyCtx, cn: &Stored, inv_id: Uuid
     ctx.audit(&st.db, "payments.refund_started", ids).await;
     let reason = cn.doc.input.credit_note.as_ref().and_then(|c| c.reason.clone());
     match ask_refund(st, ctx, &currency, reason.as_deref(), &mut r, false).await {
-        Ok(_) => store_refund(st, ctx, inv_id, &r, &invoices::today().to_string()).await,
+        Ok(_) => store_refund(st, ctx, inv_id, &r, None).await,
         Err(e) => {
             // Not known to have happened or not: it stays pending and is asked again with the same id.
             tracing::warn!("payments: refund {id} of invoice {inv_id} not confirmed yet: {e:?}");
@@ -1068,10 +1072,35 @@ async fn stripe_refund(
     Ok((status.into(), refund["id"].as_str().map(str::to_string), message))
 }
 
-/// Stores the provider's answer about `r` on a fresh copy of its invoice and, once refunded, records the
-/// refund on its credit note (dated `date`) in the same write. A write in between is retried: the answer is already
-/// true at the provider. An answer stored meanwhile by another check wins.
-async fn store_refund(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid, r: &OnlineRefund, date: &str) -> AppResult<()> {
+/// The date a refund the provider confirms now is booked on: today (UAE), when the money left as far as
+/// the books can tell. If a VAT return covering today was already filed (filed early), the day after the
+/// filed periods instead: the refund happened and must be recorded, refusing it would leave it pending
+/// for good, and a filed period's books stay as they were filed.
+async fn confirmed_on(st: &AppState, ctx: &CompanyCtx) -> AppResult<String> {
+    let today = invoices::today();
+    if !crate::filings::is_locked(&st.db, ctx.id, Some(today)).await? {
+        return Ok(today.to_string());
+    }
+    let until = crate::filings::locked_until(&st.db, ctx.id).await?.unwrap_or(today);
+    Ok((until + time::Duration::days(1)).to_string())
+}
+
+/// Stores the answer about `r` on a fresh copy of its invoice and, once refunded, records the refund on
+/// its credit note in the same write, dated `date` (an owner's or admin's resolution, checked against the
+/// period lock by the caller) or, for the provider's confirmation, [`confirmed_on`]. A write in between is
+/// retried: the answer is already true at the provider. An answer stored meanwhile by another check wins.
+async fn store_refund(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    inv_id: Uuid,
+    r: &OnlineRefund,
+    date: Option<&str>,
+) -> AppResult<()> {
+    let date = match (date, r.status == "refunded") {
+        (Some(d), _) => d.to_string(),
+        (None, true) => confirmed_on(st, ctx).await?,
+        (None, false) => String::new(),
+    };
     for _ in 0..3 {
         let mut inv = invoices::load(st, ctx, inv_id).await?;
         let Some(i) = inv.doc.online_refunds.iter().position(|x| x.id == r.id && x.status == "pending") else {
@@ -1085,7 +1114,7 @@ async fn store_refund(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid, r: &OnlineR
             let mut cn = invoices::load(st, ctx, r.credit_note_id).await?;
             cn.doc.payments.push(Payment {
                 id: pid,
-                date: date.to_string(),
+                date: date.clone(),
                 amount: r.amount,
                 method: "54".into(),
                 reference: Some(r.reference.clone().unwrap_or_else(|| r.id.to_string())),
@@ -1133,7 +1162,7 @@ pub async fn sync_refunds(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid) -> AppR
         }
         match ask_refund(st, ctx, &inv.doc.input.currency, None, &mut r, true).await {
             Ok(true) => {
-                done = store_refund(st, ctx, inv_id, &r, &invoices::today().to_string()).await;
+                done = store_refund(st, ctx, inv_id, &r, None).await;
                 changed = true;
             }
             Ok(false) => {}

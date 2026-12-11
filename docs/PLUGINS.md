@@ -340,7 +340,8 @@ confirmation. Fiscenvo checks the amount first (more than zero, two decimals, ne
 took less its other refunds, nor than the credit left on the credit note less refunds still pending),
 stores the refund as `pending` and only then asks the provider, so no refund exists that the books do not
 know of. `refunded` is recorded on the credit note as a refund (method 54, the provider's
-`refund_reference`, the UAE date of that answer); `pending` is asked again (as showing) when someone opens
+`refund_reference`, the UAE date of that answer, or the day after the filed VAT periods when a return
+covering that date was already filed); `pending` is asked again (as showing) when someone opens
 the credit note, its invoice or the list, at most once a minute; `failed` records nothing and frees the
 amount. An error that leaves it unknown whether the provider refunded keeps it `pending`; one that proves
 the plugin never ran (no `payment_refund` export, switched off, `payments.refund` revoked) fails it.
@@ -352,7 +353,8 @@ A refund still `pending` a day after it was asked for (the provider's answer was
 whether the refund happened, so the plugin keeps answering `pending`) is shown on the credit note with a
 warning. An owner or admin checks it in the provider's dashboard and closes it with a required note
 (`POST …/refunds/:refund/resolve`, [API.md](API.md#online-payments-stripe)): *It was refunded* records it
-like a confirmed refund, with the provider's refund reference and date; *It was not refunded* fails it and
+like a confirmed refund, with the provider's refund reference and date (not in a VAT period already
+filed: `409 period_locked`); *It was not refunded* fails it and
 frees the credit it held. Either way the plugin is never asked about that `refund_id` again (asking with it
 again changes nothing): a plugin must not refund a `refund_id` it was last asked about long ago without
 checking the provider first. Audited as `payments.refund_resolved` (identifiers and the outcome).
