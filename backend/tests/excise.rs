@@ -132,7 +132,8 @@ async fn excise_from_import_to_filed_return() {
             err["fields"]["excise.sugar_g"].as_str(),
             err["fields"]["track_stock"].as_str()
         ),
-        (Some("required"), Some("required"), Some("required"))
+        (Some("required"), None, Some("required")),
+        "without a lab report the highest sugar band applies"
     );
 
     // --- Movements --------------------------------------------------------------------------------
@@ -532,4 +533,168 @@ async fn stamp_coverage_is_used_once() {
     let refused: Vec<&Value> = [&a, &b].into_iter().filter(|r| !r.0.is_success()).map(|r| &r.1).collect();
     assert_eq!(refused.len(), 1, "{a:?} {b:?}");
     assert_eq!(refused[0]["error"], "stamps_missing", "{a:?} {b:?}");
+}
+
+/// Review fixes: a debit note and a price-only credit note move no goods, so they are no excise release,
+/// deduction or stamp need; a stock count shortage in a designated zone is a release (box 3, also in a
+/// customs zone); box 7 can be corrected down but not below zero; the Excise FAF counts no excise before
+/// the registration.
+#[tokio::test]
+async fn notes_counts_and_corrections() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@notes.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Tobacco LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let stock = format!("{base}/stock");
+    let settings = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                           "activities": ["importer", "warehouse_keeper"], "export_evidence": true });
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await;
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    // A fenced free zone: releases through customs (box 4); losses inside it are not (box 3).
+    let zone = ceo
+        .ok(
+            "POST",
+            &format!("{stock}/locations"),
+            Some(json!({ "name": "Free zone", "designated_zone": "DZ-0003", "zone_customs": true })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cigs = item(
+        &mut ceo,
+        &base,
+        "Falcon Gold 20s",
+        "FG20",
+        json!({ "category": "cigarettes", "retail_price": "24", "content": "20", "stamps": true }),
+    )
+    .await;
+    let energy =
+        item(&mut ceo, &base, "Volt Energy", "VOLT", json!({ "category": "energy", "retail_price": "10" })).await;
+    let receipt = |date: &str, qty: &str, location: &str| json!({ "kind": "receipt", "date": date, "quantity": qty, "unit_cost": "6", "excise": "import", "location_id": location });
+    let batch = movement(&mut ceo, &base, &cigs, receipt("2025-12-01", "300", &zone)).await;
+    movement(&mut ceo, &base, &energy, receipt("2026-10-02", "100", &main)).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/excise/stamps"),
+        Some(json!({ "item_id": cigs, "movement_id": batch, "first": "AE000000001", "last": "AE000000060", "date": "2025-12-02" })),
+    )
+    .await;
+
+    let customer = |name: &str, country: &str| {
+        let mut c = json!({ "kind": "business", "name": name, "legal_name": name, "address": { "street": "Main St", "city": "City", "country": country } });
+        if country == "AE" {
+            c["trn"] = json!("100765432100003");
+            c["address"]["emirate"] = json!("AUH");
+        } else {
+            c["address"]["region"] = json!("NY");
+        }
+        c
+    };
+    let oasis = ceo.ok("POST", &format!("{base}/customers"), Some(customer("Oasis LLC", "AE"))).await;
+    let globex = ceo.ok("POST", &format!("{base}/customers"), Some(customer("Globex Inc", "US"))).await;
+    let draft = |c: &Value, date: &str, item: &str, qty: &str, location: &str, export: bool| {
+        let mut body = json!({ "kind": "invoice", "customer_id": c["id"], "issue_date": date, "currency": "AED",
+                               "payment_means": "30", "transaction_flags": "00000000", "location_id": location,
+                               "lines": [{ "description": "Goods", "item_type": "G", "hs_code": "240220", "quantity": qty, "unit_code": "H87",
+                                           "unit_price": "30", "tax_category": if export { "Z" } else { "S" }, "item_id": item }] });
+        if export {
+            body["currency"] = json!("USD");
+            body["exchange_rate"] = json!("3.6725");
+            body["transaction_flags"] = json!("00000001");
+        }
+        body
+    };
+    let mut issue = async |body: Value| {
+        let d = ceo.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+        ceo.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await
+    };
+    // Before the registration (1 Jan 2026): no excise, in the return or the FAF.
+    issue(draft(&oasis, "2025-12-20", &cigs, "10", &zone, false)).await;
+    let sale = issue(draft(&oasis, "2026-10-10", &cigs, "50", &zone, false)).await;
+    issue(draft(&globex, "2026-10-12", &energy, "10", &main, true)).await;
+
+    // A debit note (more consideration) and a price-only credit note on the zone sale, dated in October.
+    let mut note = async |path: &str, date: &str| {
+        let mut d = ceo.ok("POST", &format!("{base}/invoices/{}/{path}", sale["id"].as_str().unwrap()), None).await;
+        d["issue_date"] = json!(date);
+        d["lines"][0]["unit_price"] = json!("5");
+        let id = d["id"].as_str().unwrap().to_string();
+        ceo.ok("PUT", &format!("{base}/invoices/{id}"), Some(d)).await;
+        ceo.call("POST", &format!("{base}/invoices/{id}/issue"), None).await
+    };
+    let (status, res) = note("debit-note", "2026-10-15").await;
+    assert!(status.is_success(), "a debit note needs no more stamps: {res}");
+    let (status, res) = note("credit-note", "2026-10-16").await;
+    assert!(status.is_success(), "{res}");
+    let (status, res) = note("debit-note", "2026-10-17").await;
+    assert!(status.is_success(), "a price credit note frees no stamps, a debit note needs none: {res}");
+
+    // A count at the zone finds 10 missing: an unexcused shortage, released (box 3, not the customs box 4).
+    let count = ceo
+        .ok(
+            "POST",
+            &format!("{stock}/counts"),
+            Some(json!({ "location_id": zone, "date": "2026-10-20", "item_ids": [cigs] })),
+        )
+        .await;
+    let count_url = format!("{stock}/counts/{}", count["id"].as_str().unwrap());
+    let expected = num(&count["lines"][0]["expected"]);
+    ceo.ok(
+        "PUT",
+        &count_url,
+        Some(json!({ "lines": [{ "item_id": cigs, "counted": (expected - d("10")).to_string() }] })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{count_url}/submit"), None).await;
+    ceo.ok("POST", &format!("{count_url}/approve"), None).await;
+
+    let oct = format!("{base}/filings/excise/2026-10-01");
+    let f = ceo.ok("GET", &oct, None).await;
+    assert_eq!(boxed(&f, "4"), (d("1200"), d("600")), "the sale only, not the debit notes: {}", f["excise"]["boxes"]);
+    assert_eq!(boxed(&f, "3"), (d("240"), d("120")), "the shortage: 10 × 12");
+    assert_eq!(boxed(&f, "7"), (d("100"), d("50")), "the export");
+    let moves: Vec<&str> = f["excise"]["declarations"]["zone_movements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["movement"].as_str().unwrap())
+        .collect();
+    assert_eq!(moves, ["release", "lost"], "notes move no goods");
+    assert!(!f["checks"].as_array().unwrap().iter().any(|c| c["code"] == "excise_credit_notes"), "a price credit note");
+
+    // Box 7 can be corrected down (a deduction at today's rate exceeded the tax paid), not below zero.
+    let (status, err) = ceo.call("PUT", &oct, Some(json!({ "adjustments": { "7": "-60" } }))).await;
+    assert_eq!(
+        (status, err["fields"]["adjustments.7"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let f = ceo.ok("PUT", &oct, Some(json!({ "adjustments": { "7": "-20" } }))).await;
+    assert_eq!((boxed(&f, "7").1, boxed(&f, "8").1), (d("30"), d("1190")), "import 500 + 600 + 120 − 30");
+
+    // The Excise FAF over the registration date agrees with the returns.
+    let file = ceo.ok("GET", &format!("{base}/faf/excise?from=2025-12-01&to=2026-10-31"), None).await;
+    assert_eq!(file["summary"]["ok"], true, "{}", file["summary"]);
+    let content = file["content"].as_str().unwrap();
+    assert!(
+        content.contains(",20-12-2025,") && content.contains(",300.00,0.00,S,"),
+        "pre-registration sale: no excise"
+    );
 }

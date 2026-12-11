@@ -792,7 +792,8 @@ type Filing = {
                                     //   stockpiling_reviewed, figures_reconciled
   checks: { code: string; severity: "info" | "warning" | "error"; count: number; refs: string[] }[]; // deterministic data checks
   adjustments: Record<string, string>; // VAT: keys = box ids ("1b", "9", …); CT: see ct.adjustments;
-                                       // excise: "5_value", "5" (stockpiling) and "7" (other deductible), ≥ 0
+                                       // excise: "5_value", "5" (stockpiling) ≥ 0 and "7" (other deductible; may be
+                                       //   negative while box 7 stays ≥ 0, else 422 adjustments.7: out_of_range)
   notes?: string;
   ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
   approved?: { by: string; at: string };

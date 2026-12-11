@@ -685,11 +685,12 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     for s in &docs {
         let t = s.doc.totals();
         let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-        let kind = excise::invoice_kind(&b, s);
+        let day = v::parse_date(&s.doc.input.issue_date).expect("filtered");
+        // Before the registration there is no excise, as in `excise::derive`.
+        let kind = excise::invoice_kind(&b, s).filter(|_| b.profile.active_on(day));
         let zone = b.zone(s.doc.input.location_id.unwrap_or(main)).is_some();
         let customer = s.doc.customer.as_ref().map(|c| &c.data);
         let foreign = s.doc.input.currency != "AED";
-        let day = v::parse_date(&s.doc.input.issue_date).expect("filtered");
         for (i, l) in s.doc.input.lines.iter().enumerate() {
             let Some((item, x)) = l.item_id.and_then(|id| b.excise(id)) else { continue };
             let tax = match kind {

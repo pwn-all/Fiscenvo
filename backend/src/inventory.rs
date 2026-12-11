@@ -903,6 +903,11 @@ async fn count_action(
             crate::excise::ensure_open(&st, &ctx, date, &ids).await?;
             let catalogue = items::load_items(&st, &ctx).await?;
             let book = book_at(&st, &ctx, &catalogue, c.doc.location_id, date).await?;
+            // A shortage of excise goods in a designated zone is a release unless the FTA excused it (EXCISE.md).
+            let zone = load_locations(&st, &ctx)
+                .await?
+                .iter()
+                .any(|l| l.id == c.doc.location_id && l.data.designated_zone.is_some());
             let mut t = ctx.begin(&st.db).await?;
             for l in &mut c.doc.lines {
                 l.expected = book.get(&l.item_id).map(|b| b.0).unwrap_or_default();
@@ -916,6 +921,10 @@ async fn count_action(
                     quantity: variance,
                     reason: Some(format!("Stock count {}", c.number)),
                     location_id: Some(c.doc.location_id),
+                    excise: (zone
+                        && variance < Decimal::ZERO
+                        && catalogue.iter().any(|i| i.id == l.item_id && i.data.excise.is_some()))
+                    .then(|| "lost".into()),
                     ..Default::default()
                 };
                 c.doc.movements.push(items::insert_movement(&mut t, &ctx, l.item_id, &m).await?);

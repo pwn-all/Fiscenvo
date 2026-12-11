@@ -117,8 +117,8 @@
 		const errs: Record<string, string> = {};
 		for (const [k, v] of Object.entries(adj)) {
 			if (!v?.trim()) continue;
-			if (!isDecimal(v, 2, kind === 'vat')) errs[k] = 'invalid_decimal';
-			else if (kind === 'excise' && Number(v) < 0) errs[k] = 'invalid_decimal';
+			// Excise box 7 may be corrected down (EXCISE.md); the server keeps the box at zero or more.
+			if (!isDecimal(v, 2, kind === 'vat' || (kind === 'excise' && k === '7'))) errs[k] = 'invalid_decimal';
 			else if (NON_POSITIVE_ADJUSTMENT_BOXES.includes(k as VatBoxId) && Number(v) > 0) errs[k] = 'max_zero';
 		}
 		return errs;
