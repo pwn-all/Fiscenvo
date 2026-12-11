@@ -112,8 +112,8 @@
 						'excise.retail_price': !x.retail_price?.trim() ? 'required' : dec(x.retail_price),
 						'excise.standard_price': dec(x.standard_price),
 						'excise.content': dec(x.content),
-						'excise.volume_l': x.category === 'sweetened' && !x.volume_l?.trim() ? 'required' : dec(x.volume_l),
-						'excise.sugar_g': x.category === 'sweetened' && !x.sugar_g?.trim() ? 'required' : dec(x.sugar_g)
+						'excise.volume_l': drink && !x.volume_l?.trim() ? 'required' : dec(x.volume_l),
+						'excise.sugar_g': dec(x.sugar_g)
 					}
 				: {})
 		});
@@ -256,8 +256,8 @@
 							<Field id="it-ex-content" label={t('ex.content')} bind:value={x.content} optional inputmode="decimal" dir="ltr" hint={t('ex.content_hint')} error={errors['excise.content']} />
 						{/if}
 						{#if drink}
-							<Field id="it-ex-vol" label={t('ex.volume_l')} bind:value={x.volume_l} optional={x.category === 'carbonated'} inputmode="decimal" dir="ltr" placeholder="0.33" hint={t('ex.volume_hint')} error={errors['excise.volume_l']} />
-							<Field id="it-ex-sugar" label={t('ex.sugar_g')} bind:value={x.sugar_g} optional={x.category === 'carbonated'} inputmode="decimal" dir="ltr" hint={t('ex.sugar_hint')} error={errors['excise.sugar_g']} />
+							<Field id="it-ex-vol" label={t('ex.volume_l')} bind:value={x.volume_l} inputmode="decimal" dir="ltr" placeholder="0.33" hint={t('ex.volume_hint')} error={errors['excise.volume_l']} />
+							<Field id="it-ex-sugar" label={t('ex.sugar_g')} bind:value={x.sugar_g} optional inputmode="decimal" dir="ltr" hint={t('ex.sugar_hint')} error={errors['excise.sugar_g']} />
 						{/if}
 					</div>
 					<label class="check">

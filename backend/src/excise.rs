@@ -172,13 +172,9 @@ impl ExciseItem {
         if let Some(s) = self.sugar_g {
             e.decimal("excise.sugar_g", s, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
         }
-        if self.category == "sweetened" {
-            if self.volume_l.is_none() {
-                e.add("excise.volume_l", "required");
-            }
-            if self.sugar_g.is_none() {
-                e.add("excise.sugar_g", "required"); // without an accepted lab report: the highest band
-            }
+        // Drinks are taxed per litre from 2026, so the volume is needed; sugar is optional (Art. 13(4)).
+        if matches!(self.category.as_str(), "sweetened" | "carbonated") && self.volume_l.is_none() {
+            e.add("excise.volume_l", "required");
         }
     }
 }
@@ -210,9 +206,10 @@ pub fn sugar_model_from() -> Date {
     day(2026, Month::January, 1)
 }
 
-/// Cabinet Decision No. 137 of 2026 (minimum excise price) takes effect on 1 September 2026.
-pub fn minimum_price_from() -> Date {
-    day(2026, Month::September, 1)
+/// Minimum excise prices: cigarettes and tobacco since 1 December 2019 (Cabinet Decision No. 55 of 2019,
+/// Art. 2), e-liquids since 1 September 2026 (Cabinet Decision No. 137 of 2026, Art. 2, which replaced it).
+pub fn minimum_price_from(category: &str) -> Date {
+    if category == "e_liquid" { day(2026, Month::September, 1) } else { day(2019, Month::December, 1) }
 }
 
 /// The rate of an excise good on `date` (CD 197/2025, Art. 10(1); before 2026 CD 52/2019, Art. 12).
@@ -221,7 +218,8 @@ pub fn rate(item: &ExciseItem, date: Date) -> Rate {
     match item.category.as_str() {
         "carbonated" | "sweetened" if date >= sugar_model_from() => {
             // Carbonated drinks are no longer a category: taxed only as sweetened drinks, by their sugar.
-            let sugar = item.sugar_g.unwrap_or_default();
+            // No sugar entered means no accepted lab report: the highest band (CD 197/2025, Art. 13(4)).
+            let sugar = item.sugar_g.unwrap_or(Decimal::from(8));
             Rate::PerLitre(if sugar >= Decimal::from(8) {
                 Decimal::new(109, 2)
             } else if sugar >= Decimal::from(5) {
@@ -235,8 +233,8 @@ pub fn rate(item: &ExciseItem, date: Date) -> Rate {
     }
 }
 
-/// The minimum excise price of one unit on `date` (CD 137/2026, Art. 2): AED 0.4 per cigarette, 0.1 per
-/// gram of water-pipe and similar tobacco, 1 per ml of e-liquid.
+/// The minimum excise price of one unit on `date` (CD 55/2019 and CD 137/2026, Art. 2): AED 0.4 per
+/// cigarette, 0.1 per gram of water-pipe and similar tobacco, 1 per ml of e-liquid.
 fn minimum_price(item: &ExciseItem, date: Date) -> Decimal {
     let per = match item.category.as_str() {
         "cigarettes" => Decimal::new(4, 1),
@@ -244,7 +242,7 @@ fn minimum_price(item: &ExciseItem, date: Date) -> Decimal {
         "e_liquid" => Decimal::ONE,
         _ => return Decimal::ZERO,
     };
-    if date < minimum_price_from() { Decimal::ZERO } else { per * item.content.unwrap_or_default() }
+    if date < minimum_price_from(&item.category) { Decimal::ZERO } else { per * item.content.unwrap_or_default() }
 }
 
 /// Excise on one unit, rounded to four decimals as the FTA registers it (CD 197/2025, Art. 10(4)).
@@ -385,13 +383,28 @@ pub fn exported(s: &Stored) -> bool {
     s.doc.customer.as_ref().is_some_and(|c| c.data.address.country != "AE")
 }
 
+/// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
+/// note for a cancelled supply or returned goods (VAT Law Art. 61(1)(a) and (d)). Price and tax
+/// corrections move nothing, so they are no excise event and need no stamps.
+pub fn moves_goods(s: &Stored) -> bool {
+    match s.kind.as_str() {
+        "invoice" => s.doc.input.debit_note.is_none(),
+        _ => s
+            .doc
+            .input
+            .credit_note
+            .as_ref()
+            .is_some_and(|c| ["DL8.61.1.A", "DL8.61.1.D"].contains(&c.reason_code.as_str())),
+    }
+}
+
 /// What an issued invoice of excise goods is for excise: a sale in the UAE from a designated zone
 /// releases the goods (Executive Regulation Art. 12); an export of duty-paid goods is deductible when the
 /// company keeps the proof of export (Law Art. 16(1)(a), Executive Regulation Art. 16). Exports from a
 /// zone stay suspended (Law Art. 12–13), duty-paid UAE sales owe nothing more, and credit notes change
 /// nothing (see the return's checks).
 pub fn invoice_kind(b: &Books, s: &Stored) -> Option<&'static str> {
-    if s.kind != "invoice" {
+    if s.kind != "invoice" || !moves_goods(s) {
         return None;
     }
     match (b.zone(s.doc.input.location_id.unwrap_or(b.main())).is_some(), exported(s)) {
@@ -444,7 +457,8 @@ pub fn derive(b: &Books) -> Vec<Ev> {
             // Consumption in a zone and shortages the FTA did not excuse are releases (Executive Regulation
             // Art. 12); goods destroyed with approval, or a notified or natural shortage, are not.
             ("adjustment", Some(k @ ("consumed" | "lost")), true) => {
-                (if k == "lost" { "lost" } else { "consumed" }, b.release_box(loc))
+                // Nothing crosses customs here, so box 3 even in a customs zone (EX202A, EX203B).
+                (if k == "lost" { "lost" } else { "consumed" }, "3")
             }
             _ => continue,
         };
@@ -720,7 +734,7 @@ fn zone_movements(b: &Books, from: Date, to: Date) -> Vec<Value> {
             }
         }
     }
-    for s in &b.invoices {
+    for s in b.invoices.iter().filter(|s| moves_goods(s)) {
         let loc = s.doc.input.location_id.unwrap_or(main);
         let movement = match (s.kind.as_str(), exported(s)) {
             ("invoice", true) => "export",
@@ -800,7 +814,9 @@ pub async fn figures(
         "warning",
         b.invoices
             .iter()
-            .filter(|s| s.kind == "credit_note" && in_period(&s.doc.input.issue_date) && has_excise(s))
+            .filter(|s| {
+                s.kind == "credit_note" && moves_goods(s) && in_period(&s.doc.input.issue_date) && has_excise(s)
+            })
             .map(|s| s.id.to_string())
             .collect(),
     );
@@ -863,6 +879,22 @@ pub async fn figures(
         }),
         checks,
     ))
+}
+
+/// Deductible tax (box 7) is corrected down when a deduction exceeded the tax paid (Executive Regulation
+/// Art. 16: the deduction is the tax paid), but never below zero.
+pub async fn check_adjustments(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    p: &Period,
+    adj: &std::collections::BTreeMap<String, Decimal>,
+) -> AppResult<()> {
+    let (fig, _) = figures(st, ctx, p, adj).await?;
+    let box7 = fig["boxes"].as_array().and_then(|b| b.iter().find(|x| x["box"] == "7")).map(|x| &x["tax"]);
+    if box7.and_then(Value::as_str).and_then(|t| t.parse::<Decimal>().ok()).is_some_and(|t| t < Decimal::ZERO) {
+        return Err(AppError::field("adjustments.7", "out_of_range"));
+    }
+    Ok(())
 }
 
 /// The return as a table (CSV, XLSX or PDF): the EX200 boxes, then every declaration line.
@@ -1060,7 +1092,7 @@ fn stamps_needed(b: &Books, pending: Option<&Pending>) -> HashMap<Uuid, Decimal>
     let (mut zone_sales, mut t, mut s): (HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>) =
         Default::default();
     let mut sale = |doc: &Stored| {
-        if exported(doc) {
+        if exported(doc) || !moves_goods(doc) {
             return;
         }
         let sign = if doc.kind == "credit_note" { -Decimal::ONE } else { Decimal::ONE };
@@ -1444,20 +1476,26 @@ mod tests {
         assert_eq!(unit_tax(&drink("9"), day), d("0.3597"));
         assert_eq!(tax(&drink("9"), day, d("24")).1, d("8.63"));
         assert_eq!(tax(&drink("6"), day, d("1000")).1, d("260.70"));
+        // No accepted lab report (no sugar entered): the highest band (CD 197/2025, Art. 13(4)).
+        let unreported = ExciseItem { volume_l: Some(d("0.33")), ..good("carbonated", "3") };
+        assert_eq!(rate(&unreported, day), Rate::PerLitre(d("1.09")));
         // Carbonated drinks are taxed as sweetened drinks only, by their sugar.
         let cola = ExciseItem { volume_l: Some(d("1")), sugar_g: Some(d("6")), ..good("carbonated", "3") };
         assert_eq!(rate(&cola, day), Rate::PerLitre(d("0.79")));
     }
 
     #[test]
-    fn minimum_excise_price_from_september_2026() {
-        // CD 137/2026: 20 cigarettes at AED 0.4 → at least AED 8 excise price.
+    fn minimum_excise_price_for_tobacco_since_2019_and_e_liquids_since_september_2026() {
+        // CD 55/2019 (from 1 December 2019): 20 cigarettes at AED 0.4 → at least AED 8 excise price.
         let cheap = ExciseItem { content: Some(d("20")), ..good("cigarettes", "10") };
-        assert_eq!(unit_tax(&cheap, date!(2026 - 08 - 31)), d("5"), "before: half of 10");
-        assert_eq!(unit_tax(&cheap, date!(2026 - 09 - 01)), d("8"));
+        assert_eq!(unit_tax(&cheap, date!(2019 - 11 - 30)), d("5"), "before: half of 10");
+        assert_eq!(unit_tax(&cheap, date!(2019 - 12 - 01)), d("8"));
+        assert_eq!(unit_tax(&cheap, date!(2026 - 08 - 31)), d("8"));
         let shisha = ExciseItem { content: Some(d("250")), ..good("tobacco", "30") };
-        assert_eq!(unit_tax(&shisha, date!(2026 - 09 - 01)), d("25"), "250 g × 0.1");
+        assert_eq!(unit_tax(&shisha, date!(2020 - 06 - 01)), d("25"), "250 g × 0.1");
+        // CD 137/2026 (from 1 September 2026) adds e-liquids at AED 1 per ml.
         let liquid = ExciseItem { content: Some(d("10")), ..good("e_liquid", "12") };
+        assert_eq!(unit_tax(&liquid, date!(2026 - 08 - 31)), d("6"), "no minimum yet");
         assert_eq!(unit_tax(&liquid, date!(2026 - 09 - 01)), d("10"), "10 ml × 1");
         assert_eq!(unit_tax(&good("e_device", "100"), date!(2026 - 09 - 01)), d("50"), "no minimum for devices");
     }
@@ -1466,8 +1504,9 @@ mod tests {
     fn items_need_what_their_rate_needs() {
         let mut e = Errors::default();
         good("sweetened", "3").check(&mut e);
+        good("carbonated", "3").check(&mut e);
         let fields: Vec<&str> = e.0.iter().map(|(f, _)| f.as_str()).collect();
-        assert_eq!(fields, ["excise.volume_l", "excise.sugar_g"]);
+        assert_eq!(fields, ["excise.volume_l", "excise.volume_l"], "litres for both; sugar is optional");
         let mut e = Errors::default();
         good("wine", "0").check(&mut e);
         assert_eq!(e.0.len(), 2, "unknown category and no designated price: {:?}", e.0);

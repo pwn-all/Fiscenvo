@@ -24,7 +24,7 @@ or the Ministry of Finance; the Arabic originals prevail.
 | Cabinet Decision No. 37 of 2017 on the Executive Regulation, as amended by No. 108 of 2023 and No. 198 of 2025 | Registration date (Art. 3), stockpiling (Art. 11), release for consumption (Art. 12), designated zones and the warehouse keeper's records (Art. 15), deductions (Art. 16), monthly tax period (Art. 17), return and payment by the 15th (Art. 18–19) |
 | Cabinet Decision No. 197 of 2025 on Excise Goods, Tax Rates and the Excise Price (in force 1 January 2026; repeals No. 52 of 2019) | Categories (Art. 2), rates and sugar bands (Art. 10), excise price (Art. 11), designated retail sales price (Art. 12), lab reports (Art. 13) |
 | Cabinet Decision No. 52 of 2019 (until 31 December 2025) | 50% on carbonated and sweetened drinks before 2026 |
-| Cabinet Decision No. 137 of 2026 on the Excise Price of Tobacco Products and E-liquids (in force 1 September 2026) | Minimum excise price |
+| Cabinet Decision No. 55 of 2019 on the Excise Price of Tobacco Products (from 1 December 2019; cited in the FTA guides ETGTP1 and ETGTP2, §6.3) and Cabinet Decision No. 137 of 2026, which replaced it (in force 1 September 2026) | Minimum excise price |
 | FTA Decision No. 10 of 2025 (sugar and other sweeteners) and No. 11 of 2025 (additional deduction cases) | Sugar content; the 2026 transition deduction |
 | EmaraTax user manuals EX200, EX201, EX202A, EX202B, EX203, EX204; FTA *Excise Tax Returns User Guide* (2021); FTA *Taxable Person Guide for Excise Tax* (January and February 2026) | Return boxes, declarations, movement types, deadlines |
 | Cabinet Decision No. 42 of 2018 on Marking Tobacco and Tobacco Products; FTA Decisions No. 3 of 2018, No. 2 of 2019 and No. 3 of 2021 (as amended by No. 18 of 2026); Cabinet Resolution No. 33 of 2019 | Digital tax stamps |
@@ -50,10 +50,10 @@ The law needs some decisions the software cannot make. Fiscenvo asks for them in
 | Question | Where | Why |
 | -------- | ----- | --- |
 | Do you keep proof of export? | Excise settings | Excise paid on exported goods is deductible only with the evidence the Executive Regulation (Art. 16) asks for. Off: exports are listed in the return checks, not deducted. |
-| Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a natural loss; destruction needs FTA approval (Executive Regulation Art. 12). |
+| Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a natural loss; destruction needs FTA approval (Executive Regulation Art. 12). A stock count difference in a zone is recorded as `lost`: record an excused shortage as a `destroyed` adjustment before approving the count. |
 | Does the zone release through customs? | The location | EX200 box 4 (with customs clearance) or box 3 (without). |
 | How much was stockpiled? | Each return, box 5 | Tax on stockpiling is due only on excess stock: above the average monthly stock of the last 12 months, or above two months of average sales (Executive Regulation Art. 11, form EX203D). |
-| Sugar content | The item | From an accepted laboratory report. Without one the highest band applies (Cabinet Decision No. 197 of 2025, Art. 13). |
+| Sugar content | The item | From an accepted laboratory report. Left empty (no accepted report), the highest band applies (Cabinet Decision No. 197 of 2025, Art. 13(4)). The ready-to-drink volume is always required for drinks. |
 
 ## Rates
 
@@ -82,9 +82,10 @@ Cabinet Decision No. 197 of 2025, Art. 10, from 1 January 2026:
 - **Designated retail sales price** (Art. 12): the higher of the recommended retail price and the average
   market retail price, both without VAT and with excise included. The invoice's sale price is not the
   excise price. If you sell above the registered price, the market average may change it: update the item.
-- **Minimum excise price** from 1 September 2026 (Cabinet Decision No. 137 of 2026, Art. 2): AED 0.4 per
-  cigarette, AED 0.1 per gram of water-pipe and similar tobacco, AED 1 per ml of e-liquid. The item's
-  "content per unit" holds the number of cigarettes, grams or ml.
+- **Minimum excise price**: AED 0.4 per cigarette and AED 0.1 per gram of water-pipe and similar tobacco
+  since 1 December 2019 (Cabinet Decision No. 55 of 2019, Art. 2); AED 1 per ml of e-liquid added from
+  1 September 2026 by Cabinet Decision No. 137 of 2026 (Art. 2), which replaced it. The item's "content
+  per unit" holds the number of cigarettes, grams or ml.
 - **Rounding** (Art. 10(4)): the tax of one unit is rounded to four decimals, then the total to the fils.
 
 ## Taxable events and deductions
@@ -101,7 +102,7 @@ of the EX200 return.
 | Production in a designated zone | Receipt, event `production`, at the zone | Suspended | – |
 | Goods leave a zone for a duty-paid location | Transfer zone → other location, on the sent date | Due | 3 or 4 |
 | Sale in the UAE from a zone | Invoice from the zone to a UAE customer | Due | 3 or 4 |
-| Consumption or an unexcused shortage in a zone | Adjustment, event `consumed` or `lost`, at the zone | Due | 3 or 4 |
+| Consumption or an unexcused shortage in a zone (also a stock count shortage there) | Adjustment, event `consumed` or `lost`, at the zone | Due | 3 (nothing crosses customs) |
 | Destroyed with approval, notified or natural shortage | Adjustment, event `destroyed` | None | – |
 | Transfer between zones | Transfer zone → zone | Suspended (Law Art. 14) | – |
 | Export from a zone | Invoice from the zone to a customer outside the UAE | Suspended | – |
@@ -117,7 +118,11 @@ Notes:
 - A customer outside the UAE makes an invoice an export; no customer is a UAE sale.
 - A deduction equals the tax previously paid (Executive Regulation Art. 16). Fiscenvo computes it at the
   rate and price of the deduction date. **Limit:** when the rate or price changed between payment and
-  deduction, correct box 7 on the return.
+  deduction, correct box 7 on the return: the entered amount may be negative, as long as box 7 stays at
+  zero or more (`422 adjustments.7: out_of_range`).
+- Only documents that move goods count: invoices, and credit notes for a cancelled supply or returned
+  goods (VAT Law Art. 61(1)(a) and (d)). Debit notes and credit notes that only change the price or the
+  tax are no release, deduction, zone movement or stamp need.
 - Credit notes change no excise figure. A return of released goods is flagged by the check
   `excise_credit_notes`; ask the FTA before you deduct anything.
 - The duty status of a location applies to its whole history. Once an excise return is filed, a location
@@ -145,7 +150,7 @@ retail sales price) and the excise tax:
 | 4 | Release from a designated zone, requiring customs clearance |
 | 5 | Stockpiling (entered: value and tax) |
 | 6 | Total due (1 to 5) |
-| 7 | Deductible Excise Tax (derived, plus what you enter) |
+| 7 | Deductible Excise Tax (derived, plus or minus what you enter; never below zero) |
 | 8 | Payable (6 − 7). Below zero, the excess is carried forward (Law Art. 20). |
 
 On EmaraTax, boxes 1 to 5 and 7 are filled from the declarations the company submits during the month.
@@ -257,8 +262,8 @@ type ExciseItem = { category: 'cigarettes' | 'tobacco' | 'e_liquid' | 'e_device'
   retail_price: string;        // designated retail sales price per unit, AED, without VAT, excise included
   standard_price?: string;     // FTA standard price list, when listed
   content?: string;            // cigarettes, grams or ml per unit (minimum excise price)
-  volume_l?: string;           // ready-to-drink litres per unit (sweetened drinks: required)
-  sugar_g?: string;            // g of sugar and other sweeteners per 100 ml (sweetened drinks: required)
+  volume_l?: string;           // ready-to-drink litres per unit (sweetened and carbonated drinks: required)
+  sugar_g?: string;            // g of sugar and other sweeteners per 100 ml; empty: the highest band
   stamps: boolean };           // needs digital tax stamps
 // ItemData.excise?: ExciseItem (track_stock required); Location.designated_zone?: string (≤ 20),
 // Location.zone_customs: boolean; MovementData.excise?: 'import' | 'production' (receipts) |

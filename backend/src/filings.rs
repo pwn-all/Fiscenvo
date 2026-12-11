@@ -1312,7 +1312,8 @@ async fn update(
             if !excise::ADJUSTABLE.contains(&k.as_str()) {
                 e.add(field, "invalid");
             } else {
-                e.decimal(&field, *val, Decimal::ZERO, max, 2); // stockpiling and extra deductions are amounts
+                // Box 7 can also be corrected down (a deduction above the tax paid); its total is checked below.
+                e.decimal(&field, *val, if k == "7" { -max } else { Decimal::ZERO }, max, 2);
             }
         } else if kind == "vat" {
             if !VAT_ADJUSTABLE.contains(&k.as_str()) {
@@ -1334,6 +1335,9 @@ async fn update(
     }
     e.finish()?;
     f.data.adjustments = req.adjustments.into_iter().map(|(k, v)| (k, round2(v))).collect();
+    if kind == "excise" {
+        excise::check_adjustments(&st, &ctx, &f.period, &f.data.adjustments).await?;
+    }
     f.data.notes = req.notes;
     if let Some(sbr) = req.sbr_elected {
         f.data.sbr_elected = sbr;
