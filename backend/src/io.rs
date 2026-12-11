@@ -87,11 +87,14 @@ async fn export_backup(
         .collect();
     // Every other encrypted document the modules keep (ledger, items, quotes, bank, payroll, …), by
     // table. Chats stay out: they belong to their author, not to the company. Live connector secrets
-    // (bank feed connections, migration OAuth tokens) stay out too: a backup is a portable file.
+    // (bank feed connections, migration OAuth tokens, CRM import connections) stay out too: a backup is
+    // a portable file.
     let mut modules = serde_json::Map::new();
     for r in crate::registry::rotated() {
         let Some(table) = r.column.strip_suffix(".data") else { continue };
-        if ["customers", "invoices", "expenses", "chats", "bank_feeds", "data_migrations"].contains(&table) {
+        if ["customers", "invoices", "expenses", "chats", "bank_feeds", "data_migrations", "crm_imports"]
+            .contains(&table)
+        {
             continue;
         }
         let mut docs = Vec::new();

@@ -1,0 +1,6 @@
+"Id","MasterLabel","ApiName","IsActive","SortOrder","IsClosed","IsWon","DefaultProbability","ForecastCategoryName"
+"01J5g000001","Prospecting","Prospecting","true","1","false","false","10","Pipeline"
+"01J5g000002","Id. Decision Makers","Id. Decision Makers","true","4","false","false","60","Pipeline"
+"01J5g000003","Proposal/Price Quote","Proposal/Price Quote","true","7","false","false","75","Pipeline"
+"01J5g000004","Closed Won","Closed Won","true","9","true","true","100","Closed"
+"01J5g000005","Closed Lost","Closed Lost","true","10","true","false","0","Omitted"

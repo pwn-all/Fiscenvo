@@ -1,0 +1,115 @@
+{
+ "accounts": [
+  {
+   "id": "zcrm_1001",
+   "name": "Oasis Retail LLC",
+   "trn": "100765432100003",
+   "phone": "+971 4 123 4567",
+   "website": "oasis.example",
+   "street": "Khalifa St, Tower 2",
+   "city": "Dubai",
+   "region": "Dubai",
+   "country": "AE"
+  },
+  {
+   "id": "zcrm_1002",
+   "name": "Gulf Marine FZE",
+   "phone": "06 555 0101",
+   "street": "Hamriyah Free Zone",
+   "city": "Sharjah",
+   "country": "AE"
+  }
+ ],
+ "contacts": [
+  {
+   "id": "zcrm_2001",
+   "first_name": "Layla",
+   "last_name": "Haddad",
+   "title": "CFO",
+   "email": "layla@oasis.example",
+   "phone": "050 123 4567",
+   "account_name": "Oasis Retail LLC"
+  },
+  {
+   "id": "zcrm_2002",
+   "first_name": "Omar",
+   "last_name": "Saleh",
+   "email": "omar@saleh.example",
+   "phone": "+971501112233",
+   "city": "Dubai",
+   "country": "AE"
+  }
+ ],
+ "deals": [
+  {
+   "id": "zcrm_3001",
+   "title": "Oasis POS rollout",
+   "account_name": "Oasis Retail LLC",
+   "contact_name": "Layla Haddad",
+   "amount": "120000.00",
+   "currency": "AED",
+   "stage": "Negotiation/Review",
+   "close_date": "2027-01-31",
+   "owner": "Sara Khan",
+   "created": "2025-06-01"
+  },
+  {
+   "id": "zcrm_3002",
+   "title": "Marine fleet tracking",
+   "account_name": "Gulf Marine FZE",
+   "amount": "45000.50",
+   "currency": "USD",
+   "stage": "Closed Won",
+   "close_date": "2026-10-15",
+   "owner": "Ghost User",
+   "created": "2025-07-01"
+  },
+  {
+   "id": "zcrm_3003",
+   "title": "Website refresh",
+   "contact_name": "Omar Saleh",
+   "amount": "8000.00",
+   "currency": "AED",
+   "stage": "Closed Lost",
+   "close_date": "2026-09-30",
+   "owner": "Sara Khan",
+   "created": "2025-08-01"
+  }
+ ],
+ "notes": [
+  {
+   "id": "zcrm_6001",
+   "subject": "Budget",
+   "body": "Budget approved by the board",
+   "date": "2025-06-20",
+   "owner": "Sara Khan",
+   "parent": "zcrm_3001",
+   "kind": "note"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "zcrm_5001",
+   "subject": "Intro call",
+   "body": "Discussed fleet size",
+   "date": "2025-04-02",
+   "owner": "Ghost User",
+   "parent_name": "Gulf Marine FZE",
+   "kind": "call",
+   "done": true
+  },
+  {
+   "id": "zcrm_4001",
+   "subject": "Send revised quote",
+   "body": "Include the loyalty module",
+   "date": "2027-01-10",
+   "done": false,
+   "owner": "Sara Khan",
+   "contact_name": "Layla Haddad",
+   "parent_name": "Oasis POS rollout",
+   "kind": "task"
+  }
+ ],
+ "users": [],
+ "stages": []
+}

@@ -1,0 +1,79 @@
+{
+ "accounts": [
+  {
+   "id": "1",
+   "name": "Oasis Retail LLC",
+   "phone": "+971 4 123 4567",
+   "website": "oasis.example",
+   "street": "Khalifa St, Tower 2",
+   "city": "Dubai",
+   "country": "AE"
+  },
+  {
+   "id": "2",
+   "name": "Gulf Marine FZE",
+   "phone": "06 555 0101",
+   "street": "Hamriyah Free Zone",
+   "city": "Sharjah",
+   "country": "AE"
+  }
+ ],
+ "contacts": [
+  {
+   "id": "21",
+   "first_name": "Layla",
+   "last_name": "Haddad",
+   "title": "CFO",
+   "email": "layla@oasis.example",
+   "phone": "050 123 4567",
+   "account_name": "Oasis Retail LLC"
+  },
+  {
+   "id": "22",
+   "first_name": "Omar",
+   "last_name": "Saleh",
+   "email": "omar@saleh.example",
+   "phone": "+971501112233"
+  }
+ ],
+ "deals": [
+  {
+   "id": "41",
+   "title": "Oasis POS rollout",
+   "account_name": "Oasis Retail LLC",
+   "contact_name": "Layla Haddad",
+   "amount": "120000.00",
+   "currency": "AED",
+   "stage": "Preparing documents",
+   "close_date": "2027-01-31",
+   "owner": "Sara Khan",
+   "created": "2025-06-01"
+  },
+  {
+   "id": "42",
+   "title": "Marine fleet tracking",
+   "account_name": "Gulf Marine FZE",
+   "amount": "45000.50",
+   "currency": "USD",
+   "stage": "Deal won",
+   "close_date": "2026-10-15",
+   "owner": "Ghost User",
+   "created": "2025-07-01"
+  },
+  {
+   "id": "43",
+   "title": "Website refresh",
+   "contact_name": "Omar Saleh",
+   "amount": "8000.00",
+   "currency": "AED",
+   "stage": "Deal lost",
+   "close_date": "2026-09-30",
+   "owner": "Sara Khan",
+   "created": "2025-08-01"
+  }
+ ],
+ "notes": [],
+ "tasks": [],
+ "users": [],
+ "stages": []
+}

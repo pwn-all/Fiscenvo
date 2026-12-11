@@ -1,0 +1,4 @@
+Id,Name,Deal value,Currency,Deal stage,Expected close date,Account,Sales owner,Created at
+33000001,Oasis POS rollout,120000,AED,Negotiation,31/01/2027,Oasis Retail LLC,sara@falcon.example,01/06/2025
+33000002,Marine fleet tracking,45000.50,USD,Won,15/10/2026,Gulf Marine FZE,ghost@falcon.example,01/07/2025
+33000003,Website refresh,8000,AED,Lost,30/09/2026,,sara@falcon.example,01/08/2025

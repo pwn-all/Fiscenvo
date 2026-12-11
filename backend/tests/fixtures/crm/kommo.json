@@ -1,0 +1,66 @@
+{
+ "accounts": [
+  {
+   "id": "61",
+   "name": "Oasis Retail LLC",
+   "phone": "+97141234567"
+  },
+  {
+   "id": "62",
+   "name": "Gulf Marine FZE",
+   "phone": "065550101"
+  }
+ ],
+ "contacts": [
+  {
+   "id": "63",
+   "name": "Layla Haddad",
+   "title": "CFO",
+   "email": "layla@oasis.example",
+   "phone": "0501234567",
+   "account_name": "Oasis Retail LLC"
+  },
+  {
+   "id": "64",
+   "name": "Omar Saleh",
+   "email": "omar@saleh.example",
+   "phone": "+971501112233"
+  }
+ ],
+ "deals": [
+  {
+   "id": "51",
+   "title": "Oasis POS rollout",
+   "account_name": "Oasis Retail LLC",
+   "contact_name": "Layla Haddad",
+   "amount": "120000.00",
+   "stage": "Decision making",
+   "owner": "Sara Khan",
+   "created": "2025-06-01"
+  },
+  {
+   "id": "52",
+   "title": "Marine fleet tracking",
+   "account_name": "Gulf Marine FZE",
+   "amount": "45000.00",
+   "stage": "Successfully realized",
+   "close_date": "2026-10-15",
+   "owner": "Ghost User",
+   "created": "2025-07-01"
+  },
+  {
+   "id": "53",
+   "title": "Website refresh",
+   "contact_name": "Omar Saleh",
+   "amount": "8000.00",
+   "stage": "Closed - lost",
+   "close_date": "2026-09-30",
+   "owner": "Sara Khan",
+   "created": "2025-08-01"
+  }
+ ],
+ "notes": [],
+ "tasks": [],
+ "users": [],
+ "stages": []
+}

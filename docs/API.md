@@ -20,6 +20,7 @@ Each module documents its own endpoints and behaviour:
 | Point of sale: register sessions, sales (other currencies, offline sync), refunds, card terminals, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/items`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,void,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
 | CRM (deals, pipeline, tasks, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
+| Importing a CRM from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24, Kommo or CSV | [CRM-IMPORT.md](CRM-IMPORT.md#api) (`/crm/import`, `/crm/import/connect`, `/crm/import/jobs/:id`, `/crm/import/jobs/:id/callback`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
 | Customer portal (`/customers/:id/portal`, `/customers/:id/portal/email`; public `/api/portal/:id`, `/api/portal/:id/files/:doc`, `/api/portal/:id/quotes/:quote`) | [PORTAL.md](PORTAL.md#api) |
 | Bank accounts and reconciliation | [BANK.md](BANK.md) |
@@ -1025,6 +1026,22 @@ Up to 5,000 rows per request. CSV files from other apps (Zoho Books, QuickBooks,
 are parsed **in the browser**, mapped to these inputs and sent as rows. The server validates every row
 exactly like a manual entry. Imported issued invoices keep their numbers, and the numbering sequence
 continues after the highest imported number.
+
+### Importing a CRM (accountant for files, owner/admin for connections; session only)
+
+Companies, people, deals, notes and tasks from another CRM, by export files mapped in the browser or by
+the other app's API ([CRM-IMPORT.md](CRM-IMPORT.md)). API tokens and messenger sessions get `403`.
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/crm/import` | – | `{apis, redirect_uri, current: {id, source, status} \| null, imported: {app: records}}` |
+| POST | `/api/companies/:cid/crm/import` | `{source, bundle, stages?, owners?, dry_run?}` or `{job, stages?, owners?, dry_run?}` | `{dry_run: true, report}` / `{dry_run: false, result: counts}`; `409 busy`, `409 import_not_ready` |
+| POST | `…/crm/import/connect` | `{source: "hubspot"\|"pipedrive"\|"freshsales"\|"bitrix24"\|"kommo"\|"salesforce", token?, host?, client_id?, client_secret?, sandbox?}` | `201 {id, status, authorize_url}` (Salesforce only); reading continues in the background. `422` per field; 20 per company per hour |
+| POST | `…/crm/import/jobs/:id/callback` | `{state, code?, error?}` | `{id, status: "fetching"}`; `409 invalid_state`, `409 access_denied`, `502 source_error` |
+| GET / DELETE | `…/crm/import/jobs/:id` | – | `{id, source, status, error, counts, result}` / `204` |
+
+The bundle, report and counts are described in [CRM-IMPORT.md](CRM-IMPORT.md#api). Imported deals,
+notes and tasks carry `source` (`"<app>:<kind>:<id>"`).
 
 ### Moving from another app (owner/admin, session only)
 

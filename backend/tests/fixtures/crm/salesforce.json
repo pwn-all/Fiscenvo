@@ -1,0 +1,187 @@
+{
+ "accounts": [
+  {
+   "id": "0015g00000AAAA1AAA",
+   "name": "Oasis Retail LLC",
+   "trn": "100765432100003",
+   "phone": "+971 4 123 4567",
+   "website": "oasis.example",
+   "street": "Khalifa St, Tower 2",
+   "city": "Dubai",
+   "region": "Dubai",
+   "country": "AE"
+  },
+  {
+   "id": "0015g00000AAAA2AAA",
+   "name": "Gulf Marine FZE",
+   "phone": "06 555 0101",
+   "street": "Hamriyah Free Zone",
+   "city": "Sharjah",
+   "country": "AE"
+  },
+  {
+   "id": "0015g00000AAAA3AAA",
+   "name": "Café Nour LLC",
+   "city": "Abu Dhabi",
+   "country": "AE"
+  }
+ ],
+ "contacts": [
+  {
+   "id": "0035g00000BBBB1AAA",
+   "first_name": "Layla",
+   "last_name": "Haddad",
+   "title": "CFO",
+   "email": "layla@oasis.example",
+   "phone": "050 123 4567",
+   "account": "0015g00000AAAA1AAA"
+  },
+  {
+   "id": "0035g00000BBBB2AAA",
+   "first_name": "Omar",
+   "last_name": "Saleh",
+   "email": "omar@saleh.example",
+   "phone": "+971501112233",
+   "street": "Al Wasl Rd",
+   "city": "Dubai",
+   "country": "AE"
+  }
+ ],
+ "deals": [
+  {
+   "id": "0065g00000CCCC1AAA",
+   "title": "Oasis POS rollout",
+   "account": "0015g00000AAAA1AAA",
+   "amount": "120000.00",
+   "currency": "AED",
+   "stage": "Proposal/Price Quote",
+   "close_date": "2027-01-31",
+   "owner": "0055g00000DDDD1AAA",
+   "description": "40 stores, phase 1",
+   "created": "2025-06-01T10:00:00.000Z",
+   "status": "open"
+  },
+  {
+   "id": "0065g00000CCCC2AAA",
+   "title": "Marine fleet tracking",
+   "account": "0015g00000AAAA2AAA",
+   "amount": "45000.50",
+   "currency": "USD",
+   "stage": "Closed Won",
+   "close_date": "2026-10-15",
+   "owner": "0055g00000DDDD2AAA",
+   "created": "2025-07-01T10:00:00.000Z",
+   "status": "won"
+  },
+  {
+   "id": "0065g00000CCCC3AAA",
+   "title": "Website refresh",
+   "contact": "0035g00000BBBB2AAA",
+   "amount": "8000.00",
+   "currency": "AED",
+   "stage": "Closed Lost",
+   "close_date": "2026-09-30",
+   "owner": "0055g00000DDDD1AAA",
+   "created": "2025-08-01T10:00:00.000Z",
+   "status": "lost"
+  },
+  {
+   "id": "0065g00000CCCC4AAA",
+   "title": "Oasis loyalty app",
+   "account": "0015g00000AAAA1AAA",
+   "amount": "30000.00",
+   "currency": "AED",
+   "stage": "Id. Decision Makers",
+   "close_date": "2027-03-31",
+   "owner": "0055g00000DDDD1AAA",
+   "created": "2025-09-01T10:00:00.000Z",
+   "status": "open"
+  }
+ ],
+ "notes": [
+  {
+   "id": "00U5g00000FFFF1AAA",
+   "subject": "Demo at Oasis HQ",
+   "body": "Showed the POS",
+   "date": "2025-06-15T07:00:00.000Z",
+   "owner": "0055g00000DDDD1AAA",
+   "account": "0015g00000AAAA1AAA",
+   "contact": "0035g00000BBBB1AAA",
+   "parent": "0065g00000CCCC1AAA",
+   "kind": "meeting"
+  },
+  {
+   "id": "0025g00000GGGG1AAA",
+   "subject": "Budget",
+   "body": "Budget approved by the board",
+   "date": "2025-06-20T12:00:00.000Z",
+   "owner": "0055g00000DDDD1AAA",
+   "parent": "0065g00000CCCC1AAA",
+   "kind": "note"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "00T5g00000EEEE1AAA",
+   "kind": "Task",
+   "subject": "Send revised quote",
+   "body": "Include the loyalty module",
+   "date": "2027-01-10",
+   "done": false,
+   "owner": "0055g00000DDDD1AAA",
+   "account": "0015g00000AAAA1AAA",
+   "contact": "0035g00000BBBB1AAA",
+   "parent": "0065g00000CCCC1AAA"
+  },
+  {
+   "id": "00T5g00000EEEE2AAA",
+   "kind": "Call",
+   "subject": "Intro call",
+   "body": "Discussed fleet size",
+   "date": "2025-04-02",
+   "done": true,
+   "owner": "0055g00000DDDD2AAA",
+   "account": "0015g00000AAAA2AAA",
+   "parent": "0015g00000AAAA2AAA"
+  }
+ ],
+ "users": [
+  {
+   "id": "0055g00000DDDD1AAA",
+   "email": "sara@falcon.example",
+   "name": "Sara Khan"
+  },
+  {
+   "id": "0055g00000DDDD2AAA",
+   "email": "ghost@falcon.example",
+   "name": "Ghost User"
+  }
+ ],
+ "stages": [
+  {
+   "id": "Prospecting",
+   "name": "Prospecting",
+   "kind": "open"
+  },
+  {
+   "id": "Id. Decision Makers",
+   "name": "Id. Decision Makers",
+   "kind": "open"
+  },
+  {
+   "id": "Proposal/Price Quote",
+   "name": "Proposal/Price Quote",
+   "kind": "open"
+  },
+  {
+   "id": "Closed Won",
+   "name": "Closed Won",
+   "kind": "won"
+  },
+  {
+   "id": "Closed Lost",
+   "name": "Closed Lost",
+   "kind": "lost"
+  }
+ ]
+}

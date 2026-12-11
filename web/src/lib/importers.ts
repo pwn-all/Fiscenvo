@@ -207,7 +207,7 @@ export function mapCustomer(cells: string[], map: Mapping): CustomerInput {
 }
 
 /** Excel stores dates as day numbers since 1899-12-30; registers exported as XLSX keep them that way. */
-function excelDate(s: string): string | null {
+export function excelDate(s: string): string | null {
 	if (!/^\d{5}(\.\d+)?$/.test(s)) return null;
 	const n = Math.floor(Number(s));
 	if (n < 20000 || n > 80000) return null;
@@ -253,7 +253,12 @@ export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): Payr
 const u16 = (b: Uint8Array, o: number) => b[o]! | (b[o + 1]! << 8);
 const u32 = (b: Uint8Array, o: number) => (u16(b, o) | (u16(b, o + 2) << 16)) >>> 0;
 
-async function unzip(buf: ArrayBuffer): Promise<Map<string, string>> {
+/** The text files of a zip whose names pass `keep` (XLSX parts; the CSVs of a CRM's export archive). */
+export async function unzip(
+	buf: ArrayBuffer,
+	keep: (name: string) => boolean = (n) => n.endsWith('.xml'),
+	text: (bytes: Uint8Array) => string = (bytes) => new TextDecoder().decode(bytes)
+): Promise<Map<string, string>> {
 	const b = new Uint8Array(buf);
 	let eocd = -1;
 	for (let i = b.length - 22; i >= Math.max(0, b.length - 66_000); i--) {
@@ -273,7 +278,7 @@ async function unzip(buf: ArrayBuffer): Promise<Map<string, string>> {
 		const local = u32(b, p + 42);
 		const name = new TextDecoder().decode(b.subarray(p + 46, p + 46 + nameLen));
 		p += 46 + nameLen + extraLen + commentLen;
-		if (!name.endsWith('.xml')) continue;
+		if (!keep(name)) continue;
 		const start = local + 30 + u16(b, local + 26) + u16(b, local + 28);
 		const raw = b.slice(start, start + size);
 		let data: Uint8Array = raw;
@@ -281,7 +286,7 @@ async function unzip(buf: ArrayBuffer): Promise<Map<string, string>> {
 			const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
 			data = new Uint8Array(await new Response(stream).arrayBuffer());
 		} else if (method !== 0) continue;
-		out.set(name, new TextDecoder().decode(data));
+		out.set(name, text(data));
 	}
 	return out;
 }

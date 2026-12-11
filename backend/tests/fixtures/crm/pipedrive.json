@@ -1,0 +1,105 @@
+{
+ "accounts": [
+  {
+   "id": "101",
+   "name": "Oasis Retail LLC",
+   "street": "Khalifa St, Tower 2, Dubai, United Arab Emirates"
+  },
+  {
+   "id": "102",
+   "name": "Gulf Marine FZE",
+   "street": "Hamriyah Free Zone, Sharjah"
+  }
+ ],
+ "contacts": [
+  {
+   "id": "201",
+   "name": "Layla Haddad",
+   "email": "layla@oasis.example",
+   "phone": "050 123 4567",
+   "account_name": "Oasis Retail LLC"
+  },
+  {
+   "id": "202",
+   "name": "Omar Saleh",
+   "email": "omar@saleh.example",
+   "phone": "+971501112233"
+  }
+ ],
+ "deals": [
+  {
+   "id": "301",
+   "title": "Oasis POS rollout",
+   "account_name": "Oasis Retail LLC",
+   "contact_name": "Layla Haddad",
+   "amount": "120000.00",
+   "currency": "AED",
+   "stage": "Proposal Made",
+   "status": "open",
+   "close_date": "2027-01-31",
+   "owner": "Sara Khan",
+   "created": "2025-06-01"
+  },
+  {
+   "id": "302",
+   "title": "Marine fleet tracking",
+   "account_name": "Gulf Marine FZE",
+   "amount": "45000.50",
+   "currency": "USD",
+   "stage": "Negotiations Started",
+   "status": "won",
+   "close_date": "2026-10-15",
+   "owner": "Ghost User",
+   "created": "2025-07-01"
+  },
+  {
+   "id": "303",
+   "title": "Website refresh",
+   "contact_name": "Omar Saleh",
+   "amount": "8000.00",
+   "currency": "AED",
+   "stage": "Qualified",
+   "status": "lost",
+   "close_date": "2026-09-30",
+   "owner": "Sara Khan",
+   "created": "2025-08-01"
+  }
+ ],
+ "notes": [
+  {
+   "id": "501",
+   "body": "<p>Budget approved by the board</p>",
+   "date": "2025-06-20",
+   "owner": "Sara Khan",
+   "account_name": "Oasis Retail LLC",
+   "deal_name": "Oasis POS rollout",
+   "kind": "note"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "401",
+   "kind": "Task",
+   "subject": "Send revised quote",
+   "body": "Include the loyalty module",
+   "date": "2027-01-10",
+   "done": false,
+   "owner": "Sara Khan",
+   "account_name": "Oasis Retail LLC",
+   "contact_name": "Layla Haddad",
+   "deal_name": "Oasis POS rollout"
+  },
+  {
+   "id": "402",
+   "kind": "Call",
+   "subject": "Intro call",
+   "body": "Discussed fleet size",
+   "date": "2025-04-02",
+   "done": true,
+   "owner": "Ghost User",
+   "account_name": "Gulf Marine FZE"
+  }
+ ],
+ "users": [],
+ "stages": []
+}

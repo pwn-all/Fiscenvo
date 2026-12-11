@@ -1,0 +1,105 @@
+{
+ "accounts": [
+  {
+   "id": "5001",
+   "name": "Oasis Retail LLC",
+   "phone": "+971 4 123 4567",
+   "website": "oasis.example",
+   "street": "Khalifa St, Tower 2",
+   "city": "Dubai",
+   "region": "Dubai",
+   "country": "AE"
+  },
+  {
+   "id": "5002",
+   "name": "Gulf Marine FZE",
+   "phone": "06 555 0101",
+   "street": "Hamriyah Free Zone",
+   "city": "Sharjah",
+   "country": "AE"
+  }
+ ],
+ "contacts": [
+  {
+   "id": "7001",
+   "first_name": "Layla",
+   "last_name": "Haddad",
+   "title": "CFO",
+   "email": "layla@oasis.example",
+   "phone": "050 123 4567",
+   "account": "5001",
+   "account_name": "Oasis Retail LLC"
+  },
+  {
+   "id": "7002",
+   "first_name": "Omar",
+   "last_name": "Saleh",
+   "email": "omar@saleh.example",
+   "phone": "+971501112233"
+  }
+ ],
+ "deals": [
+  {
+   "id": "9001",
+   "title": "Oasis POS rollout",
+   "account": "5001",
+   "account_name": "Oasis Retail LLC",
+   "contact": "7001",
+   "amount": "120000.00",
+   "currency": "AED",
+   "stage": "Contract sent",
+   "close_date": "2027-01-31",
+   "owner": "Sara Khan",
+   "created": "2025-06-01"
+  },
+  {
+   "id": "9002",
+   "title": "Marine fleet tracking",
+   "account": "5002",
+   "account_name": "Gulf Marine FZE",
+   "amount": "45000.50",
+   "currency": "USD",
+   "stage": "Closed won",
+   "close_date": "2026-10-15",
+   "owner": "Ghost User",
+   "created": "2025-07-01"
+  },
+  {
+   "id": "9003",
+   "title": "Website refresh",
+   "contact": "7002",
+   "amount": "8000.00",
+   "currency": "AED",
+   "stage": "Closed lost",
+   "close_date": "2026-09-30",
+   "owner": "Sara Khan",
+   "created": "2025-08-01"
+  }
+ ],
+ "notes": [],
+ "tasks": [
+  {
+   "id": "3001",
+   "kind": "To-do",
+   "subject": "Send revised quote",
+   "body": "Include the loyalty module",
+   "date": "2027-01-10",
+   "done": false,
+   "owner": "Sara Khan",
+   "account": "5001",
+   "deal": "9001"
+  },
+  {
+   "id": "3002",
+   "kind": "Call",
+   "subject": "Intro call",
+   "body": "Discussed fleet size",
+   "date": "2025-04-02",
+   "done": true,
+   "owner": "Ghost User",
+   "account": "5002"
+  }
+ ],
+ "users": [],
+ "stages": []
+}

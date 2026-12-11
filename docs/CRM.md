@@ -11,6 +11,11 @@ English and Arabic, as one PDF or a ZIP of the originals.
 **Campaigns** (CRM → Campaigns) let the AI pursue a goal by email and calls, read the replies and
 update deals, tasks and the timeline: [OUTREACH.md](OUTREACH.md).
 
+**Import** (CRM → Import) brings companies, people, deals, notes and tasks over from Salesforce, HubSpot,
+Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24, Kommo or CSV files, with stages and owners
+mapped: [CRM-IMPORT.md](CRM-IMPORT.md). Imported deals, notes and tasks carry `source`
+(`"salesforce:deal:006…"`); an edit keeps it.
+
 Code: `backend/src/crm.rs`, `backend/src/contracts.rs` (contracts and justification), `pdf::bundle`
 (cover letter + embedded PDFs and images), migration `0028_crm.sql`. UI:
 `web/src/routes/c/[cid]/crm` (Sales → CRM), `web/src/routes/c/[cid]/customers/[id]` (customer page),

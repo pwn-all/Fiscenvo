@@ -17,6 +17,7 @@ pub mod consolidation;
 pub mod contracts;
 pub mod corporate_tax;
 pub mod crm;
+pub mod crm_import;
 pub mod crypto;
 pub mod customers;
 pub mod documents;
@@ -288,6 +289,7 @@ async fn housekeeping_round(st: &AppState) {
     let _ = sqlx::query("DELETE FROM invitations WHERE expires_at < now() - interval '30 days'").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM password_resets WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM data_migrations WHERE expires_at < now()").execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM crm_imports WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM email_codes WHERE expires_at < now()").execute(&st.db).await;
     // Messenger link codes that expired unused (the link token and grant go with them; the messenger
     // worker also does this every few seconds) and old webhook deliveries.
