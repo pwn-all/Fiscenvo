@@ -46,8 +46,8 @@ Fiscenvo takes the other path. The table also shows where established products a
 | Where data is hosted | Where you choose | UAE?⁵ | AWS, region ? | US (AWS)⁵ | India or KSA⁵ | KSA |
 | Users and currencies | Unlimited | By plan | By plan | Currencies on Premium only | Per user | Unlimited⁶ |
 | Live UAE bank feeds | Through a separate bridge⁷ | Direct feeds + aggregator | 5 major UAE banks | 2 direct + partner | Enterprise; UAE ? | 1 direct |
-| Apps and integrations | 15 plugins, Zapier, Make | 2,000+ (all of Zoho) | 750+ | 1,000+ | 120k+ listings⁸ | 21 |
-| Payment providers | 14, incl. N-Genius, Telr, Tabby, Tamara | PayTabs, Stripe, PayPal; Telr add-on | ? | PayTabs (its plugin) | Paymob, Stripe, Adyen | Stripe |
+| Apps and integrations | 19 plugins, Zapier, Make | 2,000+ (all of Zoho) | 750+ | 1,000+ | 120k+ listings⁸ | 21 |
+| Payment providers | 17, incl. N-Genius, Telr, Tap, Tabby, Tamara | PayTabs, Stripe, PayPal; Telr add-on | ? | PayTabs (its plugin) | Paymob, Stripe, Adyen | Stripe |
 | Corporate Tax | ✅ groups, transfer pricing, QFZP | Return figures | – | – | CT report | Taxable income report |
 | Point of sale | ✅ offline, terminals, printers | Zoho POS (separate) | Apps only | Apps only | ✅ offline | – |
 | FTA Audit File (FAF) | ✅ VAT and excise | ✅ VAT and excise | ? | ✅ | ? | ? |
@@ -276,6 +276,10 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - **Card payments through Paymob, noon payments and Paymennt**: more payment plugins for *Pay online*, each
   a payment link the provider hosts ([Paymob](docs/plugins/paymob.md), [noon payments](docs/plugins/noonpay.md),
   [Paymennt](docs/plugins/paymennt.md)).
+- **Tap, Adyen Pay by Link, Checkout.com and Amazon Payment Services**: payment links for *Pay online* that
+  stay valid for weeks, and a credit note can refund the payment to the card that paid
+  ([Tap](docs/plugins/tap.md), [Adyen Pay by Link](docs/plugins/adyen-paybylink.md),
+  [Checkout.com](docs/plugins/checkoutcom.md), [Amazon Payment Services](docs/plugins/aps.md)).
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install

@@ -1,0 +1,23 @@
+{
+  "id": "ae.fiscenvo.tap",
+  "name": "Tap payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Card and wallet payments through Tap Payments: Pay online on an invoice creates a Tap invoice link for the amount due, payable until 30 days after the invoice's due date; the payment is recorded on the invoice once Tap reports it paid, and a credit note can refund it to the card that paid.",
+    "ar": "مدفوعات البطاقات والمحافظ عبر Tap Payments: زر الدفع الإلكتروني في الفاتورة ينشئ رابط فاتورة لدى Tap بالمبلغ المستحق يبقى قابلًا للدفع حتى 30 يومًا بعد تاريخ استحقاق الفاتورة، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Tap أنها مدفوعة، ويمكن رد المبلغ بإشعار دائن إلى البطاقة التي دفعت."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates a Tap invoice link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "payments.refund", "required": false, "reason": "Refunds a Tap payment to the card that paid when you refund a credit note to it; without it, refund in Tap's dashboard" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your Tap secret key, which only this plugin can read" },
+    { "id": "net:api.tap.company", "required": true, "reason": "Tap's API: creates invoice links, reads whether they are paid and makes refunds" },
+    { "id": "net:invoices.tap.company", "required": true, "reason": "Tap's live invoice page: the link your customers open (the plugin never calls it)" },
+    { "id": "net:invoices.sandbox.tap.company", "required": false, "reason": "Tap's test invoice page, only to test with a test key (the plugin never calls it)" }
+  ],
+  "settings": [
+    { "key": "secret_key", "type": "secret", "label": { "en": "Secret key (sk_live_… or sk_test_…)", "ar": "المفتاح السري (sk_live_… أو sk_test_…)" } },
+    { "key": "environment", "type": "select", "options": ["test", "live"], "label": { "en": "Environment", "ar": "البيئة" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED", "USD", "EUR", "GBP", "SAR"] } }
+}
