@@ -592,9 +592,16 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         }
     }
     // The fees: one expense (a supplier credit note when the report gives more back than it charges).
-    let recoverable = registered && fee_invoice.is_some() && (trn.is_some() || profile.supplier_trn.is_some());
+    let mut recoverable = registered && fee_invoice.is_some() && (trn.is_some() || profile.supplier_trn.is_some());
     if !sums.fees.is_zero() || !sums.fee_vat.is_zero() {
         let credit = sums.fees < Decimal::ZERO || (sums.fees.is_zero() && sums.fee_vat < Decimal::ZERO);
+        if credit {
+            // Fees given back reverse the input VAT their charge recovered (Decree-Law Art. 61-62), no more:
+            // as the latest fees of this marketplace were treated; without any, as their document allows.
+            if let Some(recovered) = last_fee_recovered(st, ctx, &req.marketplace).await? {
+                recoverable = registered && recovered;
+            }
+        }
         let sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         let (net, vat) = (sums.fees * sign, sums.fee_vat * sign);
         if vat < Decimal::ZERO {
@@ -682,6 +689,24 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         }
     }
     Ok(Built { data, fingerprint, duplicate, overlaps: overlapping, warnings, settings })
+}
+
+/// Whether the latest fees booked from this marketplace's settlements recovered their input VAT, as the
+/// expense says now (its tax invoice may have been added since); `None` when there are none.
+async fn last_fee_recovered(st: &AppState, ctx: &CompanyCtx, marketplace: &str) -> AppResult<Option<bool>> {
+    let mut earlier: Vec<StoredSettlement> =
+        load_all(st, ctx).await?.into_iter().filter(|s| s.data.marketplace == marketplace).collect();
+    earlier.sort_by(|a, b| b.data.end.cmp(&a.data.end));
+    for s in earlier {
+        for id in s.data.steps.iter().filter(|x| x.kind == "expense" && x.vat > Decimal::ZERO).filter_map(|x| x.id) {
+            match expenses::load_one(st, ctx, id).await {
+                Ok(e) => return Ok(Some(e.data.totals().recoverable_vat_aed > Decimal::ZERO)),
+                Err(AppError::Api { code: "not_found", .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -845,7 +870,10 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                 let mut data = data;
                 data.normalize();
                 data.validate()?;
-                let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None).await?;
+                crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+                let mut tx = ctx.begin(&st.db).await?;
+                // Kept from the payout by the marketplace, not a member's purchase: booked without approval.
+                let e = expenses::insert_row(&mut tx, ctx, data, date, None, None, Some(ctx.auth.user_id)).await?;
                 s.steps[i].id = Some(e.id);
                 save(&mut tx, ctx, id, s, "importing").await?;
                 tx.commit().await?;

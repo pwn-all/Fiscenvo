@@ -395,3 +395,86 @@ async fn marketplace_settlements_end_to_end() {
     assert_eq!(list["profiles"]["noon"]["supplier_trn"], "100234567800003");
     assert_eq!(list["profiles"]["noon"]["mapping"]["preset"], "noon_statement");
 }
+
+/// Fees a marketplace kept are booked at once, also with expense approvals on (they are not a member's
+/// purchase), and a fee credit reverses input VAT exactly as the fees it gives back recovered it.
+#[tokio::test]
+async fn marketplace_fees_skip_approvals_and_credits_mirror_recovery() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let email = format!("owner-{run}@fees.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Hessa", &email, pw).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Falcon Fees LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let acc_email = format!("acc-{run}@fees.ae");
+    let invite =
+        ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": acc_email, "role": "accountant" }))).await;
+    let mut acc = Browser::new(&app);
+    acc.register("Omar", &acc_email, pw).await;
+    verify_email(&mut acc, &inbox, &acc_email).await;
+    acc.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let mk = format!("{base}/marketplaces");
+    let tb = |as_of: &str| format!("{base}/ledger/reports/trial-balance?as_of={as_of}");
+    let fees = |reference: &str, date: &str, fee: &str, vat: &str, invoice: Option<&str>| {
+        json!({ "marketplace": "noon", "reference": reference, "fee_invoice": invoice, "supplier_trn": "100234567800003",
+                "rows": [{ "date": date, "kind": "fee", "amount": fee }, { "date": date, "kind": "fee_vat", "amount": vat }],
+                "payouts": [] })
+    };
+
+    // An accountant's import with approvals on: the fees are booked, not left waiting.
+    let s =
+        acc.ok("POST", &format!("{mk}/import"), Some(fees("ST-1", "2027-01-10", "-200", "-10", Some("NF-1")))).await;
+    let fee = docs(&s["settlement"], "expense")[0]["id"].as_str().unwrap().to_string();
+    let e = acc.ok("GET", &format!("{base}/expenses/{fee}"), None).await;
+    assert!(e["approval"].is_null(), "{e}");
+    let t = acc.ok("GET", &tb("2027-01-31"), None).await;
+    assert_eq!((balance(&t, "1160"), balance(&t, "1300")), (d("-210.00"), d("10.00")), "{t}");
+
+    // noon gives those fees back without a credit note number: the VAT recovered on them is reversed.
+    let s = acc.ok("POST", &format!("{mk}/import"), Some(fees("ST-2", "2027-02-10", "200", "10", None))).await;
+    let credit = docs(&s["settlement"], "expense_credit")[0]["id"].as_str().unwrap().to_string();
+    let c = acc.ok("GET", &format!("{base}/expenses/{credit}"), None).await;
+    assert_eq!((c["credit_note"].as_bool(), num(&c["recoverable_percent"])), (Some(true), d("100")), "{c}");
+    let t = acc.ok("GET", &tb("2027-02-28"), None).await;
+    assert_eq!((balance(&t, "1160"), balance(&t, "1300")), (Decimal::ZERO, Decimal::ZERO), "{t}");
+
+    // Fees whose VAT was a cost (no tax invoice): their credit does not reduce input VAT either.
+    let other = |reference: &str, date: &str, fee: &str, vat: &str| {
+        json!({ "marketplace": "other", "supplier_name": "Souk Online FZ LLC", "reference": reference,
+                "rows": [{ "date": date, "kind": "fee", "amount": fee }, { "date": date, "kind": "fee_vat", "amount": vat }] })
+    };
+    acc.ok("POST", &format!("{mk}/import"), Some(other("SO-1", "2027-03-05", "-100", "-5"))).await;
+    let s = acc.ok("POST", &format!("{mk}/import"), Some(other("SO-2", "2027-03-20", "100", "5"))).await;
+    let credit = docs(&s["settlement"], "expense_credit")[0]["id"].as_str().unwrap().to_string();
+    let c = acc.ok("GET", &format!("{base}/expenses/{credit}"), None).await;
+    assert_eq!(num(&c["recoverable_percent"]), Decimal::ZERO, "{c}");
+    let t = acc.ok("GET", &tb("2027-03-31"), None).await;
+    assert_eq!((balance(&t, "1160"), balance(&t, "1300")), (Decimal::ZERO, Decimal::ZERO), "{t}");
+}

@@ -63,7 +63,9 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
 - **Who needs approval:**
   - accountants: always;
   - admins: only above an optional threshold (AED, VAT included);
-  - the owner: never.
+  - the owner: never;
+  - fees a marketplace kept from a payout ([MARKETPLACES.md](MARKETPLACES.md)): never, they are booked from
+    the settlement.
 - **Who decides:** admins and the owner. Nobody decides on their own expense, except the owner.
   Rejecting needs a reason; approving takes an optional comment.
 - **Effect:** pending and rejected expenses stay out of the VAT return, the ledger, Corporate Tax, the
