@@ -391,6 +391,15 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 > with keys that only members hold. If every owner loses their password **and** the recovery key,
 > the data cannot be recovered by anyone, including the server operator.
 
+### First setup
+
+After the recovery key, the wizard's last step, **Set up services**, lists what a company can connect:
+email (SMTP), the e-invoicing provider (ASP), the AI assistant, online payments (Stripe or a payment
+plugin), phone calls (Twilio), messenger bots, the bank, moving from another accounting app, importing
+customers and team invites. Set each one up right there or skip it. Skipped and unfinished steps stay on
+the dashboard under **Finish setting up** until you hide the card, and every service stays in Settings.
+Only owners and admins see this checklist.
+
 ### Deployment
 
 1. Put a TLS reverse proxy in front (Caddy, nginx, Traefik). WebCrypto and `Secure` cookies require

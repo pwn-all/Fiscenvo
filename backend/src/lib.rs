@@ -54,6 +54,7 @@ pub mod registry;
 pub mod reports;
 pub mod revisions;
 pub mod sales;
+pub mod setup;
 pub mod smtp;
 pub mod tax_group;
 pub mod team;
@@ -240,6 +241,7 @@ pub fn app(state: AppState) -> Router {
     let private = Router::new()
         .merge(auth_private)
         .merge(company::routes())
+        .merge(setup::routes())
         .merge(team::routes())
         .merge(customers::routes())
         .merge(invoices::routes())

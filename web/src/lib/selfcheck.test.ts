@@ -847,3 +847,24 @@ test('portal answers carry the quote version; a changed quote asks for a reload'
 		globalThis.fetch = realFetch;
 	}
 });
+
+import { isStep, nextStep, SETUP_STEPS, showReminder, unfinished, untouched, type SetupStatus } from './setup.ts';
+
+test('first setup: next untouched step wraps around, skipped steps stay unfinished, the reminder hides', () => {
+	const status = (marks: Partial<SetupStatus['steps']>, dismissed = false): SetupStatus => ({
+		steps: { ...Object.fromEntries(SETUP_STEPS.map((id) => [id, 'todo'])), ...marks } as SetupStatus['steps'],
+		dismissed
+	});
+	const s = status({ email: 'done', einvoicing: 'skipped', ai: 'done' });
+	assert.equal(nextStep(s, 'email'), 'payments', 'skipped and done steps are not reopened');
+	assert.equal(nextStep(status({ team: 'skipped', email: 'done' }), 'team'), 'einvoicing', 'wraps to the start');
+	assert.equal(nextStep(status(Object.fromEntries(SETUP_STEPS.map((id) => [id, 'skipped']))), 'bank'), null);
+	assert.deepEqual(unfinished(s).slice(0, 2), ['einvoicing', 'payments']);
+	assert.equal(untouched(s).length, SETUP_STEPS.length - 3);
+	assert.ok(showReminder(s) && !showReminder(status({}, true)) && !showReminder(null));
+	assert.ok(!showReminder(status(Object.fromEntries(SETUP_STEPS.map((id) => [id, 'done'])))), 'nothing left');
+	assert.ok(isStep('crm') && !isStep('fax') && !isStep(null));
+	// The backend keeps the same list (backend/src/setup.rs STEPS).
+	const rust = readFileSync(new URL('../../../backend/src/setup.rs', import.meta.url), 'utf8');
+	assert.deepEqual([...rust.match(/pub const STEPS[^=]*=\s*&\[([^\]]*)\]/)![1]!.matchAll(/"(\w+)"/g)].map((m) => m[1]), [...SETUP_STEPS]);
+});
