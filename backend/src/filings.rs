@@ -347,7 +347,8 @@ fn vat_figures(
         push(b, Some(amount), vat_col, None);
         (out_amount, out_vat) = (out_amount + amount, out_vat + vat);
     }
-    push("7", Some(zero()), Some(a("7")), Some(a("7")));
+    // The form's box 7 has no adjustment column: the import adjustment is its VAT, in box 8's VAT total.
+    push("7", Some(zero()), Some(a("7")), None);
     out_vat += a("7");
     push("8", Some(out_amount), Some(out_vat), Some(out_adj));
     let (in9, in10) = (get("9"), get("10"));

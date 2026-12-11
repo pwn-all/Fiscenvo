@@ -49,7 +49,9 @@ fn date(d: Date) -> String {
 }
 
 fn money(d: Decimal) -> String {
-    format!("{:.2}", round2(d))
+    let d = round2(d);
+    // A negated zero (a credit note line without VAT) would print "-0.00".
+    format!("{:.2}", if d.is_zero() { Decimal::ZERO } else { d })
 }
 
 /// FTA tax codes (Appendix 3). "OS" (out of scope) is not in the FTA list: see docs/FAF.md.
@@ -856,6 +858,8 @@ mod tests {
         assert_eq!(text("abcdef", 3), "abc");
         assert_eq!(date(Date::from_calendar_date(2026, time::Month::March, 5).unwrap()), "05-03-2026");
         assert_eq!(money(Decimal::new(12345, 3)), "12.35");
+        assert_eq!(money(-Decimal::ZERO), "0.00");
+        assert_eq!(money(Decimal::new(-4, 3)), "0.00", "rounds to a negative zero");
         assert_eq!(supply_code("S"), "SR");
         assert_eq!(purchase_code("import_goods"), "RC");
         // Every source the ledger derives maps to an FTA source type of at most 20 characters.

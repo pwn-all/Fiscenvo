@@ -1294,6 +1294,12 @@ async fn add_range(
         e.decimal("cost", c, Decimal::ZERO, Decimal::from(1_000_000_000), 2);
     }
     e.finish()?;
+    // The cost is capitalised into stock on this date (`cost_events`), so not into a filed VAT period.
+    if r.cost.is_some_and(|c| !c.is_zero())
+        && let Some(d) = v::parse_date(&r.date)
+    {
+        filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+    }
     let (prefix, a, b) = range.expect("checked");
     r.quantity = Decimal::from_i128_with_scale((b - a + 1) as i128, 0);
     let mut tx = ctx.begin(&st.db).await?;

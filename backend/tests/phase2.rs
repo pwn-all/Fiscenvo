@@ -182,8 +182,12 @@ async fn expenses_filings_email_and_ai() {
     let adjustable = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "7", "9", "10"];
     let mut adj: serde_json::Map<String, Value> = adjustable.iter().map(|b| (b.to_string(), json!("0.00"))).collect();
     adj["10"] = json!("25.00");
+    adj["7"] = json!("12.00");
     let f = ceo.ok("PUT", &fpath, Some(json!({ "adjustments": adj, "notes": "Late reverse-charge claim" }))).await;
     assert_eq!(find_box(&f, "13")["vat"], "418.63");
+    // Box 7 has no adjustment column on the form: its adjustment is its VAT, counted once in box 8.
+    assert_eq!((find_box(&f, "7")["vat"].as_str(), &find_box(&f, "7")["adjustment"]), (Some("12.00"), &Value::Null));
+    assert_eq!(find_box(&f, "12")["vat"], "1045.63");
     let f = ceo
         .ok("PUT", &fpath, Some(json!({ "adjustments": { "1b": "-40.00" }, "notes": "Bad debt relief INV-7" })))
         .await;

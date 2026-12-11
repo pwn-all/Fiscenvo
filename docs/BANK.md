@@ -94,7 +94,12 @@ Opening balances belong in the opening journal.
 Accounts, lines, import batches and rules are encrypted with the company key and re-encrypted on key
 rotation. Plaintext columns: account and import ids, booking date, status and the salted duplicate
 hash. Viewers can read; accountants import and reconcile; admins delete accounts (only without
-reconciled lines). Every action is audited (`bank.*`).
+reconciled lines, and without lines kept for record retention: voided or with an amendment history,
+`409 lines_kept`). Every action is audited (`bank.*`).
+
+A line dated in a filed VAT period cannot be matched, categorised, turned into an expense or reset
+(`409 period_locked`): each of these posts on the line's date. Ignoring it posts nothing and stays
+allowed.
 
 ## API
 
@@ -104,7 +109,7 @@ All under `/api/companies/:cid/bank`.
 | ------ | ---- | ---- | ------ |
 | GET | `/accounts` | – | `{ accounts: Account[], ledger_accounts: { code, name }[] }` with balances and counts |
 | POST / PUT | `/accounts[/:id]` | `{ name, bank?, iban?, currency?, exchange_rate?, opening_balance?, opening_date? }` | `Account` |
-| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled`) |
+| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`) |
 | POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
@@ -114,7 +119,7 @@ All under `/api/companies/:cid/bank`.
 | POST | `/transactions/:id/categorise` | `{ account, note? }` | line |
 | POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |
-| POST | `/transactions/:id/reset` | – | line (undoes payments); `409 already_reconciled` |
+| POST | `/transactions/:id/reset` | – | line (undoes payments); `409 already_reconciled` \| `period_locked` |
 | POST | `/transactions/:id/ai` | – | `{ kind, account, expense?, confidence, notes }` |
 | POST | `/accept-suggestions` | `{ account_id? }` | `{ matched }` |
 | GET / POST / DELETE | `/rules[/:id]` | `{ contains, direction, account? \| supplier, category, treatment, auto }` | rules |
