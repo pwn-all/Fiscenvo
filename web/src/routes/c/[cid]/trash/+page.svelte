@@ -49,7 +49,7 @@
 	<div class="page-head">
 		<div class="stack tight">
 			<h1>{t('trash.title')}</h1>
-			<p class="muted small">{t('trash.sub')}</p>
+			<p class="muted small">{t('trash.sub')} {t('trash.sub_kept')}</p>
 		</div>
 	</div>
 
@@ -73,7 +73,11 @@
 							<span class="small muted">
 								{tc('trash.type', it.type)} · {t('trash.deleted', { when: dateTime(it.deleted_at) })}{#if it.deleted_by} · {it.deleted_by}{/if}
 							</span>
-							<span class="small muted">{t('trash.purge', { date: date(it.purge_at), days: daysLeft(it.purge_at) })}</span>
+							{#if it.purge_at}
+								<span class="small muted">{t('trash.purge', { date: date(it.purge_at), days: daysLeft(it.purge_at) })}</span>
+							{:else}
+								<span class="small muted"><span class="badge info">{t('trash.voided')}</span> {t('trash.kept')}</span>
+							{/if}
 						</span>
 						{#if canWrite()}
 							<button class="btn sm" onclick={() => restore(it)} disabled={busy === it.id}>

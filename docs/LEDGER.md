@@ -79,8 +79,45 @@ the disposal date are not depreciated) and books the gain (4100) or loss (7900).
 
 ## Journals
 
-Balanced manual entries (opening balances, accruals, corrections). They are never deleted:
-**Reverse** posts the opposite entry, so the audit trail stays complete.
+Balanced manual entries (opening balances, accruals, corrections). They are never edited or deleted:
+**Reverse** posts the opposite entry, so the audit trail stays complete. Neither a journal nor its
+reversal can be dated in a filed VAT period (`409 period_locked`).
+
+## Amendments
+
+The FTA's Tax Accounting Software checklist asks that recorded entries are protected once a period is
+closed, that amendments go through adjusting entries, and that each amendment records the person, the
+date, the previous and the current entry. Fiscenvo derives the books from documents, so it draws the
+line at **posting**:
+
+| Record | Before it is posted | Posted | Correction of a posted record |
+|---|---|---|---|
+| Invoice, credit note | Draft: editable | Issued: immutable | Credit note (or a new invoice) |
+| Journal | – | On save: immutable | Reverse, then a new journal, both dated in an open period |
+| Expense, supplier credit note | Editable until its VAT period is filed (an edit that needs approval goes back to the approvers) | VAT period filed: locked (`409 period_locked`, also for trash and restore) | Supplier credit note, a new expense or a journal dated in an open period |
+| Anything else dated in a filed VAT period | – | Locked where it feeds the return | As above |
+
+Deleting a booked expense in an unfiled period voids it: it leaves the books and returns but is kept,
+with its history, and never purged; pending and rejected expenses go to the ordinary 30-day trash
+([API.md → Trash](API.md#trash-mandatory-recycle-bin)).
+
+An edit of an unfiled record is not an adjusting posting: the books are derived again from the
+corrected document, as they would be if it had been entered correctly. What keeps it auditable is the
+**amendment history**: every change keeps who made it, when, through which API token or connector, and
+the previous and the new version of the record, written in the same transaction as the change
+(`revisions`, sealed with the company key; `backend/src/revisions.rs`). This covers expenses (supplier
+TRN included), invoice drafts and the payments, applied credit and e-invoice status of issued documents,
+customers, items, bank line categorisation and matching, fixed assets, and the tax master data: the
+company profile (TRN, VAT registration), tax settings (VAT periods, Corporate Tax year), the Corporate
+Tax profile and the ledger settings (basis, accounts). Creating a record is not an amendment; the audit
+log records it. The web app shows it as **History** on each of these records, and
+`GET /api/companies/:cid/history/:kind/:id` returns it (docs/API.md).
+
+Why not post every edit as a dated adjustment: the VAT return and the FAF report a purchase in the
+period of its tax date. An adjustment dated on the day of the edit would move part of a purchase into
+another period than its invoice, which the return must not do. A correction after filing belongs in a
+later return or a voluntary disclosure ([TAX-FILING.md](TAX-FILING.md), "Corrections after filing"),
+which the lock enforces.
 
 ## Corporate Tax tags on expenses
 
@@ -107,7 +144,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | POST | `/accounts` | admin | `{ code, name, type }` → chart |
 | GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`) |
 | POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `{ id }` |
-| POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }` |
+| POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }`; `409 period_locked` for a date in a filed VAT period (also on create) |
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
 | GET | `/fixed-assets` | viewer | assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule` |
 | POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes? }` |
@@ -133,7 +170,10 @@ Agent and MCP tools: `get_profit_and_loss`, `get_balance_sheet`, `get_trial_bala
 
 `ledger_settings`, `journals` and `fixed_assets` hold one encrypted document per row (company key,
 AAD `table:id`; settings use the company id), re-encrypted on key rotation (`ledger::ROTATED`).
-Only ids, `expense_id` links and timestamps are plaintext.
+Only ids, `expense_id` links and timestamps are plaintext. `revisions` keeps the kind, record id, user
+and time in plaintext (like the audit log) and the previous and new version sealed (AAD `revisions:id`,
+`revisions::ROTATED`); a record purged from the trash, or the lines of an undone bank import, take
+their revisions with them.
 
 ## Known limits
 

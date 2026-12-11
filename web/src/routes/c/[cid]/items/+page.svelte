@@ -10,6 +10,7 @@
 	import ItemStock from '#lib/components/ItemStock.svelte';
 	import ItemAi from '#lib/components/ItemAi.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import History from '#lib/components/History.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
 	const cid = $derived(page.params.cid!);
@@ -216,6 +217,7 @@
 				{#if detail.description}<dt>{t('items.description')}</dt><dd>{detail.description}</dd>{/if}
 			</dl>
 		{/if}
+		{#if tab !== 'stock' || !detail.track_stock}{#key detail.id}<History {cid} kind="items" id={detail.id} />{/key}{/if}
 	{/if}
 </Modal>
 

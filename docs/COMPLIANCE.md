@@ -181,6 +181,38 @@ Software (2017) each item comes from.
 - **Hosting facts the application form asks for** (location of data centres, support centres, backup).
   [HOSTING.md](HOSTING.md): UAE regions, PostgreSQL with TLS and encrypted storage, backups in a second
   UAE location, `DATA_RESIDENCY=ae`, monitoring, incidents, support, and a table of answers for the form.
+- **Multiple user accounts, access per function.** Each person has their own account; roles (owner,
+  admin, accountant, viewer) decide what they may do in each company, checked on every request; API
+  tokens are scoped (read, write, full). [API.md → Roles](API.md#roles).
+- **Mandatory password, change on first logon.** Every account has a password and a second factor. No
+  flow sets a password for someone else (invitees create their own account), so the first password is
+  always the user's own choice. [SECURITY-MODEL.md → Passwords](SECURITY-MODEL.md#passwords).
+- **Minimum length, complexity.** 12–256 characters; complexity as NIST SP 800-63B recommends it: a
+  blocklist of repeated or sequential characters, common words with digits or symbols, and the email's
+  name, instead of composition rules.
+- **Password history.** None of the last five passwords can be reused, on change, reset and recovery;
+  only Argon2id verifiers are kept.
+- **Transactions protected once the period is closed.** Filing a VAT return locks its period: issued
+  documents were already immutable; expenses, their trash and restore, and journals dated in it answer
+  `409 period_locked`. [LEDGER.md → Amendments](LEDGER.md#amendments).
+- **Amendments only through adjusting entries.** Posted records (issued invoices and credit notes,
+  journals, anything in a filed period) are never edited: credit notes, supplier credit notes and journal
+  reversals dated in an open period correct them. Records of an unfiled period can still be corrected
+  in place, with the history below; why a dated adjustment would be wrong there is explained in
+  [LEDGER.md → Amendments](LEDGER.md#amendments).
+- **Person, date, previous and current entry.** Every amendment of expenses, invoices (drafts, payments,
+  applied credit, e-invoice status), customers, items, bank categorisation and matching, fixed assets,
+  the company profile, tax settings, the Corporate Tax profile and the ledger settings keeps the user,
+  the time, the API token or connector used, and the previous and new version, sealed with the company
+  key and shown as **History** on the record (`GET /api/companies/:cid/history/:kind/:id`).
+- **Record retention.** Nothing that reached the books disappears: issued documents, journals,
+  reconciled bank lines and approved payroll runs cannot be deleted, and deleting a booked expense voids
+  it (out of the books and returns, kept with its history, never purged). Only drafts and never-booked
+  items are purged from the trash after 30 days. Legal periods and sources:
+  [API.md → Trash](API.md#trash-mandatory-recycle-bin).
+- **Evidence for the access, password, amendment and retention items:** `backend/tests/amendments.rs` (password rules and history, every record kind, period
+  lock, key rotation, trash purge, voided records kept), `backend/src/auth.rs` and
+  `backend/src/revisions.rs` (unit tests).
 
 ## Production configuration checklist
 

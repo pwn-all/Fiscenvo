@@ -46,6 +46,7 @@ pub mod purchasing;
 pub mod qfzp;
 pub mod registry;
 pub mod reports;
+pub mod revisions;
 pub mod sales;
 pub mod smtp;
 pub mod tax_group;

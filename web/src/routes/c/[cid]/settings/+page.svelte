@@ -32,6 +32,7 @@
 	import MailboxSettings from '#lib/components/MailboxSettings.svelte';
 	import ReportPacks from '#lib/components/ReportPacks.svelte';
 	import PluginsSettings from '#lib/components/PluginsSettings.svelte';
+	import History from '#lib/components/History.svelte';
 
 	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
 	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'plugins' | 'data' | 'security' | 'preferences';
@@ -361,6 +362,7 @@
 					<button type="submit" class="btn primary" disabled={savingProfile}>{savingProfile ? t('common.loading') : t('common.save')}</button>
 				</div>
 			</form>
+			<History {cid} kind="companies" id={cid} />
 		{/if}
 	{:else if tab === 'einvoicing'}
 		<section class="card stack">
@@ -465,7 +467,9 @@
 						{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
 					</form>
 				</section>
+				<History {cid} kind="tax_settings" id={cid} />
 				<CtProfileCard {cid} />
+				<History {cid} kind="ct_profiles" id={cid} />
 				<section class="card stack">
 					<h2>{t('ts.provider')}</h2>
 					<p class="small muted">{t('ts.provider_hint')}</p>

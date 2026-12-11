@@ -356,6 +356,7 @@ async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored]) -> 
     let mut tx = ctx.begin(&st.db).await?;
     let mut stamps = Vec::with_capacity(docs.len());
     for s in docs.iter() {
+        crate::revisions::track(&mut tx, ctx, "invoices", s.id, &s.doc).await?;
         // greatest(…): the revision always moves, even if the clock repeats a value.
         let stamp: Option<OffsetDateTime> = sqlx::query_scalar(
             "UPDATE invoices SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \

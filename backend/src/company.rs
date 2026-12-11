@@ -617,6 +617,7 @@ async fn update(
     req.profile.validate(&mut e, "profile.");
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "companies", ctx.id, &req.profile).await?;
     let created_at: OffsetDateTime =
         sqlx::query_scalar("UPDATE companies SET data = $2 WHERE id = $1 RETURNING created_at")
             .bind(ctx.id)

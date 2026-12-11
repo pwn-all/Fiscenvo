@@ -10,6 +10,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Amount from '#lib/components/Amount.svelte';
+	import History from '#lib/components/History.svelte';
 
 	let { cid, accounts }: { cid: string; accounts: Account[] } = $props();
 	const base = $derived(`/api/companies/${cid}/ledger/fixed-assets`);
@@ -178,6 +179,7 @@
 			{#if canWrite()}<button class="btn primary" disabled={busy}>{busy ? t('common.loading') : t('common.save')}</button>{/if}
 		</div>
 	</form>
+	{#if editing}{#key editing.id}<History {cid} kind="fixed_assets" id={editing.id} />{/key}{/if}
 </Modal>
 
 <style>

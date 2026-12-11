@@ -390,13 +390,111 @@ impl DeviceIn {
     }
 }
 
-fn password_rules(e: &mut Errors, field: &str, password: &str) {
+/// Length 12-256 and a blocklist instead of composition rules (NIST SP 800-63B §3.1.1.2: at least 8,
+/// allow 64 or more, refuse commonly used, expected or compromised values). `email` is the account's,
+/// for the context-specific check.
+fn password_rules(e: &mut Errors, field: &str, password: &str, email: &str) {
     match password.chars().count() {
         0 => e.add(field, "required"),
         1..12 => e.add(field, "too_short"),
         257.. => e.add(field, "too_long"),
+        _ if weak_password(password, email) => e.add(field, "too_common"),
         _ => {}
     }
+}
+
+const SEQUENCES: [&str; 3] =
+    ["abcdefghijklmnopqrstuvwxyz", "012345678901234567890123456789", "qwertyuiopasdfghjklzxcvbnm"];
+/// Base words of the most used passwords, and the product's own name.
+const COMMON: [&str; 16] = [
+    "password",
+    "qwerty",
+    "letmein",
+    "welcome",
+    "admin",
+    "administrator",
+    "iloveyou",
+    "monkey",
+    "dragon",
+    "football",
+    "baseball",
+    "sunshine",
+    "princess",
+    "master",
+    "trustno",
+    "fiscenvo",
+];
+
+/// Repeated or sequential characters, a common word with only digits or symbols around it (letters
+/// written as digits do not help: "P@ssw0rd2024!"), or the name part of the account's email.
+fn weak_password(password: &str, email: &str) -> bool {
+    let p = password.to_lowercase();
+    let distinct = p.chars().collect::<std::collections::HashSet<_>>().len();
+    let sequence = SEQUENCES.iter().any(|s| s.contains(&p) || s.chars().rev().collect::<String>().contains(&p));
+    let base: String = p
+        .trim_matches(|c: char| !c.is_alphabetic())
+        .chars()
+        .map(|c| match c {
+            '0' => 'o',
+            '1' => 'i',
+            '3' => 'e',
+            '4' | '@' => 'a',
+            '5' | '$' => 's',
+            '7' => 't',
+            c => c,
+        })
+        .collect();
+    let name = email.split('@').next().unwrap_or_default().to_lowercase();
+    distinct < 5 || sequence || COMMON.contains(&base.as_str()) || (name.chars().count() >= 4 && p.contains(&name))
+}
+
+/// A new password may not repeat the current one or the previous `PASSWORD_HISTORY - 1` (FTA Tax
+/// Accounting Software checklist: password history).
+const PASSWORD_HISTORY: i64 = 5;
+
+/// `password_reused` when `password` is the current password or one kept in `password_history`. One
+/// Argon2id run per stored verifier, each with its own salt and parameters.
+async fn ensure_new_password(st: &AppState, user: &StoredUser, field: &str, password: &str) -> AppResult<()> {
+    let rows = sqlx::query(
+        "SELECT kdf_salt, kdf_params, auth_hash FROM password_history WHERE user_id = $1 ORDER BY id DESC LIMIT $2",
+    )
+    .bind(user.id)
+    .bind(PASSWORD_HISTORY - 1)
+    .fetch_all(&st.db)
+    .await?;
+    let previous = rows.iter().map(|r| {
+        let params = KdfParams::decode(r.get("kdf_params")).unwrap_or(st.cfg.kdf);
+        (r.get::<Vec<u8>, _>("kdf_salt"), params, r.get::<Vec<u8>, _>("auth_hash"))
+    });
+    for (salt, params, hash) in
+        std::iter::once((user.salt.clone(), user.params, user.auth_hash.clone())).chain(previous)
+    {
+        if crypto::ct_eq(&derive_keys(st, password, &salt, params).await?.auth_hash, &hash) {
+            return Err(AppError::field(field, "password_reused"));
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the verifier of the password being replaced and drops what is beyond the history. Call in the
+/// transaction that replaces it, before `UPDATE users`.
+async fn remember_password(tx: &mut sqlx::PgConnection, user: Uuid) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO password_history (user_id, kdf_salt, kdf_params, auth_hash) \
+         SELECT id, kdf_salt, kdf_params, auth_hash FROM users WHERE id = $1",
+    )
+    .bind(user)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM password_history WHERE user_id = $1 AND id NOT IN \
+         (SELECT id FROM password_history WHERE user_id = $1 ORDER BY id DESC LIMIT $2)",
+    )
+    .bind(user)
+    .bind(PASSWORD_HISTORY - 1)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 /// Request metadata every auth handler needs.
@@ -475,7 +573,7 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     if !is_email(&email) {
         e.add("email", "invalid_email");
     }
-    password_rules(&mut e, "password", &req.password);
+    password_rules(&mut e, "password", &req.password, &email);
     let device_key = req.device.check(&mut e);
     e.finish()?;
 
@@ -661,7 +759,7 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     st.guard.hit(&format!("recover:{}", meta.ip), 10, 3600).await?;
     let email = req.email.to_lowercase();
     let mut e = Errors::default();
-    password_rules(&mut e, "new_password", &req.new_password);
+    password_rules(&mut e, "new_password", &req.new_password, &email);
     let device_key = req.device.check(&mut e);
     let recovery = crypto::parse_recovery_key(&req.recovery_key);
     if recovery.is_none() {
@@ -693,6 +791,8 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
         audit(&st.db, None, Some(user.id), "user.recover_failed", json!({}), &meta.ip).await;
         return Err(invalid());
     }
+    // Before the emailed code is spent, so a refused password does not cost a new one.
+    ensure_new_password(&st, &user, "new_password", &req.new_password).await?;
     // The recovery key is one factor; a code sent to the account's email is the second.
     email_code(&st, user.id, &user.email, "recover", req.email_code.as_deref(), &meta.ip).await?;
 
@@ -700,6 +800,7 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     let keys = derive_keys(&st, &req.new_password, &salt, st.cfg.kdf).await?;
     let (secret, public) = crypto::keypair();
     let mut tx = st.db.begin().await?;
+    remember_password(&mut tx, user.id).await?;
     sqlx::query(
         "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, public_key = $5, secret_key_enc = $6, \
          totp_enc = NULL, totp_last_step = 0 WHERE id = $1",
@@ -785,24 +886,38 @@ struct ResetIn {
 async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<ResetIn>) -> AppResult<Response> {
     st.guard.hit(&format!("reset:{}", meta.ip), 10, 3600).await?;
     let mut e = Errors::default();
-    password_rules(&mut e, "new_password", &req.new_password);
     let device_key = req.device.check(&mut e);
     e.finish()?;
     let token =
         crypto::b64u_decode(&req.token).filter(|t| t.len() == 32).ok_or_else(|| AppError::field("token", "invalid"))?;
-    let user: Uuid = sqlx::query_scalar(
-        "DELETE FROM password_resets WHERE token_hash = $1 AND expires_at > now() RETURNING user_id",
-    )
-    .bind(crypto::sha256(&token).as_slice())
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(|| AppError::field("token", "invalid"))?;
+    let token_hash = crypto::sha256(&token);
+    let user: Uuid =
+        sqlx::query_scalar("SELECT user_id FROM password_resets WHERE token_hash = $1 AND expires_at > now()")
+            .bind(token_hash.as_slice())
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(|| AppError::field("token", "invalid"))?;
     let stored = load_user(&st, None, Some(user)).await?.ok_or_else(AppError::not_found)?;
+    let mut e = Errors::default();
+    password_rules(&mut e, "new_password", &req.new_password, &stored.email);
+    e.finish()?;
+    ensure_new_password(&st, &stored, "new_password", &req.new_password).await?;
+    // Spent only now, so a refused password does not burn the link; one statement, so it works once.
+    let spent =
+        sqlx::query("DELETE FROM password_resets WHERE token_hash = $1 AND user_id = $2 AND expires_at > now()")
+            .bind(token_hash.as_slice())
+            .bind(user)
+            .execute(&st.db)
+            .await?;
+    if spent.rows_affected() != 1 {
+        return Err(AppError::field("token", "invalid"));
+    }
 
     let salt: [u8; 16] = crypto::random_bytes();
     let keys = derive_keys(&st, &req.new_password, &salt, st.cfg.kdf).await?;
     let (secret, public) = crypto::keypair();
     let mut tx = st.db.begin().await?;
+    remember_password(&mut tx, user).await?;
     sqlx::query(
         "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, public_key = $5, secret_key_enc = $6, \
          totp_enc = NULL, totp_last_step = 0 WHERE id = $1",
@@ -890,12 +1005,13 @@ async fn change_password(
 ) -> AppResult<StatusCode> {
     st.guard.hit(&format!("password:{}", auth.user_id), 10, 900).await?;
     let mut e = Errors::default();
-    password_rules(&mut e, "new_password", &req.new_password);
+    password_rules(&mut e, "new_password", &req.new_password, &auth.email);
     e.finish()?;
     let user = load_user(&st, None, Some(auth.user_id)).await?.ok_or_else(AppError::not_found)?;
     let old = verify_password(&st, Some(&user), &req.current_password)
         .await?
         .ok_or_else(|| AppError::field("current_password", "invalid"))?;
+    ensure_new_password(&st, &user, "new_password", &req.new_password).await?;
     let salt: [u8; 16] = crypto::random_bytes();
     let new = derive_keys(&st, &req.new_password, &salt, st.cfg.kdf).await?;
     let totp_enc = match &user.totp_enc {
@@ -906,6 +1022,7 @@ async fn change_password(
         None => None,
     };
     let mut tx = st.db.begin().await?;
+    remember_password(&mut tx, user.id).await?;
     sqlx::query(
         "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, secret_key_enc = $5, totp_enc = $6 WHERE id = $1",
     )
@@ -1169,6 +1286,24 @@ pub async fn confirm_password(st: &AppState, user: Uuid, password: &str) -> AppR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_blocklist() {
+        let weak = |p: &str| weak_password(p, "aisha.k@falcon.ae");
+        for p in ["aaaaaaaaaaaa", "abababababab", "abcdefghijkl", "123456789012", "0987654321098", "QWERTYUIOPAS"] {
+            assert!(weak(p), "{p} is repetitive or sequential");
+        }
+        for p in ["Password2024!", "P@ssw0rd2024!", "Welcome@2026", "!!admin123456", "Fiscenvo12345"] {
+            assert!(weak(p), "{p} is a common word");
+        }
+        assert!(weak("my aisha.k password"), "the email's name part");
+        for p in ["correct horse battery staple", "a brand new passphrase", "another long one!", "Tr0ub4dor&3xyz"] {
+            assert!(!weak(p), "{p} is fine");
+        }
+        let mut e = Errors::default();
+        password_rules(&mut e, "password", "Password2024!", "a@b.ae");
+        assert!(e.finish().is_err());
+    }
 
     #[test]
     fn ip_binding_rules() {

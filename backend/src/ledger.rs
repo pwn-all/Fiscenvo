@@ -249,6 +249,7 @@ pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<LedgerSettin
 
 async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettings) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, ctx, "ledger_settings", ctx.id, s).await?;
     sqlx::query(
         "INSERT INTO ledger_settings (company_id, data) VALUES ($1, $2) \
          ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
@@ -936,6 +937,10 @@ fn journal_posting(j: &Journal) -> Option<Posting> {
 }
 
 async fn insert_journal(st: &AppState, ctx: &CompanyCtx, data: &JournalData) -> AppResult<Uuid> {
+    // A filed period is closed: corrections are dated in an open one (docs/LEDGER.md "Amendments").
+    if let Some(d) = v::parse_date(&data.date) {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+    }
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
@@ -1803,7 +1808,10 @@ async fn update_asset(
         validate_asset(&a, &chart, Some((acquired, expense_cost(&e))))?;
         (stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7), Some(id))
     };
+    let before = stored.iter().find(|s| s.id == row_id).map(|s| &s.data);
     let mut tx = ctx.begin(&st.db).await?;
+    // Under the asset id the register shows (the expense id for a capitalised expense).
+    crate::revisions::record(&mut tx, &ctx, "fixed_assets", id, before, &a).await?;
     sqlx::query(
         "INSERT INTO fixed_assets (id, company_id, expense_id, data) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",

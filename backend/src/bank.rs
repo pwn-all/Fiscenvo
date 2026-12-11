@@ -274,6 +274,7 @@ async fn save_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, from: &str) -> App
 /// Writes the line if it is still in the status and version it was read in (a line undone and matched
 /// again meanwhile has the same status but a newer version).
 async fn save_line(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, t: &mut Tx, from: &str) -> AppResult<()> {
+    crate::revisions::track(db, ctx, "bank_transactions", t.id, &t.data).await?;
     let written: Option<time::OffsetDateTime> = sqlx::query_scalar(
         "UPDATE bank_transactions SET data = $3, status = $4, updated_at = clock_timestamp() \
          WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at",
@@ -852,11 +853,18 @@ async fn undo_import(
         }
         _ => {}
     }
+    let lines: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM bank_transactions WHERE import_id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?;
     sqlx::query("DELETE FROM bank_imports WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .execute(&st.db)
         .await?;
+    crate::revisions::forget(&st.db, &lines).await?;
     ctx.audit(&st.db, "bank.import_undone", json!({ "import_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }

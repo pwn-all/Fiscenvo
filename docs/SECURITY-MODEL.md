@@ -73,7 +73,7 @@ flowchart TD
 | **A member is invited** | The DEK is encrypted with a key derived from a random 256-bit token. Only `SHA-256(token)` is stored. The token travels in the link's URL fragment (`/invite#token`), so it never appears in server logs or `Referer` headers. It is single-use and expires after 7 days. Accepting requires being signed in with the invited email address. |
 | **A member is revoked** | Their sealed DEK is deleted **and the company key is rotated in the same transaction**: a new DEK re-encrypts every record, is sealed to the remaining members and the recovery key, and pending invitations are dropped. A copy of the old DEK, for example from an old backup, no longer matches current data. |
 | **Key rotation races** | Writers lock the company row `FOR KEY SHARE` and verify the key version; rotation locks it `FOR UPDATE`. A request that unwrapped the old key gets `409 key_rotated` and retries. |
-| **Password change** | The user secret and TOTP secret are re-encrypted under the new KEK; other sessions are revoked. |
+| **Password change** | The user secret and TOTP secret are re-encrypted under the new KEK; other sessions are revoked. The old password's verifier moves to the password history (see [Passwords](#passwords)). |
 | **Forgotten password** | The owner uses the company recovery key **and a code emailed to the account**: a new password and key pair are created, and the recovered companies are re-sealed. Every other membership of that user is marked *waiting for re-grant* until an owner or admin of that company re-grants it. The old TOTP and passkeys are removed, so the new session must enrol a new factor first. |
 
 ## Session protection (cookie theft)
@@ -137,6 +137,28 @@ data or keys.
   `user.passkey_added`, `user.passkey_removed`, `user.email_code_sent`, `user.email_code_failed`,
   `user.recovered`, `user.recover_failed`.
 
+## Passwords
+
+- **Who sets them.** Every password is chosen by its user at sign-up: an invitation links a company to
+  an account the invitee creates (or already has); no flow sets, imports or mails a password for
+  someone else. "Change on first logon" therefore holds by construction: the first password is already
+  the user's own. A reset or recovery is again chosen by the user.
+- **Length and guessability** (NIST SP 800-63B §3.1.1.2: a minimum length, no composition rules, a
+  blocklist instead): 12 to 256 characters, and not `too_common`: fewer than five different characters,
+  part of a keyboard, alphabet or digit sequence, one of the most used base words (`password`,
+  `qwerty`, `welcome`, …, and the product's name) with only digits or symbols around it, letters
+  written as digits included ("P@ssw0rd2026!"), or containing the name part of the account's email.
+  Checked on registration, change, reset and recovery (`auth::password_rules`, unit tested); the web
+  app shows a strength meter as a hint.
+- **History.** A new password may not be the current one or one of the four before it
+  (`password_reused`), on change, reset and recovery. `password_history` keeps, per replaced password,
+  exactly what `users` keeps for the current one: salt, Argon2id parameters and the SHA-256 of the
+  HKDF auth key. No password, no KEK and no old encrypted private key are kept, so an old verifier
+  unlocks nothing; offline guessing against it costs the same Argon2id as against the current one. The
+  check is one Argon2id run per kept verifier. A reset link is spent only once the new password is
+  accepted; in a recovery the check runs once the recovery key is proven and before an emailed code is
+  spent, so neither path reveals old passwords to someone without those proofs.
+
 ## Other controls
 
 - **Brute force:** per-IP and per-account rate limits on login, registration, recovery, TOTP, emailed
@@ -159,6 +181,11 @@ data or keys.
 - **Audit log:** logins, failed logins, suspicious-session revocations, company/profile changes,
   invitations, joins, revocations, re-grants, key rotations, recovery, issued documents, payments and
   e-invoice submissions. Each entry records the actor, IP and time; owners and admins can read it.
+- **Amendment history:** the audit log names records only, so each change to a recorded entry or to tax
+  master data also keeps the previous and the new version in `revisions`, sealed with the company key
+  like the record itself and re-encrypted on key rotation; the user, time and record id are plaintext,
+  as in the audit log. Any member can read it, as they can read the record ([LEDGER.md →
+  Amendments](LEDGER.md#amendments)).
 
 ## Encryption in transit
 

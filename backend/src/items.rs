@@ -792,6 +792,7 @@ async fn update(
     data.normalize();
     data.validate()?;
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "items", id, &data).await?;
     sqlx::query("UPDATE items SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING id")
         .bind(id)
         .bind(ctx.id)
