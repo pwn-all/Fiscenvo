@@ -4496,4 +4496,21 @@ export const es: Record<string, string> = {
     "La firma del paquete está dañada: se modificó tras la firma o se firmó con otra clave.",
   "v.not_wasm": "El paquete no contiene ningún módulo WebAssembly.",
   "v.manifest_invalid": "No se puede leer el manifiesto del paquete.",
+  "b2c.badge": "Simplificado · B2C",
+  "b2c.issued":
+    "No se trata de una factura electrónica: es una venta a un consumidor. La facturación electrónica de los EAU solo se aplica a compradores empresariales y públicos, por lo que nunca se envía a su proveedor de facturación electrónica. Se numera y se contabiliza en su declaración del IVA como cualquier factura fiscal.",
+  "b2c.draft":
+    "Venta a un consumidor: al emitirla, se convierte en una factura fiscal simplificada, numerada y contabilizada en su declaración del IVA, pero no en una factura electrónica (nunca se envía a su proveedor).",
+  "b2c.customer":
+    "Consumidor (B2C): una persona física sin número de registro fiscal (TRN) ni número de identificación fiscal (TIN). Las facturas a este cliente son facturas fiscales simplificadas: se numeran y se contabilizan en su declaración del IVA, pero no son facturas electrónicas. Añada el TRN si este cliente está registrado a efectos del IVA.",
+  "err.not_einvoice":
+    "Una venta a un consumidor es una factura fiscal simplificada, no una factura electrónica: no se envía a su proveedor.",
+  "plg.perm_net_named":
+    "Enviar solicitudes HTTPS al único sitio que indique en {suffix}",
+  "plg.host_label": "Su sitio web",
+  "plg.host_hint":
+    "Escriba el nombre antes de .{suffix}, como en su-tienda.{suffix}. Solo se permitirá ese sitio.",
+  "plg.host_named": "Solo se permitirá {host}.",
+  "v.host_invalid":
+    "Solo un nombre: letras minúsculas, dígitos y guiones, que no aparezcan al principio ni al final.",
 };
