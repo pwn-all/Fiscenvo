@@ -63,7 +63,9 @@ export function fieldErrors(e: unknown): Record<string, string> {
 	return e instanceof ApiError ? e.fields : {};
 }
 
-export const canWrite = () => !!app.company && app.company.role !== 'viewer' && app.company.role !== 'employee';
+// Below viewer a member keeps no books: a cashier only sells at the point of sale (docs/POS.md), an employee
+// only submits their own expense claims (docs/EXPENSE-CLAIMS.md).
+export const canWrite = () => !!app.company && !['viewer', 'cashier', 'employee'].includes(app.company.role);
 /** Staff who only submit their own expense claims (the server refuses them everything else). */
 export const isEmployee = () => app.company?.role === 'employee';
 export const isAdmin = () => !!app.company && (app.company.role === 'owner' || app.company.role === 'admin');

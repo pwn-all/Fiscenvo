@@ -1,0 +1,19 @@
+[package]
+name = "adyen-terminal"
+version = "1.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Adyen card terminals (Terminal API, cloud) at the Fiscenvo till"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fiscenvo-plugin-sdk = { path = "../sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

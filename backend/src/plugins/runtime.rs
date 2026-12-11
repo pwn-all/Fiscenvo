@@ -119,6 +119,8 @@ struct Host {
     plugin: String,
     name: String,
     trigger: Trigger,
+    /// A card-terminal export (`terminal_*`): the till's member, often a cashier, drives the terminal.
+    terminal: bool,
     rt: tokio::runtime::Handle,
     confirm: Mutex<Option<String>>,
     http_calls: AtomicU32,
@@ -242,6 +244,7 @@ pub async fn call(
         plugin: install.plugin_id.clone(),
         name: install.manifest.name.clone(),
         trigger,
+        terminal: export.starts_with("terminal_"),
         rt: tokio::runtime::Handle::current(),
         confirm: Mutex::new(None),
         http_calls: AtomicU32::new(0),
@@ -315,7 +318,9 @@ async fn dispatch(h: &Host, name: &str, arg: Value) -> AppResult<Value> {
         return Err(denied("change anything while it is only shown"));
     }
     // Like `read` and `write`, these act for the member (or the background grant's role): not a viewer.
-    if matches!(name, "http" | "secret" | "ai" | "notify") && h.ctx.role < Role::Accountant {
+    // At the till a cashier drives the card terminal, through the plugin's own sites and keys only.
+    let till = h.terminal && matches!(name, "http" | "secret") && granted.iter().any(|g| g == "pos.terminal");
+    if matches!(name, "http" | "secret" | "ai" | "notify") && h.ctx.role < Role::Accountant && !till {
         return Err(denied(&format!("use {name} with the {} role", h.ctx.role.as_str())));
     }
     match name {

@@ -15,7 +15,7 @@ Code: `backend/src/items.rs` (catalogue, movements, valuation), `backend/src/inv
 
 | Table | Plaintext | Encrypted (`data`, company key, AAD `table:id`) |
 | ----- | --------- | ----------------------------------------------- |
-| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, HS code, cost, stock flags, reorder points, preferred supplier, archived |
+| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, exemption reason, HS code, cost, stock flags, reorder points, preferred supplier, excise data, archived, category, barcode |
 | `stock_movements` | id, company, item id, timestamp | kind, date, quantity, unit cost, linked expense, reason, location |
 | `stock_locations` | id, company, `main` flag, timestamps | name, code, address, archived |
 | `stock_transfers` | id, company, number (`TR-00001`), status, timestamps | locations, lines, dates, notes, creator |
@@ -35,7 +35,7 @@ All routes are under `/api/companies/:cid`. Reading needs any role; changes need
 
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
-| GET | `/items?q=&archived=true` | – | `Item[]` (active by default; `q` searches name, SKU, description) |
+| GET | `/items?q=&archived=true` | – | `Item[]` (active by default; `q` searches name, SKU, description, barcode) |
 | POST | `/items` | `ItemData` | `201 Item` |
 | POST | `/items/bulk` | `{ items: ItemData[] }` (1–200) | `Item[]`; errors as `items.<i>.<field>` |
 | POST | `/items/suggest` | `{ text?, file? }` | `{ suggestions: Suggestion[], notes }` |
@@ -55,6 +55,7 @@ type ItemData = {
   price: string;                // per unit, excluding VAT, ≥ 0, ≤ 4 decimals
   currency: string;             // ISO 4217, default AED
   tax_category: 'S' | 'Z' | 'E' | 'O' | 'AE';
+  exemption_code?: string;      // required for E: DL8.46.1–.4 (Decree-Law Art. 46), copied to invoice lines
   hs_code?: string;             // 4–12 digits (dots and spaces are stripped)
   cost?: string;                // AED per unit: default for receipts, average before the first receipt
   track_stock: boolean;         // goods only
@@ -64,6 +65,8 @@ type ItemData = {
   supplier?: Supplier;          // preferred supplier { name, trn?, email?, country, address? } (PURCHASING.md)
   excise?: ExciseItem;          // excise goods: category, designated retail price… (EXCISE.md); needs track_stock
   archived: boolean;
+  category?: string;            // ≤ 60, groups items into tiles at the point of sale
+  barcode?: string;             // ≤ 64 printable characters: EAN/UPC or a shop code (POS scanning)
 };
 type Item = ItemData & { id; created_at; updated_at;
   stock: { on_hand: string; average: string; value: string; low: boolean;
@@ -250,6 +253,9 @@ table and saves them (`/items/bulk`).
 Stock counts are approved by people in the app only.
 
 Items can be referred to by id, exact name or SKU. Action cards link to `/c/:cid/items?open=:id`.
+
+The [point of sale](POS.md) sells catalogue items: its sales and refunds are invoices and credit notes,
+so they move stock and cost of sales exactly as above.
 
 ## Limits
 

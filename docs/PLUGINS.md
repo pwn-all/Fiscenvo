@@ -18,6 +18,8 @@ admin ticks when installing it.
   International's N-Genius Online hosted payment page.
 - [Telr payments](plugins/telr.md) (`ae.fiscenvo.telr`): card payments through a Telr payment link that
   stays valid until it is paid.
+- [Adyen card terminals](plugins/adyen-terminal.md) (`ae.fiscenvo.adyen-terminal`): card payments and
+  refunds on Adyen payment terminals at the till ([POS.md](POS.md)), through Adyen's cloud Terminal API.
 
 Providers whose checkout sessions last only minutes cannot back the link printed on an invoice; they are not
 built as published plugins.
@@ -95,6 +97,7 @@ plugin's id; installs, updates and new permissions are emailed to owners and adm
 | `payments.record` | Money | critical | Record payments against invoices |
 | `payments.provider` | Money | critical | Act as an online-payment provider: create payment links, report payments |
 | `payments.refund` | Money | critical | Start refunds through the provider |
+| `pos.terminal` | Money | critical | Drive card terminals at the till: take card payments and refunds, report how they ended |
 | `bank.read` | Bank | high | See bank accounts, balances and transactions |
 | `bank.reconcile` | Bank | high | Match and categorise bank transactions |
 | `ledger.read` | Accounting | medium | See the ledger, reports and budgets |
@@ -134,10 +137,12 @@ template grants one named site) or private network access, and acting as a membe
   a button a member pressed — that member's role
   (the effective right is the intersection). A background job acts with the plugin's grant only, capped at
   the accountant role. `http`, `secret`, `ai` and `notify` need at least the accountant role of whoever the
-  call acts for: for a viewer the plugin may only read.
-- **Showing is read-only.** `widget` (on every dashboard load), `payment_status` and `filing_status` run with
-  `write` and `notify` refused (`permission_denied`); they may read, keep their own storage and call their
-  sites. A payment `payment_status` reports is recorded by Fiscenvo itself, after its checks.
+  call acts for: for a viewer the plugin may only read. The one exception is the till: the card-terminal
+  exports (`terminal_*`) may use `http` and `secret` for any member, a cashier included, while
+  `pos.terminal` is granted; `write` and `notify` keep their role rules there.
+- **Showing is read-only.** `widget` (on every dashboard load), `payment_status`, `filing_status`,
+  `terminal_list` and `terminal_status` run with `write` and `notify` refused (`permission_denied`); they
+  may read, keep their own storage and call their sites. A payment `payment_status` reports is recorded by Fiscenvo itself, after its checks.
 - **Critical actions** (`sales.issue`, `payments.record`, `payments.refund`, `tax.file`, bulk email) from a
   button ask the member to confirm each time; from background work they need the critical permission and are
   logged as such (`plugin.critical`). An action the manifest marks `critical` asks before it runs; any
@@ -226,6 +231,7 @@ does and signs the exact bytes it packs. With the Rust SDK, bring its PDK into s
 | Webhooks | `on_webhook` | A call to `/api/plugin-hooks/:install/:name/:secret` (the plugin verifies the sender's signature) |
 | Payment provider | `payment_create`, `payment_status` | *Pay online* on an invoice; payments found are recorded on it |
 | Filing integrator | `filing_submit`, `filing_status` | *Submit* on an approved return |
+| Card terminals | `terminal_list`, `terminal_sale`, `terminal_status`, `terminal_cancel`, `terminal_refund` | The till charges a card on a terminal, follows the payment, cancels it or refunds it ([Card terminals](#card-terminals)) |
 | AI tools | `ai_tool` | The in-app assistant calls a tool the plugin declares |
 | Widgets | `widget` | The dashboard shows a number, a short list or a small table |
 
@@ -234,6 +240,7 @@ schedule, webhook, tool and widget ids are `snake_case` (40 characters); `type: 
 `options`, a `secret` setting needs `secrets.store`; actions and widgets need `ui.extend`, `events` (names
 from [WEBHOOKS.md](WEBHOOKS.md)) `events.receive`, `schedules` (5 minutes to a week) `jobs.background`,
 `webhooks` `webhooks.receive`, `provides.payment` `payments.provider`, `provides.filing` `tax.file`,
+`provides.terminal` (`{ "currencies": ["AED", …], "refunds": true }`) `pos.terminal`,
 `ai_tools` (`{ name, description, input_schema }`, an object schema) `ai.tools`. A `net:` permission is an
 exact host or a host template `net:*.<suffix>` for a suffix on `HOST_TEMPLATES` (`myshopify.com`).
 
@@ -249,10 +256,41 @@ All exports take and return JSON.
 | `payment_status` | `{ reference }` | `{ status: "paid" \| …, amount, currency, date: "YYYY-MM-DD", reference }`: a `paid` answer in the invoice's currency is recorded once per plugin and `reference` (method 54); a `paid` answer without a valid amount, currency, date and reference counts as a link that could not be checked (a new link waits for it), never as unpaid. It is recorded as a manual payment, never above the amount due and only when dated from the invoice's issue date to today (UAE time) and after any import cut-over; others are left to the audit log (`payments.overpayment_skipped`, `payments.misdated_skipped`). Each link is checked with the provider that made it, also after the invoice moved to another one; a provider switched off or uninstalled does not block a new link |
 | `filing_submit` | the return's export JSON (`GET …/export?format=json`) | `{ status: "submitted" \| "filed" \| "rejected", id?, reference?, message? }` |
 | `filing_status` | `{ id }` (the `id` `filing_submit` returned) | as `filing_submit`; asked when someone opens a submitted return |
+| `terminal_list` | `{}` | `[{ id, name }]`: the terminals this company can use (50 at most; ids up to 64 characters) |
+| `terminal_sale` | `{ terminal, amount, currency, reference, now }` (`amount`: major units, a decimal string; `reference`: ours, unique, up to 64 characters, the same again must not charge twice; `now`: the time, RFC 3339 UTC, as the sandbox has no clock) | a transaction answer, usually `pending` |
+| `terminal_status` | `{ terminal, transaction_id, now }` | a transaction answer |
+| `terminal_cancel` | `{ terminal, transaction_id, now }` | a transaction answer: `cancelled`, or `approved` when it was too late |
+| `terminal_refund` | `{ terminal, transaction_id, amount, currency, reference, now }`: refunds an `approved` sale, in full or in part (only with `refunds: true`) | a transaction answer about the refund |
 | `on_event` | `{ event, data }` (the thin event: `object`, `id`, `number`, `status`) | ignored |
 | `on_schedule` | `{ schedule }` | ignored |
 | `on_webhook` | `{ webhook, headers, body }` (the body as text) | ignored |
 | `ai_tool` | `{ tool, input }` | any JSON: the assistant receives it as untrusted data under the plugin's name |
+
+### Card terminals
+
+The point of sale ([POS.md](POS.md)) takes card payments on terminals through plugins that declare
+`provides.terminal` and hold `pos.terminal` (`backend/src/plugins/terminal.rs`). The member at the till,
+usually a cashier, starts a sale; the plugin sends it to the terminal and answers at once, and the till
+asks `terminal_status` every few seconds until the transaction is no longer `pending`. A call lasts at
+most 20 seconds and each request 15, while a shopper may take minutes: a plugin must not wait for the
+card, it answers `pending` and lets the till poll. `terminal_list` and `terminal_status` run as showing
+(read-only), `terminal_sale`, `terminal_cancel` and `terminal_refund` as the member's action without a
+confirmation: a terminal plugin that reaches a critical change to the books fails there. Sales, cancels
+and refunds are audited as `plugin.terminal` (install, export and status only).
+
+A **transaction answer** is `{ status, transaction_id, amount?, currency?, reference?, card?, message? }`:
+`status` is `pending`, `approved`, `declined`, `cancelled` or `failed`; `transaction_id` (up to 200
+characters) is what `terminal_status`, `terminal_cancel` and `terminal_refund` take, and an answer may name
+the transaction anew (Adyen names a payment only once it is approved), so the till keeps the id of the
+latest answer; `amount` is what was charged or refunded (a decimal, at most two places); `reference` is the
+provider's own (a PSP reference, up to 100 characters); `card` is masked, at most 40 characters, and is
+dropped when it holds seven or more digits in a row (spaces, dots and dashes between them do not count);
+`message` is cut at 300 characters. An answer without a known `status` or a `transaction_id` is a
+`502 plugin_failed`; other fields that fail their check are dropped. The till sees each terminal with its
+plugin's `currencies` and `refunds`. A plugin switched off, uninstalled, not granted `pos.terminal` or an
+unknown install is `409 provider_unavailable`, a currency it does not take `409 conflict`, a refund
+through a plugin with `refunds: false` `409 terminal_refund_unsupported`. Several tills may use one
+install at the same time (no `plugin_busy` here).
 
 ### Host functions
 
@@ -337,7 +375,7 @@ type Install = { id: string; plugin_id: string; name: string; version: string; d
   settings: { key: string; type: "string" | "secret" | "number" | "boolean" | "select"; label: { en: string; ar?: string };
               options?: string[]; value?: unknown; set?: boolean /* secrets */ }[];
   actions: { id: string; context: string; label: { en: string; ar?: string } }[];
-  provides: { payment?: { currencies: string[] }; filing?: object };
+  provides: { payment?: { currencies: string[] }; filing?: object; terminal?: { currencies: string[]; refunds: boolean } };
   webhooks: { name: string; url: string | null /* shown to admins; null without PLUGIN_KEY */ }[];
   installed_by: string | null; installed_at: string; updated_at: string;
   // Also: permissions (as in inspect), revoked, runnable, widgets, events, schedules, ai_tools.

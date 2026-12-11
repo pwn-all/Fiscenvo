@@ -552,13 +552,10 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         if !["G", "S", "B"].contains(&l.item_type.as_str()) {
             e.add(f("item_type"), "invalid");
         }
-        // Goods need a customs tariff (HS) code (ibr-184/186-ae).
-        match &l.hs_code {
-            None if l.item_type == "G" || l.item_type == "B" => e.add(f("hs_code"), "required"),
-            Some(h) if !(4..=12).contains(&h.len()) || !h.bytes().all(|b| b.is_ascii_digit()) => {
-                e.add(f("hs_code"), "invalid")
-            }
-            _ => {}
+        // Goods need a customs tariff (HS) code on an e-invoice: `pint_ae::check` asks for it on issue,
+        // since a consumer's simplified tax invoice is not one. Here only its form.
+        if l.hs_code.as_ref().is_some_and(|h| !(4..=12).contains(&h.len()) || !h.bytes().all(|b| b.is_ascii_digit())) {
+            e.add(f("hs_code"), "invalid");
         }
         if l.quantity <= Decimal::ZERO {
             e.add(f("quantity"), "out_of_range");
@@ -772,6 +769,13 @@ pub async fn issue(
 /// Freezes a draft into a legal document: PINT AE checks, gapless number, UUID, snapshots.
 /// Used by the API and by automation (recurring invoices).
 pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    issue_in_series(st, ctx, id, None).await
+}
+
+/// [`issue_one`] with a number the caller assigned from a series of its own (a point-of-sale register's,
+/// docs/POS.md) instead of the profile's invoice series; the unique index still refuses a number used twice.
+/// Credit notes always use the credit note series.
+pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: Option<&str>) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = load(st, ctx, id).await?;
     if s.issued() {
@@ -840,25 +844,30 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
         crate::excise::check_stamps(st, ctx, s.id, crate::excise::Pending::Invoice(&s)).await?;
     }
 
-    let (next_number, prefix) = if s.kind == "invoice" {
-        (
+    let seller = s.doc.seller.as_ref().unwrap();
+    let given = number.filter(|_| s.kind == "invoice").map(str::to_string);
+    let (next_number, prefix) = match s.kind.as_str() {
+        "invoice" => (
             "UPDATE companies SET invoice_seq = invoice_seq + 1 WHERE id = $1 RETURNING invoice_seq",
-            &s.doc.seller.as_ref().unwrap().invoice_prefix,
-        )
-    } else {
-        (
+            seller.invoice_prefix.clone(),
+        ),
+        _ => (
             "UPDATE companies SET credit_note_seq = credit_note_seq + 1 WHERE id = $1 RETURNING credit_note_seq",
-            &s.doc.seller.as_ref().unwrap().credit_note_prefix,
-        )
+            seller.credit_note_prefix.clone(),
+        ),
     };
-    let prefix = prefix.clone();
     s.doc.uuid = Some(Uuid::new_v4());
     s.doc.issued_at = Some(rfc3339(OffsetDateTime::now_utc()));
 
     // The counter update and the status change commit together, so numbering has no gaps.
     let mut tx = ctx.begin(&st.db).await?;
-    let seq: i64 = sqlx::query_scalar(next_number).bind(ctx.id).fetch_one(&mut *tx).await?;
-    let number = format!("{prefix}{seq:05}");
+    let number = match given {
+        Some(n) => n,
+        None => {
+            let seq: i64 = sqlx::query_scalar(next_number).bind(ctx.id).fetch_one(&mut *tx).await?;
+            format!("{prefix}{seq:05}")
+        }
+    };
     // Only the draft as loaded is issued: an edit (or issue) committed meanwhile is never overwritten.
     let updated: Result<Option<OffsetDateTime>, _> = sqlx::query_scalar(
         "UPDATE invoices SET status = 'issued', number = $3, data = $4, \
@@ -961,31 +970,7 @@ async fn note_draft(
         return Err(AppError::conflict("conflict", "Credit and debit notes can only be created from issued invoices"));
     }
     let kind = if debit { "invoice" } else { "credit_note" };
-    let o = &orig.doc.input;
-    let reference = CreditNoteRef {
-        original_invoice_id: Some(orig.id),
-        original_number: orig.number.clone(),
-        original_issue_date: Some(o.issue_date.clone()),
-        reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
-        reason,
-    };
-    let (credit_note, debit_note) = if debit { (None, Some(reference)) } else { (Some(reference), None) };
-    let mut input = InvoiceInput {
-        kind: kind.into(),
-        customer_id: o.customer_id,
-        issue_date: today().to_string(),
-        currency: o.currency.clone(),
-        exchange_rate: o.exchange_rate,
-        transaction_flags: o.transaction_flags.clone(),
-        period_start: o.period_start.clone(),
-        period_end: o.period_end.clone(),
-        payment_means: o.payment_means.clone(),
-        location_id: o.location_id, // returned goods go back where they left from
-        lines: lines.unwrap_or_else(|| o.lines.clone()),
-        credit_note,
-        debit_note,
-        ..Default::default()
-    };
+    let mut input = note_input(&orig, debit, lines, reason_code, reason);
     normalize(&mut input);
     validate(&input)?;
     let new_id = Uuid::now_v7();
@@ -1014,6 +999,43 @@ async fn note_draft(
         updated_at: r.get("updated_at"),
     };
     Ok((s, orig.doc.customer))
+}
+
+/// A credit note or (`debit`) debit note for the issued invoice `orig`, dated today: its buyer, currency,
+/// rate, flags and stock location, all its lines unless `lines` are given, for a reason of Art. 61(1) of the
+/// VAT law (default C, the consideration altered).
+pub fn note_input(
+    orig: &Stored,
+    debit: bool,
+    lines: Option<Vec<Line>>,
+    reason_code: Option<String>,
+    reason: Option<String>,
+) -> InvoiceInput {
+    let o = &orig.doc.input;
+    let reference = CreditNoteRef {
+        original_invoice_id: Some(orig.id),
+        original_number: orig.number.clone(),
+        original_issue_date: Some(o.issue_date.clone()),
+        reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
+        reason,
+    };
+    let (credit_note, debit_note) = if debit { (None, Some(reference)) } else { (Some(reference), None) };
+    InvoiceInput {
+        kind: if debit { "invoice" } else { "credit_note" }.into(),
+        customer_id: o.customer_id,
+        issue_date: today().to_string(),
+        currency: o.currency.clone(),
+        exchange_rate: o.exchange_rate,
+        transaction_flags: o.transaction_flags.clone(),
+        period_start: o.period_start.clone(),
+        period_end: o.period_end.clone(),
+        payment_means: o.payment_means.clone(),
+        location_id: o.location_id, // returned goods go back where they left from
+        lines: lines.unwrap_or_else(|| o.lines.clone()),
+        credit_note,
+        debit_note,
+        ..Default::default()
+    }
 }
 
 #[derive(Deserialize, Default)]

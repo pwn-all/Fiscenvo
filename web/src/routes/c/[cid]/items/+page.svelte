@@ -56,7 +56,7 @@
 		(items ?? []).filter(
 			(i) =>
 				(kind === 'all' || (kind === 'services' ? i.item_type === 'S' : i.item_type !== 'S')) &&
-				`${i.name} ${i.sku ?? ''} ${i.description ?? ''}`.toLowerCase().includes(q.trim().toLowerCase())
+				`${i.name} ${i.sku ?? ''} ${i.barcode ?? ''} ${i.description ?? ''}`.toLowerCase().includes(q.trim().toLowerCase())
 		)
 	);
 

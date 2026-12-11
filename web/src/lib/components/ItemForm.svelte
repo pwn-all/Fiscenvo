@@ -5,7 +5,7 @@
 	import { app, errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isDecimal, length } from '#lib/validators.ts';
-	import { CURRENCIES, ITEM_TYPES, TAX_CATEGORIES, UNIT_CODES } from '#lib/types.ts';
+	import { CURRENCIES, EXEMPTION_CODES, ITEM_TYPES, TAX_CATEGORIES, UNIT_CODES } from '#lib/types.ts';
 	import { emptyItem, hsDigits, type Item, type ItemData } from '#lib/items.ts';
 	import type { Supplier } from '#lib/purchasing.ts';
 	import type { Locations } from '#lib/inventory.ts';
@@ -34,6 +34,7 @@
 			price: s.price,
 			currency: s.currency,
 			tax_category: s.tax_category,
+			exemption_code: s.exemption_code,
 			hs_code: s.hs_code,
 			cost: s.cost,
 			track_stock: s.track_stock,
@@ -42,7 +43,9 @@
 			reorder: s.reorder ?? [],
 			supplier: s.supplier,
 			excise: s.excise,
-			archived: s.archived
+			archived: s.archived,
+			category: s.category,
+			barcode: s.barcode
 		};
 	};
 	let d = $state<ItemData>(initial());
@@ -95,12 +98,15 @@
 		return clean({
 			name: length(d.name, 1, 200),
 			sku: length(d.sku, 1, 64, false),
+			category: length(d.category, 1, 60, false),
+			barcode: d.barcode?.trim() && !/^[\x21-\x7e]{1,64}$/.test(d.barcode.trim()) ? 'invalid' : null,
 			price: dec(d.price),
 			cost: dec(d.cost),
 			reorder_level: dec(d.reorder_level),
 			reorder_quantity: dec(d.reorder_quantity),
 			...Object.fromEntries((d.reorder ?? []).flatMap((r, i) => [[`reorder.${i}.level`, dec(r.level) ?? (r.level?.trim() ? null : 'required')], [`reorder.${i}.quantity`, dec(r.quantity)]])),
 			hs_code: hs && !/^\d{4,12}$/.test(hs) ? 'invalid' : null,
+			exemption_code: d.tax_category === 'E' && !d.exemption_code ? 'required' : null,
 			...(isExcise && showExcise
 				? {
 						'excise.retail_price': !x.retail_price?.trim() ? 'required' : dec(x.retail_price),
@@ -123,9 +129,12 @@
 			name: d.name.trim(),
 			description: opt(d.description),
 			sku: opt(d.sku),
+			category: opt(d.category),
+			barcode: opt(d.barcode),
 			price: d.price?.trim() || '0',
 			hs_code: goods ? hsDigits(d.hs_code) || undefined : undefined,
 			cost: opt(d.cost),
+			exemption_code: d.tax_category === 'E' ? d.exemption_code : undefined,
 			track_stock: goods && d.track_stock,
 			reorder_level: goods && d.track_stock ? opt(d.reorder_level) : undefined,
 			reorder_quantity: goods && d.track_stock ? opt(d.reorder_quantity) : undefined,
@@ -171,6 +180,9 @@
 			<Field id="it-unit" label={t('items.unit')} bind:value={d.unit_code} options={UNIT_CODES.map((u) => ({ value: u, label: tc('unit', u) }))} error={errors.unit_code} />
 		</div>
 		<Field id="it-tax" label={t('items.vat')} bind:value={d.tax_category} options={TAX_CATEGORIES.map((c) => ({ value: c, label: tc('tax', c) }))} error={errors.tax_category} />
+		{#if d.tax_category === 'E'}
+			<Field id="it-ex" label={t('items.exemption')} bind:value={d.exemption_code} options={EXEMPTION_CODES.map((c) => ({ value: c, label: tc('ex', c) }))} error={errors.exemption_code} />
+		{/if}
 		{#if d.item_type !== 'S'}
 			<Field id="it-hs" label={t('items.hs_code')} bind:value={d.hs_code} optional inputmode="numeric" dir="ltr" hint={t('items.hs_hint')} error={errors.hs_code} />
 		{/if}
@@ -178,6 +190,8 @@
 			<Field id="it-desc" label={t('items.description')} type="textarea" rows={2} bind:value={d.description} optional maxlength={1000} hint={t('items.description_hint')} error={errors.description} />
 		</div>
 		<Field id="it-cost" label={t('items.cost')} bind:value={d.cost} optional inputmode="decimal" dir="ltr" hint={t('items.cost_hint')} error={errors.cost} />
+		<Field id="it-category" label={t('items.category')} bind:value={d.category} optional maxlength={60} hint={t('items.category_hint')} error={errors.category} />
+		<Field id="it-barcode" label={t('items.barcode')} bind:value={d.barcode} optional dir="ltr" maxlength={64} hint={t('items.barcode_hint')} error={errors.barcode} />
 	</div>
 
 	{#if d.item_type !== 'S'}

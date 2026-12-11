@@ -398,6 +398,9 @@ async fn employee_role_only_claims() {
         ("POST", "export"),
         ("POST", "invitations"),
         ("POST", "claims/extract"),
+        // The other role below viewer has its own routes (feat/pos): the till is not an employee's.
+        ("GET", "pos"),
+        ("GET", "pos/sessions"),
     ] {
         let (status, _) = eva.call(method, &format!("{base}/{path}"), Some(json!({}))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");

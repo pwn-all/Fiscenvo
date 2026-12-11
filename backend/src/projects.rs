@@ -375,7 +375,7 @@ pub(crate) async fn member_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<H
 async fn current_members(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
     let rows = sqlx::query(
         "SELECT u.id, u.name FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND m.role <> 'employee' ORDER BY u.name",
+         WHERE m.company_id = $1 AND m.role NOT IN ('employee', 'cashier') ORDER BY u.name",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
@@ -390,7 +390,8 @@ async fn check_links(st: &AppState, ctx: &CompanyCtx, p: &ProjectData) -> AppRes
     }
     let ids: Vec<Uuid> = p.members.iter().map(|m| m.user_id).collect();
     let known: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM memberships WHERE company_id = $1 AND user_id = ANY($2) AND role <> 'employee'",
+        "SELECT user_id FROM memberships WHERE company_id = $1 AND user_id = ANY($2) \
+         AND role NOT IN ('employee', 'cashier')",
     )
     .bind(ctx.id)
     .bind(&ids)
@@ -479,7 +480,8 @@ pub async fn log_time(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppResul
     check_owner(ctx, user)?;
     if user != Some(ctx.auth.user_id) {
         let member: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2 AND role <> 'employee')",
+            "SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2 \
+             AND role NOT IN ('employee', 'cashier'))",
         )
         .bind(ctx.id)
         .bind(user)

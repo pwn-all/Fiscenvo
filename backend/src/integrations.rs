@@ -154,6 +154,7 @@ async fn grant_targets(st: &AppState, auth: &Auth, ids: &[Uuid]) -> AppResult<Ve
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let ctx = CompanyCtx::load(st, auth.clone(), id).await?;
+        ctx.require(Role::Viewer)?; // a cashier's access is the till in the app, never a token
         if !ctx.ai_enabled {
             return Err(AppError::field("company_ids", "ai_disabled"));
         }
@@ -384,10 +385,15 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
     }
     let last = tail.rsplit('/').next().unwrap_or("");
     // Automation issues and emails due invoices and syncs bank feeds; a new inbox URL breaks deliveries
-    // and reveals its secret; a REST hook sends events out: all need the full scope.
+    // and reveals its secret; a REST hook sends events out; the point of sale issues documents and moves
+    // the cash drawer: all need the full scope.
     let critical = *method == Method::DELETE
         || (*method == Method::POST
-            && (CRITICAL_VERBS.contains(&last) || tail == "automation/run" || tail == "inbox" || tail == "hooks"))
+            && (CRITICAL_VERBS.contains(&last)
+                || tail == "automation/run"
+                || tail == "inbox"
+                || tail == "hooks"
+                || first == "pos"))
         || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));
     match t.scope {
         Scope::Read if !read => Err(insufficient(t.scope)),

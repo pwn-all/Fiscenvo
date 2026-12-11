@@ -1,0 +1,403 @@
+# Point of sale
+
+A till for shops and counters. It runs full screen in the browser or the installed app on a tablet, a phone
+or a desktop with a barcode scanner. Every sale is an ordinary invoice that the invoice engine numbers and
+issues, with its payments already recorded. Every refund is a credit note against the sale. So the ledger,
+the VAT return, stock and cost of sales come from these documents through the same code as any other
+invoice; the point of sale keeps no separate accounts.
+
+Code: `backend/src/pos.rs`, migration `0056_pos.sql`. UI: `web/src/routes/c/[cid]/pos` (the till) and
+`pos/sessions` (sessions and settings), `web/src/lib/pos.ts`, `PosReceipt.svelte`, `BarcodeScanner.svelte`.
+
+> Not tax advice. The rules below were checked against the FTA's consolidated texts of Federal Decree-Law
+> 8/2017 and Cabinet Decision 52/2017 on 11 December 2026.
+
+## How it works for the user
+
+1. **Open the register.** Count the float in the drawer and give the register a name (optional).
+2. **Ring up items.** Tap a tile, choose a category, type a search, or scan. A keyboard-wedge scanner works
+   anywhere on the screen. The camera button reads barcodes with the browser's own `BarcodeDetector` (no
+   extra library). Where the browser has no detector or the camera is refused, the code is typed. Codes match
+   an item's **barcode**, then its **SKU**.
+3. **Adjust.** Change quantities with − / + or type them (decimals for weighed goods). Add a line discount
+   or an order discount (both in percent, within your limit). Choose a customer instead of the walk-in
+   customer.
+4. **Take payment.** Enter cash received, a card amount, or both (split). The screen shows what is still
+   due or the change. Card is recorded as card; there is no payment terminal integration.
+5. **Print the receipt** (80 mm, English and Arabic) or start the next sale.
+6. **Refund** from a receipt number or from the session's recent receipts. Choose quantities per line and
+   pay back in cash or by card. This issues a credit note and a refund receipt.
+7. **Cash in / out** for change from the safe or a bank deposit.
+8. **Close the register** with the counted cash. The difference is booked and the session's Z report is
+   kept as a PDF. **Sessions and settings** lists every session with its X/Z report.
+
+## Roles: a cashier role (decision)
+
+A new **cashier** role sits below viewer (`employee < cashier < viewer < accountant < admin < owner`; the
+employee role of [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md) only submits its own expense claims). A cashier sees
+**no books**: `CompanyCtx` closes every company route to it except the app shell (`GET /api/companies/:cid`,
+its logo) and `/pos/*` (`pos::cashier_route`), so every existing read and `require(Role::Viewer)` excludes
+it. At the till it gets exactly what selling needs:
+
+- the till catalogue (`GET /pos/items`): name, description, SKU, barcode, category, price, VAT category and
+  quantity on hand; never cost, average or stock value;
+- a customer search for sales to a named buyer (`GET /pos/customers?q=`, at least two characters, at most
+  20 results): id, name, TRN and whether the buyer is a consumer; no contact details or balances;
+- its own register sessions and their receipts (to print again), X/Z reports of its own sessions;
+- any POS sale by number (`GET /pos/sales?number=`) only when it may refund.
+
+It gets no API tokens or AI connectors, no assistant, no management packs and no practice-view figures. The
+app sends a cashier straight to the till and shows no other navigation. A viewer reads the books but cannot
+sell. Using the accountant role for shop staff would have let them edit the books. Owners and admins invite
+cashiers from **Team**; admins can invite and revoke them.
+
+The point of sale builds each document itself from catalogue prices and its own limits. It then runs the
+invoice engine at accountant level for that one document. Audit entries still name the member.
+
+| Who | Sell | Discount | Refund | Close another member's session | Settings |
+| --- | :--: | -------- | :----: | :----------------------------: | :------: |
+| cashier | ✓ | up to the POS limit (default 0%) | only when the setting allows | | |
+| accountant | ✓ | up to 100% | ✓ | ✓ | |
+| admin, owner | ✓ | up to 100% | ✓ | ✓ | ✓ |
+
+The limit applies to the **combined discount of each line**. Line and order discounts compound:
+`100 − (100 − line)(100 − order) / 100`, rounded to 2 decimals. The server checks every line
+(`422 lines.N.discount_percent: discount_limit`).
+
+## Money and tax
+
+- **Prices on screen include VAT.** In the UAE, advertised prices of taxable supplies must include the tax
+  (Decree-Law Art. 38; Executive Regulation Art. 27(1)). Catalogue prices are stored excluding VAT, as on
+  invoices. The shelf price is what one unit costs once the engine adds VAT.
+- **Totals are the invoice's.** The cart is computed with the same algorithm as the server (`calc.ts`
+  mirrors `calc.rs`): line net rounded per line, VAT per category on the category's total, half away from
+  zero. So the screen, the receipt and the books always agree. A line's amount "incl. VAT" is its net plus
+  its own VAT. The legal figures are the totals and the VAT per rate.
+- **Discounts** reduce the value of the supply (Decree-Law Art. 39). The engine has no document-level
+  allowance, so an order discount is applied to each line.
+- **Walk-in customer (default).** An individual with no TRN, TIN or Peppol endpoint, at the shop's
+  address, created on first use. A sale to it is a **simplified tax invoice** (Executive Regulation
+  Art. 59(2), see [E-INVOICING.md](E-INVOICING.md#sales-to-consumers-b2c)). It is not an e-invoice and is
+  never sent to the ASP.
+- **A chosen customer.** A business buyer, or an individual with a TRN, gets a full **tax invoice**, which
+  is an e-invoice. The usual buyer checks apply (`422 customer.*`). Submit it to the ASP from the invoice
+  page, like any other invoice.
+- **Numbering (decision): a series per register.** Each register session numbers its receipts in its own
+  series, fixed when it opens: the prefix from the settings (default `POS-`), the session number and a
+  4-digit counter, e.g. `POS-12-0001`, `POS-12-0002`. The law asks for a sequential or unique number that
+  identifies the invoice "in any sequence of invoices" (Executive Regulation Art. 59(1)(d)), so a shop may
+  keep several sequences. A series of its own per register is what lets a till keep numbering **without the
+  network** (below) and still have no gaps: a block of numbers reserved from one shared counter would leave
+  the unused rest of a block as a gap when the register closes. The number is taken under a lock on the
+  session and the engine issues the document with it (`invoices::issue_in_series`); a sale that then fails
+  gives its number back, and in the rare case a later number was taken meanwhile, the number is listed as
+  void in the Z report, so the gap is explained. Refunds are tax credit notes in the ordinary credit note
+  series (they need the network). The prefix must differ from the invoice and credit note prefixes.
+  (`companies.pos_seq` from migration 0056 is no longer used.)
+- **Goods without an HS code (decision).** PINT AE asks every goods line of an e-invoice for its customs
+  tariff (HS) code (ibr-184/186-ae). A consumer's simplified tax invoice is not an e-invoice: it needs a
+  description of the goods (Executive Regulation Art. 59(2)), not an HS code. So the invoice engine asks for
+  the HS code when it issues a document **to a business** (`pint_ae::check`), not when it is saved, and the
+  till sells goods without one to walk-in customers. A sale to a business buyer still needs it
+  (`422 lines.N.hs_code`).
+- **Exempt items** carry their exemption reason in the catalogue (`exemption_code`, Decree-Law Art. 46:
+  `DL8.46.1` financial services, `.2` residential property, `.3` bare land, `.4` local passenger
+  transport), which the till copies to the line, so exempt items sell like any other.
+- **Dates.** Issue date and due date are the day of sale (Gulf time). A sale cannot be issued into a VAT
+  period that has already been filed.
+- **Tenders.** Cash is payment means `10` and posts to **1000 Cash**. Card is `48` and posts to **1010
+  Bank**. A card can never be charged more than is due. Cash beyond the total is change: it is not a payment
+  and stays in the till record. A refund is paid back from the cash drawer or to the card.
+- **Refunds** are credit notes for the returned quantities, at the sale's prices and discounts. Reason
+  `DL8.61.1.D` means goods returned (Decree-Law Art. 61(1)). A returned quantity can never exceed what was
+  sold less earlier refunds. This is checked under a lock on the sale. Stock comes back and cost of sales
+  reverses, as with any credit note ([ITEMS.md](ITEMS.md)).
+
+## Register sessions
+
+- Each member has at most one open session (`409 session_open`). Sessions are numbered `Z-00001`, `Z-00002`
+  and so on per company.
+- **Cash in / out** moves cash between the drawer and places the books already count as 1000 Cash (the
+  safe), or toward a deposit that the bank side records. So it **posts nothing**. It only changes the
+  expected cash. Every move needs a reason.
+- **Expected cash** is float + cash in − cash out + cash taken on sales (net of change) − cash refunded, per
+  currency: the drawer has one AED compartment and one for each other currency it took (the float and cash
+  in/out are AED). Closing asks for the count of each (`422 counted_foreign.USD: required`).
+- **Closing** records the counted cash. The figures are frozen in the session, so its Z report never
+  changes. The difference (counted − expected, each currency valued at its rate) posts on the closing day
+  (Gulf time) to **7350 Cash over and short**:
+  - short: debit 7350, credit 1000;
+  - over: debit 1000, credit 7350.
+
+  The posting is derived from the closed session, like stock and payroll postings
+  (`registry::module_postings`, source `pos_session`, reference `Z-00001`).
+- Closing locks the session. Any sale that is still being issued in that session is dropped (the sale
+  fails), so every document lands in exactly one session's figures.
+- The **X report** (session open) and the **Z report** (session closed) are A4 PDFs in English and Arabic.
+  They show counts and amounts of sales and refunds, net sales and discounts (AED), sales per receipt
+  currency, totals by tender and currency, taxable amount and VAT per rate in AED net of refunds, each
+  drawer (float, cash in, cash out, cash from sales, refunds, expected, counted, over/short), the over/short
+  posted, the offline sales (and how many arrived with differences) and any void numbers.
+
+## Other currencies
+
+The admin lists the currencies the till takes in the settings, each with its rate (AED per unit) and the
+day it was published. UAE law fixes the rate: amounts in another currency are converted to AED at the
+**Central Bank of the UAE's rate on the date of supply** (Decree-Law Art. 69), the rate as published, with
+its decimals (FTA public clarification VATP004; the previous day's rate until the day's is out). The app
+cannot fetch it, so the admin enters it every day; a sale in a currency is refused once its rate is older
+than yesterday (`409 rate_outdated`).
+
+- **A sale in another currency** is an invoice in that currency at that rate, as the engine already allows
+  (`currency`, `exchange_rate`). AED catalogue prices are converted to 4 decimals (`40 / 3.6725 = 10.8918`);
+  items priced in that currency keep their price; others cannot be sold in it. VAT is computed in the
+  currency and **shown in AED with the rate** on the receipt and the invoice (Executive Regulation Art. 59(1)
+  asks for the tax in AED; PINT AE carries `TaxCurrencyCode AED`). Its tenders and change are in that
+  currency.
+- **Foreign cash on an AED sale**: the customer pays (part of) an AED receipt in, say, dollars. The cash is
+  valued at the configured rate to the fils (`USD 50 × 3.6725 = AED 183.63`), change is given in AED, the
+  payment on the invoice is the AED amount (its reference notes `USD 50.00 at 3.6725`), and the dollars go to
+  the drawer's USD compartment. Only cash; a card is charged in the receipt's currency.
+- The Z report shows sales per receipt currency and takings per tender and currency; VAT totals are in AED.
+  The books hold foreign cash at the AED value of the day it was taken; a later exchange difference when it
+  is banked is not computed (see Limits).
+
+## Offline sales
+
+The till keeps selling when the network drops: to walk-in customers, for cash (AED or foreign) or a card
+recorded manually. A card terminal, a business buyer, refunds and closing need the network.
+
+- **Numbers.** The register's series makes this possible: the till knows its next number (`next_receipt`
+  in the session) and keeps numbering in order. A register session belongs to the device that opened it
+  (a random id the till keeps; `409 other_device` for any other), so two tills never use the same number.
+- **The sale** is priced from the till's copy of the catalogue, computed as the engine will compute it,
+  printed at once with its number and time, and queued. The till's copy of the session, catalogue and
+  company and the queue are kept in IndexedDB, **encrypted** (below).
+- **Sending.** When the network is back (and every 30 seconds while something waits) the till sends the
+  queue in number order to `POST /pos/sales` with `offline: { seq, sold_at }` and the unit prices it charged.
+  The server accepts a number only if it is exactly the register's next (`409 out_of_order`), so the series
+  stays gapless; a retried send of a sale already issued answers with its receipt. New sales wait until
+  the queue is through. The invoice is issued then, dated the day of the sale (Gulf time): stock, the
+  ledger and the VAT return follow from it as from any sale.
+- **Conflicts.** The receipt the customer holds is a legal document, so an offline sale is recorded at the
+  price the till charged even if the catalogue price changed or the item was archived meanwhile; each
+  difference is kept on the sale (`conflicts`), shown in the sync log and counted in the Z report for the
+  manager. Discount limits still apply. A sale the server refuses (the session was closed elsewhere, a VAT
+  period was filed, …) stops the queue, since later numbers depend on it; it is shown in the sync log and an
+  accountant, admin or owner may drop it (it stays in the log). The register cannot close while sales wait.
+- **Encryption at rest and the threat model.** Everything the till keeps for offline work is AES-256-GCM
+  ciphertext, each record bound to its name, under a key made for the register session in WebCrypto as
+  **non-extractable**: scripts can use it but never read it; it is deleted when the session closes, which
+  shreds what is left. Like the request-signing device key, the browser keeps that key in this profile. So
+  the encryption keeps business data out of plain IndexedDB dumps, backups and other sites; it does not
+  protect against malware running as the user or a script injected into the app, which could use the key
+  while the till is open. Use device encryption and screen locks on till devices. The server repeats every
+  check when a sale arrives; an offline sale cannot give a discount above the cashier's limit or skip a
+  number.
+
+
+The receipt is printable HTML on an 80 mm page (the system print dialog), or an image sent straight to an
+ESC/POS thermal printer (see Printing receipts). It contains the words **Simplified Tax Invoice / فاتورة ضريبية مبسطة** (consumer), **Tax
+Invoice** (business buyer) or **Tax Credit Note** (refund). It also shows:
+
+- the supplier's name, address and TRN, the number, and the date and time of issue;
+- each item with its quantity, unit price, discount and VAT rate;
+- the total excluding VAT, the VAT per rate, and the total in the receipt's currency, with the VAT in AED and
+  the exchange rate when it is another currency;
+- the tenders (foreign cash with its rate) and change.
+
+These cover Executive Regulation Art. 59(2) for a simplified tax invoice. A business buyer's receipt adds
+the buyer's name, address and TRN (Art. 59(1)). A refund receipt adds the original number and date and the
+reason. The A4 PDF of the same document stays available from the invoice page.
+
+## Card terminals
+
+A card terminal comes from a **terminal plugin** (`provides.terminal`, permission `pos.terminal`, which only an
+owner can grant; [PLUGINS.md](PLUGINS.md)), the first being [Adyen's cloud Terminal API](plugins/adyen-terminal.md).
+With one installed, the payment window offers its terminals, and **Card recorded by hand** stays available
+(a terminal not connected to the app, or none at all).
+
+- **Sale.** The till sends the card amount to the chosen terminal (`POST /pos/terminal/sale`, our own unique
+  reference, so a retry never charges twice), polls it every 5 seconds (`POST /pos/terminal/status`) and can
+  cancel it (`POST /pos/terminal/cancel`). Only an approved payment is recorded: the sale goes to
+  `POST /pos/sales` with the card tender's `terminal: { install, terminal, transaction_id }`, and the server
+  asks the plugin itself that it is approved, for that amount and currency (`409 terminal_not_approved`); one
+  approval pays one sale only (`409 terminal_used`). The payment keeps the provider's reference and the
+  masked card, which the receipt prints. If recording the sale fails after the approval, the till keeps the
+  approval and does not charge the card again on the next try.
+- **Refund.** When the plugin refunds, a card refund of a sale paid on a terminal goes back to that card
+  (`POST /pos/terminal/refund` with the sale and amount, polled the same way); the credit note is then issued
+  with the approved transaction (`terminal` in `RefundIn`). Otherwise the cashier refunds on the terminal by
+  hand and the refund is recorded as a card refund.
+- A terminal needs the network: offline, only a card recorded by hand is taken.
+
+## Printing receipts
+
+Each till device chooses how it prints, in **Receipt printer** (`PrinterSettings.svelte`). The choice is kept in
+this browser only (`localStorage`, per company); nothing about printers is stored on or sent to the server, and the
+server never prints.
+
+- **System print dialog** (default). The 80 mm HTML receipt opens in the browser's print window. It works with any
+  printer the computer knows, in any browser. With Chrome started with `--kiosk-printing` the window is skipped and
+  the default printer prints at once.
+- **USB printer** (WebUSB) or **Serial port** (Web Serial: COM ports, USB-serial and Bluetooth serial printers). The
+  receipt goes straight to an ESC/POS thermal printer, with no print window.
+
+Direct printing needs **Chrome or Edge on a computer, or Chrome on Android**. Other browsers show only the print
+dialog.
+
+### Connecting a printer
+
+1. Plug in the printer and switch it on.
+2. In **Receipt printer**, choose **USB printer** or **Serial port**. Only the connections this browser supports are
+   listed.
+3. Press **Connect** and choose the printer in the browser's list. The browser remembers this permission, so the
+   till finds the printer again after a reload or a reconnect without asking.
+4. Choose the **paper width**: 80 mm (576 dots per line) or 58 mm (384 dots). For a serial printer, also set the
+   **speed** that is set on the printer (default 9600 baud; USB-serial printers ignore it).
+5. Press **Print test**. The test page shows the title in English and Arabic, the width, a bar across the full width
+   (nothing should be cut off at the edges) and a grey ramp.
+
+USB notes: on **Windows** the system printer driver holds a USB printer, so WebUSB cannot open it. Either use the
+maker's virtual COM port driver and choose **Serial port**, or give the printer the WinUSB driver (for example with
+Zadig). On **Android**, Chrome opens USB printers directly through an OTG cable. On Linux and macOS USB printers
+usually work as they are.
+
+### Options
+
+- **Print the receipt after each sale.** The till prints without being asked. With the print dialog, the dialog
+  opens by itself.
+- **Open the cash drawer on cash sales and refunds.** The drawer must be plugged into the printer's drawer port. The
+  till sends the standard pulse `ESC p 0 25 250` (connector pin 2, 50 ms on). It does not open the drawer for card
+  payments or reprints.
+
+If the printer is not connected, is busy in another tab, or does not answer within 20 seconds (paper out, cover
+open), the till falls back to the print dialog. The cashier always gets a receipt.
+
+### Why the receipt is printed as an image
+
+Most thermal printers have no Arabic code page, or one that cannot join Arabic letters. The till therefore draws the
+receipt itself on a canvas at the printer's exact dot width, using the browser's own text shaping. Arabic is joined
+and laid out right to left, and numbers stay left to right. The canvas is converted to black and white and sent as
+ESC/POS raster images (`GS v 0`, in blocks of 255 rows). So any ESC/POS printer prints the same bilingual receipt,
+with the same legal content as the HTML receipt (see Receipt above).
+
+Images are heavier than text: about 70 bytes per dot row at 80 mm, so a typical receipt is 60–120 KB. Over USB this
+takes a moment. Over a real RS-232 line at 9600 baud it takes more than a minute, so set such a printer to its
+highest speed (115200).
+
+The browser asks the user before the site may use a port or USB device. `Permissions-Policy` allows `usb` and
+`serial` for the app's own origin only.
+
+Code: `web/src/lib/escpos.ts` (pure encoder, self-checked in `npm test`), `web/src/lib/printer.ts` (connections,
+settings, drawing), `web/src/lib/components/PrinterSettings.svelte`.
+
+## Data and encryption
+
+| Table | Plaintext | Encrypted (company key, AAD `table:id`) |
+| ----- | --------- | --------------------------------------- |
+| `pos_settings` | company id, timestamp | prefix, cashier discount limit, cashier refunds, walk-in customer id |
+| `pos_sessions` | id, company, cashier (user id), number, status, opened/closed times | register name, float, cash moves, counted cash per currency, device id, receipt series and count, void numbers, note, frozen report |
+| `pos_sales` | invoice id, company, session id, refunded sale id, time | tenders, change, foreign cash, returned lines, sale time, offline flag and conflicts |
+
+All three are re-encrypted on key rotation (`pos::ROTATED`). The documents themselves are invoices. Items
+gained `category` and `barcode`, both encrypted ([ITEMS.md](ITEMS.md)). The audit log records only
+identifiers: `pos.session_opened`, `pos.cash_moved` (with `kind`), `pos.session_closed`, `pos.sale`,
+`pos.refund`, `pos.settings_updated`, plus the engine's `invoice.issued` and `customer.created`. Webhooks fire
+as for any invoice (`invoice.issued`, `credit_note.issued`, `payment.recorded`, `invoice.paid`).
+
+The camera is allowed for the app's own origin only (`Permissions-Policy: camera=(self)`). Frames are read
+in the browser and never uploaded.
+
+## API
+
+All routes are under `/api/companies/:cid`. Reading needs any role (a cashier is kept to its own sessions
+and receipts, see above); selling needs a cashier, accountant or above (not a viewer). Through an API token, every POS `POST`
+needs the `full` scope (it issues documents or moves the cash drawer), as does `PUT /pos/settings`
+([INTEGRATIONS.md](INTEGRATIONS.md)).
+
+| Method | Path | Role | Body | Returns |
+| ------ | ---- | ---- | ---- | ------- |
+| GET | `/pos` | any | – | `PosState`: settings, this member's limits and open session (with running X figures) |
+| PUT | `/pos/settings` | admin | `{ prefix, cashier_max_discount, cashier_refunds, currencies }` | `PosState` without `session`; `422 prefix: invalid \| taken`, `currencies.N.*` |
+| GET | `/pos/items` | any | – | the till catalogue: active AED items with `id, name, description, sku, barcode, category, item_type, unit_code, price, currency, tax_category, on_hand` (no cost) |
+| GET | `/pos/customers?q=` | any | – | up to 20 `{ id, name, trn, consumer }` matching name, legal name or TRN (`q` of 2+ characters, else `[]`) |
+| GET | `/pos/sessions` | any | – | `SessionSummary[]`, newest first (200); a cashier gets its own only |
+| POST | `/pos/sessions` | cashier | `{ float, register?, device? }` | `201 Session`; `409 session_open` |
+| GET | `/pos/sessions/:id` | any (a cashier: its own) | – | `Session` |
+| POST | `/pos/sessions/:id/cash` | its cashier, accountant+ | `{ kind: "in" \| "out", amount, reason }` | `Session`; `409 session_closed` |
+| POST | `/pos/sessions/:id/close` | its cashier, accountant+ | `{ counted, counted_foreign?: { currency, amount }[], note? }` | `Session` with the frozen `report`; `422 counted_foreign.<CUR>: required` |
+| GET | `/pos/sessions/:id/report` | any (a cashier: its own) | – | `application/pdf`: X report while open, Z report once closed |
+| POST | `/pos/sales` | cashier | `SaleIn` | `201 Receipt`; `409 no_open_session` |
+| GET | `/pos/sales/:id` | any (a cashier: its sessions' receipts, any sale when it may refund) | – | `Receipt` (`:id` is the invoice or credit note id) |
+| GET | `/pos/sales?number=` | as above | – | `Receipt` of the POS document with that number (any case) |
+| GET | `/pos/terminals` | cashier, accountant+ | – | `{ install, id, name, refunds, currencies }[]` from terminal plugins |
+| POST | `/pos/terminal/sale` | cashier, accountant+ (open session) | `{ install, terminal, amount, currency? }` | `TerminalTx` (`status: pending \| approved \| declined \| cancelled \| failed`, `transaction_id`, `amount?`, `reference?`, `card?`, `message?`) |
+| POST | `/pos/terminal/status`, `/pos/terminal/cancel` | cashier, accountant+ | `{ install, terminal, transaction_id }` | `TerminalTx` (keep the latest `transaction_id`) |
+| POST | `/pos/terminal/refund` | who may refund (open session) | `{ sale_id, amount }` | `TerminalTx` of the refund to the sale's card |
+| POST | `/pos/sales/:id/refund` | cashier if allowed, accountant+ | `RefundIn` | `201 Receipt` of the credit note; `409 not_refundable` for anything but an issued POS sale |
+
+```ts
+type Tender = { method: 'cash' | 'card'; amount: string; currency?: string;   // currency: foreign cash on an AED sale
+  terminal?: { install: string; terminal: string; transaction_id: string } };   // a card approved on a terminal
+type SaleIn = {
+  customer_id?: string;   // default: the walk-in customer
+  lines: { item_id: string; quantity: string; discount_percent?: string;
+           unit_price?: string }[];  // 1–200 catalogue items, not archived; unit_price only offline (what the till charged)
+  payments: Tender[];     // what the customer hands over
+  currency?: string;      // AED (default) or a configured currency
+  device?: string;        // the till's id; a session takes sales from the device that opened it only
+  offline?: { seq: number; sold_at: string };  // a sale made without the network: its number in the series, its time
+  notes?: string;
+};
+type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 'card'; reason?: string;
+  terminal?: { install: string; terminal: string; transaction_id: string } };  // a card refund approved on a terminal
+type Receipt = {
+  document: Invoice & { seller: CompanyProfile };   // the issued document, seller as issued
+  session_id: string; refund_of: string | null;
+  tenders: Tender[];        // as applied, in the receipt's currency: card as given, cash net of change
+  change: string;           // in the receipt's currency
+  foreign: { currency: string; amount: string; rate: string; value: string }[];  // foreign cash, value in AED
+  sold_at: string | null; offline: boolean; conflicts: string[];
+  returned: string[];       // quantity already returned, per line of a sale
+  refunds: { id: string; number: string }[];
+};
+type Drawer = { currency: string; rate: string; float: string; cash_in: string; cash_out: string; cash_sales: string;
+  cash_refunds: string; expected: string; counted: string | null; difference: string | null };
+type Report = { sales: number; refunds: number; gross_sales: string; refunded: string; net_sales: string; discounts: string;  // AED
+  by_currency: { currency: string; gross_sales: string; refunded: string }[];
+  tenders: { method: 'cash' | 'card'; currency: string; sales: string; refunds: string }[];
+  vat: { category: string; rate: string | null; taxable: string; tax: string }[];   // AED
+  drawers: Drawer[]; offline: number; conflicts: number; voided: string[];
+  float: string; cash_in: string; cash_out: string; expected_cash: string; counted: string | null;  // the AED drawer
+  difference: string | null };  // all drawers, in AED: what posts to 7350
+type Session = { id: string; number: number; status: 'open' | 'closed'; user_id: string | null; cashier: string; register: string | null;
+  float: string; moves: { kind: 'in' | 'out'; amount: string; reason: string; at: string }[]; note: string | null;
+  opened_at: string; closed_at: string | null; report: Report; series: string; next_receipt: number;
+  documents: { id: string; kind: 'invoice' | 'credit_note'; number: string; total: string; issued_at: string; tenders: Tender[] }[] };
+type PosSettings = { prefix: string; cashier_max_discount: string; cashier_refunds: boolean; walk_in_customer_id: string | null;
+  currencies: { code: string; rate: string; date: string }[] };  // rate: AED per unit, ≤ 6 decimals
+```
+
+Sale errors besides the invoice's own (`422 lines.N.*`, `customer.*`):
+
+- `lines.N.item_id: invalid`: unknown or archived item, or one without a price in the sale's currency;
+- `lines.N.discount_percent: discount_limit`;
+- `payments: insufficient`: less than the total; `payments: out_of_range`: card above the total;
+- `payments.N.method: invalid`; `payments.N.currency: invalid` (not configured, not cash, or not an AED sale);
+- `currency: invalid`; `409 rate_outdated` (the rate is older than yesterday);
+- `409 other_device` (the session belongs to another till), `409 out_of_order` (an offline sale that is not
+  the register's next), `422 offline.sold_at: out_of_range`, `422 customer_id: invalid` (offline: walk-in only).
+
+## Limits
+
+- Prices always come from the catalogue: there is no open-price line (offline, the till's copy of it).
+- Foreign cash is booked at the AED value of the day it was taken; the exchange difference when it is banked
+  is not computed (as for foreign-currency payments, [LEDGER.md](LEDGER.md)). The float and cash in/out are
+  AED only. Rates are entered by hand: the app does not fetch the Central Bank's rates.
+- Offline: one device per register session; refunds, a card terminal, business buyers and closing need the
+  network; a refused offline sale stops the queue until a manager drops it.
+- A business buyer's e-invoice is not submitted to the ASP automatically. Submit it from the invoice page.
+- No assistant or MCP tools for the till yet. Over/short shows in the ledger tools (account 7350).
+- Shortcut: two first sessions opened at the same instant may each create a walk-in customer. One is used
+  and the other is harmless.

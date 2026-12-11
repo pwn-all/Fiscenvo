@@ -62,12 +62,14 @@ pub fn open_doc<T: DeserializeOwned>(dek: &[u8; 32], table: &str, id: Uuid, data
 // Roles and the company context extractor
 // ---------------------------------------------------------------------------
 
-/// Ordered by privilege: `Employee < Viewer < Accountant < Admin < Owner`. An employee only submits
-/// their own expense claims: see `employee_route`.
+/// Ordered by privilege (declaration order): `Employee < Cashier < Viewer < Accountant < Admin < Owner`.
+/// Below viewer a member sees no books: an employee only submits their own expense claims
+/// (`employee_route`), a cashier only works the point of sale (`pos::cashier_route`, docs/POS.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Employee,
+    Cashier,
     Viewer,
     Accountant,
     Admin,
@@ -81,6 +83,7 @@ impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Role::Employee => "employee",
+            Role::Cashier => "cashier",
             Role::Viewer => "viewer",
             Role::Accountant => "accountant",
             Role::Admin => "admin",
@@ -110,7 +113,13 @@ impl FromRequestParts<AppState> for CompanyCtx {
             Path::<HashMap<String, String>>::from_request_parts(parts, st).await.map_err(|_| AppError::not_found())?;
         let id: Uuid = params.get("cid").and_then(|s| s.parse().ok()).ok_or_else(AppError::not_found)?;
         let ctx = Self::open(st, auth, id).await?;
-        if ctx.role == Role::Employee && !employee_route(&parts.method, parts.uri.path()) {
+        // Below viewer every company route is closed except the role's own.
+        let allowed = match ctx.role {
+            Role::Employee => employee_route(&parts.method, parts.uri.path()),
+            Role::Cashier => crate::pos::cashier_route(&parts.method, parts.uri.path()),
+            _ => true,
+        };
+        if !allowed {
             return Err(AppError::forbidden());
         }
         Ok(ctx)
@@ -131,18 +140,18 @@ fn employee_route(method: &axum::http::Method, path: &str) -> bool {
 }
 
 impl CompanyCtx {
-    /// `open` for everything but an employee's own claim routes (consolidation, the practice view,
-    /// MCP, messengers, plugins and assistants): employees reach none of them.
+    /// `open` for everything but the routes of an employee's own claims and a cashier's till
+    /// (consolidation, the practice view, MCP, messengers, plugins and assistants): neither reaches them.
     pub async fn load(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Self> {
         let ctx = Self::open(st, auth, id).await?;
-        if ctx.role == Role::Employee {
+        if ctx.role < Role::Viewer {
             return Err(AppError::forbidden());
         }
         Ok(ctx)
     }
 
     /// Unwraps the company key for a member. An API token holds no member key: it opens only the
-    /// companies whose key was sealed to it, and only while AI is on there (never for an employee).
+    /// companies whose key was sealed to it, and only while AI is on there (never below viewer).
     async fn open(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Self> {
         let token = auth.token.as_ref().map(|t| t.id);
         let row = sqlx::query(
@@ -168,8 +177,10 @@ impl CompanyCtx {
         })?;
         let dek = crypto::open_sealed_key(&auth.secret, &session_aad(&auth, id, key_version), &wrapped)?;
         let role = Role::parse(row.get("role")).ok_or_else(|| AppError::internal("unknown role"))?;
-        if role == Role::Employee && token.is_some() {
-            return Err(AppError::not_found()); // employees get no API tokens, so no connector reaches them
+        if role < Role::Viewer && token.is_some() {
+            // Employees and cashiers get no API tokens, so no connector reaches them (nor a token granted
+            // before the member was moved down to one of those roles).
+            return Err(AppError::not_found());
         }
         Ok(Self { id, role, key_version, dek, auth, ai_enabled })
     }
@@ -575,7 +586,8 @@ pub async fn list_for_user(st: &AppState, auth: &Auth) -> AppResult<Vec<serde_js
                 CASE WHEN $2::uuid IS NULL THEN m.wrapped_dek ELSE k.sealed_dek END AS wrapped_dek \
          FROM memberships m JOIN companies c ON c.id = m.company_id \
          LEFT JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $2 \
-         WHERE m.user_id = $1 AND ($2::uuid IS NULL OR (k.token_id IS NOT NULL AND c.ai_enabled AND m.role <> 'employee')) \
+         WHERE m.user_id = $1 AND ($2::uuid IS NULL OR (k.token_id IS NOT NULL AND c.ai_enabled \
+                                                        AND m.role NOT IN ('employee', 'cashier'))) \
          ORDER BY c.created_at",
     )
     .bind(auth.user_id)

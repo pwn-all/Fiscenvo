@@ -5,7 +5,7 @@
 	import { errorText, isAdmin } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { isDecimal } from '#lib/validators.ts';
-	import { ITEM_TYPES, TAX_CATEGORIES, UNIT_CODES } from '#lib/types.ts';
+	import { ITEM_TYPES, TAX_CATEGORIES, UNIT_CODES, EXEMPTION_CODES } from '#lib/types.ts';
 	import { hsDigits, type Item, type ItemData, type SuggestResult } from '#lib/items.ts';
 	import Icon from './Icon.svelte';
 
@@ -176,6 +176,15 @@
 								{#each TAX_CATEGORIES as c (c)}<option value={c}>{tc('tax', c)}</option>{/each}
 							</select>
 						</div>
+						{#if r.item.tax_category === 'E'}
+							<div class="field">
+								<label for="s{i}-ex">{t('items.exemption')}</label>
+								<select id="s{i}-ex" bind:value={r.item.exemption_code} aria-invalid={!!r.errors.exemption_code} disabled={!r.on}>
+									<option value={undefined}>–</option>
+									{#each EXEMPTION_CODES as c (c)}<option value={c}>{tc('ex', c)}</option>{/each}
+								</select>
+							</div>
+						{/if}
 						{#if r.item.item_type !== 'S'}
 							<div class="field">
 								<label for="s{i}-hs">{t('items.hs_code')}</label>

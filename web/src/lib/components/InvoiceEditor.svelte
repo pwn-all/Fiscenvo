@@ -85,6 +85,10 @@
 
 	let inv = $state<InvoiceInput>(initial());
 	let customers = $state<Customer[]>([]);
+	const consumerBuyer = $derived.by(() => {
+		const c = customers.find((x) => x.id === inv.customer_id);
+		return !!c && c.kind === 'individual' && !c.trn && !c.tin && !c.peppol_endpoint && inv.transaction_flags?.[1] !== '1';
+	});
 	let catalogue = $state<Item[]>([]);
 	let locs = $state<Locations | null>(null);
 	let projects = $state<{ id: string; name: string; active: boolean }[]>([]);
@@ -127,6 +131,7 @@
 		line.item_type = item.item_type;
 		line.unit_code = item.unit_code;
 		line.tax_category = item.tax_category;
+		line.exemption_code = item.tax_category === 'E' ? item.exemption_code : undefined;
 		line.hs_code = item.item_type === 'S' ? undefined : item.hs_code;
 		if (item.currency === inv.currency) line.unit_price = item.price;
 		onCategory(line);
@@ -191,7 +196,8 @@
 			e[p + 'unit_price'] = decimal(l.unit_price, 4);
 			e[p + 'discount_percent'] =
 				decimal(l.discount_percent, 4, false) ?? (Number(l.discount_percent ?? 0) > 100 ? 'out_of_range' : null);
-			e[p + 'hs_code'] = l.item_type !== 'S' && !l.hs_code?.trim() ? 'required' : null;
+			// PINT AE asks goods for an HS code; a consumer's simplified tax invoice is no e-invoice (docs/POS.md).
+			e[p + 'hs_code'] = l.item_type !== 'S' && !l.hs_code?.trim() && !consumerBuyer ? 'required' : null;
 			e[p + 'exemption_code'] = l.tax_category === 'E' && !l.exemption_code ? 'required' : null;
 			e[p + 'rc_goods_type'] = l.tax_category === 'AE' && !l.rc_goods_type ? 'required' : null;
 			e[p + 'gtin'] = l.tax_category === 'AE' && !/^\d{8,14}$/.test(l.gtin ?? '') ? (l.gtin ? 'invalid' : 'required') : null;

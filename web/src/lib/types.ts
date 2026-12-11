@@ -2,7 +2,7 @@
 import type { Party, QfzpResult, QfzpRule, TpSchedule } from './ct.ts';
 import type { ExciseFigures } from './excise.ts';
 
-export type Role = 'owner' | 'admin' | 'accountant' | 'viewer' | 'employee';
+export type Role = 'owner' | 'admin' | 'accountant' | 'viewer' | 'cashier' | 'employee';
 export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
 export type LegalIdType = 'TL' | 'EID' | 'PAS' | 'CD';
 export type TaxCategory = 'S' | 'Z' | 'E' | 'O' | 'AE';

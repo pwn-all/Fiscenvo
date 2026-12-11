@@ -283,7 +283,7 @@ fn reason(code: &str) -> &'static str {
 }
 
 /// English and Arabic label; the Arabic is a right-to-left isolate so its brackets stay with it.
-fn bi(en: &str, ar: &str) -> String {
+pub(crate) fn bi(en: &str, ar: &str) -> String {
     format!("{en} · \u{2067}{ar}\u{2069}")
 }
 

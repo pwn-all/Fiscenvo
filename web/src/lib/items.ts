@@ -12,6 +12,8 @@ export type ItemData = {
 	price: string;
 	currency: string;
 	tax_category: TaxCategory;
+	/** Why an exempt item is exempt (Decree-Law Art. 46), carried to invoice lines. */
+	exemption_code?: string;
 	hs_code?: string;
 	cost?: string;
 	track_stock: boolean;
@@ -23,6 +25,10 @@ export type ItemData = {
 	/** Excise goods only (docs/EXCISE.md). */
 	excise?: ExciseItem | null;
 	archived: boolean;
+	/** Tile group at the point of sale. */
+	category?: string;
+	/** What a scanner reads (EAN/UPC or the shop's own code). */
+	barcode?: string;
 };
 /** `locations`: units per location id; `in_transit`: sent on a transfer, not received yet. */
 export type Stock = { on_hand: string; average: string; value: string; low: boolean; locations: Record<string, string>; in_transit: string };

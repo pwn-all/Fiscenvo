@@ -25,7 +25,7 @@
 	let loading = $state(false);
 	let error = $state('');
 
-	const eligible = $derived(app.me?.companies.filter((c) => c.role !== 'viewer' && c.role !== 'employee' && c.has_key) ?? []);
+	const eligible = $derived(app.me?.companies.filter((c) => !['viewer', 'cashier', 'employee'].includes(c.role) && c.has_key) ?? []);
 	const group = $derived(groups?.find((g) => g.id === selected) ?? null);
 
 	async function loadGroups() {

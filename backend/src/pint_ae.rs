@@ -118,6 +118,11 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
         if !seller.vat_registered && l.tax_category != "E" && l.tax_category != "O" {
             e.add(format!("lines.{i}.tax_category"), "requires_vat_registration");
         }
+        // Goods carry a customs tariff (HS) code on an e-invoice (ibr-184/186-ae); a consumer's simplified tax
+        // invoice is not an e-invoice (Executive Regulation Art. 59(2) asks only for a description).
+        if !doc.b2c && (l.item_type == "G" || l.item_type == "B") && l.hs_code.is_none() {
+            e.add(format!("lines.{i}.hs_code"), "required");
+        }
     }
     if flag(doc, FLAG_MARGIN) || flag(doc, FLAG_AGENT) {
         e.add("transaction_flags", "unsupported"); // margin scheme / disclosed agent need extra parties

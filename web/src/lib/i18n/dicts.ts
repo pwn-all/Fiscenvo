@@ -41,6 +41,8 @@ import * as taxdocs from './modules/taxdocs.ts';
 import * as portal from './modules/portal.ts';
 import * as claims from './modules/claims.ts';
 import * as excise from './modules/excise.ts';
+import * as pos from './modules/pos.ts';
+import * as printer from './modules/printer.ts';
 
 export const en = {
 	...coreEn,
@@ -82,6 +84,8 @@ export const en = {
 	...portal.en,
 	...claims.en,
 	...excise.en,
+	...pos.en,
+	...printer.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -128,4 +132,6 @@ export const ar: Record<Key, string> = {
 	...portal.ar,
 	...claims.ar,
 	...excise.ar,
+	...pos.ar,
+	...printer.ar,
 };

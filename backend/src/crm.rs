@@ -310,7 +310,8 @@ fn check_settings(s: &Settings) -> AppResult<()> {
 
 async fn is_member(st: &AppState, ctx: &CompanyCtx, user: Uuid) -> AppResult<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2 AND role <> 'employee')",
+        "SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2 \
+         AND role NOT IN ('employee', 'cashier'))",
     )
     .bind(ctx.id)
     .bind(user)

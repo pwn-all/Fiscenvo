@@ -17,6 +17,7 @@ Each module documents its own endpoints and behaviour:
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover }`) |
 | Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `GET/PUT /filings/ct/:start/classification`, `GET /filings/ct/:start/transfer-pricing`, `PUT/DELETE /api/groups/:id/tax-group`, `GET /api/groups/:id/corporate-tax`) |
 | Items and inventory: locations, transfers, stock counts, reorder points, stock valuation | [ITEMS.md](ITEMS.md) (`/items`, `/stock`, `/stock/locations`, `/stock/settings`, `/stock/transfers`, `/stock/counts`, `/stock/reorder`, `/stock/reorder/orders`, `/stock/valuation?date=&location=&format=csv\|xlsx\|pdf`, `/items/:id/movements?location=&format=`) |
+| Point of sale: register sessions, sales (other currencies, offline sync), refunds, card terminals, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/items`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
 | CRM (deals, pipeline, tasks, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
@@ -231,7 +232,7 @@ already has a factor cannot enrol another (`403 mfa_reauth_required`): sign in a
 ```ts
 type User = { id: string; name: string; email: string; totp_enabled: boolean; email_verified: boolean; passkeys: number; mfa: boolean };
 type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean; ai_enabled: boolean };
-type Role = "owner" | "admin" | "accountant" | "viewer";
+type Role = "owner" | "admin" | "accountant" | "viewer" | "cashier";
 type Session = { id: string; created_at: string; last_seen_at: string; ip: string; user_agent: string; current: boolean };
 ```
 
@@ -244,23 +245,31 @@ re-grant by one of their admins.
 
 ## Roles
 
-| Capability | owner | admin | accountant | viewer | employee |
-| ---------- | :---: | :---: | :--------: | :----: | :------: |
-| Read everything in the company | ✓ | ✓ | ✓ | ✓ | |
-| Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | | |
-| Edit company profile and e-invoicing settings, invite and revoke accountant/viewer/employee, audit log | ✓ | ✓ | | | |
-| Invite and revoke admins, rotate keys, new recovery key | ✓ | | | | |
-| Submit own expense claims (seeing only their own); approve others' claims: admin and owner ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Capability | owner | admin | accountant | viewer | cashier | employee |
+| ---------- | :---: | :---: | :--------: | :----: | :-----: | :------: |
+| Read everything in the company | ✓ | ✓ | ✓ | ✓ | | |
+| Point of sale: sessions, sales (discounts up to the POS limit), refunds when allowed ([POS.md](POS.md)) | ✓ | ✓ | ✓ | | ✓ | |
+| Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | | | |
+| Edit company profile and e-invoicing settings, invite and revoke accountant/viewer/cashier/employee, audit log | ✓ | ✓ | | | | |
+| Invite and revoke admins, rotate keys, new recovery key | ✓ | | | | | |
+| Submit own expense claims (seeing only their own); approve others' claims: admin and owner ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)) | ✓ | ✓ | ✓ | ✓ | | ✓ |
 
-**Employee** is the lowest role. Its members reach only `GET /api/companies/:cid` (the company's name;
-the rest of the profile is left out), `GET /logo` and `/claims/**` (except `/claims/extract`, which uses
-cloud AI). Every other company route answers `403`, whatever role check its handler makes, because
-`CompanyCtx` checks the path for employees before any handler runs. The same applies everywhere else:
+Roles are ordered `employee < cashier < viewer < accountant < admin < owner`. The two below viewer see no
+books, and `CompanyCtx` checks the path for them before any handler runs, so every other company route
+answers `403`, whatever role check its handler makes:
 
-- Employees get no API tokens or MCP access: a token never opens a company where its owner is an employee.
-- They get no messenger links, assistant, AI chat or plugin grants.
-- They are left out of consolidation and the practice view's figures.
-- They receive no management packs, and cannot be assigned CRM tasks or project time.
+- A **cashier** reaches only `GET /api/companies/:cid` (the app shell), its logo and
+  `/api/companies/:cid/pos/*`; there it sees only its own sessions and receipts (any POS sale too when it
+  may refund), a till catalogue without cost and a customer search by name or TRN.
+- An **employee** reaches only `GET /api/companies/:cid` (the company's name; the rest of the profile is
+  left out), `GET /logo` and `/claims/**` (except `/claims/extract`, which uses cloud AI).
+
+The same applies everywhere else, for both:
+
+- No API tokens or MCP access: a token never opens a company where its owner is a cashier or an employee.
+- No messenger links, assistant, AI chat or plugin grants.
+- Left out of consolidation and the practice view's figures.
+- No management packs, and no CRM tasks or project time assigned to them.
 - Their own account (password, two-factor, passkeys, sessions) is under `/api/auth`, as for everyone.
 
 ## Companies
@@ -362,7 +371,7 @@ type Line = {
   description: string;             // required
   name?: string;                   // defaults to description
   item_type: ItemType;
-  hs_code?: string;                // required for G and B
+  hs_code?: string;                // required for G and B when issued as an e-invoice (not to a consumer)
   quantity: string;                // > 0, max 4 decimals
   unit_code: string;               // UN/ECE Rec 20: H87 piece, C62 unit, HUR hour, DAY, MON, KGM, MTR, LTR, E48 service
   unit_price: string;              // >= 0, max 4 decimals

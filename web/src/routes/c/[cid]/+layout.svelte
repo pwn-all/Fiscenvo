@@ -14,6 +14,9 @@
 	import Assistant from '#lib/components/Assistant.svelte';
 
 	let { children }: { children: Snippet } = $props();
+	// Viewers, cashiers and employees keep no books (a cashier only sells at the point of sale, an employee
+	// only submits their own expense claims).
+	const readOnly = (role: string) => role === 'viewer' || role === 'cashier' || role === 'employee';
 
 	const cid = $derived(page.params.cid!);
 	let status = $state<'loading' | 'ready' | 'nokey' | 'error'>('loading');
@@ -41,10 +44,17 @@
 			localStorage.setItem('last_company', id);
 			status = 'ready';
 			// Due automation (recurring invoices, bank rules…) needs the company key, so it runs while a member is here.
-			if (canAutomate()) post(`/api/companies/${id}/automation/run`).catch(() => {});
+			if (!readOnly(app.company.role)) post(`/api/companies/${id}/automation/run`).catch(() => {});
 			refreshApprovals(id);
 			if (app.me?.companies.find((c) => c.id === id)?.has_logo) logo = await logoUrl(id);
 		} catch (e) {
+			// The till sells offline (docs/POS.md): without the network it opens on the company it last kept.
+			const shell = localStorage.getItem(`pos-shell:${id}`);
+			if (e instanceof ApiError && e.status === 0 && shell && page.url.pathname.startsWith(`/c/${id}/pos`)) {
+				app.company = JSON.parse(shell);
+				status = 'ready';
+				return;
+			}
 			if (e instanceof ApiError && e.error === 'no_key_access') status = 'nokey';
 			else if (e instanceof ApiError && e.status === 401) return;
 			else if (e instanceof ApiError && e.status === 404) {
@@ -62,18 +72,18 @@
 	}
 
 	function refreshApprovals(id: string) {
-		get<{ to_decide: number; rejected: number }>(`/api/companies/${id}/claims/count`).then(
-			(c) => (claimCount = c.to_decide + c.rejected),
-			() => {}
-		);
-		if (!canAutomate()) return void (approvalCount = 0);
+		// A cashier reaches the till only; everyone else has their own claims at least.
+		if (app.company?.role !== 'cashier')
+			get<{ to_decide: number; rejected: number }>(`/api/companies/${id}/claims/count`).then(
+				(c) => (claimCount = c.to_decide + c.rejected),
+				() => {}
+			);
+		if (!app.company || readOnly(app.company.role)) return void (approvalCount = 0);
 		get<{ pending: number; rejected: number }>(`/api/companies/${id}/expense-approvals/count`).then(
 			(c) => (approvalCount = c.pending + c.rejected),
 			() => {}
 		);
 	}
-
-	const canAutomate = () => app.company?.role !== 'viewer' && app.company?.role !== 'employee';
 
 	type NavItem = { href: string; label: string; icon: IconName; exact?: boolean; badge?: number };
 	type NavGroup = { key: string; label: string; icon: IconName; items: NavItem[] };
@@ -83,14 +93,17 @@
 	const documents = $derived(link('/documents', t('nav.documents'), 'upload'));
 	const customers = $derived(link('/customers', t('nav.customers'), 'users'));
 	const claims = $derived<NavItem>({ ...link('/claims', t('nav.claims'), 'wallet'), badge: claimCount });
-	// An employee reaches only their own claims and their own security settings.
-	const nav = $derived<(NavItem | NavGroup)[]>(isEmployee() ? [claims] : [
+	// A cashier sees no books: the till and its sessions are all there is (docs/POS.md).
+	const cashier = $derived(app.company?.role === 'cashier');
+	const till = $derived(link('/pos', t('pos.nav'), 'cart'));
+	// An employee reaches only their own claims and their own security settings; a cashier only the till.
+	const nav = $derived<(NavItem | NavGroup)[]>(isEmployee() ? [claims] : cashier ? [till] : [
 		home,
 		{
 			key: 'sales',
 			label: t('nav.sales'),
 			icon: 'file',
-			items: [invoices, link('/quotes', t('nav.quotes'), 'clipboard'), link('/recurring', t('nav.recurring'), 'repeat'), customers, link('/crm', t('crm.nav'), 'kanban'), link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
+			items: [invoices, link('/pos', t('pos.nav'), 'cart'), link('/quotes', t('nav.quotes'), 'clipboard'), link('/recurring', t('nav.recurring'), 'repeat'), customers, link('/crm', t('crm.nav'), 'kanban'), link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
 		},
 		{
 			key: 'purchases',
@@ -114,7 +127,7 @@
 	const settings = $derived(link('/settings', t('nav.settings'), 'sliders'));
 	const team = $derived(link('/team', t('nav.team'), 'shield'));
 	const trash = $derived(link('/trash', t('nav.trash'), 'trash'));
-	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), ...(isEmployee() ? [settings] : [team, settings, trash])]);
+	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), ...(isEmployee() ? [settings] : cashier ? [] : [team, settings, trash])]);
 	const active = (item: NavItem) =>
 		item.exact ? page.url.pathname === item.href : page.url.pathname.startsWith(item.href);
 	const openIn = (g: NavGroup) => g.items.find(active);
@@ -129,7 +142,7 @@
 	}
 
 	// Phone tab bar: four destinations plus "More"; More takes over the pill on any other section.
-	const tabs = $derived(isEmployee() ? [claims] : [{ ...home, label: t('nav.home') }, invoices, documents, customers]);
+	const tabs = $derived(isEmployee() ? [claims] : cashier ? [till] : [{ ...home, label: t('nav.home') }, invoices, documents, customers]);
 	const elsewhere = $derived(pages.find((i) => active(i) && !tabs.some((x) => x.href === i.href)));
 
 	const name = $derived(app.company?.profile.trade_name || app.company?.profile.legal_name || app.me?.companies.find((c) => c.id === cid)?.name || '');
@@ -152,6 +165,11 @@
 	const offLimits = $derived(isEmployee() && !['claims', 'settings'].some((p) => page.url.pathname.startsWith(`/c/${cid}/${p}`)));
 	$effect(() => {
 		if (status === 'ready' && offLimits) untrack(() => goto(`/c/${cid}/claims`, { replaceState: true }));
+	});
+
+	// A cashier lands on the till, wherever a link or the last visit points.
+	$effect(() => {
+		if (status === 'ready' && cashier && !page.url.pathname.startsWith(`/c/${cid}/pos`)) goto(`/c/${cid}/pos`, { replaceState: true });
 	});
 
 	// Close menus and the sheet whenever navigation happens (only then: not when loading finishes).
@@ -245,10 +263,10 @@
 				</div>
 			</div>
 		{/if}
-		{#if !isEmployee()}<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>{/if}
-		<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>
-		{#if !isEmployee()}<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>{/if}
-		{#if (app.me?.companies.filter((c) => c.role !== 'viewer' && c.role !== 'employee' && c.has_key).length ?? 0) >= 2}
+		{#if !isEmployee() && !cashier}<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>{/if}
+		{#if !cashier}<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>{/if}
+		{#if !isEmployee() && !cashier}<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>{/if}
+		{#if (app.me?.companies.filter((c) => !readOnly(c.role) && c.has_key).length ?? 0) >= 2}
 			<a class="menu-item" href="/c/{cid}/group"><Icon name="chart" />{t('grp.menu')}</a>
 		{/if}
 		{@render themeButton()}
@@ -287,7 +305,7 @@
 		{/if}
 	</main>
 
-	{#if status === 'ready' && !isEmployee()}{#key cid}<Assistant {cid} />{/key}{/if}
+	{#if status === 'ready' && !isEmployee() && !cashier}{#key cid}<Assistant {cid} />{/key}{/if}
 
 	<nav class="tabbar no-print" aria-label={t('nav.menu')}>
 		{#each tabs as item (item.href)}

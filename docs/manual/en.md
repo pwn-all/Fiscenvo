@@ -220,13 +220,15 @@ role cannot be given by invitation.
 | Company settings: profile, e-invoicing, tax and filing, email server, AI, accounting basis, chart of accounts | Yes | Yes | | |
 | Read the company audit log | Yes | Yes | | |
 | Full backup export and restore | Yes | Yes | | |
-| Invite and revoke accountants and viewers | Yes | Yes | | |
+| Invite and revoke accountants, viewers, cashiers and employees | Yes | Yes | | |
 | Restore a member's access after a password reset | Yes | Yes | | |
 | Invite and revoke admins | Yes | | | |
 | Rotate the company key, create a new recovery key | Yes | | | |
 
 Notes:
 
+- Two restricted roles sit below viewer and see no books: a **cashier** only works the point of sale
+  (their own register sessions and receipts), an **employee** only submits their own expense claims.
 - Accountants never see employees or salaries. Reports they open leave payroll postings out.
 - When expense approvals are on, nobody decides on their own expense except the owner (see 5.4).
 - A Tax Group (section 7) needs the owner role in every member company.

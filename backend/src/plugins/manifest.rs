@@ -37,6 +37,7 @@ pub const CATALOG: &[Perm] = &[
     p("payments.record", "money", "critical"),
     p("payments.provider", "money", "critical"),
     p("payments.refund", "money", "critical"),
+    p("pos.terminal", "money", "critical"),
     p("bank.read", "bank", "high"),
     p("bank.reconcile", "bank", "high"),
     p("ledger.read", "accounting", "medium"),
@@ -183,6 +184,15 @@ pub struct PaymentProvides {
     pub currencies: Vec<String>,
 }
 
+/// Card terminals at the till (`backend/src/plugins/terminal.rs`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct TerminalProvides {
+    pub currencies: Vec<String>,
+    /// It implements `terminal_refund`.
+    pub refunds: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Provides {
@@ -190,6 +200,8 @@ pub struct Provides {
     pub payment: Option<PaymentProvides>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filing: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalProvides>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -377,12 +389,21 @@ pub fn validate(m: &Manifest) -> Vec<(String, &'static str)> {
             add(format!("settings.{i}"), "permission_missing");
         }
     }
+    let currencies_ok = |c: &[String]| !c.is_empty() && c.len() <= 50 && c.iter().all(|c| is_currency(c));
     if let Some(pay) = &m.provides.payment {
-        if pay.currencies.is_empty() || pay.currencies.len() > 50 || !pay.currencies.iter().all(|c| is_currency(c)) {
+        if !currencies_ok(&pay.currencies) {
             add("provides.payment.currencies".into(), "invalid");
         }
         if !needs("payments.provider") {
             add("provides.payment".into(), "permission_missing");
+        }
+    }
+    if let Some(t) = &m.provides.terminal {
+        if !currencies_ok(&t.currencies) {
+            add("provides.terminal.currencies".into(), "invalid");
+        }
+        if !needs("pos.terminal") {
+            add("provides.terminal".into(), "permission_missing");
         }
     }
     if m.provides.filing.is_some() && !needs("tax.file") {
@@ -686,5 +707,10 @@ mod tests {
         assert!(fields.contains(&"manifest.events:permission_missing".into()), "{fields:?}");
         assert!(fields.contains(&"manifest.schedules.0:invalid".into()), "{fields:?}");
         assert!(fields.contains(&"manifest.permissions.4.id:invalid".into()), "{fields:?}");
+        m.provides.terminal = Some(TerminalProvides { currencies: vec!["aed".into()], refunds: true });
+        let fields: Vec<String> = validate(&m).into_iter().map(|(f, c)| format!("{f}:{c}")).collect();
+        assert!(fields.contains(&"manifest.provides.terminal.currencies:invalid".into()), "{fields:?}");
+        assert!(fields.contains(&"manifest.provides.terminal:permission_missing".into()), "{fields:?}");
+        assert!(is_critical("pos.terminal"));
     }
 }

@@ -84,6 +84,7 @@ flowchart TD
 | Admin | Everything but the above; payroll; deciding on expense and claim approvals |
 | Accountant | Reads everything except payroll, and writes the books |
 | Viewer | Reads everything except payroll |
+| Cashier | The point of sale only: its own register sessions and receipts ([POS.md](POS.md)); no books |
 | Employee | The company's name and their own expense claims ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)); nothing else |
 
 **How the employee role is enforced.** The employee restriction is **access control on the server,
@@ -94,9 +95,9 @@ not cryptography**.
 - Every company request is checked before any handler runs. For an employee, `CompanyCtx` allows only
   the company name, the logo and `/claims`, and refuses everything else with `403`. A route added later
   is therefore closed to employees by default.
-- Every non-HTTP way into a company refuses employees: `CompanyCtx::load` serves consolidation, the
-  practice view, MCP, messengers, assistants and plugin grants.
-- API tokens never open a company where their owner is an employee.
+- Every non-HTTP way into a company refuses employees (and cashiers, the other role below viewer):
+  `CompanyCtx::load` serves consolidation, the practice view, MCP, messengers, assistants and plugin grants.
+- API tokens never open a company where their owner is an employee or a cashier.
 
 **What this does not protect against.** A key holder who can also read the database would be able to
 decrypt the company's data. This is the same non-goal as above: the role is not end-to-end
@@ -509,6 +510,20 @@ None of these gives the server a way to read company data on its own:
   - Browser speech recognition, used when no key is set, may send audio to the browser vendor. It can be
     switched off per device.
   - The microphone permission is limited to the app's own origin.
+- **Point of sale** ([POS.md](POS.md)). Roles are ordered `employee < cashier < viewer < accountant < admin < owner`.
+  The cashier role sees no books: the company context refuses it every company route except the app shell
+  and the till's (`pos::cashier_route`), and there it reaches only its own sessions and receipts, a catalogue
+  without cost and a name/TRN customer search. It can hold no API token or AI connector, receives no
+  management pack and gets no practice-view figures. Discounts are capped server-side and prices always come
+  from the catalogue. Note that every member, a cashier included, holds the company key: the role is enforced
+  by the server, not by cryptography.
+  Offline sales wait on the till device encrypted (AES-256-GCM under a non-extractable WebCrypto key per register
+  session, shredded at closing; the threat model is in [POS.md](POS.md#offline-sales)); the server re-checks every
+  one, and a session takes sales only from the device that opened it. A card is recorded only after the server
+  itself asked the terminal plugin (which only an owner can grant `pos.terminal`) that it was approved.
+  `Permissions-Policy` allows the camera (barcodes) and WebUSB/Web Serial (receipt printers) for the app's own
+  origin only. Barcode frames from the camera are read in the browser and never
+  uploaded; the camera permission is limited to the app's own origin.
 - **Payroll.** Salary data is visible only to owners and admins, in the API, tools and UI.
 - **Projects and time** ([PROJECTS.md](PROJECTS.md)). Project details and time entries are encrypted like
   other records; the plaintext links (project, member, billing invoice, timer start) reveal who logged

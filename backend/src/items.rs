@@ -53,6 +53,8 @@ pub struct ItemData {
     pub currency: String,
     /// VAT category of invoice lines (S, Z, E, O, AE).
     pub tax_category: String,
+    /// Why an exempt (`E`) item is exempt: Decree-Law Art. 46 case `DL8.46.1`–`.4`, carried to invoice lines.
+    pub exemption_code: Option<String>,
     pub hs_code: Option<String>,
     /// Purchase cost per unit in AED: the default for receipts and the average before any receipt.
     pub cost: Option<Decimal>,
@@ -67,6 +69,10 @@ pub struct ItemData {
     /// Excise goods: category and what the rate needs (docs/EXCISE.md); `None` for everything else.
     pub excise: Option<crate::excise::ExciseItem>,
     pub archived: bool,
+    /// Groups items into tiles at the point of sale.
+    pub category: Option<String>,
+    /// What a scanner reads (EAN/UPC or the shop's own code); the point of sale finds items by it or the SKU.
+    pub barcode: Option<String>,
 }
 
 /// A reorder point at one location (docs/ITEMS.md "Reorder points").
@@ -91,6 +97,7 @@ impl Default for ItemData {
             price: Decimal::ZERO,
             currency: "AED".into(),
             tax_category: "S".into(),
+            exemption_code: None,
             hs_code: None,
             cost: None,
             track_stock: false,
@@ -100,6 +107,8 @@ impl Default for ItemData {
             supplier: None,
             excise: None,
             archived: false,
+            category: None,
+            barcode: None,
         }
     }
 }
@@ -122,6 +131,11 @@ impl ItemData {
             sup.normalize();
         }
         self.supplier = self.supplier.take().filter(|s| !s.name.is_empty());
+        self.category = self.category.take().map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+        if self.tax_category != "E" {
+            self.exemption_code = None;
+        }
+        self.barcode = self.barcode.take().map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
     }
 
     /// Field errors, so suggestions can carry them without failing the whole request.
@@ -183,6 +197,13 @@ impl ItemData {
                 e.add("track_stock", "required"); // excise events are read from stock movements
             }
         }
+        e.opt_text("category", &self.category, 60);
+        if self.tax_category == "E"
+            && !self.exemption_code.as_deref().is_some_and(|c| invoices::EXEMPTION_CODES.contains(&c))
+        {
+            e.add("exemption_code", "required");
+        }
+        e.opt("barcode", &self.barcode, |b| b.len() <= 64 && b.bytes().all(|c| c.is_ascii_graphic()), "invalid");
         e.0
     }
 
@@ -922,7 +943,7 @@ struct ListQuery {
 fn matches(i: &Item, q: &str) -> bool {
     let q = q.trim().to_lowercase();
     q.is_empty()
-        || [Some(&i.data.name), i.data.sku.as_ref(), i.data.description.as_ref()]
+        || [Some(&i.data.name), i.data.sku.as_ref(), i.data.description.as_ref(), i.data.barcode.as_ref()]
             .into_iter()
             .flatten()
             .any(|f| f.to_lowercase().contains(&q))
@@ -1119,10 +1140,13 @@ fn item_props() -> Value {
         "price": { "type": "string", "description": "selling price per unit excluding VAT, e.g. 1499.00" },
         "currency": { "type": "string", "description": "ISO 4217, default AED" },
         "tax_category": { "type": "string", "enum": calc::CATEGORIES, "description": "S 5% (default), Z zero, E exempt, O out of scope, AE reverse charge" },
+        "exemption_code": { "type": "string", "enum": invoices::EXEMPTION_CODES, "description": "exempt items only: DL8.46.1 financial services, .2 residential property, .3 bare land, .4 local passenger transport" },
         "hs_code": { "type": "string", "description": "customs tariff code for goods" },
         "cost": { "type": "string", "description": "purchase cost per unit in AED" },
         "track_stock": { "type": "boolean", "description": "keep inventory for this goods item" },
-        "reorder_level": { "type": "string" }
+        "reorder_level": { "type": "string" },
+        "category": { "type": "string", "description": "group shown as a tile at the point of sale" },
+        "barcode": { "type": "string", "description": "EAN/UPC or shop code a scanner reads" }
     })
 }
 

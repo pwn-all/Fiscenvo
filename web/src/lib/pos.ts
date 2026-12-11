@@ -1,0 +1,340 @@
+// Point of sale (backend/src/pos.rs, docs/POS.md): types and the cart arithmetic. Amounts follow the invoice
+// engine exactly (calc.ts mirrors the server), so the screen shows what the receipt will say.
+import { computeTotals, fmtCents, parseDec } from './calc.ts';
+import type { CompanyProfile, Invoice, ItemType, Line, TaxCategory, Totals } from './types.ts';
+
+/** The catalogue as the till sees it (`GET /pos/items`): no cost or stock value, only what is on hand. */
+export type PosItem = {
+	id: string;
+	name: string;
+	description?: string | null;
+	sku?: string | null;
+	barcode?: string | null;
+	category?: string | null;
+	item_type: ItemType;
+	unit_code: string;
+	price: string;
+	currency: string;
+	tax_category: TaxCategory;
+	on_hand: string | null;
+};
+/** A buyer to choose at the till (`GET /pos/customers?q=`): name and TRN only. */
+export type PosCustomer = { id: string; name: string; trn: string | null; consumer: boolean };
+
+export type TenderMethod = 'cash' | 'card';
+/** A card payment on a terminal (a terminal plugin); the server checks it with the plugin. */
+export type TerminalRef = { install: string; terminal: string; transaction_id: string; reference?: string | null; card?: string | null };
+export type Terminal = { install: string; id: string; name: string; refunds: boolean; currencies: string[] };
+export type TerminalTx = {
+	status: 'pending' | 'approved' | 'declined' | 'cancelled' | 'failed';
+	transaction_id: string;
+	amount?: string | null;
+	currency?: string | null;
+	reference?: string | null;
+	card?: string | null;
+	message?: string | null;
+};
+/** `currency`: cash in another (configured) currency on an AED sale; `terminal`: a card paid on a terminal. */
+export type Tender = { method: TenderMethod; amount: string; currency?: string; terminal?: TerminalRef };
+/** A currency the till takes: AED per unit, the Central Bank's rate published on `date`. */
+export type PosCurrency = { code: string; rate: string; date: string };
+export type ForeignCash = { currency: string; amount: string; rate: string; value: string };
+export type PosSettings = {
+	prefix: string;
+	cashier_max_discount: string;
+	cashier_refunds: boolean;
+	walk_in_customer_id?: string | null;
+	currencies: PosCurrency[];
+};
+export type Drawer = {
+	currency: string;
+	rate: string;
+	float: string;
+	cash_in: string;
+	cash_out: string;
+	cash_sales: string;
+	cash_refunds: string;
+	expected: string;
+	counted: string | null;
+	difference: string | null;
+};
+export type Report = {
+	sales: number;
+	refunds: number;
+	gross_sales: string;
+	refunded: string;
+	net_sales: string;
+	discounts: string;
+	by_currency: { currency: string; gross_sales: string; refunded: string }[];
+	tenders: { method: TenderMethod; currency: string; sales: string; refunds: string }[];
+	vat: { category: string; rate: string | null; taxable: string; tax: string }[];
+	drawers: Drawer[];
+	offline: number;
+	conflicts: number;
+	voided: string[];
+	float: string;
+	cash_in: string;
+	cash_out: string;
+	expected_cash: string;
+	counted: string | null;
+	difference: string | null;
+};
+export type CashMove = { kind: 'in' | 'out'; amount: string; reason: string; at: string };
+export type SessionDocument = { id: string; kind: 'invoice' | 'credit_note'; number: string; total: string; issued_at?: string; tenders: Tender[] };
+export type Session = {
+	id: string;
+	number: number;
+	status: 'open' | 'closed';
+	user_id: string | null;
+	cashier: string;
+	register?: string | null;
+	float: string;
+	moves: CashMove[];
+	note?: string | null;
+	opened_at: string;
+	closed_at: string | null;
+	report: Report;
+	documents: SessionDocument[];
+	/** The register's receipt series (`POS-12-`) and the number its next receipt takes. */
+	series: string;
+	next_receipt: number;
+};
+export type SessionSummary = Pick<Session, 'id' | 'number' | 'status' | 'cashier' | 'register' | 'opened_at' | 'closed_at'> & {
+	net_sales: string | null;
+	difference: string | null;
+};
+export type PosState = { settings: PosSettings; max_discount: string; can_refund: boolean; session: Session | null };
+export type Receipt = {
+	document: Invoice & { seller: CompanyProfile };
+	session_id: string;
+	refund_of: string | null;
+	tenders: Tender[];
+	change: string;
+	foreign: ForeignCash[];
+	sold_at?: string | null;
+	offline?: boolean;
+	conflicts?: string[];
+	/** Quantity already returned, per line of a sale. */
+	returned: string[];
+	refunds: { id: string; number: string }[];
+};
+
+export type CartLine = { item: PosItem; quantity: string; discount: string };
+
+export const zNumber = (n: number) => `Z-${String(n).padStart(5, '0')}`;
+/** The X (open) or Z (closed) report's file name. */
+export const reportFile = (s: { status: string; number: number }) => `${s.status === 'closed' ? 'Z' : 'X'}-${String(s.number).padStart(5, '0')}.pdf`;
+
+/** Empty, or a percentage from 0 to 100 with at most 2 decimals. */
+export const percentOk = (v: string) => !v.trim() || (/^\d{1,3}(\.\d{1,2})?$/.test(v.trim()) && Number(v) <= 100);
+
+/** Hundredths of a percent ("12.5" → 1250); null when not a percentage with at most 2 decimals. */
+function hundredths(p: string): bigint | null {
+	const d = parseDec(p || '0');
+	if (!d || d.s > 2 || d.v < 0n) return null;
+	return d.v * 10n ** BigInt(2 - d.s);
+}
+
+/**
+ * The line's own discount and the order discount compounded (100 − (100 − a)(100 − b) / 100), rounded half up to
+ * 2 decimals: what the invoice line carries, since the invoice engine has no document-level discount.
+ */
+export function compound(line: string, order: string): string {
+	const a = hundredths(line);
+	const b = hundredths(order);
+	if (a === null || b === null) return '';
+	const e = (a * 10000n + b * 10000n - a * b + 5000n) / 10000n;
+	return e === 0n ? '' : fmtCents(e);
+}
+
+/** The sale's currency and its rate (AED per unit); AED has none. */
+export type SaleCurrency = { code: string; rate?: string };
+export const AED: SaleCurrency = { code: 'AED' };
+
+/** `a / b` rounded half away from zero to 4 decimals (both positive), exactly as the server converts prices. */
+export function divRound4(a: string, b: string): string {
+	const x = parseDec(a);
+	const y = parseDec(b);
+	if (!x || !y || y.v === 0n) return '';
+	const n = x.v * 10n ** BigInt(y.s + 4);
+	const d = y.v * 10n ** BigInt(x.s);
+	let q = n / d;
+	if ((n % d) * 2n >= d) q += 1n;
+	const str = q.toString().padStart(5, '0');
+	return `${str.slice(0, -4)}.${str.slice(-4)}`;
+}
+
+/** A catalogue price in the sale's currency: as is in its own, converted from AED at the sale's rate; '' otherwise. */
+export function priceIn(item: Pick<PosItem, 'price' | 'currency'>, sale: SaleCurrency): string {
+	if (item.currency === sale.code) return item.price;
+	return item.currency === 'AED' && sale.rate ? divRound4(item.price, sale.rate) : '';
+}
+
+/** `amount × rate` to fils, as the server values foreign cash. */
+export const valueIn = (amount: string, rate: string): string => {
+	const a = parseDec(amount);
+	const r = parseDec(rate);
+	if (!a || !r) return '';
+	const v = a.v * r.v;
+	const s = a.s + r.s;
+	if (s <= 2) return fmtCents(v * 10n ** BigInt(2 - s));
+	const div = 10n ** BigInt(s - 2);
+	return fmtCents(v / div + ((v % div) * 2n >= div ? 1n : 0n));
+};
+
+/** A cart line as an invoice line, priced from the catalogue in the sale's currency. */
+export function toLine(c: CartLine, orderDiscount: string, sale: SaleCurrency = AED): Line {
+	const { item } = c;
+	return {
+		description: item.description || item.name,
+		name: item.name,
+		item_type: item.item_type,
+		quantity: c.quantity,
+		unit_code: item.unit_code,
+		unit_price: priceIn(item, sale),
+		discount_percent: compound(c.discount, orderDiscount) || undefined,
+		tax_category: item.tax_category,
+		item_id: item.id
+	};
+}
+
+/** The cart's totals, computed as the issued invoice will compute them (VAT in AED at the sale's rate). */
+export const cartTotals = (cart: CartLine[], orderDiscount: string, sale: SaleCurrency = AED): Totals =>
+	computeTotals(cart.map((c) => toLine(c, orderDiscount, sale)), [], sale.rate, sale.code);
+
+/** Shelf price: what one unit costs including VAT, in the sale's currency. */
+export const shelfPrice = (item: PosItem, sale: SaleCurrency = AED): string =>
+	computeTotals([toLine({ item, quantity: '1', discount: '' }, '', sale)]).tax_inclusive;
+
+/** A line's amount including its VAT (net + line VAT). */
+export const lineGross = (t: Totals, i: number): string => {
+	const l = t.lines[i];
+	return l ? fmtCents((parseDec(l.net)?.v ?? 0n) + (parseDec(l.tax)?.v ?? 0n)) : '0.00';
+};
+
+const cents = (v: string | undefined | null) => {
+	const d = parseDec(v || '0');
+	return d && d.s <= 2 ? d.v * 10n ** BigInt(2 - d.s) : null;
+};
+
+/**
+ * What the customer handed over against `total` (as the server settles it): card never exceeds the total, cash
+ * beyond what is left is change. `left` > 0 while more is needed; `error` for an unusable amount.
+ */
+export function tenderState(
+	total: string,
+	card: string,
+	cash: string,
+	foreign?: { amount: string; rate: string }
+): { left: string; change: string; error: 'invalid' | 'card_over' | null } {
+	const f = foreign?.amount.trim() ? cents(foreign.amount) === null ? null : cents(valueIn(foreign.amount, foreign.rate)) : 0n;
+	const [t, k, c0] = [cents(total) ?? 0n, cents(card), cents(cash)];
+	const c = c0 === null || f === null ? null : c0 + f;
+	if (k === null || c === null || k < 0n || c < 0n) return { left: total, change: '0.00', error: 'invalid' };
+	if (k > t) return { left: '0.00', change: '0.00', error: 'card_over' };
+	const left = t - k - c;
+	return { left: fmtCents(left > 0n ? left : 0n), change: fmtCents(left < 0n ? -left : 0n), error: null };
+}
+
+/** The tenders to send: card first, then cash, then foreign cash; empty amounts left out. */
+export function tenders(card: string, cash: string, foreign?: { currency: string; amount: string }): Tender[] {
+	const out: Tender[] = [];
+	if ((cents(card) ?? 0n) > 0n) out.push({ method: 'card', amount: card.trim() });
+	if ((cents(cash) ?? 0n) > 0n) out.push({ method: 'cash', amount: cash.trim() });
+	if (foreign && (cents(foreign.amount) ?? 0n) > 0n) out.push({ method: 'cash', amount: foreign.amount.trim(), currency: foreign.currency });
+	return out;
+}
+
+/** A receipt number of a register's series. */
+export const receiptNumber = (series: string, seq: number) => `${series}${String(seq).padStart(4, '0')}`;
+
+/**
+ * The receipt of a sale made without the network, built as the server will issue it (same number, lines,
+ * totals and tenders), so it can be printed at once. The server repeats every figure when it arrives.
+ */
+export function offlineReceipt(o: {
+	number: string;
+	soldAt: string;
+	seller: CompanyProfile;
+	lines: Line[];
+	sale: SaleCurrency;
+	given: Tender[];
+	rates: PosCurrency[];
+}): Receipt {
+	const totals = computeTotals(o.lines, [], o.sale.rate, o.sale.code);
+	const t = cents(totals.tax_inclusive) ?? 0n;
+	const card = o.given.filter((g) => g.method === 'card').reduce((sum, g) => sum + (cents(g.amount) ?? 0n), 0n);
+	const foreign: ForeignCash[] = o.given
+		.filter((g) => g.method === 'cash' && g.currency && g.currency !== o.sale.code)
+		.map((g) => {
+			const rate = o.rates.find((r) => r.code === g.currency)?.rate ?? '0';
+			return { currency: g.currency!, amount: fmtCents(cents(g.amount) ?? 0n), rate, value: valueIn(g.amount, rate) };
+		});
+	const cash =
+		o.given.filter((g) => g.method === 'cash' && (!g.currency || g.currency === o.sale.code)).reduce((sum, g) => sum + (cents(g.amount) ?? 0n), 0n) +
+		foreign.reduce((sum, f) => sum + (cents(f.value) ?? 0n), 0n);
+	const applied = t - card;
+	const tenders: Tender[] = o.given.filter((g) => g.method === 'card').map((g) => ({ method: 'card', amount: fmtCents(cents(g.amount) ?? 0n) }));
+	if (applied > 0n) tenders.push({ method: 'cash', amount: fmtCents(applied) });
+	const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dubai' }).format(new Date(o.soldAt));
+	const document = {
+		id: '',
+		kind: 'invoice',
+		status: 'issued',
+		payment_status: 'paid',
+		number: o.number,
+		uuid: null,
+		type_code: null,
+		customer_id: '',
+		customer: null,
+		issue_date: day,
+		due_date: day,
+		currency: o.sale.code,
+		exchange_rate: o.sale.rate,
+		transaction_flags: '00000000',
+		payment_means: card > 0n && applied <= 0n ? '48' : '10',
+		lines: o.lines,
+		payments: [],
+		totals,
+		einvoice: { status: 'not_sent' },
+		b2c: true,
+		created_at: o.soldAt,
+		updated_at: o.soldAt,
+		issued_at: o.soldAt,
+		seller: o.seller
+	} as unknown as Receipt['document'];
+	return {
+		document,
+		session_id: '',
+		refund_of: null,
+		tenders,
+		change: fmtCents(cash - applied > 0n ? cash - applied : 0n),
+		foreign,
+		sold_at: o.soldAt,
+		offline: true,
+		conflicts: [],
+		returned: o.lines.map(() => '0'),
+		refunds: []
+	};
+}
+
+/** Banknote amounts a customer is likely to hand over for `total` (AED notes 5–1000). */
+export function quickCash(total: string): string[] {
+	const t = cents(total) ?? 0n;
+	if (t <= 0n) return [];
+	const out = new Set<bigint>();
+	for (const note of [5n, 10n, 20n, 50n, 100n, 200n, 500n, 1000n]) {
+		const n = note * 100n;
+		const up = ((t + n - 1n) / n) * n;
+		if (up > t) out.add(up);
+		if (out.size >= 4) break;
+	}
+	return [...out].sort((a, b) => (a < b ? -1 : 1)).map((c) => fmtCents(c));
+}
+
+/** Finds the catalogue item a scanner (or a typed code) names: barcode first, then SKU. */
+export function byCode(items: PosItem[], code: string): PosItem | undefined {
+	const c = code.trim();
+	if (!c) return undefined;
+	return items.find((i) => i.barcode === c) ?? items.find((i) => i.sku?.toLowerCase() === c.toLowerCase());
+}

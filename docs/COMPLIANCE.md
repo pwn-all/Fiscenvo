@@ -98,7 +98,7 @@ supplier management) are the operator's.
 
 | Control | How the product supports it |
 | --- | --- |
-| 5.15 Access control, 5.18 Access rights | Roles owner, admin, accountant, viewer; token scopes read, write, full; revocation is immediate and rotates the key. |
+| 5.15 Access control, 5.18 Access rights | Roles owner, admin, accountant, viewer, cashier, employee; token scopes read, write, full; revocation is immediate and rotates the key. |
 | 5.16 Identity management | Accounts with verified email; invitations; audit of membership changes. |
 | 5.17 Authentication information | Argon2id; TOTP and passkeys; recovery keys shown once. |
 | 5.23 Information security for cloud services | Self-hosted; data residency mode; per-company encryption. |
@@ -182,7 +182,7 @@ Software (2017) each item comes from.
   [HOSTING.md](HOSTING.md): UAE regions, PostgreSQL with TLS and encrypted storage, backups in a second
   UAE location, `DATA_RESIDENCY=ae`, monitoring, incidents, support, and a table of answers for the form.
 - **Multiple user accounts, access per function.** Each person has their own account; roles (owner,
-  admin, accountant, viewer) decide what they may do in each company, checked on every request; API
+  admin, accountant, viewer, and the restricted cashier and employee) decide what they may do in each company, checked on every request; API
   tokens are scoped (read, write, full). [API.md → Roles](API.md#roles).
 - **Mandatory password, change on first logon.** Every account has a password and a second factor. No
   flow sets a password for someone else (invitees create their own account), so the first password is
