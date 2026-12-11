@@ -960,6 +960,36 @@ async fn an_on_demand_provider_opens_a_session_per_click_for_what_is_due() {
     assert_eq!(public(&w.app, "GET", &api, &busy, None).await.0, StatusCode::TOO_MANY_REQUESTS);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_on_demand_session_the_provider_refused_is_not_offered_again() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let perms = ["payments.provider", "net:pay.probe.test", "jobs.background"];
+    let mut m = probe("1.0.0", &perms);
+    m["provides"]["payment"]["on_demand"] = json!(true);
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&m, PROBE, &TRUSTED, &granted).await;
+    let customer = w.customer().await;
+    let inv = w.invoice(&customer).await;
+    let link =
+        w.owner.ok("POST", &format!("{base}/invoices/{inv}/payment-link"), Some(json!({ "provider": id }))).await;
+    let url = link["online_payment"]["url"].as_str().unwrap().to_string();
+    let token = url.rsplit('/').next().unwrap();
+    let api = format!("/api/pay/{id}/{inv}/{token}");
+    let ip = format!("10.{}.{}.{}", rand_octet(), rand_octet(), rand_octet());
+    let (_, out) = public(&w.app, "POST", &api, &ip, None).await;
+    assert_eq!(out["url"], "https://pay.probe.test/l/L-1");
+    // The provider rejected the customer (Tabby's REJECTED): the next click opens a new session.
+    *w.fake.report.lock().unwrap() = json!({ "status": "rejected" });
+    let (status, out) = public(&w.app, "POST", &api, &ip, None).await;
+    assert_eq!((status, out["url"].as_str()), (StatusCode::OK, Some("https://pay.probe.test/l/L-2")), "{out}");
+    // Still open (`pending`): the click within 10 minutes gets the same session.
+    *w.fake.report.lock().unwrap() = json!({});
+    let (_, out) = public(&w.app, "POST", &api, &ip, None).await;
+    assert_eq!((out["url"].as_str(), w.fake.links.lock().unwrap().len()), (Some("https://pay.probe.test/l/L-2"), 2));
+}
+
 fn rand_octet() -> u8 {
     fiscenvo::crypto::random_bytes::<1>()[0].max(1)
 }

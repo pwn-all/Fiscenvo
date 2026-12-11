@@ -1100,8 +1100,15 @@ fn stamps_needed(b: &Books, pending: Option<&Pending>) -> HashMap<Uuid, Decimal>
 
 /// The stamp rule (docs/EXCISE.md "Digital tax stamps"): goods that need stamps are released or sold
 /// only while the stamps recorded for the item cover every unit put on the market, unless an owner or
-/// admin allowed this document (`stamp_override`). `409 stamps_missing` otherwise.
-pub async fn check_stamps(st: &AppState, ctx: &CompanyCtx, source_id: Uuid, pending: Pending<'_>) -> AppResult<()> {
+/// admin allowed this document (`stamp_override`). `409 stamps_missing` otherwise. Runs in the transaction
+/// that issues or sends the document, which holds the stamp lock until it commits.
+pub async fn check_stamps(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    conn: &mut sqlx::PgConnection,
+    source_id: Uuid,
+    pending: Pending<'_>,
+) -> AppResult<()> {
     if !load_profile(st, ctx).await?.registered {
         return Ok(());
     }
@@ -1114,7 +1121,12 @@ pub async fn check_stamps(st: &AppState, ctx: &CompanyCtx, source_id: Uuid, pend
         .iter()
         .filter(|i| ids.contains(&i.id) && i.data.track_stock && i.data.excise.as_ref().is_some_and(|x| x.stamps))
         .collect();
-    if stamped.is_empty() || load_overrides(st, ctx).await?.iter().any(|(_, o)| o.source_id == source_id) {
+    if stamped.is_empty() {
+        return Ok(());
+    }
+    // Also for an allowed document: the units it puts on the market count against the next one.
+    lock_stamps(conn, ctx).await?;
+    if load_overrides(st, ctx).await?.iter().any(|(_, o)| o.source_id == source_id) {
         return Ok(());
     }
     let Some(b) = Books::load(st, ctx, true).await? else { return Ok(()) };
@@ -1136,6 +1148,16 @@ pub async fn check_stamps(st: &AppState, ctx: &CompanyCtx, source_id: Uuid, pend
             ));
         }
     }
+    Ok(())
+}
+
+/// The company's stamp lock, held until `conn`'s transaction ends: stamps are used up (an invoice issued,
+/// a transfer sent) or recorded (a range) one document at a time, each seeing the ones committed before.
+async fn lock_stamps(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("excise_stamps:{}", ctx.id))
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -1274,6 +1296,8 @@ async fn add_range(
     e.finish()?;
     let (prefix, a, b) = range.expect("checked");
     r.quantity = Decimal::from_i128_with_scale((b - a + 1) as i128, 0);
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_stamps(&mut tx, &ctx).await?;
     let existing = load_ranges(&st, &ctx).await?;
     // Every stamp code is unique: two ranges never share a serial.
     let overlaps = existing.iter().any(|(_, x)| {
@@ -1312,7 +1336,6 @@ async fn add_range(
     r.recorded_by = Some(ctx.auth.name.clone());
     r.recorded_at = Some(rfc3339(OffsetDateTime::now_utc()));
     let id = Uuid::now_v7();
-    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO excise_stamps (id, company_id, kind, data) VALUES ($1, $2, 'range', $3)")
         .bind(id)
         .bind(ctx.id)

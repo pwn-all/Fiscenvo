@@ -155,6 +155,29 @@ async fn expense_claims_end_to_end() {
     let (status, err) = lina.call("POST", &format!("{claims}/{}/submit", id(&empty)), None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
     assert_eq!(lina.call("DELETE", &format!("{claims}/{}", id(&empty)), None).await.0, StatusCode::NO_CONTENT);
+    // The last receipt deleted while the claim is submitted: the submission sees it gone.
+    let racing = id(&lina.ok("POST", &claims, Some(json!({ "title": "Race" }))).await);
+    lina.ok("POST", &format!("{claims}/{racing}/receipts"), Some(receipt("Taxi", "10", "0", None, "none", "travel")))
+        .await;
+    let mut deleting = db.begin().await.unwrap();
+    sqlx::query("UPDATE expense_claims SET updated_at = now() WHERE id = $1::uuid")
+        .bind(&racing)
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM expense_claim_receipts WHERE claim_id = $1::uuid")
+        .bind(&racing)
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    let mut tab = lina.clone();
+    let path = format!("{claims}/{racing}/submit");
+    let submitting = tokio::spawn(async move { tab.call("POST", &path, None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    deleting.commit().await.unwrap();
+    let (status, err) = submitting.await.unwrap();
+    assert_eq!((status, err["fields"]["receipts"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    assert_eq!(lina.call("DELETE", &format!("{claims}/{racing}"), None).await.0, StatusCode::NO_CONTENT);
     let c1 = lina.ok("POST", &format!("{claims}/{c1_id}/submit"), None).await;
     assert_eq!(c1["status"], "submitted");
     wait_mail(&inbox, "EC-00001 for AED 12,967.50").await;
@@ -295,6 +318,21 @@ async fn expense_claims_end_to_end() {
         .call("PUT", &format!("{claims}/{c2_id}/payroll"), Some(json!({ "run_id": rid, "employee_id": c1_id })))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "the employee must be on the run");
+    // The run approved while the claim is put on it: the claim stays out of it.
+    let mut approving = db.begin().await.unwrap();
+    sqlx::query("UPDATE payroll_runs SET status = 'approved' WHERE id = $1::uuid")
+        .bind(&rid)
+        .execute(&mut *approving)
+        .await
+        .unwrap();
+    let mut tab = ceo.clone();
+    let (path, body) = (format!("{claims}/{c2_id}/payroll"), to_run.clone());
+    let putting = tokio::spawn(async move { tab.call("PUT", &path, Some(body)).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    approving.commit().await.unwrap();
+    let (status, err) = putting.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_draft")), "{err}");
+    sqlx::query("UPDATE payroll_runs SET status = 'draft' WHERE id = $1::uuid").bind(&rid).execute(&db).await.unwrap();
     ceo.ok("PUT", &format!("{claims}/{c2_id}/payroll"), Some(to_run)).await;
     let r = ceo.ok("GET", &format!("{base}/payroll/runs/{rid}"), None).await;
     assert_eq!(

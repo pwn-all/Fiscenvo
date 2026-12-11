@@ -217,7 +217,9 @@ What Fiscenvo does:
 - **The rule**: goods that need stamps leave a designated zone (transfer sent) or are sold in the UAE
   (invoice issued) only while the stamps recorded for the item cover every unit put on the market so far.
   A unit counts once, whether it was released from a zone or sold from a duty-paid location. Otherwise:
-  `409 stamps_missing`, with the item and the number of units short.
+  `409 stamps_missing`, with the item and the number of units short. Issues, releases and new ranges
+  of a company are checked one at a time, so two tills selling the last stamped units, or two people
+  recording the same range, never both pass.
 - **Override**: for an exceptional case, an owner or admin allows one draft invoice or transfer, with a
   reason (5–500 characters). The reason is sealed with the company data. The audit log records
   `excise.stamp_override` with the override and document ids only. The return lists overridden

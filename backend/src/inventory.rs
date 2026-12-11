@@ -640,10 +640,10 @@ async fn transfer_action(
     if let Some(d) = day {
         crate::excise::ensure_open(&st, &ctx, d, &ids).await?;
     }
-    if t.status == "sent" {
-        crate::excise::check_stamps(&st, &ctx, t.id, crate::excise::Pending::Transfer(&t.doc)).await?;
-    }
     let mut tx = ctx.begin(&st.db).await?;
+    if t.status == "sent" {
+        crate::excise::check_stamps(&st, &ctx, &mut tx, t.id, crate::excise::Pending::Transfer(&t.doc)).await?;
+    }
     save(&mut tx, &ctx, TRANSFERS, &t, &from).await?;
     tx.commit().await?;
     ctx.audit(&st.db, &format!("stock_transfer.{}", t.status), json!({ "transfer_id": id })).await;

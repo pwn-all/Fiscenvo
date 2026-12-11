@@ -415,6 +415,8 @@ in the encrypted invoice), printed on the PDF, sent in emails and shown behind t
 - **Concurrent clicks** are handled one at a time per invoice (a second one meanwhile gets `409 busy` and,
   when retried, the first one's session); a click within 10 minutes of the last session, for the same
   amount, gets that session again, so a double click or a second tab never opens two payable sessions.
+  The session must still be open: once the provider reports it anything but `pending` (rejected,
+  expired, cancelled), the next click opens a new one.
   A session made for an amount that is no longer due (a manual payment, a credit note) ends: it is still
   checked for a day, and what it took beyond the amount due is never captured (audit
   `payments.overpayment_skipped`).
