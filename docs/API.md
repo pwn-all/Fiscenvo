@@ -953,7 +953,7 @@ sync (and a new link), after what the other links reported was recorded. Stripe 
 thousandths and those amounts are converted accordingly; zero-decimal currencies (JPY, KRW…) are refused. A
 payment plugin's link is synced through its `payment_status` and each payment it reports is recorded once by
 provider and its reference (two providers may use the same reference; a payment without a provider, such
-as a manual one, matches any provider's reference), never more than is due (a larger one is written to the
+as a manual one, is the same receipt only with the same reference and amount), never more than is due (a larger one is written to the
 audit log as `payments.overpayment_skipped`; a date before the invoice's issue date, after today or on or
 before an import cut-over, as for a manual payment, as `payments.misdated_skipped`). A `paid` answer that
 cannot be recorded as it is (no or another currency, a bad amount, date or reference) leaves the link
