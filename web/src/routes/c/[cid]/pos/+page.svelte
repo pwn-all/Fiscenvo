@@ -44,6 +44,9 @@
 	let log = $state<LogEntry[]>([]);
 	let syncFailed = $state(false);
 	const isNetwork = (e: unknown) => e instanceof ApiError && e.status === 0;
+	// Only a 4xx with the server's own error code says nothing was recorded; a 5xx or a gateway's error may come
+	// after the sale was issued, so its retry ids are kept and the retry replays it.
+	const refused = (e: unknown) => e instanceof ApiError && e.status >= 400 && e.status < 500 && !e.error.startsWith('http_');
 	type SaleBody = { lines: { item_id: string; quantity: string; discount_percent?: string; unit_price?: string }[]; [k: string]: unknown };
 	const lastSession = (id: string) => `pos-session:${id}`;
 
@@ -298,7 +301,7 @@
 			attempt = null; // over: a new charge is a new operation
 			return tx;
 		} catch (e) {
-			if (!isNetwork(e)) attempt = null; // refused: nothing was sent under it
+			if (refused(e)) attempt = null; // nothing was sent under it
 			throw e;
 		} finally {
 			terminalBusy = false;
@@ -424,7 +427,7 @@
 				await queueSale(body, given).catch((x) => (payError = describe(x)));
 			} else {
 				payError = describe(e);
-				if (!isNetwork(e)) saleId = null; // refused: nothing was recorded under it
+				if (refused(e)) saleId = null; // nothing was recorded under it
 			}
 		} finally {
 			busy = false;
@@ -434,15 +437,18 @@
 	/** An offline sale: the register's next number, the receipt now, the books when it is sent. */
 	async function queueSale(body: SaleBody, given: ReturnType<typeof tenders>) {
 		if (!till || !session) throw new ApiError(0, 'network', t('pos.needs_network'));
-		const seq = await till.allocate(session.next_receipt);
 		const soldAt = new Date().toISOString();
 		const lines = cart.map((c) => toLine(c, orderDiscount, saleCur));
 		body.lines = body.lines.map((l, i) => ({ ...l, unit_price: lines[i]!.unit_price }));
-		body.offline = { seq, sold_at: soldAt };
 		// The seller as kept in the encrypted copy (the app shell offline knows only the name).
 		const profile = (await till.cache<{ profile?: CompanyProfile }>('state'))?.profile ?? app.company?.profile;
-		const r = offlineReceipt({ number: receiptNumber(session.series, seq), soldAt, seller: profile!, lines, sale: saleCur, given, rates: currencies });
-		await till.enqueue({ seq, body, receipt: r } satisfies Queued<SaleBody, Receipt>, r.document.number ?? '');
+		const { series, next_receipt } = session;
+		// The number and the queued sale are stored together; the receipt is shown only once they are.
+		const { receipt: r } = await till.enqueue<SaleBody, Receipt>(next_receipt, async (seq) => {
+			const sale: SaleBody = { ...body, offline: { seq, sold_at: soldAt } };
+			const r = offlineReceipt({ number: receiptNumber(series, seq), soldAt, seller: profile!, lines, sale: saleCur, given, rates: currencies });
+			return { entry: { seq, body: sale, receipt: r } satisfies Queued<SaleBody, Receipt>, number: r.document.number ?? '' };
+		});
 		queued++;
 		done(r, given);
 	}
@@ -493,9 +499,24 @@
 	const refundLines = $derived(
 		sale ? back.map((qty, i) => ({ line: i, quantity: qty.trim() })).filter((l) => Number(l.quantity) > 0) : []
 	);
-	const refundTotal = $derived(
+	const estimate = $derived(
 		sale ? computeTotals(refundLines.map((l) => ({ ...sale!.document.lines[l.line]!, quantity: l.quantity }))).tax_inclusive : '0.00'
 	);
+	// The server allocates the rounding over a sale's refunds so they add up to it (docs/POS.md): its figure is
+	// what is paid back; the estimate shows only while it is being asked.
+	let preview = $state<{ key: string; total: string } | null>(null);
+	const refundKey = $derived(sale ? `${sale.document.id}:${JSON.stringify(refundLines)}` : '');
+	const refundTotal = $derived(preview?.key === refundKey ? preview.total : estimate);
+	const askTotal = (key: string) =>
+		post<{ total: string }>(`${base}/sales/${sale!.document.id}/refund`, { lines: refundLines, method: refundMethod, preview: true }).then(
+			(r) => (preview = { key, total: r.total })
+		);
+	$effect(() => {
+		const key = refundKey;
+		if (!key || !refundLines.length) return;
+		const timer = setTimeout(() => untrack(() => askTotal(key).catch(() => {})), 250);
+		return () => clearTimeout(timer);
+	});
 
 	function startRefund() {
 		refundId = null;
@@ -525,10 +546,11 @@
 			let back: { operation: string } | undefined;
 			if (refundMethod === 'card' && term) {
 				// Sent again after a failed recording, the same refund answers as approved: it is paid back once.
-				const op = operation(refundTotal, sale!.document.id);
-				const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, amount: refundTotal }));
+				const { total } = await askTotal(refundKey); // the server's amount, never the estimate
+				const op = operation(total, sale!.document.id);
+				const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, amount: total }));
 				if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
-				attempt = { id: tx.operation, amount: refundTotal, about: sale!.document.id }; // until it is recorded
+				attempt = { id: tx.operation, amount: total, about: sale!.document.id }; // until it is recorded
 				back = { operation: tx.operation };
 			}
 			const r = await post<Receipt>(`${base}/sales/${sale!.document.id}/refund`, {
@@ -547,7 +569,7 @@
 			refresh();
 		} catch (e) {
 			refundError = describe(e);
-			if (!isNetwork(e)) refundId = null; // refused: nothing was recorded under it
+			if (refused(e)) refundId = null; // nothing was recorded under it
 		} finally {
 			busy = false;
 		}
@@ -593,6 +615,13 @@
 		e.preventDefault();
 		busy = true;
 		closeErrors = {};
+		// Sales another tab queued count too: the device's queue decides, and no tab queues one while closing.
+		if (till && !(await till.beginClose().catch(() => false))) {
+			queued = (await till.pending()).length;
+			toast(t('pos.close_queued', { n: queued }), 'err');
+			busy = false;
+			return;
+		}
 		try {
 			const counted_foreign = Object.entries(countedForeign).filter(([, v]) => v?.trim()).map(([currency, amount]) => ({ currency, amount: amount.trim() }));
 			const override_reason = unused.length ? overrideReason.trim() || undefined : undefined;
@@ -607,6 +636,7 @@
 			counted = closeNote = '';
 			toast(t('pos.closed'));
 		} catch (err) {
+			await till?.endClose();
 			closeErrors = fieldErrors(err);
 			if (!Object.keys(closeErrors).length) toastError(err);
 		} finally {
