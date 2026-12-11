@@ -18,6 +18,12 @@ admin ticks when installing it.
   International's N-Genius Online hosted payment page.
 - [Telr payments](plugins/telr.md) (`ae.fiscenvo.telr`): card payments through a Telr payment link that
   stays valid until it is paid.
+- [Paymob payments](plugins/paymob.md) (`ae.fiscenvo.paymob`): card payments in AED through a Paymob UAE
+  payment link (QuickLink) that stays valid until it is paid.
+- [noon payments](plugins/noonpay.md) (`ae.fiscenvo.noonpay`): card payments through a noon payments link,
+  valid for 7 days.
+- [Paymennt payments](plugins/paymennt.md) (`ae.fiscenvo.paymennt`): card payments through a Paymennt
+  payment link, valid for 30 days.
 
 Tabby and Tamara (buy now, pay later) are not offered: a Tabby session expires after 20 minutes and a Tamara
 checkout after 30 (at most a day, if Tamara enables it), too short for the link printed on an invoice.

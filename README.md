@@ -214,6 +214,9 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   consent for critical ones, an internet allow-list and a kill switch ([details](docs/PLUGINS.md)).
 - **Card payments through N-Genius and Telr**: payment plugins for *Pay online* on an invoice; the payment is
   recorded once the provider reports it paid ([N-Genius](docs/plugins/ngenius.md), [Telr](docs/plugins/telr.md)).
+- **Card payments through Paymob, noon payments and Paymennt**: more payment plugins for *Pay online*, each
+  a payment link the provider hosts ([Paymob](docs/plugins/paymob.md), [noon payments](docs/plugins/noonpay.md),
+  [Paymennt](docs/plugins/paymennt.md)).
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install
