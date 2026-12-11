@@ -137,6 +137,68 @@ fn days_in(y: u32, m: u32) -> u32 {
     }
 }
 
+/// A PayTabs transaction reference, safe to send back ("TST2104500076080").
+fn is_tran_ref(s: &str) -> bool {
+    (1..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// A refund id as Fiscenvo sends it: a UUID.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+/// The refund request ("Refund Transaction" in PayTabs' docs): a follow-up `refund` of the sale `tran_ref`,
+/// with our refund id as `cart_id` so a later query by cart finds it. The amount in major units, as for
+/// payments.
+fn refund_body(input: &fiscenvo::PaymentRefund, profile: u64) -> Result<Value, &'static str> {
+    if !is_tran_ref(&input.reference) {
+        return Err("Not a PayTabs transaction reference");
+    }
+    if !is_uuid(&input.refund_id) {
+        return Err("Not a Fiscenvo refund id");
+    }
+    let minor = minor_units(&input.amount).ok_or("The refund amount is not a valid amount")?;
+    let reason = input.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("Refund");
+    Ok(json!({ "profile_id": profile, "tran_type": "refund", "tran_class": "ecom", "cart_id": input.refund_id,
+               "cart_currency": input.currency, "cart_amount": minor as f64 / 100.0,
+               "cart_description": reason.chars().take(128).collect::<String>(), "tran_ref": input.reference }))
+}
+
+/// The `payment_refund` answer for a refund transaction: `A` (authorised) is refunded, `P` (pending) and
+/// `H` (on hold) wait, any other status (declined, error, cancelled) refunded nothing; no status is unknown.
+fn refund_answer(t: &Value) -> fiscenvo::RefundAnswer {
+    use fiscenvo::RefundStatus::*;
+    let result = &t["payment_result"];
+    let status = match result["response_status"].as_str() {
+        Some("A") => Refunded,
+        Some("P" | "H") | None => Pending,
+        Some(_) => Failed,
+    };
+    let why = result["response_message"].as_str().unwrap_or("declined");
+    let message = (status == Failed).then(|| format!("PayTabs refused the refund: {why}").chars().take(200).collect());
+    let reference = t["tran_ref"].as_str().filter(|r| is_tran_ref(r)).map(str::to_string);
+    fiscenvo::RefundAnswer { status, refund_reference: reference, message }
+}
+
+/// Our refund among the transactions of its cart (PayTabs' query by `cart_id` answers an array): the
+/// refund transaction that went furthest.
+fn our_refund(transactions: &Value) -> Option<&Value> {
+    let rank = |t: &&Value| match t["payment_result"]["response_status"].as_str() {
+        Some("A") => 2,
+        Some("P" | "H") => 1,
+        _ => 0,
+    };
+    let list = transactions.as_array()?;
+    list.iter().filter(|t| t["tran_type"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("refund"))).max_by_key(rank)
+}
+
+fn refund_note(status: fiscenvo::RefundStatus, message: impl Into<String>) -> fiscenvo::RefundAnswer {
+    fiscenvo::RefundAnswer { status, refund_reference: None, message: Some(message.into()) }
+}
+
 /// A refusal from PayTabs for people: its status and message, never the whole body.
 fn api_error(status: u16, body: &str) -> String {
     let v: Value = serde_json::from_str(body).unwrap_or_default();
@@ -152,9 +214,13 @@ fn account() -> Result<(u64, String), Error> {
     Ok((id, key.ok_or_else(|| Error::msg("Set the PayTabs server key on the plugin page"))?))
 }
 
-fn call(key: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+fn send(key: &str, method: &str, path: &str, body: Option<&Value>) -> Result<fiscenvo::Response, Error> {
     let headers = [("authorization", key), ("content-type", "application/json"), ("accept", "application/json")];
-    let r = fiscenvo::http(method, &format!("{API}{path}"), &headers, body.map(Value::to_string).as_deref())?;
+    Ok(fiscenvo::http(method, &format!("{API}{path}"), &headers, body.map(Value::to_string).as_deref())?)
+}
+
+fn call(key: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+    let r = send(key, method, path, body)?;
     if !(200..300).contains(&r.status) {
         return Err(Error::msg(api_error(r.status, &r.body)));
     }
@@ -190,6 +256,44 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         fiscenvo::log("warn", &format!("PayTabs transaction {tran} is paid but its amount or time is unreadable"));
     }
     Ok(Json(answer))
+}
+
+/// Refunds `amount` of a paid transaction. Our refund id is the refund's `cart_id`: once a request may have
+/// gone out (a marker in storage), the refund is looked up by that cart before another is made.
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<fiscenvo::PaymentRefund>) -> FnResult<Json<fiscenvo::RefundAnswer>> {
+    use fiscenvo::RefundStatus::Failed;
+    let (profile, key) = account()?;
+    let body = match refund_body(&input, profile) {
+        Ok(b) => b,
+        Err(why) => return Ok(Json(refund_note(Failed, why))),
+    };
+    let query = |by: Value| call(&key, "POST", "/payment/query", Some(&by));
+    if let Some(known) = input.refund_reference.as_deref() {
+        let known =
+            Some(known).filter(|r| is_tran_ref(r)).ok_or_else(|| Error::msg("Not a PayTabs refund reference"))?;
+        return Ok(Json(refund_answer(&query(json!({ "profile_id": profile, "tran_ref": known }))?)));
+    }
+    let slot = format!("refund_{}", input.refund_id);
+    if !fiscenvo::storage_get(&slot)?.is_null()
+        && let Some(t) = our_refund(&query(json!({ "profile_id": profile, "cart_id": input.refund_id }))?)
+    {
+        return Ok(Json(refund_answer(t)));
+    }
+    let sale = query(json!({ "profile_id": profile, "tran_ref": input.reference }))?;
+    if sale["cart_currency"] != input.currency.as_str() {
+        return Ok(Json(refund_note(Failed, "The payment at PayTabs is in another currency")));
+    }
+    // shortcut: markers are never pruned (about 50 bytes each of the 256 KiB storage), prune old ones when a
+    // company nears the cap.
+    fiscenvo::storage_set(&slot, json!(true))?;
+    let r = send(&key, "POST", "/payment/request", Some(&body))?;
+    match r.status {
+        200..=299 => Ok(Json(refund_answer(&r.json()?))),
+        409 | 429 => Err(Error::msg(api_error(r.status, &r.body)).into()),
+        400..=499 => Ok(Json(refund_note(Failed, api_error(r.status, &r.body)))),
+        _ => Err(Error::msg(api_error(r.status, &r.body)).into()),
+    }
 }
 
 #[cfg(test)]
@@ -312,5 +416,71 @@ mod tests {
             "PayTabs answered 400: Invalid query. Only one of tranRef or cartId can be set."
         );
         assert_eq!(api_error(502, "<html>bad gateway</html>"), "PayTabs answered 502");
+    }
+
+    /// "Refund Transaction" sample response of PayTabs' docs (trimmed; customer as given there).
+    const REFUND: &str = r#"{
+        "tran_ref": "TST2105900091XXX", "previous_tran_ref": "TST2016700000XXX", "tran_type": "Refund",
+        "cart_id": "CART#10001", "cart_description": "Refund reason", "cart_currency": "SAR", "cart_amount": "99.99",
+        "tran_currency": "SAR", "tran_total": "99.99",
+        "payment_result": { "response_status": "A", "response_code": "036501", "response_message": "Authorised",
+                            "acquirer_message": "00:Approved", "acquirer_rrn": "42550903****",
+                            "transaction_time": "2024-09-11T09:01:51Z" }
+    }"#;
+
+    const REFUND_ID: &str = "0193b6a4-7c1e-7d2a-9f00-1c2d3e4f5a6b";
+
+    fn refund_input(reference: &str, amount: &str, refund_id: &str, reason: Value) -> fiscenvo::PaymentRefund {
+        serde_json::from_value(json!({ "reference": reference, "amount": amount, "currency": "SAR", "reason": reason,
+                                       "refund_id": refund_id, "refund_reference": null }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_refund_request() {
+        // The documented sample request, with our refund id as the cart and the credit note's reason.
+        let input = refund_input("TST2234701408XXX", "200", REFUND_ID, json!("Returned goods"));
+        assert_eq!(
+            refund_body(&input, 83061).unwrap(),
+            json!({ "profile_id": 83061, "tran_type": "refund", "tran_class": "ecom", "cart_id": REFUND_ID,
+                    "cart_currency": "SAR", "cart_amount": 200.0, "cart_description": "Returned goods",
+                    "tran_ref": "TST2234701408XXX" })
+        );
+        let partial = refund_body(&refund_input("TST2234701408XXX", "99.99", REFUND_ID, json!(null)), 1).unwrap();
+        assert_eq!((partial["cart_amount"].as_f64(), &partial["cart_description"]), (Some(99.99), &json!("Refund")));
+        assert!(refund_body(&refund_input("TST22/../X", "1", REFUND_ID, json!(null)), 1).is_err());
+        assert!(refund_body(&refund_input("TST2234701408XXX", "1.001", REFUND_ID, json!(null)), 1).is_err());
+        assert!(refund_body(&refund_input("TST2234701408XXX", "1", "not-a-uuid", json!(null)), 1).is_err());
+    }
+
+    #[test]
+    fn refund_statuses() {
+        use fiscenvo::RefundStatus::*;
+        let t: Value = serde_json::from_str(REFUND).unwrap();
+        let a = refund_answer(&t);
+        assert_eq!((a.status, a.refund_reference.as_deref(), a.message), (Refunded, Some("TST2105900091XXX"), None));
+        for (code, status) in [("P", Pending), ("H", Pending), ("D", Failed), ("E", Failed), ("C", Failed)] {
+            let mut other = t.clone();
+            other["payment_result"]["response_status"] = json!(code);
+            assert_eq!(refund_answer(&other).status, status, "{code}");
+        }
+        let mut declined = t.clone();
+        declined["payment_result"] = json!({ "response_status": "D", "response_message": "Insufficient funds" });
+        assert_eq!(refund_answer(&declined).message.as_deref(), Some("PayTabs refused the refund: Insufficient funds"));
+        assert_eq!(refund_answer(&json!({ "code": 1 })).status, Pending, "no status: not known to have failed");
+    }
+
+    #[test]
+    fn our_refund_is_found_by_its_cart() {
+        let refund: Value = serde_json::from_str(REFUND).unwrap();
+        let sale: Value = serde_json::from_str(QUERY).unwrap();
+        let mut declined = refund.clone();
+        declined["payment_result"]["response_status"] = json!("D");
+        declined["tran_ref"] = json!("TST2105900090XXX");
+        let found = json!([sale, declined, refund]);
+        assert_eq!(our_refund(&found).unwrap()["tran_ref"], "TST2105900091XXX", "the authorised one wins");
+        assert_eq!(our_refund(&json!([sale])), None, "a sale is not a refund");
+        assert_eq!(our_refund(&json!([])), None);
+        assert_eq!(our_refund(&json!({ "code": 2 })), None);
     }
 }

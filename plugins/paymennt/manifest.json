@@ -1,16 +1,17 @@
 {
   "id": "ae.fiscenvo.paymennt",
   "name": "Paymennt payments",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
-    "en": "Card payments through Paymennt: Pay online on an invoice creates a Paymennt payment link for the amount due, valid for 30 days, and the payment is recorded on the invoice once Paymennt reports it paid.",
-    "ar": "مدفوعات البطاقات عبر Paymennt: زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى Paymennt بالمبلغ المستحق صالحًا لمدة 30 يومًا، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Paymennt أنها مدفوعة."
+    "en": "Card payments through Paymennt: Pay online on an invoice creates a Paymennt payment link for the amount due, valid for 7 days, and the payment is recorded on the invoice once Paymennt reports it paid. A credit note can refund the payment to the card it came from.",
+    "ar": "مدفوعات البطاقات عبر Paymennt: زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى Paymennt بالمبلغ المستحق صالحًا لمدة 7 أيام، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Paymennt أنها مدفوعة. ويمكن رد مبلغ الدفعة إلى البطاقة التي دُفع منها عبر إشعار دائن."
   },
   "permissions": [
     { "id": "payments.provider", "required": true, "reason": "Creates a Paymennt payment link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "payments.refund", "required": false, "reason": "Refunds a Paymennt payment to the card it came from when you refund a credit note to it" },
     { "id": "secrets.store", "required": true, "reason": "Keeps your Paymennt API key and secret, which only this plugin can read" },
-    { "id": "net:api.paymennt.com", "required": true, "reason": "Paymennt live API: creates the payment link and reads whether it is paid" },
+    { "id": "net:api.paymennt.com", "required": true, "reason": "Paymennt live API: creates the payment link, reads whether it is paid and refunds it" },
     { "id": "net:pay.paymennt.com", "required": true, "reason": "Paymennt live payment page: the link your customers open (the plugin never calls it)" },
     { "id": "net:api.test.paymennt.com", "required": false, "reason": "Paymennt test API, only to test with a test account" },
     { "id": "net:pay.test.paymennt.com", "required": false, "reason": "Paymennt test payment page, only to test with a test account (the plugin never calls it)" }

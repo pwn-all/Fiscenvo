@@ -2,7 +2,8 @@
 
 Card payments through **Telr**. *Pay online* on an issued invoice creates a Telr payment link for the
 amount due that stays valid until it is paid; the link goes on the invoice, its PDF and its share page.
-Once Telr reports it paid, the payment is recorded on the invoice (method 54, online).
+Once Telr reports it paid, the payment is recorded on the invoice (method 54, online). A credit note can
+refund the payment to the card it came from.
 
 Plugin id `ae.fiscenvo.telr`, source in [`plugins/telr`](../../plugins/telr). Currencies: AED, USD, EUR,
 GBP and SAR (your store must accept the invoice's currency).
@@ -24,7 +25,9 @@ invoice is paid.
 4. **Install the plugin.** Fiscenvo: *Settings → Plugins → Add plugin* → upload `telr.fpk`, tick the
    permissions below.
 5. **Settings.** On the plugin page: store ID (digits), authentication key, remote invoice password, and
-   *Test mode* while you test (no real charges).
+   *Test mode* while you test (no real charges). For refunds also the **Remote API authentication key**: ask
+   Telr to enable the Remote API integration for your store, then copy its authentication key from Telr's
+   merchant administration.
 6. **Use it.** On an issued invoice: *Pay online* → *Telr payments*. In test mode, pay with the test card
    4000 0000 0000 0002, CVV 123.
 
@@ -33,8 +36,9 @@ invoice is paid.
 | Permission | Required | Why |
 | --- | --- | --- |
 | `payments.provider` | yes | Creates the payment link for an invoice's amount due and reports when it is paid |
-| `secrets.store` | yes | Keeps the authentication key and the remote invoice password; only this plugin can read them |
-| `net:secure.telr.com` | yes | Telr's gateway: creates the link, checks it, and hosts the page your customers open |
+| `payments.refund` | no | Refunds a payment to the card when a member refunds a credit note to it (critical: an owner grants it) |
+| `secrets.store` | yes | Keeps the authentication keys and the remote invoice password; only this plugin can read them |
+| `net:secure.telr.com` | yes | Telr's gateway: creates the link, checks it, refunds it, and hosts the page your customers open |
 
 ## How a payment is recorded
 
@@ -53,6 +57,27 @@ not an HMAC, and would need three more permissions (`webhooks.receive`, `jobs.ba
 `payments.record`) only to record a payment sooner while nobody is signed in. Polling is the source of
 truth.
 
+## Refunds
+
+On a credit note for an invoice paid through Telr: *Record refund* → *Refund to* → the Telr payment (see
+[Refunds to the original payment](../PLUGINS.md#refunds-to-the-original-payment)). Needs `payments.refund`
+and the Remote API authentication key.
+
+- The plugin asks Telr's `check` about the e-invoice for its sale transaction (the invoice must be paid, in
+  the credit note's currency), then sends a Remote API `refund` of that transaction
+  ([Request methods](https://telr-api.readme.io/reference/request-methods)): class `ecom`, the amount in
+  major units with two decimals (`250.00`), the currency, the test flag, and Fiscenvo's refund id as the cart
+  ID. Telr allows a refund of a sale up to its amount, so partial refunds work; several partial refunds of one
+  sale are not documented.
+- Telr answers at once ([Response](https://telr-api.readme.io/reference/authorisation-response-1)): status
+  `A` is refunded and recorded on the credit note with Telr's transaction reference; any other status or an
+  error refunded nothing and shows Telr's message.
+- **Never twice.** Telr takes no idempotency key and has no call to look a refund up, so the plugin stores a
+  note before sending. If the answer is lost (a network error, a Telr outage), asking again cannot tell
+  whether Telr refunded: the refund stays **pending** with a message to look for its cart ID (the refund id)
+  in Telr's administration. It is never sent a second time; check it there and, if it did not go through,
+  refund by hand.
+
 ## Limitations
 
 - **Not tested against Telr** (no account): the tests use the examples of Telr's docs. The docs show the
@@ -61,4 +86,8 @@ truth.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at Telr; Fiscenvo
   keeps checking it for a day. Cancel it in Telr's administration if needed.
 - A paid answer without a readable transaction date is not recorded (the server log says so).
-- No refunds through the plugin.
+- Refunds are not tested against Telr either: the Remote API documents a refund request but no refund
+  answer (the plugin reads it like the documented payment answer), and whether it takes several partial
+  refunds of one sale is not documented. The Remote API needs its own authentication key, which Telr
+  issues once it enables that integration.
+- A refund whose answer was lost stays pending in Fiscenvo (see above).

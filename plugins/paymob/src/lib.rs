@@ -3,12 +3,16 @@
 //! `payment_create` creates a QuickLink (`POST /api/ecommerce/payment-links`) for the amount due, without an
 //! expiry date, so it stays payable until it is paid or cancelled; its Paymob order id is the reference.
 //! `payment_status` asks the transaction inquiry (`POST /api/ecommerce/orders/transaction_inquiry`) for the
-//! last transaction of that order. Polling is the source of truth, so there is no webhook.
+//! last transaction of that order. `payment_refund` refunds the order's payment
+//! (`POST /api/acceptance/void_refund/refund`, with the secret key). Polling is the source of truth, so there
+//! is no webhook.
 //!
 //! The pure functions (request building, response parsing, status mapping) are split from the host
 //! calls so `cargo test` checks them without the host.
 
-use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+use fiscenvo_plugin_sdk::{
+    self as fiscenvo, FnResult, Json, PaymentRefund, RefundAnswer, RefundStatus, extism_pdk, plugin_fn,
+};
 use serde_json::{Value, json};
 
 type Error = extism_pdk::Error;
@@ -198,6 +202,109 @@ fn api_error(status: u16, body: &str) -> String {
     if why.is_empty() { format!("Paymob answered {status}") } else { format!("Paymob answered {status}: {why}") }
 }
 
+/// Fiscenvo's refund id: a UUID.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+fn failed(message: impl Into<String>) -> RefundAnswer {
+    RefundAnswer { status: RefundStatus::Failed, refund_reference: None, message: Some(message.into()) }
+}
+
+/// A transaction id (a number, or digits in a string).
+fn txn_id(v: &Value) -> Option<String> {
+    let id = match v {
+        Value::Number(n) => n.as_u64()?.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    is_order_id(&id).then_some(id)
+}
+
+/// The id of the transaction to refund, given the order's last transaction: after a refund that is the
+/// refund itself, whose `parent_transaction` is the payment.
+fn payment_of(last: &Value) -> Option<String> {
+    if last["is_refund"] == true { txn_id(&last["parent_transaction"]) } else { txn_id(&last["id"]) }
+}
+
+/// Checks that `t` is a settled payment in `currency` that Paymob can refund.
+fn refundable(t: &Value, currency: &str, live: bool) -> Result<(), String> {
+    let flag = |k: &str| t[k] == true;
+    if !flag("success")
+        || flag("pending")
+        || flag("is_auth")
+        || flag("is_voided")
+        || flag("is_void")
+        || flag("is_refund")
+    {
+        return Err("Paymob shows no settled payment to refund on this order".into());
+    }
+    if live && t["is_live"] == false {
+        return Err("This Paymob order was a test payment".into());
+    }
+    if t["currency"] != currency {
+        return Err(format!("The Paymob payment is not in {currency}"));
+    }
+    Ok(())
+}
+
+/// A refund transaction (the refund call's answer or `GET /api/acceptance/transactions/{id}`) as
+/// Fiscenvo's answer.
+fn refund_answer(t: &Value) -> Option<RefundAnswer> {
+    let id = txn_id(&t["id"])?;
+    let (status, message) = if t["pending"] == true {
+        (RefundStatus::Pending, None)
+    } else if t["success"] == true {
+        (RefundStatus::Refunded, None)
+    } else {
+        let why: String = t["data"]["message"].as_str().unwrap_or("declined").chars().take(200).collect();
+        (RefundStatus::Failed, Some(format!("Paymob refused the refund: {why}")))
+    };
+    Some(RefundAnswer { status, refund_reference: Some(id), message })
+}
+
+/// What Paymob had before our refund was asked for (stored first, as Paymob has no idempotency key and
+/// no merchant reference on refunds): the payment's refunded total and the order's last transaction.
+fn marker(payment: &Value, last: &Value) -> Value {
+    json!({ "refunded": payment["refunded_amount_cents"].as_u64().unwrap_or(0), "last": txn_id(&last["id"]) })
+}
+
+/// Whether our refund already happened, against the marker written before it was first asked for: a new
+/// refund of the same payment and amount as the order's last transaction (any state), or the payment's
+/// refunded total grown by at least our amount (refunded, its id unknown).
+fn earlier_refund(m: &Value, payment_id: &str, payment: &Value, last: &Value, cents: u64) -> Option<RefundAnswer> {
+    let new_last = txn_id(&last["id"]) != m["last"].as_str().map(str::to_string);
+    if new_last
+        && last["is_refund"] == true
+        && txn_id(&last["parent_transaction"]).as_deref() == Some(payment_id)
+        && last["amount_cents"].as_u64() == Some(cents)
+    {
+        return refund_answer(last);
+    }
+    let before = m["refunded"].as_u64()?;
+    (payment["refunded_amount_cents"].as_u64()? >= before + cents).then_some(RefundAnswer {
+        status: RefundStatus::Refunded,
+        refund_reference: None,
+        message: None,
+    })
+}
+
+/// The answer to the refund call: the refund transaction; a 4xx refusal is `failed` (nothing was made),
+/// anything else unknown (`Err`: asked again).
+fn created_refund(status: u16, body: &str) -> Result<RefundAnswer, String> {
+    if (200..300).contains(&status) {
+        let v: Value = serde_json::from_str(body).unwrap_or_default();
+        return refund_answer(&v).ok_or_else(|| "Paymob returned no refund transaction".into());
+    }
+    if (400..500).contains(&status) && status != 409 && status != 429 {
+        return Ok(failed(api_error(status, body)));
+    }
+    Err(api_error(status, body))
+}
+
 /// An auth token for the API key (they last an hour; one per call is enough at Fiscenvo's pace).
 fn token() -> Result<String, Error> {
     let key = fiscenvo::secret("api_key")?.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
@@ -210,6 +317,18 @@ fn token() -> Result<String, Error> {
     }
     let token = r.json()?["token"].as_str().map(str::to_string);
     token.ok_or_else(|| Error::msg("Paymob returned no auth token"))
+}
+
+/// A Paymob API call with the auth token; `Err` unless it answers 200 with JSON.
+fn get_json(method: &str, path: &str, token: &str, body: Option<&str>) -> Result<Value, Error> {
+    let bearer = format!("Bearer {token}");
+    let headers =
+        [("authorization", bearer.as_str()), ("content-type", "application/json"), ("accept", "application/json")];
+    let r = fiscenvo::http(method, &format!("{API}{path}"), &headers, body)?;
+    if r.status != 200 {
+        return Err(Error::msg(api_error(r.status, &r.body)));
+    }
+    Ok(r.json()?)
 }
 
 fn live() -> Result<bool, Error> {
@@ -259,6 +378,55 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         fiscenvo::log("warn", &format!("Paymob order {reference} is paid but its amount or date is unreadable"));
     }
     Ok(Json(answer))
+}
+
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundAnswer>> {
+    let Some(cents) = minor_units(&input.amount) else {
+        return Ok(Json(failed("The refund amount is not a valid amount")));
+    };
+    if !is_order_id(&input.reference) || !is_uuid(&input.refund_id) {
+        return Ok(Json(failed("Not a Paymob order or refund")));
+    }
+    let token = token()?;
+    // Asked again about a refund Paymob already gave an id for: read it, never create another.
+    if let Some(id) = input.refund_reference.as_deref() {
+        let id = Some(id).filter(|i| is_order_id(i)).ok_or_else(|| Error::msg("Not a Paymob refund id"))?;
+        let t = get_json("GET", &format!("/api/acceptance/transactions/{id}"), &token, None)?;
+        return Ok(Json(refund_answer(&t).ok_or_else(|| Error::msg("Paymob returned no transaction"))?));
+    }
+    let ask = json!({ "auth_token": token, "order_id": input.reference }).to_string();
+    let last = get_json("POST", "/api/ecommerce/orders/transaction_inquiry", &token, Some(&ask))?;
+    let payment_id = payment_of(&last).ok_or_else(|| Error::msg("Paymob returned no payment for this order"))?;
+    let payment = if txn_id(&last["id"]).as_deref() == Some(payment_id.as_str()) {
+        last.clone()
+    } else {
+        get_json("GET", &format!("/api/acceptance/transactions/{payment_id}"), &token, None)?
+    };
+    // A refund asked for earlier may have reached Paymob with its answer lost: compare with what it had then.
+    // shortcut: markers are never pruned (about 80 bytes each in the 256 KiB storage), prune by age when a
+    // company refunds thousands of payments.
+    let key = format!("refund_{}", input.refund_id);
+    let before = fiscenvo::storage_get(&key)?;
+    if !before.is_null()
+        && let Some(found) = earlier_refund(&before, &payment_id, &payment, &last, cents)
+    {
+        return Ok(Json(found));
+    }
+    if let Err(why) = refundable(&payment, &input.currency, live()?) {
+        return Ok(Json(failed(why)));
+    }
+    let secret = fiscenvo::secret("secret_key")?.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    let Some(secret) = secret else {
+        return Ok(Json(failed("Set the Paymob secret key on the plugin page to refund through Paymob")));
+    };
+    fiscenvo::storage_set(&key, marker(&payment, &last))?;
+    let auth = format!("Token {secret}");
+    let headers =
+        [("authorization", auth.as_str()), ("content-type", "application/json"), ("accept", "application/json")];
+    let body = json!({ "transaction_id": payment_id.parse::<u64>()?, "amount_cents": cents }).to_string();
+    let r = fiscenvo::http("POST", &format!("{API}/api/acceptance/void_refund/refund"), &headers, Some(&body))?;
+    Ok(Json(created_refund(r.status, &r.body).map_err(Error::msg)?))
 }
 
 #[cfg(test)]
@@ -429,5 +597,102 @@ mod tests {
         assert_eq!((is_live(Some("live")), is_live(Some("test"))), (Ok(true), Ok(false)));
         assert!(is_live(None).is_err(), "never live by accident");
         assert!(is_order_id(REF) && !is_order_id("12a") && !is_order_id("") && !is_order_id(&"1".repeat(21)));
+    }
+
+    /// "Refund Transaction" response of Paymob's docs (trimmed; `parent_transaction` is the refunded payment).
+    const REFUND: &str = r#"{
+        "id": 579305, "pending": false, "amount_cents": 1000, "success": true, "is_auth": false, "is_capture": false,
+        "is_standalone_payment": true, "is_voided": false, "is_refunded": false, "is_3d_secure": false,
+        "integration_id": 158, "profile_id": 106, "has_parent_transaction": true,
+        "created_at": "2024-10-03T21:03:33.057183+04:00", "currency": "EGP", "api_source": "OTHER", "source_id": -1,
+        "is_void": false, "is_refund": true, "error_occured": false, "is_live": false, "is_captured": false,
+        "updated_at": "2024-10-03T21:03:34.541820+04:00", "owner": 211, "parent_transaction": 574588
+    }"#;
+
+    const RID: &str = "0193b6e2-6c1f-7a3e-9d4b-2f1e8c7a5b10";
+
+    fn parts(a: &RefundAnswer) -> (RefundStatus, Option<&str>) {
+        (a.status, a.refund_reference.as_deref())
+    }
+
+    #[test]
+    fn the_payment_to_refund() {
+        let paid = inquiry(json!({ "currency": "AED" }));
+        assert_eq!(payment_of(&paid).as_deref(), Some("477136036"));
+        let refund: Value = serde_json::from_str(REFUND).unwrap();
+        assert_eq!(payment_of(&refund).as_deref(), Some("574588"), "after a refund, its parent");
+        let mut as_text = refund.clone();
+        as_text["parent_transaction"] = json!("574588");
+        assert_eq!(payment_of(&as_text).as_deref(), Some("574588"));
+        assert_eq!(refundable(&paid, "AED", false), Ok(()));
+        assert!(refundable(&paid, "USD", false).is_err(), "another currency");
+        assert!(refundable(&paid, "AED", true).is_err(), "a test payment in live");
+        assert_eq!(refundable(&inquiry(json!({ "currency": "AED", "is_live": true })), "AED", true), Ok(()));
+        for change in [
+            json!({ "pending": true }),
+            json!({ "success": false }),
+            json!({ "is_auth": true }),
+            json!({ "is_voided": true }),
+            json!({ "is_refund": true }),
+        ] {
+            let mut t = inquiry(change.clone());
+            t["currency"] = json!("AED");
+            assert!(refundable(&t, "AED", false).is_err(), "{change}");
+        }
+        assert!(is_uuid(RID) && !is_uuid("579305") && !is_uuid(&RID.replace('-', "0")));
+    }
+
+    #[test]
+    fn refund_answers() {
+        let refund: Value = serde_json::from_str(REFUND).unwrap();
+        assert_eq!(parts(&refund_answer(&refund).unwrap()), (RefundStatus::Refunded, Some("579305")));
+        let mut pending = refund.clone();
+        pending["pending"] = json!(true);
+        assert_eq!(parts(&refund_answer(&pending).unwrap()), (RefundStatus::Pending, Some("579305")));
+        let mut declined = refund.clone();
+        declined["success"] = json!(false);
+        declined["data"] = json!({ "message": "Do not honour" });
+        let d = refund_answer(&declined).unwrap();
+        assert_eq!(
+            (d.status, d.message.as_deref()),
+            (RefundStatus::Failed, Some("Paymob refused the refund: Do not honour"))
+        );
+
+        assert_eq!(parts(&created_refund(200, REFUND).unwrap()), (RefundStatus::Refunded, Some("579305")));
+        let too_much = r#"{ "message": "Requested Refund Amount is greater than the maximum refund amount permissible. Maximum Refund Amount is EGP 100.0" }"#;
+        let no = created_refund(400, too_much).unwrap();
+        assert_eq!(no.status, RefundStatus::Failed);
+        assert!(no.message.unwrap().starts_with("Paymob answered 400: Requested Refund Amount is greater"));
+        assert_eq!(created_refund(401, r#"{ "detail": "Invalid token." }"#).unwrap().status, RefundStatus::Failed);
+        for unknown in [500, 502, 409, 429] {
+            assert!(created_refund(unknown, "<html>").is_err(), "{unknown}: asked again");
+        }
+        assert!(created_refund(200, "{}").is_err(), "no refund transaction: asked again");
+    }
+
+    #[test]
+    fn an_earlier_refund_is_found_against_the_marker() {
+        let mut payment = inquiry(json!({ "currency": "AED", "refunded_amount_cents": 2000 }));
+        payment["id"] = json!(574588);
+        let m = marker(&payment, &payment);
+        assert_eq!(m, json!({ "refunded": 2000, "last": "574588" }));
+        // Nothing happened since: create (again).
+        assert!(earlier_refund(&m, "574588", &payment, &payment, 1000).is_none());
+        // Our refund is the order's last transaction now, still pending.
+        let mut ours: Value = serde_json::from_str(REFUND).unwrap();
+        ours["pending"] = json!(true);
+        assert_eq!(
+            parts(&earlier_refund(&m, "574588", &payment, &ours, 1000).unwrap()),
+            (RefundStatus::Pending, Some("579305"))
+        );
+        // A refund of another amount is not ours; the refunded total did not grow by ours either.
+        assert!(earlier_refund(&m, "574588", &payment, &ours, 1500).is_none());
+        // The refunded total grew by our amount: refunded, its id unknown.
+        let mut grown = payment.clone();
+        grown["refunded_amount_cents"] = json!(3000);
+        assert_eq!(parts(&earlier_refund(&m, "574588", &grown, &grown, 1000).unwrap()), (RefundStatus::Refunded, None));
+        // The last transaction already was that refund when the marker was written: not new.
+        let m2 = marker(&payment, &ours);
+        assert!(earlier_refund(&m2, "574588", &payment, &ours, 1000).is_none());
     }
 }

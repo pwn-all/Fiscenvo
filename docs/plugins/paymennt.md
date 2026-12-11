@@ -1,8 +1,9 @@
 # Paymennt payments
 
 Card payments through **Paymennt**. *Pay online* on an issued invoice creates a Paymennt payment link for
-the amount due, valid for 30 days; the link goes on the invoice, its PDF and its share page. Once Paymennt
-reports it paid, the payment is recorded on the invoice (method 54, online).
+the amount due, valid for 7 days; the link goes on the invoice, its PDF and its share page. Once Paymennt
+reports it paid, the payment is recorded on the invoice (method 54, online). A credit note can refund the
+payment to the card it came from ([Refunds](#refunds)).
 
 Plugin id `ae.fiscenvo.paymennt`, source in [`plugins/paymennt`](../../plugins/paymennt). Currencies: AED,
 USD, EUR, GBP and SAR (currencies other than your settlement currency need Paymennt's multi-currency
@@ -25,8 +26,9 @@ processing on your plan).
 | Permission | Required | Why |
 | --- | --- | --- |
 | `payments.provider` | yes | Creates the payment link for an invoice's amount due and reports when it is paid |
+| `payments.refund` | no | Refunds a Paymennt payment to the card when a member refunds a credit note to it (critical: an owner grants it) |
 | `secrets.store` | yes | Keeps the API key and secret; only this plugin can read them |
-| `net:api.paymennt.com` | yes | The live API: creates link checkouts and reads their status |
+| `net:api.paymennt.com` | yes | The live API: creates link checkouts, reads their status and refunds them |
 | `net:pay.paymennt.com` | yes | The live payment page your customers open. The plugin never calls it; Fiscenvo only accepts a payment link on a site the plugin was granted |
 | `net:api.test.paymennt.com` | no | The test API, for testing |
 | `net:pay.test.paymennt.com` | no | The test payment page, for testing (never called by the plugin) |
@@ -36,7 +38,8 @@ processing on your plan).
 - *Pay online* creates a payment link checkout (`POST /mer/v2.0/checkout/link`, headers
   `X-Paymennt-Api-Key` and `X-Paymennt-Api-Secret`): the amount due as a decimal (`1050.5`), the currency,
   the invoice number as `orderId` (letters, digits and hyphens), its own `requestId` (the number plus the
-  link's sequence number), the description "Invoice ‹number›", `expiresIn` 43,200 minutes (30 days),
+  link's sequence number), the description "Invoice ‹number›", `expiresIn` 10,080 minutes (7 days, the
+most Paymennt's API reference allows, so the invoice's due date cannot lengthen it),
   `sendSms` and `sendEmail` off (Fiscenvo already sends the invoice with the link) and, when the invoice's
   customer has an email, that customer (the last word of the name as surname). The checkout **id** is the
   reference; `redirectUrl` is the link.
@@ -50,6 +53,30 @@ processing on your plan).
   the UAE date of Paymennt's answer (its `Date` header): the day Fiscenvo first saw the payment, which can
   be later than the day it was made if nobody opened the invoice in between.
 
+## Refunds
+
+With `payments.refund` granted, *Record refund* → *Refund to* on a credit note for an invoice paid through
+Paymennt refunds that payment ([Refunds to the original payment](../PLUGINS.md#refunds-to-the-original-payment)):
+
+- The plugin reads the checkout (`GET /mer/v2.0/checkout/{id}`): it must be `PAID` or `PARTIALLY_REFUNDED`
+  and in the credit note's currency, otherwise the refund fails and nothing is sent. Then it asks
+  Paymennt's [refund API](https://github.com/paymennt/docs/blob/main/static/openapi/paymennt.yaml)
+  (`POST /mer/v2.0/checkout/{id}/refund`, operation `refund-checkout`) with the amount as a decimal
+  (`1500.50`), the currency, the credit note's reason as the required `note` ("Refund" without one) and
+  Fiscenvo's refund id as `referenceId`. Full and partial refunds, several per checkout, within 90 days of
+  the payment and while your Paymennt balance covers them
+  ([Paymennt: refunds](https://github.com/paymennt/docs/blob/main/guides/10-funds-and-payments/9-refunds.mdx)).
+- A success is `refunded` at once (Paymennt sends it to the card network immediately; it reaches the card
+  in 1–5 working days); Fiscenvo's refund id is the refund's reference, as Paymennt gives a refund no id of
+  its own. A refusal (400, 401, 403, 404: insufficient balance, too old, more than is left) fails it with
+  Paymennt's reason; any other answer leaves it pending and Fiscenvo asks again.
+- **Never twice.** Paymennt documents no idempotency key and its checkout lists no refunds, only
+  `totalRefunded`. Before asking, the plugin stores the checkout's refunded total under the refund id in
+  its own storage; asked again about the same refund, a total grown by at least the amount since then
+  means it was made (answered `refunded`, nothing sent), otherwise it was not and it is asked once more.
+  A refund of the same checkout made by hand in Paymennt's dashboard in between could be taken for
+  Fiscenvo's: refund through Fiscenvo or through the dashboard, not both at once.
+
 **No webhook.** Paymennt's webhooks are signed (HMAC-SHA256) and carry `paidOn`, but using them would
 need three more permissions (`webhooks.receive`, `jobs.background` and the critical `payments.record`) only
 to record a payment sooner while nobody is signed in. Polling is the source of truth.
@@ -59,11 +86,14 @@ to record a payment sooner while nobody is signed in. Polling is the source of t
 - **Not tested against Paymennt** (no account): the tests use the examples of Paymennt's API reference.
 - The live payment page host `pay.paymennt.com` is inferred from the test one (`pay.test.paymennt.com`,
   documented); if live links go elsewhere, Fiscenvo refuses the link and the manifest needs that site.
-- The maximum `expiresIn` is not documented; if Paymennt refuses 30 days, the error is shown on *Pay
-  online*.
+- A link lasts at most 7 days (Paymennt's limit for `expiresIn`): after that, press *Pay online* again for a
+  new one.
 - Whether a second checkout with the same `orderId` (a new link for the same invoice) is accepted is not
   documented; the `requestId` is unique per link.
 - A declined card may end the checkout (`FAILED`); press *Pay online* again for a new link.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at Paymennt;
   Fiscenvo keeps checking it for a day.
-- No refunds through the plugin.
+- Refunds were checked only against Paymennt's API reference: whether its server reads the query
+  parameters or the JSON body (the plugin sends both), the errors it gives, and `referenceId` are not
+  verified. Paymennt's checkout `REFUNDED` status is reported as not paid, so a payment refunded in full
+  before Fiscenvo first saw it paid is not recorded.

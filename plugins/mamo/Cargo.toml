@@ -1,6 +1,6 @@
 [package]
 name = "mamo"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 description = "Mamo Pay payment links for Fiscenvo invoices"

@@ -2,7 +2,8 @@
 
 Card, Apple Pay and Google Pay payments through **Ziina**. *Pay online* on an issued invoice creates a Ziina
 payment page for the amount due; its link goes on the invoice, its PDF and its share page. Once Ziina
-reports the payment complete, it is recorded on the invoice (method 54, online).
+reports the payment complete, it is recorded on the invoice (method 54, online). A credit note can refund
+the payment back through Ziina, in full or in part.
 
 Plugin id `ae.fiscenvo.ziina`, source in [`plugins/ziina`](../../plugins/ziina). Currencies: AED, USD, EUR,
 GBP, SAR, QAR and INR ([Ziina converts](https://docs.ziina.com/supported-currencies) other currencies to AED
@@ -28,8 +29,9 @@ them rounded to ten fils, which an amount due may not be.
 | Permission | Required | Why |
 | --- | --- | --- |
 | `payments.provider` | yes | Creates the payment page for an invoice's amount due and reports when it is paid |
+| `payments.refund` | no | Refunds a Ziina payment when a member refunds a credit note to it (critical: granted by an owner; each refund is the member's own request) |
 | `secrets.store` | yes | Keeps the API key; only this plugin can read it |
-| `net:api-v2.ziina.com` | yes | Ziina's API: creates payment intents and reads their status |
+| `net:api-v2.ziina.com` | yes | Ziina's API: creates payment intents, reads their status and makes refunds |
 | `net:pay.ziina.com` | yes | Ziina's payment page your customers open. The plugin never calls it; Fiscenvo only accepts a payment link on a site the plugin was granted |
 
 ## How a payment is recorded
@@ -53,6 +55,26 @@ them rounded to ten fils, which an amount due may not be.
 `jobs.background` and the critical `payments.record`) only to record a payment sooner while nobody is
 signed in. Polling is the source of truth.
 
+## Refunds
+
+With `payments.refund` granted, *Record refund* → *Refund to* on a credit note of an invoice paid through
+Ziina refunds that payment ([Refunds](../PLUGINS.md#refunds-to-the-original-payment)):
+
+- The plugin reads the payment intent first: it must be `completed`, in the credit note's currency and for
+  at least the refund amount; otherwise the refund fails and nothing is sent. The amount is always sent,
+  so a refund may be part of the payment (Fiscenvo never asks for more than is left of it).
+- It then calls [Create refund](https://docs.ziina.com/api-reference/refund/create) (`POST /api/refund`)
+  with the amount in base units (AED 10.50 → `1050`), the currency, `test` from the mode, and Fiscenvo's
+  refund id as the refund's `id` (Ziina takes a "client generated UUID").
+- **Never twice.** Ziina's refund carries Fiscenvo's id, so before creating one the plugin reads
+  [`GET /api/refund/{id}`](https://docs.ziina.com/api-reference/refund/get) with it: a refund made by an
+  earlier ask whose answer was lost is reported, not made again; only one Ziina does not know (`404`) is
+  created.
+- Status: `completed` is refunded (recorded on the credit note), `pending` is asked again when someone opens
+  the credit note, `failed` records nothing and shows Ziina's reason. A refusal of the call (`4xx`) fails
+  it; any other error leaves it pending and it is asked again.
+- The API key must allow refunds (Ziina's `write_refunds` scope).
+
 ## Limitations
 
 - **Not tested against Ziina** (no account): the tests use the examples of Ziina's docs.
@@ -64,4 +86,6 @@ signed in. Polling is the source of truth.
   *Pay online* again for a new link.
 - A link that Fiscenvo replaces is not cancelled at Ziina (its API has no cancel call); Fiscenvo keeps
   checking it for a day.
-- No refunds through the plugin.
+- Refunds are not tested against Ziina either. Ziina's docs do not say what reading an unknown refund id
+  answers (the plugin takes `404` as "not made"; any other answer keeps the refund pending), whether a
+  repeated refund id is refused, nor how many partial refunds a payment takes.

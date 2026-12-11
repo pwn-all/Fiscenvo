@@ -35,6 +35,26 @@ or the dashboard. Configure the webhook, or ask Tamara to enable auto-authorisat
 closes the browser before coming back never loses their order. Tamara auto-captures an authorised order
 after 21 days; Fiscenvo then records it.
 
+## Refunds
+
+With `payments.refund` granted, *Record refund* → *Refund to* on a credit note for an invoice paid through
+Tamara refunds that order ([Refunds to the original payment](../PLUGINS.md#refunds-to-the-original-payment)):
+
+- The plugin reads the order (`GET /orders/{order_id}`) and, unless a refund carrying Fiscenvo's refund id
+  (`merchant_refund_id`) is already in its `transactions.refunds`, asks Tamara's
+  [simplified refund](https://docs.tamara.co/reference/simplifiedrefund): `POST
+  /payments/simplified-refund/{order_id}` with `total_amount` = the amount (AED, a JSON number),
+  `comment` = the credit note's reason ("Refund" without one), `merchant_refund_id` and the
+  `X-Idempotency-Key` header = Fiscenvo's refund id.
+- **Never twice.** Tamara stores `merchant_refund_id` on the refund and shows it in the
+  [order details](https://docs.tamara.co/reference/getorderdetails); the plugin looks for it before asking,
+  and sends the same id as Tamara's idempotency key.
+- An answer `fully_refunded` or `partially_refunded` is `refunded`, with Tamara's `refund_id` as its
+  reference; a listed refund is `refunded` when its `refund_status` is `success`. Full and partial
+  refunds, several per order up to what was captured. A refusal (400 such as "The refund amount is greater
+  than refundable amount", 401, 403, 404, or 409 for another currency when the refund is not on the
+  order) fails it with Tamara's reason; any other answer leaves it pending and Fiscenvo asks again.
+
 ## Setup
 
 1. Tamara issues a sandbox account with an **API token**, a **notification token** and a public key
@@ -57,6 +77,7 @@ after 21 days; Fiscenvo then records it.
 | Permission | Why |
 | --- | --- |
 | `payments.provider` | Open checkouts, authorise and capture orders, report them so Fiscenvo records them |
+| `payments.refund` (optional) | Refund a Tamara order when a member refunds a credit note to it (critical: an owner grants it) |
 | `jobs.background` | The customer clicks Pay while nobody from the company is signed in |
 | `secrets.store` | The API token and the notification token, readable by this plugin only |
 | `net:api.tamara.co` | Tamara's live API |
@@ -70,7 +91,8 @@ after 21 days; Fiscenvo then records it.
 - UAE and AED only; other GCC countries and currencies are not offered.
 - One line per checkout ("Invoice <number>"), not the invoice's items; every session of an invoice uses
   the invoice number as `order_reference_id`.
-- Refunds, cancellations and disputes: in the Tamara Partners Portal; Fiscenvo does not book them.
+- Cancellations and disputes: in the Tamara Partners Portal; Fiscenvo does not book them. A refund made in
+  the portal is not booked either: record it on the credit note by hand.
 - An authorised order above the amount due is not captured: Fiscenvo writes
   `payments.overpayment_skipped` to the audit log; cancel it in the portal.
 - A partial capture or partial cancellation made in the portal is not recorded.
@@ -84,7 +106,9 @@ whether Tamara accepts an empty `line2`, the same `order_reference_id` for sever
 without `payment_type`, the risk fields as sent, amounts as JSON numbers, the capture's `shipping_company`
 text, what Tamara appends to the return URLs, and the exact form of the notification token (verified here
 against the standard HS256 example only; claims such as expiry are not checked: the plugin has no clock,
-and a replayed notification can only authorise an order Tamara still reports `approved`).
+and a replayed notification can only authorise an order Tamara still reports `approved`). For refunds:
+how Tamara treats a repeated `X-Idempotency-Key` (undocumented: the plugin looks the refund up first),
+`refund_status` values other than `success`, and whether a refund appears on the order at once.
 
 ## Build, sign, verify
 

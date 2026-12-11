@@ -10,10 +10,15 @@
 //! Webhooks are not used: they would only tell the plugin, which cannot record the payment itself, and
 //! Tabby leaves an authorised payment untouched for 21 days.
 //!
+//! `payment_refund` refunds a closed payment (`POST /api/v2/payments/{id}/refunds`) with Fiscenvo's refund
+//! id as Tabby's `reference_id`, its idempotency key, after looking for a refund carrying it.
+//!
 //! Pure functions (request building, response parsing, status mapping) are split from the host calls
 //! so `cargo test` checks them without the host.
 
-use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+use fiscenvo_plugin_sdk::{
+    self as fiscenvo, FnResult, Json, PaymentRefund, RefundAnswer, RefundStatus, extism_pdk, plugin_fn,
+};
 use serde_json::{Value, json};
 
 type Error = extism_pdk::Error;
@@ -176,6 +181,52 @@ fn capture_body(reference: &str, input: &Value) -> Result<Value, String> {
                "shipping_amount": "0.00", "discount_amount": "0.00" }))
 }
 
+/// Fiscenvo's refund id (a UUID).
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+/// The refund of `refund_id` on a payment, if Tabby lists it: Fiscenvo's id is the refund's
+/// `reference_id`; an id from an earlier answer (`known`) matches too.
+fn our_refund(payment: &Value, refund_id: &str, known: Option<&str>) -> Option<String> {
+    let refunds = payment["refunds"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let ours =
+        refunds.iter().find(|r| r["reference_id"] == refund_id || (known.is_some() && r["id"].as_str() == known));
+    ours.map(|r| r["id"].as_str().unwrap_or(refund_id).to_string())
+}
+
+/// The refund request: the amount as Tabby writes it, Fiscenvo's refund id as the idempotency key.
+fn refund_body(amount: &str, refund_id: &str, reason: Option<&str>) -> Value {
+    let mut body = json!({ "amount": amount, "reference_id": refund_id });
+    if let Some(r) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        body["reason"] = json!(r.chars().take(255).collect::<String>());
+    }
+    body
+}
+
+fn answer(status: RefundStatus, reference: Option<&str>, message: Option<String>) -> RefundAnswer {
+    RefundAnswer { status, refund_reference: reference.map(str::to_string), message }
+}
+
+/// The answer to Tabby's reply to a refund request (`payment` read again after a 409, which Tabby gives
+/// when the refund is unavailable: disputed, or perhaps made already). Refunds are made at once: one
+/// listed is `refunded`. `Err` when it is unknown whether Tabby refunded (asked again later).
+fn refund_reply(status: u16, reply: &Value, refund_id: &str, payment: Option<&Value>) -> Result<RefundAnswer, String> {
+    let listed = if (200..300).contains(&status) { Some(reply) } else { payment };
+    if let Some(id) = listed.and_then(|p| our_refund(p, refund_id, None)) {
+        return Ok(answer(RefundStatus::Refunded, Some(&id), None));
+    }
+    let why = reply["error"].as_str().unwrap_or("Tabby failed").to_string();
+    match status {
+        200..=299 => Ok(answer(RefundStatus::Pending, None, None)),
+        400 | 401 | 403 | 404 | 409 => Ok(answer(RefundStatus::Failed, None, Some(why))),
+        _ => Err(why),
+    }
+}
+
 /// The date in the UAE (UTC+4) of a UTC timestamp: "2021-09-14T21:08:54Z" → "2021-09-15". Also takes
 /// fractions of a second and "+00:00".
 fn uae_date(ts: &str) -> Option<String> {
@@ -288,6 +339,31 @@ pub fn payment_capture(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     // Refused (already closed by a capture elsewhere, or locked): what the payment says now decides.
     let payment = if (200..300).contains(&status) { captured } else { ok(call(&s.key, "GET", &path, None)?)? };
     Ok(Json(payment_answer(reference, &payment)))
+}
+
+/// Refunds `amount` of a closed (captured) payment, once per `refund_id`.
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundAnswer>> {
+    let fail = |m: &str| Ok(Json(answer(RefundStatus::Failed, None, Some(m.to_string()))));
+    let Some(total) = amount(&input.amount) else { return fail("Not a valid amount to refund") };
+    if !is_id(&input.reference) || !is_uuid(&input.refund_id) {
+        return fail("Not a Tabby payment or refund");
+    }
+    let (s, path) = (settings()?, format!("/api/v2/payments/{}", input.reference));
+    let payment = ok(call(&s.key, "GET", &path, None)?)?;
+    if let Some(id) = our_refund(&payment, &input.refund_id, input.refund_reference.as_deref()) {
+        return Ok(Json(answer(RefundStatus::Refunded, Some(&id), None)));
+    }
+    if input.refund_reference.is_some() {
+        return Err(Error::msg("Tabby does not list this refund yet").into());
+    }
+    if payment["currency"].as_str() != Some(input.currency.as_str()) {
+        return fail(&format!("The Tabby payment is not in {}", input.currency));
+    }
+    let body = refund_body(&total, &input.refund_id, input.reason.as_deref());
+    let (status, reply) = call(&s.key, "POST", &format!("{path}/refunds"), Some(&body))?;
+    let again = if status == 409 { Some(ok(call(&s.key, "GET", &path, None)?)?) } else { None };
+    Ok(Json(refund_reply(status, &reply, &input.refund_id, again.as_ref()).map_err(Error::msg)?))
 }
 
 #[cfg(test)]
@@ -483,5 +559,62 @@ mod tests {
             "Tabby answered 401: not_authorized"
         );
         assert_eq!(api_error(500, "<html>"), "Tabby answered 500");
+    }
+
+    const RID: &str = "0193b4f2-7c1e-7a7b-9f3e-2b1c4d5e6f70";
+
+    /// The payment object a refund returns (Tabby's "Refund a payment": the payment with its `refunds`).
+    fn refunded(reference_id: &str) -> Value {
+        let mut p: Value = serde_json::from_str(CLOSED).unwrap();
+        p["refunds"] = json!([{ "id": "8d7c1f30-5b2a-4c1e-9f0d-3a2b1c0d9e8f", "amount": "250.00",
+                                "created_at": "2021-09-14T14:14:02Z", "reference_id": reference_id, "reason": "Returned" }]);
+        p
+    }
+
+    #[test]
+    fn refunds_carry_fiscenvos_id_as_the_idempotency_key() {
+        assert!(is_uuid(RID) && !is_uuid("refund idempotency key"));
+        assert_eq!(
+            refund_body("250.00", RID, Some("  Returned goods ")),
+            json!({ "amount": "250.00", "reference_id": RID, "reason": "Returned goods" })
+        );
+        assert_eq!(refund_body("0.50", RID, None), json!({ "amount": "0.50", "reference_id": RID }));
+        let p = refunded(RID);
+        assert_eq!(our_refund(&p, RID, None).as_deref(), Some("8d7c1f30-5b2a-4c1e-9f0d-3a2b1c0d9e8f"));
+        assert_eq!(our_refund(&refunded("another"), RID, None), None, "someone else's refund");
+        assert_eq!(
+            our_refund(&refunded("another"), RID, Some("8d7c1f30-5b2a-4c1e-9f0d-3a2b1c0d9e8f")).as_deref(),
+            Some("8d7c1f30-5b2a-4c1e-9f0d-3a2b1c0d9e8f"),
+            "the id an earlier answer gave"
+        );
+        assert_eq!(our_refund(&json!({ "refunds": [{ "id": "x" }] }), RID, None), None);
+    }
+
+    #[test]
+    fn refund_replies_map_to_fiscenvo() {
+        let done = refund_reply(200, &refunded(RID), RID, None).unwrap();
+        assert_eq!(
+            (done.status, done.refund_reference.as_deref()),
+            (RefundStatus::Refunded, Some("8d7c1f30-5b2a-4c1e-9f0d-3a2b1c0d9e8f"))
+        );
+        assert_eq!(refund_reply(200, &refunded("other"), RID, None).unwrap().status, RefundStatus::Pending);
+        // Tabby's documented refusals, as `call` hands them on.
+        let bad = json!({ "error": api_error(400, r#"{"status":"error","errorType":"bad_data","error":"can not refund payment that has no captures and not closed"}"#) });
+        let failed = refund_reply(400, &bad, RID, None).unwrap();
+        assert_eq!(failed.status, RefundStatus::Failed);
+        assert_eq!(
+            failed.message.as_deref(),
+            Some("Tabby answered 400: can not refund payment that has no captures and not closed")
+        );
+        let disputed = json!({ "error": api_error(409, r#"{"status":"error","errorType":"conflict","error":"payment is disputed"}"#) });
+        let closed: Value = serde_json::from_str(CLOSED).unwrap();
+        assert_eq!(refund_reply(409, &disputed, RID, Some(&closed)).unwrap().status, RefundStatus::Failed);
+        assert_eq!(
+            refund_reply(409, &disputed, RID, Some(&refunded(RID))).unwrap().status,
+            RefundStatus::Refunded,
+            "made already: found on the payment"
+        );
+        assert!(refund_reply(500, &json!({ "error": "Tabby answered 500" }), RID, None).is_err());
+        assert!(refund_reply(429, &json!({}), RID, None).is_err());
     }
 }

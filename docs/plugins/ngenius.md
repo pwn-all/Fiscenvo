@@ -2,7 +2,8 @@
 
 Card payments through Network International's **N-Genius Online**. *Pay online* on an issued invoice opens
 an N-Genius hosted payment page for the amount due; the link goes on the invoice, its PDF and its share
-page. Once N-Genius reports the order paid, the payment is recorded on the invoice (method 54, online).
+page. Once N-Genius reports the order paid, the payment is recorded on the invoice (method 54, online). A
+credit note can refund the payment to the card it came from.
 
 Plugin id `ae.fiscenvo.ngenius`, source in [`plugins/ngenius`](../../plugins/ngenius). Currencies: AED,
 USD and EUR (your outlet must accept the invoice's currency).
@@ -27,8 +28,9 @@ USD and EUR (your outlet must accept the invoice's currency).
 | Permission | Required | Why |
 | --- | --- | --- |
 | `payments.provider` | yes | Creates the payment page for an invoice's amount due and reports when it is paid |
+| `payments.refund` | no | Refunds a payment to the card when a member refunds a credit note to it (critical: an owner grants it) |
 | `secrets.store` | yes | Keeps the API key; only this plugin can read it |
-| `net:api-gateway.ngenius-payments.com` | yes | The live API: creates orders and reads their status |
+| `net:api-gateway.ngenius-payments.com` | yes | The live API: creates orders, reads their status and refunds them |
 | `net:paypage.ngenius-payments.com` | yes | The live payment page your customers open. The plugin never calls it; Fiscenvo only accepts a payment link on a site the plugin was granted |
 | `net:api-gateway.sandbox.ngenius-payments.com` | no | The sandbox API, for testing |
 | `net:paypage.sandbox.ngenius-payments.com` | no | The sandbox payment page, for testing |
@@ -51,6 +53,31 @@ retries, so polling is needed anyway. A webhook would only record a payment soon
 in, at the price of three more permissions (`webhooks.receive`, `jobs.background` and the critical
 `payments.record`), so the plugin does without.
 
+## Refunds
+
+On a credit note for an invoice paid through N-Genius: *Record refund* → *Refund to* → the N-Genius payment
+(see [Refunds to the original payment](../PLUGINS.md#refunds-to-the-original-payment)). Needs
+`payments.refund`.
+
+- The plugin reads the order, takes its purchased (or captured) payment, checks that it is in the credit
+  note's currency, and posts the amount in minor units (AED 250.00 → `25000`) to the payment's own
+  `cnp:refund` link (or its capture's), only on the same API host, outlet and order
+  ([Refund a capture](https://docs.ngenius-payments.com/reference/refund-a-capture-1)). Partial refunds and
+  several refunds of one payment are allowed, up to what it took; a multi-currency-pricing payment can only be
+  refunded in full, and a DCC payment is refunded in AED (N-Genius refuses otherwise:
+  [DCC refunds](https://docs.ngenius-payments.com/reference/global-blue-dcc-after-payment)).
+- The refund's state: `SUCCESS` is refunded and recorded on the credit note with N-Genius' refund id;
+  `VOID` (a refund cancelled before the night's settlement:
+  [Cancel a refund request](https://docs.ngenius-payments.com/reference/cancel-a-refund-request)) or `FAILED`
+  refunded nothing; anything else is asked again. A refusal of the request (4xx) refunds nothing and shows
+  N-Genius' reason.
+- **Never twice.** N-Genius takes no idempotency key and a refund carries no reference of ours, so before
+  the request the plugin notes in its storage which refunds the payment already had. Asked again about the
+  same refund without N-Genius' id (an answer lost on the way), a refund of the same amount that was not
+  there before is this one; none means the request never reached N-Genius and it is sent again. Fiscenvo
+  makes one refund of an invoice at a time, but a refund of the same amount made by hand in the N-Genius
+  portal in that moment would be taken for this one.
+
 ## Limitations
 
 - **Not tested against N-Genius** (no account): the tests use the request and response examples of the
@@ -63,4 +90,7 @@ in, at the price of three more permissions (`webhooks.receive`, `jobs.background
 - How long an unpaid order stays payable is not documented by N-Genius.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at N-Genius; Fiscenvo
   keeps checking it for a day.
-- No refunds through the plugin.
+- Refunds are not tested against N-Genius either. The docs show the refund on a payment's answer, not on
+  the order's; the plugin reads them from the order's payment the same way. Refund states other than
+  `SUCCESS` and `VOID` are not documented (`FAILED` is assumed; unknown ones keep the refund pending).
+- The plugin's refund notes stay in its storage (a few dozen bytes each).

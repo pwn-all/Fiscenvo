@@ -1,19 +1,23 @@
 //! Paymennt payment links for invoices (docs/plugins/paymennt.md).
 //!
 //! `payment_create` creates a payment link checkout (`POST /checkout/link`) for the amount due, valid for
-//! 30 days, and returns its checkout id and payment page; `payment_status` reads the checkout back
-//! (`GET /checkout/{id}`). Polling is the source of truth, so there is no webhook.
+//! 7 days (Paymennt's maximum), and returns its checkout id and payment page; `payment_status` reads the
+//! checkout back (`GET /checkout/{id}`); `payment_refund` refunds it (`POST /checkout/{id}/refund`).
+//! Polling is the source of truth, so there is no webhook.
 //!
 //! The pure functions (request building, response parsing, status mapping) are split from the host
 //! calls so `cargo test` checks them without the host.
 
-use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+use fiscenvo_plugin_sdk::{
+    self as fiscenvo, FnResult, Json, PaymentRefund, RefundAnswer, RefundStatus, extism_pdk, plugin_fn,
+};
 use serde_json::{Value, json};
 
 type Error = extism_pdk::Error;
 
-/// How long a link stays payable, in minutes (Paymennt's `expiresIn`): 30 days.
-const EXPIRES_IN: u32 = 30 * 24 * 60;
+/// How long a link stays payable, in minutes (Paymennt's `expiresIn`): 7 days, the most Paymennt's API
+/// reference allows for a link checkout (15 to 10,080), so the invoice's due date cannot lengthen it.
+const EXPIRES_IN: u32 = 7 * 24 * 60;
 
 /// API base of the `environment` setting.
 fn api_base(environment: Option<&str>) -> Result<&'static str, String> {
@@ -208,6 +212,74 @@ fn days_in(y: i64, m: i64) -> i64 {
     }
 }
 
+// Refunds: Paymennt's refund (`POST /checkout/{id}/refund`) answers with the checkout and its
+// `totalRefunded`; a refund has no id of its own and no documented idempotency. So before asking, the
+// plugin keeps the checkout's refunded total under `refund_<refund_id>` in its storage: asked again, a
+// total grown by at least the amount since then means the refund was made.
+
+/// Fiscenvo's refund id (a UUID).
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+/// The checkout's refunded total in minor units (`None` when Paymennt does not say: nothing can be told).
+fn refunded_minor(checkout: &Value) -> Option<u64> {
+    let x = checkout["result"]["totalRefunded"].as_f64().filter(|x| x.is_finite() && *x >= 0.0)?;
+    Some((x * 100.0).round() as u64)
+}
+
+/// Whether this refund was made: the refunded total grew by at least its amount since the marker.
+fn made(before: Option<u64>, now: u64, amount: u64) -> bool {
+    before.is_some_and(|b| now >= b.saturating_add(amount))
+}
+
+/// Why a checkout cannot be refunded as asked, if so (statuses as `checkout_status` reads them).
+fn not_refundable(checkout: &Value, currency: &str) -> Option<String> {
+    let c = &checkout["result"];
+    if c["currency"].as_str() != Some(currency) {
+        return Some(format!("The Paymennt payment is not in {currency}"));
+    }
+    let status = c["status"].as_str().unwrap_or_default().to_ascii_uppercase().replace(' ', "_");
+    (!matches!(status.as_str(), "PAID" | "PARTIALLY_REFUNDED"))
+        .then(|| format!("Paymennt cannot refund a checkout that is {}", status.to_ascii_lowercase()))
+}
+
+/// The refund request: Paymennt's API reference takes everything as query parameters; its PHP client
+/// sends amount and currency in the body, so they go both ways.
+fn refund_request(checkout: &str, amount: u64, currency: &str, note: &str, refund_id: &str) -> (String, Value) {
+    let q = |s: &str| -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let path = format!(
+        "/checkout/{checkout}/refund?amount={}&currency={currency}&note={}&referenceId={refund_id}",
+        decimal(amount),
+        q(note)
+    );
+    (path, json!({ "amount": amount as f64 / 100.0, "currency": currency }))
+}
+
+/// The answer to Paymennt's reply to a refund request: done, refused (nothing refunded) or `Err` when
+/// it is unknown whether Paymennt refunded (asked again later).
+fn refund_reply(status: u16, v: &Value, refund_id: &str) -> Result<RefundAnswer, String> {
+    match refused(status, v) {
+        None => Ok(answer(RefundStatus::Refunded, Some(refund_id), None)),
+        Some(why) if matches!(status, 400 | 401 | 403 | 404) => Ok(answer(RefundStatus::Failed, None, Some(why))),
+        Some(why) => Err(why),
+    }
+}
+
+fn answer(status: RefundStatus, reference: Option<&str>, message: Option<String>) -> RefundAnswer {
+    RefundAnswer { status, refund_reference: reference.map(str::to_string), message }
+}
+
 struct Api {
     base: &'static str,
     key: String,
@@ -224,8 +296,8 @@ impl Api {
         Ok(Api { base, key: secret("api_key", "API key")?, secret: secret("api_secret", "API secret")? })
     }
 
-    /// A call and Paymennt's answer, with the response's `Date` header.
-    fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(Value, Option<String>), Error> {
+    /// A call: the status, Paymennt's answer and the response's `Date` header.
+    fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value, Option<String>), Error> {
         let headers = [
             ("x-paymennt-api-key", self.key.as_str()),
             ("x-paymennt-api-secret", self.secret.as_str()),
@@ -233,11 +305,16 @@ impl Api {
             ("accept", "application/json"),
         ];
         let r = fiscenvo::http(method, &format!("{}{path}", self.base), &headers, body)?;
-        let v: Value = serde_json::from_str(&r.body).unwrap_or_default();
-        if let Some(e) = refused(r.status, &v) {
+        Ok((r.status, serde_json::from_str(&r.body).unwrap_or_default(), r.headers.get("date").cloned()))
+    }
+
+    /// A call and Paymennt's answer, with the response's `Date` header; `Err` unless it succeeded.
+    fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(Value, Option<String>), Error> {
+        let (status, v, date) = self.send(method, path, body)?;
+        if let Some(e) = refused(status, &v) {
             return Err(Error::msg(e));
         }
-        Ok((v, r.headers.get("date").cloned()))
+        Ok((v, date))
     }
 }
 
@@ -263,6 +340,37 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         fiscenvo::log("warn", &format!("Paymennt checkout {reference} is paid but its amount or date is unreadable"));
     }
     Ok(Json(answer))
+}
+
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundAnswer>> {
+    let fail = |m: &str| Ok(Json(answer(RefundStatus::Failed, None, Some(m.to_string()))));
+    let Some(amount) = minor_units(&input.amount) else { return fail("Not a valid amount to refund") };
+    if !is_checkout_id(&input.reference) || !is_uuid(&input.refund_id) {
+        return fail("Not a Paymennt checkout or refund");
+    }
+    let (checkout, slot) = (input.reference.as_str(), format!("refund_{}", input.refund_id));
+    let api = Api::load()?;
+    let (v, _) = api.call("GET", &format!("/checkout/{checkout}"), None)?;
+    let now =
+        refunded_minor(&v).ok_or_else(|| Error::msg("Paymennt did not say how much of the checkout is refunded"))?;
+    if made(fiscenvo::storage_get(&slot)?.as_u64(), now, amount) {
+        return Ok(Json(answer(RefundStatus::Refunded, Some(&input.refund_id), None)));
+    }
+    if input.refund_reference.is_some() {
+        return Err(Error::msg("Paymennt does not show this refund yet").into());
+    }
+    if let Some(why) = not_refundable(&v, &input.currency) {
+        return fail(&why);
+    }
+    let note = input.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("Refund");
+    let note: String = note.chars().take(200).collect();
+    let (path, body) = refund_request(checkout, amount, &input.currency, &note, &input.refund_id);
+    // shortcut: markers are never pruned (about 60 bytes each in the 256 KiB storage), prune by age once
+    // a company makes thousands of Paymennt refunds. Written first: an answer lost on the way is found again.
+    fiscenvo::storage_set(&slot, json!(now))?;
+    let (status, v, _) = api.send("POST", &path, Some(&body.to_string()))?;
+    Ok(Json(refund_reply(status, &v, &input.refund_id).map_err(Error::msg)?))
 }
 
 #[cfg(test)]
@@ -301,7 +409,7 @@ mod tests {
         assert_eq!(
             body,
             json!({ "requestId": "INV-2026-0007-3", "orderId": "INV-2026-0007", "description": "Invoice INV/2026/0007",
-                    "currency": "AED", "amount": 1050.5, "sendSms": false, "sendEmail": false, "expiresIn": 43200,
+                    "currency": "AED", "amount": 1050.5, "sendSms": false, "sendEmail": false, "expiresIn": 10080,
                     "language": "EN",
                     "customer": { "firstName": "Fatima Al", "lastName": "Zahra", "email": "fatima@oasis.example" } })
         );
@@ -386,5 +494,60 @@ mod tests {
             assert!(!is_checkout_id(bad), "{bad}");
         }
         assert_eq!(ids(&"A".repeat(50), 2).1.len(), 42);
+    }
+
+    const RID: &str = "0193b4f2-7c1e-7a7b-9f3e-2b1c4d5e6f70";
+
+    #[test]
+    fn refunds_are_told_apart_by_the_refunded_total() {
+        assert!(is_uuid(RID) && !is_uuid("0193b4f2-7c1e-7a7b-9f3e-2b1c4d5e6f7") && !is_uuid(&RID.replace('-', "x")));
+        let paid = checkout(json!({ "status": "Paid", "totalRefunded": 0.0 }));
+        assert_eq!(refunded_minor(&paid), Some(0));
+        assert_eq!(refunded_minor(&checkout(json!({ "totalRefunded": 250.5 }))), Some(25050));
+        assert_eq!(refunded_minor(&json!({ "result": {} })), None, "unknown total: nothing can be told");
+        assert!(!made(None, 25050, 25050), "no marker: never asked before");
+        assert!(made(Some(0), 25050, 25050) && made(Some(10000), 35050, 25050));
+        assert!(!made(Some(10000), 25050, 25050), "only an earlier refund since: ours never happened");
+    }
+
+    #[test]
+    fn only_a_paid_checkout_in_the_currency_is_refunded() {
+        assert_eq!(not_refundable(&checkout(json!({ "status": "Paid" })), "AED"), None);
+        assert_eq!(not_refundable(&checkout(json!({ "status": "Partially refunded" })), "AED"), None);
+        assert_eq!(
+            not_refundable(&checkout(json!({ "status": "Paid" })), "USD").as_deref(),
+            Some("The Paymennt payment is not in USD")
+        );
+        assert_eq!(
+            not_refundable(&checkout(json!({ "status": "Refunded" })), "AED").as_deref(),
+            Some("Paymennt cannot refund a checkout that is refunded")
+        );
+        assert!(not_refundable(&checkout(json!({})), "AED").is_some(), "PENDING");
+    }
+
+    #[test]
+    fn the_refund_request_follows_the_api_reference() {
+        let (path, body) = refund_request(REF, 150050, "AED", "Out of stock / نفد", RID);
+        assert_eq!(
+            path,
+            format!(
+                "/checkout/{REF}/refund?amount=1500.50&currency=AED&note=Out%20of%20stock%20%2F%20%D9%86%D9%81%D8%AF&referenceId={RID}"
+            )
+        );
+        assert_eq!(body, json!({ "amount": 1500.5, "currency": "AED" }));
+    }
+
+    #[test]
+    fn refund_replies_map_to_fiscenvo() {
+        let ok = checkout(json!({ "status": "Partially refunded", "totalRefunded": 1500.5 }));
+        let done = refund_reply(200, &ok, RID).unwrap();
+        assert_eq!((done.status, done.refund_reference.as_deref()), (RefundStatus::Refunded, Some(RID)));
+        let refused = json!({ "success": false, "elapsed": 3, "error": "Insufficient balance" });
+        let failed = refund_reply(400, &refused, RID).unwrap();
+        assert_eq!(failed.status, RefundStatus::Failed);
+        assert_eq!(failed.message.as_deref(), Some("Paymennt answered 400: Insufficient balance"));
+        assert!(refund_reply(500, &Value::Null, RID).is_err(), "unknown: asked again");
+        assert!(refund_reply(200, &json!({ "success": false }), RID).is_err());
+        assert!(refund_reply(429, &refused, RID).is_err());
     }
 }

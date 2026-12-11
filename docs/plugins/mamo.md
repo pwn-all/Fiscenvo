@@ -3,7 +3,8 @@
 Card, Apple Pay and Google Pay payments through **Mamo Pay**. *Pay online* on an issued invoice creates a
 Mamo payment link for the amount due that takes one payment and has no expiry date, so it stays valid until
 it is paid; the link goes on the invoice, its PDF and its share page. Once Mamo reports the payment
-captured, it is recorded on the invoice (method 54, online).
+captured, it is recorded on the invoice (method 54, online). A credit note can refund the payment back
+through Mamo, in full or in part.
 
 Plugin id `ae.fiscenvo.mamo`, source in [`plugins/mamo`](../../plugins/mamo). Currencies: the ones Mamo
 lists as supported (AED, USD, EUR, GBP, SAR, the other GCC currencies and more; see
@@ -29,8 +30,9 @@ in AED or USD only.
 | Permission | Required | Why |
 | --- | --- | --- |
 | `payments.provider` | yes | Creates the payment link for an invoice's amount due and reports when it is paid |
+| `payments.refund` | no | Refunds a Mamo payment when a member refunds a credit note to it (critical: granted by an owner; each refund is the member's own request) |
 | `secrets.store` | yes | Keeps the API key; only this plugin can read it |
-| `net:business.mamopay.com` | yes | Mamo's live API, and the live payment pages your customers open (Fiscenvo only accepts a payment link on a site the plugin was granted) |
+| `net:business.mamopay.com` | yes | Mamo's live API (links, payments, refunds), and the live payment pages your customers open (Fiscenvo only accepts a payment link on a site the plugin was granted) |
 | `net:sandbox.dev.business.mamopay.com` | no | Mamo's sandbox API and payment pages, for testing |
 
 ## How a payment is recorded
@@ -46,11 +48,35 @@ in AED or USD only.
   state `captured` is paid: Fiscenvo records it once per link, at the payment's amount, in the invoice's
   currency, never above the amount due, dated by the payment's creation date. Other states
   (`processing`, `failed`, `voided`…) record nothing. A refund leaves a payment `captured`, so it does not
-  undo the recorded payment; record the refund in Fiscenvo.
+  undo the recorded payment; refund it from a credit note (below) or record the refund in Fiscenvo.
 
 **No webhook.** Mamo signs its webhooks, but polling is needed anyway (a webhook can be missed), and a
 webhook would only record a payment sooner while nobody is signed in, at the price of three more
 permissions (`webhooks.receive`, `jobs.background` and the critical `payments.record`).
+
+## Refunds
+
+With `payments.refund` granted, *Record refund* → *Refund to* on a credit note of an invoice paid through
+Mamo refunds that payment ([Refunds](../PLUGINS.md#refunds-to-the-original-payment)):
+
+- The plugin reads the link for its captured payment and that payment
+  ([Fetch payment info](https://docs.mamopay.com/reference/get_payments-paymentid)): it must be
+  `captured`, in the credit note's currency, with at least the refund amount left (`max_refund_amount`);
+  otherwise the refund fails and nothing is sent.
+- It calls [Refund payment](https://docs.mamopay.com/reference/post_payments-paymentid-refunds)
+  (`POST /payments/{id}/refunds`) with the amount of this refund as a decimal number in major units
+  (AED 10.50 → `10.5`). Mamo takes several partial refunds, up to what was captured.
+- **Never twice.** Before the call the plugin keeps, in its own storage, the refunds the payment already
+  has, and sends Fiscenvo's refund id as the
+  [`Idempotency-Key`](https://docs.mamopay.com/reference/idempotency). Asked again without Mamo's refund id
+  (an answer lost on the way), a new refund of that amount on the payment is taken as this one; a repeat
+  Mamo answers with `409` (it made the refund or is making it) is waited for; only a call that never
+  reached Mamo is made again, with the same key.
+- Status: Mamo's `success` is refunded (recorded on the credit note); `pending` (Mamo waits until your Mamo
+  balance covers the refund) and `initiated` are asked again when someone opens the credit note; `failed`
+  and `empty` (the payment was not captured) record nothing. Other refusals of the call (`400`, `403`,
+  `404`, `422`, which Mamo documents as "nothing was processed") fail it with Mamo's reason; any other error
+  leaves it pending.
 
 ## Limitations
 
@@ -62,10 +88,16 @@ permissions (`webhooks.receive`, `jobs.background` and the critical `payments.re
   the manifest needs the new site.
 - Mamo gives a payment's time without a time zone; the plugin takes its date as the UAE date, as Mamo
   documents for the same timestamp in its redirect.
-- The link has no expiry date: Fiscenvo does not pass the invoice's due date to payment plugins.
+- The link has no expiry date, so it stays payable until paid; the invoice's due date is not sent.
 - If creating a link times out after Mamo made it, that link stays unused at Mamo (it carries the invoice
   number). Mamo's `Idempotency-Key` answers a repeat with `409` instead of the first link, so it would not
   help here and is not sent.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not deleted at Mamo; Fiscenvo
   keeps checking it for a day. Delete it in the Mamo dashboard if needed.
-- No refunds through the plugin.
+- Refunds are not tested against Mamo either. Mamo reports one refund status per payment, not per
+  refund: with several refunds on a payment, the plugin records ours on `success`, fails it only when it
+  is the payment's one refund, and otherwise leaves it pending (check it in the Mamo dashboard). Mamo keeps
+  an idempotency key about 7 days and shows a refund waiting for your balance as `No refund`; a refund
+  whose call ended without an answer and still waits for your balance after 7 days could be made again. A refund of the same
+  payment and amount made by hand in the Mamo dashboard while Fiscenvo's is unanswered could be taken for
+  Fiscenvo's.

@@ -143,6 +143,69 @@ fn telr_date(s: &str) -> Option<String> {
     ((1..=31).contains(&d) && (2000..=9999).contains(&y)).then(|| format!("{y:04}-{m:02}-{d:02}"))
 }
 
+/// A refund id as Fiscenvo sends it: a UUID.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+/// The original sale of a paid e-invoice (`check` answer): its transaction reference, if the invoice is paid
+/// in `currency`.
+fn sale_ref(v: &Value, currency: &str) -> Result<String, String> {
+    let inv = &v["invoice"];
+    let code = &inv["status"]["code"];
+    if code.as_i64().or_else(|| code.as_str()?.parse().ok()) != Some(4) {
+        return Err("Telr does not show this invoice as paid".into());
+    }
+    if inv["currency"] != currency {
+        return Err("The payment at Telr is in another currency".into());
+    }
+    let tran = inv["transaction"]["ref"].as_str().filter(|r| (1..=40).contains(&r.len()));
+    let tran = tran.filter(|r| r.bytes().all(|b| b.is_ascii_alphanumeric()));
+    tran.map(str::to_string).ok_or_else(|| "Telr names no transaction for this invoice".into())
+}
+
+/// The remote API's refund of `amount` (minor units) of the sale `tran` (Telr's "Request methods"), with
+/// our refund id as the cart id so it can be found in Telr's administration.
+fn refund_xml(store: u64, key: &str, test: bool, currency: &str, amount: u64, tran: &str, cart: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<remote><store>{store}</store><key>{}</key><tran>\
+         <type>refund</type><class>ecom</class><cartid>{}</cartid><currency>{currency}</currency>\
+         <amount>{}</amount><ref>{}</ref><test>{}</test></tran></remote>",
+        escape(key),
+        escape(cart),
+        decimal(amount),
+        escape(tran),
+        u8::from(test),
+    )
+}
+
+/// The `payment_refund` answer for the remote API's reply: status `A` is refunded (Telr's transaction
+/// reference); any other status, or an error, is a refund Telr did not make. `None`: unreadable.
+fn refund_reply(xml: &str) -> Option<fiscenvo::RefundAnswer> {
+    let status = tag(xml, "status");
+    if status.as_deref() == Some("A") {
+        let tran = tag(xml, "tranref").filter(|t| !t.is_empty())?;
+        return Some(fiscenvo::RefundAnswer {
+            status: fiscenvo::RefundStatus::Refunded,
+            refund_reference: Some(tran),
+            message: None,
+        });
+    }
+    if status.is_none() && tag(xml, "Error").is_none() {
+        return None;
+    }
+    let why = tag(xml, "message").or_else(|| tag(xml, "Message")).or(status).unwrap_or_default();
+    let why: String = format!("Telr refused the refund: {why}").chars().take(200).collect();
+    Some(refund_note(fiscenvo::RefundStatus::Failed, why))
+}
+
+fn refund_note(status: fiscenvo::RefundStatus, message: impl Into<String>) -> fiscenvo::RefundAnswer {
+    fiscenvo::RefundAnswer { status, refund_reference: None, message: Some(message.into()) }
+}
+
 /// The store id and test-mode switch from the plugin page.
 fn store() -> Result<(u64, bool), Error> {
     let id = fiscenvo::setting("store_id")?.as_str().and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| *n > 0);
@@ -185,6 +248,59 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         fiscenvo::log("warn", &format!("Telr invoice {reference} is paid but its amount or date is unreadable"));
     }
     Ok(Json(answer))
+}
+
+/// Refunds `amount` of a paid e-invoice through Telr's remote API. Telr takes no idempotency key and has no
+/// way to look a refund up, so a marker is stored before the request: asked again without Telr's reference
+/// while the marker exists, the outcome is unknown and stays pending for a person to check at Telr.
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<fiscenvo::PaymentRefund>) -> FnResult<Json<fiscenvo::RefundAnswer>> {
+    use fiscenvo::RefundStatus::{Failed, Pending, Refunded};
+    if let Some(tran) = input.refund_reference {
+        // Only an authorised refund gets a reference: Telr answers at once.
+        return Ok(Json(fiscenvo::RefundAnswer { status: Refunded, refund_reference: Some(tran), message: None }));
+    }
+    let Some(amount) = minor_units(&input.amount).filter(|_| is_uuid(&input.refund_id)) else {
+        return Ok(Json(refund_note(Failed, "Not a valid refund amount or id")));
+    };
+    let slot = format!("refund_{}", input.refund_id);
+    if !fiscenvo::storage_get(&slot)?.is_null() {
+        return Ok(Json(refund_note(
+            Pending,
+            format!(
+                "Telr cannot be asked whether this refund went through: look for cart ID {} in Telr's administration",
+                input.refund_id
+            ),
+        )));
+    }
+    let Ok(remote) = secret("remote_key", "remote API authentication key") else {
+        return Ok(Json(refund_note(Failed, "Set the Telr remote API authentication key on the plugin page")));
+    };
+    let (store, test) = store()?;
+    let key = secret("auth_key", "authentication key")?;
+    let headers = [("content-type", "application/json"), ("accept", "application/json")];
+    let body = check_body(store, &key, &input.reference);
+    let r = fiscenvo::http("POST", &format!("{API}/order.json"), &headers, Some(&body))?;
+    if r.status != 200 {
+        return Err(Error::msg(format!("Telr answered {}", r.status)).into());
+    }
+    let tran = match sale_ref(&r.json()?, &input.currency) {
+        Ok(t) => t,
+        Err(why) => return Ok(Json(refund_note(Failed, why))),
+    };
+    // shortcut: markers are never pruned (about 50 bytes each of the 256 KiB storage), prune old ones when a
+    // company nears the cap.
+    fiscenvo::storage_set(&slot, json!(true))?;
+    let xml = refund_xml(store, &remote, test, &input.currency, amount, &tran, &input.refund_id);
+    let headers = [("content-type", "text/xml; charset=utf-8"), ("accept", "text/xml")];
+    let r = fiscenvo::http("POST", &format!("{API}/remote.xml"), &headers, Some(&xml))?;
+    match (r.status, refund_reply(&r.body)) {
+        (200, Some(answer)) => Ok(Json(answer)),
+        (400..=499, _) if !matches!(r.status, 409 | 429) => {
+            Ok(Json(refund_note(Failed, format!("Telr answered {}", r.status))))
+        }
+        (status, _) => Err(Error::msg(format!("Telr answered {status} to the refund; it is checked again")).into()),
+    }
 }
 
 #[cfg(test)]
@@ -296,6 +412,66 @@ mod tests {
         assert_eq!(telr_date("1 DEC 2026 23:59 GST").as_deref(), Some("2026-12-01"));
         for bad in ["", "Feb 10 2025", "32 Feb 2025", "10 Fbr 2025", "2025-02-10"] {
             assert_eq!(telr_date(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_refund_goes_against_the_invoices_sale() {
+        let paid: Value = serde_json::from_str(PAID).unwrap();
+        assert_eq!(sale_ref(&paid, "AED"), Ok("040035754014".into()));
+        assert_eq!(sale_ref(&paid, "USD"), Err("The payment at Telr is in another currency".into()));
+        assert!(sale_ref(&with_code(json!(2)), "AED").is_err(), "not paid");
+        let mut odd = paid;
+        odd["invoice"]["transaction"]["ref"] = json!("04003575<4014");
+        assert!(sale_ref(&odd, "AED").is_err());
+    }
+
+    #[test]
+    fn the_refund_request_is_the_documented_xml() {
+        // Telr's "Request methods" refund example, with our refund id as the cart id.
+        assert_eq!(
+            refund_xml(1, "mykey1234", false, "USD", 3470, "010321000864", "0193b6a4-7c1e-7d2a-9f00-1c2d3e4f5a6b"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<remote><store>1</store><key>mykey1234</key><tran>\
+             <type>refund</type><class>ecom</class><cartid>0193b6a4-7c1e-7d2a-9f00-1c2d3e4f5a6b</cartid>\
+             <currency>USD</currency><amount>34.70</amount><ref>010321000864</ref><test>0</test></tran></remote>"
+        );
+        assert!(refund_xml(1, "k<&", true, "AED", 5, "1", "x").contains("<key>k&lt;&amp;</key>"));
+        assert!(
+            refund_xml(1, "k", true, "AED", 5, "1", "x").contains("<amount>0.05</amount><ref>1</ref><test>1</test>")
+        );
+    }
+
+    #[test]
+    fn refund_replies() {
+        use fiscenvo::RefundStatus::*;
+        // The remote API's sample response (trimmed).
+        let ok = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<remote><auth><status>A</status><code>213807</code>\
+                  <message>Authorised</message><tranref>042525252525</tranref><cartid>abc123</cartid></auth></remote>";
+        let a = refund_reply(ok).unwrap();
+        assert_eq!((a.status, a.refund_reference.as_deref(), a.message), (Refunded, Some("042525252525"), None));
+        let declined = ok.replace("<status>A</status>", "<status>D</status>").replace("Authorised", "Not permitted");
+        let d = refund_reply(&declined).unwrap();
+        assert_eq!(
+            (d.status, d.refund_reference, d.message.as_deref()),
+            (Failed, None, Some("Telr refused the refund: Not permitted"))
+        );
+        // The documented decline format.
+        let error = "<Response><Method>MPGS_RequestAuth</Method><Error><Message>DECLINED</Message><Code>05</Code>\
+                     <Note>Do not honour</Note></Error></Response>";
+        assert_eq!(refund_reply(error).unwrap().message.as_deref(), Some("Telr refused the refund: DECLINED"));
+        assert_eq!(refund_reply("<remote><auth><status>E</status></auth></remote>").unwrap().status, Failed);
+        assert!(refund_reply("<html>502</html>").is_none(), "unknown: asked again");
+        assert!(
+            refund_reply("<remote><auth><status>A</status></auth></remote>").is_none(),
+            "authorised without a reference"
+        );
+    }
+
+    #[test]
+    fn refund_ids_are_uuids() {
+        assert!(is_uuid("0193b6a4-7c1e-7d2a-9f00-1c2d3e4f5a6b"));
+        for bad in ["", "0193b6a4", "0193b6a4-7c1e-7d2a-9f00-1c2d3e4f5a6g", "0193b6a4x7c1e-7d2a-9f00-1c2d3e4f5a6b"] {
+            assert!(!is_uuid(bad), "{bad}");
         }
     }
 }

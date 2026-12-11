@@ -3,11 +3,16 @@
 //! `payment_create` creates a Mamo payment link for the amount due that takes one payment (`capacity: 1`)
 //! and has no expiry date, so it stays payable until it is paid; `payment_status` reads the link back and
 //! reports its captured payment. Polling is the source of truth, so there is no webhook.
+//! `payment_refund` refunds the link's captured payment (`POST /payments/{id}/refunds`) with Fiscenvo's
+//! refund id as the `Idempotency-Key`, and remembers which refunds the payment had before, so a refund
+//! whose answer was lost is found on the payment instead of being made twice.
 //!
 //! The pure functions (request building, response parsing, status mapping) are split from the host
 //! calls so `cargo test` checks them without the host.
 
-use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+use fiscenvo_plugin_sdk::{
+    self as fiscenvo, FnResult, Json, PaymentRefund, RefundAnswer, RefundStatus, extism_pdk, plugin_fn,
+};
 use serde_json::{Value, json};
 
 type Error = extism_pdk::Error;
@@ -86,11 +91,7 @@ fn link_status(reference: &str, link: &Value) -> Value {
         let status = link["status"].as_str().unwrap_or("pending");
         return json!({ "status": status, "reference": reference });
     };
-    let amount = match &c["amount"] {
-        Value::Number(n) => minor_units(&n.to_string()),
-        Value::String(s) => minor_units(s),
-        _ => None,
-    };
+    let amount = amount_minor(&c["amount"]);
     let currency = c["amount_currency"].as_str().or(link["amount_currency"].as_str());
     json!({ "status": "paid", "amount": amount.map(decimal), "currency": currency,
             "date": c["created_date"].as_str().and_then(mamo_date), "reference": reference })
@@ -112,20 +113,147 @@ fn api_error(status: u16, body: &str) -> String {
     if why.is_empty() { format!("Mamo answered {status}") } else { format!("Mamo answered {status}: {why}") }
 }
 
-/// A call to Mamo's API with the key of the chosen environment.
-fn call(method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+/// A request to Mamo's API with the key of the chosen environment, answered whatever its status;
+/// `idempotency` goes out as the `Idempotency-Key`.
+fn send(
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    idempotency: Option<&str>,
+) -> Result<fiscenvo::Response, Error> {
     let base = api_base(fiscenvo::setting("environment")?.as_str()).map_err(Error::msg)?;
     let key = fiscenvo::secret("api_key")?.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let key = key.ok_or_else(|| Error::msg("Set the Mamo API key on the plugin page"))?;
     let auth = format!("Bearer {key}");
-    let headers =
-        [("authorization", auth.as_str()), ("content-type", "application/json"), ("accept", "application/json")];
+    let mut headers =
+        vec![("authorization", auth.as_str()), ("content-type", "application/json"), ("accept", "application/json")];
+    headers.extend(idempotency.map(|k| ("idempotency-key", k)));
     let body = body.map(Value::to_string);
-    let r = fiscenvo::http(method, &format!("{base}{path}"), &headers, body.as_deref())?;
+    Ok(fiscenvo::http(method, &format!("{base}{path}"), &headers, body.as_deref())?)
+}
+
+/// A call to Mamo's API; a refusal is an error.
+fn call(method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+    let r = send(method, path, body, None)?;
     if !(200..300).contains(&r.status) {
         return Err(Error::msg(api_error(r.status, &r.body)));
     }
     Ok(r.json()?)
+}
+
+/// Fiscenvo's refund id: a UUID.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+/// A Mamo amount (a JSON number or a decimal string) in minor units.
+fn amount_minor(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => minor_units(&n.to_string()),
+        Value::String(s) => minor_units(s),
+        _ => None,
+    }
+}
+
+/// The refund amount of `payment_refund`'s input in minor units, once its ids are safe to use.
+fn refund_minor(input: &PaymentRefund) -> Result<u64, String> {
+    if !is_link_id(&input.reference) {
+        return Err("Not a Mamo payment link id".into());
+    }
+    if !is_uuid(&input.refund_id) {
+        return Err("Not a refund id".into());
+    }
+    let minor = minor_units(&input.amount).ok_or("The refund amount is not a valid amount")?;
+    if minor >= 1_000_000_000_000_000 {
+        return Err("The refund amount is too large".into());
+    }
+    Ok(minor)
+}
+
+/// The refund call's body: the amount of this refund (not a running total) as a decimal number.
+fn refund_body(minor: u64) -> Value {
+    json!({ "amount": minor as f64 / 100.0 })
+}
+
+/// The id of a link's captured payment: the one a refund goes to.
+fn captured_payment(link: &Value) -> Option<String> {
+    let charges = link["charges"].as_array()?;
+    let id = charges.iter().find(|c| c["status"] == "captured")?["id"].as_str().filter(|id| is_link_id(id))?;
+    Some(id.to_string())
+}
+
+/// Whether `payment` can take a refund of `minor` in `currency`: captured, in that currency, with at
+/// least that much left to refund (`max_refund_amount`).
+fn refundable(payment: &Value, minor: u64, currency: &str) -> Result<(), String> {
+    if payment["status"] != "captured" {
+        return Err("The Mamo payment is not captured, so there is nothing to refund".into());
+    }
+    if payment["amount_currency"] != currency {
+        return Err("The Mamo payment is in another currency".into());
+    }
+    match amount_minor(&payment["max_refund_amount"]) {
+        Some(left) if minor <= left => Ok(()),
+        // `0` (all refunded) is not a valid amount, so it lands here too.
+        _ => Err("The refund is more than is left to refund on the Mamo payment".into()),
+    }
+}
+
+/// The ids of the refunds a payment has (Mamo lists each one once it is under way).
+fn refund_ids(payment: &Value) -> Vec<String> {
+    let refunds = payment["refunds"].as_array().map(Vec::as_slice).unwrap_or_default();
+    refunds.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect()
+}
+
+/// Our refund among the payment's: the one an earlier answer named, or else the first one for `minor`
+/// that the payment did not have before our call (`before`, from the marker).
+fn ours(payment: &Value, known: Option<&str>, before: Option<&[String]>, minor: u64) -> Option<String> {
+    let refunds = payment["refunds"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let id = |r: &Value| r["id"].as_str().map(str::to_string);
+    if let Some(k) = known {
+        return refunds.iter().filter_map(id).find(|r| r == k);
+    }
+    let before = before?;
+    refunds.iter().filter(|r| amount_minor(&r["amount"]) == Some(minor)).filter_map(id).find(|r| !before.contains(r))
+}
+
+/// The answer for our refund `id`, listed on `payment`. Mamo gives one refund status per payment, so it
+/// is `refunded` on `success`, `failed` only when ours is the payment's one refund, and else pending.
+fn listed_answer(payment: &Value, id: &str) -> RefundAnswer {
+    let only = refund_ids(payment) == [id];
+    let (status, message) = match payment["refund_status"].as_str() {
+        Some("success") => (RefundStatus::Refunded, None),
+        Some("failed") if only => (RefundStatus::Failed, Some("Mamo reports the refund failed".to_string())),
+        Some("failed") => (
+            RefundStatus::Pending,
+            Some("Mamo reports a failed refund on this payment: check it in the Mamo dashboard".into()),
+        ),
+        _ => (RefundStatus::Pending, None),
+    };
+    RefundAnswer { status, refund_reference: Some(id.to_string()), message }
+}
+
+/// The answer of the refund call: `success` is refunded, `failed` and `empty` (nothing was refunded: the
+/// payment is not captured) failed, `pending` and `initiated` still pending.
+fn created_answer(v: &Value) -> RefundAnswer {
+    let (status, message) = match v["refund_status"].as_str() {
+        Some("success") => (RefundStatus::Refunded, None),
+        Some("failed") => (RefundStatus::Failed, Some("Mamo could not make the refund".to_string())),
+        Some("empty") => {
+            (RefundStatus::Failed, Some("The Mamo payment is not captured, so nothing was refunded".into()))
+        }
+        Some("pending") => {
+            (RefundStatus::Pending, Some("Mamo makes the refund once your Mamo balance covers it".into()))
+        }
+        _ => (RefundStatus::Pending, None),
+    };
+    RefundAnswer { status, refund_reference: None, message }
+}
+
+fn failed(message: String) -> RefundAnswer {
+    RefundAnswer { status: RefundStatus::Failed, refund_reference: None, message: Some(message) }
 }
 
 #[plugin_fn]
@@ -146,6 +274,69 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         fiscenvo::log("warn", &format!("Mamo link {reference} is paid but its amount or date is unreadable"));
     }
     Ok(Json(answer))
+}
+
+/// Refunds the link's captured payment. Before the call, a marker keeps the refunds the payment had,
+/// and the call carries Fiscenvo's refund id as the `Idempotency-Key`; asked again, a new refund of
+/// that amount on the payment is ours, a refund Mamo accepted (`409` on a repeat) is waited for, and
+/// only a call that never reached Mamo is made again.
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundAnswer>> {
+    let minor = match refund_minor(&input) {
+        Ok(minor) => minor,
+        Err(why) => return Ok(Json(failed(why))),
+    };
+    let link = call("GET", &format!("/links/{}", input.reference), None)?;
+    // A refund leaves the payment captured: none means none was ever refunded.
+    let Some(payment_id) = captured_payment(&link) else {
+        return Ok(Json(failed("The Mamo link has no captured payment to refund".into())));
+    };
+    let path = format!("/payments/{payment_id}");
+    let payment = call("GET", &path, None)?;
+    // shortcut: markers are never pruned (about 100 bytes each in the 256 KiB storage), prune old ones
+    // when a company makes thousands of Mamo refunds.
+    let slot = format!("refund_{}", input.refund_id);
+    let marker = fiscenvo::storage_get(&slot)?;
+    let before: Option<Vec<String>> = serde_json::from_value(marker["before"].clone()).ok();
+    if let Some(id) = ours(&payment, input.refund_reference.as_deref(), before.as_deref(), minor) {
+        return Ok(Json(listed_answer(&payment, &id)));
+    }
+    if input.refund_reference.is_some() || marker["accepted"] == true {
+        let message = "Mamo accepted the refund and has not made it yet (it waits until your Mamo balance covers it)";
+        let refund_reference = input.refund_reference.clone();
+        return Ok(Json(RefundAnswer {
+            status: RefundStatus::Pending,
+            refund_reference,
+            message: Some(message.into()),
+        }));
+    }
+    if let Err(why) = refundable(&payment, minor, &input.currency) {
+        return Ok(Json(failed(why)));
+    }
+    fiscenvo::storage_set(&slot, json!({ "before": refund_ids(&payment), "accepted": false }))?;
+    let r = send("POST", &format!("{path}/refunds"), Some(&refund_body(minor)), Some(&input.refund_id))?;
+    let accepted = || fiscenvo::storage_set(&slot, json!({ "before": refund_ids(&payment), "accepted": true }));
+    match r.status {
+        200..=299 => {
+            let mut answer = created_answer(&r.json()?);
+            if answer.status != RefundStatus::Failed {
+                accepted()?;
+                // Mamo's answer names no refund: its id is the new one on the payment, when listed yet.
+                if let Ok(after) = call("GET", &path, None) {
+                    answer.refund_reference = ours(&after, None, Some(&refund_ids(&payment)), minor);
+                }
+            }
+            Ok(Json(answer))
+        }
+        // The same key again: Mamo made the refund or is making it.
+        409 => {
+            accepted()?;
+            Ok(Json(RefundAnswer { status: RefundStatus::Pending, refund_reference: None, message: None }))
+        }
+        // Mamo: "any other error: nothing was processed".
+        400 | 401 | 403 | 404 | 422 => Ok(Json(failed(api_error(r.status, &r.body)))),
+        _ => Err(Error::msg(api_error(r.status, &r.body)).into()),
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +474,115 @@ mod tests {
         for bad in ["", "2023-12", "25/12/2023-14-38", "2023-13-01-00-00-00", "2023-1a-01-00-00-00", "-"] {
             assert_eq!(mamo_date(bad), None, "{bad}");
         }
+    }
+
+    const RID: &str = "0193b2c4-7d1e-7a00-8f00-1234567890ab";
+
+    /// "Fetch payment info" 200 example from Mamo's docs (trimmed): AED 10 refunded in two parts.
+    const PAYMENT: &str = r#"{
+        "status": "captured", "id": "PAY-7A8B9C0D1E", "amount": 10, "amount_currency": "AED",
+        "refund_amount": 10, "refund_status": "success",
+        "refunds": [
+            { "id": "REFUND-2B3C4D5E6F", "amount": 2, "amount_currency": "AED", "billing_amount": 2, "billing_amount_currency": "AED" },
+            { "id": "REFUND-1A2B3C4D5E", "amount": 8, "amount_currency": "AED", "billing_amount": 8, "billing_amount_currency": "AED" }
+        ],
+        "created_date": "2026-07-20-10-35-00", "payment_link_id": "MB-LINK-3C4D5E6F7A", "max_refund_amount": 0
+    }"#;
+
+    fn refund(amount: &str) -> PaymentRefund {
+        serde_json::from_value(json!({ "reference": REF, "amount": amount, "currency": "AED", "reason": null,
+                                       "refund_id": RID, "refund_reference": null }))
+        .unwrap()
+    }
+
+    /// The payment object of Mamo's docs before any refund ("The payment object" raw sample, trimmed).
+    fn unrefunded() -> Value {
+        json!({ "status": "captured", "id": "PAY-3C4D5E6F7A", "amount": 33.99, "amount_currency": "AED",
+                "refund_amount": 0, "refund_status": "No refund", "refunds": [], "max_refund_amount": 33.99 })
+    }
+
+    #[test]
+    fn the_refund_is_a_decimal_number_of_this_refund_only() {
+        assert_eq!(refund_minor(&refund("10")), Ok(1000));
+        // The request example of "Refund payment": `{ "amount": 10 }`.
+        assert_eq!(refund_body(1000).to_string(), r#"{"amount":10.0}"#);
+        assert_eq!(refund_body(3399), json!({ "amount": 33.99 }));
+        for bad in ["0", "1.005", "-2", ""] {
+            assert!(refund_minor(&refund(bad)).is_err(), "{bad}");
+        }
+        let mut odd = refund("1");
+        odd.refund_id = "x".into();
+        assert!(refund_minor(&odd).is_err());
+        let mut path = refund("1");
+        path.reference = "MB-LINK/../payments".into();
+        assert!(refund_minor(&path).is_err());
+    }
+
+    #[test]
+    fn the_refund_goes_to_the_captured_payment() {
+        let link: Value = serde_json::from_str(FETCHED).unwrap();
+        assert_eq!(captured_payment(&link).as_deref(), Some("PAY-6F7A8B9C0D"));
+        assert_eq!(captured_payment(&with_charge("failed", json!(100))), None);
+        assert_eq!(captured_payment(&json!({ "charges": [{ "status": "captured", "id": "../x" }] })), None);
+    }
+
+    #[test]
+    fn only_what_is_left_on_a_captured_payment_in_its_currency() {
+        let p = unrefunded();
+        assert_eq!(refundable(&p, 3399, "AED"), Ok(()));
+        assert_eq!(refundable(&p, 1000, "AED"), Ok(()), "partial");
+        assert!(refundable(&p, 3400, "AED").is_err());
+        assert!(refundable(&p, 1000, "USD").is_err());
+        let done: Value = serde_json::from_str(PAYMENT).unwrap();
+        assert!(refundable(&done, 1, "AED").is_err(), "fully refunded: max_refund_amount 0");
+        let mut held = p;
+        held["status"] = json!("authorized");
+        assert!(refundable(&held, 100, "AED").is_err());
+    }
+
+    #[test]
+    fn our_refund_is_the_new_one_for_our_amount() {
+        let p: Value = serde_json::from_str(PAYMENT).unwrap();
+        let before = vec!["REFUND-2B3C4D5E6F".to_string()];
+        assert_eq!(ours(&p, None, Some(&before), 800).as_deref(), Some("REFUND-1A2B3C4D5E"));
+        assert_eq!(ours(&p, None, Some(&before), 200), None, "the one of that amount was there before");
+        assert_eq!(ours(&p, None, None, 800), None, "no marker: nothing was sent, nothing is ours");
+        assert_eq!(ours(&p, Some("REFUND-2B3C4D5E6F"), None, 800).as_deref(), Some("REFUND-2B3C4D5E6F"));
+        assert_eq!(ours(&p, Some("REFUND-9"), Some(&[]), 800), None, "a known one is never swapped");
+        assert_eq!(refund_ids(&p), ["REFUND-2B3C4D5E6F", "REFUND-1A2B3C4D5E"]);
+    }
+
+    #[test]
+    fn refund_statuses() {
+        let mut p: Value = serde_json::from_str(PAYMENT).unwrap();
+        let a = listed_answer(&p, "REFUND-1A2B3C4D5E");
+        assert_eq!((a.status, a.refund_reference.as_deref()), (RefundStatus::Refunded, Some("REFUND-1A2B3C4D5E")));
+        p["refund_status"] = json!("initiated");
+        assert_eq!(listed_answer(&p, "REFUND-1A2B3C4D5E").status, RefundStatus::Pending);
+        p["refund_status"] = json!("failed");
+        assert_eq!(listed_answer(&p, "REFUND-1A2B3C4D5E").status, RefundStatus::Pending, "whose failure is unknown");
+        p["refunds"].as_array_mut().unwrap().remove(0);
+        assert_eq!(listed_answer(&p, "REFUND-1A2B3C4D5E").status, RefundStatus::Failed, "the only refund");
+        // The 200 example of "Refund payment", and the states it documents.
+        assert_eq!(
+            created_answer(&json!({ "refund_amount": 20, "refund_status": "success" })).status,
+            RefundStatus::Refunded
+        );
+        for (state, status) in [
+            ("pending", RefundStatus::Pending),
+            ("initiated", RefundStatus::Pending),
+            ("failed", RefundStatus::Failed),
+            ("empty", RefundStatus::Failed),
+        ] {
+            assert_eq!(
+                created_answer(&json!({ "refund_amount": 0.0, "refund_status": state })).status,
+                status,
+                "{state}"
+            );
+        }
+        assert_eq!(created_answer(&json!({})).status, RefundStatus::Pending, "unknown is never failed");
+        let blocked = r#"{"messages":["See errors"],"error_code":"VALIDATION_ERROR","errors":["Amount must be less than AED 0.00"]}"#;
+        assert_eq!(api_error(422, blocked), "Mamo answered 422: Amount must be less than AED 0.00");
     }
 
     #[test]

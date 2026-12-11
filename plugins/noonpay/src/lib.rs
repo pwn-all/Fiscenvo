@@ -1,16 +1,21 @@
 //! noon payments pay-by-link for invoices (docs/plugins/noonpay.md).
 //!
 //! `payment_create` initiates a `PayLink` order (`POST /payment/v1/order`, `apiOperation: INITIATE`) for the
-//! amount due and returns noon's checkout page; an initiated order stays payable for 7 days (noon's default).
+//! amount due and returns noon's checkout page; it stays payable until the invoice's due date, and at least
+//! 7 days (noon's default), through `initiationValidity`.
 //! A declined card may be retried four times, and each retry is a new noon order with the same merchant
 //! reference, so the reference (unique per link) is what `payment_status` reads back
 //! (`GET /payment/v1/order/getbyreference/…`, the newest order of that reference). Polling is the source
-//! of truth, so there is no webhook.
+//! of truth, so there is no webhook. `payment_refund` refunds the captured payment of noon's order
+//! (`apiOperation: REFUND`), tagged with Fiscenvo's refund id as its `transactionReference`, which noon keeps
+//! unique per order.
 //!
 //! The pure functions (request building, response parsing, status mapping) are split from the host
 //! calls so `cargo test` checks them without the host.
 
-use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+use fiscenvo_plugin_sdk::{
+    self as fiscenvo, FnResult, Json, PaymentRefund, RefundAnswer, RefundStatus, extism_pdk, plugin_fn,
+};
 use serde_json::{Value, json};
 
 type Error = extism_pdk::Error;
@@ -71,12 +76,138 @@ fn initiate_body(input: &Value, reference: &str, category: &str) -> Result<Value
     let name: String =
         input["description"].as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
     let name: String = Some(name.as_str()).filter(|n| !n.is_empty()).unwrap_or("Invoice").chars().take(50).collect();
-    Ok(json!({
+    let mut body = json!({
         "apiOperation": "INITIATE",
         "order": { "amount": amount as f64 / 100.0, "currency": currency, "name": name.trim_end(), "reference": reference,
                    "category": category, "channel": "web", "context": "PayLink" },
         "configuration": { "paymentAction": "SALE", "allowedRetries": 4, "locale": "en" }
-    }))
+    });
+    if let Some(at) = input["now"].as_str().and_then(|now| link_expiry(now, input["due_date"].as_str())) {
+        body["configuration"]["initiationValidity"] = json!(at);
+    }
+    Ok(body)
+}
+
+/// `initiationValidity` (UTC, `yyyy-mm-ddThh:mm:ss`): the end of the due date in the UAE (19:59:59 UTC),
+/// and never sooner than noon's default of 7 days after `now` (RFC 3339 UTC).
+fn link_expiry(now: &str, due: Option<&str>) -> Option<String> {
+    let b = now.as_bytes();
+    let utc = now.get(19..).is_some_and(|z| z == "Z" || z == "+00:00" || z.starts_with('.') && z.ends_with('Z'));
+    if b.len() < 20 || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !utc {
+        return None;
+    }
+    let (mut y, mut m, mut d) = ymd(&now[..10])?;
+    for _ in 0..7 {
+        (y, m, d) = add_days(y, m, d, 1);
+    }
+    let floor = format!("{y:04}-{m:02}-{d:02}T{}", &now[11..19]);
+    let due_end = due.filter(|d| ymd(d).is_some()).map(|d| format!("{d}T19:59:59"));
+    Some(due_end.map_or(floor.clone(), |e| e.max(floor)))
+}
+
+/// A `YYYY-MM-DD` date.
+fn ymd(s: &str) -> Option<(i64, i64, i64)> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| Some(&s[r]).filter(|t| t.bytes().all(|c| c.is_ascii_digit()))?.parse().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    ((1..=12).contains(&m) && d >= 1 && d <= days_in(y, m)).then_some((y, m, d))
+}
+
+/// noon's order id (a bigint), as `payment_status` reports it.
+fn order_id(s: &str) -> Option<u64> {
+    Some(s).filter(|s| (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
+}
+
+/// Fiscenvo's refund id: a UUID, sent as the refund's `transactionReference`.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+fn failed(message: impl Into<String>) -> RefundAnswer {
+    RefundAnswer { status: RefundStatus::Failed, refund_reference: None, message: Some(message.into()) }
+}
+
+/// A transaction's noon identifier (`identifier`, else `id`).
+fn txn_ref(t: &Value) -> Option<&str> {
+    let id = t["identifier"].as_str().filter(|i| !i.is_empty()).or(t["id"].as_str())?;
+    Some(id).filter(|i| (1..=64).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// A `REFUND` transaction as Fiscenvo's answer.
+fn refund_answer(t: &Value) -> Option<RefundAnswer> {
+    let id = txn_ref(t)?.to_string();
+    let (status, message) = match t["status"].as_str() {
+        Some("SUCCESS") => (RefundStatus::Refunded, None),
+        Some("FAILURE" | "REJECTED" | "REVERSED") => {
+            (RefundStatus::Failed, Some("noon payments declined the refund".into()))
+        }
+        _ => (RefundStatus::Pending, None), // PENDING, MARKED_FOR_REVIEW
+    };
+    Some(RefundAnswer { status, refund_reference: Some(id), message })
+}
+
+/// The order's `REFUND` transaction that `matches`, from `GET /payment/v1/order/{id}`.
+fn refund_in(v: &Value, matches: impl Fn(&Value) -> bool) -> Option<RefundAnswer> {
+    let txs = v["result"]["transactions"].as_array().map(Vec::as_slice).unwrap_or_default();
+    txs.iter().filter(|t| t["type"] == "REFUND").find(|t| matches(t)).and_then(refund_answer)
+}
+
+/// The `identifier` of the captured transaction (a `SALE` or `CAPTURE`) with `cents` left to refund in
+/// `currency`; noon refunds against a capture.
+fn refund_target(v: &Value, currency: &str, cents: u64) -> Result<String, String> {
+    if v["result"]["order"]["currency"] != currency {
+        return Err(format!("The noon payments order is not in {currency}"));
+    }
+    let txs = v["result"]["transactions"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut captured = txs.iter().filter(|t| {
+        matches!(t["type"].as_str(), Some("SALE" | "CAPTURE"))
+            && matches!(t["status"].as_str(), Some("SUCCESS" | "PARTIALLY_REFUNDED"))
+    });
+    let left = |t: &Value| {
+        number_minor(&t["amount"]).unwrap_or(0).saturating_sub(number_minor(&t["amountRefunded"]).unwrap_or(0))
+    };
+    let target = captured.clone().find(|t| left(t) >= cents).or(captured.next_back());
+    target
+        .and_then(txn_ref)
+        .map(str::to_string)
+        .ok_or_else(|| "noon payments shows no captured payment to refund on this order".into())
+}
+
+/// The REFUND request: the amount as a decimal in the order's currency, against `target`, tagged with our id.
+fn refund_body(order: u64, cents: u64, currency: &str, target: &str, refund_id: &str, reason: Option<&str>) -> Value {
+    let mut transaction = json!({ "amount": cents as f64 / 100.0, "currency": currency,
+                                  "targetTransactionIdentifier": target, "transactionReference": refund_id });
+    if let Some(r) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        transaction["description"] = json!(r.chars().take(200).collect::<String>());
+    }
+    json!({ "apiOperation": "REFUND", "order": { "id": order }, "transaction": transaction })
+}
+
+/// The answer to a REFUND: its transaction; `Ok(None)` when noon already has a successful refund with our
+/// reference (result code 19069: look it up); a refusal is `failed`, unless noon asks to retry or failed
+/// itself (`Err`: unknown, asked again).
+fn created_refund(v: &Value) -> Result<Option<RefundAnswer>, String> {
+    match v["resultCode"].as_i64() {
+        Some(0) => refund_answer(&v["result"]["transaction"])
+            .map(Some)
+            .ok_or_else(|| "noon payments returned no refund".into()),
+        Some(19069) => Ok(None),
+        _ => {
+            let why = refused(v).unwrap_or_default();
+            let class = v["classDescription"].as_str().unwrap_or_default();
+            if matches!(v["actionHint"].as_str(), Some("Retry" | "System")) || class.contains("System") {
+                Err(why)
+            } else {
+                Ok(Some(failed(why)))
+            }
+        }
+    }
 }
 
 /// noon's refusal for people: its result code and message, never the whole body.
@@ -273,6 +404,47 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     Ok(Json(answer))
 }
 
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundAnswer>> {
+    let Some(cents) = minor_units(&input.amount) else {
+        return Ok(Json(failed("The refund amount is not a valid amount")));
+    };
+    let Some(order) = order_id(&input.reference).filter(|_| is_uuid(&input.refund_id)) else {
+        return Ok(Json(failed("Not a noon payments order or refund")));
+    };
+    let api = Api::load()?;
+    let path = format!("/payment/v1/order/{order}");
+    // Any refusal of this read leaves it unknown whether an earlier ask refunded: asked again.
+    let read = || -> Result<Value, Error> {
+        let v = api.call("GET", &path, None)?;
+        match refused(&v) {
+            Some(why) => Err(Error::msg(why)),
+            None => Ok(v),
+        }
+    };
+    let v = read()?;
+    // Asked again: noon already gave the refund's identifier, or holds a refund with our reference.
+    if let Some(id) = input.refund_reference.as_deref() {
+        let found = refund_in(&v, |t| txn_ref(t) == Some(id));
+        return Ok(Json(found.ok_or_else(|| Error::msg("noon payments does not list this refund"))?));
+    }
+    if let Some(found) = refund_in(&v, |t| t["transactionReference"] == input.refund_id.as_str()) {
+        return Ok(Json(found));
+    }
+    let target = match refund_target(&v, &input.currency, cents) {
+        Ok(t) => t,
+        Err(why) => return Ok(Json(failed(why))),
+    };
+    let body = refund_body(order, cents, &input.currency, &target, &input.refund_id, input.reason.as_deref());
+    match created_refund(&api.call("POST", "/payment/v1/order", Some(&body.to_string()))?).map_err(Error::msg)? {
+        Some(answer) => Ok(Json(answer)),
+        None => {
+            let found = refund_in(&read()?, |t| t["transactionReference"] == input.refund_id.as_str());
+            Ok(Json(found.ok_or_else(|| Error::msg("noon payments has this refund but does not list it yet"))?))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +605,139 @@ mod tests {
         for bad in ["", "2025-08-10", "2025-02-30T00:00:00Z", "2025-08-10T08:11:10 UTC"] {
             assert_eq!(uae_date(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_link_lasts_until_the_due_date_and_at_least_7_days() {
+        let now = "2026-12-11T20:54:33.120Z";
+        assert_eq!(
+            link_expiry(now, Some("2027-03-31")).as_deref(),
+            Some("2027-03-31T19:59:59"),
+            "end of the day in Dubai"
+        );
+        assert_eq!(link_expiry(now, Some("2026-12-15")).as_deref(), Some("2026-12-18T20:54:33"), "7 days at least");
+        assert_eq!(link_expiry(now, None).as_deref(), Some("2026-12-18T20:54:33"));
+        assert_eq!(link_expiry("2026-12-28T00:00:00Z", Some("bad")).as_deref(), Some("2027-01-04T00:00:00"));
+        assert_eq!(link_expiry("2028-02-25T10:00:00+00:00", None).as_deref(), Some("2028-03-03T10:00:00"));
+        for bad in ["2026-12-11T20:54:33+04:00", "2026-12-11", "", "2026-02-30T00:00:00Z"] {
+            assert_eq!(link_expiry(bad, Some("2027-01-01")), None, "{bad}");
+        }
+        let input =
+            json!({ "amount": "10", "currency": "AED", "due_date": "2027-03-31", "today": "2026-12-12", "now": now });
+        assert_eq!(
+            initiate_body(&input, "R-1", "pay").unwrap()["configuration"]["initiationValidity"],
+            "2027-03-31T19:59:59"
+        );
+    }
+
+    /// The REFUND request and responses of noon's "Refund" docs (without splits).
+    const REFUNDED: &str = r#"{
+        "resultCode": 0, "message": "Processed successfully", "resultClass": 0, "classDescription": "", "actionHint": "",
+        "requestReference": "e71c884d-ccc9-4fa3-ba60-8d0f1b8195b2",
+        "result": { "transaction": {
+            "type": "REFUND", "creationTime": "2020-03-09T09:10:59.9148946Z", "status": "SUCCESS",
+            "id": "5837450607836664504007", "identifier": "92859884853710102", "amount": 45.96, "currency": "AED",
+            "transactionReference": "ref-001", "targetTransactionId": "5837449819556625004007",
+            "targetTransactionIdentifier": "95915884685310002", "description": "Test Refund" } }
+    }"#;
+
+    const REFUSED: &str = r#"{
+        "resultCode": 19019, "message": "This operation is invalid as order 123456789012 has REFUNDED state.",
+        "resultClass": 60, "classDescription": "Failed BusinessViolation", "actionHint": "Caller",
+        "requestReference": "fcdce59b-bca0-4128-afe1-d3a2a20f9472", "result": null
+    }"#;
+
+    const RID: &str = "0193b6e2-6c1f-7a3e-9d4b-2f1e8c7a5b10";
+
+    fn with_identifiers() -> Value {
+        let mut v: Value = serde_json::from_str(ORDER).unwrap();
+        v["result"]["transactions"][0]["identifier"] = json!("91757884853710001");
+        v["result"]["transactions"][1]["identifier"] = json!("95915884685310002");
+        v
+    }
+
+    fn parts(a: &RefundAnswer) -> (RefundStatus, Option<&str>) {
+        (a.status, a.refund_reference.as_deref())
+    }
+
+    #[test]
+    fn the_refund_goes_against_the_capture_with_our_reference() {
+        let v = with_identifiers();
+        assert_eq!(refund_target(&v, "AED", 4596), Ok("95915884685310002".into()));
+        assert!(refund_target(&v, "USD", 4596).is_err(), "another currency");
+        assert_eq!(
+            refund_body(123456789012, 4596, "AED", "95915884685310002", RID, Some(" Returned ")),
+            json!({ "apiOperation": "REFUND", "order": { "id": 123456789012u64 },
+                    "transaction": { "amount": 45.96, "currency": "AED", "targetTransactionIdentifier": "95915884685310002",
+                                     "transactionReference": RID, "description": "Returned" } })
+        );
+        assert!(refund_body(1, 7, "AED", "x", RID, None)["transaction"].get("description").is_none());
+        assert_eq!(refund_body(1, 7, "AED", "x", RID, None)["transaction"]["amount"].to_string(), "0.07");
+        // Two partial captures: the one with enough left.
+        let mut two = v.clone();
+        two["result"]["transactions"][1]["amountRefunded"] = json!(40.0);
+        let mut second = two["result"]["transactions"][1].clone();
+        second["identifier"] = json!("95915884685310003");
+        second["amountRefunded"] = json!(0.0);
+        second["amount"] = json!(10.0);
+        two["result"]["transactions"].as_array_mut().unwrap().push(second);
+        assert_eq!(refund_target(&two, "AED", 1000), Ok("95915884685310003".into()));
+        assert_eq!(refund_target(&two, "AED", 700), Ok("95915884685310002".into()), "7.50 left on the first");
+        let mut none = v;
+        none["result"]["transactions"][1]["status"] = json!("REFUNDED");
+        none["result"]["transactions"][1]["type"] = json!("CAPTURE");
+        assert!(refund_target(&none, "AED", 100).is_err(), "nothing captured is left");
+        assert_eq!(order_id("123456789012"), Some(123456789012));
+        assert_eq!((order_id("NPORDTEST0001"), order_id(""), order_id(&"1".repeat(21))), (None, None, None));
+        assert!(is_uuid(RID) && !is_uuid("ref-001"));
+    }
+
+    #[test]
+    fn refund_answers() {
+        let ok: Value = serde_json::from_str(REFUNDED).unwrap();
+        let a = created_refund(&ok).unwrap().unwrap();
+        assert_eq!(parts(&a), (RefundStatus::Refunded, Some("92859884853710102")));
+        let mut pending = ok.clone();
+        pending["result"]["transaction"]["status"] = json!("PENDING");
+        assert_eq!(
+            parts(&created_refund(&pending).unwrap().unwrap()),
+            (RefundStatus::Pending, Some("92859884853710102"))
+        );
+        let mut declined = ok.clone();
+        declined["result"]["transaction"]["status"] = json!("FAILURE");
+        assert_eq!(created_refund(&declined).unwrap().unwrap().status, RefundStatus::Failed);
+
+        let no: Value = serde_json::from_str(REFUSED).unwrap();
+        let f = created_refund(&no).unwrap().unwrap();
+        assert_eq!(f.status, RefundStatus::Failed);
+        assert_eq!(
+            f.message.as_deref(),
+            Some(
+                "noon payments refused the request (19019): This operation is invalid as order 123456789012 has REFUNDED state."
+            )
+        );
+        let duplicate =
+            json!({ "resultCode": 19069, "message": "Duplicate transaction reference", "actionHint": "Caller" });
+        assert!(created_refund(&duplicate).unwrap().is_none(), "already refunded under our reference: look it up");
+        for unknown in [
+            json!({ "resultCode": 5000, "message": "x", "classDescription": "Failed SystemError", "actionHint": "System" }),
+            json!({ "resultCode": 7000, "message": "x", "classDescription": "Failed ExternalSystemError", "actionHint": "Retry" }),
+        ] {
+            assert!(created_refund(&unknown).is_err(), "{unknown}: asked again");
+        }
+    }
+
+    #[test]
+    fn an_earlier_refund_is_found_on_the_order() {
+        let mut v = with_identifiers();
+        let refund: Value = serde_json::from_str(REFUNDED).unwrap();
+        let mut ours = refund["result"]["transaction"].clone();
+        ours["transactionReference"] = json!(RID);
+        v["result"]["transactions"].as_array_mut().unwrap().push(ours);
+        let by_ref = refund_in(&v, |t| t["transactionReference"] == RID).unwrap();
+        assert_eq!(parts(&by_ref), (RefundStatus::Refunded, Some("92859884853710102")));
+        assert!(refund_in(&v, |t| t["transactionReference"] == "0193b6e2-0000-7a3e-9d4b-2f1e8c7a5b10").is_none());
+        assert!(refund_in(&v, |t| txn_ref(t) == Some("92859884853710102")).is_some());
+        assert!(refund_in(&v, |t| txn_ref(t) == Some("95915884685310002")).is_none(), "the capture is no refund");
     }
 }

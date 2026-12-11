@@ -1,14 +1,18 @@
 //! MyFatoorah payment links for invoices (docs/plugins/myfatoorah.md).
 //!
 //! `payment_create` creates a MyFatoorah invoice (`POST /v3/payments`, `NotificationOption: LINK`: MyFatoorah
-//! sends nothing and only returns the link) for the amount due; the link stays payable until the expiry set
-//! in the MyFatoorah account profile. `payment_status` reads the invoice back (`GET /v3/invoices/{id}`).
+//! sends nothing and only returns the link) for the amount due; the link stays payable until the invoice's
+//! due date (at least 30 days), or the expiry of the MyFatoorah profile when it has none. `payment_status`
+//! reads the invoice back (`GET /v3/invoices/{id}`). `payment_refund` asks for a refund of its payment
+//! (`POST /v3/refunds`, tagged with Fiscenvo's refund id) and follows it (`GET /v3/refunds/{id}`).
 //! Polling is the source of truth, so there is no webhook.
 //!
 //! The pure functions (request building, response parsing, status mapping) are split from the host
 //! calls so `cargo test` checks them without the host.
 
-use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+use fiscenvo_plugin_sdk::{
+    self as fiscenvo, FnResult, Json, PaymentRefund, RefundAnswer, RefundStatus, extism_pdk, plugin_fn,
+};
 use serde_json::{Value, json};
 
 type Error = extism_pdk::Error;
@@ -72,7 +76,47 @@ fn payment_body(input: &Value) -> Result<Value, String> {
     if let Some(e) = input["buyer"]["email"].as_str().filter(|e| e.contains('@')) {
         customer["Email"] = json!(e);
     }
-    Ok(json!({ "Order": order, "Customer": customer, "NotificationOption": "LINK", "OperationType": "PAY" }))
+    let mut body =
+        json!({ "Order": order, "Customer": customer, "NotificationOption": "LINK", "OperationType": "PAY" });
+    // Without a due date the expiry of the MyFatoorah profile applies.
+    if let Some(at) = input["due_date"].as_str().and_then(|due| link_expiry(input["now"].as_str()?, due)) {
+        body["PaymentExpiry"] = json!(at);
+    }
+    Ok(body)
+}
+
+/// `PaymentExpiry` (UTC) for an invoice due on `due`: the end of that day in the UAE (19:59:59 UTC), and
+/// never sooner than 30 days after `now` (RFC 3339 UTC), so an overdue invoice still gets a usable link.
+fn link_expiry(now: &str, due: &str) -> Option<String> {
+    let b = now.as_bytes();
+    let utc = now.get(19..).is_some_and(|z| z == "Z" || z == "+00:00" || z.starts_with('.') && z.ends_with('Z'));
+    if b.len() < 20 || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !utc {
+        return None;
+    }
+    let (mut y, mut m, mut d) = ymd(&now[..10])?;
+    for _ in 0..30 {
+        (y, m, d) = if d < days_in(y, m) {
+            (y, m, d + 1)
+        } else if m < 12 {
+            (y, m + 1, 1)
+        } else {
+            (y + 1, 1, 1)
+        };
+    }
+    let floor = format!("{y:04}-{m:02}-{d:02}T{}Z", &now[11..19]);
+    let due_end = ymd(due).map(|_| format!("{due}T19:59:59Z"))?;
+    Some(floor.max(due_end))
+}
+
+/// A `YYYY-MM-DD` date.
+fn ymd(s: &str) -> Option<(u32, u32, u32)> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| Some(&s[r]).filter(|t| t.bytes().all(|c| c.is_ascii_digit()))?.parse().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    ((1..=12).contains(&m) && d >= 1 && d <= days_in(y, m)).then_some((y, m, d))
 }
 
 /// `IsSuccess` is a boolean in MyFatoorah's examples and a string in its schema.
@@ -186,6 +230,98 @@ fn call(method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), 
     Ok((r.status, v))
 }
 
+/// Fiscenvo's refund id: a UUID, sent to MyFatoorah as the refund's `ExternalIdentifier`.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+fn failed(message: impl Into<String>) -> RefundAnswer {
+    RefundAnswer { status: RefundStatus::Failed, refund_reference: None, message: Some(message.into()) }
+}
+
+/// A MyFatoorah refund (`RefundId`/`Id` and its status: "Pending", "Refunded", "Canceled", in any case) as
+/// Fiscenvo's answer. A status it does not know yet stays pending.
+fn refund_answer(id: &Value, status: Option<&str>) -> Option<RefundAnswer> {
+    let id = invoice_id(id)?;
+    let (status, message) = match status.map(str::to_ascii_lowercase).as_deref() {
+        Some("refunded") => (RefundStatus::Refunded, None),
+        Some("canceled" | "cancelled" | "rejected") => {
+            (RefundStatus::Failed, Some("MyFatoorah cancelled the refund".to_string()))
+        }
+        _ => (RefundStatus::Pending, None),
+    };
+    Some(RefundAnswer { status, refund_reference: Some(id), message })
+}
+
+/// The `PaymentId` of the successful payment of an invoice (`GET /v3/invoices/{id}`), whose base currency
+/// must be the refund's: MyFatoorah refunds in the account's base currency.
+fn paid_payment(status: u16, v: &Value, currency: &str) -> Result<String, String> {
+    if !succeeded(v) {
+        return Err(api_error(status, v));
+    }
+    let data = &v["Data"];
+    if data["Amount"]["BaseCurrency"] != currency {
+        return Err(format!("The MyFatoorah account refunds in another currency than {currency}"));
+    }
+    let transactions = data["Transactions"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let id = transactions.iter().find(|t| t["Status"] == "SUCCESS").and_then(|t| t["PaymentId"].as_str());
+    let id = id.filter(|p| (1..=40).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()));
+    id.map(str::to_string).ok_or_else(|| "MyFatoorah shows no successful payment to refund on this invoice".into())
+}
+
+/// The refund request: the amount as a decimal number in the base currency, tagged with our refund id.
+fn refund_body(payment_id: &str, minor: u64, refund_id: &str, reason: Option<&str>) -> Value {
+    let mut body = json!({ "PaymentId": payment_id, "Amount": minor as f64 / 100.0, "ExternalIdentifier": refund_id });
+    if let Some(r) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        body["Comment"] = json!(r.chars().take(200).collect::<String>());
+    }
+    body
+}
+
+/// The answer to `POST /v3/refunds`: the refund (initially pending); a refusal (`IsSuccess: false` with a
+/// 4xx, nothing was created) is `failed`; anything else leaves it unknown (`Err`: asked again).
+fn created_refund(status: u16, v: &Value) -> Result<RefundAnswer, String> {
+    if (200..300).contains(&status) && succeeded(v) {
+        let refund = &v["Data"]["Refund"];
+        return refund_answer(&refund["Id"], refund["Status"].as_str())
+            .ok_or_else(|| "MyFatoorah returned no refund id".into());
+    }
+    if status < 500 && !succeeded(v) {
+        return Ok(failed(api_error(status, v)));
+    }
+    Err(api_error(status, v))
+}
+
+/// Our refund among an invoice's refunds (`POST /v2/GetRefundStatus` by `InvoiceId`), by its
+/// `ExternalIdentifier`. `None`: MyFatoorah has no refund carrying our id.
+fn listed_refund(status: u16, v: &Value, refund_id: &str) -> Result<Option<RefundAnswer>, String> {
+    if !succeeded(v) {
+        // shortcut: a 400 is read as "no refunds on this invoice" (the answer for an invoice without refunds
+        // is not documented); check with MyFatoorah's answer once an account shows it.
+        return if status == 400 { Ok(None) } else { Err(api_error(status, v)) };
+    }
+    let refunds = v["Data"]["RefundStatusResult"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let ours = refunds.iter().find(|r| r["ExternalIdentifier"] == refund_id);
+    match ours {
+        Some(r) => refund_answer(&r["RefundId"], r["RefundStatus"].as_str())
+            .map(Some)
+            .ok_or_else(|| "MyFatoorah listed a refund without an id".into()),
+        None => Ok(None),
+    }
+}
+
+/// The answer to `GET /v3/refunds/{id}`.
+fn refund_details(status: u16, v: &Value) -> Result<RefundAnswer, String> {
+    let refund = &v["Data"]["Refund"];
+    if !succeeded(v) {
+        return Err(api_error(status, v));
+    }
+    refund_answer(&refund["Id"], refund["Status"].as_str()).ok_or_else(|| "MyFatoorah returned no refund id".into())
+}
+
 #[plugin_fn]
 pub fn payment_create(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     let body = payment_body(&input).map_err(Error::msg)?;
@@ -204,6 +340,47 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         fiscenvo::log("warn", &format!("MyFatoorah invoice {reference} is paid but its amount or date is unreadable"));
     }
     Ok(Json(answer))
+}
+
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundAnswer>> {
+    let Some(minor) = minor_units(&input.amount).filter(|m| *m < 1_000_000_000_000_000) else {
+        return Ok(Json(failed("The refund amount is not a valid amount")));
+    };
+    if !is_invoice_id(&input.reference) || !is_uuid(&input.refund_id) {
+        return Ok(Json(failed("Not a MyFatoorah payment or refund")));
+    }
+    // Asked again about a refund MyFatoorah already gave an id for: read it, never create another.
+    if let Some(id) = input.refund_reference.as_deref() {
+        if !is_invoice_id(id) {
+            return Err(Error::msg("Not a MyFatoorah refund id").into());
+        }
+        let (status, v) = call("GET", &format!("/v3/refunds/{id}"), None)?;
+        return Ok(Json(refund_details(status, &v).map_err(Error::msg)?));
+    }
+    // A refund asked for earlier may have reached MyFatoorah with its answer lost: find it by our id first.
+    // shortcut: markers are never pruned (about 60 bytes each in the 256 KiB storage), prune by age when a
+    // company refunds thousands of payments.
+    let marker = format!("refund_{}", input.refund_id);
+    if !fiscenvo::storage_get(&marker)?.is_null() {
+        let ask = json!({ "KeyType": "InvoiceId", "Key": input.reference });
+        let (status, v) = call("POST", "/v2/GetRefundStatus", Some(&ask))?;
+        if let Some(found) = listed_refund(status, &v, &input.refund_id).map_err(Error::msg)? {
+            return Ok(Json(found));
+        }
+    }
+    let (status, v) = call("GET", &format!("/v3/invoices/{}", input.reference), None)?;
+    if status >= 500 {
+        return Err(Error::msg(api_error(status, &v)).into());
+    }
+    let payment = match paid_payment(status, &v, &input.currency) {
+        Ok(p) => p,
+        Err(why) => return Ok(Json(failed(why))),
+    };
+    fiscenvo::storage_set(&marker, json!(true))?;
+    let body = refund_body(&payment, minor, &input.refund_id, input.reason.as_deref());
+    let (status, v) = call("POST", "/v3/refunds", Some(&body))?;
+    Ok(Json(created_refund(status, &v).map_err(Error::msg)?))
 }
 
 #[cfg(test)]
@@ -366,5 +543,151 @@ mod tests {
         for bad in ["2026-10-29", "2026-10-29T19:57:14+04:00", "2026-13-01T00:00:00Z", "2026-02-30T00:00:00Z", "x"] {
             assert_eq!(uae_date(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_link_lasts_until_the_due_date_and_at_least_30_days() {
+        let now = "2026-12-11T20:54:33.120Z";
+        assert_eq!(link_expiry(now, "2027-03-31").as_deref(), Some("2027-03-31T19:59:59Z"), "end of the day in Dubai");
+        assert_eq!(link_expiry(now, "2026-12-20").as_deref(), Some("2027-01-10T20:54:33Z"), "30 days at least");
+        assert_eq!(link_expiry(now, "2026-11-01").as_deref(), Some("2027-01-10T20:54:33Z"), "overdue");
+        assert_eq!(link_expiry("2028-02-10T08:00:00Z", "2028-01-01").as_deref(), Some("2028-03-11T08:00:00Z"));
+        assert_eq!(link_expiry("2027-02-10T08:00:00+00:00", "2027-01-01").as_deref(), Some("2027-03-12T08:00:00Z"));
+        for (now, due) in [
+            ("2026-12-11T20:54:33+04:00", "2027-01-01"),
+            ("2026-12-11", "2027-01-01"),
+            (now, "2027-02-30"),
+            (now, "31/01/2027"),
+        ] {
+            assert_eq!(link_expiry(now, due), None, "{now} {due}");
+        }
+        let input =
+            json!({ "amount": "20", "currency": "AED", "due_date": "2027-03-31", "now": now, "today": "2026-12-12" });
+        assert_eq!(payment_body(&input).unwrap()["PaymentExpiry"], "2027-03-31T19:59:59Z");
+        let no_due = json!({ "amount": "20", "currency": "AED", "due_date": null, "now": now });
+        assert!(payment_body(&no_due).unwrap().get("PaymentExpiry").is_none(), "the profile's expiry");
+    }
+
+    /// "Create Refund" response of MyFatoorah's v3 docs ("Refund for Vendor Only").
+    const REFUND_CREATED: &str = r#"{
+        "IsSuccess": true, "Message": "Refund Created Successfully", "ValidationErrors": null,
+        "Data": {
+            "Refund": { "Id": "309962", "Reference": "2026002049", "Status": "Pending", "InvoiceId": "7099410",
+                        "ExternalIdentifier": "test-external", "CreationDate": "2026-08-24T00:32:26.9845805+03:00",
+                        "RefundDate": "", "RRN": "", "Comment": "", "VendorComment": "Comment" },
+            "Amount": { "BaseCurrency": "KWD", "ValueInBaseCurrency": 1, "Distribution": { "Vendor": 1, "Suppliers": [] } },
+            "ReferencedInvoice": { "Id": "7099311", "Reference": "2026007750", "ExternalIdentifier": "",
+                                   "PaymentMethod": "VISA/MASTER", "BaseCurrency": "KWD", "ValueInBaseCurrency": "200.000",
+                                   "RemainingValueInBaseCurrency": "141.000" }
+        }
+    }"#;
+
+    /// "Get Refund Details" response of MyFatoorah's v3 docs (trimmed).
+    const REFUND_DONE: &str = r#"{
+        "IsSuccess": true, "Message": "Refund Retrieved Successfully", "ValidationErrors": null,
+        "Data": { "Refund": { "Id": "309963", "Reference": "2026002050", "Status": "Refunded", "InvoiceId": "7099437",
+                              "ExternalIdentifier": "test-external", "CreationDate": "2026-08-24T01:12:12.1570000",
+                              "RefundDate": "2026-08-24T01:12:13.9730000", "RRN": "623522005104" } }
+    }"#;
+
+    /// "GetRefundStatus" response of MyFatoorah's v2 docs (by `InvoiceId`).
+    const REFUNDS: &str = r#"{
+        "IsSuccess": true, "Message": "", "ValidationErrors": null,
+        "Data": { "RefundStatusResult": [
+            { "RefundId": 275988, "RefundStatus": "Refunded", "InvoiceId": 6867014, "Amount": 1.000,
+              "RefundReference": "2026002024", "ExternalIdentifier": "MF-222", "RefundAmount": 1.000,
+              "RRN": "617614024566", "BaseCurrency": "KWD" },
+            { "RefundId": 275990, "RefundStatus": "Pending", "InvoiceId": 6867014, "Amount": 1.000,
+              "RefundReference": "2026002025", "ExternalIdentifier": "MF-33", "RefundAmount": 1.000,
+              "RRN": null, "BaseCurrency": "KWD" }
+        ] }
+    }"#;
+
+    const RID: &str = "0193b6e2-6c1f-7a3e-9d4b-2f1e8c7a5b10";
+
+    fn answer(status: RefundStatus, reference: Option<&str>) -> (RefundStatus, Option<String>) {
+        (status, reference.map(str::to_string))
+    }
+
+    fn parts(a: &RefundAnswer) -> (RefundStatus, Option<String>) {
+        (a.status, a.refund_reference.clone())
+    }
+
+    #[test]
+    fn the_refund_request_is_tagged_with_our_id() {
+        assert_eq!(
+            refund_body("07077099311375613873", 105050, RID, Some("  Returned goods ")),
+            json!({ "PaymentId": "07077099311375613873", "Amount": 1050.5, "ExternalIdentifier": RID,
+                    "Comment": "Returned goods" })
+        );
+        let bare = refund_body("07077099311375613873", 100, RID, Some(" "));
+        assert_eq!(bare, json!({ "PaymentId": "07077099311375613873", "Amount": 1.0, "ExternalIdentifier": RID }));
+        assert_eq!(refund_body("1", 1, RID, Some(&"x".repeat(300)))["Comment"].as_str().unwrap().len(), 200);
+        assert!(is_uuid(RID) && !is_uuid("MF-33") && !is_uuid(&RID.replace('-', "x")) && !is_uuid(&RID[1..]));
+    }
+
+    #[test]
+    fn the_payment_to_refund_is_the_successful_one_in_the_base_currency() {
+        let v: Value = serde_json::from_str(PAID).unwrap();
+        assert_eq!(paid_payment(200, &v, "KWD"), Ok("07077323779392272574".into()));
+        assert!(paid_payment(200, &v, "AED").unwrap_err().contains("another currency"));
+        let mut failed_only = v.clone();
+        failed_only["Data"]["Transactions"][0]["Status"] = json!("FAILED");
+        assert!(paid_payment(200, &failed_only, "KWD").is_err());
+        let untried = json!({ "IsSuccess": false, "Message": "No invoices match this InvoiceId" });
+        assert_eq!(
+            paid_payment(400, &untried, "KWD"),
+            Err("MyFatoorah answered 400: No invoices match this InvoiceId".into())
+        );
+    }
+
+    #[test]
+    fn refund_answers() {
+        let created: Value = serde_json::from_str(REFUND_CREATED).unwrap();
+        assert_eq!(parts(&created_refund(201, &created).unwrap()), answer(RefundStatus::Pending, Some("309962")));
+        let refused = json!({ "IsSuccess": false, "Message": "",
+                              "ValidationErrors": [{ "Name": "Amount", "Error": "The refund amount exceeds the remaining amount" }] });
+        let no = created_refund(400, &refused).unwrap();
+        assert_eq!(parts(&no), answer(RefundStatus::Failed, None));
+        assert_eq!(
+            no.message.as_deref(),
+            Some("MyFatoorah answered 400: The refund amount exceeds the remaining amount")
+        );
+        assert!(created_refund(500, &json!({ "Message": "error" })).is_err(), "unknown: asked again");
+        let mut no_id = created.clone();
+        no_id["Data"]["Refund"]["Id"] = Value::Null;
+        assert!(created_refund(201, &no_id).is_err());
+
+        let done: Value = serde_json::from_str(REFUND_DONE).unwrap();
+        assert_eq!(parts(&refund_details(200, &done).unwrap()), answer(RefundStatus::Refunded, Some("309963")));
+        let mut cancelled = done.clone();
+        cancelled["Data"]["Refund"]["Status"] = json!("CANCELED");
+        let c = refund_details(200, &cancelled).unwrap();
+        assert_eq!((c.status, c.message.as_deref()), (RefundStatus::Failed, Some("MyFatoorah cancelled the refund")));
+        let missing = json!({ "IsSuccess": false, "Message": "",
+                              "ValidationErrors": [{ "Name": "refundId", "Error": "No refund exist matching this RefundId!" }] });
+        assert!(refund_details(400, &missing).is_err(), "a known refund never vanishes into failed");
+    }
+
+    #[test]
+    fn an_earlier_refund_is_found_by_our_id() {
+        let v: Value = serde_json::from_str(REFUNDS).unwrap();
+        assert_eq!(
+            listed_refund(200, &v, "MF-33").unwrap().as_ref().map(parts),
+            Some(answer(RefundStatus::Pending, Some("275990")))
+        );
+        assert_eq!(
+            listed_refund(200, &v, "MF-222").unwrap().as_ref().map(parts),
+            Some(answer(RefundStatus::Refunded, Some("275988")))
+        );
+        assert!(listed_refund(200, &v, RID).unwrap().is_none());
+        assert!(
+            listed_refund(200, &json!({ "IsSuccess": true, "Data": { "RefundStatusResult": [] } }), RID)
+                .unwrap()
+                .is_none()
+        );
+        assert!(listed_refund(400, &json!({ "IsSuccess": false, "Message": "No refunds" }), RID).unwrap().is_none());
+        let denied = json!({ "IsSuccess": false, "Message": "The token does not have the required permissions!" });
+        assert!(listed_refund(401, &denied, RID).is_err(), "never created again on a refused lookup");
     }
 }
