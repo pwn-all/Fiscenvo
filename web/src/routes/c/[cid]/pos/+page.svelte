@@ -10,10 +10,10 @@
 	import { money, num } from '#lib/format.ts';
 	import { computeTotals, sumAmounts } from '#lib/calc.ts';
 	import {
-		AED, byCode, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile, shelfPrice,
-		tenderState, tenders, toLine, valueIn, zNumber,
+		AED, byCode, cardDue, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
+		sameAmount, shelfPrice, tenderState, tenders, toLine, valueIn, zNumber,
 		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
-		type Terminal, type TerminalRef, type TerminalTx
+		type Tender, type Terminal, type TerminalTx
 	} from '#lib/pos.ts';
 	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued } from '#lib/offline.ts';
 	import { kickDrawer, loadPrinter, printReceipt as printDirect } from '#lib/printer.ts';
@@ -129,7 +129,15 @@
 	}
 	async function dropFirst() {
 		const first = (await till?.pending<SaleBody, Receipt>())?.[0];
-		if (!first || !till) return;
+		const sid = session?.id ?? localStorage.getItem(lastSession(cid));
+		if (!first || !till || !sid) return;
+		// The server gives the number up first, so the sales numbered after it can still be recorded; a number
+		// already used there, or a closed session, has nothing left to give up.
+		try {
+			await post(`${base}/sessions/${sid}/void`, { seq: first.seq, reason: t('pos.sync_dropped') });
+		} catch (e) {
+			if (!(e instanceof ApiError && ['number_taken', 'session_closed'].includes(e.error))) return void toastError(e);
+		}
 		await till.drop(first.seq, first.receipt.document.number ?? '', t('pos.sync_dropped'));
 		queued = (await till.pending()).length;
 		syncFailed = false;
@@ -265,35 +273,48 @@
 	let terminalChoice = $state('');
 	let terminalTx = $state<TerminalTx | null>(null);
 	let terminalBusy = $state(false);
-	let approved = $state<ReturnType<typeof tenders>[number] | null>(null);
+	// Card payments terminals approved for this sale, not yet recorded: money taken, kept until the sale is.
+	let approved = $state<Tender[]>([]);
+	// The terminal charge or refund in progress: its operation id is sent again on a retry, never a new one.
+	let attempt = $state<{ id: string; amount: string; about: string } | null>(null);
 	const chosen = $derived(terminals.find((x) => `${x.install}|${x.id}` === terminalChoice));
 
-	/** Runs one terminal transaction to its end: polls every 2 seconds; `stop` asks the terminal to cancel. */
-	async function onTerminal(start: () => Promise<TerminalTx>, term: Terminal): Promise<TerminalTx> {
+	/** The operation of a charge (`about` the terminal) or refund (`about` the sale) of `amount`: the one in progress when it is the same, else a new one. */
+	function operation(amount: string, about: string) {
+		if (!attempt || !sameAmount(attempt.amount, amount) || attempt.about !== about) attempt = { id: crypto.randomUUID(), amount, about };
+		return attempt.id;
+	}
+
+	/** Runs one terminal operation to its end: polls every 5 seconds (as Adyen suggests); Cancel asks the terminal to stop. */
+	async function onTerminal(start: () => Promise<TerminalTx>): Promise<TerminalTx> {
 		terminalBusy = true;
 		try {
 			let tx = (terminalTx = await start());
 			while (tx.status === 'pending') {
 				await new Promise((r) => setTimeout(r, 5000));
-				tx = terminalTx = await post<TerminalTx>(`${base}/terminal/status`, { install: term.install, terminal: term.id, transaction_id: tx.transaction_id });
+				tx = terminalTx = await post<TerminalTx>(`${base}/terminal/status`, { operation: tx.operation });
 			}
+			attempt = null; // over: a new charge is a new operation
 			return tx;
+		} catch (e) {
+			if (!isNetwork(e)) attempt = null; // refused: nothing was sent under it
+			throw e;
 		} finally {
 			terminalBusy = false;
 		}
 	}
 	async function cancelTerminal() {
-		if (!terminalTx || !chosen) return;
-		terminalTx = await post<TerminalTx>(`${base}/terminal/cancel`, { install: chosen.install, terminal: chosen.id, transaction_id: terminalTx.transaction_id }).catch(
-			(e) => (toastError(e), terminalTx)
-		);
+		if (!terminalTx) return;
+		terminalTx = await post<TerminalTx>(`${base}/terminal/cancel`, { operation: terminalTx.operation }).catch((e) => (toastError(e), terminalTx));
 	}
-	const terminalRef = (term: Terminal, tx: TerminalTx): TerminalRef => ({ install: term.install, terminal: term.id, transaction_id: tx.transaction_id });
 	let fxCode = $state('');
 	let fxAmount = $state('');
 	const fxRate = $derived(currencies.find((c) => c.code === fxCode)?.rate ?? '');
 	const foreign = $derived(cur === 'AED' && fxCode && fxRate ? { currency: fxCode, amount: fxAmount, rate: fxRate } : undefined);
 	const pay = $derived(tenderState(totals.tax_inclusive, card, cash, foreign));
+	// The till's id for the sale in the payment window, the same on every retry (`client_id`): a sale whose
+	// answer was lost, or that went to the offline queue, is never recorded twice.
+	let saleId = $state<string | null>(null);
 	let receipt = $state<Receipt | null>(null);
 	let receiptOpen = $state(false);
 	let receiptEl = $state<HTMLElement>();
@@ -307,30 +328,43 @@
 		payOpen = true;
 	}
 	// Without the network the till sells to walk-in customers for cash or a manually recorded card.
-	const queueable = $derived(!customer && !chosen);
+	const queueable = $derived(!customer && !chosen && !approved.length);
 
 	async function complete() {
 		busy = true;
 		payError = '';
 		terminalTx = null;
+		saleId ??= crypto.randomUUID();
+		if (till) queued = (await till.pending()).length; // another tab may have queued meanwhile
 		let given = tenders(card, cash, foreign);
-		// A card on a terminal: paid there first; the sale is recorded only once the terminal approves.
+		// A card on a terminal: paid there first; the sale is recorded only once the terminal approves. What a
+		// terminal already approved for this sale stays its card payment; only the rest is charged.
 		const term = chosen;
-		if (term && given.some((g) => g.method === 'card')) {
+		if (approved.length || (term && given.some((g) => g.method === 'card'))) {
 			try {
 				// The sale needs the network once the card is paid: waiting offline sales go first.
 				if (queued) await sync();
 				if (queued) throw new ApiError(0, 'network', t('pos.needs_network'));
-				// A card already approved for this sale (its recording failed) is never charged again.
-				if (!approved || approved.amount !== card.trim()) {
-					const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/sale`, { install: term.install, terminal: term.id, amount: card.trim(), currency: cur }), term);
+				const due = cardDue(card, approved);
+				// Without a terminal chosen, the rest of the card amount is recorded by hand.
+				const byHand: Tender[] = Number(due) > 0 && !term ? [{ method: 'card', amount: due }] : [];
+				if (Number(due) > 0 && term) {
+					const op = operation(due, terminalChoice);
+					const tx = await onTerminal(() =>
+						post<TerminalTx>(`${base}/terminal/sale`, { operation: op, install: term.install, terminal: term.id, amount: due, currency: cur })
+					);
 					if (tx.status !== 'approved') {
 						busy = false;
 						return void (payError = tx.message || t(`pos.terminal.${tx.status}`));
 					}
-					approved = { method: 'card', amount: tx.amount || card.trim(), terminal: terminalRef(term, tx) };
+					approved.push({ method: 'card', amount: tx.amount || due, terminal: { operation: tx.operation } });
+					const left = cardDue(card, approved);
+					if (Number(left) > 0) {
+						busy = false;
+						return void (payError = t('pos.partial', { amount: money(sumAmounts(approved.map((a) => a.amount)), cur), left: money(left, cur) }));
+					}
 				}
-				given = given.map((g) => (g.method === 'card' ? approved! : g));
+				given = [...approved, ...byHand, ...given.filter((g) => g.method !== 'card')];
 			} catch (e) {
 				busy = false;
 				return void (payError = isNetwork(e) ? t('pos.needs_network') : describe(e));
@@ -341,7 +375,8 @@
 			lines: cart.map((c) => ({ item_id: c.item.id, quantity: c.quantity, discount_percent: compound(c.discount, orderDiscount) || undefined })),
 			payments: given,
 			currency: cur,
-			device
+			device,
+			client_id: saleId
 		};
 		try {
 			// Waiting offline sales go first: the register's numbers stay in order.
@@ -356,7 +391,10 @@
 			if (isNetwork(e) && queueable && !queued) {
 				offline = true;
 				await queueSale(body, given).catch((x) => (payError = describe(x)));
-			} else payError = describe(e);
+			} else {
+				payError = describe(e);
+				if (!isNetwork(e)) saleId = null; // refused: nothing was recorded under it
+			}
 		} finally {
 			busy = false;
 		}
@@ -365,7 +403,7 @@
 	/** An offline sale: the register's next number, the receipt now, the books when it is sent. */
 	async function queueSale(body: SaleBody, given: ReturnType<typeof tenders>) {
 		if (!till || !session) throw new ApiError(0, 'network', t('pos.needs_network'));
-		const seq = session.next_receipt + queued;
+		const seq = await till.allocate(session.next_receipt);
 		const soldAt = new Date().toISOString();
 		const lines = cart.map((c) => toLine(c, orderDiscount, saleCur));
 		body.lines = body.lines.map((l, i) => ({ ...l, unit_price: lines[i]!.unit_price }));
@@ -375,15 +413,22 @@
 		const r = offlineReceipt({ number: receiptNumber(session.series, seq), soldAt, seller: profile!, lines, sale: saleCur, given, rates: currencies });
 		await till.enqueue({ seq, body, receipt: r } satisfies Queued<SaleBody, Receipt>, r.document.number ?? '');
 		queued++;
-		for (const c of cart) {
-			const item = items.find((i) => i.id === c.item.id);
-			if (item?.on_hand != null) item.on_hand = String(Number(item.on_hand) - Number(c.quantity));
-		}
 		done(r, given);
 	}
 
 	function done(r: Receipt, given: ReturnType<typeof tenders>) {
-		approved = null;
+		// The server's number for an online sale: the next offline one follows it, even before a refresh.
+		const s = pos?.session;
+		const n = s && !r.offline && r.document.number?.startsWith(s.series) ? Number(r.document.number.slice(s.series.length)) : NaN;
+		if (s && n >= s.next_receipt) s.next_receipt = n + 1;
+		if (Number.isInteger(n)) till?.seen(n);
+		// What is on the shelf now, online or not (the catalogue is not fetched again after each sale).
+		for (const c of cart) {
+			const item = items.find((i) => i.id === c.item.id);
+			if (item?.on_hand != null) item.on_hand = String(Number(item.on_hand) - Number(c.quantity));
+		}
+		approved = [];
+		saleId = null;
 		payOpen = false;
 		cartOpen = false;
 		clearCart();
@@ -412,6 +457,7 @@
 	let refundMethod = $state<'cash' | 'card'>('cash');
 	let refundReason = $state('');
 	let refundError = $state('');
+	let refundId = $state<string | null>(null); // the till's id for this refund, the same on every retry
 	const recent = $derived((session?.documents ?? []).filter((d) => d.kind === 'invoice').slice(0, 8));
 	const refundLines = $derived(
 		sale ? back.map((qty, i) => ({ line: i, quantity: qty.trim() })).filter((l) => Number(l.quantity) > 0) : []
@@ -421,6 +467,7 @@
 	);
 
 	function startRefund() {
+		refundId = null;
 		refundNo = '';
 		sale = null;
 		refundReason = '';
@@ -444,18 +491,24 @@
 			// Back to the card on the terminal that took it, when its plugin refunds; otherwise by hand.
 			const paid = sale!.tenders.find((x) => x.terminal)?.terminal;
 			const term = paid && terminals.find((x) => x.install === paid.install && x.id === paid.terminal && x.refunds);
-			let back: TerminalRef | undefined;
+			let back: { operation: string } | undefined;
 			if (refundMethod === 'card' && term) {
-				const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { sale_id: sale!.document.id, amount: refundTotal }), term);
+				// Sent again after a failed recording, the same refund answers as approved: it is paid back once.
+				const op = operation(refundTotal, sale!.document.id);
+				const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, amount: refundTotal }));
 				if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
-				back = terminalRef(term, tx);
+				attempt = { id: tx.operation, amount: refundTotal, about: sale!.document.id }; // until it is recorded
+				back = { operation: tx.operation };
 			}
 			const r = await post<Receipt>(`${base}/sales/${sale!.document.id}/refund`, {
 				lines: refundLines,
 				method: refundMethod,
 				terminal: back,
-				reason: refundReason.trim() || undefined
+				reason: refundReason.trim() || undefined,
+				client_id: (refundId ??= crypto.randomUUID())
 			});
+			attempt = null;
+			refundId = null;
 			refundOpen = false;
 			show(r, true);
 			if (refundMethod === 'cash') kickDrawer(cid);
@@ -463,6 +516,7 @@
 			refresh();
 		} catch (e) {
 			refundError = describe(e);
+			if (!isNetwork(e)) refundId = null; // refused: nothing was recorded under it
 		} finally {
 			busy = false;
 		}
@@ -764,7 +818,7 @@
 				{#if terminalBusy}<button type="button" class="btn sm" onclick={cancelTerminal}>{t('common.cancel')}</button>{/if}
 			</div>
 		{/if}
-		{#if approved}<p class="hint">{t('pos.card_approved')}</p>{/if}
+		{#if approved.length}<p class="hint">{t('pos.card_approved', { amount: money(sumAmounts(approved.map((a) => a.amount)), cur) })}</p>{/if}
 		{#if cur === 'AED' && currencies.length}
 			<div class="grid c2">
 				<Field id="pay-fx" label={t('pos.foreign_cash')} bind:value={fxCode} options={currencies.map((c) => ({ value: c.code, label: `${c.code} · ${c.rate}` }))} />

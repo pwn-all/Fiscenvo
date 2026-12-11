@@ -211,10 +211,12 @@ pub struct Tender {
     pub terminal: Option<TerminalRef>,
 }
 
-/// The terminal transaction behind a card tender. The server asks the plugin itself whether it was approved.
+/// The terminal transaction behind a card tender. The till names only its `operation`; the rest is copied
+/// from what the plugin answered the server itself (`TerminalOp`).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct TerminalRef {
+    pub operation: Option<Uuid>,
     pub install: String,
     pub terminal: String,
     pub transaction_id: String,
@@ -352,12 +354,46 @@ pub struct SessionData {
     pub receipts: u32,
     /// Numbers of the series given up (a sale that failed after a later number was taken).
     pub voided: Vec<u32>,
-    /// Terminal transactions already paid for a sale, so one approval never pays twice.
-    pub terminal_txs: Vec<String>,
+    /// Card-terminal payments and refunds started at this register: one approval pays one document of it.
+    // shortcut: kept in the session blob for its life (about 0.5 KB each, rewritten with it); move them to a
+    // table of their own if a register takes thousands of card payments in one session.
+    pub terminal_ops: Vec<TerminalOp>,
     pub note: Option<String>,
     pub closed_by: Option<Uuid>,
     /// Frozen when the session closes, so its Z report never changes afterwards.
     pub report: Option<Report>,
+}
+
+/// A card-terminal payment or refund as the server started it and the plugin answered the server, so an
+/// approval is never taken from the till's word. Its id is the till's (sent again on a retry) and our
+/// reference at the provider, so a retry never charges or refunds twice.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct TerminalOp {
+    pub id: Uuid,
+    /// sale | refund
+    pub kind: String,
+    pub install: String,
+    pub terminal: String,
+    /// What was asked.
+    pub amount: Decimal,
+    pub currency: String,
+    /// A refund: the sale paid back.
+    pub sale_id: Option<Uuid>,
+    /// The plugin's latest answer; none until it answered.
+    pub tx: Option<TerminalTx>,
+    /// The receipt or credit note this approval paid.
+    pub used_by: Option<Uuid>,
+}
+
+impl TerminalOp {
+    fn status(&self) -> &str {
+        self.tx.as_ref().map_or("pending", |t| t.status.as_str())
+    }
+    /// Approved and not yet in a document: money taken (or paid back) that a document still has to record.
+    fn open(&self) -> bool {
+        self.used_by.is_none() && ["pending", "approved"].contains(&self.status())
+    }
 }
 
 /// A sale's or refund's till record (`pos_sales.data`).
@@ -378,6 +414,8 @@ pub struct SaleData {
     pub offline: bool,
     /// What an offline sale's prices or items differ in from the catalogue when it arrived.
     pub conflicts: Vec<String>,
+    /// A sale: its place in the register's series, taken with the draft (so an interrupted issue resumes).
+    pub seq: Option<u32>,
 }
 
 /// Takings by tender and currency: physical amounts (cash net of change).
@@ -752,6 +790,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/pos/sessions/{id}", get(read_session))
         .route("/api/companies/{cid}/pos/sessions/{id}/cash", post(cash))
         .route("/api/companies/{cid}/pos/sessions/{id}/close", post(close))
+        .route("/api/companies/{cid}/pos/sessions/{id}/void", post(void))
         .route("/api/companies/{cid}/pos/sessions/{id}/report", get(report_pdf))
         .route("/api/companies/{cid}/pos/items", get(till_items))
         .route("/api/companies/{cid}/pos/terminals", get(list_terminals))
@@ -1037,7 +1076,28 @@ async fn close(
     let mut tx = ctx.begin(&st.db).await?;
     let mut s = lock_session(&mut tx, &ctx, id).await?;
     // A sale still being issued is dropped (it fails) rather than landing after the count: once the session
-    // is locked no new one can start, and the documents read below include every one issued meanwhile.
+    // is locked no new one can start, and the documents read below include every one issued meanwhile. What
+    // it held goes back (`release`): a number it took is reused or listed as void, never silently skipped.
+    let drafts = sqlx::query(
+        "SELECT p.invoice_id, p.data FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
+         WHERE p.session_id = $1 AND p.company_id = $2 AND i.status = 'draft'",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut held = Vec::new();
+    for r in &drafts {
+        let draft: Uuid = r.get("invoice_id");
+        held.push((
+            draft,
+            open_doc::<SaleData>(&ctx.dek, "pos_sales", draft, r.get::<Vec<u8>, _>("data").as_slice())?.seq,
+        ));
+    }
+    held.sort_by_key(|(_, seq)| std::cmp::Reverse(*seq));
+    for (draft, seq) in held {
+        release(&mut s.data, draft, seq);
+    }
     sqlx::query(
         "DELETE FROM invoices WHERE company_id = $1 AND status = 'draft' \
          AND id IN (SELECT invoice_id FROM pos_sales WHERE session_id = $2)",
@@ -1067,6 +1127,38 @@ async fn close(
         .fetch_one(&st.db)
         .await?;
     Ok(Json(detail(&st, &ctx, &decode_session(&ctx, &row)?).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VoidIn {
+    seq: u32,
+    reason: String,
+}
+
+/// Gives up the register's next receipt number: an offline sale printed under it that the server refused
+/// and a manager dropped, so the sales numbered after it can still be recorded. The Z report lists it.
+async fn void(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<VoidIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    e.text("reason", &req.reason, 1, 500);
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut s = lock_session(&mut tx, &ctx, id).await?;
+    // Only the next number: one already used or void has nothing to give up, a later one would leave a gap.
+    next_number(&SessionData { device: None, ..s.data.clone() }, None, Some(req.seq))?;
+    s.data.receipts = req.seq;
+    s.data.voided.push(req.seq);
+    save_session(&mut tx, &ctx, &s, false).await?;
+    tx.commit().await?;
+    let number = receipt_number(&s.data.series, req.seq);
+    ctx.audit(&st.db, "pos.receipt_voided", json!({ "session_id": id, "number": number, "reason": req.reason })).await;
+    Ok(Json(json!({ "number": number, "next_receipt": req.seq + 1 })))
 }
 
 /// The X (open) or Z (closed) report as an A4 PDF, English and Arabic.
@@ -1217,6 +1309,8 @@ pub struct SaleIn {
     pub currency: Option<String>,
     /// The till's own id: a register session takes sales from the device that opened it only.
     pub device: Option<String>,
+    /// The till's id for this sale, the same on every retry (required offline): see `till_sale_id`.
+    pub client_id: Option<Uuid>,
     pub offline: Option<OfflineIn>,
 }
 
@@ -1266,17 +1360,8 @@ fn receipt_number(series: &str, seq: u32) -> String {
     format!("{series}{seq:04}")
 }
 
-/// Takes the next number of the session's series under a lock on the session: the one an offline till
-/// assigned (`want`) only if it is exactly the next. Only the device that opened the session sells in it.
-async fn take_number(
-    db: &mut PgConnection,
-    ctx: &CompanyCtx,
-    session: Uuid,
-    device: Option<&str>,
-    want: Option<u32>,
-    series: &str,
-    card_txs: &[String],
-) -> AppResult<(String, u32)> {
+/// The session's data locked for a change in `db`'s transaction, while it is open.
+async fn lock_data(db: &mut PgConnection, ctx: &CompanyCtx, session: Uuid) -> AppResult<SessionData> {
     let row = sqlx::query("SELECT status, data FROM pos_sessions WHERE id = $1 AND company_id = $2 FOR UPDATE")
         .bind(session)
         .bind(ctx.id)
@@ -1285,36 +1370,102 @@ async fn take_number(
     if row.get::<String, _>("status") != "open" {
         return Err(AppError::conflict("session_closed", "This register session is closed"));
     }
-    let mut data: SessionData = open_doc(&ctx.dek, "pos_sessions", session, row.get::<Vec<u8>, _>("data").as_slice())?;
-    if let (Some(bound), Some(dev)) = (data.device.as_deref(), device) {
-        if bound != dev {
-            return Err(AppError::conflict("other_device", "This register session belongs to another device"));
-        }
-    }
-    if data.series.is_empty() {
-        data.series = series.into(); // a session opened before registers had series
-    }
-    let seq = data.receipts + 1;
-    if want.is_some_and(|w| w != seq) {
-        return Err(AppError::conflict("out_of_order", format!("The register's next receipt is number {seq}")));
-    }
-    if card_txs.iter().any(|t| data.terminal_txs.contains(t)) {
-        return Err(AppError::conflict("terminal_used", "This terminal payment already paid a sale"));
-    }
-    data.terminal_txs.extend_from_slice(card_txs);
-    data.receipts = seq;
+    open_doc(&ctx.dek, "pos_sessions", session, row.get::<Vec<u8>, _>("data").as_slice())
+}
+
+async fn store_data(db: &mut PgConnection, ctx: &CompanyCtx, session: Uuid, data: &SessionData) -> AppResult<()> {
     sqlx::query("UPDATE pos_sessions SET data = $3 WHERE id = $1 AND company_id = $2")
         .bind(session)
         .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "pos_sessions", session, &data))
-        .execute(&mut *db)
+        .bind(seal_doc(&ctx.dek, "pos_sessions", session, data))
+        .execute(db)
         .await?;
-    Ok((receipt_number(&data.series, seq), seq))
+    Ok(())
 }
 
-/// Gives back a number whose sale could not be issued: the series' last, so the next sale takes it; one taken
-/// after it is recorded as void on the session (its Z report lists it), so the gap is explained.
-async fn release_number(st: &AppState, ctx: &CompanyCtx, session: Uuid, seq: u32) -> AppResult<()> {
+/// The next number of the session's series: the one an offline till assigned (`want`) only if it is exactly
+/// the next. Only the device that opened the session sells in it, and it must say so.
+fn next_number(data: &SessionData, device: Option<&str>, want: Option<u32>) -> AppResult<u32> {
+    if data.device.as_deref().is_some_and(|bound| device != Some(bound)) {
+        return Err(AppError::conflict("other_device", "This register session belongs to another device"));
+    }
+    let seq = data.receipts + 1;
+    match want {
+        Some(w) if w < seq => Err(AppError::conflict(
+            "number_taken",
+            format!("Receipt {} is already used by another sale or void", receipt_number(&data.series, w)),
+        )),
+        Some(w) if w > seq => {
+            Err(AppError::conflict("out_of_order", format!("The register's next receipt is number {seq}")))
+        }
+        _ => Ok(seq),
+    }
+}
+
+fn not_approved(message: &str) -> AppError {
+    AppError::conflict("terminal_not_approved", message.to_string())
+}
+
+/// Marks the terminal approvals that pay document `id` as used, one per tender: an approval of this register
+/// (a `kind` operation, of `sale` for a refund) that the plugin reported to the server, for exactly the
+/// tender's amount and currency, never used before. Each tender gets the plugin's reference and card.
+fn use_ops(
+    data: &mut SessionData,
+    tenders: &mut [Tender],
+    kind: &str,
+    sale: Option<Uuid>,
+    currency: &str,
+    id: Uuid,
+) -> AppResult<()> {
+    for t in tenders.iter_mut() {
+        let Some(r) = t.terminal.as_mut() else { continue };
+        let op = r.operation.and_then(|o| data.terminal_ops.iter_mut().find(|x| x.id == o));
+        let Some(op) = op.filter(|o| o.kind == kind && o.sale_id == sale) else {
+            return Err(not_approved("No terminal payment of this register under this operation"));
+        };
+        let Some(tx) = op.tx.clone().filter(|tx| tx.status == "approved") else {
+            return Err(not_approved("The terminal has not approved this card payment"));
+        };
+        if op.used_by.is_some() {
+            return Err(AppError::conflict("terminal_used", "This terminal payment already paid a document"));
+        }
+        // A partial approval is for less than was asked, never more.
+        let approved = tx.amount.unwrap_or(op.amount);
+        if op.currency != currency || tx.currency.as_deref().is_some_and(|c| c != currency) || approved > op.amount {
+            return Err(not_approved("The terminal approved another currency or amount"));
+        }
+        if round2(approved) != round2(t.amount) {
+            return Err(not_approved(&format!("The terminal approved {}", round2(approved))));
+        }
+        op.used_by = Some(id);
+        *r = TerminalRef {
+            operation: Some(op.id),
+            install: op.install.clone(),
+            terminal: op.terminal.clone(),
+            transaction_id: tx.transaction_id,
+            reference: tx.reference,
+            card: tx.card,
+        };
+    }
+    Ok(())
+}
+
+/// What a dropped draft held goes back: its terminal approvals pay again, and its number is taken again by
+/// the next sale when it was the last one taken, else it is listed as void (the Z report shows it).
+fn release(data: &mut SessionData, id: Uuid, seq: Option<u32>) {
+    for op in data.terminal_ops.iter_mut().filter(|o| o.used_by == Some(id)) {
+        op.used_by = None;
+    }
+    match seq {
+        Some(n) if n == data.receipts => data.receipts -= 1,
+        Some(n) => data.voided.push(n),
+        None => {}
+    }
+}
+
+/// Drops a document that could not be issued, with what it held (`release`), under the session lock.
+/// `false` when it is no longer a draft: issued meanwhile (the same sale sent again) or dropped at closing.
+async fn drop_pending(st: &AppState, ctx: &CompanyCtx, session: Uuid, id: Uuid) -> AppResult<bool> {
     let mut tx = ctx.begin(&st.db).await?;
     let blob: Vec<u8> =
         sqlx::query_scalar("SELECT data FROM pos_sessions WHERE id = $1 AND company_id = $2 FOR UPDATE")
@@ -1322,26 +1473,27 @@ async fn release_number(st: &AppState, ctx: &CompanyCtx, session: Uuid, seq: u32
             .bind(ctx.id)
             .fetch_one(&mut *tx)
             .await?;
+    let held: Option<Vec<u8>> = sqlx::query_scalar(
+        "DELETE FROM invoices i USING pos_sales p WHERE i.id = $1 AND i.company_id = $2 AND i.status = 'draft' \
+         AND p.invoice_id = i.id RETURNING p.data",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(held) = held else { return Ok(false) };
+    let sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, &held)?;
     let mut data: SessionData = open_doc(&ctx.dek, "pos_sessions", session, &blob)?;
-    if data.receipts == seq {
-        data.receipts -= 1;
-    } else {
-        data.voided.push(seq);
-    }
-    sqlx::query("UPDATE pos_sessions SET data = $3 WHERE id = $1 AND company_id = $2")
-        .bind(session)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "pos_sessions", session, &data))
-        .execute(&mut *tx)
-        .await?;
+    release(&mut data, id, sale.seq);
+    store_data(&mut tx, ctx, session, &data).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Issues a pending document through the invoice engine. One that cannot be issued was never a sale: it is
-/// dropped, so it neither lingers as a draft nor counts in the session, and its number goes back.
-async fn issue(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: Option<(&str, Uuid, u32)>) -> AppResult<Stored> {
-    match invoices::issue_in_series(st, &engine(ctx), id, number.map(|n| n.0)).await {
+/// dropped with what it held (`drop_pending`), so it neither lingers as a draft nor counts in the session.
+async fn issue(st: &AppState, ctx: &CompanyCtx, id: Uuid, session: Uuid, number: Option<&str>) -> AppResult<Stored> {
+    match invoices::issue_in_series(st, &engine(ctx), id, number).await {
         Ok(s) => {
             for p in &s.doc.payments {
                 invoices::emit_payment(st, ctx, &s, p.id).await;
@@ -1349,17 +1501,53 @@ async fn issue(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: Option<(&str, 
             Ok(s)
         }
         Err(e) => {
-            sqlx::query("DELETE FROM invoices WHERE id = $1 AND company_id = $2 AND status = 'draft'")
-                .bind(id)
-                .bind(ctx.id)
-                .execute(&st.db)
-                .await?;
-            if let Some((_, session, seq)) = number {
-                release_number(st, ctx, session, seq).await?;
+            if drop_pending(st, ctx, session, id).await? {
+                return Err(e);
             }
-            Err(e)
+            match invoices::load(st, ctx, id).await {
+                Ok(s) if s.issued() => Ok(s),
+                _ => Err(e),
+            }
         }
     }
+}
+
+/// The document id of the till's sale `client` in `session`: the same sale sent again (an answer lost, an
+/// offline sale synced twice, a restart before it was issued) finds its document, never another sale's.
+fn till_sale_id(session: Uuid, client: Uuid) -> Uuid {
+    let hash = crate::crypto::sha256(&[session.as_bytes().as_slice(), client.as_bytes()].concat());
+    uuid::Builder::from_random_bytes(hash[..16].try_into().expect("16 bytes")).into_uuid()
+}
+
+/// A sale sent again (`id`, see `till_sale_id`): its receipt once issued, its issue resumed when an earlier
+/// attempt stopped after taking its number. `None`: a new sale. An offline sale must come back under the number
+/// it was given (`409 sale_conflict`).
+async fn replay(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    session: &Session,
+    id: Uuid,
+    want: Option<u32>,
+) -> AppResult<Option<Value>> {
+    let row = sqlx::query(
+        "SELECT i.status, p.data FROM invoices i JOIN pos_sales p ON p.invoice_id = i.id \
+         WHERE i.id = $1 AND i.company_id = $2 AND p.session_id = $3",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(session.id)
+    .fetch_optional(&st.db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, row.get::<Vec<u8>, _>("data").as_slice())?;
+    if want.is_some_and(|w| sale.seq != Some(w)) {
+        return Err(AppError::conflict("sale_conflict", "This sale was recorded under another receipt number"));
+    }
+    if row.get::<String, _>("status") == "draft" {
+        let number = sale.seq.map(|n| receipt_number(&session.data.series, n));
+        issue(st, ctx, id, session.id, number.as_deref()).await?;
+    }
+    Ok(Some(receipt(st, ctx, id).await?))
 }
 
 fn payments(tenders: &[Tender], foreign: &[ForeignCash], date: &str) -> Vec<Payment> {
@@ -1413,21 +1601,6 @@ fn price_in(price: Decimal, item_currency: &str, currency: &str, rate: Option<De
     }
 }
 
-/// The card tenders paid on a terminal, checked with its plugin: approved, for the tender's amount, in the
-/// sale's currency. The plugin's answer decides, not the till's; its reference and masked card are kept.
-async fn verify_cards(st: &AppState, ctx: &CompanyCtx, tenders: &mut [Tender], currency: &str) -> AppResult<()> {
-    for t in tenders.iter_mut() {
-        let Some(r) = t.terminal.as_mut() else { continue };
-        let tx = terminal::status(st, ctx, &r.install, &r.terminal, &r.transaction_id).await?;
-        let amount_ok = tx.amount.is_none_or(|a| round2(a) == round2(t.amount));
-        if tx.status != "approved" || !amount_ok || tx.currency.as_deref().is_some_and(|c| c != currency) {
-            return Err(AppError::conflict("terminal_not_approved", "The terminal has not approved this card payment"));
-        }
-        (r.transaction_id, r.reference, r.card) = (tx.transaction_id, tx.reference, tx.card);
-    }
-    Ok(())
-}
-
 /// Rings up a sale: catalogue prices, the member's discount limit, tenders; issues the receipt. An offline
 /// sale (`offline`) is the same sale made earlier without the network: it keeps its number, time and the
 /// prices the till charged; differences from today's catalogue are kept on it and reported, not refused.
@@ -1437,6 +1610,15 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     let mut settings = load_settings(&st, &ctx).await?;
     let mut e = Errors::default();
     e.opt_text("device", &req.device, 64);
+    let want = req.offline.as_ref().map(|o| o.seq);
+    // The same sale sent again finds its document: an offline one must say which sale it is.
+    if want.is_some() && req.client_id.is_none() {
+        return Err(AppError::field("client_id", "required"));
+    }
+    let id = req.client_id.map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
+    if let Some(done) = replay(&st, &ctx, &session, id, want).await? {
+        return Ok(Json(done).into_response());
+    }
     let sold_at = match &req.offline {
         None => OffsetDateTime::now_utc(),
         Some(o) => {
@@ -1448,27 +1630,9 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
             }
         }
     };
-    // A retried sync of a sale already issued answers with its receipt.
-    if let Some(o) = &req.offline {
-        let done: Option<Uuid> = sqlx::query_scalar(
-            "SELECT p.invoice_id FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
-             WHERE p.session_id = $1 AND i.company_id = $2 AND i.number = $3 AND i.status = 'issued'",
-        )
-        .bind(session.id)
-        .bind(ctx.id)
-        .bind(receipt_number(
-            if session.data.series.is_empty() { &settings.prefix } else { &session.data.series },
-            o.seq,
-        ))
-        .fetch_optional(&st.db)
-        .await?;
-        if let Some(id) = done {
-            return Ok(Json(receipt(&st, &ctx, id).await?).into_response());
-        }
-        // Without the network: the walk-in customer only, no terminal.
-        if req.customer_id.is_some() {
-            e.add("customer_id", "invalid");
-        }
+    // Without the network: the walk-in customer only, no terminal.
+    if req.offline.is_some() && req.customer_id.is_some() {
+        e.add("customer_id", "invalid");
     }
     let customer_id = match req.customer_id {
         Some(id) => id,
@@ -1548,11 +1712,29 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     if req.offline.is_some() && tenders.iter().any(|t| t.terminal.is_some()) {
         return Err(AppError::field("payments", "invalid")); // a terminal needs the network
     }
-    verify_cards(&st, &ctx, &mut tenders, &currency).await?;
-    let card_txs: Vec<String> =
-        tenders.iter().filter_map(|t| t.terminal.as_ref().map(|r| r.transaction_id.clone())).collect();
     input.payment_means =
         if !tenders.is_empty() && tenders.iter().all(|t| t.method == "card") { "48" } else { "10" }.into();
+    // The number, the terminal approvals and the draft are taken together under the session lock.
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut data = lock_data(&mut tx, &ctx, session.id).await?;
+    let taken: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1)").bind(id).fetch_one(&mut *tx).await?;
+    if taken {
+        // The same sale, sent twice at once: the first one took the lock.
+        drop(tx);
+        let done = replay(&st, &ctx, &session, id, want)
+            .await?
+            .ok_or_else(|| AppError::conflict("sale_conflict", "Send the sale again"))?;
+        return Ok(Json(done).into_response());
+    }
+    let seq = next_number(&data, req.device.as_deref(), want)?;
+    if data.series.is_empty() {
+        data.series = format!("{}{}-", settings.prefix, session.number); // a session opened before registers had series
+    }
+    use_ops(&mut data, &mut tenders, "sale", None, &currency, id)?;
+    data.receipts = seq;
+    store_data(&mut tx, &ctx, session.id, &data).await?;
+    let number = receipt_number(&data.series, seq);
     let doc = InvoiceDoc {
         payments: payments(&tenders, &foreign, &date),
         input,
@@ -1566,16 +1748,12 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         sold_at: Some(rfc3339(sold_at)),
         offline: req.offline.is_some(),
         conflicts,
+        seq: Some(seq),
         ..Default::default()
     };
-    let id = Uuid::now_v7();
-    let mut tx = ctx.begin(&st.db).await?;
-    let want = req.offline.as_ref().map(|o| o.seq);
-    let series = format!("{}{}-", settings.prefix, session.number);
-    let (number, seq) = take_number(&mut tx, &ctx, session.id, req.device.as_deref(), want, &series, &card_txs).await?;
     insert_pending(&mut tx, &ctx, id, &doc, session.id, None, &sale).await?;
     tx.commit().await?;
-    issue(&st, &ctx, id, Some((&number, session.id, seq))).await?;
+    issue(&st, &ctx, id, session.id, Some(&number)).await?;
     ctx.audit(&st.db, "pos.sale", json!({ "invoice_id": id, "session_id": session.id, "offline": sale.offline })).await;
     Ok((StatusCode::CREATED, Json(receipt(&st, &ctx, id).await?)).into_response())
 }
@@ -1748,6 +1926,8 @@ pub struct RefundIn {
     /// How the money goes back: cash (from this drawer) or card.
     pub method: String,
     pub reason: Option<String>,
+    /// The till's id for this refund, the same on every retry (as a sale's `client_id`).
+    pub client_id: Option<Uuid>,
 }
 
 /// Returns goods of a POS sale: a credit note for the returned quantities at the sale's prices and
@@ -1763,6 +1943,11 @@ async fn refund(
         return Err(AppError::forbidden());
     }
     let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
+    // The same refund sent again (an answer lost, a restart before it was issued) finds its credit note.
+    let cn = req.client_id.map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
+    if let Some(done) = replay(&st, &ctx, &session, cn, None).await? {
+        return Ok(Json(done).into_response());
+    }
     let orig = invoices::load(&st, &ctx, id).await?;
     if !orig.issued() || orig.kind != "invoice" {
         return Err(AppError::conflict("not_refundable", "Only an issued POS sale can be refunded"));
@@ -1787,6 +1972,16 @@ async fn refund(
     .await?;
     if linked.is_none() {
         return Err(AppError::conflict("not_refundable", "Only an issued POS sale can be refunded"));
+    }
+    // The same refund sent twice at once: the first one took the lock.
+    let taken: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1)").bind(cn).fetch_one(&mut *tx).await?;
+    if taken {
+        drop(tx);
+        let done = replay(&st, &ctx, &session, cn, None).await?;
+        return Ok(
+            Json(done.ok_or_else(|| AppError::conflict("sale_conflict", "Send the refund again"))?).into_response()
+        );
     }
     let back = returned(&mut tx, &ctx, id).await?;
     let mut e = Errors::default();
@@ -1813,30 +2008,26 @@ async fn refund(
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
     let total = calc::compute(&input.lines, &[], Decimal::ONE).tax_inclusive;
-    let card_back = match req.terminal.clone().filter(|_| req.method == "card") {
-        Some(r) => {
-            let mut check = [Tender { method: "card".into(), amount: total, currency: None, terminal: Some(r) }];
-            verify_cards(&st, &ctx, &mut check, &input.currency).await?;
-            check[0].terminal.take()
-        }
-        None => None,
-    };
-    let tenders: Vec<Tender> = (!total.is_zero())
+    let card_back = req.terminal.clone().filter(|_| req.method == "card");
+    let mut tenders: Vec<Tender> = (!total.is_zero())
         .then(|| Tender { method: req.method.clone(), amount: total, currency: None, terminal: card_back })
         .into_iter()
         .collect();
+    // A card refund approved on a terminal (`terminal_refund`) is recorded once, for exactly its amount.
+    let mut data = lock_data(&mut tx, &ctx, session.id).await?;
+    use_ops(&mut data, &mut tenders, "refund", Some(id), &input.currency, cn)?;
+    store_data(&mut tx, &ctx, session.id, &data).await?;
     let doc = InvoiceDoc {
         payments: payments(&tenders, &[], &input.issue_date),
         input,
         created_by: Some(ctx.auth.user_id),
         ..Default::default()
     };
-    let cn = Uuid::now_v7();
     let sale =
         SaleData { tenders, returned: taken, sold_at: Some(rfc3339(OffsetDateTime::now_utc())), ..Default::default() };
     insert_pending(&mut tx, &ctx, cn, &doc, session.id, Some(id), &sale).await?;
     tx.commit().await?;
-    issue(&st, &ctx, cn, None).await?;
+    issue(&st, &ctx, cn, session.id, None).await?;
     ctx.audit(&st.db, "pos.refund", json!({ "credit_note_id": cn, "invoice_id": id, "session_id": session.id })).await;
     Ok((StatusCode::CREATED, Json(receipt(&st, &ctx, cn).await?)).into_response())
 }
@@ -1853,91 +2044,235 @@ async fn list_terminals(State(st): State<AppState>, ctx: CompanyCtx) -> AppResul
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct TerminalIn {
+    /// The till's id for this payment or refund (`TerminalOp`), the same on every retry.
+    operation: Option<Uuid>,
     install: String,
     terminal: String,
-    transaction_id: String,
     amount: Decimal,
     currency: Option<String>,
     /// A refund: the sale whose card is paid back.
     sale_id: Option<Uuid>,
 }
 
-/// Sends a card payment to a terminal; the till then polls `status` and may `cancel`. Only with an open
-/// session of this member: the payment is for the sale on the till.
+/// An operation as the till sees it: the plugin's latest answer and the operation id.
+fn op_json(op: &TerminalOp) -> Json<Value> {
+    let mut v = json!(op.tx.clone().unwrap_or_else(|| TerminalTx { status: "pending".into(), ..Default::default() }));
+    v["operation"] = json!(op.id);
+    Json(v)
+}
+
+fn amount_ok(amount: Decimal) -> AppResult<()> {
+    let mut e = Errors::default();
+    if amount <= Decimal::ZERO {
+        e.add("amount", "out_of_range");
+    } else {
+        e.decimal("amount", amount, Decimal::ZERO, Decimal::from(MAX), 2);
+    }
+    e.finish()
+}
+
+/// Finds the operation the till names, or adds it (`admit` checks a new one) before anything reaches the
+/// provider. The same id must ask the same thing again (`409 operation_mismatch`).
+async fn start_op(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    session: Uuid,
+    want: TerminalOp,
+    admit: impl FnOnce(&SessionData) -> AppResult<Option<TerminalOp>>,
+) -> AppResult<TerminalOp> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut data = lock_data(&mut tx, ctx, session).await?;
+    if let Some(op) = data.terminal_ops.iter().find(|o| o.id == want.id) {
+        let same = TerminalOp { tx: op.tx.clone(), used_by: op.used_by, ..want } == *op;
+        return if same {
+            Ok(op.clone())
+        } else {
+            Err(AppError::conflict("operation_mismatch", "This operation id was used for another payment"))
+        };
+    }
+    if let Some(op) = admit(&data)? {
+        return Ok(op);
+    }
+    data.terminal_ops.push(want.clone());
+    store_data(&mut tx, ctx, session, &data).await?;
+    tx.commit().await?;
+    Ok(want)
+}
+
+/// Where an operation stands, asked by the server itself: sent again under the same reference while the
+/// plugin never answered (the provider finds it by that reference, so it never charges twice), else its
+/// status. The answer is kept; a final one never changes again.
+async fn run_op(st: &AppState, ctx: &CompanyCtx, session: Uuid, op: TerminalOp) -> AppResult<TerminalOp> {
+    if op.status() != "pending" {
+        return Ok(op);
+    }
+    let reference = op.id.simple().to_string();
+    let answer = match (&op.tx, op.kind.as_str()) {
+        (Some(t), _) => terminal::status(st, ctx, &op.install, &op.terminal, &t.transaction_id).await?,
+        (None, "sale") => {
+            terminal::sale(st, ctx, &op.install, &op.terminal, op.amount, &op.currency, &reference).await?
+        }
+        (None, _) => {
+            let (paid, _) = paid_on_terminal(st, ctx, op.sale_id.unwrap_or_default()).await?;
+            terminal::refund(
+                st,
+                ctx,
+                &op.install,
+                &op.terminal,
+                &paid.transaction_id,
+                op.amount,
+                &op.currency,
+                &reference,
+            )
+            .await?
+        }
+    };
+    keep_answer(st, ctx, session, op.id, answer).await
+}
+
+/// Keeps a plugin's answer on its operation (a final one never changes again; an unchanged poll writes nothing).
+async fn keep_answer(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    session: Uuid,
+    id: Uuid,
+    answer: TerminalTx,
+) -> AppResult<TerminalOp> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut data = lock_data(&mut tx, ctx, session).await?;
+    let kept = data.terminal_ops.iter_mut().find(|o| o.id == id).ok_or_else(AppError::not_found)?;
+    if kept.status() != "pending" || kept.tx.as_ref() == Some(&answer) {
+        return Ok(kept.clone());
+    }
+    kept.tx = Some(answer);
+    let kept = kept.clone();
+    store_data(&mut tx, ctx, session, &data).await?;
+    tx.commit().await?;
+    Ok(kept)
+}
+
+/// An operation of this member's open session.
+async fn find_op(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<(Uuid, TerminalOp)> {
+    let session = own_session(st, ctx).await?.ok_or_else(no_session)?;
+    let op = session.data.terminal_ops.iter().find(|o| Some(o.id) == id).cloned().ok_or_else(AppError::not_found)?;
+    Ok((session.id, op))
+}
+
+/// Sends a card payment to a terminal; the till then polls `status` and may `cancel`, always naming the
+/// operation. Only with an open session of this member: the payment is for the sale on the till.
 async fn terminal_sale(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Input(req): Input<TerminalIn>,
-) -> AppResult<Json<TerminalTx>> {
+) -> AppResult<Json<Value>> {
     can_sell(&ctx)?;
-    own_session(&st, &ctx).await?.ok_or_else(no_session)?;
-    let mut e = Errors::default();
-    if req.amount <= Decimal::ZERO {
-        e.add("amount", "out_of_range");
-    } else {
-        e.decimal("amount", req.amount, Decimal::ZERO, Decimal::from(MAX), 2);
-    }
-    e.finish()?;
+    let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
+    amount_ok(req.amount)?;
+    let id = req.operation.ok_or_else(|| AppError::field("operation", "required"))?;
     let currency = req.currency.unwrap_or_else(|| "AED".into()).to_ascii_uppercase();
-    let reference = Uuid::now_v7().simple().to_string();
-    Ok(Json(terminal::sale(&st, &ctx, &req.install, &req.terminal, req.amount, &currency, &reference).await?))
+    let want = TerminalOp {
+        id,
+        kind: "sale".into(),
+        install: req.install,
+        terminal: req.terminal,
+        amount: req.amount,
+        currency,
+        ..Default::default()
+    };
+    let op = start_op(&st, &ctx, session.id, want, |_| Ok(None)).await?;
+    Ok(op_json(&run_op(&st, &ctx, session.id, op).await?))
 }
 
 async fn terminal_status(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Input(req): Input<TerminalIn>,
-) -> AppResult<Json<TerminalTx>> {
+) -> AppResult<Json<Value>> {
     can_sell(&ctx)?;
-    Ok(Json(terminal::status(&st, &ctx, &req.install, &req.terminal, &req.transaction_id).await?))
+    let (session, op) = find_op(&st, &ctx, req.operation).await?;
+    Ok(op_json(&run_op(&st, &ctx, session, op).await?))
 }
 
 async fn terminal_cancel(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Input(req): Input<TerminalIn>,
-) -> AppResult<Json<TerminalTx>> {
+) -> AppResult<Json<Value>> {
     can_sell(&ctx)?;
-    Ok(Json(terminal::cancel(&st, &ctx, &req.install, &req.terminal, &req.transaction_id).await?))
+    let (session, op) = find_op(&st, &ctx, req.operation).await?;
+    let op = if op.tx.is_none() { run_op(&st, &ctx, session, op).await? } else { op };
+    let Some(sent) = op.tx.clone().filter(|t| t.status == "pending") else { return Ok(op_json(&op)) };
+    let answer = terminal::cancel(&st, &ctx, &op.install, &op.terminal, &sent.transaction_id).await?;
+    Ok(op_json(&keep_answer(&st, &ctx, session, op.id, answer).await?))
+}
+
+/// The terminal payment of a POS sale (its first card tender paid on a terminal) and what is left of it to
+/// pay back: the card refunds recorded against the sale are taken off.
+async fn paid_on_terminal(st: &AppState, ctx: &CompanyCtx, sale: Uuid) -> AppResult<(TerminalRef, Decimal)> {
+    let rows = sqlx::query(
+        "SELECT invoice_id, refund_of, data FROM pos_sales WHERE company_id = $1 AND (invoice_id = $2 OR refund_of = $2)",
+    )
+    .bind(ctx.id)
+    .bind(sale)
+    .fetch_all(&st.db)
+    .await?;
+    let (mut paid, mut back) = (None, Decimal::ZERO);
+    for r in &rows {
+        let data: SaleData =
+            open_doc(&ctx.dek, "pos_sales", r.get("invoice_id"), r.get::<Vec<u8>, _>("data").as_slice())?;
+        let card = data.tenders.iter().filter(|t| t.terminal.is_some());
+        if r.get::<Option<Uuid>, _>("refund_of").is_some() {
+            back += card.map(|t| t.amount).sum::<Decimal>();
+        } else {
+            paid = card.map(|t| (t.terminal.clone().unwrap_or_default(), t.amount)).next();
+        }
+    }
+    let (r, amount) =
+        paid.ok_or_else(|| AppError::conflict("no_terminal_payment", "This sale was not paid on a terminal"))?;
+    Ok((r, amount - back))
 }
 
 /// Pays `amount` back to the card a POS sale was paid with on a terminal; the refund itself is then recorded
-/// with `POST /pos/sales/:id/refund` and the approved transaction.
+/// with `POST /pos/sales/:id/refund` naming the operation. One card refund of a sale at a time: until it is
+/// recorded, asking again for the same amount answers that refund rather than paying back twice.
 async fn terminal_refund(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Input(req): Input<TerminalIn>,
-) -> AppResult<Json<TerminalTx>> {
+) -> AppResult<Json<Value>> {
     can_sell(&ctx)?;
     if !can_refund(&ctx, &load_settings(&st, &ctx).await?) {
         return Err(AppError::forbidden());
     }
-    own_session(&st, &ctx).await?.ok_or_else(no_session)?;
+    let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
+    amount_ok(req.amount)?;
+    let id = req.operation.ok_or_else(|| AppError::field("operation", "required"))?;
     let sale = req.sale_id.ok_or_else(|| AppError::field("sale_id", "required"))?;
-    let blob: Vec<u8> = sqlx::query_scalar(
-        "SELECT data FROM pos_sales WHERE invoice_id = $1 AND company_id = $2 AND refund_of IS NULL",
-    )
-    .bind(sale)
-    .bind(ctx.id)
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(|| AppError::conflict("not_refundable", "Only an issued POS sale can be refunded"))?;
-    let data: SaleData = open_doc(&ctx.dek, "pos_sales", sale, &blob)?;
-    let paid = data
-        .tenders
-        .iter()
-        .find_map(|t| t.terminal.as_ref().map(|r| (r.clone(), t.amount)))
-        .ok_or_else(|| AppError::conflict("no_terminal_payment", "This sale was not paid on a terminal"))?;
-    if req.amount <= Decimal::ZERO || req.amount > paid.1 {
-        return Err(AppError::field("amount", "out_of_range"));
-    }
-    let currency = invoices::load(&st, &ctx, sale).await?.doc.input.currency;
-    let reference = Uuid::now_v7().simple().to_string();
-    let r = paid.0;
-    Ok(Json(
-        terminal::refund(&st, &ctx, &r.install, &r.terminal, &r.transaction_id, req.amount, &currency, &reference)
-            .await?,
-    ))
+    let orig = invoices::load(&st, &ctx, sale).await?;
+    let (paid, left) = paid_on_terminal(&st, &ctx, sale).await?;
+    let want = TerminalOp {
+        id,
+        kind: "refund".into(),
+        install: paid.install,
+        terminal: paid.terminal,
+        amount: req.amount,
+        currency: orig.doc.input.currency,
+        sale_id: Some(sale),
+        ..Default::default()
+    };
+    let amount = want.amount;
+    // shortcut: a card refund of this sale still open at another register is not counted; refunds of one sale
+    // at two registers at once are not expected.
+    let op = start_op(&st, &ctx, session.id, want, |data| {
+        match data.terminal_ops.iter().find(|o| o.kind == "refund" && o.sale_id == Some(sale) && o.open()) {
+            Some(o) if o.amount == amount => Ok(Some(o.clone())),
+            Some(_) => Err(AppError::conflict("terminal_refund_open", "Record the card refund of this sale first")),
+            None if amount > left => Err(AppError::field("amount", "out_of_range")),
+            None => Ok(None),
+        }
+    })
+    .await?;
+    Ok(op_json(&run_op(&st, &ctx, session.id, op).await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -2003,6 +2338,98 @@ mod tests {
     }
     fn aed(total: &str, given: &[Tender]) -> AppResult<(Vec<Tender>, Decimal)> {
         settle(d(total), given, "AED", rates).map(|s| (s.tenders, s.change))
+    }
+
+    #[test]
+    fn the_series_takes_its_next_number_on_the_bound_device_only() {
+        let data =
+            SessionData { device: Some("till-1".into()), series: "POS-3-".into(), receipts: 4, ..Default::default() };
+        let code = |r: AppResult<u32>| match r {
+            Err(AppError::Api { code, .. }) => code,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(next_number(&data, Some("till-1"), None).unwrap(), 5);
+        assert_eq!(next_number(&data, Some("till-1"), Some(5)).unwrap(), 5);
+        assert_eq!(code(next_number(&data, None, None)), "other_device", "a missing device is not the bound one");
+        assert_eq!(code(next_number(&data, Some("till-2"), None)), "other_device");
+        assert_eq!(code(next_number(&data, Some("till-1"), Some(4))), "number_taken");
+        assert_eq!(code(next_number(&data, Some("till-1"), Some(6))), "out_of_order");
+        let free = SessionData { receipts: 4, ..Default::default() };
+        assert_eq!(next_number(&free, None, None).unwrap(), 5, "a session opened without a device");
+        // Released: the last number is taken again, an earlier one is listed as void.
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut data = SessionData { receipts: 7, ..Default::default() };
+        release(&mut data, a, Some(7));
+        release(&mut data, b, Some(5));
+        assert_eq!((data.receipts, data.voided.clone()), (6, vec![5]));
+        // A sale's document id: the same for the same sale of a session, another one anywhere else.
+        let (s1, s2, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::new_v4());
+        assert_eq!(till_sale_id(s1, c), till_sale_id(s1, c));
+        assert_ne!(till_sale_id(s1, c), till_sale_id(s2, c));
+    }
+
+    #[test]
+    fn a_terminal_approval_pays_one_document_for_exactly_what_it_approved() {
+        let tx = |status: &str, amount: Option<&str>| TerminalTx {
+            status: status.into(),
+            transaction_id: "T-1".into(),
+            amount: amount.map(d),
+            currency: Some("AED".into()),
+            reference: Some("PSP-1".into()),
+            ..Default::default()
+        };
+        let op = |id: Uuid, status: &str, approved: Option<&str>| TerminalOp {
+            id,
+            kind: "sale".into(),
+            install: "i".into(),
+            terminal: "t".into(),
+            amount: d("105"),
+            currency: "AED".into(),
+            tx: Some(tx(status, approved)),
+            ..Default::default()
+        };
+        let (full, part, waiting, doc) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut data = SessionData {
+            terminal_ops: vec![
+                op(full, "approved", None),
+                op(part, "approved", Some("50")),
+                op(waiting, "pending", None),
+            ],
+            ..Default::default()
+        };
+        let card = |op: Uuid, amount: &str| Tender {
+            method: "card".into(),
+            amount: d(amount),
+            terminal: Some(TerminalRef { operation: Some(op), transaction_id: "forged".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let code = |r: AppResult<()>| match r {
+            Err(AppError::Api { code, .. }) => code,
+            other => panic!("{other:?}"),
+        };
+        let mut one = |tenders: &mut [Tender], currency: &str| use_ops(&mut data, tenders, "sale", None, currency, doc);
+        assert_eq!(code(one(&mut [card(waiting, "105")], "AED")), "terminal_not_approved");
+        assert_eq!(code(one(&mut [card(Uuid::now_v7(), "105")], "AED")), "terminal_not_approved", "unknown");
+        assert_eq!(code(one(&mut [card(part, "105")], "AED")), "terminal_not_approved", "approved 50 only");
+        assert_eq!(code(one(&mut [card(full, "105")], "USD")), "terminal_not_approved");
+        let mut twice = [card(full, "105.00"), card(full, "105")];
+        assert_eq!(code(one(&mut twice, "AED")), "terminal_used", "one approval within a split tender");
+        let mut data = SessionData {
+            terminal_ops: vec![op(full, "approved", None), op(part, "approved", Some("50"))],
+            ..Default::default()
+        };
+        let mut paid = [card(full, "105.00"), card(part, "50")];
+        use_ops(&mut data, &mut paid, "sale", None, "AED", doc).unwrap();
+        let r = paid[0].terminal.clone().unwrap();
+        assert_eq!(
+            (r.transaction_id.as_str(), r.reference.as_deref(), r.install.as_str()),
+            ("T-1", Some("PSP-1"), "i")
+        );
+        assert!(data.terminal_ops.iter().all(|o| o.used_by == Some(doc)));
+        let refund = use_ops(&mut data, &mut [card(full, "105")], "refund", Some(doc), "AED", Uuid::now_v7());
+        assert_eq!(code(refund), "terminal_not_approved", "a sale's approval never pays a refund");
+        release(&mut data, doc, None);
+        assert!(data.terminal_ops.iter().all(|o| o.used_by.is_none()), "a document that failed frees its approvals");
     }
 
     #[test]

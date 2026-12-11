@@ -12,6 +12,10 @@
 export type Store = {
 	get<T>(store: string, key: string): Promise<T | undefined>;
 	put(store: string, key: string, value: unknown): Promise<void>;
+	/** Stores a new record: rejects when the key is taken, never replaces one. */
+	add(store: string, key: string, value: unknown): Promise<void>;
+	/** Reads, changes and writes one record in one transaction (tabs of one browser never interleave). */
+	update<T>(store: string, key: string, change: (old: T | undefined) => T): Promise<T>;
 	del(store: string, key: string): Promise<void>;
 	keys(store: string): Promise<string[]>;
 };
@@ -40,6 +44,20 @@ export function idbStore(): Store {
 	return {
 		get: (store, key) => run(store, 'readonly', (s) => s.get(key)),
 		put: (store, key, value) => run<IDBValidKey>(store, 'readwrite', (s) => s.put(value, key)).then(() => {}),
+		add: (store, key, value) => run<IDBValidKey>(store, 'readwrite', (s) => s.add(value, key)).then(() => {}),
+		update: <T>(store: string, key: string, change: (old: T | undefined) => T) =>
+			open().then(
+				(db) =>
+					new Promise<T>((resolve, reject) => {
+						const tx = db.transaction(store, 'readwrite');
+						const s = tx.objectStore(store);
+						let value: T;
+						const read = s.get(key);
+						read.onsuccess = () => s.put((value = change(read.result as T | undefined)), key);
+						tx.oncomplete = () => (db.close(), resolve(value));
+						tx.onerror = tx.onabort = () => (db.close(), reject(tx.error));
+					})
+			),
 		del: (store, key) => run(store, 'readwrite', (s) => s.delete(key)),
 		keys: (store) => run<IDBValidKey[]>(store, 'readonly', (s) => s.getAllKeys()).then((k) => k.map(String))
 	};
@@ -52,6 +70,15 @@ export function memoryStore(): Store {
 	return {
 		get: async <T>(s: string, key: string) => data.get(k(s, key)) as T | undefined,
 		put: async (s, key, value) => void data.set(k(s, key), value),
+		add: async (s, key, value) => {
+			if (data.has(k(s, key))) throw new DOMException('Key already exists', 'ConstraintError');
+			data.set(k(s, key), value);
+		},
+		update: async <T>(s: string, key: string, change: (old: T | undefined) => T) => {
+			const value = change(data.get(k(s, key)) as T | undefined);
+			data.set(k(s, key), value);
+			return value;
+		},
 		del: async (s, key) => void data.delete(k(s, key)),
 		keys: async (s) => [...data.keys()].filter((x) => x.startsWith(`${s}\u0000`)).map((x) => x.slice(s.length + 1))
 	};
@@ -122,9 +149,24 @@ export class Till {
 		return sealed ? unseal<T>(this.key, label, sealed) : undefined;
 	}
 
+	/**
+	 * Takes the register's next number for an offline sale: one counter per session in one IndexedDB
+	 * transaction, so two tabs never take the same number and a dropped sale's number is never taken again.
+	 * `next` is the server's next number, which the counter never falls behind.
+	 */
+	async allocate(next: number): Promise<number> {
+		return this.store.update<number>('meta', `seq:${this.session}`, (last) => Math.max((last ?? 0) + 1, next));
+	}
+
+	/** A number the server gave an online sale: offline numbers continue after it, even after a reload. */
+	async seen(seq: number) {
+		await this.store.update<number>('meta', `seq:${this.session}`, (last) => Math.max(last ?? 0, seq));
+	}
+
+	/** Queues a sale under its number; a number already queued is refused, never replaced. */
 	async enqueue(entry: Queued, number: string) {
 		const label = this.label('queue', pad(entry.seq));
-		await this.store.put('queue', label, await seal(this.key, label, entry));
+		await this.store.add('queue', label, await seal(this.key, label, entry));
 		await this.log({ at: new Date().toISOString(), number, status: 'queued' });
 	}
 
@@ -197,5 +239,6 @@ export class Till {
 			for (const k of await this.store.keys(s)) if (k.includes(`:${this.session}:`)) await this.store.del(s, k);
 		}
 		await this.store.del('meta', `key:${this.session}`);
+		await this.store.del('meta', `seq:${this.session}`);
 	}
 }

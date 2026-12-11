@@ -1739,8 +1739,9 @@ async fn a_card_terminal_plugin_serves_a_cashier_at_the_till() {
     assert!(w.audit_has("plugin.terminal").await);
 }
 
-/// The till records a card only once its terminal approved it, for that amount, once; a refund of such a
-/// sale goes back to the card through the terminal (docs/POS.md, "Card terminals").
+/// The till records a card only once its terminal approved it to the server, for that amount, once; a retry
+/// names the same operation and never charges twice; a refund goes back to the card the same way
+/// (docs/POS.md, "Card terminals").
 #[tokio::test(flavor = "multi_thread")]
 async fn the_till_records_a_terminal_card_only_once_approved() {
     let Some(mut w) = world(|_| {}).await else { return };
@@ -1752,62 +1753,159 @@ async fn the_till_records_a_terminal_card_only_once_approved() {
     let item = json!({ "name": "Consultation", "item_type": "S", "unit_code": "C62", "price": "100", "currency": "AED",
                        "tax_category": "S" });
     let item = w.owner.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let mug = json!({ "name": "Mug", "item_type": "G", "unit_code": "H87", "price": "50", "currency": "AED",
+                      "tax_category": "S" });
+    let mug = w.owner.ok("POST", &format!("{base}/items"), Some(mug)).await["id"].as_str().unwrap().to_string();
+    let firm = w.customer().await;
     let settings = json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": true });
     w.owner.ok("PUT", &format!("{base}/pos/settings"), Some(settings)).await;
     let mut cashier = w.member("cashier").await;
     let pos = format!("{base}/pos");
-    cashier.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-1" }))).await;
+    let session =
+        cashier.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-1" }))).await;
     let terminals = cashier.ok("GET", &format!("{pos}/terminals"), None).await;
     assert_eq!(terminals[0]["id"], "V400m-1");
-    let term = json!({ "install": id, "terminal": "V400m-1" });
     let answer = |a: Value| *w.fake.answer.lock().unwrap() = a;
+    let calls = |w: &World| w.fake.terminal.lock().unwrap().clone();
+    let charge =
+        |op: &str, amount: &str| json!({ "operation": op, "install": id, "terminal": "V400m-1", "amount": amount });
+    let card = |op: &str, amount: &str| json!({ "method": "card", "amount": amount, "terminal": { "operation": op } });
+    let sale = |lines: Value, payments: Value| json!({ "lines": lines, "payments": payments, "device": "till-1" });
+    let one = json!([{ "item_id": item, "quantity": "1" }]);
+    let (a, b) = ("0192f000-0000-7000-8000-00000000000a", "0192f000-0000-7000-8000-00000000000b");
 
-    // Sent to the terminal; the sale waits for its approval.
+    // --- A charge the plugin did not answer is sent again under the same reference -------------------
+    answer(json!({ "status": "paid" })); // not an answer: the plugin call fails
+    let (status, _) = cashier.call("POST", &format!("{pos}/terminal/sale"), Some(charge(a, "105.00"))).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
     answer(json!({ "status": "pending", "transaction_id": "T-9" }));
-    let mut start = term.clone();
-    start["amount"] = json!("105.00");
-    assert_eq!(cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(start)).await["status"], "pending");
-    let mut card = term.clone();
-    card["transaction_id"] = json!("T-9");
-    let sale = json!({ "lines": [{ "item_id": item, "quantity": "1" }], "device": "till-1",
-                       "payments": [{ "method": "card", "amount": "105.00", "terminal": card }] });
-    let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(sale.clone())).await;
-    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_not_approved")));
-    answer(json!({ "status": "approved", "transaction_id": "T-9", "amount": "100.00", "currency": "AED" }));
-    let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(sale.clone())).await;
+    let tx = cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(a, "105.00"))).await;
+    assert_eq!((tx["status"].as_str(), tx["operation"].as_str()), (Some("pending"), Some(a)));
+    let sales: Vec<Value> = calls(&w).into_iter().filter(|c| c["op"] == "sale").collect();
+    assert_eq!(sales.len(), 2);
+    assert_eq!(sales[0]["body"]["input"]["reference"], sales[1]["body"]["input"]["reference"], "one reference");
+    // Answered once: a retry asks where it stands, it never charges again.
+    cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(a, "105.00"))).await;
+    let last = calls(&w).last().cloned().unwrap();
+    assert_eq!((last["op"].as_str(), last["body"]["input"]["transaction_id"].as_str()), (Some("status"), Some("T-9")));
+    let (status, body) = cashier.call("POST", &format!("{pos}/terminal/sale"), Some(charge(a, "99.00"))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("operation_mismatch")));
+
+    // --- Only the server's own record of an approval pays a sale ----------------------------------------
+    let (status, body) =
+        cashier.call("POST", &format!("{pos}/sales"), Some(sale(one.clone(), json!([card(a, "105.00")])))).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::CONFLICT, Some("terminal_not_approved")),
-        "another amount"
+        "still pending"
     );
-    answer(json!({ "status": "approved", "transaction_id": "T-9", "amount": "105.00", "currency": "AED",
+    answer(json!({ "status": "approved", "transaction_id": "T-9", "amount": "105.00", "currency": "AED" }));
+    let forged = json!([{ "method": "card", "amount": "105.00", "terminal": { "install": id, "terminal": "V400m-1", "transaction_id": "T-9" } }]);
+    let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(sale(one.clone(), forged))).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("terminal_not_approved")),
+        "a till's own id"
+    );
+    // A partial approval: 100 of 105. The card pays 100, the rest another way.
+    answer(json!({ "status": "approved", "transaction_id": "T-9~P", "amount": "100", "currency": "AED",
                    "reference": "PSP-9", "card": "VISA •••• 1111" }));
-    let r = cashier.ok("POST", &format!("{pos}/sales"), Some(sale.clone())).await;
+    let tx = cashier.ok("POST", &format!("{pos}/terminal/status"), Some(json!({ "operation": a }))).await;
+    assert_eq!((tx["status"].as_str(), tx["amount"].as_str()), (Some("approved"), Some("100")));
+    let (status, body) =
+        cashier.call("POST", &format!("{pos}/sales"), Some(sale(one.clone(), json!([card(a, "105.00")])))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_not_approved")), "not 105");
+    let split = json!([card(a, "100.00"), { "method": "cash", "amount": "5" }]);
+    let r = cashier.ok("POST", &format!("{pos}/sales"), Some(sale(one.clone(), split.clone()))).await;
     let paid = &r["document"]["payments"][0];
     assert_eq!((paid["method"].as_str(), paid["reference"].as_str()), (Some("48"), Some("PSP-9")));
-    assert_eq!(r["tenders"][0]["terminal"]["card"], "VISA •••• 1111");
-    let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(sale)).await;
+    assert_eq!(
+        (r["tenders"][0]["terminal"]["card"].as_str(), r["tenders"][0]["terminal"]["transaction_id"].as_str()),
+        (Some("VISA •••• 1111"), Some("T-9~P"))
+    );
+    let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(sale(one.clone(), split))).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::CONFLICT, Some("terminal_used")),
         "one approval, one sale"
     );
 
-    // The refund goes back to that card, then the credit note records it.
-    let sale_id = r["document"]["id"].as_str().unwrap().to_string();
-    answer(json!({ "status": "approved", "transaction_id": "R-9", "amount": "105.00", "currency": "AED" }));
-    let back = cashier
-        .ok("POST", &format!("{pos}/terminal/refund"), Some(json!({ "sale_id": sale_id, "amount": "105.00" })))
+    // --- One approval within a split tender; a sale that cannot be issued gives its approval back --------
+    answer(json!({ "status": "approved", "transaction_id": "T-10", "amount": "52.50", "currency": "AED" }));
+    cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(b, "52.50"))).await;
+    let two = json!([{ "item_id": mug, "quantity": "2" }]);
+    let (status, body) = cashier
+        .call("POST", &format!("{pos}/sales"), Some(sale(two, json!([card(b, "52.50"), card(b, "52.50")]))))
         .await;
-    assert_eq!(back["transaction_id"], "R-9");
-    let sent = w.fake.terminal.lock().unwrap().last().cloned().unwrap();
-    assert_eq!((sent["op"].as_str(), sent["body"]["input"]["transaction_id"].as_str()), (Some("refund"), Some("T-9")));
-    let mut refunded = term.clone();
-    refunded["transaction_id"] = json!("R-9");
-    let refund = json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "card", "terminal": refunded });
-    let cn = cashier.ok("POST", &format!("{pos}/sales/{sale_id}/refund"), Some(refund)).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_used")));
+    let mug1 = json!([{ "item_id": mug, "quantity": "1" }]);
+    let mut b2b = sale(mug1.clone(), json!([card(b, "52.50")]));
+    b2b["customer_id"] = json!(firm);
+    let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(b2b)).await;
+    assert_eq!(
+        (status, body["fields"]["lines.0.hs_code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let mugs = cashier.ok("POST", &format!("{pos}/sales"), Some(sale(mug1, json!([card(b, "52.50")])))).await;
+    assert_eq!(mugs["document"]["number"], "POS-1-0002", "the failed sale's number was taken again");
+
+    // --- The refund: one operation; recording it again after a failure never pays back twice ----------
+    let mugs_id = mugs["document"]["id"].as_str().unwrap().to_string();
+    let r1 = "0192f000-0000-7000-8000-0000000000c1";
+    let back = |op: &str, amount: &str| json!({ "operation": op, "sale_id": mugs_id, "amount": amount });
+    let (status, _) = cashier.call("POST", &format!("{pos}/terminal/refund"), Some(back(r1, "60.00"))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "more than the card paid");
+    answer(json!({ "status": "approved", "transaction_id": "R-9", "amount": "52.50", "currency": "AED" }));
+    let tx = cashier.ok("POST", &format!("{pos}/terminal/refund"), Some(back(r1, "52.50"))).await;
+    assert_eq!((tx["transaction_id"].as_str(), tx["operation"].as_str()), (Some("R-9"), Some(r1)));
+    let sent = calls(&w).last().cloned().unwrap();
+    assert_eq!((sent["op"].as_str(), sent["body"]["input"]["transaction_id"].as_str()), (Some("refund"), Some("T-10")));
+    let refund = |quantity: &str| {
+        json!({ "lines": [{ "line": 0, "quantity": quantity }], "method": "card", "terminal": { "operation": r1 },
+                "client_id": format!("0192f000-0000-7000-8000-00000000d00{quantity}") })
+    };
+    let (status, _) = cashier.call("POST", &format!("{pos}/sales/{mugs_id}/refund"), Some(refund("2"))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // The till lost the operation: asking again for that refund answers it, without paying back again.
+    let before = calls(&w).len();
+    let again = cashier
+        .ok("POST", &format!("{pos}/terminal/refund"), Some(back("0192f000-0000-7000-8000-0000000000c2", "52.50")))
+        .await;
+    assert_eq!((again["operation"].as_str(), calls(&w).len()), (Some(r1), before));
+    let (status, body) = cashier
+        .call("POST", &format!("{pos}/terminal/refund"), Some(back("0192f000-0000-7000-8000-0000000000c3", "10.00")))
+        .await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_refund_open")));
+    let cn = cashier.ok("POST", &format!("{pos}/sales/{mugs_id}/refund"), Some(refund("1"))).await;
     assert_eq!(
         (cn["document"]["kind"].as_str(), cn["tenders"][0]["terminal"]["transaction_id"].as_str()),
         (Some("credit_note"), Some("R-9"))
     );
+    // A restart after the credit note took the refund, before it was issued: sent again, it is issued.
+    let cn_id = cn["document"]["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE invoices SET status = 'draft', number = NULL WHERE id = $1::uuid")
+        .bind(&cn_id)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    let again = cashier.ok("POST", &format!("{pos}/sales/{mugs_id}/refund"), Some(refund("1"))).await;
+    assert_eq!(
+        (again["document"]["id"].as_str(), again["document"]["status"].as_str()),
+        (Some(cn_id.as_str()), Some("issued"))
+    );
+    let (status, _) = cashier
+        .call("POST", &format!("{pos}/terminal/refund"), Some(back("0192f000-0000-7000-8000-0000000000c4", "1.00")))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "paid back in full already");
+
+    // --- An approval of a closed session pays nothing in the next one ----------------------------------
+    answer(json!({ "status": "approved", "transaction_id": "T-11", "amount": "105.00", "currency": "AED" }));
+    let c = "0192f000-0000-7000-8000-00000000000c";
+    cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(c, "105.00"))).await;
+    let sid = session["id"].as_str().unwrap();
+    cashier.ok("POST", &format!("{pos}/sessions/{sid}/close"), Some(json!({ "counted": "5" }))).await;
+    cashier.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-1" }))).await;
+    let (status, body) =
+        cashier.call("POST", &format!("{pos}/sales"), Some(sale(one, json!([card(c, "105.00")])))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_not_approved")));
 }

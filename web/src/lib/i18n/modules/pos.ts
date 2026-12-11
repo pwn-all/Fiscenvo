@@ -130,7 +130,8 @@ export const en = {
 	'err.not_refundable': 'Only an issued point of sale receipt can be refunded here.',
 	'pos.terminal_choice': 'Card terminal',
 	'pos.manual_card': 'Card recorded by hand (no terminal)',
-	'pos.card_approved': 'The card is approved: complete the sale to record it (it is not charged again).',
+	'pos.card_approved': 'Approved on the terminal: {amount}. It stays this sale’s card payment and is not charged again.',
+	'pos.partial': 'The terminal approved {amount}; {left} is still to pay: charge it again or take it another way.',
 	'pos.terminal.pending': 'Waiting for the card on the terminal…',
 	'pos.terminal.approved': 'Approved',
 	'pos.terminal.declined': 'The card was declined.',
@@ -178,6 +179,10 @@ export const en = {
 	'p.sold_offline': 'Issued offline',
 	'err.other_device': 'This register session is open on another device.',
 	'err.out_of_order': 'An offline sale arrived out of order.',
+	'err.number_taken': 'This receipt number is already used by another sale or void.',
+	'err.sale_conflict': 'This sale was recorded under another receipt number.',
+	'err.operation_mismatch': 'This terminal payment was started for another amount: start it again.',
+	'err.terminal_refund_open': 'A card refund of this sale is waiting to be recorded: record it first.',
 	'err.rate_outdated': "Update the currency's rate to the Central Bank's rate of the day."
 };
 
@@ -311,7 +316,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.not_refundable': 'لا يمكن هنا استرداد إلا إيصال نقطة بيع صادر.',
 	'pos.terminal_choice': 'جهاز الدفع بالبطاقة',
 	'pos.manual_card': 'بطاقة مسجلة يدويًا (دون جهاز)',
-	'pos.card_approved': 'تمت الموافقة على البطاقة: أتمّ البيع لتسجيله (لن تُخصم مرة أخرى).',
+	'pos.card_approved': 'تمت الموافقة على الجهاز: {amount}. يبقى دفعة البطاقة لهذا البيع ولن يُخصم مرة أخرى.',
+	'pos.partial': 'وافق الجهاز على {amount}؛ وما زال {left} مستحقًا: اخصمه مرة أخرى أو خذه بطريقة أخرى.',
 	'pos.terminal.pending': 'بانتظار البطاقة على الجهاز…',
 	'pos.terminal.approved': 'تمت الموافقة',
 	'pos.terminal.declined': 'رُفضت البطاقة.',
@@ -359,5 +365,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'p.sold_offline': 'صدر دون اتصال',
 	'err.other_device': 'جلسة الصندوق هذه مفتوحة على جهاز آخر.',
 	'err.out_of_order': 'وصل بيع دون اتصال خارج ترتيبه.',
+	'err.number_taken': 'رقم الإيصال هذا مستخدم لبيع آخر أو ملغى.',
+	'err.sale_conflict': 'سُجّل هذا البيع برقم إيصال آخر.',
+	'err.operation_mismatch': 'بدأت هذه الدفعة على الجهاز بمبلغ آخر: ابدأها من جديد.',
+	'err.terminal_refund_open': 'استرداد بالبطاقة لهذا البيع بانتظار التسجيل: سجّله أولًا.',
 	'err.rate_outdated': 'حدّث سعر العملة إلى سعر المصرف المركزي لليوم.'
 };
