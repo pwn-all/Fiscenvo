@@ -449,8 +449,9 @@ async fn inspect(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
     })))
 }
 
-/// Checks a set of permissions to grant: requested by the manifest, every required one, residency, an
-/// owner for critical ones newly granted, `PLUGIN_KEY` for background ones.
+/// Checks a set of permissions to grant: requested by the manifest (a host template as the one exact
+/// host the installer named), every required one, residency, an owner for critical ones newly granted,
+/// `PLUGIN_KEY` for background ones.
 fn check_grant(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -460,14 +461,18 @@ fn check_grant(
 ) -> AppResult<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for g in granted {
-        if !m.asks(g) {
+        if !m.covers(g) {
             return Err(AppError::field("granted", "invalid"));
         }
         if !out.contains(g) {
             out.push(g.clone());
         }
     }
-    if m.required().any(|r| !out.iter().any(|g| g == r)) {
+    let mut templates = m.permissions.iter().filter(|p| manifest::template(&p.id).is_some());
+    if templates.any(|p| out.iter().filter(|g| manifest::grants(&p.id, g)).count() > 1) {
+        return Err(AppError::field("granted", "invalid")); // one host per template
+    }
+    if m.required().any(|r| !manifest::held(r, &out)) {
         return Err(AppError::field("granted", "required_missing"));
     }
     let new: Vec<&String> = out.iter().filter(|g| !before.contains(g)).collect();
@@ -518,10 +523,10 @@ async fn install(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
             }
             // Removed permissions go at once; new ones wait for an owner's or admin's consent.
             let before = old.manifest.requested();
-            let kept: Vec<String> = old.granted.iter().filter(|g| requested.contains(g)).cloned().collect();
+            let kept: Vec<String> = old.granted.iter().filter(|g| m.covers(g)).cloned().collect();
             let pending: Vec<String> = requested
                 .iter()
-                .filter(|p| !kept.contains(p) && (!before.contains(p) || old.pending.contains(p)))
+                .filter(|p| !manifest::held(p, &kept) && (!before.contains(p) || old.pending.contains(p)))
                 .cloned()
                 .collect();
             (kept, pending)
@@ -637,7 +642,7 @@ async fn put_permissions(
     if !added.is_empty() && !i.verified(&st) && ctx.role < Role::Owner {
         return Err(owner_required());
     }
-    let pending: Vec<String> = i.pending.iter().filter(|p| !granted.contains(p)).cloned().collect();
+    let pending: Vec<String> = i.pending.iter().filter(|p| !manifest::held(p, &granted)).cloned().collect();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE plugin_installs SET granted = $2, pending = $3, updated_at = now() WHERE id = $1")
         .bind(id)

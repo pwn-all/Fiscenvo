@@ -115,6 +115,11 @@ export const en = {
 	'plg.perm.ui.extend': 'Add buttons, a settings page and dashboard widgets',
 	'plg.perm.secrets.store': 'Keep its own API keys (encrypted, only it can read them)',
 	'plg.perm_net': 'Send HTTPS requests to {host}',
+	'plg.perm_net_named': 'Send HTTPS requests to the one site you name under {suffix}',
+	'plg.host_label': 'Your site',
+	'plg.host_hint': 'Type the name before .{suffix}, as in your-store.{suffix}. Only that site will be allowed.',
+	'plg.host_named': 'Only {host} will be allowed.',
+	'v.host_invalid': 'One name only: lowercase letters, digits and hyphens, not at the start or end.',
 
 	// Plugin page
 	'plg.settings': 'Settings',
@@ -293,6 +298,11 @@ export const ar: Record<keyof typeof en, string> = {
 	'plg.perm.ui.extend': 'إضافة أزرار وصفحة إعدادات وعناصر للوحة التحكم',
 	'plg.perm.secrets.store': 'حفظ مفاتيح API الخاصة بها (مشفّرة، ولا يقرؤها غيرها)',
 	'plg.perm_net': 'إرسال طلبات HTTPS إلى {host}',
+	'plg.perm_net_named': 'إرسال طلبات HTTPS إلى الموقع الوحيد الذي تحدده ضمن {suffix}',
+	'plg.host_label': 'موقعك',
+	'plg.host_hint': 'اكتب الاسم الذي يسبق ‎.{suffix}‎، مثل your-store.{suffix}. لن يُسمح إلا بهذا الموقع.',
+	'plg.host_named': 'لن يُسمح إلا بالموقع {host}.',
+	'v.host_invalid': 'اسم واحد فقط: أحرف لاتينية صغيرة وأرقام وشرطات، دون شرطة في البداية أو النهاية.',
 
 	'plg.settings': 'الإعدادات',
 	'plg.no_settings': 'لا توجد إعدادات لهذه الإضافة.',

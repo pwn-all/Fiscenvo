@@ -152,6 +152,8 @@ pub struct InvoiceDoc {
     pub seller: Option<CompanyProfile>,
     pub payments: Vec<Payment>,
     pub einvoice: EInvoiceState,
+    /// Issued to a consumer (`pint_ae::consumer`): a simplified tax invoice, not an e-invoice.
+    pub b2c: bool,
     pub online_payment: Option<crate::payments::OnlinePayment>,
     pub created_by: Option<Uuid>,
     pub issued_at: Option<String>,
@@ -214,6 +216,11 @@ impl Stored {
         obj.insert("imported_cutover".into(), json!(self.imported.map(|d| d.to_string())));
         if self.doc.customer.is_none() {
             obj.insert("customer".into(), json!(live_customer));
+        }
+        if !self.issued() {
+            // What issuing it to this customer would make (the issued value is frozen in the document).
+            let b2c = live_customer.is_some_and(|c| pint_ae::consumer(&self.doc.input, &c.data));
+            obj.insert("b2c".into(), json!(b2c));
         }
         obj.insert("totals".into(), json!(totals));
         obj.insert("created_at".into(), json!(rfc3339(self.created_at)));
@@ -752,6 +759,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
     }
     s.doc.type_code = Some(pint_ae::type_code(&s.kind, &s.doc.input.lines).into());
+    s.doc.b2c = pint_ae::consumer(&s.doc.input, &customer.data);
     s.doc.seller = Some(seller);
     s.doc.customer = Some(customer);
     pint_ae::check(&s.doc)?;
@@ -831,13 +839,28 @@ async fn credit_note(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
+    let (s, customer) = credit_note_draft(&st, &ctx, id, None, None, None).await?;
+    Ok((StatusCode::CREATED, Json(s.to_json(customer.as_ref()))).into_response())
+}
+
+/// A draft credit note for an issued invoice (the API, the assistant and plugins): all its lines (a full
+/// credit) unless `lines` are given, for a reason of Art. 61(1) of the VAT law (default C, the
+/// consideration altered). Issuing it stays a separate step. Returns it with the invoice's buyer.
+pub async fn credit_note_draft(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    lines: Option<Vec<Line>>,
+    reason_code: Option<String>,
+    reason: Option<String>,
+) -> AppResult<(Stored, Option<Customer>)> {
     ctx.require(Role::Accountant)?;
-    let orig = load(&st, &ctx, id).await?;
+    let orig = load(st, ctx, id).await?;
     if !orig.issued() || orig.kind != "invoice" {
         return Err(AppError::conflict("conflict", "Credit notes can only be created from issued invoices"));
     }
     let o = &orig.doc.input;
-    let input = InvoiceInput {
+    let mut input = InvoiceInput {
         kind: "credit_note".into(),
         customer_id: o.customer_id,
         issue_date: today().to_string(),
@@ -845,16 +868,18 @@ async fn credit_note(
         exchange_rate: o.exchange_rate,
         transaction_flags: o.transaction_flags.clone(),
         payment_means: o.payment_means.clone(),
-        lines: o.lines.clone(),
+        lines: lines.unwrap_or_else(|| o.lines.clone()),
         credit_note: Some(CreditNoteRef {
             original_invoice_id: Some(orig.id),
             original_number: orig.number.clone(),
             original_issue_date: Some(o.issue_date.clone()),
-            reason_code: "DL8.61.1.C".into(),
-            reason: None,
+            reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
+            reason,
         }),
         ..Default::default()
     };
+    normalize(&mut input);
+    validate(&input)?;
     let new_id = Uuid::now_v7();
     let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
     let mut tx = ctx.begin(&st.db).await?;
@@ -879,7 +904,7 @@ async fn credit_note(
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     };
-    Ok((StatusCode::CREATED, Json(s.to_json(orig.doc.customer.as_ref()))).into_response())
+    Ok((s, orig.doc.customer))
 }
 
 #[derive(Deserialize, Default)]
@@ -1104,10 +1129,18 @@ async fn xml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(U
     if !s.issued() {
         return Err(AppError::conflict("conflict", "Only issued documents have an e-invoice"));
     }
+    if s.doc.b2c {
+        return Err(not_einvoice());
+    }
     let xml = pint_ae::to_xml(s.number.as_deref().unwrap_or_default(), &s.doc)?;
     let filename = format!("attachment; filename=\"{}.xml\"", s.number.unwrap_or_default().replace(['"', '\\'], ""));
     Ok(([(header::CONTENT_TYPE, "application/xml".to_string()), (header::CONTENT_DISPOSITION, filename)], xml)
         .into_response())
+}
+
+/// B2C is outside e-invoicing (`pint_ae::consumer`): its documents have no XML and never reach the ASP.
+fn not_einvoice() -> AppError {
+    AppError::conflict("not_einvoice", "A sale to a consumer (B2C) is a simplified tax invoice, not an e-invoice")
 }
 
 pub async fn submit(
@@ -1122,6 +1155,9 @@ pub async fn submit(
     }
     if s.imported.is_some() {
         return Err(AppError::conflict("imported", "Documents brought over from another app are not e-invoiced here"));
+    }
+    if s.doc.b2c {
+        return Err(not_einvoice());
     }
     // Without a provider reference nothing can be refreshed, so the document may be sent again (same
     // Idempotency-Key); older versions could record "submitted" without one.

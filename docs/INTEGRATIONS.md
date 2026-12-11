@@ -127,7 +127,7 @@ Settings → AI assistant → *Critical actions* (admins):
 
 Core tools added for full control: `issue_invoice`, `submit_einvoice`, `delete_invoice_draft`,
 `delete_customer`, `delete_expense` and `approve_tax_return` (critical); `update_invoice_draft`,
-`update_customer`, `update_expense`, `restore_from_trash`, `request_tax_review` (write); `list_trash`
+`create_credit_note_draft`, `update_customer`, `update_expense`, `restore_from_trash`, `request_tax_review` (write); `list_trash`
 (read). Filing on EmaraTax stays with a person.
 
 ## Connecting assistants

@@ -66,10 +66,40 @@ pub const BACKGROUND: [&str; 3] = ["jobs.background", "events.receive", "webhook
 pub const CONTEXTS: [&str; 6] = ["invoice", "customer", "expense", "bank_line", "filing", "dashboard"];
 pub const SETTING_TYPES: [&str; 5] = ["string", "secret", "number", "boolean", "select"];
 
+/// Host suffixes a manifest may ask for as `net:*.<suffix>`. Each customer of these platforms has its
+/// own subdomain (a Shopify shop is `<shop>.myshopify.com`), so the installer names the exact host at
+/// consent and only that host is granted (docs/PLUGINS.md "Installing"). List a suffix only when every
+/// subdomain of it belongs to one customer of one platform.
+pub const HOST_TEMPLATES: [&str; 1] = ["myshopify.com"];
+
+/// The suffix of a host template (`net:*.myshopify.com` → `myshopify.com`) on [`HOST_TEMPLATES`].
+pub fn template(id: &str) -> Option<&'static str> {
+    let suffix = id.strip_prefix("net:*.")?;
+    HOST_TEMPLATES.iter().copied().find(|s| *s == suffix)
+}
+
+/// Whether granting `grant` is consent to the requested `perm`: the same id or, for a host template,
+/// the exact host the installer named (`net:<one DNS label>.<suffix>`). A template is never granted.
+pub fn grants(perm: &str, grant: &str) -> bool {
+    match template(perm) {
+        None => perm == grant,
+        Some(suffix) => grant
+            .strip_prefix("net:")
+            .and_then(|h| h.strip_suffix(suffix))
+            .and_then(|l| l.strip_suffix('.'))
+            .is_some_and(is_label),
+    }
+}
+
+/// Whether `perm` (as the manifest asks it) is among the `granted` ones.
+pub fn held(perm: &str, granted: &[String]) -> bool {
+    granted.iter().any(|g| grants(perm, g))
+}
+
 /// `(group, risk)` of a permission id, or `None` when it is not grantable.
 pub fn info(id: &str) -> Option<(&'static str, &'static str)> {
     if let Some(host) = id.strip_prefix("net:") {
-        return valid_host(host).then_some(("internet", "high"));
+        return (valid_host(host) || template(id).is_some()).then_some(("internet", "high"));
     }
     CATALOG.iter().find(|p| p.id == id).map(|p| (p.group, p.risk))
 }
@@ -78,20 +108,22 @@ pub fn is_critical(id: &str) -> bool {
     info(id).is_some_and(|(_, risk)| risk == "critical")
 }
 
+/// One DNS label: 1 to 63 lowercase letters, digits and hyphens, no hyphen at either end.
+fn is_label(l: &str) -> bool {
+    (1..=63).contains(&l.len())
+        && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !l.starts_with('-')
+        && !l.ends_with('-')
+}
+
 /// An exact public host name: lowercase labels, a dot, no wildcard, port, IP address or local name.
 pub fn valid_host(h: &str) -> bool {
     let labels: Vec<&str> = h.split('.').collect();
-    let label_ok = |l: &&str| {
-        (1..=63).contains(&l.len())
-            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-    };
     let tld = labels.last().copied().unwrap_or_default();
     let local = ["localhost", "local", "internal", "intranet", "lan", "home", "corp", "arpa"].contains(&tld);
     h.len() <= 253
         && labels.len() >= 2
-        && labels.iter().all(label_ok)
+        && labels.iter().all(|l| is_label(l))
         // An all-numeric top-level label is an IPv4 address in disguise.
         && !tld.bytes().all(|b| b.is_ascii_digit())
         && !local
@@ -221,7 +253,11 @@ impl Manifest {
     pub fn asks(&self, id: &str) -> bool {
         self.permissions.iter().any(|p| p.id == id)
     }
-    /// The hosts it may call (`net:` permissions).
+    /// Whether granting `grant` gives one of the permissions it asks (see [`grants`]).
+    pub fn covers(&self, grant: &str) -> bool {
+        self.permissions.iter().any(|p| grants(&p.id, grant))
+    }
+    /// The hosts it may call (`net:` permissions; `*.<suffix>` for a host template).
     pub fn hosts(&self) -> Vec<String> {
         self.permissions.iter().filter_map(|p| p.id.strip_prefix("net:").map(str::to_string)).collect()
     }
@@ -554,7 +590,31 @@ mod tests {
         }
         assert_eq!(info("net:secure.telr.com"), Some(("internet", "high")));
         assert_eq!(info("net:*"), None);
+        assert_eq!(info("net:*.myshopify.com"), Some(("internet", "high")));
+        assert_eq!(info("net:*.evil.com"), None);
+        assert_eq!(info("net:*.shop.myshopify.com"), None);
         assert!(is_critical("payments.record") && !is_critical("sales.read"));
+    }
+
+    #[test]
+    fn a_host_template_is_granted_as_one_named_host() {
+        let t = "net:*.myshopify.com";
+        assert!(grants(t, "net:my-store.myshopify.com") && grants(t, "net:a1.myshopify.com"));
+        for bad in [
+            t,
+            "net:myshopify.com",
+            "net:a.b.myshopify.com",
+            "net:-x.myshopify.com",
+            "net:My-Store.myshopify.com",
+            "net:my_store.myshopify.com",
+            "net:evilmyshopify.com",
+            "net:my-store.myshopify.com.evil.com",
+            "my-store.myshopify.com",
+        ] {
+            assert!(!grants(t, bad), "{bad}");
+        }
+        assert!(grants("net:secure.telr.com", "net:secure.telr.com") && !grants("net:a.telr.com", "net:b.telr.com"));
+        assert!(held(t, &["ui.extend".into(), "net:x.myshopify.com".into()]) && !held(t, &[t.into()]));
     }
 
     #[test]

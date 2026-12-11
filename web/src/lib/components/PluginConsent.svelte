@@ -1,10 +1,10 @@
 <script lang="ts">
 	// Install / update consent (docs/PLUGINS.md "Installing"): who published the package, then one unticked box per
 	// permission and per site. Required ones must be ticked; an unverified publisher needs an owner and the
-	// "I understand the risks" box. Nothing is stored until Install.
+	// "I understand the risks" box. A host template asks for the one site it may call. Nothing is stored until Install.
 	import { post } from '#lib/api.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
-	import { comboLive, consentList, initialGrant, loc, missingRequired, type Inspection, type Install } from '#lib/plugins.ts';
+	import { comboLive, concreteGrant, consentList, hostSuffix, initialGrant, loc, missingRequired, namedLabel, type Inspection, type Install } from '#lib/plugins.ts';
 	import { fieldErrors, isOwner, toast, toastError } from '#lib/state.svelte.ts';
 	import Icon from './Icon.svelte';
 	import Modal from './Modal.svelte';
@@ -18,6 +18,7 @@
 	}: { cid: string; ins: Inspection | null; pkg: unknown; oninstalled: (i: Install) => void } = $props();
 
 	let granted = $state<string[]>([]);
+	let hosts = $state<Record<string, string>>({});
 	let accept = $state(false);
 	let busy = $state(false);
 	let error = $state('');
@@ -25,11 +26,14 @@
 	const list = $derived(ins ? consentList(ins) : []);
 	const owner = $derived(isOwner());
 	const missing = $derived(missingRequired(list, granted));
-	const canInstall = $derived(!!ins && !busy && !missing.length && (ins.verified || (owner && accept)));
+	const grant = $derived(concreteGrant(granted, hosts));
+	const canInstall = $derived(!!ins && !busy && !missing.length && grant !== null && (ins.verified || (owner && accept)));
 
 	$effect(() => {
 		if (!ins) return;
 		granted = initialGrant(ins, consentList(ins));
+		const before = ins.installed?.granted ?? [];
+		hosts = Object.fromEntries(ins.permissions.filter((p) => hostSuffix(p.id)).map((p) => [p.id, namedLabel(p.id, before)]));
 		accept = false;
 		error = '';
 	});
@@ -39,7 +43,7 @@
 		busy = true;
 		error = '';
 		try {
-			const res = await post<Install>(`/api/companies/${cid}/plugins`, { package: pkg, granted, accept_risks: ins.verified ? undefined : accept });
+			const res = await post<Install>(`/api/companies/${cid}/plugins`, { package: pkg, granted: grant, accept_risks: ins.verified ? undefined : accept });
 			toast(t(ins.installed ? 'plg.updated' : 'plg.installed', { name: res.name }));
 			ins = null;
 			oninstalled(res);
@@ -92,7 +96,7 @@
 				<h3>{t('plg.permissions')}</h3>
 				{#if list.length}
 					<p class="small muted">{t('plg.permissions_hint')}</p>
-					<PluginPermissions id="consent" items={list} bind:granted added={ins.added} {owner} />
+					<PluginPermissions id="consent" items={list} bind:granted bind:hosts added={ins.added} {owner} />
 				{:else}
 					<p class="small muted">{t('plg.no_perms')}</p>
 				{/if}

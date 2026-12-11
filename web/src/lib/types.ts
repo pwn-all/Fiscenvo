@@ -218,6 +218,8 @@ export type Invoice = InvoiceInput & {
 	payments: Payment[];
 	totals: Totals;
 	einvoice: { status: EinvoiceStatus; asp_ref?: string; message?: string; updated_at?: string };
+	/** Sold to a consumer (an individual without TRN or TIN): a simplified tax invoice, never an e-invoice. On a draft: what issuing makes it. */
+	b2c?: boolean;
 	online_payment?: OnlinePayment;
 	/** Brought over from another app at this cut-over date: never e-invoiced here, not in VAT returns. */
 	imported_cutover?: string | null;

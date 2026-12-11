@@ -8,7 +8,7 @@ import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, licenceNotice } from './notices.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { niceTicks } from './chart.ts';
-import { comboLive, consentList, describe, GROUPS, groupPerms, initialGrant, loc, missingRequired, widgetKind, type Perm } from './plugins.ts';
+import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
 import { readFileSync } from 'node:fs';
 import { en } from './i18n/dicts.ts';
 import { ru } from './i18n/locales/ru.ts';
@@ -462,6 +462,15 @@ test('plugin consent: sites as own boxes, groups in catalogue order, required an
 	assert.equal(loc({ en: 'Pay' }, 'ar'), 'Pay');
 	assert.equal(loc('Plain', 'en'), 'Plain');
 	assert.deepEqual([widgetKind(42), widgetKind({ value: 1, caption: 'x' }), widgetKind(['a']), widgetKind({ columns: ['a'], rows: [] })], ['number', 'number', 'list', 'table']);
+	// A host template is granted as the one site typed for it (one DNS label), pasted URLs included.
+	const shop = 'net:*.myshopify.com';
+	assert.equal(labelOf(' https://My-Store.myshopify.com/admin ', 'myshopify.com'), 'my-store');
+	assert.deepEqual(concreteGrant(['ui.extend', shop], { [shop]: 'my-store' }), ['ui.extend', 'net:my-store.myshopify.com']);
+	for (const bad of ['', 'a.b', '-x', 'my_store', 'x.evil.com']) assert.equal(concreteGrant([shop], { [shop]: bad }), null, bad);
+	assert.deepEqual(concreteGrant(['ui.extend'], {}), ['ui.extend'], 'unticked: nothing to name');
+	const installed = { id: 'i', version: '1', granted: ['ui.extend', 'net:my-store.myshopify.com'] };
+	assert.equal(namedLabel(shop, installed.granted), 'my-store');
+	assert.deepEqual(initialGrant({ installed }, [perm(shop, 'internet', true)]), [shop], 'an update keeps the named site ticked');
 });
 
 test('plugin strings: every catalogue permission of docs/PLUGINS.md, group and risk has a description', () => {

@@ -525,7 +525,6 @@ async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult
         type_code: s.doc.type_code.clone(),
         input: s.doc.input.clone(),
         seller,
-        buyer,
         pay_url: s
             .doc
             .online_payment
@@ -534,6 +533,13 @@ async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult
             .map(|o| o.url.clone()),
         totals,
         uuid: s.doc.uuid,
+        // A draft is shown as issuing it now would make it.
+        simplified: if s.issued() {
+            s.doc.b2c
+        } else {
+            buyer.as_ref().is_some_and(|c| crate::pint_ae::consumer(&s.doc.input, &c.data))
+        },
+        buyer,
     })
 }
 
@@ -554,6 +560,7 @@ async fn quote_print(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<pd
         totals: q.totals(),
         pay_url: None,
         uuid: None,
+        simplified: false,
     })
 }
 
@@ -605,7 +612,8 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
             Ok(DocView {
                 kind,
                 id,
-                xml: Some(pint_ae::to_xml(&number, &s.doc)?),
+                // A sale to a consumer is not an e-invoice: no PINT AE XML to attach.
+                xml: if s.doc.b2c { None } else { Some(pint_ae::to_xml(&number, &s.doc)?) },
                 number,
                 json,
                 seller: print.seller.clone(),

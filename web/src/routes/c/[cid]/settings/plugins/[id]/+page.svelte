@@ -8,7 +8,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { i18n, t } from '#lib/i18n/index.svelte.ts';
-	import { describe, loc, type Install, type Policy } from '#lib/plugins.ts';
+	import { concreteGrant, describe, loc, type Install, type Policy } from '#lib/plugins.ts';
 	import { errorText, fieldErrors, isAdmin, isOwner, toast, toastError } from '#lib/state.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -31,6 +31,7 @@
 	let keep = $state<string[]>([]);
 	let reOpen = $state(false);
 	let accepting = $state<string[]>([]);
+	let hosts = $state<Record<string, string>>({});
 
 	function fill(next: Install) {
 		p = next;
@@ -83,8 +84,13 @@
 		act('settings', () => put<Install>(`${base}/settings`, { values, secrets: typed }), t('plg.settings_saved'));
 	}
 
+	// A host template among them is accepted as the one site typed for it.
+	const acceptGrant = $derived(concreteGrant(accepting, hosts));
+
 	async function accept() {
-		if (await act('perms', () => put<Install>(`${base}/permissions`, { granted: [...p!.granted, ...accepting] }), t('plg.perms_saved'))) reOpen = false;
+		if (!acceptGrant) return;
+		const granted = [...p!.granted, ...acceptGrant];
+		if (await act('perms', () => put<Install>(`${base}/permissions`, { granted }), t('plg.perms_saved'))) reOpen = false;
 	}
 
 	async function kill() {
@@ -283,11 +289,11 @@
 	<Modal bind:open={reOpen} title={t('plg.reconsent_title', { name: p.name })} wide>
 		<div class="stack">
 			<p class="small muted">{t('plg.pending_body', { version: p.version, n: p.pending.length })}</p>
-			<PluginPermissions id="pending" items={pendingItems} bind:granted={accepting} added={p.pending} owner={isOwner()} />
+			<PluginPermissions id="pending" items={pendingItems} bind:granted={accepting} bind:hosts added={p.pending} owner={isOwner()} />
 			{#if !isOwner() && pendingItems.some((x) => x.critical)}<p class="small muted">{t('plg.critical_owner')}</p>{/if}
 			<div class="row end">
 				<button type="button" class="btn" onclick={() => (reOpen = false)}>{t('common.cancel')}</button>
-				<button type="button" class="btn primary" onclick={accept} disabled={!!busy || !accepting.length}>{t('plg.allow_selected')}</button>
+				<button type="button" class="btn primary" onclick={accept} disabled={!!busy || !accepting.length || !acceptGrant}>{t('plg.allow_selected')}</button>
 			</div>
 		</div>
 	</Modal>

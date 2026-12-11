@@ -630,6 +630,168 @@ async fn actions_widgets_and_a_payment_provider() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_host_template_grants_the_one_shop_named_at_install() {
+    let Some(mut w) = world(|cfg| {
+        let fake = cfg.plugins.test_hosts[0].1;
+        cfg.plugins.test_hosts.push(("my-store.myshopify.com".into(), fake));
+        cfg.plugins.test_hosts.push(("other-store.myshopify.com".into(), fake));
+    })
+    .await
+    else {
+        return;
+    };
+    let base = w.base.clone();
+    let mut m = probe("1.0.0", &["net:*.myshopify.com"]);
+    m["permissions"][1]["required"] = json!(true);
+    let pkg = package(&m, PROBE, &TRUSTED);
+    let seen = w.owner.ok("POST", &format!("{base}/plugins/inspect"), Some(json!({ "package": pkg }))).await;
+    assert_eq!(seen["hosts"], json!(["*.myshopify.com"]));
+    assert_eq!(seen["permissions"][1]["group"], "internet");
+    // Other suffixes are not templates (checked in the manifest unit tests too).
+    let mut other = m.clone();
+    other["permissions"][1]["id"] = json!("net:*.example.com");
+    let (_, err) = w
+        .owner
+        .call("POST", &format!("{base}/plugins/inspect"), Some(json!({ "package": package(&other, PROBE, &TRUSTED) })))
+        .await;
+    assert_eq!(err["fields"]["manifest.permissions.1.id"], "invalid");
+
+    // The grant names one exact shop: one DNS label in front of the suffix.
+    let plugins = format!("{base}/plugins");
+    for (granted, code) in [
+        (json!(["ui.extend"]), "required_missing"),
+        (json!(["ui.extend", "net:*.myshopify.com"]), "invalid"),
+        (json!(["ui.extend", "net:a.b.myshopify.com"]), "invalid"),
+        (json!(["ui.extend", "net:-shop.myshopify.com"]), "invalid"),
+        (json!(["ui.extend", "net:My-Store.myshopify.com"]), "invalid"),
+        (json!(["ui.extend", "net:my_store.myshopify.com"]), "invalid"),
+        (json!(["ui.extend", "net:my-store.evil.com"]), "invalid"),
+        (json!(["ui.extend", "net:my-store.myshopify.com", "net:other-store.myshopify.com"]), "invalid"),
+    ] {
+        let (status, err) = w.owner.call("POST", &plugins, Some(json!({ "package": pkg, "granted": granted }))).await;
+        assert_eq!(
+            (status, err["fields"]["granted"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+            "{granted}"
+        );
+    }
+    let id = w.install(&m, PROBE, &TRUSTED, &["ui.extend", "net:my-store.myshopify.com"]).await;
+    let i = w.owner.ok("GET", &format!("{plugins}/{id}"), None).await;
+    assert_eq!(
+        (i["granted"].clone(), i["pending"].clone()),
+        (json!(["ui.extend", "net:my-store.myshopify.com"]), json!([]))
+    );
+
+    // Only that host can be called.
+    let calls = json!([
+        { "fn": "http", "arg": { "url": "https://my-store.myshopify.com/api/time/current/zone" } },
+        { "fn": "http", "arg": { "url": "https://other-store.myshopify.com/api/time/current/zone" } },
+        { "fn": "http", "arg": { "url": "https://x.my-store.myshopify.com/api/time/current/zone" } },
+        { "fn": "http", "arg": { "url": "https://myshopify.com/api/time/current/zone" } }
+    ]);
+    w.script(&id, calls.clone()).await;
+    let mut owner = w.owner.clone();
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!(r[0]["ok"]["status"], 200, "{r}");
+    for (n, denied) in r.as_array().unwrap().iter().enumerate().skip(1) {
+        assert_eq!(denied["error"], "permission_denied", "call {n}: {r}");
+    }
+
+    // An update keeps the named shop; consent rules are unchanged (an admin may name another one).
+    let v2 = probe("1.1.0", &["net:*.myshopify.com", "crm.read"]);
+    let updated =
+        w.owner.ok("POST", &plugins, Some(json!({ "package": package(&v2, PROBE, &TRUSTED), "granted": [] }))).await;
+    assert_eq!(updated["granted"], json!(["ui.extend", "net:my-store.myshopify.com"]));
+    assert_eq!(updated["pending"], json!(["crm.read"]));
+    let mut admin = w.member("admin").await;
+    let moved = admin
+        .ok(
+            "PUT",
+            &format!("{plugins}/{id}/permissions"),
+            Some(json!({ "granted": ["ui.extend", "net:other-store.myshopify.com"] })),
+        )
+        .await;
+    assert_eq!(moved["granted"], json!(["ui.extend", "net:other-store.myshopify.com"]));
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!((r[0]["error"].as_str(), r[1]["ok"]["status"].as_u64()), (Some("permission_denied"), Some(200)), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sales_write_makes_credit_note_drafts_but_never_issues_them() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let m = probe("1.0.0", &["sales.write", "sales.issue"]);
+    let id = w.install(&m, PROBE, &TRUSTED, &["ui.extend", "sales.write"]).await;
+    let customer = w.customer().await;
+    let inv = w.invoice(&customer).await;
+    let draft = w
+        .owner
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-12-01",
+                         "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_price": "10", "tax_category": "S" }] })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let refund = json!({ "invoice": inv, "reason_code": "DL8.61.1.C", "reason": "Shop refund 9876",
+                         "lines": [{ "description": "Refund", "quantity": "1", "unit_price": "100", "tax_category": "S" }] });
+    w.script(
+        &id,
+        json!([
+            { "fn": "write", "arg": { "op": "create_credit_note_draft", "input": refund } },
+            { "fn": "write", "arg": { "op": "create_credit_note_draft", "input": { "invoice": inv, "reason_code": "DL8.61.1.A" } } },
+            { "fn": "write", "arg": { "op": "create_credit_note_draft", "input": { "invoice": draft } } },
+            { "fn": "read", "arg": { "op": "create_credit_note_draft", "input": { "invoice": inv } } },
+            { "fn": "write", "arg": { "op": "create_credit_note_draft", "input": { "invoice": inv, "reason_code": "X" } } }
+        ]),
+    )
+    .await;
+    let mut owner = w.owner.clone();
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!(
+        (r[0]["ok"]["created"]["kind"].as_str(), r[0]["ok"]["created"]["total"].as_str()),
+        (Some("credit_note"), Some("105.00")),
+        "{r}"
+    );
+    assert_eq!(r[1]["ok"]["created"]["total"], "1050.00", "without lines: the whole invoice");
+    assert_eq!(r[2]["error"], "conflict", "only issued invoices are credited");
+    assert_eq!(r[3]["fields"]["op"], "use_write");
+    assert_eq!(r[4]["fields"]["credit_note.reason_code"], "invalid", "validated as in the app");
+    let cn_id = r[0]["ok"]["created"]["id"].as_str().unwrap().to_string();
+    let cn = w.owner.ok("GET", &format!("{base}/invoices/{cn_id}"), None).await;
+    assert_eq!((cn["status"].as_str(), cn["kind"].as_str()), (Some("draft"), Some("credit_note")));
+    assert_eq!(cn["credit_note"]["original_invoice_id"], inv.as_str());
+    assert_eq!(
+        (cn["credit_note"]["reason_code"].as_str(), cn["credit_note"]["reason"].as_str()),
+        (Some("DL8.61.1.C"), Some("Shop refund 9876"))
+    );
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'invoice.draft_created' \
+         AND details->>'invoice_id' = $2 AND details->>'from' = $3)",
+    )
+    .bind(w.cid.parse::<Uuid>().unwrap())
+    .bind(&cn_id)
+    .bind(&inv)
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert!(audited);
+
+    // Issuing it is sales.issue, critical; without sales.write nothing is made.
+    w.script(&id, json!([{ "fn": "write", "arg": { "op": "issue_invoice", "input": { "invoice": cn_id } } }])).await;
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!(r[0]["error"], "permission_denied", "{r}");
+    w.owner.ok("PUT", &format!("{base}/plugins/{id}/permissions"), Some(json!({ "granted": ["ui.extend"] }))).await;
+    w.script(&id, json!([{ "fn": "write", "arg": { "op": "create_credit_note_draft", "input": { "invoice": inv } } }]))
+        .await;
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!(r[0]["error"], "permission_denied", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn background_work_kill_switch_and_uninstall() {
     let Some(mut w) = world(|_| {}).await else { return };
     let base = w.base.clone();

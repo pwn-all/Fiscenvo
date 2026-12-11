@@ -141,7 +141,15 @@ export const en = {
 	'pub.print': 'Print / PDF',
 	'pub.pay': 'Pay online',
 	'pub.secure': 'Encrypted link: the document was decrypted in your browser.',
-	'pub.from': 'From {company}'
+	'pub.from': 'From {company}',
+
+	// Sales to consumers (B2C): simplified tax invoices, outside e-invoicing (docs/E-INVOICING.md)
+	'p.simplified_tax_invoice': 'Simplified Tax Invoice',
+	'b2c.badge': 'Simplified · B2C',
+	'b2c.issued': 'Not an e-invoice: a sale to a consumer. UAE e-invoicing covers business and government buyers only, so it is never sent to your e-invoicing provider. It is numbered and counted in your VAT return like any tax invoice.',
+	'b2c.draft': 'Sold to a consumer: issuing makes it a simplified tax invoice, numbered and counted in your VAT return, but not an e-invoice (never sent to your provider).',
+	'b2c.customer': 'Consumer (B2C): an individual without a TRN or TIN. Invoices to this customer are simplified tax invoices: numbered and counted in your VAT return, but not e-invoices. Add the TRN if this customer is registered for VAT.',
+	'err.not_einvoice': 'A sale to a consumer is a simplified tax invoice, not an e-invoice: it is not sent to your provider.'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -285,5 +293,12 @@ export const ar: Record<keyof typeof en, string> = {
 	'pub.print': 'طباعة / PDF',
 	'pub.pay': 'الدفع عبر الإنترنت',
 	'pub.secure': 'رابط مشفّر: فُكّ تشفير المستند في متصفحك.',
-	'pub.from': 'من {company}'
+	'pub.from': 'من {company}',
+
+	'p.simplified_tax_invoice': 'فاتورة ضريبية مبسطة',
+	'b2c.badge': 'مبسطة · للمستهلك',
+	'b2c.issued': 'ليست فاتورة إلكترونية: بيع لمستهلك. يشمل نظام الفوترة الإلكترونية في الإمارات المشترين من الشركات والجهات الحكومية فقط، لذلك لا تُرسل أبدًا إلى مزوّد الفوترة الإلكترونية. وهي مرقّمة وتُحتسب في إقرار ضريبة القيمة المضافة مثل أي فاتورة ضريبية.',
+	'b2c.draft': 'بيع لمستهلك: عند إصدارها تصبح فاتورة ضريبية مبسطة، مرقّمة وتُحتسب في إقرار ضريبة القيمة المضافة، لكنها ليست فاتورة إلكترونية (لا تُرسل إلى مزوّدك).',
+	'b2c.customer': 'مستهلك (B2C): فرد بلا رقم تسجيل ضريبي (TRN) أو رقم تعريف ضريبي (TIN). الفواتير لهذا العميل فواتير ضريبية مبسطة: مرقّمة وتُحتسب في إقرار ضريبة القيمة المضافة، لكنها ليست فواتير إلكترونية. أضف رقم التسجيل الضريبي إذا كان العميل مسجّلًا في ضريبة القيمة المضافة.',
+	'err.not_einvoice': 'البيع لمستهلك فاتورة ضريبية مبسطة وليس فاتورة إلكترونية: لا يُرسل إلى مزوّدك.'
 };

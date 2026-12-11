@@ -103,8 +103,8 @@ fn parse(v: &Value) -> Result<Order, String> {
     let (action, follow_ups) = match v["fulfillment"]["fulfillmentStatus"].as_str().unwrap_or_default() {
         "SHIPPED" => (review.map_or(Action::Book, Action::Review), Vec::new()),
         "CANCELLED" => {
-            let title = format!("Credit note: {label} was cancelled after it was booked");
-            (Action::Skip, vec![FollowUp { key: "cancelled".into(), title }])
+            let what = format!("{label} was cancelled after it was booked");
+            (Action::Skip, vec![FollowUp { key: "cancelled".into(), what, amount: None }])
         }
         _ => (Action::Wait, Vec::new()),
     };
@@ -325,7 +325,7 @@ mod tests {
         };
         let cancelled = with(&|v| v["fulfillment"]["fulfillmentStatus"] = json!("CANCELLED"));
         assert_eq!(cancelled.action, Action::Skip);
-        assert_eq!(cancelled.follow_ups[0].key, "cancelled");
+        assert_eq!((cancelled.follow_ups[0].key.as_str(), cancelled.follow_ups[0].amount), ("cancelled", None));
         assert_eq!(with(&|v| v["fulfillment"]["fulfillmentStatus"] = json!("UNSHIPPED")).action, Action::Wait);
         let missing = with(&|v| v["orderItems"][0]["proceeds"] = json!(null));
         assert!(matches!(missing.action, Action::Review(w) if w.contains("no amount")));

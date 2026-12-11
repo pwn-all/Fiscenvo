@@ -2,8 +2,8 @@
 
 Brings a seller's Amazon.ae orders into the books: each shipped order becomes one **draft invoice**, with
 the 5% UAE VAT worked out from Amazon's VAT-inclusive amounts. An order cancelled after it was booked
-becomes a task to issue a credit note. With the *Issue invoices* setting on (and the permission granted)
-it also issues the drafts.
+becomes a **draft credit note**. With the *Issue invoices* setting on (and the permission granted) it also
+issues the invoice drafts.
 
 It uses the Selling Partner API (SP-API) with the seller's own **private** app, authorised by the seller
 for their account: no Fiscenvo app sits in between. Source: [`plugins/amazon`](../../plugins/amazon), with
@@ -21,7 +21,7 @@ Orders fulfilled by Amazon (FBA) and by the seller are both booked: the seller i
 | --- | --- |
 | Order `SHIPPED` | One draft invoice, in AED, billed to the customer named in the settings. Date: the order's placing date in Dubai (UTC+4). Notes: the Amazon order id |
 | Order item | One goods line (`G`): quantity, and the item's `proceedsTotal`, which is what the buyer paid for it: its price, delivery, gift wrap and cash-on-delivery fee, after promotions, VAT included. HS code: the *HS code of your goods* setting |
-| Order `CANCELLED` after it was booked | A task *Credit note: Amazon.ae order … was cancelled after it was booked* |
+| Order `CANCELLED` after it was booked | A draft credit note of the whole invoice, reason *supply cancelled* (`DL8.61.1.A`), once |
 | Order `CANCELLED` before it was booked | Remembered, nothing booked |
 | An item without an amount, in another currency or negative | Not booked: a task *Book Amazon.ae order … by hand* |
 
@@ -45,22 +45,24 @@ drafts (or books those orders by hand).
 **Issuing.** Off by default. Issuing gives the invoice its legal number and cannot be undone, so it needs
 the critical permission `sales.issue` and the *Issue invoices* setting. From the Sync button the member is
 asked to confirm; in the background it is logged as a critical plugin action. A draft that Fiscenvo will
-not issue stays a draft and the reason is shown in the last-run status. **Today that is every sale to a
-consumer:** every document Fiscenvo issues is a PINT AE e-invoice, which needs the buyer's TIN, and B2C
-supplies (out of scope of e-invoicing) have no simplified tax invoice in Fiscenvo yet. Drafts are not in
-the VAT return; the return lists them under `drafts_in_period`.
+not issue stays a draft and the reason is shown in the last-run status. Sales billed to a **consumer**
+customer (kind *individual*, no TRN or TIN, as in the setup below) are issued as simplified tax invoices:
+numbered and in the VAT return, but not e-invoices, so they are never sent to your e-invoicing provider
+([E-INVOICING.md](../E-INVOICING.md#sales-to-consumers-b2c)). Drafts are not in the VAT return; the
+return lists them under `drafts_in_period`.
 
-**Refunds and returns.** Fiscenvo has no operation that lets a plugin create a credit note, so a
-cancellation of a booked order becomes a task with the draft's id. Refunds after delivery (returns) are
-**not in the Orders API** (they are in the Finances API, behind the Finance and Accounting role): issue
-their credit notes from Seller Central's refund reports.
+**Refunds and returns.** A cancellation of a booked order becomes a **draft credit note** crediting the
+whole invoice (`create_credit_note_draft`), once; you review and issue it, the plugin never does. When the
+invoice is still a draft (or Fiscenvo refuses the note) a task asks you to correct the draft instead.
+Refunds after delivery (returns) are **not in the Orders API** (they are in the Finances API, behind the
+Finance and Accounting role): issue their credit notes from Seller Central's refund reports.
 
 **Fees.** Not booked. Amazon bills its selling and fulfilment fees on its own documents; book them from
 those as expenses. Booking them per order would count them twice and the VAT treatment depends on the
 bill.
 
 **Once and only once.** The plugin keeps a map of Amazon order ids in its storage. Every step (draft,
-issue, each task) is saved before the next, so a run stopped anywhere continues where it was, on the same
+issue, each credit note or task) is saved before the next, so a run stopped anywhere continues where it was, on the same
 page of results; a second run at the same time (the button during a background run) merges its map with
 the stored one and re-checks it before creating a draft. The next search starts at the
 `lastUpdatedBefore` Amazon returned (or the latest update seen), so nothing falls between two runs.
@@ -100,8 +102,8 @@ signature is needed.
 | `net:api.amazon.com` | yes | Login with Amazon: the access token |
 | `net:sellingpartnerapi-eu.amazon.com` | yes | SP-API EU endpoint (serves Amazon.ae): the orders |
 | `customers.read` | yes | Finds the customer named in the settings |
-| `sales.write` | yes | Creates the draft invoices |
-| `crm.write` | yes | A task per cancellation and per order to book by hand |
+| `sales.write` | yes | Creates the draft invoices and the draft credit notes |
+| `crm.write` | yes | A task per order to book by hand and per cancellation it cannot credit itself |
 | `secrets.store` | yes | The LWA client ID, client secret and refresh token |
 | `ui.extend` | yes | The Sync button and the widget |
 | `jobs.background` | no | Sync every hour |
@@ -116,7 +118,7 @@ signature is needed.
 - The invoice date is the order's placing date, not its shipping date.
 - The plugin remembers 1,000 orders. Older ones are forgotten and their later cancellations are not
   followed up; it never books a forgotten order again.
-- Up to 60 changes (drafts, issues, tasks) per run; the rest follows in the next run.
+- Up to 60 changes (drafts, issues, credit notes, tasks) per run; the rest follows in the next run.
 - Not checked against Amazon: there are no SP-API credentials in this project's tests; the requests and
   the parsing are tested against the official Orders API v2026-01-01 model and its examples. Unconfirmed
   there: which role the 2026-01-01 `searchOrders` needs (the role table names only v0 operations), and the

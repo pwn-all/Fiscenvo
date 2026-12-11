@@ -22,7 +22,9 @@
 				? bi('p.credit_note')
 				: invoice.type_code === '480'
 					? bi('p.invoice_out_of_scope')
-					: bi('p.tax_invoice')
+					: invoice.b2c
+						? bi('p.simplified_tax_invoice')
+						: bi('p.tax_invoice')
 	);
 	const buyer = $derived(invoice.customer);
 	const foreign = $derived(invoice.currency !== 'AED');

@@ -68,6 +68,38 @@ export const RISK_TONE: Record<Risk, string> = { low: 'ok', medium: 'info', high
 
 export const isHost = (id: string) => id.startsWith('net:');
 
+/** `net:*.myshopify.com` → `myshopify.com`: a host template, granted as the one site the installer names. */
+export const hostSuffix = (id: string) => (id.startsWith('net:*.') ? id.slice(6) : null);
+
+/** One DNS label, as the server checks it. */
+export const isLabel = (s: string) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s);
+
+/** The label typed for a template, from what a person may paste (`https://My-Store.myshopify.com/`). */
+export function labelOf(typed: string, suffix: string) {
+	const h = typed.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+	return h.endsWith(`.${suffix}`) ? h.slice(0, -suffix.length - 1) : h;
+}
+
+/** The label of the site already granted for a host template, or ''. */
+export function namedLabel(id: string, granted: string[]) {
+	const suffix = hostSuffix(id);
+	if (!suffix) return '';
+	const hit = granted.map((g) => (g.startsWith('net:') && g.endsWith(`.${suffix}`) ? g.slice(4, -suffix.length - 1) : '')).find(isLabel);
+	return hit ?? '';
+}
+
+/** The grant to send: each ticked host template replaced by the site named for it; `null` while one is missing or invalid. */
+export function concreteGrant(granted: string[], typed: Record<string, string>): string[] | null {
+	const out: string[] = [];
+	for (const id of granted) {
+		const suffix = hostSuffix(id);
+		const label = suffix ? labelOf(typed[id] ?? '', suffix) : '';
+		if (suffix && !isLabel(label)) return null;
+		out.push(suffix ? `net:${label}.${suffix}` : id);
+	}
+	return out;
+}
+
 /** A label in the reader's language, English when the plugin has none. */
 export const loc = (l: Label | string | undefined, locale: string) => (typeof l === 'string' ? l : (l && ((locale === 'ar' && l.ar) || l.en)) || '');
 
@@ -104,7 +136,8 @@ export const missingRequired = (perms: Perm[], granted: string[]) => perms.filte
 export const comboLive = (c: Combo, granted: string[]) => c.permissions.every((id) => granted.includes(id));
 
 /** Ticks a fresh dialog starts with: none for a new plugin; for an update, what is already granted and still asked. */
-export const initialGrant = (ins: Pick<Inspection, 'installed'>, perms: Perm[]) => (ins.installed ? perms.map((p) => p.id).filter((id) => ins.installed!.granted.includes(id)) : []);
+export const initialGrant = (ins: Pick<Inspection, 'installed'>, perms: Perm[]) =>
+	ins.installed ? perms.map((p) => p.id).filter((id) => ins.installed!.granted.includes(id) || namedLabel(id, ins.installed!.granted) !== '') : [];
 
 /** Shape of a widget's data, so the dashboard picks how to draw it. */
 export function widgetKind(d: WidgetData): 'number' | 'list' | 'table' {
