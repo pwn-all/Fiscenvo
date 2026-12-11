@@ -1443,6 +1443,12 @@ pub async fn approve(
         return Err(AppError::conflict("checklist_incomplete", format!("Not confirmed yet: {missing:?}")));
     }
     let (live, _, _) = figures(&st, &ctx, &f).await?;
+    if kind == "excise" && excise::deductible_negative(&live) {
+        return Err(AppError::conflict(
+            "deductible_negative",
+            "Box 7 (deductible tax) is below zero: reduce the negative correction before approving",
+        ));
+    }
     f.data.approved = Some(Approved {
         by: ctx.auth.name.clone(),
         at: rfc3339(OffsetDateTime::now_utc()),

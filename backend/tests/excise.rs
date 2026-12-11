@@ -698,3 +698,75 @@ async fn notes_counts_and_corrections() {
         "pre-registration sale: no excise"
     );
 }
+
+/// A negative box 7 correction saved while a deduction covered it cannot be approved once that deduction
+/// is gone (here the zone status changed before any excise return was filed).
+#[tokio::test]
+async fn approval_refuses_a_negative_box_7() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@box7.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Drinks LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let stock = format!("{base}/stock");
+    let settings = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                           "activities": ["importer", "warehouse_keeper"] });
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await;
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let zone = ceo
+        .ok("POST", &format!("{stock}/locations"), Some(json!({ "name": "Bonded", "designated_zone": "DZ-0004" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let energy =
+        item(&mut ceo, &base, "Volt Energy", "VOLT", json!({ "category": "energy", "retail_price": "10" })).await;
+    movement(
+        &mut ceo,
+        &base,
+        &energy,
+        json!({ "kind": "receipt", "date": "2026-10-02", "quantity": "100", "unit_cost": "4", "excise": "import", "location_id": main }),
+    )
+    .await;
+    // Duty-paid goods into the zone: 20 × 5 deductible.
+    let tr = ceo
+        .ok("POST", &format!("{stock}/transfers"),
+            Some(json!({ "from_location_id": main, "to_location_id": zone, "lines": [{ "item_id": energy, "quantity": "20" }] })))
+        .await;
+    let tr_url = format!("{stock}/transfers/{}", tr["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{tr_url}/send"), Some(json!({ "date": "2026-10-05" }))).await;
+    ceo.ok("POST", &format!("{tr_url}/receive"), Some(json!({ "date": "2026-10-05" }))).await;
+    let oct = format!("{base}/filings/excise/2026-10-01");
+    let f = ceo.ok("PUT", &oct, Some(json!({ "adjustments": { "7": "-60" } }))).await;
+    assert_eq!(boxed(&f, "7").1, d("40"));
+
+    // No return filed yet: the zone can still become an ordinary location, and the deduction goes.
+    ceo.ok("PUT", &format!("{stock}/locations/{zone}"), Some(json!({ "name": "Bonded" }))).await;
+    assert_eq!(boxed(&ceo.ok("GET", &oct, None).await, "7").1, d("-60"));
+    for item in
+        ["movements_complete", "zones_reconciled", "deductions_evidenced", "stockpiling_reviewed", "figures_reconciled"]
+    {
+        ceo.ok("POST", &format!("{oct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let (status, err) = ceo.call("POST", &format!("{oct}/approve"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("deductible_negative")), "{err}");
+    // Corrected, it approves.
+    ceo.ok("PUT", &oct, Some(json!({ "adjustments": {} }))).await;
+    assert_eq!(ceo.ok("POST", &format!("{oct}/approve"), None).await["status"], "approved");
+}
