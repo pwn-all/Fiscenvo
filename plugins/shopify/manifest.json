@@ -1,0 +1,40 @@
+{
+  "id": "ae.fiscenvo.shopify",
+  "name": "Shopify",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Books each paid Shopify order once as a draft invoice, with the 5% UAE VAT worked out from VAT-inclusive prices. Refunds become tasks to issue a credit note. Can also issue the invoices.",
+    "ar": "تسجّل كل طلب مدفوع في Shopify مرة واحدة كمسودة فاتورة، مع احتساب ضريبة القيمة المضافة الإماراتية 5% من الأسعار الشاملة للضريبة. تتحول المبالغ المستردة إلى مهام لإصدار إشعار دائن. ويمكنها أيضًا إصدار الفواتير."
+  },
+  "permissions": [
+    { "id": "net:your-store.myshopify.com", "required": true, "reason": "Your shop's Admin API: an access token and the paid orders. Replace your-store with your shop's handle before packing (see the setup guide)" },
+    { "id": "customers.read", "required": true, "reason": "Finds the customer you chose to bill the shop's sales to" },
+    { "id": "sales.write", "required": true, "reason": "Creates a draft invoice for each paid order" },
+    { "id": "crm.write", "required": true, "reason": "Adds a task for each refund (a plugin cannot create credit notes) and for orders to book by hand" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps the Shopify app's client secret or access token" },
+    { "id": "ui.extend", "required": true, "reason": "Adds the Sync Shopify orders button and a widget with the last run to the dashboard" },
+    { "id": "jobs.background", "required": false, "reason": "Syncs every 30 minutes while nobody is signed in" },
+    { "id": "webhooks.receive", "required": false, "reason": "Syncs as soon as Shopify reports a paid order (orders/paid webhook)" },
+    { "id": "sales.issue", "required": false, "reason": "Issues the drafts (numbered, final) when you switch on Issue invoices" }
+  ],
+  "settings": [
+    { "key": "shop", "type": "string", "label": { "en": "Shop domain (your-store.myshopify.com)", "ar": "نطاق المتجر (your-store.myshopify.com)" } },
+    { "key": "client_id", "type": "string", "label": { "en": "App client ID", "ar": "معرّف العميل للتطبيق (Client ID)" } },
+    { "key": "client_secret", "type": "secret", "label": { "en": "App client secret", "ar": "سر العميل للتطبيق (Client secret)" } },
+    { "key": "access_token", "type": "secret", "label": { "en": "Admin API access token (apps made in the Shopify admin only)", "ar": "رمز وصول Admin API (للتطبيقات المنشأة في لوحة إدارة Shopify فقط)" } },
+    { "key": "customer", "type": "string", "label": { "en": "Customer to bill (its exact name)", "ar": "العميل الذي تصدر له الفواتير (اسمه بالضبط)" } },
+    { "key": "start_date", "type": "string", "label": { "en": "Import orders from (YYYY-MM-DD)", "ar": "استيراد الطلبات اعتبارًا من (YYYY-MM-DD)" } },
+    { "key": "hs_code", "type": "string", "label": { "en": "Default HS code for goods", "ar": "رمز النظام المنسق (HS) الافتراضي للسلع" } },
+    { "key": "not_vat_registered", "type": "boolean", "label": { "en": "Not registered for VAT (no VAT on the invoices)", "ar": "غير مسجّل في ضريبة القيمة المضافة (فواتير بلا ضريبة)" } },
+    { "key": "issue", "type": "boolean", "label": { "en": "Issue invoices (numbered, final)", "ar": "إصدار الفواتير (مرقّمة ونهائية)" } }
+  ],
+  "actions": [
+    { "id": "sync", "context": "dashboard", "label": { "en": "Sync Shopify orders", "ar": "مزامنة طلبات Shopify" } }
+  ],
+  "schedules": [{ "id": "sync", "every_minutes": 30 }],
+  "webhooks": ["orders_paid"],
+  "widgets": [
+    { "id": "status", "title": { "en": "Shopify orders", "ar": "طلبات Shopify" } }
+  ]
+}

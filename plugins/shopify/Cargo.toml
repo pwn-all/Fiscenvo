@@ -1,0 +1,22 @@
+[package]
+name = "shopify"
+version = "1.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fiscenvo-plugin-sdk = { path = "../sdk" }
+fiscenvo-sales = { path = "../sales-core" }
+serde_json = "1"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

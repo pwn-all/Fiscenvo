@@ -1,0 +1,38 @@
+{
+  "id": "ae.fiscenvo.amazon",
+  "name": "Amazon.ae",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Books each shipped Amazon.ae order once as a draft invoice, with the 5% UAE VAT worked out from VAT-inclusive prices. Orders cancelled after booking become tasks to issue a credit note. Can also issue the invoices.",
+    "ar": "تسجّل كل طلب مشحون على Amazon.ae مرة واحدة كمسودة فاتورة، مع احتساب ضريبة القيمة المضافة الإماراتية 5% من الأسعار الشاملة للضريبة. تتحول الطلبات الملغاة بعد تسجيلها إلى مهام لإصدار إشعار دائن. ويمكنها أيضًا إصدار الفواتير."
+  },
+  "permissions": [
+    { "id": "net:api.amazon.com", "required": true, "reason": "Login with Amazon: exchanges your refresh token for an access token on each run" },
+    { "id": "net:sellingpartnerapi-eu.amazon.com", "required": true, "reason": "Selling Partner API, EU endpoint (serves Amazon.ae): reads your shipped and cancelled orders" },
+    { "id": "customers.read", "required": true, "reason": "Finds the customer you chose to bill the Amazon.ae sales to" },
+    { "id": "sales.write", "required": true, "reason": "Creates a draft invoice for each shipped order" },
+    { "id": "crm.write", "required": true, "reason": "Adds a task for each order cancelled after booking (a plugin cannot create credit notes) and for orders to book by hand" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your app's LWA client ID, client secret and refresh token" },
+    { "id": "ui.extend", "required": true, "reason": "Adds the Sync Amazon.ae orders button and a widget with the last run to the dashboard" },
+    { "id": "jobs.background", "required": false, "reason": "Syncs every hour while nobody is signed in" },
+    { "id": "sales.issue", "required": false, "reason": "Issues the drafts (numbered, final) when you switch on Issue invoices" }
+  ],
+  "settings": [
+    { "key": "client_id", "type": "secret", "label": { "en": "LWA client ID", "ar": "معرّف عميل LWA (Client ID)" } },
+    { "key": "client_secret", "type": "secret", "label": { "en": "LWA client secret", "ar": "سر عميل LWA (Client secret)" } },
+    { "key": "refresh_token", "type": "secret", "label": { "en": "Refresh token", "ar": "رمز التحديث (Refresh token)" } },
+    { "key": "customer", "type": "string", "label": { "en": "Customer to bill (its exact name)", "ar": "العميل الذي تصدر له الفواتير (اسمه بالضبط)" } },
+    { "key": "start_date", "type": "string", "label": { "en": "Import orders from (YYYY-MM-DD)", "ar": "استيراد الطلبات اعتبارًا من (YYYY-MM-DD)" } },
+    { "key": "hs_code", "type": "string", "label": { "en": "HS code of your goods", "ar": "رمز النظام المنسق (HS) لسلعك" } },
+    { "key": "not_vat_registered", "type": "boolean", "label": { "en": "Not registered for VAT (no VAT on the invoices)", "ar": "غير مسجّل في ضريبة القيمة المضافة (فواتير بلا ضريبة)" } },
+    { "key": "issue", "type": "boolean", "label": { "en": "Issue invoices (numbered, final)", "ar": "إصدار الفواتير (مرقّمة ونهائية)" } }
+  ],
+  "actions": [
+    { "id": "sync", "context": "dashboard", "label": { "en": "Sync Amazon.ae orders", "ar": "مزامنة طلبات Amazon.ae" } }
+  ],
+  "schedules": [{ "id": "sync", "every_minutes": 60 }],
+  "widgets": [
+    { "id": "status", "title": { "en": "Amazon.ae orders", "ar": "طلبات Amazon.ae" } }
+  ]
+}
