@@ -38,6 +38,7 @@ import * as about from './modules/about.ts';
 import * as history from './modules/history.ts';
 import * as taxdocs from './modules/taxdocs.ts';
 import * as portal from './modules/portal.ts';
+import * as claims from './modules/claims.ts';
 
 export const en = {
 	...coreEn,
@@ -76,6 +77,7 @@ export const en = {
 	...history.en,
 	...taxdocs.en,
 	...portal.en,
+	...claims.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -119,4 +121,5 @@ export const ar: Record<Key, string> = {
 	...history.ar,
 	...taxdocs.ar,
 	...portal.ar,
+	...claims.ar,
 };

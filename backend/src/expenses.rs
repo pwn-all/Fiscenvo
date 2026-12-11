@@ -20,7 +20,8 @@ use crate::error::{AppError, AppResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, crypto, filings, purchasing, rfc3339};
 
-pub const PAYMENT_METHODS: [&str; 5] = ["bank_transfer", "card", "credit_card", "cheque", "cash"];
+/// "employee": paid by an employee out of pocket (an expense claim), owed to them until reimbursed.
+pub const PAYMENT_METHODS: [&str; 6] = ["bank_transfer", "card", "credit_card", "cheque", "cash", "employee"];
 /// Corporate Tax treatment of a cost (CT Law Art. 28-33). The ledger stays accounting-only; the CT
 /// computation adds back what these tags make non-deductible.
 pub const DEDUCTIBILITY: [&str; 12] = [
@@ -489,8 +490,22 @@ pub async fn insert_tx(
 ) -> AppResult<(StoredExpense, sqlx::Transaction<'static, sqlx::Postgres>)> {
     filings::ensure_unlocked(&st.db, ctx.id, date).await?;
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
-    let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    let e = insert_row(&mut tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?;
+    Ok((e, tx))
+}
+
+/// The row itself, inside the caller's transaction (an approved expense claim books its receipts so).
+pub(crate) async fn insert_row(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    data: ExpenseData,
+    date: Date,
+    file: Option<(&[u8], &str)>,
+    approval: Option<String>,
+    submitted_by: Option<Uuid>,
+) -> AppResult<StoredExpense> {
+    let id = Uuid::now_v7();
     let r = sqlx::query(
         "INSERT INTO expenses (id, company_id, date, data, attachment_enc, attachment_type, approval, submitted_by) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING created_at, updated_at",
@@ -502,21 +517,20 @@ pub async fn insert_tx(
     .bind(file.map(|(b, _)| crypto::encrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), b)))
     .bind(file.map(|(_, m)| m.to_string()))
     .bind(&approval)
-    .bind(ctx.auth.user_id)
-    .fetch_one(&mut *tx)
+    .bind(submitted_by)
+    .fetch_one(conn)
     .await?;
-    let e = StoredExpense {
+    Ok(StoredExpense {
         id,
         data,
         attachment_type: file.map(|(_, m)| m.to_string()),
         approval,
-        submitted_by: Some(ctx.auth.user_id),
+        submitted_by,
         decision: None,
         imported: None,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
-    };
-    Ok((e, tx))
+    })
 }
 
 /// Audit entry, webhook and approvers' notice for a committed new expense.

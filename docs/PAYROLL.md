@@ -92,6 +92,10 @@ SCR,<employer id, 13 digits>,<employer bank routing code>,<creation date YYYY-MM
 - **File name.** The file name is `<employer id><YYMMDDHHMMSS>.SIF` and matches the `SCR` creation
   date and time (UAE time). The API returns the name and the content together, for that reason.
 - **Employer reference.** If you set no reference, `NONE` is used.
+- **Expense claims** paid with a run ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#with-a-payroll-run)) are not
+  wages and stay out of the SIF and the run's net pay. The run lists them separately
+  (`reimbursements`, `totals.reimbursements`); marking the run paid marks them reimbursed and posts
+  Dr 2210 Employee reimbursements payable, Cr the payment account on the payment date.
 
 **Sources:**
 - [Mashreq WPS file format](https://netbanking.mashreqbank.com/B001/WPS_File_Format_eng.html), via

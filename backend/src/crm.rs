@@ -309,11 +309,13 @@ fn check_settings(s: &Settings) -> AppResult<()> {
 }
 
 async fn is_member(st: &AppState, ctx: &CompanyCtx, user: Uuid) -> AppResult<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2)")
-        .bind(ctx.id)
-        .bind(user)
-        .fetch_one(&st.db)
-        .await?)
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2 AND role <> 'employee')",
+    )
+    .bind(ctx.id)
+    .bind(user)
+    .fetch_one(&st.db)
+    .await?)
 }
 
 #[derive(Deserialize, Default)]

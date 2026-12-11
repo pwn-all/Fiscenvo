@@ -445,6 +445,21 @@
 					</tfoot>
 				</table>
 			</div>
+			{#if run.reimbursements?.length}
+				<section class="stack tight">
+					<span class="section-title">{t('ecl.prl.title')}</span>
+					<ul class="list">
+						{#each run.reimbursements as c (c.claim_id)}
+							<li class="row between">
+								<a href="/c/{cid}/claims?open={c.claim_id}"><span class="mono">{c.number}</span> · {run.lines.find((l) => l.employee_id === c.employee_id)?.name ?? c.claimant_name}</a>
+								<span class="num">{amt(c.amount)}</span>
+							</li>
+						{/each}
+						<li class="row between strong"><span>{t('ecl.prl.total')}</span><span class="num">{amt(run.totals.reimbursements ?? '0')}</span></li>
+					</ul>
+					<p class="small muted">{t('ecl.prl.hint')}</p>
+				</section>
+			{/if}
 			{#if run.status === 'draft'}
 				<div class="row between">
 					<button class="btn ghost danger" onclick={() => act('delete')} disabled={!!busy}><Icon name="trash" size={18} />{t('prl.delete_run')}</button>

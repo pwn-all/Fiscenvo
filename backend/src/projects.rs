@@ -374,7 +374,8 @@ pub(crate) async fn member_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<H
 
 async fn current_members(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
     let rows = sqlx::query(
-        "SELECT u.id, u.name FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 ORDER BY u.name",
+        "SELECT u.id, u.name FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND m.role <> 'employee' ORDER BY u.name",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
@@ -388,12 +389,13 @@ async fn check_links(st: &AppState, ctx: &CompanyCtx, p: &ProjectData) -> AppRes
         customers::load(&st.db, ctx, c).await.map_err(|_| AppError::field("customer_id", "invalid"))?;
     }
     let ids: Vec<Uuid> = p.members.iter().map(|m| m.user_id).collect();
-    let known: Vec<Uuid> =
-        sqlx::query_scalar("SELECT user_id FROM memberships WHERE company_id = $1 AND user_id = ANY($2)")
-            .bind(ctx.id)
-            .bind(&ids)
-            .fetch_all(&st.db)
-            .await?;
+    let known: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM memberships WHERE company_id = $1 AND user_id = ANY($2) AND role <> 'employee'",
+    )
+    .bind(ctx.id)
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?;
     match ids.iter().position(|id| !known.contains(id)) {
         Some(i) => Err(AppError::field(format!("members.{i}.user_id"), "invalid")),
         None => Ok(()),
@@ -476,12 +478,13 @@ pub async fn log_time(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppResul
     let user = Some(req.user_id.unwrap_or(ctx.auth.user_id));
     check_owner(ctx, user)?;
     if user != Some(ctx.auth.user_id) {
-        let member: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2)")
-                .bind(ctx.id)
-                .bind(user)
-                .fetch_one(&st.db)
-                .await?;
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2 AND role <> 'employee')",
+        )
+        .bind(ctx.id)
+        .bind(user)
+        .fetch_one(&st.db)
+        .await?;
         if !member {
             return Err(AppError::field("user_id", "invalid"));
         }

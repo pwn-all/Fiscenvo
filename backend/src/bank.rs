@@ -86,7 +86,7 @@ struct TxData {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Link {
-    /// "invoice" or "expense".
+    /// "invoice", "expense" or "claim" (an approved expense claim this line reimburses).
     kind: String,
     id: Uuid,
     /// The payment recorded on the invoice by this match.
@@ -947,6 +947,8 @@ struct ExpenseCandidate {
 struct Book {
     invoices: Vec<InvoiceCandidate>,
     expenses: Vec<ExpenseCandidate>,
+    /// Approved expense claims to reimburse: claimant as `supplier`, claim number, AED total.
+    claims: Vec<ExpenseCandidate>,
 }
 
 async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
@@ -976,7 +978,10 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
         .await?
         .into_iter()
         // shortcut: supplier credit notes (money coming back) are not suggested; link them by hand.
-        .filter(|e| !linked.contains(&e.id) && !e.data.credit_note)
+        // An employee paid an expense claim's receipts: the claim is what the bank pays back.
+        .filter(|e| {
+            !linked.contains(&e.id) && !e.data.credit_note && e.data.payment_method.as_deref() != Some("employee")
+        })
         .map(|e| ExpenseCandidate {
             id: e.id,
             supplier: e.data.supplier_name.clone(),
@@ -986,7 +991,19 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
             date: v::parse_date(&e.data.date).unwrap_or(Date::MIN),
         })
         .collect();
-    Ok(Book { invoices, expenses })
+    let claims = crate::claims::open_for_bank(st, ctx)
+        .await?
+        .into_iter()
+        .map(|(id, supplier, number, gross, date)| ExpenseCandidate {
+            id,
+            supplier,
+            number: Some(number),
+            gross,
+            currency: AED.into(),
+            date,
+        })
+        .collect();
+    Ok(Book { invoices, expenses, claims })
 }
 
 /// What the supplier is paid, in the expense's currency: self-assessed VAT is owed to the FTA instead.
@@ -1059,7 +1076,8 @@ fn suggest(d: &TxData, date: Date, currency: &str, book: &Book) -> Vec<Candidate
         }
     } else {
         let paid = -d.amount;
-        for e in book.expenses.iter().filter(|e| e.currency == currency) {
+        let docs = book.expenses.iter().map(|e| ("expense", e)).chain(book.claims.iter().map(|c| ("claim", c)));
+        for (kind, e) in docs.filter(|(_, e)| e.currency == currency) {
             let (mut score, mut reasons) = (0i32, Vec::new());
             if paid == e.gross {
                 score += 50;
@@ -1084,7 +1102,11 @@ fn suggest(d: &TxData, date: Date, currency: &str, book: &Book) -> Vec<Candidate
                 reasons.push("number");
             }
             if score >= 40 && reasons.iter().any(|r| r.starts_with("amount")) {
-                out.push(candidate("expense", e.id, e.supplier.clone(), e.date.to_string(), e.gross, score, reasons));
+                let label = match (kind, &e.number) {
+                    ("claim", Some(n)) => format!("{n} · {}", e.supplier),
+                    _ => e.supplier.clone(),
+                };
+                out.push(candidate(kind, e.id, label, e.date.to_string(), e.gross, score, reasons));
             }
         }
     }
@@ -1252,7 +1274,25 @@ async fn match_locked(
             .flat_map(|x| x.data.links.into_iter().map(|l| l.id))
             .collect();
         let (paid, mut settling, mut ordinary) = (-t.data.amount, Decimal::ZERO, Decimal::ZERO);
-        for l in &links {
+        if links.iter().any(|l| l.kind == "claim") {
+            // Reimbursing approved expense claims: the line pays exactly what they owe, in AED.
+            let mut owed = Decimal::ZERO;
+            for l in &links {
+                if l.kind != "claim" {
+                    return Err(AppError::field("links", "claims_only"));
+                }
+                if linked.contains(&l.id) {
+                    return Err(AppError::field("links", "already_linked"));
+                }
+                let (label, amount) = crate::claims::payable(st, ctx, l.id).await?;
+                owed += amount;
+                out.push(Link { kind: "claim".into(), id: l.id, payment_id: None, amount, label, settled: false });
+            }
+            if round2(paid * a.rate()) != owed {
+                return Err(AppError::field("links", "allocations_must_equal_amount"));
+            }
+        }
+        for l in links.iter().filter(|l| l.kind != "claim") {
             if l.kind != "expense" {
                 return Err(AppError::field("links", "money_out_matches_expenses"));
             }
@@ -1294,7 +1334,7 @@ async fn match_locked(
     t.data.links = out;
     t.data.by = by.map(str::to_string);
     save_tx(st, ctx, t, "unmatched").await?;
-    if let Err(e) = record_links(st, ctx, t, &stale, retired).await {
+    if let Err(e) = record_links(st, ctx, t, &a.ledger_code, &stale, retired).await {
         // Released only once its payments are gone, so the line can never be matched a second time
         // while the first payment still sits on the invoice.
         match undo_links(st, ctx, t.id, &t.data.links).await {
@@ -1318,6 +1358,7 @@ async fn record_links(
     st: &AppState,
     ctx: &CompanyCtx,
     t: &mut Tx,
+    ledger_code: &str,
     stale: &[Option<Uuid>],
     retired: &mut Vec<String>,
 ) -> AppResult<()> {
@@ -1336,6 +1377,10 @@ async fn record_links(
     }
     for l in t.data.links.iter().filter(|l| l.settled) {
         expenses::set_paid(st, ctx, l.id, Some((date.clone(), "bank_transfer".into()))).await?;
+    }
+    let claims: Vec<Uuid> = t.data.links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
+    if !claims.is_empty() {
+        crate::claims::settle_bank(st, ctx, &claims, t.id, Some((t.date, ledger_code))).await?;
     }
     // Always: the version check finds a reset or rematch that ran while the documents were written.
     save_tx(st, ctx, t, "matched").await?;
@@ -1356,6 +1401,10 @@ fn recorded_by(p: &invoices::Payment, line: Uuid) -> bool {
 /// Removes the payments a match recorded on invoices and the paid dates it set on imported bills
 /// (best effort: a payment already deleted by hand is fine).
 async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link]) -> AppResult<()> {
+    let claims: Vec<Uuid> = links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
+    if !claims.is_empty() {
+        crate::claims::settle_bank(st, ctx, &claims, line, None).await?;
+    }
     for l in links.iter().filter(|l| l.kind == "expense" && l.settled) {
         match expenses::set_paid(st, ctx, l.id, None).await {
             Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill purged from the trash
@@ -1708,6 +1757,7 @@ fn consume(book: &mut Book, pick: &Candidate, amount: Decimal) {
         book.invoices.retain(|i| i.due > Decimal::ZERO);
     } else {
         book.expenses.retain(|e| e.id != pick.id);
+        book.claims.retain(|c| c.id != pick.id);
     }
 }
 
@@ -1968,7 +2018,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "reconcile_bank_transaction",
-        description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount) or to existing expenses.",
+        description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount), to existing expenses, or (money out) to approved expense claims it reimburses.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -1976,7 +2026,7 @@ pub const TOOLS: &[Tool] = &[
                 json!({
                     "transaction_id": { "type": "string" },
                     "links": { "type": "array", "items": { "type": "object", "properties": {
-                        "kind": { "type": "string", "enum": ["invoice", "expense"] },
+                        "kind": { "type": "string", "enum": ["invoice", "expense", "claim"] },
                         "id": { "type": "string" },
                         "amount": { "type": "string", "description": "invoice allocation; default: the open balance" }
                     }, "required": ["kind", "id"] } }
@@ -2182,6 +2232,14 @@ mod tests {
                 currency: "AED".into(),
                 date: day("2026-12-03"),
             }],
+            claims: vec![ExpenseCandidate {
+                id: Uuid::from_u128(4),
+                supplier: "Lina Haddad".into(),
+                number: Some("EC-00001".into()),
+                gross: d("315.00"),
+                currency: "AED".into(),
+                date: day("2026-12-01"),
+            }],
         }
     }
 
@@ -2209,6 +2267,9 @@ mod tests {
         let c = suggest(&line("-1052.00", "card"), day("2026-12-03"), "AED", &b);
         assert_eq!(c[0].reasons, ["amount_close", "date"]);
         assert!(suggest(&line("-500.00", "DEWA"), day("2026-12-03"), "AED", &b).is_empty());
+        // An approved expense claim is reimbursed to the claimant.
+        let c = suggest(&line("-315.00", "TRANSFER LINA HADDAD EC00001"), day("2026-12-04"), "AED", &b);
+        assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("claim", Uuid::from_u128(4), "high"));
     }
 
     #[test]

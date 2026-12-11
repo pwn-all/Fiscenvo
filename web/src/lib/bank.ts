@@ -19,7 +19,7 @@ export type LedgerAccount = { code: string; name: string };
 export type BankOverview = { accounts: BankAccount[]; ledger_accounts: LedgerAccount[] };
 
 export type BankStatus = 'unmatched' | 'matched' | 'categorised' | 'ignored';
-export type BankLink = { kind: 'invoice' | 'expense'; id: string; payment_id?: string | null; amount: string; label: string };
+export type BankLink = { kind: 'invoice' | 'expense' | 'claim'; id: string; payment_id?: string | null; amount: string; label: string };
 export type BankTx = {
 	id: string;
 	account_id: string;
@@ -37,7 +37,7 @@ export type BankTx = {
 	note?: string | null;
 };
 export type BankSuggestion = {
-	kind: 'invoice' | 'expense';
+	kind: 'invoice' | 'expense' | 'claim';
 	id: string;
 	label: string;
 	detail: string;

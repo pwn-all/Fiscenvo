@@ -57,11 +57,11 @@
 		app.company = await get<Company>(`/api/companies/${cid}`);
 	}
 
-	const inviteRoles = $derived<Role[]>(isOwner() ? ['admin', 'accountant', 'viewer'] : ['accountant', 'viewer']);
+	const inviteRoles = $derived<Role[]>(isOwner() ? ['admin', 'accountant', 'viewer', 'employee'] : ['accountant', 'viewer', 'employee']);
 	const me = $derived(app.me?.user.id);
 	const owners = $derived(members?.filter((m) => m.role === 'owner').length ?? 0);
 	const canRevoke = (m: Member) =>
-		m.user_id !== me && (isOwner() ? !(m.role === 'owner' && owners <= 1) : isAdmin() && (m.role === 'accountant' || m.role === 'viewer'));
+		m.user_id !== me && (isOwner() ? !(m.role === 'owner' && owners <= 1) : isAdmin() && (m.role === 'accountant' || m.role === 'viewer' || m.role === 'employee'));
 
 	async function invite(e: SubmitEvent) {
 		e.preventDefault();
@@ -149,7 +149,7 @@
 	}
 
 	const details = (d: unknown) => (d == null ? '' : typeof d === 'string' ? d : JSON.stringify(d));
-	const roleBadge: Record<Role, string> = { owner: 'accent', admin: 'info', accountant: '', viewer: '' };
+	const roleBadge: Record<Role, string> = { owner: 'accent', admin: 'info', accountant: '', viewer: '', employee: '' };
 </script>
 
 <svelte:head><title>{t('team.title')} · {t('app.name')}</title></svelte:head>
@@ -158,7 +158,7 @@
 	<div class="page-head">
 		<div class="stack tight">
 			<h1>{t('team.title')}</h1>
-			<p class="muted small">{t('team.roles_help')}</p>
+			<p class="muted small">{t('team.roles_help')} {t('team.roles_help_employee')}</p>
 		</div>
 	</div>
 

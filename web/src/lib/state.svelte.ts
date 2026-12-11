@@ -63,6 +63,8 @@ export function fieldErrors(e: unknown): Record<string, string> {
 	return e instanceof ApiError ? e.fields : {};
 }
 
-export const canWrite = () => !!app.company && app.company.role !== 'viewer';
+export const canWrite = () => !!app.company && app.company.role !== 'viewer' && app.company.role !== 'employee';
+/** Staff who only submit their own expense claims (the server refuses them everything else). */
+export const isEmployee = () => app.company?.role === 'employee';
 export const isAdmin = () => !!app.company && (app.company.role === 'owner' || app.company.role === 'admin');
 export const isOwner = () => app.company?.role === 'owner';

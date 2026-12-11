@@ -41,6 +41,11 @@ payments it recorded. Matching and undoing one line never overlap: while either 
 the same 409. A Stripe payment link a recorded payment retires is switched off at Stripe only after
 the line is released, so a slow Stripe never holds the line. Undoing a match also clears the paid date of a settled bill that is in the trash. A payment left by an interrupted match is recognised by the line id in its
 reference: undoing the line removes it, and matching again reuses it instead of adding another.
+- **Matched to expense claims** (money out): an approved employee expense claim
+  ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#by-bank-transfer)) is reimbursed by the line, which must equal
+  the claims' total in AED and link only claims (`422 links: claims_only`). The claim posts Dr 2210,
+  Cr this account's ledger code; undoing the match makes it owed again. The expenses an employee paid
+  are not suggested on their own.
 - **Categorised**: posted straight to a ledger account (bank charges, owner drawings or capital, VAT
   paid to or refunded by the FTA, Corporate Tax, other income, or another own bank account for
   transfers).

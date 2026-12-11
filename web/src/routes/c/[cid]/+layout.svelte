@@ -4,7 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { ApiError, get, logoUrl, post } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
-	import { app, errorText, loadMe, toast } from '#lib/state.svelte.ts';
+	import { app, errorText, isEmployee, loadMe, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { applyTheme, ui } from '#lib/theme.svelte.ts';
 	import type { Company } from '#lib/types.ts';
@@ -21,6 +21,8 @@
 	let logo = $state<string | null>(null);
 	// Expenses this member can approve, plus their own rejected ones (shown on the Approvals entry).
 	let approvalCount = $state(0);
+	// Expense claims this member can decide, plus their own rejected ones.
+	let claimCount = $state(0);
 	let sheet: HTMLDialogElement;
 	let companyMenu: HTMLElement;
 	let accountMenu: HTMLElement;
@@ -39,7 +41,7 @@
 			localStorage.setItem('last_company', id);
 			status = 'ready';
 			// Due automation (recurring invoices, bank rules…) needs the company key, so it runs while a member is here.
-			if (app.company.role !== 'viewer') post(`/api/companies/${id}/automation/run`).catch(() => {});
+			if (canAutomate()) post(`/api/companies/${id}/automation/run`).catch(() => {});
 			refreshApprovals(id);
 			if (app.me?.companies.find((c) => c.id === id)?.has_logo) logo = await logoUrl(id);
 		} catch (e) {
@@ -60,12 +62,18 @@
 	}
 
 	function refreshApprovals(id: string) {
-		if (app.company?.role === 'viewer') return void (approvalCount = 0);
+		get<{ to_decide: number; rejected: number }>(`/api/companies/${id}/claims/count`).then(
+			(c) => (claimCount = c.to_decide + c.rejected),
+			() => {}
+		);
+		if (!canAutomate()) return void (approvalCount = 0);
 		get<{ pending: number; rejected: number }>(`/api/companies/${id}/expense-approvals/count`).then(
 			(c) => (approvalCount = c.pending + c.rejected),
 			() => {}
 		);
 	}
+
+	const canAutomate = () => app.company?.role !== 'viewer' && app.company?.role !== 'employee';
 
 	type NavItem = { href: string; label: string; icon: IconName; exact?: boolean; badge?: number };
 	type NavGroup = { key: string; label: string; icon: IconName; items: NavItem[] };
@@ -74,7 +82,9 @@
 	const invoices = $derived(link('/invoices', t('nav.invoices'), 'file'));
 	const documents = $derived(link('/documents', t('nav.documents'), 'upload'));
 	const customers = $derived(link('/customers', t('nav.customers'), 'users'));
-	const nav = $derived<(NavItem | NavGroup)[]>([
+	const claims = $derived<NavItem>({ ...link('/claims', t('nav.claims'), 'wallet'), badge: claimCount });
+	// An employee reaches only their own claims and their own security settings.
+	const nav = $derived<(NavItem | NavGroup)[]>(isEmployee() ? [claims] : [
 		home,
 		{
 			key: 'sales',
@@ -91,6 +101,7 @@
 				documents,
 				link('/purchases', t('nav.incoming'), 'inbox'),
 				link('/purchase-orders', t('nav.purchase_orders'), 'cart'),
+				claims,
 				{ ...link('/approvals', t('nav.approvals'), 'approve'), badge: approvalCount }
 			]
 		},
@@ -102,7 +113,7 @@
 	const settings = $derived(link('/settings', t('nav.settings'), 'sliders'));
 	const team = $derived(link('/team', t('nav.team'), 'shield'));
 	const trash = $derived(link('/trash', t('nav.trash'), 'trash'));
-	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), team, settings, trash]);
+	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), ...(isEmployee() ? [settings] : [team, settings, trash])]);
 	const active = (item: NavItem) =>
 		item.exact ? page.url.pathname === item.href : page.url.pathname.startsWith(item.href);
 	const openIn = (g: NavGroup) => g.items.find(active);
@@ -117,7 +128,7 @@
 	}
 
 	// Phone tab bar: four destinations plus "More"; More takes over the pill on any other section.
-	const tabs = $derived([{ ...home, label: t('nav.home') }, invoices, documents, customers]);
+	const tabs = $derived(isEmployee() ? [claims] : [{ ...home, label: t('nav.home') }, invoices, documents, customers]);
 	const elsewhere = $derived(pages.find((i) => active(i) && !tabs.some((x) => x.href === i.href)));
 
 	const name = $derived(app.company?.profile.trade_name || app.company?.profile.legal_name || app.me?.companies.find((c) => c.id === cid)?.name || '');
@@ -135,6 +146,11 @@
 	$effect(() => {
 		page.url.pathname;
 		if (status === 'ready') untrack(() => refreshApprovals(cid));
+	});
+	// Employees land on their claims: every other page would only show refusals (and is never rendered).
+	const offLimits = $derived(isEmployee() && !['claims', 'settings'].some((p) => page.url.pathname.startsWith(`/c/${cid}/${p}`)));
+	$effect(() => {
+		if (status === 'ready' && offLimits) untrack(() => goto(`/c/${cid}/claims`, { replaceState: true }));
 	});
 
 	// Close menus and the sheet whenever navigation happens (only then: not when loading finishes).
@@ -228,10 +244,10 @@
 				</div>
 			</div>
 		{/if}
-		<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>
+		{#if !isEmployee()}<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>{/if}
 		<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>
-		<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>
-		{#if (app.me?.companies.filter((c) => c.role !== 'viewer' && c.has_key).length ?? 0) >= 2}
+		{#if !isEmployee()}<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>{/if}
+		{#if (app.me?.companies.filter((c) => c.role !== 'viewer' && c.role !== 'employee' && c.has_key).length ?? 0) >= 2}
 			<a class="menu-item" href="/c/{cid}/group"><Icon name="chart" />{t('grp.menu')}</a>
 		{/if}
 		{@render themeButton()}
@@ -265,12 +281,12 @@
 				<div class="alert danger" role="alert">{error}</div>
 				<button class="btn" style="margin-top: 16px" onclick={() => load(cid)}>{t('common.retry')}</button>
 			</div>
-		{:else}
+		{:else if !offLimits}
 			{@render children()}
 		{/if}
 	</main>
 
-	{#if status === 'ready'}{#key cid}<Assistant {cid} />{/key}{/if}
+	{#if status === 'ready' && !isEmployee()}{#key cid}<Assistant {cid} />{/key}{/if}
 
 	<nav class="tabbar no-print" aria-label={t('nav.menu')}>
 		{#each tabs as item (item.href)}

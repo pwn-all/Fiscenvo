@@ -21,7 +21,7 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
   and talk to the e-invoicing provider. An attacker who controls the running server process can
   observe data of users who log in during that time.
 - **Metadata is plaintext:** user emails and display names, row counts, timestamps, invoice numbers,
-  draft/issued status, membership roles, expense dates, document file types and sizes, trash timestamps,
+  draft/issued status, membership roles, expense dates, expense claim numbers, statuses and claimants, document file types and sizes, trash timestamps,
   the tax calendar (VAT period length, period start, financial year end), filing statuses, and the next
   send day and delivery history (status, period, recipient count) of management packs. Reminders
   need the calendar while nobody is logged in. Everything a customer, line item, amount, address,
@@ -75,6 +75,35 @@ flowchart TD
 | **Key rotation races** | Writers lock the company row `FOR KEY SHARE` and verify the key version; rotation locks it `FOR UPDATE`. A request that unwrapped the old key gets `409 key_rotated` and retries. |
 | **Password change** | The user secret and TOTP secret are re-encrypted under the new KEK; other sessions are revoked. The old password's verifier moves to the password history (see [Passwords](#passwords)). |
 | **Forgotten password** | The owner uses the company recovery key **and a code emailed to the account**: a new password and key pair are created, and the recovered companies are re-sealed. Every other membership of that user is marked *waiting for re-grant* until an owner or admin of that company re-grants it. The old TOTP and passkeys are removed, so the new session must enrol a new factor first. |
+
+## Roles
+
+| Role | Reaches |
+| ---- | ------- |
+| Owner | Everything, including admins, key rotation and the recovery key |
+| Admin | Everything but the above; payroll; deciding on expense and claim approvals |
+| Accountant | Reads everything except payroll, and writes the books |
+| Viewer | Reads everything except payroll |
+| Employee | The company's name and their own expense claims ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)); nothing else |
+
+**How the employee role is enforced.** The employee restriction is **access control on the server,
+not cryptography**.
+
+- An employee holds the company key, wrapped for them like any other member's. They need it: their
+  claims and receipts are sealed with it, and the server opens it from their session for each request.
+- Every company request is checked before any handler runs. For an employee, `CompanyCtx` allows only
+  the company name, the logo and `/claims`, and refuses everything else with `403`. A route added later
+  is therefore closed to employees by default.
+- Every non-HTTP way into a company refuses employees: `CompanyCtx::load` serves consolidation, the
+  practice view, MCP, messengers, assistants and plugin grants.
+- API tokens never open a company where their owner is an employee.
+
+**What this does not protect against.** A key holder who can also read the database would be able to
+decrypt the company's data. This is the same non-goal as above: the role is not end-to-end
+encryption.
+
+**Revoking access.** Revoking an employee rotates the company key, as for any member. Give staff the
+employee role, not viewer, when they only need to claim expenses.
 
 ## Session protection (cookie theft)
 

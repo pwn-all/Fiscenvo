@@ -1,0 +1,1251 @@
+//! Employee expense claims (docs/EXPENSE-CLAIMS.md).
+//!
+//! A member puts out-of-pocket receipts into a claim and submits it; an admin or the owner approves or
+//! rejects it, with the expense-approval roles (nobody but the owner decides on their own claim).
+//! Approval books each receipt as an expense paid by the employee (`payment_method: "employee"`): the
+//! cost and any recoverable input VAT against 2210 Employee reimbursements payable. The claim is then
+//! reimbursed by a bank payment matched in reconciliation, or with a payroll run outside the WPS file;
+//! either clears 2210 against the account the money left from and dates the expenses' payment, which
+//! is when the cash basis counts them.
+use std::collections::HashMap;
+
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post, routing::put};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::expenses::{self, ExpenseData};
+use crate::ledger::{PostLine, Posting, acct};
+use crate::mail;
+use crate::registry::{Access, Rotated, Tool, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, crypto, filings, rfc3339};
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "expense_claims.data",
+        aad: "expense_claims",
+        select: "SELECT id, data FROM expense_claims WHERE company_id = $1",
+        update: "UPDATE expense_claims SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "expense_claim_receipts.data",
+        aad: "expense_claim_receipts",
+        select: "SELECT id, data FROM expense_claim_receipts WHERE company_id = $1",
+        update: "UPDATE expense_claim_receipts SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "expense_claim_receipts.file_enc",
+        aad: "expense_claim_receipts-file",
+        select: "SELECT id, file_enc AS data FROM expense_claim_receipts WHERE company_id = $1 AND file_enc IS NOT NULL",
+        update: "UPDATE expense_claim_receipts SET file_enc = $2 WHERE id = $1",
+    },
+];
+
+/// The tax document a receipt is: a full tax invoice addressed to the company, a simplified tax
+/// invoice, or neither (a till slip, a foreign receipt).
+pub const VAT_DOCUMENTS: [&str; 3] = ["full", "simplified", "none"];
+/// A Registrant may receive a simplified tax invoice only for a supply of up to AED 10,000
+/// (Executive Regulation, Cabinet Decision No. 52 of 2017 as amended, Art. 59(5)(b)).
+const SIMPLIFIED_MAX_AED: i64 = 10_000;
+const MAX_RECEIPTS: usize = 50;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Receipt {
+    pub date: String,
+    /// The merchant.
+    pub supplier_name: String,
+    pub supplier_trn: Option<String>,
+    pub supplier_country: String,
+    pub document_number: Option<String>,
+    pub category: String,
+    pub currency: String,
+    pub exchange_rate: Option<Decimal>,
+    /// What the employee paid, VAT included.
+    pub amount: Decimal,
+    pub vat_amount: Decimal,
+    /// One of `VAT_DOCUMENTS`.
+    pub vat_document: String,
+    pub project_id: Option<Uuid>,
+    /// What it was for.
+    pub notes: Option<String>,
+}
+
+impl Default for Receipt {
+    fn default() -> Self {
+        Self {
+            date: String::new(),
+            supplier_name: String::new(),
+            supplier_trn: None,
+            supplier_country: "AE".into(),
+            document_number: None,
+            category: "other".into(),
+            currency: "AED".into(),
+            exchange_rate: None,
+            amount: Decimal::ZERO,
+            vat_amount: Decimal::ZERO,
+            vat_document: "none".into(),
+            project_id: None,
+            notes: None,
+        }
+    }
+}
+
+impl Receipt {
+    fn normalize(&mut self) {
+        self.supplier_name = self.supplier_name.trim().to_string();
+        self.supplier_trn = self.supplier_trn.take().map(|t| v::compact_upper(&t)).filter(|t| !t.is_empty());
+        self.supplier_country = self.supplier_country.trim().to_ascii_uppercase();
+        self.currency = self.currency.trim().to_ascii_uppercase();
+        if self.currency == "AED" {
+            self.exchange_rate = None;
+        }
+        self.document_number = self.document_number.take().map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+        self.notes = self.notes.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    }
+
+    fn validate(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        if v::parse_date(&self.date).is_none() {
+            e.add("date", if self.date.is_empty() { "required" } else { "invalid_date" });
+        }
+        e.text("supplier_name", &self.supplier_name, 1, 200);
+        e.opt("supplier_trn", &self.supplier_trn, v::is_trn, "invalid_trn");
+        if !v::is_country(&self.supplier_country) {
+            e.add("supplier_country", "invalid");
+        }
+        e.opt_text("document_number", &self.document_number, 100);
+        if !expenses::CATEGORIES.contains(&self.category.as_str()) {
+            e.add("category", "invalid");
+        }
+        if !v::is_currency(&self.currency) {
+            e.add("currency", "invalid");
+        }
+        match self.exchange_rate {
+            None if self.currency != "AED" => e.add("exchange_rate", "required"),
+            Some(r) => e.decimal("exchange_rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6),
+            None => {}
+        }
+        e.decimal("amount", self.amount, Decimal::new(1, 2), Decimal::from(10_000_000), 2);
+        e.decimal("vat_amount", self.vat_amount, Decimal::ZERO, self.amount.max(Decimal::ZERO), 2);
+        if !VAT_DOCUMENTS.contains(&self.vat_document.as_str()) {
+            e.add("vat_document", "invalid");
+        }
+        e.opt_text("notes", &self.notes, 500);
+        e.finish()
+    }
+
+    fn fx(&self) -> Decimal {
+        if self.currency == "AED" { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
+    }
+
+    /// Whether the company can recover the VAT on it (`registered`: the company is VAT registered).
+    /// Input tax needs a tax invoice (Federal Decree-Law No. 8 of 2017, Art. 55(1)): a full one, which
+    /// names the company as recipient (Executive Regulation Art. 59(1)), or a simplified one
+    /// (Art. 59(2)), which a Registrant may only receive up to AED 10,000 (Art. 59(5)(b); the amount
+    /// paid, VAT included, is compared). Both carry the seller's TRN. Only a UAE seller charges UAE VAT.
+    /// Entertainment and motor vehicles stay blocked (Executive Regulation Art. 53(1)(a)-(b)) as for
+    /// any expense; an accountant can change the booked expense where an exception applies.
+    pub fn recoverable(&self, registered: bool) -> bool {
+        registered
+            && self.vat_amount > Decimal::ZERO
+            && self.supplier_country == "AE"
+            && self.supplier_trn.is_some()
+            && !matches!(self.category.as_str(), "entertainment" | "vehicles")
+            && match self.vat_document.as_str() {
+                "full" => true,
+                "simplified" => round2(self.amount * self.fx()) <= Decimal::from(SIMPLIFIED_MAX_AED),
+                _ => false,
+            }
+    }
+
+    /// The expense the receipt is booked as once its claim is approved: paid by the employee, so owed
+    /// to them (2210) until reimbursed. VAT that cannot be recovered is part of the cost; a foreign
+    /// seller's VAT is never UAE VAT, so it stays in the amount.
+    pub fn expense(&self, number: &str, claimant: &str, registered: bool) -> ExpenseData {
+        let uae_vat = self.supplier_country == "AE" && self.vat_amount > Decimal::ZERO;
+        let (net, vat) =
+            if uae_vat { (self.amount - self.vat_amount, self.vat_amount) } else { (self.amount, Decimal::ZERO) };
+        let purpose = self.notes.as_deref().unwrap_or(&self.supplier_name);
+        ExpenseData {
+            date: self.date.clone(),
+            supplier_name: self.supplier_name.clone(),
+            supplier_trn: self.supplier_trn.clone(),
+            supplier_country: self.supplier_country.clone(),
+            document_number: self.document_number.clone(),
+            description: format!("{number}: {purpose}").chars().take(500).collect(),
+            category: self.category.clone(),
+            currency: self.currency.clone(),
+            exchange_rate: self.exchange_rate,
+            net_amount: net,
+            vat_amount: vat,
+            treatment: if uae_vat { "standard" } else { "out_of_scope" }.into(),
+            recoverable_percent: if self.recoverable(registered) { Decimal::ONE_HUNDRED } else { Decimal::ZERO },
+            notes: Some(format!("Expense claim {number} by {claimant}")),
+            payment_method: Some("employee".into()),
+            project_id: self.project_id,
+            ..Default::default()
+        }
+    }
+
+    /// What the company owes for it in AED: the booked expense's total.
+    pub fn total_aed(&self) -> Decimal {
+        self.expense("", "", false).totals().total_aed
+    }
+}
+
+/// Who decided, when and why (the same shape as an expense approval decision).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Decision {
+    pub status: String,
+    pub by: Uuid,
+    pub by_name: String,
+    pub at: String,
+    pub comment: Option<String>,
+}
+
+/// How the claim was paid back.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Reimbursement {
+    /// "bank" (a matched bank line) or "payroll" (a paid payroll run).
+    pub via: String,
+    pub date: String,
+    /// Ledger account the money left from.
+    pub account: String,
+    /// The bank line or payroll run.
+    pub source_id: Uuid,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ClaimDoc {
+    pub title: String,
+    pub submitted_at: Option<String>,
+    pub decision: Option<Decision>,
+    /// What the company owes the claimant in AED, frozen at approval (the booked expenses' totals).
+    pub total_aed: Option<Decimal>,
+    /// The payroll employee it is paid to with a payroll run.
+    pub employee_id: Option<Uuid>,
+    pub reimbursement: Option<Reimbursement>,
+}
+
+struct StoredReceipt {
+    id: Uuid,
+    data: Receipt,
+    file_type: Option<String>,
+    expense_id: Option<Uuid>,
+}
+
+struct Claim {
+    id: Uuid,
+    number: String,
+    claimant: Option<Uuid>,
+    claimant_name: Option<String>,
+    status: String,
+    payroll_run_id: Option<Uuid>,
+    doc: ClaimDoc,
+    receipts: Vec<StoredReceipt>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+impl Claim {
+    fn total(&self) -> Decimal {
+        self.doc.total_aed.unwrap_or_else(|| self.receipts.iter().map(|r| r.data.total_aed()).sum())
+    }
+
+    fn mine(&self, ctx: &CompanyCtx) -> bool {
+        self.claimant == Some(ctx.auth.user_id)
+    }
+
+    fn to_json(&self, ctx: &CompanyCtx, registered: bool) -> Value {
+        let receipts: Vec<Value> = self
+            .receipts
+            .iter()
+            .map(|r| {
+                let mut o = serde_json::to_value(&r.data).expect("receipt serialises");
+                o["id"] = json!(r.id);
+                o["has_file"] = json!(r.file_type.is_some());
+                o["file_type"] = json!(r.file_type);
+                o["expense_id"] = json!(r.expense_id);
+                o["total_aed"] = json!(r.data.total_aed());
+                o["vat_recoverable"] = json!(r.data.recoverable(registered));
+                o
+            })
+            .collect();
+        json!({
+            "id": self.id, "number": self.number, "status": self.status, "title": self.doc.title,
+            "claimant": self.claimant, "claimant_name": self.claimant_name, "mine": self.mine(ctx),
+            "can_decide": self.status == "submitted" && can_decide(ctx, self),
+            "total_aed": self.total(), "receipts": receipts,
+            "submitted_at": self.doc.submitted_at, "decision": self.doc.decision,
+            "payroll_run_id": self.payroll_run_id, "employee_id": self.doc.employee_id,
+            "reimbursement": self.doc.reimbursement,
+            "created_at": rfc3339(self.created_at), "updated_at": rfc3339(self.updated_at),
+        })
+    }
+}
+
+/// Admins and the owner decide; nobody but the owner decides on their own claim (as for expenses).
+fn can_decide(ctx: &CompanyCtx, c: &Claim) -> bool {
+    ctx.role >= Role::Admin && (ctx.role == Role::Owner || !c.mine(ctx))
+}
+
+/// Approvers see every claim; everyone else only their own.
+fn sees_all(ctx: &CompanyCtx) -> bool {
+    ctx.role >= Role::Admin
+}
+
+fn now() -> String {
+    rfc3339(OffsetDateTime::now_utc())
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+/// Which claims to load.
+#[derive(Default)]
+struct Filter<'a> {
+    id: Option<Uuid>,
+    run: Option<Uuid>,
+    status: Option<&'a str>,
+}
+
+/// Claims of the company matching `f`, newest first; only the member's own unless `all`.
+// shortcut: lists stop at the newest 500 claims; page them when a company keeps more.
+async fn load(st: &AppState, ctx: &CompanyCtx, f: Filter<'_>, all: bool) -> AppResult<Vec<Claim>> {
+    let rows = sqlx::query(
+        "SELECT c.id, c.number, c.claimant, u.name AS claimant_name, c.status, c.payroll_run_id, c.data, c.created_at, c.updated_at \
+         FROM expense_claims c LEFT JOIN users u ON u.id = c.claimant \
+         WHERE c.company_id = $1 AND ($2::uuid IS NULL OR c.id = $2) AND ($3 OR c.claimant = $4) \
+         AND ($5::uuid IS NULL OR c.payroll_run_id = $5) AND ($6::text IS NULL OR c.status = $6) \
+         ORDER BY c.created_at DESC LIMIT 500",
+    )
+    .bind(ctx.id)
+    .bind(f.id)
+    .bind(all)
+    .bind(ctx.auth.user_id)
+    .bind(f.run)
+    .bind(f.status)
+    .fetch_all(&st.db)
+    .await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
+    let mut receipts: HashMap<Uuid, Vec<StoredReceipt>> = HashMap::new();
+    for r in sqlx::query(
+        "SELECT id, claim_id, data, file_type, expense_id FROM expense_claim_receipts \
+         WHERE company_id = $1 AND claim_id = ANY($2) ORDER BY created_at, id",
+    )
+    .bind(ctx.id)
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?
+    {
+        let rid: Uuid = r.get("id");
+        receipts.entry(r.get("claim_id")).or_default().push(StoredReceipt {
+            id: rid,
+            data: open_doc(&ctx.dek, "expense_claim_receipts", rid, r.get::<Vec<u8>, _>("data").as_slice())?,
+            file_type: r.get("file_type"),
+            expense_id: r.get("expense_id"),
+        });
+    }
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Claim {
+                id,
+                number: r.get("number"),
+                claimant: r.get("claimant"),
+                claimant_name: r.get("claimant_name"),
+                status: r.get("status"),
+                payroll_run_id: r.get("payroll_run_id"),
+                doc: open_doc(&ctx.dek, "expense_claims", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                receipts: receipts.remove(&id).unwrap_or_default(),
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            })
+        })
+        .collect()
+}
+
+/// One claim this member may see (`404` otherwise, so other people's claims stay invisible).
+async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Claim> {
+    load(st, ctx, Filter { id: Some(id), ..Default::default() }, sees_all(ctx))
+        .await?
+        .pop()
+        .ok_or_else(AppError::not_found)
+}
+
+/// Saves the claim document and status if the claim is still in `from` (a parallel decision or
+/// edit gets a conflict instead of being overwritten).
+async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Claim, from: &str) -> AppResult<()> {
+    let done = sqlx::query(
+        "UPDATE expense_claims SET status = $3, data = $4, payroll_run_id = $5, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND status = $6",
+    )
+    .bind(c.id)
+    .bind(ctx.id)
+    .bind(&c.status)
+    .bind(seal_doc(&ctx.dek, "expense_claims", c.id, &c.doc))
+    .bind(c.payroll_run_id)
+    .bind(from)
+    .execute(conn)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::conflict("claim_changed", "This claim was changed meanwhile; reload it"));
+    }
+    Ok(())
+}
+
+async fn registered(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    Ok(ctx.profile(&st.db).await?.vat_registered)
+}
+
+async fn reply(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Json<Value>> {
+    let c = load_one(st, ctx, id).await?;
+    Ok(Json(c.to_json(ctx, registered(st, ctx).await?)))
+}
+
+// ---------------------------------------------------------------------------
+// Claimant: drafts and receipts
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TitleIn {
+    title: String,
+}
+
+fn checked_title(t: &str) -> AppResult<String> {
+    let title = t.trim().to_string();
+    let mut e = Errors::default();
+    e.text("title", &title, 0, 120);
+    e.finish()?;
+    Ok(title)
+}
+
+async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<TitleIn>) -> AppResult<Response> {
+    // Any member: a claim touches no books until an approver approves it.
+    let doc = ClaimDoc { title: checked_title(&req.title)?, ..Default::default() };
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let seq: i64 =
+        sqlx::query_scalar("UPDATE companies SET claim_seq = claim_seq + 1 WHERE id = $1 RETURNING claim_seq")
+            .bind(ctx.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let number = format!("EC-{seq:05}");
+    sqlx::query("INSERT INTO expense_claims (id, company_id, number, claimant, data) VALUES ($1, $2, $3, $4, $5)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(&number)
+        .bind(ctx.auth.user_id)
+        .bind(seal_doc(&ctx.dek, "expense_claims", id, &doc))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "claim.created", json!({ "claim_id": id, "number": number })).await;
+    Ok((StatusCode::CREATED, reply(&st, &ctx, id).await?).into_response())
+}
+
+/// The claim, if this member is its claimant and may still change it (a draft or a rejected claim).
+async fn editable(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Claim> {
+    let c = load_one(st, ctx, id).await?;
+    if !c.mine(ctx) {
+        return Err(AppError::forbidden());
+    }
+    if c.status != "draft" && c.status != "rejected" {
+        return Err(AppError::conflict("not_editable", "Only a draft or a rejected claim can be changed"));
+    }
+    Ok(c)
+}
+
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<TitleIn>,
+) -> AppResult<Json<Value>> {
+    let mut c = editable(&st, &ctx, id).await?;
+    c.doc.title = checked_title(&req.title)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &c, &c.status.clone()).await?;
+    tx.commit().await?;
+    reply(&st, &ctx, id).await
+}
+
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    let c = editable(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let done = sqlx::query("DELETE FROM expense_claims WHERE id = $1 AND company_id = $2 AND status = $3")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(&c.status)
+        .execute(&mut *tx)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::conflict("claim_changed", "This claim was changed meanwhile; reload it"));
+    }
+    tx.commit().await?;
+    ctx.audit(&st.db, "claim.deleted", json!({ "claim_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Locks a claim its claimant may still change for this transaction, so a receipt never slips into a
+/// claim that was submitted meanwhile.
+async fn lock_editable(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let done = sqlx::query(
+        "UPDATE expense_claims SET updated_at = now() WHERE id = $1 AND company_id = $2 AND status IN ('draft', 'rejected')",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .execute(conn)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::conflict("not_editable", "Only a draft or a rejected claim can be changed"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ReceiptIn {
+    #[serde(flatten)]
+    receipt: Receipt,
+    /// A receipt photo or PDF as a data URL (5 MiB); left out, the stored file stays.
+    file: Option<String>,
+}
+
+fn checked_receipt(mut r: Receipt) -> AppResult<Receipt> {
+    r.normalize();
+    r.validate()?;
+    Ok(r)
+}
+
+async fn add_receipt(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ReceiptIn>,
+) -> AppResult<Response> {
+    let c = editable(&st, &ctx, id).await?;
+    if c.receipts.len() >= MAX_RECEIPTS {
+        return Err(AppError::field("receipts", "too_many"));
+    }
+    let data = checked_receipt(req.receipt)?;
+    let file = req.file.as_deref().map(expenses::parse_file).transpose()?;
+    let rid = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_editable(&mut tx, &ctx, id).await?;
+    sqlx::query(
+        "INSERT INTO expense_claim_receipts (id, claim_id, company_id, data, file_enc, file_type) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(rid)
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "expense_claim_receipts", rid, &data))
+    .bind(file.as_ref().map(|(b, _)| crypto::encrypt(&ctx.dek, format!("expense_claim_receipts-file:{rid}").as_bytes(), b)))
+    .bind(file.as_ref().map(|(_, m)| *m))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, reply(&st, &ctx, id).await?).into_response())
+}
+
+async fn update_receipt(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, rid)): Path<(Uuid, Uuid, Uuid)>,
+    Input(req): Input<ReceiptIn>,
+) -> AppResult<Json<Value>> {
+    let c = editable(&st, &ctx, id).await?;
+    if !c.receipts.iter().any(|r| r.id == rid) {
+        return Err(AppError::not_found());
+    }
+    let data = checked_receipt(req.receipt)?;
+    let file = req.file.as_deref().map(expenses::parse_file).transpose()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_editable(&mut tx, &ctx, id).await?;
+    sqlx::query(
+        "UPDATE expense_claim_receipts SET data = $3, file_enc = COALESCE($4, file_enc), file_type = COALESCE($5, file_type) \
+         WHERE id = $1 AND claim_id = $2",
+    )
+    .bind(rid)
+    .bind(id)
+    .bind(seal_doc(&ctx.dek, "expense_claim_receipts", rid, &data))
+    .bind(file.as_ref().map(|(b, _)| crypto::encrypt(&ctx.dek, format!("expense_claim_receipts-file:{rid}").as_bytes(), b)))
+    .bind(file.as_ref().map(|(_, m)| *m))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    reply(&st, &ctx, id).await
+}
+
+async fn delete_receipt(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, rid)): Path<(Uuid, Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    editable(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_editable(&mut tx, &ctx, id).await?;
+    sqlx::query("DELETE FROM expense_claim_receipts WHERE id = $1 AND claim_id = $2")
+        .bind(rid)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    reply(&st, &ctx, id).await
+}
+
+/// The receipt photo: its own until approval, then the booked expense's attachment.
+async fn receipt_file(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, rid)): Path<(Uuid, Uuid, Uuid)>,
+) -> AppResult<Response> {
+    load_one(&st, &ctx, id).await?; // visibility
+    let r = sqlx::query(
+        "SELECT r.file_enc, r.file_type, r.expense_id, e.attachment_enc, e.attachment_type FROM expense_claim_receipts r \
+         LEFT JOIN expenses e ON e.id = r.expense_id WHERE r.id = $1 AND r.claim_id = $2 AND r.company_id = $3",
+    )
+    .bind(rid)
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let (aad, enc, mime) = match (r.get::<Option<Vec<u8>>, _>("file_enc"), r.get::<Option<Uuid>, _>("expense_id")) {
+        (Some(enc), _) => (format!("expense_claim_receipts-file:{rid}"), enc, r.get::<Option<String>, _>("file_type")),
+        (None, Some(eid)) => match r.get::<Option<Vec<u8>>, _>("attachment_enc") {
+            Some(enc) => (format!("expenses-file:{eid}"), enc, r.get("attachment_type")),
+            None => return Err(AppError::not_found()),
+        },
+        (None, None) => return Err(AppError::not_found()),
+    };
+    let bytes = crypto::decrypt(&ctx.dek, aad.as_bytes(), &enc)?.to_vec();
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.unwrap_or_else(|| "application/octet-stream".into())),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, "inline".into()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FileIn {
+    file: Option<String>,
+}
+
+/// Reads a receipt with the company's AI provider (members from viewer up, as for their own claims).
+async fn extract(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<FileIn>) -> AppResult<Json<Value>> {
+    ctx.require(Role::Viewer)?; // employees read receipts on their device only
+    let (bytes, mime) = expenses::parse_file(req.file.as_deref().ok_or_else(|| AppError::field("file", "required"))?)?;
+    Ok(Json(expenses::suggest(&st, &ctx, bytes, mime).await?))
+}
+
+async fn submit(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let mut c = editable(&st, &ctx, id).await?;
+    if c.receipts.is_empty() {
+        return Err(AppError::field("receipts", "required"));
+    }
+    let from = std::mem::replace(&mut c.status, "submitted".into());
+    c.doc.submitted_at = Some(now());
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &c, &from).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "claim.submitted", json!({ "claim_id": id, "receipts": c.receipts.len() })).await;
+    notify_submitted(&st, &ctx, &c).await;
+    reply(&st, &ctx, id).await
+}
+
+// ---------------------------------------------------------------------------
+// Approvers
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DecisionIn {
+    comment: Option<String>,
+}
+
+/// The claim an approver decides on now: submitted, and not their own (unless they are the owner).
+async fn decidable(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    approve: bool,
+    comment: &Option<String>,
+) -> AppResult<Claim> {
+    ctx.require(Role::Admin)?;
+    let c = load_one(st, ctx, id).await?;
+    if c.status != "submitted" {
+        return Err(AppError::conflict("not_submitted", "This claim is not waiting for approval"));
+    }
+    if !can_decide(ctx, &c) {
+        return Err(AppError::conflict("own_claim", "Another admin or the owner must decide on your own claim"));
+    }
+    let mut e = Errors::default();
+    if approve {
+        e.opt_text("comment", comment, 500);
+    } else {
+        e.text("comment", comment.as_deref().unwrap_or(""), 1, 500);
+    }
+    e.finish()?;
+    Ok(c)
+}
+
+fn decision(ctx: &CompanyCtx, approve: bool, comment: Option<String>) -> Decision {
+    Decision {
+        status: if approve { "approved" } else { "rejected" }.into(),
+        by: ctx.auth.user_id,
+        by_name: ctx.auth.name.clone(),
+        at: now(),
+        comment,
+    }
+}
+
+fn comment_of(req: DecisionIn) -> Option<String> {
+    req.comment.map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
+}
+
+/// Books every receipt as an approved expense paid by the employee, moving its photo onto the
+/// expense, all in one transaction with the claim's approval.
+async fn approve(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    let comment = comment_of(req);
+    let mut c = decidable(&st, &ctx, id, true, &comment).await?;
+    let registered = registered(&st, &ctx).await?;
+    let claimant = c.claimant_name.clone().unwrap_or_default();
+    let mut booked = Vec::new();
+    for r in &c.receipts {
+        let mut data = r.data.expense(&c.number, &claimant, registered);
+        data.normalize();
+        let date = data.validate()?;
+        // Like an expense approval: never into a filed VAT period.
+        filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+        booked.push((r.id, data, date));
+    }
+    c.doc.total_aed = Some(booked.iter().map(|(_, d, _)| d.totals().total_aed).sum());
+    c.doc.decision = Some(decision(&ctx, true, comment.clone()));
+    c.status = "approved".into();
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &c, "submitted").await?;
+    let mut expenses = Vec::new();
+    for (rid, data, date) in booked {
+        let f = sqlx::query("SELECT file_enc, file_type FROM expense_claim_receipts WHERE id = $1")
+            .bind(rid)
+            .fetch_one(&mut *tx)
+            .await?;
+        let file = match (f.get::<Option<Vec<u8>>, _>("file_enc"), f.get::<Option<String>, _>("file_type")) {
+            (Some(enc), Some(mime)) => Some((
+                crypto::decrypt(&ctx.dek, format!("expense_claim_receipts-file:{rid}").as_bytes(), &enc)?.to_vec(),
+                mime,
+            )),
+            _ => None,
+        };
+        let file = file.as_ref().map(|(b, m)| (b.as_slice(), m.as_str()));
+        let e = expenses::insert_row(&mut tx, &ctx, data, date, file, None, c.claimant).await?;
+        sqlx::query("UPDATE expense_claim_receipts SET file_enc = NULL, expense_id = $2 WHERE id = $1")
+            .bind(rid)
+            .bind(e.id)
+            .execute(&mut *tx)
+            .await?;
+        expenses.push(e);
+    }
+    tx.commit().await?;
+    ctx.audit(&st.db, "claim.approved", json!({ "claim_id": id, "expenses": expenses.len() })).await;
+    for e in &expenses {
+        expenses::inserted(&st, &ctx, e).await;
+    }
+    notify_decided(&st, &ctx, &c, true, comment.as_deref()).await;
+    reply(&st, &ctx, id).await
+}
+
+async fn reject(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    let comment = comment_of(req);
+    let mut c = decidable(&st, &ctx, id, false, &comment).await?;
+    c.doc.decision = Some(decision(&ctx, false, comment.clone()));
+    c.status = "rejected".into();
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &c, "submitted").await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "claim.rejected", json!({ "claim_id": id })).await;
+    notify_decided(&st, &ctx, &c, false, comment.as_deref()).await;
+    reply(&st, &ctx, id).await
+}
+
+fn link(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> String {
+    format!("{}/c/{}/claims?open={id}", st.cfg.public_url, ctx.id)
+}
+
+/// Emails the approvers about a submitted claim (in the background).
+async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, c: &Claim) {
+    let rows: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND m.role IN ('owner', 'admin') AND m.user_id <> $2",
+    )
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .fetch_all(&st.db)
+    .await;
+    let Ok(to) = rows else { return };
+    if to.is_empty() {
+        return;
+    }
+    let (who, number, total, link) = (&ctx.auth.name, &c.number, grouped(c.total()), link(st, ctx, c.id));
+    let subject = format!("Expense claim to approve: {number}, AED {total} / مطالبة مصروفات بانتظار الموافقة");
+    let body = format!(
+        "{who} submitted expense claim {number} for AED {total} ({n} receipts). Review it here:\n{link}\n\n\
+         أرسل {who} مطالبة المصروفات {number} بمبلغ {total} درهم ({n} إيصالات). راجعها هنا:\n{link}{footer}",
+        n = c.receipts.len(),
+        footer = mail::FOOTER,
+    );
+    mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), to, subject, body);
+}
+
+/// Tells the claimant about the decision (not when they decided themselves, as the owner).
+async fn notify_decided(st: &AppState, ctx: &CompanyCtx, c: &Claim, approved: bool, comment: Option<&str>) {
+    let Some(uid) = c.claimant.filter(|u| *u != ctx.auth.user_id) else { return };
+    let Ok(Some(email)) =
+        sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1").bind(uid).fetch_optional(&st.db).await
+    else {
+        return;
+    };
+    let (who, number, total, link) = (&ctx.auth.name, &c.number, grouped(c.total()), link(st, ctx, c.id));
+    let why = comment.map(|c| format!("\n“{c}”\n")).unwrap_or_default();
+    let (subject, en, ar) = if approved {
+        (
+            format!("Expense claim approved: {number}, AED {total} / تمت الموافقة"),
+            format!("{who} approved your expense claim {number} for AED {total}. It will be reimbursed."),
+            format!("وافق {who} على مطالبة المصروفات {number} بمبلغ {total} درهم، وسيتم ردّ المبلغ إليك."),
+        )
+    } else {
+        (
+            format!("Expense claim rejected: {number}, AED {total} / تم الرفض"),
+            format!("{who} rejected your expense claim {number}. Change it and submit it again."),
+            format!("رفض {who} مطالبة المصروفات {number}. عدّلها وأرسلها مرة أخرى."),
+        )
+    };
+    let body = format!("{en}{why}\n{link}\n\n{ar}\n{link}{}", mail::FOOTER);
+    mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), vec![email], subject, body);
+}
+
+fn grouped(d: Decimal) -> String {
+    crate::purchasing::grouped(d)
+}
+
+// ---------------------------------------------------------------------------
+// Reimbursement
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PayrollIn {
+    /// A draft payroll run; `null` takes the claim out of its run again.
+    run_id: Option<Uuid>,
+    employee_id: Option<Uuid>,
+}
+
+/// Pays an approved claim with a draft payroll run, to one of its employees, outside the WPS file.
+async fn put_payroll(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<PayrollIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut c = load_one(&st, &ctx, id).await?;
+    if c.status != "approved" {
+        return Err(AppError::conflict("not_payable", "Only an approved claim that is not reimbursed yet can be paid"));
+    }
+    if let Some(old) = c.payroll_run_id {
+        crate::payroll::ensure_draft_run(&st, &ctx, old, None).await?;
+    }
+    match req.run_id {
+        Some(run) => {
+            let employee = req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?;
+            crate::payroll::ensure_draft_run(&st, &ctx, run, Some(employee)).await?;
+            (c.payroll_run_id, c.doc.employee_id) = (Some(run), Some(employee));
+        }
+        None => (c.payroll_run_id, c.doc.employee_id) = (None, None),
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &c, "approved").await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "claim.payroll_set", json!({ "claim_id": id, "run_id": c.payroll_run_id })).await;
+    reply(&st, &ctx, id).await
+}
+
+/// An approved claim a bank line can reimburse: its label and what it owes, in AED.
+pub(crate) async fn payable(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(String, Decimal)> {
+    let c = load(st, ctx, Filter { id: Some(id), ..Default::default() }, true)
+        .await?
+        .pop()
+        .ok_or_else(AppError::not_found)?;
+    if c.status != "approved" || c.payroll_run_id.is_some() {
+        return Err(AppError::field("links", "claim_not_payable"));
+    }
+    Ok((label(&c), c.total()))
+}
+
+fn label(c: &Claim) -> String {
+    format!("{} · {}", c.number, c.claimant_name.as_deref().unwrap_or(""))
+}
+
+/// Approved claims waiting for a bank payment (bank suggestions): id, claimant, number, amount, approval day.
+pub(crate) async fn open_for_bank(
+    st: &AppState,
+    ctx: &CompanyCtx,
+) -> AppResult<Vec<(Uuid, String, String, Decimal, Date)>> {
+    Ok(load(st, ctx, Filter { status: Some("approved"), ..Default::default() }, true)
+        .await?
+        .into_iter()
+        .filter(|c| c.payroll_run_id.is_none())
+        .map(|c| {
+            let day = c.doc.decision.as_ref().and_then(|d| d.at.get(..10)).and_then(v::parse_date).unwrap_or(Date::MIN);
+            (c.id, c.claimant_name.clone().unwrap_or_default(), c.number.clone(), c.total(), day)
+        })
+        .collect())
+}
+
+/// Marks approved claims reimbursed (`paid`), or with `None` approved again (only those `source`
+/// paid), and dates their expenses' payment for the cash basis. Runs inside the caller's transaction.
+async fn settle(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+    paid: Option<&Reimbursement>,
+    source: Uuid,
+) -> AppResult<()> {
+    let (from, to) = if paid.is_some() { ("approved", "reimbursed") } else { ("reimbursed", "approved") };
+    // A claim in a payroll run is paid by that run only; one a bank line paid has none.
+    let rows = sqlx::query(
+        "SELECT id, data FROM expense_claims WHERE company_id = $1 AND id = ANY($2) AND status = $3 \
+         AND (payroll_run_id IS NULL OR payroll_run_id = $4) FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(ids)
+    .bind(from)
+    .bind(paid.map(|p| p.source_id))
+    .fetch_all(&mut *conn)
+    .await?;
+    if paid.is_some() && rows.len() != ids.len() {
+        return Err(AppError::field("links", "claim_not_payable"));
+    }
+    for r in rows {
+        let id: Uuid = r.get("id");
+        let mut doc: ClaimDoc = open_doc(&ctx.dek, "expense_claims", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        if paid.is_none() && doc.reimbursement.as_ref().is_none_or(|p| p.source_id != source) {
+            continue; // paid by another line, e.g. one matched at the same moment: not this undo's
+        }
+        doc.reimbursement = paid.cloned();
+        sqlx::query(
+            "UPDATE expense_claims SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(to)
+        .bind(seal_doc(&ctx.dek, "expense_claims", id, &doc))
+        .execute(&mut *conn)
+        .await?;
+        // Expenses in the trash too, so restoring one brings back the right payment date.
+        let booked = sqlx::query(
+            "SELECT e.id, e.data FROM expense_claim_receipts r JOIN expenses e ON e.id = r.expense_id WHERE r.claim_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for e in booked {
+            let eid: Uuid = e.get("id");
+            let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", eid, e.get::<Vec<u8>, _>("data").as_slice())?;
+            data.paid_at = paid.map(|p| p.date.clone());
+            sqlx::query("UPDATE expenses SET data = $2, updated_at = now() WHERE id = $1")
+                .bind(eid)
+                .bind(seal_doc(&ctx.dek, "expenses", eid, &data))
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Bank `line` reimbursed these claims out of the bank account with ledger code `account`, or (with
+/// `None`) its match was undone.
+pub(crate) async fn settle_bank(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+    line: Uuid,
+    paid: Option<(Date, &str)>,
+) -> AppResult<()> {
+    let paid = paid.map(|(date, account)| Reimbursement {
+        via: "bank".into(),
+        date: date.to_string(),
+        account: account.into(),
+        source_id: line,
+    });
+    let mut tx = ctx.begin(&st.db).await?;
+    settle(&mut tx, ctx, ids, paid.as_ref(), line).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "claim.reimbursed", json!({ "claims": ids.len(), "via": "bank", "undone": paid.is_none() }))
+        .await;
+    Ok(())
+}
+
+/// A payroll run was paid on `date` from `account`: the claims paid with it are reimbursed too.
+pub(crate) async fn settle_run(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    run: Uuid,
+    date: Date,
+    account: &str,
+) -> AppResult<usize> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM expense_claims WHERE company_id = $1 AND payroll_run_id = $2 AND status = 'approved'",
+    )
+    .bind(ctx.id)
+    .bind(run)
+    .fetch_all(&mut *conn)
+    .await?;
+    let paid = Reimbursement { via: "payroll".into(), date: date.to_string(), account: account.into(), source_id: run };
+    settle(conn, ctx, &ids, Some(&paid), run).await?;
+    Ok(ids.len())
+}
+
+/// The claims a payroll run pays (outside the WPS file), for the run's page.
+pub(crate) async fn for_run(st: &AppState, ctx: &CompanyCtx, run: Uuid) -> AppResult<Vec<Value>> {
+    Ok(load(st, ctx, Filter { run: Some(run), ..Default::default() }, true)
+        .await?
+        .into_iter()
+        .map(|c| {
+            json!({ "claim_id": c.id, "number": c.number, "claimant_name": c.claimant_name,
+                    "employee_id": c.doc.employee_id, "amount": c.total(), "status": c.status })
+        })
+        .collect())
+}
+
+/// Reimbursements clear what the claims' expenses left owed to the employees (2210), on both bases.
+pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+    let rows =
+        sqlx::query("SELECT id, number, data FROM expense_claims WHERE company_id = $1 AND status = 'reimbursed'")
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let id: Uuid = r.get("id");
+        let doc: ClaimDoc = open_doc(&ctx.dek, "expense_claims", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        let (Some(p), Some(total)) = (doc.reimbursement, doc.total_aed) else { continue };
+        let Some(date) = v::parse_date(&p.date) else { continue };
+        out.push(Posting {
+            date,
+            source: "expense_claim",
+            source_id: Some(id),
+            reference: r.get("number"),
+            memo: "Expense claim reimbursed".into(),
+            lines: vec![PostLine::debit(acct::EMPLOYEE_CLAIMS, total), PostLine::credit(&p.account, total)],
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Lists
+// ---------------------------------------------------------------------------
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let registered = registered(&st, &ctx).await?;
+    Ok(Json(
+        load(&st, &ctx, Filter::default(), sees_all(&ctx)).await?.iter().map(|c| c.to_json(&ctx, registered)).collect(),
+    ))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    reply(&st, &ctx, id).await
+}
+
+/// For the navigation badge: claims this member can decide, and their own rejected ones.
+async fn count(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let r = sqlx::query(
+        "SELECT count(*) FILTER (WHERE status = 'submitted' AND ($2 OR claimant IS DISTINCT FROM $3)) AS to_decide, \
+                count(*) FILTER (WHERE status = 'rejected' AND claimant = $3) AS rejected \
+         FROM expense_claims WHERE company_id = $1 AND status IN ('submitted', 'rejected')",
+    )
+    .bind(ctx.id)
+    .bind(ctx.role == Role::Owner)
+    .bind(ctx.auth.user_id)
+    .fetch_one(&st.db)
+    .await?;
+    let to_decide: i64 = if sees_all(&ctx) { r.get("to_decide") } else { 0 };
+    Ok(Json(json!({ "to_decide": to_decide, "rejected": r.get::<i64, _>("rejected") })))
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/claims", get(list).post(create))
+        .route("/api/companies/{cid}/claims/count", get(count))
+        .route("/api/companies/{cid}/claims/extract", post(extract))
+        .route("/api/companies/{cid}/claims/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/claims/{id}/receipts", post(add_receipt))
+        .route("/api/companies/{cid}/claims/{id}/receipts/{rid}", put(update_receipt).delete(delete_receipt))
+        .route("/api/companies/{cid}/claims/{id}/receipts/{rid}/file", get(receipt_file))
+        .route("/api/companies/{cid}/claims/{id}/submit", post(submit))
+        .route("/api/companies/{cid}/claims/{id}/approve", post(approve))
+        .route("/api/companies/{cid}/claims/{id}/reject", post(reject))
+        .route("/api/companies/{cid}/claims/{id}/payroll", put(put_payroll))
+}
+
+// ---------------------------------------------------------------------------
+// AI tools
+// ---------------------------------------------------------------------------
+
+pub const TOOLS: &[Tool] = &[Tool {
+    name: "list_expense_claims",
+    description: "Employee expense claims with status, claimant, total in AED and receipts. Owners and admins see \
+                  every claim, other members only their own. Approving or rejecting is a human decision in the app.",
+    access: Access::Read,
+    min_role: Role::Viewer,
+    schema: || {
+        json!({ "type": "object", "properties": { "status": { "type": "string",
+        "enum": ["draft", "submitted", "rejected", "approved", "reimbursed"] } } })
+    },
+}];
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if name != "list_expense_claims" {
+        return None;
+    }
+    Some(
+        async {
+            let registered = registered(st, ctx).await?;
+            let f = Filter { status: input["status"].as_str(), ..Default::default() };
+            let list: Vec<Value> =
+                load(st, ctx, f, sees_all(ctx)).await?.iter().map(|c| c.to_json(ctx, registered)).collect();
+            Ok((json!({ "claims": list }), None))
+        }
+        .await,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn receipt(amount: &str, vat: &str, doc: &str) -> Receipt {
+        Receipt {
+            date: "2026-11-10".into(),
+            supplier_name: "Carrefour".into(),
+            supplier_trn: Some("100111222333003".into()),
+            amount: d(amount),
+            vat_amount: d(vat),
+            vat_document: doc.into(),
+            category: "office".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn input_vat_needs_a_tax_invoice() {
+        assert!(receipt("105", "5", "full").recoverable(true));
+        assert!(receipt("105", "5", "simplified").recoverable(true));
+        assert!(!receipt("105", "5", "none").recoverable(true), "a till slip is no tax invoice");
+        assert!(!receipt("105", "5", "full").recoverable(false), "an unregistered company recovers nothing");
+        assert!(!Receipt { supplier_trn: None, ..receipt("105", "5", "full") }.recoverable(true), "no seller TRN");
+        assert!(!Receipt { category: "entertainment".into(), ..receipt("105", "5", "full") }.recoverable(true));
+        // Art. 59(5)(b): a simplified tax invoice only up to AED 10,000 for a registered recipient.
+        assert!(receipt("10000", "476.19", "simplified").recoverable(true));
+        assert!(!receipt("10000.01", "476.19", "simplified").recoverable(true));
+        assert!(receipt("10500", "500", "full").recoverable(true));
+        let usd = Receipt {
+            currency: "USD".into(),
+            exchange_rate: Some(d("3.6725")),
+            ..receipt("3000", "142.86", "simplified")
+        };
+        assert!(!usd.recoverable(true), "AED 11,017.50 is over the limit");
+        assert!(!Receipt { supplier_country: "GB".into(), ..receipt("120", "20", "full") }.recoverable(true));
+    }
+
+    #[test]
+    fn booked_as_an_expense_owed_to_the_employee() {
+        let e = receipt("105", "5", "simplified").expense("EC-00007", "Omar", true);
+        assert_eq!((e.net_amount, e.vat_amount, e.treatment.as_str()), (d("100"), d("5"), "standard"));
+        assert_eq!((e.recoverable_percent, e.payment_method.as_deref()), (d("100"), Some("employee")));
+        assert_eq!(e.description, "EC-00007: Carrefour");
+        assert!(e.validate().is_ok());
+        let t = e.totals();
+        assert_eq!((t.total_aed, t.recoverable_vat_aed), (d("105.00"), d("5.00")));
+        // No tax invoice: the VAT is part of the cost.
+        let slip = receipt("105", "5", "none").expense("EC-1", "Omar", true);
+        assert_eq!((slip.recoverable_percent, slip.totals().recoverable_vat_aed), (d("0"), d("0.00")));
+        assert_eq!(crate::ledger::expense_cost(&stored(slip)), d("105.00"));
+        // A foreign seller's VAT is no UAE VAT: all of it is the amount, out of scope.
+        let uk =
+            Receipt { supplier_country: "GB".into(), ..receipt("120", "20", "full") }.expense("EC-1", "Omar", true);
+        assert_eq!((uk.net_amount, uk.vat_amount, uk.treatment.as_str()), (d("120"), d("0"), "out_of_scope"));
+        assert!(uk.validate().is_ok());
+    }
+
+    fn stored(data: ExpenseData) -> crate::expenses::StoredExpense {
+        crate::expenses::StoredExpense {
+            id: Uuid::nil(),
+            data,
+            attachment_type: None,
+            approval: None,
+            submitted_by: None,
+            decision: None,
+            imported: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn receipt_validation() {
+        let mut r = receipt("105", "5", "full");
+        r.normalize();
+        assert!(r.validate().is_ok());
+        assert!(Receipt { vat_amount: d("106"), ..r.clone() }.validate().is_err(), "VAT above the amount");
+        assert!(Receipt { amount: d("0"), ..r.clone() }.validate().is_err());
+        assert!(Receipt { vat_document: "maybe".into(), ..r.clone() }.validate().is_err());
+        assert!(Receipt { currency: "EUR".into(), ..r }.validate().is_err(), "foreign currency needs a rate");
+    }
+}

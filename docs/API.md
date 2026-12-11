@@ -26,6 +26,7 @@ Each module documents its own endpoints and behaviour:
 | FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`) |
 | Incoming e-invoices | [INBOUND.md](INBOUND.md) |
 | Purchase orders and expense approvals | [PURCHASING.md](PURCHASING.md) |
+| Employee expense claims (`/claims`, receipts, approval, reimbursement by bank match or payroll) | [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#api) |
 | Passkeys and email verification | [PASSKEYS.md](PASSKEYS.md) |
 | API tokens, OAuth 2.1, MCP | [INTEGRATIONS.md](INTEGRATIONS.md) |
 | Zapier and Make apps, REST hooks (`POST /hooks`, `DELETE /hooks/:id`) | [ZAPIER-MAKE.md](ZAPIER-MAKE.md) |
@@ -242,12 +243,24 @@ re-grant by one of their admins.
 
 ## Roles
 
-| Capability | owner | admin | accountant | viewer |
-| ---------- | :---: | :---: | :--------: | :----: |
-| Read everything in the company | ✓ | ✓ | ✓ | ✓ |
-| Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | |
-| Edit company profile and e-invoicing settings, invite and revoke accountant/viewer, audit log | ✓ | ✓ | | |
-| Invite and revoke admins, rotate keys, new recovery key | ✓ | | | |
+| Capability | owner | admin | accountant | viewer | employee |
+| ---------- | :---: | :---: | :--------: | :----: | :------: |
+| Read everything in the company | ✓ | ✓ | ✓ | ✓ | |
+| Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | | |
+| Edit company profile and e-invoicing settings, invite and revoke accountant/viewer/employee, audit log | ✓ | ✓ | | | |
+| Invite and revoke admins, rotate keys, new recovery key | ✓ | | | | |
+| Submit own expense claims (seeing only their own); approve others' claims: admin and owner ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)) | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+**Employee** is the lowest role. Its members reach only `GET /api/companies/:cid` (the company's name;
+the rest of the profile is left out), `GET /logo` and `/claims/**` (except `/claims/extract`, which uses
+cloud AI). Every other company route answers `403`, whatever role check its handler makes, because
+`CompanyCtx` checks the path for employees before any handler runs. The same applies everywhere else:
+
+- Employees get no API tokens or MCP access: a token never opens a company where its owner is an employee.
+- They get no messenger links, assistant, AI chat or plugin grants.
+- They are left out of consolidation and the practice view's figures.
+- They receive no management packs, and cannot be assigned CRM tasks or project time.
+- Their own account (password, two-factor, passkeys, sessions) is under `/api/auth`, as for everyone.
 
 ## Companies
 
@@ -671,6 +684,7 @@ type ExpenseInput = {
   treatment: ExpenseTreatment;
   recoverable_percent: string;  // 0..100, default 100. Suggest 0 for entertainment and vehicles (blocked input tax)
   notes?: string;
+  payment_method?: "bank_transfer" | "card" | "credit_card" | "cheque" | "cash" | "employee"; // employee: owed to them (2210), see EXPENSE-CLAIMS.md
   credit_note?: boolean;        // a supplier credit note: amounts as printed, every total counts negative
   debit_note?: boolean;         // a supplier debit note (an extra invoice raising an earlier one); not with credit_note
   original_document?: string;   // the supplier invoice a credit or debit note adjusts (≤ 100); dropped otherwise

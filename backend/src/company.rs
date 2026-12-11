@@ -62,10 +62,12 @@ pub fn open_doc<T: DeserializeOwned>(dek: &[u8; 32], table: &str, id: Uuid, data
 // Roles and the company context extractor
 // ---------------------------------------------------------------------------
 
-/// Ordered by privilege: `Viewer < Accountant < Admin < Owner`.
+/// Ordered by privilege: `Employee < Viewer < Accountant < Admin < Owner`. An employee only submits
+/// their own expense claims: see `employee_route`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    Employee,
     Viewer,
     Accountant,
     Admin,
@@ -78,6 +80,7 @@ impl Role {
     }
     pub fn as_str(self) -> &'static str {
         match self {
+            Role::Employee => "employee",
             Role::Viewer => "viewer",
             Role::Accountant => "accountant",
             Role::Admin => "admin",
@@ -106,14 +109,41 @@ impl FromRequestParts<AppState> for CompanyCtx {
         let Path(params) =
             Path::<HashMap<String, String>>::from_request_parts(parts, st).await.map_err(|_| AppError::not_found())?;
         let id: Uuid = params.get("cid").and_then(|s| s.parse().ok()).ok_or_else(AppError::not_found)?;
-        Self::load(st, auth, id).await
+        let ctx = Self::open(st, auth, id).await?;
+        if ctx.role == Role::Employee && !employee_route(&parts.method, parts.uri.path()) {
+            return Err(AppError::forbidden());
+        }
+        Ok(ctx)
+    }
+}
+
+/// The only company routes an employee reaches: the company's name and logo, and their own expense
+/// claims (`claims.rs` shows each member only their own; reading receipts with cloud AI is not theirs).
+/// Every other company route is refused here, whatever its handler checks, so a route added later is
+/// closed to employees by default.
+fn employee_route(method: &axum::http::Method, path: &str) -> bool {
+    let tail = path.strip_prefix("/api/companies/").and_then(|r| r.split_once('/')).map_or("", |(_, t)| t);
+    match tail {
+        "" | "logo" => method == axum::http::Method::GET,
+        "claims/extract" => false,
+        t => t == "claims" || t.starts_with("claims/"),
     }
 }
 
 impl CompanyCtx {
-    /// Unwraps the company key for a member. An API token holds no member key: it opens only the
-    /// companies whose key was sealed to it, and only while AI is on there.
+    /// `open` for everything but an employee's own claim routes (consolidation, the practice view,
+    /// MCP, messengers, plugins and assistants): employees reach none of them.
     pub async fn load(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Self> {
+        let ctx = Self::open(st, auth, id).await?;
+        if ctx.role == Role::Employee {
+            return Err(AppError::forbidden());
+        }
+        Ok(ctx)
+    }
+
+    /// Unwraps the company key for a member. An API token holds no member key: it opens only the
+    /// companies whose key was sealed to it, and only while AI is on there (never for an employee).
+    async fn open(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Self> {
         let token = auth.token.as_ref().map(|t| t.id);
         let row = sqlx::query(
             "SELECT m.role, c.key_version, c.ai_enabled, \
@@ -138,6 +168,9 @@ impl CompanyCtx {
         })?;
         let dek = crypto::open_sealed_key(&auth.secret, &session_aad(&auth, id, key_version), &wrapped)?;
         let role = Role::parse(row.get("role")).ok_or_else(|| AppError::internal("unknown role"))?;
+        if role == Role::Employee && token.is_some() {
+            return Err(AppError::not_found()); // employees get no API tokens, so no connector reaches them
+        }
         Ok(Self { id, role, key_version, dek, auth, ai_enabled })
     }
 
@@ -542,7 +575,7 @@ pub async fn list_for_user(st: &AppState, auth: &Auth) -> AppResult<Vec<serde_js
                 CASE WHEN $2::uuid IS NULL THEN m.wrapped_dek ELSE k.sealed_dek END AS wrapped_dek \
          FROM memberships m JOIN companies c ON c.id = m.company_id \
          LEFT JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $2 \
-         WHERE m.user_id = $1 AND ($2::uuid IS NULL OR (k.token_id IS NOT NULL AND c.ai_enabled)) \
+         WHERE m.user_id = $1 AND ($2::uuid IS NULL OR (k.token_id IS NOT NULL AND c.ai_enabled AND m.role <> 'employee')) \
          ORDER BY c.created_at",
     )
     .bind(auth.user_id)
@@ -625,12 +658,19 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
 async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<CompanyOut>> {
     let row =
         sqlx::query("SELECT data, created_at FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    let mut profile: CompanyProfile =
+        open_doc(&ctx.dek, "companies", ctx.id, row.get::<Vec<u8>, _>("data").as_slice())?;
+    if ctx.role == Role::Employee {
+        // Only the name an employee files claims with: no address, bank, licence or tax details.
+        let CompanyProfile { legal_name, legal_name_ar, trade_name, .. } = profile;
+        profile = CompanyProfile { legal_name, legal_name_ar, trade_name, ..Default::default() };
+    }
     Ok(Json(CompanyOut {
         id: ctx.id,
         role: ctx.role,
         key_version: ctx.key_version,
         created_at: row.get("created_at"),
-        profile: open_doc(&ctx.dek, "companies", ctx.id, row.get::<Vec<u8>, _>("data").as_slice())?,
+        profile,
     }))
 }
 
