@@ -612,7 +612,7 @@ struct Confirmation {
     note: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Approved {
     by: String,
     at: String,
@@ -750,6 +750,16 @@ fn checklist_items(kind: &str) -> &'static [&'static str] {
     if kind == "vat" { &VAT_CHECKLIST } else { &CT_CHECKLIST }
 }
 
+/// Approved figures as this version writes them, to compare with live ones: CT snapshots approved before
+/// 2026-12 hold loss dates as `[year, day of year]`. The stored snapshot itself is never rewritten.
+fn current_form(figures: &Value) -> Value {
+    let mut out = figures.clone();
+    if let Some(r) = figures.get("ct_result").and_then(|r| corporate_tax::Result::deserialize(r).ok()) {
+        out["ct_result"] = json!(r);
+    }
+    out
+}
+
 async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let (live, checks, _) = figures(st, ctx, f).await?;
     let frozen = ["approved", "submitted", "filed"].contains(&f.status.as_str());
@@ -771,7 +781,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         "adjustments": f.data.adjustments, "notes": f.data.notes,
         "ai_review": f.data.ai_review,
         "approved": f.data.approved.as_ref().map(|a| json!({ "by": a.by, "at": a.at })),
-        "changed_since_approval": frozen && f.data.approved.as_ref().is_some_and(|a| a.figures != live),
+        "changed_since_approval": frozen && f.data.approved.as_ref().is_some_and(|a| current_form(&a.figures) != live),
         "filing": f.data.filing,
         (f.kind.as_str()): shown,
     }))
@@ -1412,6 +1422,7 @@ async fn submit(
         ));
     }
     let body = export_json(&st, &ctx, &f).await?;
+    let sent = f.data.approved.clone();
     let mut req = st
         .asp_http
         .post(asp::checked_url(&st, provider.endpoint_url.as_deref(), "/returns")?)
@@ -1456,9 +1467,9 @@ async fn submit(
         match save(&st, &ctx, &f).await {
             Err(AppError::Api { code: "filing_changed", .. }) if attempt < 3 => {
                 f = load(&st, &ctx, &kind, p).await?;
-                // Someone moved the return on meanwhile (marked it filed, reopened it): this answer no
-                // longer belongs to it, so it is reported instead of overwriting the newer state.
-                if f.status != "approved" {
+                // Someone moved the return on meanwhile (marked it filed, reopened and approved it again):
+                // this answer no longer belongs to it, so it is reported instead of overwriting the newer state.
+                if f.status != "approved" || f.data.approved != sent {
                     return Err(AppError::conflict(
                         "filing_changed",
                         format!("The return changed while the integrator answered ({outcome}); reload it"),
@@ -1725,6 +1736,21 @@ mod tests {
         assert_eq!(stage("vat", &p, date!(2026 - 11 - 14)).as_deref(), Some("due_14"));
         assert_eq!(stage("vat", &p, date!(2026 - 11 - 26)).as_deref(), Some("due_3"));
         assert_eq!(stage("vat", &p, date!(2026 - 11 - 29)).as_deref(), Some("overdue"));
+    }
+
+    #[test]
+    fn legacy_loss_dates_are_not_a_change() {
+        let r = corporate_tax::Result {
+            losses_after: vec![corporate_tax::LossBlock { origin_end: date!(2025 - 12 - 31), amount: Decimal::ONE }],
+            ..Default::default()
+        };
+        let live = json!({ "tax_due": "0.00", "ct_result": r });
+        let mut legacy = live.clone();
+        legacy["ct_result"]["losses_after"][0]["origin_end"] = json!([2025, 365]);
+        assert_ne!(legacy, live);
+        assert_eq!(current_form(&legacy), live);
+        legacy["tax_due"] = json!("1.00");
+        assert_ne!(current_form(&legacy), live, "a real change still shows");
     }
 
     #[test]

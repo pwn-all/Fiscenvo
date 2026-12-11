@@ -154,7 +154,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `exchange_rate_mismatch` |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
-| 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
+| 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `payment_not_found`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason); `payment_not_found`: Stripe does not know the invoice's payment link (another Stripe account or mode since). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
 
 ## Session security (client obligations)
 
@@ -491,7 +491,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `exchange_rate_mismatch` |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
-| 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
+| 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `payment_not_found`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason); `payment_not_found`: Stripe does not know the invoice's payment link (another Stripe account or mode since). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
 
 ## Session security (client obligations)
 
@@ -1037,6 +1037,8 @@ Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, 
 
 Every change is written only over the filing as the request read it: a request that raced another
 change (a reopen or AI review against marking the return filed) gets `409 filing_changed`; reload and retry.
+A `submit` whose return was reopened (and perhaps approved again) while the integrator answered records
+nothing and gets `409 filing_changed` too: the answer is about figures that are no longer the approved ones.
 
 ## AI assistant settings
 
@@ -1067,9 +1069,10 @@ failures do not.
 
 `POST /api/companies/:cid/ai/check` (admin+, AI on, signed-in session only: not API tokens) with `{ provider, model?, api_key? }` checks a key with
 the provider using a one-output-token request (a fraction of a cent). Without `api_key` it checks the stored
-key of that provider (`422 api_key: required` when there is none). Response `200`:
+key of that provider (`422 api_key: required` when there is none), with the stored model unless `model` is given. Response `200`:
 `{ ok: true, model, balance: { currency, amount, available } | null }` (the balance comes from DeepSeek only)
-or `{ ok: false, problem: "key_rejected" | "no_credit" | "error", message }`. A failed check raises no alert;
+or `{ ok: false, problem: "key_rejected" | "no_credit" | "error", message }` (a key without permission for the
+model is an `error` with our own message, never the provider's, which can quote the key). A failed check raises no alert;
 a passing check of the stored key clears `key_alert`. Limited to 30 checks per company per hour.
 
 ---
@@ -1214,8 +1217,11 @@ type OnlinePayment = {
 
 `GET /api/companies/:cid/invoices/:id` also syncs that invoice's link, at most once a minute. Recording a
 manual payment deactivates a link whose amount no longer matches the amount due. A replaced or deactivated
-link is still synced for 24 hours (a Checkout session opened on it can still be paid); each Stripe payment
-is recorded once, by its payment intent id.
+link is still synced for 24 hours (a Checkout session opened on it can still be paid) and until one check
+that started after that window succeeds; while such a link cannot be checked, creating a new link fails
+with `424 payment_error`. A replaced link Stripe no longer knows (another account or mode since) is no
+longer checked: it is written to the audit log as `payments.link_unreadable` for manual reconciliation.
+Each Stripe payment is recorded once, by its payment intent id.
 
 ## AI agent (chat)
 
