@@ -16,9 +16,10 @@
 	import ContractForm from '#lib/components/ContractForm.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
+	import CallPanel from '#lib/components/CallPanel.svelte';
 
-	type Tab = 'timeline' | 'deals' | 'tasks' | 'contracts';
-	const TABS: Tab[] = ['timeline', 'deals', 'tasks', 'contracts'];
+	type Tab = 'timeline' | 'deals' | 'tasks' | 'contracts' | 'calls';
+	const TABS: Tab[] = ['timeline', 'deals', 'tasks', 'contracts', 'calls'];
 	const NOTE_KINDS = ['note', 'call', 'meeting', 'email'] as const;
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -194,7 +195,7 @@
 		<div class="tabs seg" role="tablist" aria-label={customer.name}>
 			{#each TABS as x (x)}
 				<button role="tab" aria-selected={tab === x} onclick={() => (tab = x)}>
-					{t(`crm.tab_${x}`)}
+					{x === 'calls' ? t('call.tab') : t(`crm.tab_${x}`)}
 					{#if x === 'deals' && deals.length}<span class="count">{deals.length}</span>{/if}
 					{#if x === 'tasks' && tasks.some((y) => !y.done)}<span class="count">{tasks.filter((y) => !y.done).length}</span>{/if}
 					{#if x === 'contracts' && contracts.length}<span class="count">{contracts.length}</span>{/if}
@@ -297,6 +298,8 @@
 					</ul>
 				</section>
 			{/if}
+		{:else if tab === 'calls'}
+			<CallPanel {cid} {customer} onchange={refresh} />
 		{:else}
 			{#if canWrite()}
 				<div class="row end"><button class="btn" onclick={() => ((editingContract = null), (contractOpen = true))}><Icon name="upload" size={18} />{t('ctr.upload')}</button></div>

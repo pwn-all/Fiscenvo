@@ -1,0 +1,217 @@
+# AI phone calls
+
+The assistant can phone a customer to pursue a goal you set, for example "remind them of the overdue
+invoice and agree a payment date". It talks through the realtime voice model of the company's AI
+provider, looks facts up in your books with tools, and leaves a sealed transcript, a summary, the
+outcome and an entry on the customer's CRM timeline.
+
+A **test call in the browser** uses the same assistant, tools and transcript with your microphone playing
+the customer, so you can try a goal before anyone's phone rings.
+
+> [!IMPORTANT]
+> Automated calls are regulated. In the UAE, marketing calls follow the TDRA telemarketing rules
+> (see [Compliance](#compliance-uae)). The app enforces calling hours, a do-not-call list and attempt
+> limits, and the assistant always says that it is an AI, but **the company placing the calls remains
+> responsible** for its approvals, numbers and the national Do Not Call Registry.
+
+## How a call runs
+
+1. A member (owner, admin or accountant) opens a customer → **Calls**, writes the goal and presses
+   **Call now**. A deal has a **Call the customer** link that opens the same form with the deal as goal.
+2. The server checks the rules (number in E.164, calling hours, do-not-call list, attempts), creates a
+   **call token** (below) and asks Twilio to dial the number. The TwiML is sent inline with the request:
+   `<Connect><Stream url="wss://PUBLIC_URL/api/calls/stream/{call}"><Parameter name="t" value="{token}"/>`.
+3. When the person answers, Twilio opens a Media Streams WebSocket to that URL (8 kHz µ-law audio in
+   20 ms frames). Whichever server instance receives it opens the company with the token and connects
+   to the realtime model.
+4. The assistant introduces itself as an AI calling on behalf of the company, says why it calls and that
+   the call is transcribed (and recorded, when chosen), and pursues the goal. If nobody speaks first it
+   greets after 2.5 seconds.
+5. The call ends when either side hangs up, after the time limit (`CALL_MAX_MINUTES`, also sent to
+   Twilio as `TimeLimit`), or after 40 seconds of silence.
+6. Afterwards: the transcript and an AI summary are sealed with the company key, the outcome is stored,
+   a "call" note is added to the CRM timeline, the call token is deleted, the audit log records
+   `call.ended` (no content) and the `call.ended` webhook fires.
+
+**Live status:** ringing, in progress and the end are shown on the customer page; Twilio's status
+callbacks (signed, see below) keep the record up to date. *Hang up* ends a call at any time.
+
+**Answering machines:** Twilio's asynchronous answering machine detection runs on every call. When a
+machine answers, the call hangs up, or, if you wrote a voicemail message, Twilio waits for the beep and
+reads it (`<Say>`), then hangs up. The outcome is `voicemail`.
+
+**Barge-in:** when the person speaks over the assistant, the queued audio is cleared on the phone line
+(Media Streams `clear`) and the model's response is cancelled (OpenAI `response.cancel`; Gemini Live
+interrupts itself and the server clears the line).
+
+## Setup
+
+Calls need two things: a realtime-capable AI provider for the company, and a telephony account for the
+server.
+
+**AI provider.** Settings → AI assistant must be **OpenAI** or **Google**. Other providers have no
+realtime voice model and are refused (`409 realtime_unsupported`).
+
+| Provider | Model | Audio |
+| --- | --- | --- |
+| OpenAI | `gpt-realtime-2.1-mini` (Realtime API, WebSocket) | `audio/pcmu` both ways: the phone's µ-law passes through unchanged |
+| Google | `models/gemini-3.8-live` (Live API, WebSocket) | µ-law 8 kHz → PCM16 16 kHz in; PCM16 24 kHz → µ-law 8 kHz out, converted on the server |
+
+Transcription of the caller uses the provider's own (OpenAI `gpt-4o-mini-transcribe`, Gemini input
+transcription). The summary afterwards uses the company's normal text model.
+
+**Twilio Programmable Voice** (operator environment):
+
+| Variable | Description |
+| --- | --- |
+| `TWILIO_ACCOUNT_SID` | Account SID (`AC…`). |
+| `TWILIO_AUTH_TOKEN` | Auth token: authenticates REST calls and verifies `X-Twilio-Signature` on callbacks. |
+| `TWILIO_FROM_NUMBER` | The caller ID, a number of the account in E.164 (`+9714…`). |
+| `CALL_MAX_MINUTES` | Longest call, 1–60 minutes. Default 10. |
+| `CALL_HOURS` | Calling hours in UAE time, `start-end`. Default `9-18` (see [Compliance](#compliance-uae)). |
+
+The three `TWILIO_*` variables go together; without them only browser test calls are available.
+`PUBLIC_URL` must be the https address Twilio can reach: it builds the `wss://` stream URL and the
+callback URLs, and it is part of every signature check. With `DATA_RESIDENCY=ae`, both the AI
+provider's host and Twilio's API host (`api.twilio.com`) must be listed in `RESIDENCY_ALLOWED_HOSTS`;
+the number being called is sent to Twilio, the conversation to the AI provider.
+
+In the Twilio console: buy or port a number, enable the destination countries under *Voice → Settings →
+Geo permissions*, and keep the auth token secret. Nothing else needs configuring: every call carries its
+own TwiML and callback URLs.
+
+### Operator account or per company
+
+Calls use **one Twilio account per server**, set by the operator. This was chosen because Twilio's
+callbacks (status, answering machine) arrive with nobody signed in: verifying their signature needs the
+auth token, and the server has no company key at that moment to open a company's sealed credentials.
+The trade-off is that every company calls from numbers of the operator's account.
+
+Per-company accounts remain possible without changing the call flow: `calls::Twilio` (SID, token,
+number, API base) is the only seam. A company's credentials would be sealed in its settings and copied
+into the call's sealed data when the call is placed; callbacks would then be verified with a per-call
+secret in the callback URL in addition to the signature. Other providers (Vonage, Telnyx, a SIP trunk)
+fit the same adapter: dial with a stream URL, deliver 8 kHz audio over a WebSocket, sign callbacks.
+
+### Alternative: OpenAI Realtime over SIP
+
+OpenAI's Realtime API can also take calls over SIP: a SIP trunk (for example Twilio Elastic SIP
+Trunking) sends the call to `sip:<project id>@sip.api.openai.com;transport=tls`, OpenAI notifies a
+webhook (`realtime.call.incoming`), the server accepts it with `POST /v1/realtime/calls/{call_id}/accept`
+and the session settings, and follows the call (tool calls, transcript) on a WebSocket opened with that
+`call_id`. For outbound calls Twilio dials the customer and bridges them to the SIP address.
+
+Audio then flows between the carrier and OpenAI without passing through this server, which saves a hop
+of latency and bandwidth. It is not used here because it works for OpenAI only (not Gemini), needs a SIP
+trunk and an OpenAI project per company or operator with its webhook secret, and the webhook would again
+arrive without a company key. The Media Streams bridge works with both providers and needs only a
+WebSocket. Switching an OpenAI company to SIP later would replace the bridge, not the tools, rules or
+records.
+
+## Call token security
+
+The server holds no company key on its own ([SECURITY-MODEL.md](SECURITY-MODEL.md)). A call must keep
+working after the request that placed it returns, on whichever instance Twilio's WebSocket reaches, so:
+
+- Placing a call creates a **call token**: an API token of kind `call` with its own X25519 key pair; the
+  company key is sealed to it like any token grant. It is valid for the longest call plus 10 minutes and
+  **deleted when the call ends** (or by housekeeping when the stream never arrived).
+- Its secret (`<token id>.<secret>`) is put in the call's TwiML as a `<Parameter>` and comes back in the
+  stream's `start` message. It is never stored by Fiscenvo.
+- **It transits Twilio.** The secret is sent to Twilio over TLS and appears in the call's TwiML in the
+  Twilio account (call logs). Anyone with access to that Twilio account during the call's lifetime could
+  read it. What the token can do is narrow:
+  - it opens only that call's media stream, and only **once**: the stream marks the call started, and a
+    second connection is refused; an ended call cannot be reopened;
+  - it is not an API token: HTTP and MCP authentication accept kind `api` only;
+  - the stream exposes only the call tools (below), for that call's customer;
+  - it dies with the call.
+- Twilio's callbacks are verified with `X-Twilio-Signature` (HMAC-SHA1 of the URL and the sorted form
+  fields, keyed with the auth token); unsigned or mismatched callbacks get `403`.
+- A token is created only while AI is switched on for the company. Switching AI off deletes its grant:
+  a call whose stream has not started can no longer open the company; a call already running finishes
+  with the key it opened. A key rotation during a call is followed (the grant is resealed).
+- A browser test call gets the same kind of token, returned to the signed-in member who started it.
+
+## What the assistant may do
+
+Rules given to the model on every call:
+
+- Say it is an AI assistant calling on behalf of the company, the purpose, and that the call is
+  transcribed (and recorded, when chosen).
+- Use tools for every fact about invoices, amounts and dates; never guess.
+- Never ask for or accept card numbers, passwords or one-time codes. Payments go through a secure link
+  sent by email, or the bank details on the invoice.
+- If the person does not want calls: apologise, add the number to the do-not-call list, end politely.
+  Stop after the first clear "no".
+- If the person asks for a human: promise a call back and create a follow-up task.
+
+Tools (reads and safe writes only; nothing irreversible or critical):
+
+| Tool | Effect |
+| --- | --- |
+| `get_account` | The customer's open invoices: number, total, amount due, due date, overdue. |
+| `log_outcome` | Records the outcome (`reached`, `promise_to_pay`, `paid`, `dispute`, `callback`, `wrong_person`, `not_interested`, `opt_out`, `voicemail`, `other`) and a note. |
+| `schedule_follow_up` | A CRM task for a colleague, with a date. |
+| `record_promise_to_pay` | A "call" note and a task to check the payment on the promised date. |
+| `send_payment_link` | Creates the invoice's online payment link and emails it to the customer's address on file. |
+| `mark_do_not_call` | Adds the number to the company's do-not-call list. |
+
+The assistant cannot issue, cancel or delete documents, record payments, change settings or reach other
+customers.
+
+## Compliance (UAE)
+
+The UAE regulates telemarketing by **Cabinet Resolution No. 56 of 2024 on regulating telemarketing**
+(in force since 27 August 2024), supervised by the TDRA with the Ministry of Economy, with penalties in
+**Cabinet Resolution No. 57 of 2024**. The rules most relevant to automated calls:
+
+| Rule | In Fiscenvo |
+| --- | --- |
+| Marketing calls only between **9:00 and 18:00** | `CALL_HOURS` (default `9-18`, UAE time); calls outside are refused with `409 quiet_hours`. |
+| Do not call numbers on the national **Do Not Call Registry (DNCR)** | Not automated: check the DNCR through your telecom provider. The company's own **do-not-call list** blocks numbers (`409 do_not_call`); people who say no are added by the assistant. |
+| Stop when the person refuses; no repeated calls | The assistant ends after the first clear "no" and blocks the number. |
+| An unanswered number at most **once a day and twice a week** | One call per number per UAE day and two per 7 days (`409 attempt_limit`). Browser test calls do not count. |
+| Calls from numbers registered locally in the company's name, with prior approval | The operator's Twilio number is the caller ID: use a UAE number licensed for the purpose and obtain the approvals before calling. |
+| Disclose who is calling and why; recorded calls must be announced | The assistant's opening line; audio is recorded only when chosen, and then announced. |
+
+Penalties under Resolution 57 reach **AED 150,000** per violation, for example AED 10,000, 25,000 and
+50,000 for a first, second and third call outside the permitted hours, and up to AED 150,000 for
+calling without approval or ignoring the DNCR (published figures for DNCR violations vary between
+sources; check the current text).
+
+Payment reminders to your own customers about their invoices are arguably not marketing, but Fiscenvo
+applies the same rules to every call. Other law to keep in mind: personal data in transcripts falls
+under the UAE Personal Data Protection Law (Federal Decree-Law No. 45 of 2021); calls to other countries
+follow their rules (for example, in the US the FCC ruled in February 2024 that AI-generated voices are
+"artificial" under the TCPA, so prior express consent is required).
+
+Sources: TDRA telemarketing guidance (tdra.gov.ae); Cabinet Resolutions No. 56 and 57 of 2024
+(uaelegislation.gov.ae); UAE Government portal u.ae, "Telemarketing"; FCC Declaratory Ruling FCC 24-17
+(8 February 2024).
+
+**What is stored:** the number, goal and context, the transcript and the summary are sealed with the
+company key (`calls`, `do_not_call`, covered by key rotation). Plain columns hold status, times, outcome
+and the provider's call id only. Audio is not stored by Fiscenvo; when recording is chosen, Twilio keeps
+the recording in the operator's account under Twilio's retention settings.
+
+## Costs
+
+A call is billed by two providers, both to the accounts configured:
+
+- **Twilio:** per minute of the outbound call at the destination's rate (UAE mobile numbers are among
+  the more expensive destinations), plus answering machine detection per call and recording per minute
+  when chosen, plus the phone number's monthly fee. See twilio.com/en-us/voice/pricing.
+- **The realtime model:** billed per audio token in and out, to the company's own API key. Audio input
+  and output are billed separately from text, and output costs more. See openai.com/api/pricing and
+  ai.google.dev/gemini-api/docs/pricing.
+- **The summary:** one text request to the company's model after each call with a transcript.
+
+The 10-minute default limit, the 40-second silence limit and hanging up on answering machines keep
+calls from running on. A browser test call costs only the model usage.
+
+## API
+
+See [API.md](API.md#calls-session-only-no-api-token-reaches-these). For other parts of the app (an
+outreach campaign, an agent) the server exposes `calls::place_call(state, company, CallRequest)` and
+`calls::outcome(state, company, call_id)`; `CallRequest.campaign_target` links a call to a campaign.

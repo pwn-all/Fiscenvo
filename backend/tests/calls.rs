@@ -1,0 +1,861 @@
+//! AI phone calls against fakes: Twilio (REST, signed callbacks and a Media Streams client playing the
+//! phone line), OpenAI Realtime and Gemini Live. A full call runs tools and leaves a sealed transcript,
+//! a summary, a CRM entry and no token behind; the UAE rules, roles, barge-in and the time limit hold.
+//! `live_*` tests call the real realtime models (ignored by default).
+mod common;
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::Path;
+use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
+use axum::http::{Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use common::{Browser, Inbox, fake_smtp, test_config, verify_email};
+use fiscenvo::calls::{audio, twilio_signature};
+use fiscenvo::config::Config;
+use fiscenvo::{AppState, app};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PW: &str = "correct horse battery staple";
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+/// "END!": the fake model's last audio chunk. The fake phone line hangs up when it arrives.
+const END: &str = "RU5EIQ==";
+const PHONE: &str = "+971501234567";
+type Seen = Arc<Mutex<Vec<Value>>>;
+
+struct Fakes {
+    url: String,
+    twilio: Seen,
+    model: Seen,
+}
+
+fn form(body: &str) -> Vec<(String, String)> {
+    url::form_urlencoded::parse(body.as_bytes()).into_owned().collect()
+}
+
+fn text(v: Value) -> WsMsg {
+    WsMsg::Text(v.to_string().into())
+}
+
+/// The OpenAI Realtime side. The goal in the instructions picks the scenario: a full conversation with
+/// tools, `[barge-in]` (the caller talks over the assistant) or `[silent]` (nothing happens).
+async fn openai(mut ws: WebSocket, seen: Seen) {
+    let (mut scenario, mut started) = ("full", false);
+    let delta = |audio: &str| json!({ "type": "response.output_audio.delta", "delta": audio });
+    let said = |t: &str| json!({ "type": "response.output_audio_transcript.done", "transcript": t });
+    let call = |name: &str, id: &str, args: Value| json!({ "type": "response.function_call_arguments.done", "name": name, "call_id": id, "arguments": args.to_string() });
+    while let Some(Ok(WsMsg::Text(t))) = ws.recv().await {
+        let v: Value = serde_json::from_str(&t).unwrap();
+        let kind = v["type"].as_str().unwrap_or_default().to_string();
+        if kind == "input_audio_buffer.append" && started {
+            continue;
+        }
+        seen.lock().unwrap().push(v.clone());
+        let mut out = Vec::new();
+        match kind.as_str() {
+            "session.update" => {
+                let rules = v["session"]["instructions"].as_str().unwrap_or_default();
+                scenario = if rules.contains("[barge-in]") {
+                    "barge-in"
+                } else if rules.contains("[silent]") {
+                    "silent"
+                } else {
+                    "full"
+                };
+                out.push(json!({ "type": "session.updated" }));
+            }
+            "input_audio_buffer.append" => {
+                started = true;
+                match scenario {
+                    "full" => out.extend([
+                        json!({ "type": "input_audio_buffer.speech_started" }),
+                        json!({ "type": "conversation.item.input_audio_transcription.completed", "transcript": "How much do I owe?" }),
+                        json!({ "type": "response.created" }),
+                        call("get_account", "c1", json!({})),
+                    ]),
+                    "barge-in" => out.extend([
+                        json!({ "type": "response.created" }),
+                        delta(&B64.encode([0x7fu8; 160])),
+                        json!({ "type": "input_audio_buffer.speech_started" }),
+                    ]),
+                    _ => {}
+                }
+            }
+            "conversation.item.create" => match v["item"]["call_id"].as_str() {
+                Some("c1") => out.extend([
+                    delta(&B64.encode([0x7fu8; 160])),
+                    said("You have one open invoice, INV-00001, for AED 1,050."),
+                    call(
+                        "record_promise_to_pay",
+                        "c2",
+                        json!({ "date": "2026-12-20", "amount": "1050", "invoice": "INV-00001" }),
+                    ),
+                ]),
+                Some("c2") => out.push(call("log_outcome", "c3", json!({ "outcome": "promise_to_pay" }))),
+                Some("c3") => out.extend([said("Thank you, goodbye."), json!({ "type": "response.done" }), delta(END)]),
+                _ => {}
+            },
+            "response.cancel" => out.extend([json!({ "type": "response.done" }), delta(END)]),
+            _ => {}
+        }
+        for o in out {
+            if ws.send(text(o)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The Gemini Live side (binary frames, like the real one): the caller asks, the model reads the
+/// account and answers in 24 kHz PCM.
+async fn gemini(mut ws: WebSocket, seen: Seen) {
+    let mut started = false;
+    while let Some(Ok(msg)) = ws.recv().await {
+        let t = match msg {
+            WsMsg::Text(t) => t.to_string(),
+            WsMsg::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
+            _ => continue,
+        };
+        let v: Value = serde_json::from_str(&t).unwrap();
+        if v.get("realtimeInput").is_some() && started {
+            continue;
+        }
+        seen.lock().unwrap().push(v.clone());
+        let mut out = Vec::new();
+        if v.get("setup").is_some() {
+            out.push(json!({ "setupComplete": {} }));
+        } else if v.get("realtimeInput").is_some() {
+            started = true;
+            out.push(json!({ "serverContent": { "inputTranscription": { "text": "How much do I owe?" } } }));
+            out.push(json!({ "toolCall": { "functionCalls": [{ "id": "g1", "name": "get_account", "args": {} }] } }));
+        } else if v.get("toolResponse").is_some() {
+            let pcm = audio::pcm_bytes(&[1000i16; 480]); // 20 ms at 24 kHz
+            out.push(json!({ "serverContent": {
+                "modelTurn": { "parts": [{ "inlineData": { "mimeType": "audio/pcm;rate=24000", "data": B64.encode(pcm) } }] },
+                "outputTranscription": { "text": "You owe AED 1,050." } } }));
+            out.push(json!({ "serverContent": { "turnComplete": true } }));
+        }
+        for o in out {
+            if ws.send(WsMsg::Binary(o.to_string().into_bytes().into())).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+const SUMMARY: &str = r#"{"outcome":"promise_to_pay","summary":"The customer promised to pay AED 1,050 by 20 December.","next_step":"Check the payment on 20 December."}"#;
+
+async fn fakes() -> Fakes {
+    let (twilio, model): (Seen, Seen) = Default::default();
+    let (t1, t2, m1, m2, m3, m4) =
+        (twilio.clone(), twilio.clone(), model.clone(), model.clone(), model.clone(), model.clone());
+    let router = Router::new()
+        .route(
+            "/2010-04-01/Accounts/{sid}/Calls.json",
+            post(move |Path(sid): Path<String>, body: String| {
+                t1.lock().unwrap().push(json!({ "create": sid, "form": form(&body) }));
+                async { Json(json!({ "sid": "CA0001", "status": "queued" })) }
+            }),
+        )
+        .route(
+            "/2010-04-01/Accounts/{sid}/Calls/{call}",
+            post(move |Path((_, call)): Path<(String, String)>, body: String| {
+                t2.lock().unwrap().push(json!({ "update": call, "form": form(&body) }));
+                async { Json(json!({ "sid": "CA0001" })) }
+            }),
+        )
+        .route(
+            "/v1/realtime",
+            get(move |ws: WebSocketUpgrade| async move { ws.on_upgrade(move |s| openai(s, m1)) }),
+        )
+        .route(
+            "/v1/responses",
+            post(move |Json(_): Json<Value>| {
+                m2.lock().unwrap().push(json!({ "summary": "openai" }));
+                async {
+                    Json(json!({ "status": "completed", "output": [{ "type": "message", "role": "assistant",
+                                 "content": [{ "type": "output_text", "text": SUMMARY }] }] }))
+                }
+            }),
+        )
+        .route(
+            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+            get(move |ws: WebSocketUpgrade| async move { ws.on_upgrade(move |s| gemini(s, m3)) }),
+        )
+        .route(
+            "/v1beta/models/{call}",
+            post(move |Path(call): Path<String>, Json(_): Json<Value>| {
+                m4.lock().unwrap().push(json!({ "summary": call }));
+                async {
+                    Json(json!({ "candidates": [{ "finishReason": "STOP", "content": { "role": "model", "parts": [{ "text": SUMMARY }] } }] }))
+                }
+            }),
+        )
+        .route("/hook", post(|| async { StatusCode::OK }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Fakes { url, twilio, model }
+}
+
+/// Serves the app on a real port (the media stream is a WebSocket).
+async fn serve(app: &Router) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = app.clone().into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, svc).await.unwrap() });
+    addr
+}
+
+/// Plays the phone line of a Media Stream: `connected`, `start` with the token, then 20 ms of silence
+/// every 20 ms. Hangs up (`stop`) when the model's last chunk arrives or, for a browser test call, on
+/// the assistant's first line. Returns everything the server sent.
+async fn phone_line(addr: SocketAddr, path: &str, token: &str, browser: bool) -> Vec<Value> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{path}")).await.unwrap();
+    let msg = |v: Value| Message::Text(v.to_string().into());
+    ws.send(msg(json!({ "event": "connected", "protocol": "Call", "version": "1.0.0" }))).await.unwrap();
+    let start = json!({ "event": "start", "streamSid": "MZ0001", "start": { "streamSid": "MZ0001", "callSid": "CA0001",
+        "customParameters": { "t": token }, "mediaFormat": { "encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1 } } });
+    ws.send(msg(start)).await.unwrap();
+    let silence = B64.encode([0xffu8; 160]);
+    let (mut got, mut tick) = (Vec::new(), tokio::time::interval(Duration::from_millis(20)));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "the call did not end: {got:?}");
+        tokio::select! {
+            m = ws.next() => match m {
+                Some(Ok(Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    let done = v["media"]["payload"] == END || (browser && v["event"] == "transcript" && v["who"] == "assistant");
+                    got.push(v);
+                    if done {
+                        let _ = ws.send(msg(json!({ "event": "stop", "streamSid": "MZ0001" }))).await;
+                    }
+                }
+                Some(Ok(_)) => {}
+                _ => break,
+            },
+            _ = tick.tick() => {
+                let media = json!({ "event": "media", "streamSid": "MZ0001", "media": { "track": "inbound", "payload": silence } });
+                if ws.send(msg(media)).await.is_err() { break; }
+            }
+        }
+    }
+    got
+}
+
+/// The stream URL and token from the TwiML sent to Twilio.
+fn stream_of(twiml: &str) -> (String, String) {
+    let attr = |name: &str| {
+        let at = twiml.find(&format!("{name}=\"")).unwrap() + name.len() + 2;
+        twiml[at..at + twiml[at..].find('"').unwrap()].to_string()
+    };
+    (attr("url").replace("wss://books.test", ""), attr("value"))
+}
+
+fn field(form: &Value, key: &str) -> Vec<String> {
+    form.as_array().unwrap().iter().filter(|p| p[0] == key).map(|p| p[1].as_str().unwrap().to_string()).collect()
+}
+
+async fn wait_ended(db: &sqlx::PgPool, id: Uuid) {
+    for _ in 0..100 {
+        let ended: Option<bool> = sqlx::query_scalar("SELECT ended_at IS NOT NULL FROM calls WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .unwrap();
+        if ended == Some(true) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("call {id} did not end");
+}
+
+async fn token_exists(db: &sqlx::PgPool, token: &str) -> bool {
+    let id: Uuid = token.split('.').next().unwrap().parse().unwrap();
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM api_tokens WHERE id = $1)").bind(id).fetch_one(db).await.unwrap()
+}
+
+/// A Twilio callback, signed with `token` (None: unsigned).
+async fn callback(app: &Router, path: &str, params: &[(&str, &str)], token: Option<&str>) -> StatusCode {
+    let map: BTreeMap<String, String> = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(params).finish();
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-forwarded-for", common::random_ip());
+    if let Some(t) = token {
+        req = req.header("x-twilio-signature", twilio_signature(t, &format!("https://books.test{path}"), &map));
+    }
+    app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap().status()
+}
+
+async fn member(app: &Router, owner: &mut Browser, base: &str, inbox: &Inbox, role: &str) -> Browser {
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("{role}-{run}@falcon.ae");
+    let invite = owner.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+    let mut b = Browser::new(app);
+    b.register(role, &email, PW).await;
+    verify_email(&mut b, inbox, &email).await;
+    b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    b
+}
+
+struct Setup {
+    db: sqlx::PgPool,
+    app: Router,
+    addr: SocketAddr,
+    fakes: Fakes,
+    ceo: Browser,
+    base: String,
+    customer: String,
+    inbox: Inbox,
+}
+
+async fn setup(tweak: impl FnOnce(&mut Config)) -> Option<Setup> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let fakes = fakes().await;
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    cfg.ai_openai_url = fakes.url.clone();
+    cfg.ai_google_url = fakes.url.clone();
+    cfg.calls.twilio = Some(fiscenvo::calls::Twilio {
+        sid: "AC0001".into(),
+        token: "twilio-auth-token".into(),
+        from: "+97140000000".into(),
+        api: fakes.url.clone(),
+    });
+    tweak(&mut cfg);
+    let app = app(AppState::new(db.clone(), cfg));
+    let addr = serve(&app).await;
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("calls-{run}@falcon.ae"), PW).await;
+    verify_email(&mut ceo, &inbox, &format!("calls-{run}@falcon.ae")).await;
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "Sheikh Zayed Road", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail LLC", "legal_name": "Oasis Retail LLC",
+                         "trn": "100765432100003", "phone": "+971 50 123 4567", "email": "ap@oasis.ae",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let draft = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-10-01", "due_date": "2026-10-31",
+                         "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": "1000", "tax_category": "S" }] })),
+        )
+        .await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    ceo.ok("PUT", &format!("{base}/ai"), Some(json!({ "provider": "openai", "api_key": "sk-test", "consent": true })))
+        .await;
+    Some(Setup { db, app, addr, fakes, ceo, base, customer, inbox })
+}
+
+fn take(seen: &Seen) -> Vec<Value> {
+    std::mem::take(&mut *seen.lock().unwrap())
+}
+
+#[tokio::test]
+async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
+    let Some(mut s) = setup(|_| {}).await else { return };
+    let (base, customer) = (s.base.clone(), s.customer.clone());
+    let hook = s
+        .ceo
+        .ok(
+            "POST",
+            &format!("{base}/webhooks"),
+            Some(json!({ "url": format!("{}/hook", s.fakes.url), "events": ["call.ended"] })),
+        )
+        .await["endpoint"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Place the call: Twilio gets the number, inline TwiML with the stream and its token, callbacks, AMD.
+    let goal = "Remind them of the overdue invoice and agree a payment date";
+    let id =
+        s.ceo.ok("POST", &format!("{base}/calls"), Some(json!({ "customer_id": customer, "goal": goal }))).await["id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap();
+    let created = take(&s.fakes.twilio).pop().unwrap();
+    assert_eq!(created["create"], "AC0001");
+    let f = &created["form"];
+    assert_eq!((field(f, "To"), field(f, "From")), (vec![PHONE.to_string()], vec!["+97140000000".to_string()]));
+    assert_eq!(field(f, "StatusCallback"), vec![format!("https://books.test/api/calls/status/{id}")]);
+    assert_eq!(field(f, "MachineDetection"), vec!["Enable"]);
+    assert_eq!(field(f, "StatusCallbackEvent").len(), 4);
+    let twiml = &field(f, "Twiml")[0];
+    assert!(twiml.contains(&format!("<Stream url=\"wss://books.test/api/calls/stream/{id}\">")), "{twiml}");
+    let (path, token) = stream_of(twiml);
+    assert!(token_exists(&s.db, &token).await);
+    let listed = s.ceo.ok("GET", &format!("{base}/calls?customer_id={customer}"), None).await;
+    assert_eq!((listed[0]["status"].as_str(), listed[0]["provider"].as_str()), (Some("ringing"), Some("twilio")));
+
+    // A stream with a wrong token is refused and does not start the call.
+    let got = phone_line(s.addr, &path, &format!("{}.AAAA", token.split('.').next().unwrap()), false).await;
+    assert!(got.iter().all(|v| v["event"] != "media"), "{got:?}");
+
+    // The conversation: the caller asks, the model reads the account, records a promise, logs the outcome.
+    let got = phone_line(s.addr, &path, &token, false).await;
+    assert!(got.iter().any(|v| v["event"] == "media" && v["streamSid"] == "MZ0001" && v["media"]["payload"] != END));
+    wait_ended(&s.db, id).await;
+    let model = take(&s.fakes.model);
+    let session = &model[0]["session"];
+    assert_eq!(session["audio"]["input"]["format"]["type"], "audio/pcmu", "telephone audio goes through unchanged");
+    let rules = session["instructions"].as_str().unwrap();
+    assert!(rules.contains("AI assistant") && rules.contains("Falcon Trading") && rules.contains(goal), "{rules}");
+    let tools: Vec<&str> = session["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tools.contains(&"get_account") && !tools.iter().any(|t| t.contains("issue") || t.contains("delete")));
+    let output = |id: &str| {
+        model
+            .iter()
+            .find(|v| v["item"]["call_id"] == id)
+            .map(|v| v["item"]["output"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    let account = output("c1");
+    assert!(account.contains("INV-00001") && account.contains("1050.00"), "{account}");
+    assert!(output("c2").contains("recorded"), "{}", output("c2"));
+    assert!(model.iter().any(|v| v["summary"] == "openai"), "the summary comes from the company's model");
+
+    // The record: transcript and summary sealed, outcome stored, token gone, a CRM entry and a task.
+    let row = sqlx::query_as::<_, (String, Option<String>, Option<Uuid>, Vec<u8>)>(
+        "SELECT status, outcome, token_id, transcript_enc FROM calls WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
+    assert_eq!((row.0.as_str(), row.1.as_deref(), row.2), ("completed", Some("promise_to_pay"), None));
+    assert!(!String::from_utf8_lossy(&row.3).contains("owe"), "the transcript is sealed");
+    assert!(!token_exists(&s.db, &token).await, "the call token is deleted after the call");
+    let detail = s.ceo.ok("GET", &format!("{base}/calls/{id}"), None).await;
+    assert_eq!(detail["transcript"][0], json!({ "who": "customer", "text": "How much do I owe?" }));
+    assert_eq!(detail["transcript"][1]["who"], "assistant");
+    assert!(detail["summary"].as_str().unwrap().contains("promised to pay"), "{detail}");
+    assert_eq!((detail["phone"].as_str(), detail["outcome"].as_str()), (Some(PHONE), Some("promise_to_pay")));
+    let timeline = s.ceo.ok("GET", &format!("{base}/customers/{customer}/timeline"), None).await;
+    let notes: Vec<String> = timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "call")
+        .map(|e| e["text"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(notes.iter().any(|n| n.starts_with("AI call: promise to pay")), "{timeline}");
+    assert!(notes.iter().any(|n| n.contains("Promise to pay AED 1050")), "{timeline}");
+    let tasks = s.ceo.ok("GET", &format!("{base}/crm/tasks"), None).await;
+    assert!(tasks.to_string().contains("Check payment promised for INV-00001"), "{tasks}");
+    let audit: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, details::text FROM audit_log WHERE action LIKE 'call.%' AND details->>'call_id' = $1 ORDER BY id",
+    )
+    .bind(id.to_string())
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(audit.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["call.placed", "call.ended"]);
+    assert!(audit.iter().all(|a| !a.1.contains("501234567") && !a.1.contains("owe")), "{audit:?}");
+    let event: String =
+        sqlx::query_scalar("SELECT data::text FROM webhook_events WHERE type = 'call.ended' AND data->>'id' = $1")
+            .bind(id.to_string())
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert!(event.contains("promise_to_pay") && !event.contains("501234567"), "{event}");
+    // Its delivery would outlive this test's fake receiver (other tests deliver everything due).
+    s.ceo.ok("DELETE", &format!("{base}/webhooks/{hook}"), None).await;
+    // The stream of an ended call cannot be reopened.
+    let got = phone_line(s.addr, &path, &token, false).await;
+    assert!(got.is_empty(), "{got:?}");
+
+    // UAE rules: one call per number per day, the do-not-call list, E.164.
+    let again = json!({ "customer_id": customer, "goal": goal });
+    let (status, err) = s.ceo.call("POST", &format!("{base}/calls"), Some(again)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("attempt_limit")));
+    s.ceo.ok("POST", &format!("{base}/do-not-call"), Some(json!({ "phone": "+971 50 999 0000" }))).await;
+    let blocked = json!({ "customer_id": customer, "goal": goal, "phone": "00971509990000" });
+    let (status, err) = s.ceo.call("POST", &format!("{base}/calls"), Some(blocked)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("do_not_call")));
+    let dnc = s.ceo.ok("GET", &format!("{base}/do-not-call"), None).await;
+    assert_eq!(dnc[0]["phone"], "+971509990000");
+    let (status, err) = s
+        .ceo
+        .call(
+            "POST",
+            &format!("{base}/calls"),
+            Some(json!({ "customer_id": customer, "goal": goal, "phone": "050 1" })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["phone"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_phone")));
+
+    // Roles: a viewer cannot call, an accountant can.
+    let mut viewer = member(&s.app, &mut s.ceo, &base, &s.inbox, "viewer").await;
+    let other = json!({ "customer_id": customer, "goal": goal, "phone": "+971 50 111 2222" });
+    let (status, _) = viewer.call("POST", &format!("{base}/calls"), Some(other.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = viewer.call("POST", &format!("{base}/calls/test"), Some(other.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = viewer.call("GET", &format!("{base}/calls/{id}"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "transcripts are for accountants and up");
+    let mut accountant = member(&s.app, &mut s.ceo, &base, &s.inbox, "accountant").await;
+    let second = accountant.ok("POST", &format!("{base}/calls"), Some(other)).await["id"].as_str().unwrap().to_string();
+    let (_, token2) = stream_of(&field(&take(&s.fakes.twilio)[0]["form"], "Twiml")[0]);
+
+    // Signed status callbacks: unsigned or wrongly signed ones are refused; no answer ends the call.
+    let status_path = format!("/api/calls/status/{second}");
+    let params = [("CallSid", "CA0001"), ("CallStatus", "no-answer"), ("AccountSid", "AC0001")];
+    assert_eq!(callback(&s.app, &status_path, &params, None).await, StatusCode::FORBIDDEN);
+    assert_eq!(callback(&s.app, &status_path, &params, Some("wrong-token")).await, StatusCode::FORBIDDEN);
+    let forged = [("CallSid", "CA0001"), ("CallStatus", "completed"), ("AccountSid", "AC0001")];
+    let sig_for_other = {
+        let map: BTreeMap<String, String> = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        twilio_signature("twilio-auth-token", &format!("https://books.test{status_path}"), &map)
+    };
+    let req = Request::builder()
+        .method("POST")
+        .uri(&status_path)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-twilio-signature", sig_for_other)
+        .body(Body::from(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(forged).finish()))
+        .unwrap();
+    assert_eq!(
+        s.app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN,
+        "the signature covers the fields"
+    );
+    assert_eq!(callback(&s.app, &status_path, &params, Some("twilio-auth-token")).await, StatusCode::NO_CONTENT);
+    let d = s.ceo.ok("GET", &format!("{base}/calls/{second}"), None).await;
+    assert_eq!((d["status"].as_str(), d["outcome"].as_str()), (Some("no_answer"), Some("no_answer")));
+    assert!(!token_exists(&s.db, &token2).await);
+
+    // Answering machine: the prepared voicemail is left after the beep.
+    let vm = json!({ "customer_id": customer, "goal": goal, "phone": "+971 50 333 4444",
+                     "voicemail": "Please call Falcon Trading back about invoice INV-00001." });
+    let third = s.ceo.ok("POST", &format!("{base}/calls"), Some(vm)).await["id"].as_str().unwrap().to_string();
+    take(&s.fakes.twilio);
+    let amd = [("CallSid", "CA0001"), ("AnsweredBy", "machine_end_beep")];
+    assert_eq!(callback(&s.app, &format!("/api/calls/amd/{third}"), &amd, None).await, StatusCode::FORBIDDEN);
+    assert!(take(&s.fakes.twilio).is_empty());
+    let amd_path = format!("/api/calls/amd/{third}");
+    assert_eq!(callback(&s.app, &amd_path, &amd, Some("twilio-auth-token")).await, StatusCode::NO_CONTENT);
+    let update = take(&s.fakes.twilio).pop().unwrap();
+    assert_eq!(update["update"], "CA0001.json");
+    let say = &field(&update["form"], "Twiml")[0];
+    assert!(say.contains("<Say>Please call Falcon Trading back") && say.contains("<Hangup/>"), "{say}");
+
+    // Providers without a realtime voice model are refused.
+    s.ceo
+        .ok("PUT", &format!("{base}/ai"), Some(json!({ "provider": "xai", "api_key": "xai-test", "consent": true })))
+        .await;
+    let (status, err) = s
+        .ceo
+        .call(
+            "POST",
+            &format!("{base}/calls"),
+            Some(json!({ "customer_id": customer, "goal": goal, "phone": "+971 50 555 6666" })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("realtime_unsupported")));
+}
+
+#[tokio::test]
+async fn barge_in_quiet_hours_and_the_time_limit() {
+    // Outside calling hours nothing is dialled.
+    let Some(mut s) = setup(|c| c.calls.hours = (0, 0)).await else { return };
+    let goal = json!({ "customer_id": s.customer, "goal": "Say hello" });
+    let (status, err) = s.ceo.call("POST", &format!("{}/calls", s.base), Some(goal)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("quiet_hours")));
+    assert!(take(&s.fakes.twilio).is_empty());
+
+    // Barge-in: the caller talks over the assistant, whose audio is cleared and response cancelled.
+    let Some(mut s) = setup(|_| {}).await else { return };
+    let goal = json!({ "customer_id": s.customer, "goal": "[barge-in] Say hello" });
+    let id: Uuid =
+        s.ceo.ok("POST", &format!("{}/calls", s.base), Some(goal)).await["id"].as_str().unwrap().parse().unwrap();
+    let (path, token) = stream_of(&field(&take(&s.fakes.twilio)[0]["form"], "Twiml")[0]);
+    let got = phone_line(s.addr, &path, &token, false).await;
+    let first_clear = got.iter().position(|v| v["event"] == "clear").expect("audio cleared");
+    assert!(got[..first_clear].iter().any(|v| v["event"] == "media"), "{got:?}");
+    assert_eq!(got[first_clear]["streamSid"], "MZ0001");
+    wait_ended(&s.db, id).await;
+    assert!(take(&s.fakes.model).iter().any(|v| v["type"] == "response.cancel"), "the response is cancelled");
+
+    // The time limit ends a call where nothing happens (and Twilio is told to hang up).
+    let Some(mut s) = setup(|c| c.calls.max_seconds = 2).await else { return };
+    let goal = json!({ "customer_id": s.customer, "goal": "[silent] Say hello" });
+    let id: Uuid =
+        s.ceo.ok("POST", &format!("{}/calls", s.base), Some(goal)).await["id"].as_str().unwrap().parse().unwrap();
+    let created = take(&s.fakes.twilio).pop().unwrap();
+    assert_eq!(field(&created["form"], "TimeLimit"), vec!["2"]);
+    let (path, token) = stream_of(&field(&created["form"], "Twiml")[0]);
+    let started = std::time::Instant::now();
+    phone_line(s.addr, &path, &token, false).await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(6), "{took:?}");
+    wait_ended(&s.db, id).await;
+    let d = s.ceo.ok("GET", &format!("{}/calls/{id}", s.base), None).await;
+    assert_eq!((d["status"].as_str(), d["outcome"].as_str()), (Some("completed"), Some("no_conversation")));
+    assert!(!token_exists(&s.db, &token).await);
+    assert!(take(&s.fakes.twilio).iter().any(|v| field(&v["form"], "Status") == ["completed"]), "hung up");
+}
+
+#[tokio::test]
+async fn a_browser_test_call_with_gemini_live() {
+    let Some(mut s) = setup(|c| c.calls.twilio = None).await else { return };
+    let base = s.base.clone();
+    s.ceo
+        .ok("PUT", &format!("{base}/ai"), Some(json!({ "provider": "google", "api_key": "g-key", "consent": true })))
+        .await;
+    let info = s.ceo.ok("GET", &format!("{base}/calls/info"), None).await;
+    assert_eq!((info["phone"].as_bool(), info["realtime"].as_bool()), (Some(false), Some(true)));
+    let (status, err) = s
+        .ceo
+        .call("POST", &format!("{base}/calls"), Some(json!({ "customer_id": s.customer, "goal": "Say hello" })))
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("calls_not_configured")));
+
+    let test = s
+        .ceo
+        .ok(
+            "POST",
+            &format!("{base}/calls/test"),
+            Some(json!({ "customer_id": s.customer, "goal": "Ask about the balance" })),
+        )
+        .await;
+    let (id, token) =
+        (test["id"].as_str().unwrap().parse::<Uuid>().unwrap(), test["token"].as_str().unwrap().to_string());
+    let got = phone_line(s.addr, test["stream"].as_str().unwrap(), &token, true).await;
+    // Model audio: 24 kHz PCM becomes 8 kHz µ-law (480 samples → 160 bytes).
+    let media: Vec<Vec<u8>> = got
+        .iter()
+        .filter(|v| v["event"] == "media")
+        .map(|v| B64.decode(v["media"]["payload"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(media.len(), 1, "{got:?}");
+    assert_eq!(media[0].len(), 160);
+    assert!(media[0].iter().all(|&u| (audio::ulaw_to_pcm(u) - 1000).abs() < 70), "{:?}", &media[0][..8]);
+    let lines: Vec<(&str, &str)> = got
+        .iter()
+        .filter(|v| v["event"] == "transcript")
+        .map(|v| (v["who"].as_str().unwrap(), v["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(lines, [("customer", "How much do I owe?"), ("assistant", "You owe AED 1,050.")]);
+    assert!(got.iter().any(|v| v["event"] == "tool" && v["name"] == "get_account"), "the browser sees the tool");
+    wait_ended(&s.db, id).await;
+
+    let model = take(&s.fakes.model);
+    let setup = &model[0]["setup"];
+    assert_eq!(setup["model"], "models/gemini-3.8-live");
+    assert_eq!(setup["generationConfig"]["responseModalities"], json!(["AUDIO"]));
+    assert!(setup["tools"][0]["functionDeclarations"].as_array().unwrap().iter().any(|d| d["name"] == "get_account"));
+    // Caller audio: 8 kHz µ-law becomes 16 kHz PCM (160 bytes → 320 samples → 640 bytes).
+    let input = &model[1]["realtimeInput"]["audio"];
+    assert_eq!(input["mimeType"], "audio/pcm;rate=16000");
+    assert_eq!(B64.decode(input["data"].as_str().unwrap()).unwrap().len(), 640);
+    let response = &model[2]["toolResponse"]["functionResponses"][0];
+    assert_eq!((response["id"].as_str(), response["name"].as_str()), (Some("g1"), Some("get_account")));
+    assert!(response["response"].to_string().contains("INV-00001"));
+    assert!(model.iter().any(|v| v["summary"].as_str().is_some_and(|c| c.ends_with(":generateContent"))));
+
+    let d = s.ceo.ok("GET", &format!("{base}/calls/{id}"), None).await;
+    assert_eq!((d["provider"].as_str(), d["status"].as_str()), (Some("browser"), Some("completed")));
+    assert!(d["summary"].as_str().unwrap().contains("promised"));
+    assert!(!token_exists(&s.db, &token).await);
+    let timeline = s.ceo.ok("GET", &format!("{base}/customers/{}/timeline", s.customer), None).await;
+    assert!(!timeline.to_string().contains("AI call"), "a test call stays off the customer's timeline");
+}
+
+// ---------------------------------------------------------------------------
+// Live: the real realtime models, with a synthesised customer voice
+// ---------------------------------------------------------------------------
+
+/// AED 1,050 in any way a voice model may write it.
+fn says_amount(t: &str) -> bool {
+    let t = t.to_lowercase();
+    t.contains("1,050") || t.contains("1050") || t.contains("thousand") || t.contains("ألف")
+}
+
+/// A simulated phone call against the real OpenAI Realtime and Gemini Live models. The customer's
+/// question is synthesised with Gemini TTS, converted to 8 kHz µ-law and played into the media stream;
+/// the test checks that the model read the account (a tool call), spoke, and left a transcript.
+///
+/// ```sh
+/// LIVE_OPENAI_KEY=… LIVE_GOOGLE_KEY=… DATABASE_URL_TEST=… cargo test --test calls live_ -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "calls real realtime models: set LIVE_OPENAI_KEY and/or LIVE_GOOGLE_KEY (and LIVE_GOOGLE_KEY for the voice)"]
+async fn live_simulated_call() {
+    let google = std::env::var("LIVE_GOOGLE_KEY").ok();
+    let openai = std::env::var("LIVE_OPENAI_KEY").ok();
+    let Some(google) = google else {
+        eprintln!("LIVE_GOOGLE_KEY is required (the customer's voice is synthesised with Gemini TTS)");
+        return;
+    };
+    let Some(mut s) = setup(|c| {
+        c.ai_openai_url = "https://api.openai.com".into();
+        c.ai_google_url = "https://generativelanguage.googleapis.com".into();
+    })
+    .await
+    else {
+        return;
+    };
+    let base = s.base.clone();
+    // The customer's voice: Gemini TTS (24 kHz PCM) → 8 kHz µ-law, as a phone line would carry it.
+    s.ceo
+        .ok(
+            "PUT",
+            &format!("{base}/ai"),
+            Some(json!({ "provider": "google", "api_key": google, "consent": true,
+                         "voice": { "input": "google", "output": "google" } })),
+        )
+        .await;
+    let question = "Hello, this is Oasis Retail. How much do we owe you right now, and which invoice is it?";
+    let spoken =
+        s.ceo.ok("POST", &format!("{base}/voice/speak"), Some(json!({ "text": question, "language": "en" }))).await;
+    // A data URL ("data:audio/wav;base64,…"): decode the part after the comma.
+    let data_url = spoken["audio"].as_str().unwrap();
+    let wav = B64.decode(data_url.split_once(',').map_or(data_url, |(_, b)| b)).unwrap();
+    let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+    let pcm = audio::pcm_from_bytes(&wav[44..]);
+    let mut voice = audio::encode(&audio::resample(&pcm, rate, 8000));
+    voice.extend([0xffu8; 8000 * 2]); // two seconds of silence so the model hears the end of the turn
+
+    let mut engines = vec![("google", google.clone())];
+    if let Some(k) = openai {
+        engines.insert(0, ("openai", k));
+    }
+    let mut all_ok = true;
+    for (provider, key) in engines {
+        s.ceo
+            .ok(
+                "PUT",
+                &format!("{base}/ai"),
+                Some(json!({ "provider": provider, "api_key": key, "consent": true,
+                             "voice": { "input": "auto", "output": "browser" } })),
+            )
+            .await;
+        let test = s
+            .ceo
+            .ok(
+                "POST",
+                &format!("{base}/calls/test"),
+                Some(
+                    json!({ "customer_id": s.customer, "goal": "Answer the customer's questions about their account" }),
+                ),
+            )
+            .await;
+        let id: Uuid = test["id"].as_str().unwrap().parse().unwrap();
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{}{}", s.addr, test["stream"].as_str().unwrap()))
+                .await
+                .unwrap();
+        let msg = |v: Value| Message::Text(v.to_string().into());
+        let start = json!({ "event": "start", "start": { "streamSid": "MZ-live", "customParameters": { "t": test["token"] } } });
+        ws.send(msg(start)).await.unwrap();
+        let began = std::time::Instant::now();
+        let (mut sent, mut first_audio, mut heard, mut tools) = (0usize, None, 0usize, Vec::new());
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        // Wait a moment for the session, then speak; keep the line open with silence afterwards.
+        let speak_at = Duration::from_millis(1500);
+        let mut spoke_at = None;
+        loop {
+            if began.elapsed() > Duration::from_secs(45) {
+                break;
+            }
+            tokio::select! {
+                m = ws.next() => match m {
+                    Some(Ok(Message::Text(t))) => {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        if v["event"] == "media" {
+                            if spoke_at.is_some() && first_audio.is_none() {
+                                first_audio = Some(began.elapsed());
+                            }
+                            heard += B64.decode(v["media"]["payload"].as_str().unwrap()).unwrap().len();
+                        }
+                        if v["event"] == "tool" {
+                            println!("  [{provider} {:>5.1}s] tool: {}", began.elapsed().as_secs_f32(), v["name"]);
+                            tools.push(v["name"].as_str().unwrap_or_default().to_string());
+                        }
+                        if v["event"] == "transcript" {
+                            println!("  [{provider} {:>5.1}s] {}: {}", began.elapsed().as_secs_f32(), v["who"], v["text"]);
+                            if v["who"] == "assistant" && says_amount(v["text"].as_str().unwrap_or_default()) {
+                                let _ = ws.send(msg(json!({ "event": "stop" }))).await;
+                            }
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    _ => break,
+                },
+                _ = tick.tick() => {
+                    let chunk = if began.elapsed() >= speak_at && sent < voice.len() {
+                        spoke_at.get_or_insert(began.elapsed());
+                        let c = &voice[sent..(sent + 160).min(voice.len())];
+                        sent += c.len();
+                        c.to_vec()
+                    } else {
+                        vec![0xffu8; 160]
+                    };
+                    let media = json!({ "event": "media", "media": { "payload": B64.encode(chunk) } });
+                    if ws.send(msg(media)).await.is_err() { break; }
+                }
+            }
+        }
+        let spoke_end = spoke_at.map(|t| t + Duration::from_millis((voice.len() as u64 - 16_000) / 8));
+        wait_ended(&s.db, id).await;
+        let d = s.ceo.ok("GET", &format!("{base}/calls/{id}"), None).await;
+        let lines = d["transcript"].as_array().cloned().unwrap_or_default();
+        let answered =
+            lines.iter().any(|l| l["who"] == "assistant" && says_amount(l["text"].as_str().unwrap_or_default()));
+        let ok = tools.iter().any(|t| t == "get_account") && heard > 8000 && answered;
+        println!(
+            "[{}] {provider}: tools {tools:?}, {:.1} s of audio heard, first audio {:?} after the question started (question lasts {:?}), outcome {}, summary: {}",
+            if ok { "PASS" } else { "FAIL" },
+            heard as f32 / 8000.0,
+            first_audio.zip(spoke_at).map(|(a, b)| a - b),
+            spoke_end.zip(spoke_at).map(|(a, b)| a - b),
+            d["outcome"],
+            d["summary"]
+        );
+        all_ok &= ok;
+    }
+    assert!(all_ok, "a live call failed");
+}

@@ -65,6 +65,12 @@ services:
       # Live bank feeds through a bank bridge (docs/BANK-CONNECTORS.md); empty leaves them off.
       BANK_BRIDGE_URL: ${BANK_BRIDGE_URL:-}
       BANK_BRIDGE_TOKEN: ${BANK_BRIDGE_TOKEN:-}
+      # AI phone calls (docs/CALLS.md); empty TWILIO_* values leave phone calls off.
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+      CALL_MAX_MINUTES: ${CALL_MAX_MINUTES:-10}
+      CALL_HOURS: ${CALL_HOURS:-9-18}
       # Outbound webhooks (docs/WEBHOOKS.md); empty WEBHOOK_KEY leaves them off.
       WEBHOOK_KEY: ${WEBHOOK_KEY:-}
       ALLOW_PRIVATE_WEBHOOKS: ${ALLOW_PRIVATE_WEBHOOKS:-false}

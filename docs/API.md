@@ -27,6 +27,7 @@ Each module documents its own endpoints and behaviour:
 | API tokens, OAuth 2.1, MCP | [INTEGRATIONS.md](INTEGRATIONS.md) |
 | Voice | [VOICE.md](VOICE.md) |
 | Assistant in Telegram and WhatsApp (webhooks under `/api/messengers`) | [MESSENGERS.md](MESSENGERS.md) |
+| AI phone calls (Twilio media streams and callbacks under `/api/calls`) | [CALLS.md](CALLS.md) |
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
@@ -83,6 +84,47 @@ type Messengers = {
 | PUT | `/api/companies/:cid/messengers/enabled` | `{enabled, consent}` | `Messengers`. Owner/admin. On: AI must be on (`409 ai_disabled`), `consent: true` required. Off: deletes every link and rotates the company key |
 | POST | `/api/companies/:cid/messengers/links` | `{platform}` | `{id, platform, url, code, qr_svg, expires_in_minutes}`: a pending link, valid 10 minutes (`409 messenger_disabled`, `403 residency_blocked`) |
 | DELETE | `/api/companies/:cid/messengers/links/:id` | – | `204` (own link, or any link for owners and admins) |
+
+### Calls (session only; no API token reaches these)
+
+AI phone calls and browser test calls ([CALLS.md](CALLS.md)). Placing and reading calls needs accountant
+or higher; removing a number from the do-not-call list needs owner or admin.
+
+```ts
+type CallInfo = { ai: boolean; phone: boolean /* Twilio configured */; realtime: boolean /* OpenAI or Google */;
+                  hours: { start: number; end: number } /* UAE time */; max_minutes: number };
+type CallRow = { id: string; customer_id: string | null; provider: "twilio" | "browser";
+                 status: "queued" | "ringing" | "in_progress" | "completed" | "busy" | "no_answer" | "failed" | "canceled";
+                 outcome: string | null; created_at: string; started_at: string | null; ended_at: string | null;
+                 duration: number | null /* seconds */ };
+type CallDetail = CallRow & { phone: string; goal: string; language: "en" | "ar"; customer_name: string;
+                              transcript: { who: "customer" | "assistant"; text: string }[];
+                              summary: string; next_step: string | null };
+```
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/calls/info` | – | `CallInfo` |
+| GET | `/api/companies/:cid/calls?customer_id=` | – | `CallRow[]`, newest first (200) |
+| POST | `/api/companies/:cid/calls` | `{customer_id, goal, phone?, language?: "en" \| "ar", voicemail?, record?}` | `201 {id}`: dialling. `phone` defaults to the customer's. `422 phone: invalid_phone \| required`, `goal: required`; `409 calls_not_configured \| realtime_unsupported \| ai_not_configured \| quiet_hours \| do_not_call \| attempt_limit`; `502 telephony_failed` |
+| POST | `/api/companies/:cid/calls/test` | `{customer_id, goal, language?}` | `201 {id, stream, token}`: a browser test call. Open a WebSocket to `stream` and speak the Media Streams protocol below |
+| GET | `/api/companies/:cid/calls/:id` | – | `CallDetail` |
+| POST | `/api/companies/:cid/calls/:id/hangup` | – | `204` (asks Twilio to end the call) |
+| GET | `/api/companies/:cid/do-not-call` | – | `{id, phone, reason: "manual" \| "customer_request"}[]` |
+| POST | `/api/companies/:cid/do-not-call` | `{phone}` | `204`. `422 phone: invalid_phone` |
+| DELETE | `/api/companies/:cid/do-not-call/:id` | – | `204`. Owner/admin |
+
+Provider endpoints (no session; see [CALLS.md](CALLS.md#call-token-security)):
+
+| Method | Path | Notes |
+| ------ | ---- | ----- |
+| GET (WebSocket) | `/api/calls/stream/:call` | Twilio Media Streams JSON: `connected`, `start` (with `customParameters.t` = the call token), `media` (base64 8 kHz µ-law, 20 ms), `stop`. The server sends `media`, `clear`, and to browser test calls also `{event: "transcript", who, text}` and `{event: "tool", name}`. One stream per call |
+| POST | `/api/calls/status/:call` | Twilio status callback, form-encoded, `X-Twilio-Signature` required (`403` otherwise) |
+| POST | `/api/calls/amd/:call` | Twilio asynchronous answering machine detection callback, signed the same way |
+
+Audit actions: `call.placed`, `call.ended` (ids, provider, status and outcome only),
+`call.do_not_call_added`, `call.do_not_call_removed`. Webhook event: `call.ended`
+(`{object: "call", id, status, outcome}`).
 
 ## Errors
 

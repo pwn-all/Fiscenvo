@@ -401,3 +401,23 @@ test('crm board: keyboard moves stop at the ends, totals stay per currency', () 
 		{ currency: 'USD', amount: '5.00' }
 	]);
 });
+
+import { Downsampler, decodeUlaw, encodeUlaw, pcmToUlaw, ulawToPcm } from './calls.ts';
+
+test('calls: µ-law matches G.711 and the microphone is brought down to 8 kHz', () => {
+	assert.equal(pcmToUlaw(0), 0xff);
+	assert.equal(ulawToPcm(0xff), 0);
+	assert.equal(ulawToPcm(0x00), -32124);
+	assert.equal(ulawToPcm(0x80), 32124);
+	for (const s of [-32000, -1000, -100, 100, 1000, 8000, 32000]) {
+		assert.ok(Math.abs(ulawToPcm(pcmToUlaw(s)) - s) <= Math.abs(s) / 16 + 8, String(s));
+	}
+	const back = decodeUlaw(encodeUlaw([0.5, -0.5, 0]));
+	assert.ok(Math.abs(back[0] - 0.5) < 0.02 && Math.abs(back[1] + 0.5) < 0.02 && back[2] === 0);
+	// 48 kHz → 8 kHz averages groups of 6; 44.1 kHz keeps the fractional position between chunks.
+	assert.deepEqual(new Downsampler(6).push([1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]), [1, 0]);
+	const d = new Downsampler(44100 / 8000);
+	const zeros = new Array(22050).fill(0);
+	const n = d.push(zeros).length + d.push(zeros).length;
+	assert.ok(Math.abs(n - 8000) <= 1, String(n)); // one sample of floating-point slack
+});

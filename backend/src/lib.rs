@@ -9,6 +9,7 @@ pub mod bank;
 pub mod bankfeeds;
 pub mod budgets;
 pub mod calc;
+pub mod calls;
 pub mod company;
 pub mod config;
 pub mod consolidation;
@@ -269,6 +270,14 @@ async fn housekeeping_round(st: &AppState) {
     .await;
     let _ =
         sqlx::query("DELETE FROM messenger_updates WHERE seen_at < now() - interval '2 days'").execute(&st.db).await;
+    // Call tokens of calls whose stream never arrived (the call ends without them otherwise).
+    let _ = sqlx::query("DELETE FROM api_tokens WHERE kind = 'call' AND expires_at < now()").execute(&st.db).await;
+    let _ = sqlx::query(
+        "UPDATE calls SET status = 'failed', outcome = COALESCE(outcome, 'failed'), ended_at = now(), \
+         voicemail = NULL, token_id = NULL WHERE ended_at IS NULL AND created_at < now() - interval '2 hours'",
+    )
+    .execute(&st.db)
+    .await;
     let _ = sqlx::query("DELETE FROM email_verifications WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM webauthn_challenges WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM oauth_codes WHERE expires_at < now() - interval '1 day'").execute(&st.db).await;

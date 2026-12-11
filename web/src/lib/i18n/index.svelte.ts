@@ -26,6 +26,7 @@ import * as practice from './modules/practice';
 import * as payrollimport from './modules/payrollimport';
 import * as faf from './modules/faf';
 import * as crm from './modules/crm';
+import * as calls from './modules/calls';
 
 const en = {
 	...coreEn,
@@ -54,6 +55,7 @@ const en = {
 	...payrollimport.en,
 	...faf.en,
 	...crm.en,
+	...calls.en,
 };
 
 export type Locale = 'en' | 'ar';
@@ -86,6 +88,7 @@ const ar: Record<Key, string> = {
 	...payrollimport.ar,
 	...faf.ar,
 	...crm.ar,
+	...calls.ar,
 };
 
 const dicts: Record<Locale, Record<Key, string>> = { en, ar };

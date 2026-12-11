@@ -147,6 +147,11 @@
 	</fieldset>
 
 	{#if deal}
+		{#if canWrite() && deal.customer_id && deal.stage_kind === 'open'}
+			<div class="row">
+				<a class="btn sm" href="/c/{cid}/customers/{deal.customer_id}?tab=calls&goal={encodeURIComponent(deal.title)}"><Icon name="phone" size={16} />{t('call.from_deal')}</a>
+			</div>
+		{/if}
 		{#if deal.stage_kind === 'won' && canWrite() && deal.customer_id}
 			<section class="won stack tight">
 				<p class="small">{t('crm.won_hint')}</p>

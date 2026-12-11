@@ -52,6 +52,7 @@ pub const EVENTS: &[&str] = &[
     "filing.approved",
     "filing.filed",
     "bank.lines_imported",
+    "call.ended",
 ];
 /// Sent only by "Send test event", to that endpoint.
 const TEST_EVENT: &str = "webhook.test";

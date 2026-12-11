@@ -1,0 +1,1620 @@
+//! AI phone calls (docs/CALLS.md): the assistant calls a customer to pursue a goal. A telephony provider
+//! (Twilio Programmable Voice) carries the call; its media stream is bridged to the realtime voice model
+//! of the company's AI provider (OpenAI Realtime or Gemini Live).
+//!
+//! Keys: the server holds no company key. Placing a call issues a short-lived **call token** (its own key
+//! pair, the company key sealed to it). Its secret travels in the call's TwiML to the provider and comes
+//! back in the media stream, so whichever instance receives the stream can open the company for the
+//! call's tools. The token is deleted when the call ends.
+//!
+//! Guardrails for real calls follow the UAE telemarketing rules (Cabinet Resolution 56 of 2024): calling
+//! hours, a do-not-call list, attempts per number, an AI and transcription disclosure up front.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Form, Json, Router, routing::get, routing::post};
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use hmac::{KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::OffsetDateTime;
+use tokio_tungstenite::tungstenite;
+use uuid::Uuid;
+
+use crate::ai::{self, AiSettings, Part};
+use crate::auth::Auth;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::integrations::{self, Scope};
+use crate::registry::Rotated;
+use crate::validate::Input;
+use crate::{AppState, config, crm, crypto, customers, invoices, payments, rfc3339};
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+/// Realtime models, per AI provider. The text model of the same provider writes the summary.
+const OPENAI_REALTIME: &str = "gpt-realtime-2.1-mini";
+const GEMINI_LIVE: &str = "models/gemini-3.8-live";
+/// What a call can end with (the model reports it with `log_outcome`).
+const OUTCOMES: &[&str] = &[
+    "reached",
+    "promise_to_pay",
+    "paid",
+    "dispute",
+    "callback",
+    "wrong_person",
+    "not_interested",
+    "opt_out",
+    "voicemail",
+    "other",
+];
+/// The model greets when the person has not spoken this long after the call connects.
+const GREETING_AFTER: Duration = Duration::from_millis(2500);
+/// A call with nobody speaking for this long is ended.
+const SILENCE_LIMIT: Duration = Duration::from_secs(40);
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "calls.data",
+        aad: "calls",
+        select: "SELECT id, data FROM calls WHERE company_id = $1",
+        update: "UPDATE calls SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "calls.transcript_enc",
+        aad: "calls-transcript",
+        select: "SELECT id, transcript_enc AS data FROM calls WHERE company_id = $1 AND transcript_enc IS NOT NULL",
+        update: "UPDATE calls SET transcript_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "calls.summary_enc",
+        aad: "calls-summary",
+        select: "SELECT id, summary_enc AS data FROM calls WHERE company_id = $1 AND summary_enc IS NOT NULL",
+        update: "UPDATE calls SET summary_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "do_not_call.data",
+        aad: "do_not_call",
+        select: "SELECT id, data FROM do_not_call WHERE company_id = $1",
+        update: "UPDATE do_not_call SET data = $2 WHERE id = $1",
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Configuration (operator env)
+// ---------------------------------------------------------------------------
+
+/// Calls are configured by the operator: one telephony account for the server, so the provider's
+/// callbacks can be verified without any company key. Per-company accounts would plug in at `Twilio`.
+#[derive(Clone, Debug)]
+pub struct CallsConfig {
+    pub twilio: Option<Twilio>,
+    /// Hard limit of one call.
+    pub max_seconds: u64,
+    /// Calling hours in UAE time, `[start, end)` (Resolution 56 of 2024, Art. 5: 9:00 to 18:00).
+    pub hours: (u8, u8),
+    /// Calls to one number per UAE day and per 7 days.
+    pub per_day: usize,
+    pub per_week: usize,
+}
+
+impl Default for CallsConfig {
+    fn default() -> Self {
+        Self { twilio: None, max_seconds: 600, hours: (9, 18), per_day: 1, per_week: 2 }
+    }
+}
+
+#[derive(Clone)]
+pub struct Twilio {
+    pub sid: String,
+    pub token: String,
+    pub from: String,
+    /// `https://api.twilio.com` (tests point it at a fake).
+    pub api: String,
+}
+
+impl fmt::Debug for Twilio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Twilio").field("sid", &self.sid).field("from", &self.from).finish_non_exhaustive()
+    }
+}
+
+impl CallsConfig {
+    pub fn from_env() -> Self {
+        let var = |n: &str| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let twilio = match (var("TWILIO_ACCOUNT_SID"), var("TWILIO_AUTH_TOKEN"), var("TWILIO_FROM_NUMBER")) {
+            (Some(sid), Some(token), Some(from)) => Some(Twilio {
+                sid,
+                token,
+                from,
+                api: var("TWILIO_API_URL").unwrap_or_else(|| "https://api.twilio.com".into()),
+            }),
+            (None, None, None) => None,
+            _ => panic!("TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER must be set together"),
+        };
+        let mut c = Self { twilio, ..Self::default() };
+        if let Some(m) = var("CALL_MAX_MINUTES").and_then(|m| m.parse::<u64>().ok()) {
+            c.max_seconds = m.clamp(1, 60) * 60;
+        }
+        if let Some((a, b)) = var("CALL_HOURS").and_then(|h| h.split_once('-').map(|(a, b)| (a.parse(), b.parse()))) {
+            c.hours = (a.unwrap_or(9), b.unwrap_or(18));
+        }
+        c
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audio: G.711 µ-law and resampling (telephone audio is µ-law at 8 kHz)
+// ---------------------------------------------------------------------------
+
+pub mod audio {
+    /// G.711 µ-law byte to a linear 16-bit sample.
+    pub fn ulaw_to_pcm(u: u8) -> i16 {
+        let u = !u;
+        let t = ((((u & 0x0f) as i32) << 3) + 0x84) << ((u & 0x70) >> 4);
+        (if u & 0x80 != 0 { 0x84 - t } else { t - 0x84 }) as i16
+    }
+
+    /// A linear 16-bit sample to G.711 µ-law.
+    pub fn pcm_to_ulaw(s: i16) -> u8 {
+        const BIAS: i32 = 0x84;
+        let mut v = s as i32;
+        let sign = if v < 0 {
+            v = -v;
+            0x80
+        } else {
+            0
+        };
+        v = (v + BIAS).min(32_635 + BIAS);
+        let exp = (7 - ((v >> 7) as u32).leading_zeros().saturating_sub(24).min(7)) as i32;
+        let exp = exp.clamp(0, 7);
+        let mantissa = (v >> (exp + 3)) & 0x0f;
+        !(sign | (exp << 4) as u8 | mantissa as u8)
+    }
+
+    pub fn decode(ulaw: &[u8]) -> Vec<i16> {
+        ulaw.iter().map(|&u| ulaw_to_pcm(u)).collect()
+    }
+
+    pub fn encode(pcm: &[i16]) -> Vec<u8> {
+        pcm.iter().map(|&s| pcm_to_ulaw(s)).collect()
+    }
+
+    /// Linear-interpolation resampling: enough for speech between 8, 16 and 24 kHz.
+    pub fn resample(pcm: &[i16], from: u32, to: u32) -> Vec<i16> {
+        if from == to || pcm.is_empty() {
+            return pcm.to_vec();
+        }
+        if from > to && from % to == 0 {
+            // Downsampling by an integer factor: average each group (a simple low-pass).
+            let k = (from / to) as usize;
+            return pcm.chunks(k).map(|c| (c.iter().map(|&s| s as i32).sum::<i32>() / c.len() as i32) as i16).collect();
+        }
+        let n = (pcm.len() as u64 * to as u64 / from as u64) as usize;
+        (0..n)
+            .map(|i| {
+                let pos = i as f64 * from as f64 / to as f64;
+                let (j, frac) = (pos as usize, pos.fract());
+                let a = pcm[j.min(pcm.len() - 1)] as f64;
+                let b = pcm[(j + 1).min(pcm.len() - 1)] as f64;
+                (a + (b - a) * frac) as i16
+            })
+            .collect()
+    }
+
+    pub fn pcm_bytes(pcm: &[i16]) -> Vec<u8> {
+        pcm.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    pub fn pcm_from_bytes(b: &[u8]) -> Vec<i16> {
+        b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ulaw_round_trip_is_close() {
+            for s in [-32_000i16, -8000, -1000, -100, 0, 100, 1000, 8000, 32_000] {
+                let back = ulaw_to_pcm(pcm_to_ulaw(s)) as i32;
+                let err = (back - s as i32).abs();
+                assert!(err <= (s as i32).abs() / 16 + 8, "{s} → {back}");
+            }
+            assert_eq!(pcm_to_ulaw(0), 0xff, "silence is 0xFF");
+            assert_eq!(ulaw_to_pcm(0xff), 0);
+        }
+
+        #[test]
+        fn resampling_keeps_duration() {
+            let pcm: Vec<i16> = (0..800).map(|i| (i % 100) as i16 * 100).collect();
+            assert_eq!(resample(&pcm, 8000, 16_000).len(), 1600);
+            assert_eq!(resample(&pcm, 24_000, 8000).len(), 267);
+            assert_eq!(resample(&[1, 2, 3, 4, 5, 6], 24_000, 8000), vec![2, 5]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+/// What a call is about (sealed): the number, the goal and the context the model works with.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct CallData {
+    pub phone: String,
+    pub goal: String,
+    pub context: Value,
+    pub language: String,
+    pub customer_name: String,
+    /// The provider records the audio (announced at the start of the call).
+    pub record: bool,
+}
+
+/// One line of a transcript.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Said {
+    pub who: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Summary {
+    pub summary: String,
+    pub next_step: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct DncData {
+    phone: String,
+    reason: String,
+}
+
+/// A call to place. `campaign_target` links it to an outreach campaign.
+pub struct CallRequest {
+    pub customer_id: Uuid,
+    pub phone: String,
+    pub goal: String,
+    pub context: serde_json::Value,
+    pub language: String,
+    pub campaign_target: Option<Uuid>,
+}
+
+/// E.164 (`+9715…`), from common ways of writing it; `None` when it is not a valid number.
+pub fn e164(raw: &str) -> Option<String> {
+    let s: String = raw.chars().filter(|c| !matches!(c, ' ' | '-' | '(' | ')' | '.')).collect();
+    let s = s.strip_prefix("00").map(|r| format!("+{r}")).unwrap_or(s);
+    let digits = s.strip_prefix('+')?;
+    let ok = (8..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) && !digits.starts_with('0');
+    ok.then_some(s)
+}
+
+/// UAE time (UTC+4, no daylight saving).
+fn uae_now() -> OffsetDateTime {
+    OffsetDateTime::now_utc().to_offset(time::UtcOffset::from_hms(4, 0, 0).expect("offset"))
+}
+
+/// The UAE rules for a real call: calling hours, the do-not-call list, attempts per number.
+async fn check_rules(st: &AppState, ctx: &CompanyCtx, phone: &str) -> AppResult<()> {
+    let (start, end) = st.cfg.calls.hours;
+    let hour = uae_now().hour();
+    if hour < start || hour >= end {
+        return Err(AppError::conflict(
+            "quiet_hours",
+            format!("Calls are allowed between {start}:00 and {end}:00 UAE time"),
+        ));
+    }
+    if do_not_call_list(st, ctx).await?.iter().any(|(_, d)| d.phone == phone) {
+        return Err(AppError::conflict("do_not_call", "This number is on the do-not-call list"));
+    }
+    let rows = sqlx::query(
+        "SELECT id, data, created_at FROM calls WHERE company_id = $1 AND provider <> 'browser' \
+         AND created_at > now() - interval '7 days'",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let today = uae_now().date();
+    let (mut day, mut week) = (0, 0);
+    for r in rows {
+        let d: CallData = open_doc(&ctx.dek, "calls", r.get("id"), &r.get::<Vec<u8>, _>("data"))?;
+        if d.phone == phone {
+            week += 1;
+            let at: OffsetDateTime = r.get("created_at");
+            day += usize::from(at.to_offset(uae_now().offset()).date() == today);
+        }
+    }
+    if day >= st.cfg.calls.per_day || week >= st.cfg.calls.per_week {
+        return Err(AppError::conflict("attempt_limit", "This number was already called as often as allowed"));
+    }
+    Ok(())
+}
+
+async fn do_not_call_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, DncData)>> {
+    let rows =
+        sqlx::query("SELECT id, data FROM do_not_call WHERE company_id = $1").bind(ctx.id).fetch_all(&st.db).await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok((id, open_doc(&ctx.dek, "do_not_call", id, &r.get::<Vec<u8>, _>("data"))?))
+        })
+        .collect()
+}
+
+async fn add_do_not_call(st: &AppState, ctx: &CompanyCtx, phone: &str, reason: &str) -> AppResult<()> {
+    if do_not_call_list(st, ctx).await?.iter().any(|(_, d)| d.phone == phone) {
+        return Ok(());
+    }
+    let id = Uuid::now_v7();
+    let data = DncData { phone: phone.into(), reason: reason.into() };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO do_not_call (id, company_id, created_by, data) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(ctx.auth.user_id)
+        .bind(seal_doc(&ctx.dek, "do_not_call", id, &data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "call.do_not_call_added", json!({ "reason": reason })).await;
+    Ok(())
+}
+
+/// The realtime model of the company's AI provider.
+fn realtime(s: &AiSettings) -> AppResult<(&'static str, &'static str)> {
+    if !s.enabled() {
+        return Err(AppError::conflict("ai_not_configured", "Enable an AI provider in Settings → AI assistant"));
+    }
+    match s.provider.as_str() {
+        "openai" => Ok(("openai", OPENAI_REALTIME)),
+        "google" => Ok(("google", GEMINI_LIVE)),
+        _ => Err(AppError::conflict(
+            "realtime_unsupported",
+            "AI calls need OpenAI or Google as the AI provider (realtime voice)",
+        )),
+    }
+}
+
+/// Creates the call row and its call token. Returns the call id and the token (`<id>.<secret>`).
+async fn open_call_row(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    provider: &str,
+    req: &CallRequest,
+    voicemail: Option<String>,
+) -> AppResult<(Uuid, String)> {
+    let customer = customers::load(&st.db, ctx, req.customer_id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let (token_id, secret) = integrations::insert_token_tx(
+        &mut tx,
+        &ctx.auth,
+        ctx.id,
+        std::slice::from_ref(ctx),
+        "Phone call",
+        Scope::Write,
+        None,
+        None,
+        true,
+        "call",
+    )
+    .await?;
+    // Valid for the longest call plus 10 minutes; deleted as soon as the call ends.
+    sqlx::query("UPDATE api_tokens SET expires_at = now() + make_interval(secs => $2) WHERE id = $1")
+        .bind(token_id)
+        .bind((st.cfg.calls.max_seconds + 600) as f64)
+        .execute(&mut *tx)
+        .await?;
+    let id = Uuid::now_v7();
+    let data = CallData {
+        phone: req.phone.clone(),
+        goal: req.goal.trim().chars().take(1000).collect(),
+        context: req.context.clone(),
+        language: if req.language == "ar" { "ar".into() } else { "en".into() },
+        customer_name: customer.data.name.clone(),
+        record: req.context["record"] == true && provider != "browser",
+    };
+    sqlx::query(
+        "INSERT INTO calls (id, company_id, customer_id, campaign_target, created_by, provider, token_id, voicemail, data, recording) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(req.customer_id)
+    .bind(req.campaign_target)
+    .bind(ctx.auth.user_id)
+    .bind(provider)
+    .bind(token_id)
+    .bind(voicemail)
+    .bind(seal_doc(&ctx.dek, "calls", id, &data))
+    .bind(data.record)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((id, format!("{token_id}.{}", crypto::b64u(secret.as_slice()))))
+}
+
+/// Places a phone call with the AI. `ctx` comes from a member's session or an outreach agent; the call
+/// runs on its own call token, so it keeps working after the request that started it returns.
+pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> AppResult<Uuid> {
+    ctx.require(Role::Accountant)?;
+    let tw = st
+        .cfg
+        .calls
+        .twilio
+        .clone()
+        .ok_or_else(|| AppError::conflict("calls_not_configured", "Phone calls are not set up on this server"))?;
+    realtime(&ai::load(st, &ctx).await?)?;
+    let phone = e164(&req.phone).ok_or_else(|| AppError::field("phone", "invalid_phone"))?;
+    if req.goal.trim().is_empty() {
+        return Err(AppError::field("goal", "required"));
+    }
+    check_rules(st, &ctx, &phone).await?;
+    st.guard.hit(&format!("calls:{}", ctx.id), 60, 3600).await?;
+    let voicemail = req.context["voicemail"].as_str().map(|v| v.chars().take(400).collect::<String>());
+    let voicemail_set = voicemail.is_some();
+    let req = CallRequest { phone: phone.clone(), ..req };
+    let (id, token) = open_call_row(st, &ctx, "twilio", &req, voicemail).await?;
+    let base = st.cfg.public_url.trim_end_matches('/');
+    let stream =
+        format!("{}/api/calls/stream/{id}", base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1));
+    let twiml = format!(
+        "<Response><Connect><Stream url=\"{stream}\"><Parameter name=\"t\" value=\"{token}\"/></Stream></Connect></Response>"
+    );
+    let status_cb = format!("{base}/api/calls/status/{id}");
+    let amd_cb = format!("{base}/api/calls/amd/{id}");
+    let max = st.cfg.calls.max_seconds.to_string();
+    let form: Vec<(&str, &str)> = vec![
+        ("To", &phone),
+        ("From", &tw.from),
+        ("Twiml", &twiml),
+        ("StatusCallback", &status_cb),
+        ("StatusCallbackMethod", "POST"),
+        ("StatusCallbackEvent", "initiated"),
+        ("StatusCallbackEvent", "ringing"),
+        ("StatusCallbackEvent", "answered"),
+        ("StatusCallbackEvent", "completed"),
+        // With a voicemail to leave, wait for the greeting to end (the beep); otherwise hang up early.
+        ("MachineDetection", if voicemail_set { "DetectMessageEnd" } else { "Enable" }),
+        ("AsyncAmd", "true"),
+        ("AsyncAmdStatusCallback", &amd_cb),
+        ("TimeLimit", &max),
+    ];
+    let mut form = form;
+    if req.context["record"] == true {
+        // Recording only when asked for, and the assistant announces it first (instructions()).
+        form.push(("Record", "true"));
+    }
+    match twilio(st, &tw, "Calls.json", &form).await {
+        Ok(v) => {
+            sqlx::query("UPDATE calls SET provider_ref = $2, status = 'ringing' WHERE id = $1")
+                .bind(id)
+                .bind(v["sid"].as_str())
+                .execute(&st.db)
+                .await?;
+        }
+        Err(e) => {
+            end_without_stream(st, id, "failed").await?;
+            return Err(e);
+        }
+    }
+    ctx.audit(&st.db, "call.placed", json!({ "call_id": id, "provider": "twilio" })).await;
+    Ok(id)
+}
+
+/// The outcome and summary of a finished call: `None` while it is running.
+pub async fn outcome(st: &AppState, ctx: &CompanyCtx, call_id: Uuid) -> AppResult<Option<(String, String)>> {
+    let r = sqlx::query("SELECT outcome, summary_enc, ended_at FROM calls WHERE id = $1 AND company_id = $2")
+        .bind(call_id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    if r.get::<Option<OffsetDateTime>, _>("ended_at").is_none() {
+        return Ok(None);
+    }
+    let summary = match r.get::<Option<Vec<u8>>, _>("summary_enc") {
+        Some(b) => open_doc::<Summary>(&ctx.dek, "calls-summary", call_id, &b)?.summary,
+        None => String::new(),
+    };
+    Ok(Some((r.get::<Option<String>, _>("outcome").unwrap_or_else(|| "other".into()), summary)))
+}
+
+/// A call that ends before any media flowed (no answer, busy, failed): status only, token deleted.
+async fn end_without_stream(st: &AppState, id: Uuid, status: &str) -> AppResult<()> {
+    let token: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE calls SET status = $2, outcome = COALESCE(outcome, $2), ended_at = COALESCE(ended_at, now()), \
+         voicemail = NULL WHERE id = $1 AND started_at IS NULL RETURNING token_id",
+    )
+    .bind(id)
+    .bind(status)
+    .fetch_optional(&st.db)
+    .await?
+    .flatten();
+    if let Some(t) = token {
+        sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND kind = 'call'").bind(t).execute(&st.db).await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Twilio
+// ---------------------------------------------------------------------------
+
+/// A Twilio REST call on the account (form-encoded, basic auth).
+async fn twilio(st: &AppState, tw: &Twilio, path: &str, form: &[(&str, &str)]) -> AppResult<Value> {
+    let url = format!("{}/2010-04-01/Accounts/{}/{path}", tw.api.trim_end_matches('/'), tw.sid);
+    let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+    let res = st
+        .outbound(reqwest::Method::POST, &url)?
+        .basic_auth(&tw.sid, Some(&tw.token))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .timeout(Duration::from_secs(20))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::new(StatusCode::BAD_GATEWAY, "telephony_unavailable", format!("Twilio: {}", e.without_url()))
+        })?;
+    let status = res.status();
+    let v: Value = res.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = v["message"].as_str().unwrap_or("request refused");
+        return Err(AppError::new(StatusCode::BAD_GATEWAY, "telephony_failed", format!("Twilio: {msg}")));
+    }
+    Ok(v)
+}
+
+/// `X-Twilio-Signature`: base64 HMAC-SHA1 of the URL followed by the sorted form fields.
+pub fn twilio_signature(token: &str, url: &str, params: &BTreeMap<String, String>) -> String {
+    let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(token.as_bytes()).expect("any key length");
+    mac.update(url.as_bytes());
+    for (k, v) in params {
+        mac.update(k.as_bytes());
+        mac.update(v.as_bytes());
+    }
+    B64.encode(mac.finalize().into_bytes())
+}
+
+fn verified(st: &AppState, headers: &HeaderMap, path: &str, params: &BTreeMap<String, String>) -> Option<Twilio> {
+    let tw = st.cfg.calls.twilio.clone()?;
+    let url = format!("{}{path}", st.cfg.public_url.trim_end_matches('/'));
+    let given = headers.get("x-twilio-signature").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    crypto::ct_eq(given.as_bytes(), twilio_signature(&tw.token, &url, params).as_bytes()).then_some(tw)
+}
+
+/// Status callback: ringing, answered, completed, busy, no answer, failed.
+async fn status_hook(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Form(params): Form<BTreeMap<String, String>>,
+) -> StatusCode {
+    if verified(&st, &headers, &format!("/api/calls/status/{id}"), &params).is_none() {
+        return StatusCode::FORBIDDEN;
+    }
+    let status = match params.get("CallStatus").map(String::as_str) {
+        Some("queued" | "initiated") => "queued",
+        Some("ringing") => "ringing",
+        Some("in-progress") => "in_progress",
+        Some("completed") => "completed",
+        Some("busy") => "busy",
+        Some("no-answer") => "no_answer",
+        Some("canceled") => "canceled",
+        Some(_) => "failed",
+        None => return StatusCode::BAD_REQUEST,
+    };
+    let duration: Option<i32> = params.get("CallDuration").and_then(|d| d.parse().ok());
+    let r = if ["completed", "busy", "no_answer", "canceled", "failed"].contains(&status) {
+        // Media never flowed: nothing to summarise. With media, the bridge finishes the call.
+        let r = end_without_stream(&st, id, status).await;
+        let _ = sqlx::query("UPDATE calls SET duration = COALESCE($2, duration) WHERE id = $1")
+            .bind(id)
+            .bind(duration)
+            .execute(&st.db)
+            .await;
+        r
+    } else {
+        sqlx::query("UPDATE calls SET status = $2 WHERE id = $1 AND ended_at IS NULL")
+            .bind(id)
+            .bind(status)
+            .execute(&st.db)
+            .await
+            .map(|_| ())
+            .map_err(Into::into)
+    };
+    if let Err(e) = r {
+        tracing::warn!("call status update failed: {e:?}");
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// Answering-machine detection: leave the prepared voicemail, or hang up.
+async fn amd_hook(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Form(params): Form<BTreeMap<String, String>>,
+) -> StatusCode {
+    let Some(tw) = verified(&st, &headers, &format!("/api/calls/amd/{id}"), &params) else {
+        return StatusCode::FORBIDDEN;
+    };
+    let answered = params.get("AnsweredBy").map(String::as_str).unwrap_or_default();
+    if !answered.starts_with("machine") && answered != "fax" {
+        return StatusCode::NO_CONTENT;
+    }
+    let Ok(Some(row)) = sqlx::query("SELECT provider_ref, voicemail FROM calls WHERE id = $1 AND ended_at IS NULL")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await
+    else {
+        return StatusCode::NO_CONTENT;
+    };
+    let sid: Option<String> = row.get("provider_ref");
+    let twiml = match row.get::<Option<String>, _>("voicemail") {
+        Some(text) if answered.starts_with("machine_end") => {
+            format!("<Response><Say>{}</Say><Hangup/></Response>", xml_escape(&text))
+        }
+        _ => "<Response><Hangup/></Response>".into(),
+    };
+    if let Some(sid) = sid {
+        let _ = twilio(&st, &tw, &format!("Calls/{sid}.json"), &[("Twiml", &twiml)]).await;
+    }
+    let _ = sqlx::query("UPDATE calls SET outcome = 'voicemail' WHERE id = $1").bind(id).execute(&st.db).await;
+    StatusCode::NO_CONTENT
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+async fn hang_up(st: &AppState, sid: &str) {
+    if let Some(tw) = st.cfg.calls.twilio.clone() {
+        let _ = twilio(st, &tw, &format!("Calls/{sid}.json"), &[("Status", "completed")]).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The media stream and the realtime model
+// ---------------------------------------------------------------------------
+
+async fn stream(ws: WebSocketUpgrade, State(st): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    ws.max_message_size(1 << 20).on_upgrade(move |socket| async move {
+        if let Err(e) = run_stream(st, id, socket).await {
+            tracing::warn!("call {id} stream ended: {e:?}");
+        }
+    })
+}
+
+/// Opens the company for a call from its token. Refuses ended calls and tokens of other calls.
+async fn open_call(st: &AppState, id: Uuid, token: &str) -> AppResult<(CompanyCtx, CallData, Live)> {
+    let invalid = || AppError::unauthorized("invalid_token");
+    let (tid, secret) = token.split_once('.').ok_or_else(invalid)?;
+    let tid: Uuid = tid.parse().map_err(|_| invalid())?;
+    let secret = crypto::b64u_decode(secret).ok_or_else(invalid)?;
+    let row = sqlx::query(
+        "SELECT company_id, customer_id, provider, provider_ref, token_id, data FROM calls \
+         WHERE id = $1 AND ended_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(invalid)?;
+    if row.get::<Option<Uuid>, _>("token_id") != Some(tid) {
+        return Err(invalid());
+    }
+    let session = integrations::open_token(st, tid, &secret, "call", "call").await?;
+    let ctx = CompanyCtx::load(st, Auth(Arc::new(session)), row.get("company_id")).await?;
+    let data: CallData = open_doc(&ctx.dek, "calls", id, &row.get::<Vec<u8>, _>("data"))?;
+    // One stream per call: a second connection with the same token is refused.
+    let started = sqlx::query(
+        "UPDATE calls SET status = 'in_progress', started_at = now() WHERE id = $1 AND started_at IS NULL AND ended_at IS NULL",
+    )
+    .bind(id)
+    .execute(&st.db)
+    .await?;
+    if started.rows_affected() != 1 {
+        return Err(invalid());
+    }
+    let live = Live {
+        id,
+        customer: row.get::<Option<Uuid>, _>("customer_id").unwrap_or_default(),
+        browser: row.get::<String, _>("provider") == "browser",
+        provider_ref: row.get("provider_ref"),
+        token: tid,
+        transcript: Vec::new(),
+        outcome: None,
+        notes: Vec::new(),
+    };
+    Ok((ctx, data, live))
+}
+
+/// The state of a call in progress.
+struct Live {
+    id: Uuid,
+    customer: Uuid,
+    browser: bool,
+    provider_ref: Option<String>,
+    token: Uuid,
+    transcript: Vec<Said>,
+    outcome: Option<String>,
+    notes: Vec<String>,
+}
+
+type ModelWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_model(st: &AppState, s: &AiSettings, engine: &str, model: &str) -> AppResult<ModelWs> {
+    use tungstenite::client::IntoClientRequest;
+    let base = if engine == "openai" { &st.cfg.ai_openai_url } else { &st.cfg.ai_google_url };
+    let url = reqwest::Url::parse(base).map_err(|_| AppError::internal("bad AI URL"))?;
+    let host = url.host_str().unwrap_or_default().to_string();
+    if url.scheme() != "https" && !(url.scheme() == "http" && config::is_local(&host)) {
+        return Err(AppError::internal(format!("refusing plaintext realtime connection to {host}")));
+    }
+    st.cfg.residency_check(&host)?;
+    let ws_base = base.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+    let key = s.api_key.clone().unwrap_or_default();
+    let target = if engine == "openai" {
+        format!("{ws_base}/v1/realtime?model={model}")
+    } else {
+        format!("{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+    };
+    let mut req = target.into_client_request().map_err(|e| AppError::internal(format!("realtime request: {e}")))?;
+    let (name, value) =
+        if engine == "openai" { ("authorization", format!("Bearer {key}")) } else { ("x-goog-api-key", key.clone()) };
+    req.headers_mut().insert(name, value.parse().map_err(|_| AppError::internal("bad key header"))?);
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(req))
+        .await
+        .map_err(|_| ai_err("the realtime model did not answer"))?
+        .map_err(|e| ai_err(&format!("realtime connection failed: {}", redact(&e.to_string(), &key))))?;
+    Ok(ws)
+}
+
+fn ai_err(msg: &str) -> AppError {
+    AppError::new(StatusCode::FAILED_DEPENDENCY, "ai_error", msg)
+}
+
+fn redact(s: &str, key: &str) -> String {
+    if key.is_empty() { s.to_string() } else { s.replace(key, "***") }
+}
+
+/// The model's instructions for this call.
+fn instructions(company: &str, data: &CallData) -> String {
+    let language = if data.language == "ar" { "Arabic (Gulf)" } else { "English" };
+    format!(
+        "You are an AI assistant making a phone call to {customer} on behalf of {company}.\n\
+         Goal of this call: {goal}\n\n\
+         Rules:\n\
+         - Start by saying you are an AI assistant calling on behalf of {company}, the purpose of the call, and that the call is {kept} for the company's records.\n\
+         - Speak {language}. Short sentences, one question at a time, polite and calm.\n\
+         - Stay on the goal. Use the tools for every fact about invoices, amounts and dates; never guess or invent.\n\
+         - Never ask for or accept card numbers, passwords or one-time codes. For a payment, offer to email a secure payment link (send_payment_link) or to repeat the bank details on the invoice.\n\
+         - If the person says they do not want calls, apologise, call mark_do_not_call and end politely. Stop after the first clear no.\n\
+         - If they ask for a person, say a colleague will call back and call schedule_follow_up.\n\
+         - If they promise to pay, confirm the date and amount and call record_promise_to_pay.\n\
+         - Before saying goodbye, call log_outcome.\n\
+         Context from the books: {context}",
+        customer = data.customer_name,
+        goal = data.goal,
+        context = data.context,
+        kept = if data.record { "recorded and transcribed" } else { "transcribed" },
+    )
+}
+
+/// The tools a call may use: reads plus safe writes. Never an irreversible or critical action.
+fn tool_specs() -> Vec<(&'static str, &'static str, Value)> {
+    let obj = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
+    vec![
+        (
+            "get_account",
+            "The customer's open invoices: number, total, amount due, due date, overdue.",
+            obj(json!({}), &[]),
+        ),
+        (
+            "log_outcome",
+            "Record how the call went, before ending it.",
+            obj(
+                json!({ "outcome": { "type": "string", "enum": OUTCOMES }, "note": { "type": "string" } }),
+                &["outcome"],
+            ),
+        ),
+        (
+            "schedule_follow_up",
+            "Create a follow-up task for a colleague (call back, send documents…).",
+            obj(
+                json!({ "date": { "type": "string", "description": "YYYY-MM-DD" }, "note": { "type": "string" } }),
+                &["date", "note"],
+            ),
+        ),
+        (
+            "record_promise_to_pay",
+            "The person promised to pay: amount (AED), date, and the invoice if known.",
+            obj(
+                json!({ "date": { "type": "string", "description": "YYYY-MM-DD" }, "amount": { "type": "string" },
+                        "invoice": { "type": "string", "description": "invoice number, e.g. INV-00012" } }),
+                &["date", "amount"],
+            ),
+        ),
+        (
+            "send_payment_link",
+            "Email the customer a secure online payment link for an invoice.",
+            obj(json!({ "invoice": { "type": "string", "description": "invoice number" } }), &["invoice"]),
+        ),
+        ("mark_do_not_call", "The person asked not to be called again.", obj(json!({}), &[])),
+    ]
+}
+
+async fn run_tool(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    data: &CallData,
+    live: &mut Live,
+    name: &str,
+    args: &Value,
+) -> Value {
+    match call_tool(st, ctx, data, live, name, args).await {
+        Ok(v) => v,
+        Err(e) => crate::agent::failure(e),
+    }
+}
+
+async fn call_tool(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    data: &CallData,
+    live: &mut Live,
+    name: &str,
+    args: &Value,
+) -> AppResult<Value> {
+    let s = |k: &str| args[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    match name {
+        "get_account" => {
+            let today = invoices::today();
+            let open: Vec<Value> = open_invoices(st, ctx, live.customer)
+                .await?
+                .iter()
+                .map(|i| i.summary(&data.customer_name, today))
+                .map(|v| {
+                    json!({ "number": v["number"], "total": v["total"], "due": v["due"], "currency": v["currency"],
+                                 "due_date": v["due_date"], "overdue": v["overdue"] })
+                })
+                .collect();
+            Ok(json!({ "customer": data.customer_name, "open_invoices": open }))
+        }
+        "log_outcome" => {
+            let o = s("outcome").filter(|o| OUTCOMES.contains(&o.as_str())).unwrap_or_else(|| "other".into());
+            live.outcome = Some(o.clone());
+            if let Some(n) = s("note") {
+                live.notes.push(n);
+            }
+            Ok(json!({ "logged": o }))
+        }
+        "schedule_follow_up" => {
+            let note = s("note").unwrap_or_default();
+            let task = crm::TaskIn {
+                title: format!("Follow up after AI call: {}", note.chars().take(120).collect::<String>()),
+                notes: Some(note),
+                due_date: s("date"),
+                assignee_id: None,
+                customer_id: Some(live.customer),
+                deal_id: None,
+                done: None,
+            };
+            crm::insert_task(st, ctx, task).await?;
+            if live.outcome.is_none() {
+                live.outcome = Some("callback".into());
+            }
+            Ok(json!({ "scheduled": s("date") }))
+        }
+        "record_promise_to_pay" => {
+            let (date, amount) = (s("date").unwrap_or_default(), s("amount").unwrap_or_default());
+            let on = s("invoice").map(|i| format!(" for {i}")).unwrap_or_default();
+            let text = format!("Promise to pay AED {amount}{on} by {date} (AI call).");
+            crm::insert_note(
+                st,
+                ctx,
+                crm::NoteIn {
+                    customer_id: Some(live.customer),
+                    deal_id: None,
+                    kind: Some("call".into()),
+                    text: text.clone(),
+                },
+            )
+            .await?;
+            let task = crm::TaskIn {
+                title: format!("Check payment promised{on}: AED {amount}"),
+                notes: Some(text),
+                due_date: Some(date.clone()),
+                assignee_id: None,
+                customer_id: Some(live.customer),
+                deal_id: None,
+                done: None,
+            };
+            crm::insert_task(st, ctx, task).await?;
+            live.outcome = Some("promise_to_pay".into());
+            Ok(json!({ "recorded": { "amount": amount, "date": date } }))
+        }
+        "send_payment_link" => {
+            let wanted = s("invoice").unwrap_or_default();
+            let inv = invoices::load_all(st, ctx)
+                .await?
+                .into_iter()
+                .find(|i| {
+                    i.doc.input.customer_id == Some(live.customer)
+                        && i.number.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&wanted))
+                })
+                .ok_or_else(|| AppError::field("invoice", "not_found"))?;
+            let saved = payments::create_for(st, ctx, inv.id).await?;
+            let url = saved.doc.online_payment.as_ref().map(|o| o.url.clone()).unwrap_or_default();
+            let to = customers::load(&st.db, ctx, live.customer).await?.data.email.filter(|e| !e.is_empty());
+            let Some(to) = to else {
+                return Ok(json!({ "error": "the customer has no email address on file" }));
+            };
+            let number = saved.number.clone().unwrap_or_default();
+            let body = format!(
+                "As discussed on the phone, you can pay {number} securely here:\n{url}\n\n\
+                 كما تحدثنا هاتفيًا، يمكنكم دفع {number} بأمان عبر الرابط أعلاه."
+            );
+            let mailer = crate::smtp::mailer(st, ctx).await?.or_else(|| st.mailer.clone());
+            let sent =
+                crate::mail::send_later_with(mailer, vec![to.clone()], format!("Payment link for {number}"), body);
+            if !sent {
+                return Ok(json!({ "error": "email is not set up; read the bank details on the invoice instead" }));
+            }
+            Ok(json!({ "sent_to": mask_email(&to) }))
+        }
+        "mark_do_not_call" => {
+            if !data.phone.is_empty() {
+                // A browser test call has no number to block.
+                add_do_not_call(st, ctx, &data.phone, "customer_request").await?;
+            }
+            live.outcome = Some("opt_out".into());
+            Ok(json!({ "do_not_call": true }))
+        }
+        _ => Err(AppError::field("tool", "unknown")),
+    }
+}
+
+fn mask_email(e: &str) -> String {
+    match e.split_once('@') {
+        Some((u, d)) => format!("{}***@{d}", u.chars().next().unwrap_or('*')),
+        None => "***".into(),
+    }
+}
+
+/// Audio and control towards the caller (the provider's media stream).
+fn media(sid: &str, ulaw_b64: &str) -> Message {
+    Message::Text(json!({ "event": "media", "streamSid": sid, "media": { "payload": ulaw_b64 } }).to_string().into())
+}
+
+fn clear(sid: &str) -> Message {
+    Message::Text(json!({ "event": "clear", "streamSid": sid }).to_string().into())
+}
+
+fn model_msg(v: Value) -> tungstenite::Message {
+    tungstenite::Message::Text(v.to_string().into())
+}
+
+async fn run_stream(st: AppState, id: Uuid, mut socket: WebSocket) -> AppResult<()> {
+    // The provider says "connected", then "start" with our token in its custom parameters.
+    let start = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(m)) = socket.recv().await {
+            if let Message::Text(t) = m
+                && let Ok(v) = serde_json::from_str::<Value>(&t)
+                && v["event"] == "start"
+            {
+                return Some(v);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| AppError::bad_request("no start event"))?;
+    let sid = start["start"]["streamSid"].as_str().unwrap_or_default().to_string();
+    let token = start["start"]["customParameters"]["t"].as_str().unwrap_or_default();
+    let (ctx, data, mut live) = match open_call(&st, id, token).await {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = socket.send(Message::Close(None)).await;
+            return Err(e);
+        }
+    };
+    let settings = ai::load(&st, &ctx).await?;
+    let result = converse(&st, &ctx, &data, &mut live, &settings, &sid, &mut socket).await;
+    let _ = socket.send(Message::Close(None)).await;
+    // Ended here (time limit, silence, the model went away): hang up. When the line ended the stream
+    // (the person hung up, or a voicemail took over the call) there is nothing to hang up.
+    if !live.browser
+        && !matches!(result, Ok(true))
+        && let Some(sid) = &live.provider_ref
+    {
+        hang_up(&st, sid).await;
+    }
+    finish(&st, &ctx, &settings, &data, &live, if result.is_ok() { "completed" } else { "failed" }).await?;
+    result.map(|_| ())
+}
+
+/// The conversation: provider audio in, model audio out, tools, barge-in, time limits. `true` when the
+/// line ended it.
+async fn converse(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    data: &CallData,
+    live: &mut Live,
+    s: &AiSettings,
+    sid: &str,
+    socket: &mut WebSocket,
+) -> AppResult<bool> {
+    let (engine, model) = realtime(s)?;
+    let company = ctx.profile(&st.db).await?.display_name().to_string();
+    let ws = connect_model(st, s, engine, model).await?;
+    let (mut tx, mut rx) = ws.split();
+    let specs = tool_specs();
+    let rules = instructions(&company, data);
+    let gemini = engine == "google";
+    if gemini {
+        let decls: Vec<Value> = specs
+            .iter()
+            .map(|(n, d, p)| json!({ "name": n, "description": d, "parametersJsonSchema": ai::google_schema(p) }))
+            .collect();
+        tx.send(model_msg(json!({ "setup": {
+            "model": model,
+            "generationConfig": { "responseModalities": ["AUDIO"] },
+            "systemInstruction": { "parts": [{ "text": rules }] },
+            "tools": [{ "functionDeclarations": decls }],
+            "inputAudioTranscription": {}, "outputAudioTranscription": {},
+        } })))
+        .await
+        .map_err(|e| ai_err(&format!("realtime send: {e}")))?;
+    } else {
+        let tools: Vec<Value> = specs
+            .iter()
+            .map(|(n, d, p)| json!({ "type": "function", "name": n, "description": d, "parameters": p }))
+            .collect();
+        tx.send(model_msg(json!({ "type": "session.update", "session": {
+            "type": "realtime", "instructions": rules, "tools": tools,
+            "audio": {
+                "input": { "format": { "type": "audio/pcmu" }, "turn_detection": { "type": "server_vad" },
+                           "transcription": { "model": "gpt-4o-mini-transcribe" } },
+                "output": { "format": { "type": "audio/pcmu" }, "voice": "marin" },
+            },
+        } })))
+        .await
+        .map_err(|e| ai_err(&format!("realtime send: {e}")))?;
+    }
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(st.cfg.calls.max_seconds);
+    let mut last_activity = started;
+    let (mut ready, mut heard, mut greeted, mut responding) = (!gemini, false, false, false);
+    let (mut said_in, mut said_out) = (String::new(), String::new());
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut line_ended = false;
+    loop {
+        tokio::select! {
+            msg = socket.recv() => {
+                let Some(Ok(msg)) = msg else { line_ended = true; break };
+                let Message::Text(t) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                match v["event"].as_str() {
+                    Some("media") if ready => {
+                        let payload = v["media"]["payload"].as_str().unwrap_or_default();
+                        let out = if gemini {
+                            let ulaw = B64.decode(payload).unwrap_or_default();
+                            let pcm = audio::resample(&audio::decode(&ulaw), 8000, 16_000);
+                            json!({ "realtimeInput": { "audio": { "data": B64.encode(audio::pcm_bytes(&pcm)), "mimeType": "audio/pcm;rate=16000" } } })
+                        } else {
+                            json!({ "type": "input_audio_buffer.append", "audio": payload })
+                        };
+                        if tx.send(model_msg(out)).await.is_err() { break; }
+                    }
+                    Some("stop") => { line_ended = true; break }
+                    _ => {}
+                }
+            }
+            msg = rx.next() => {
+                let text = match msg {
+                    Some(Ok(tungstenite::Message::Text(t))) => t.to_string(),
+                    Some(Ok(tungstenite::Message::Binary(b))) => String::from_utf8_lossy(&b).into_owned(),
+                    Some(Ok(_)) => continue,
+                    _ => break,
+                };
+                let Ok(e) = serde_json::from_str::<Value>(&text) else { continue };
+                let mut to_model: Vec<Value> = Vec::new();
+                if gemini {
+                    if e.get("setupComplete").is_some() { ready = true; }
+                    if let Some(sc) = e.get("serverContent") {
+                        if sc["interrupted"] == true {
+                            let _ = socket.send(clear(sid)).await;
+                        }
+                        for p in sc["modelTurn"]["parts"].as_array().into_iter().flatten() {
+                            if let Some(d) = p["inlineData"]["data"].as_str() {
+                                let pcm = audio::pcm_from_bytes(&B64.decode(d).unwrap_or_default());
+                                let ulaw = audio::encode(&audio::resample(&pcm, 24_000, 8000));
+                                if socket.send(media(sid, &B64.encode(ulaw))).await.is_err() { break; }
+                                last_activity = tokio::time::Instant::now();
+                            }
+                        }
+                        if let Some(t) = sc["inputTranscription"]["text"].as_str() {
+                            said_in.push_str(t);
+                            heard = true;
+                            last_activity = tokio::time::Instant::now();
+                        }
+                        if let Some(t) = sc["outputTranscription"]["text"].as_str() { said_out.push_str(t); }
+                        if sc["turnComplete"] == true || sc["interrupted"] == true {
+                            flush(live, socket, "customer", &mut said_in).await;
+                            flush(live, socket, "assistant", &mut said_out).await;
+                        }
+                    }
+                    for fc in e["toolCall"]["functionCalls"].as_array().into_iter().flatten() {
+                        let name = fc["name"].as_str().unwrap_or_default();
+                        let out = run_tool(st, ctx, data, live, name, &fc["args"]).await;
+                        tool_event(live, socket, name).await;
+                        let response = if out.is_object() { out } else { json!({ "result": out }) };
+                        to_model.push(json!({ "toolResponse": { "functionResponses": [
+                            { "id": fc["id"], "name": name, "response": response }] } }));
+                    }
+                    if e.get("goAway").is_some() { break; }
+                } else {
+                    match e["type"].as_str().unwrap_or_default() {
+                        "session.updated" => ready = true,
+                        "input_audio_buffer.speech_started" => {
+                            heard = true;
+                            last_activity = tokio::time::Instant::now();
+                            // Barge-in: the caller talks over the assistant. The line may still be playing
+                            // audio of a finished response (it arrives faster than real time), so always clear.
+                            // shortcut: the model is not told where it was cut off (conversation.item.truncate);
+                            // add it if answers start referring to words the caller never heard.
+                            let _ = socket.send(clear(sid)).await;
+                            if responding {
+                                to_model.push(json!({ "type": "response.cancel" }));
+                            }
+                        }
+                        "response.created" => responding = true,
+                        "response.done" => responding = false,
+                        "response.output_audio.delta" => {
+                            if let Some(d) = e["delta"].as_str() {
+                                if socket.send(media(sid, d)).await.is_err() { break; }
+                                last_activity = tokio::time::Instant::now();
+                            }
+                        }
+                        "response.output_audio_transcript.done" => {
+                            let mut t = e["transcript"].as_str().unwrap_or_default().to_string();
+                            flush(live, socket, "assistant", &mut t).await;
+                        }
+                        "conversation.item.input_audio_transcription.completed" => {
+                            let mut t = e["transcript"].as_str().unwrap_or_default().to_string();
+                            flush(live, socket, "customer", &mut t).await;
+                        }
+                        "response.function_call_arguments.done" => {
+                            let name = e["name"].as_str().unwrap_or_default();
+                            let args: Value = serde_json::from_str(e["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+                            let out = run_tool(st, ctx, data, live, name, &args).await;
+                            tool_event(live, socket, name).await;
+                            to_model.push(json!({ "type": "conversation.item.create", "item": {
+                                "type": "function_call_output", "call_id": e["call_id"], "output": out.to_string() } }));
+                            to_model.push(json!({ "type": "response.create" }));
+                        }
+                        "error" => tracing::warn!("realtime model error on call {}: {}", live.id, e["error"]["message"]),
+                        _ => {}
+                    }
+                }
+                for m in to_model {
+                    if tx.send(model_msg(m)).await.is_err() { break; }
+                }
+            }
+            _ = tick.tick() => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline { break; }
+                if ready && !heard && !greeted && now - started >= GREETING_AFTER {
+                    // Nobody spoke first: the assistant opens the call.
+                    greeted = true;
+                    let open = if gemini {
+                        json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": "(The call is connected. Greet the person now.)" }] }], "turnComplete": true } })
+                    } else {
+                        json!({ "type": "response.create" })
+                    };
+                    if tx.send(model_msg(open)).await.is_err() { break; }
+                }
+                if now - last_activity >= SILENCE_LIMIT && !responding { break; }
+            }
+        }
+    }
+    flush(live, socket, "customer", &mut said_in).await;
+    flush(live, socket, "assistant", &mut said_out).await;
+    let _ = tx.close().await;
+    Ok(line_ended)
+}
+
+/// Shows a browser test call which tool the assistant used.
+async fn tool_event(live: &Live, socket: &mut WebSocket, name: &str) {
+    if live.browser {
+        let _ = socket.send(Message::Text(json!({ "event": "tool", "name": name }).to_string().into())).await;
+    }
+}
+
+/// Adds a finished utterance to the transcript (and shows it to a browser test call).
+async fn flush(live: &mut Live, socket: &mut WebSocket, who: &str, text: &mut String) {
+    let t = text.trim().to_string();
+    text.clear();
+    if t.is_empty() {
+        return;
+    }
+    if live.browser {
+        let _ = socket
+            .send(Message::Text(json!({ "event": "transcript", "who": who, "text": t }).to_string().into()))
+            .await;
+    }
+    live.transcript.push(Said { who: who.into(), text: t });
+}
+
+/// After the call: transcript and summary sealed, an entry on the CRM timeline, the token deleted.
+async fn finish(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &AiSettings,
+    data: &CallData,
+    live: &Live,
+    status: &str,
+) -> AppResult<()> {
+    let text: String = live.transcript.iter().map(|l| format!("{}: {}\n", l.who, l.text)).collect();
+    let (mut outcome, mut summary) = (live.outcome.clone(), Summary::default());
+    if !text.is_empty() {
+        let schema = json!({ "type": "object", "additionalProperties": false, "required": ["outcome", "summary", "next_step"],
+            "properties": { "outcome": { "type": "string", "enum": OUTCOMES }, "summary": { "type": "string" },
+                            "next_step": ai::nullable("What should happen next, if anything") } });
+        let system = format!(
+            "Summarise this phone call between an AI assistant of the company and {}. Goal: {}. \
+             Two or three plain sentences: what was said and agreed. Facts only from the transcript.",
+            data.customer_name, data.goal
+        );
+        match ai::json_call(st, ctx, s, "call_summary", &system, vec![Part::Text(text.clone())], schema).await {
+            Ok(v) => {
+                summary.summary = v["summary"].as_str().unwrap_or_default().to_string();
+                summary.next_step = v["next_step"].as_str().map(str::to_string);
+                if outcome.is_none() {
+                    outcome = v["outcome"].as_str().map(str::to_string);
+                }
+            }
+            Err(e) => tracing::warn!("call summary failed: {e:?}"),
+        }
+    }
+    if !live.notes.is_empty() {
+        summary.summary = format!("{} {}", summary.summary, live.notes.join(" ")).trim().to_string();
+    }
+    let outcome = outcome.unwrap_or_else(|| if text.is_empty() { "no_conversation".into() } else { "reached".into() });
+    // The company key may have been rotated during the call: the token's grant follows it, so reopen.
+    let ctx = &CompanyCtx::load(st, ctx.auth.clone(), ctx.id).await.unwrap_or_else(|_| ctx.clone());
+    let end = "UPDATE calls SET status = $2, ended_at = now(), duration = EXTRACT(EPOCH FROM now() - started_at)::int, \
+               outcome = COALESCE(outcome, $3), voicemail = NULL, token_id = NULL WHERE id = $1";
+    let sealed = async {
+        let mut tx = ctx.begin(&st.db).await?;
+        sqlx::query(end).bind(live.id).bind(status).bind(&outcome).execute(&mut *tx).await?;
+        sqlx::query("UPDATE calls SET transcript_enc = $2, summary_enc = $3 WHERE id = $1")
+            .bind(live.id)
+            .bind(seal_doc(&ctx.dek, "calls-transcript", live.id, &live.transcript))
+            .bind(seal_doc(&ctx.dek, "calls-summary", live.id, &summary))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        AppResult::Ok(())
+    }
+    .await;
+    if let Err(e) = sealed {
+        // Without the key (AI switched off during the call) the call still ends; nothing said is kept.
+        tracing::warn!("call {} transcript not saved: {e:?}", live.id);
+        sqlx::query(end).bind(live.id).bind(status).bind(&outcome).execute(&st.db).await?;
+    }
+    if !live.browser && !text.is_empty() {
+        let note = format!("AI call: {}. {}", outcome.replace('_', " "), summary.summary);
+        let _ = crm::insert_note(
+            st,
+            ctx,
+            crm::NoteIn { customer_id: Some(live.customer), deal_id: None, kind: Some("call".into()), text: note },
+        )
+        .await;
+    }
+    sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND kind = 'call'").bind(live.token).execute(&st.db).await?;
+    ctx.audit(&st.db, "call.ended", json!({ "call_id": live.id, "outcome": outcome, "status": status })).await;
+    if !live.browser {
+        let event = json!({ "object": "call", "id": live.id, "status": status, "outcome": outcome });
+        crate::webhooks::emit(st, ctx.id, "call.ended", event).await;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP API
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct CallIn {
+    customer_id: Uuid,
+    phone: Option<String>,
+    goal: String,
+    #[serde(default)]
+    language: Option<String>,
+    /// Leave this message when a machine answers (otherwise hang up).
+    #[serde(default)]
+    voicemail: Option<String>,
+    /// Have the provider record the audio (announced to the person).
+    #[serde(default)]
+    record: bool,
+}
+
+async fn customer_phone(st: &AppState, ctx: &CompanyCtx, req: &CallIn) -> AppResult<String> {
+    match req.phone.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => Ok(p.to_string()),
+        None => customers::load(&st.db, ctx, req.customer_id)
+            .await?
+            .data
+            .phone
+            .ok_or_else(|| AppError::field("phone", "required")),
+    }
+}
+
+/// The customer's issued invoices with something left to pay.
+async fn open_invoices(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<Vec<invoices::Stored>> {
+    Ok(invoices::load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|i| i.doc.input.customer_id == Some(customer) && i.kind == "invoice" && i.number.is_some())
+        .filter(|i| i.doc.totals().due > rust_decimal::Decimal::ZERO)
+        .collect())
+}
+
+async fn context_for(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<Value> {
+    let open = open_invoices(st, ctx, customer).await?.len();
+    Ok(json!({ "open_invoices": open, "today": invoices::today().to_string() }))
+}
+
+async fn place(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<CallIn>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let phone = customer_phone(&st, &ctx, &req).await?;
+    let mut context = context_for(&st, &ctx, req.customer_id).await?;
+    if let Some(v) = &req.voicemail {
+        context["voicemail"] = json!(v);
+    }
+    if req.record {
+        context["record"] = json!(true);
+    }
+    let call = CallRequest {
+        customer_id: req.customer_id,
+        phone,
+        goal: req.goal,
+        context,
+        language: req.language.unwrap_or_else(|| "en".into()),
+        campaign_target: None,
+    };
+    let id = place_call(&st, ctx, call).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct TestIn {
+    customer_id: Uuid,
+    goal: String,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+/// A test call in the browser: the member plays the customer with their microphone. Same bridge,
+/// tools and transcript as a phone call, without a phone number or the calling-hour rules.
+async fn test_call(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<TestIn>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    if ctx.auth.token.is_some() {
+        return Err(AppError::forbidden());
+    }
+    realtime(&ai::load(&st, &ctx).await?)?;
+    if req.goal.trim().is_empty() {
+        return Err(AppError::field("goal", "required"));
+    }
+    st.guard.hit(&format!("calls-test:{}", ctx.auth.user_id), 30, 3600).await?;
+    let call = CallRequest {
+        customer_id: req.customer_id,
+        phone: String::new(),
+        goal: req.goal,
+        context: context_for(&st, &ctx, req.customer_id).await?,
+        language: req.language.unwrap_or_else(|| "en".into()),
+        campaign_target: None,
+    };
+    let (id, token) = open_call_row(&st, &ctx, "browser", &call, None).await?;
+    ctx.audit(&st.db, "call.placed", json!({ "call_id": id, "provider": "browser" })).await;
+    Ok((StatusCode::CREATED, Json(json!({ "id": id, "stream": format!("/api/calls/stream/{id}"), "token": token })))
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct ListQ {
+    customer_id: Option<Uuid>,
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQ>) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, customer_id, provider, status, outcome, created_at, started_at, ended_at, duration FROM calls \
+         WHERE company_id = $1 AND ($2::uuid IS NULL OR customer_id = $2) ORDER BY created_at DESC LIMIT 200",
+    )
+    .bind(ctx.id)
+    .bind(q.customer_id)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| {
+                let at = |k: &str| r.get::<Option<OffsetDateTime>, _>(k).map(rfc3339);
+                json!({ "id": r.get::<Uuid, _>("id"), "customer_id": r.get::<Option<Uuid>, _>("customer_id"),
+                        "provider": r.get::<String, _>("provider"), "status": r.get::<String, _>("status"),
+                        "outcome": r.get::<Option<String>, _>("outcome"), "created_at": at("created_at"),
+                        "started_at": at("started_at"), "ended_at": at("ended_at"),
+                        "duration": r.get::<Option<i32>, _>("duration") })
+            })
+            .collect(),
+    ))
+}
+
+async fn detail(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let r = sqlx::query(
+        "SELECT provider, status, outcome, created_at, ended_at, duration, data, transcript_enc, summary_enc \
+         FROM calls WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let data: CallData = open_doc(&ctx.dek, "calls", id, &r.get::<Vec<u8>, _>("data"))?;
+    let transcript: Vec<Said> = match r.get::<Option<Vec<u8>>, _>("transcript_enc") {
+        Some(b) => open_doc(&ctx.dek, "calls-transcript", id, &b)?,
+        None => Vec::new(),
+    };
+    let summary: Summary = match r.get::<Option<Vec<u8>>, _>("summary_enc") {
+        Some(b) => open_doc(&ctx.dek, "calls-summary", id, &b)?,
+        None => Summary::default(),
+    };
+    Ok(Json(json!({
+        "id": id, "provider": r.get::<String, _>("provider"), "status": r.get::<String, _>("status"),
+        "outcome": r.get::<Option<String>, _>("outcome"), "created_at": rfc3339(r.get("created_at")),
+        "ended_at": r.get::<Option<OffsetDateTime>, _>("ended_at").map(rfc3339), "duration": r.get::<Option<i32>, _>("duration"),
+        "phone": data.phone, "goal": data.goal, "language": data.language, "customer_name": data.customer_name,
+        "transcript": transcript, "summary": summary.summary, "next_step": summary.next_step,
+    })))
+}
+
+async fn hangup(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let sid: Option<String> =
+        sqlx::query_scalar("SELECT provider_ref FROM calls WHERE id = $1 AND company_id = $2 AND ended_at IS NULL")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    if let Some(sid) = sid {
+        hang_up(&st, &sid).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct DncIn {
+    phone: String,
+}
+
+async fn dnc_list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    ctx.require(Role::Accountant)?;
+    Ok(Json(
+        do_not_call_list(&st, &ctx)
+            .await?
+            .into_iter()
+            .map(|(id, d)| json!({ "id": id, "phone": d.phone, "reason": d.reason }))
+            .collect(),
+    ))
+}
+
+async fn dnc_add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<DncIn>) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let phone = e164(&req.phone).ok_or_else(|| AppError::field("phone", "invalid_phone"))?;
+    add_do_not_call(&st, &ctx, &phone, "manual").await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn dnc_remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    let done = sqlx::query("DELETE FROM do_not_call WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, "call.do_not_call_removed", json!({})).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What the app shows before offering calls.
+async fn info(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let ai = ai::load(&st, &ctx).await.ok();
+    let realtime_ok = ai.as_ref().is_some_and(|s| realtime(s).is_ok());
+    let (start, end) = st.cfg.calls.hours;
+    Ok(Json(json!({
+        "ai": ctx.ai_enabled, "phone": st.cfg.calls.twilio.is_some(), "realtime": realtime_ok,
+        "hours": { "start": start, "end": end }, "max_minutes": st.cfg.calls.max_seconds / 60,
+    })))
+}
+
+pub fn routes() -> Router<AppState> {
+    let p = "/api/companies/{cid}";
+    Router::new()
+        .route(&format!("{p}/calls"), get(list).post(place))
+        .route(&format!("{p}/calls/info"), get(info))
+        .route(&format!("{p}/calls/test"), post(test_call))
+        .route(&format!("{p}/calls/{{id}}"), get(detail))
+        .route(&format!("{p}/calls/{{id}}/hangup"), post(hangup))
+        .route(&format!("{p}/do-not-call"), get(dnc_list).post(dnc_add))
+        .route(&format!("{p}/do-not-call/{{id}}"), axum::routing::delete(dnc_remove))
+}
+
+/// The provider's media stream (authenticated by the call token) and its signed callbacks.
+pub fn public_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/calls/stream/{id}", get(stream))
+        .route("/api/calls/status/{id}", post(status_hook))
+        .route("/api/calls/amd/{id}", post(amd_hook))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_numbers_normalise_to_e164() {
+        assert_eq!(e164("+971 50 123 4567").as_deref(), Some("+971501234567"));
+        assert_eq!(e164("00971-50-123-4567").as_deref(), Some("+971501234567"));
+        assert_eq!(e164("050 123 4567"), None, "a national number needs the country code");
+        assert_eq!(e164("+0123456789"), None);
+        assert_eq!(e164("+97150"), None);
+    }
+
+    #[test]
+    fn twilio_signature_matches_the_documented_example() {
+        // Twilio's documented example (Security → Validating requests).
+        let params: BTreeMap<String, String> = [
+            ("CallSid", "CA1234567890ABCDE"),
+            ("Caller", "+12349013030"),
+            ("Digits", "1234"),
+            ("From", "+12349013030"),
+            ("To", "+18005551212"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let sig = twilio_signature("12345", "https://mycompany.com/myapp.php?foo=1&bar=2", &params);
+        assert_eq!(sig, "0/KCTR6DLpKmkAf8muzZqo1nDgQ=");
+    }
+}
