@@ -787,3 +787,25 @@ test('settlement mapping: types, fee signs, payout rows, currencies and dates', 
 	assert.deepEqual(out.problems, [{ line: 4, error: 'currency' }, { line: 5, error: 'date' }]);
 	assert.deepEqual(out.types.map((t) => t.key), ['Order', 'Payment', 'Subtotal']);
 });
+
+import { answer as portalAnswer, PortalError, type PortalQuote } from './portal.ts';
+
+test('portal answers carry the quote version; a changed quote asks for a reload', async () => {
+	const realFetch = globalThis.fetch;
+	const sent: RequestInit[] = [];
+	const reply = (status: number, error: string) => async (_: unknown, init?: RequestInit) => {
+		sent.push(init ?? {});
+		return new Response(JSON.stringify({ error }), { status });
+	};
+	const l = { id: 'p1', key: new Uint8Array(32), proof: 'x' };
+	const q = { id: 'q1', version: '2026-12-11T10:00:00.123456Z' } as PortalQuote;
+	try {
+		globalThis.fetch = reply(409, 'quote_changed') as typeof fetch;
+		await assert.rejects(portalAnswer(l, q, 'accepted'), (e) => e instanceof PortalError && e.code === 'changed');
+		assert.deepEqual(JSON.parse(String(sent[0].body)), { decision: 'accepted', version: q.version });
+		globalThis.fetch = reply(409, 'quote_closed') as typeof fetch;
+		await assert.rejects(portalAnswer(l, q, 'declined'), (e) => e instanceof PortalError && e.code === 'closed');
+	} finally {
+		globalThis.fetch = realFetch;
+	}
+});

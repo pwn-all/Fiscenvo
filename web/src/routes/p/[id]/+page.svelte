@@ -27,7 +27,7 @@
 			l = await link(page.params.id!, location.hash.slice(1));
 			portal = await openPortal(l);
 		} catch (e) {
-			problem = e instanceof PortalError && e.code !== 'closed' ? e.code : 'error';
+			problem = e instanceof PortalError && (e.code === 'gone' || e.code === 'bad') ? e.code : 'error';
 		}
 	});
 
@@ -85,11 +85,14 @@
 		busy = q.id;
 		notice = '';
 		try {
-			await answer(l, q.id, decision);
+			await answer(l, q, decision);
 			portal.answers = [...portal.answers, { quote_id: q.id, decision, at: new Date().toISOString() }];
 			notice = t(decision === 'accepted' ? 'portal.accepted_note' : 'portal.declined_note', { number: q.number });
 		} catch (e) {
-			notice = e instanceof PortalError && e.code === 'closed' ? t('portal.quote_closed') : t('err.unknown');
+			const code = e instanceof PortalError ? e.code : null;
+			notice = code === 'changed' ? t('portal.quote_changed', { number: q.number }) : code === 'closed' ? t('portal.quote_closed') : t('err.unknown');
+			// Show what the quote says now, so the customer answers that.
+			if (code === 'changed') portal = await openPortal(l).catch(() => portal);
 		} finally {
 			busy = null;
 		}

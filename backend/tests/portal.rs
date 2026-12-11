@@ -66,8 +66,22 @@ async fn view(app: &axum::Router, l: &Link) -> (StatusCode, Option<Value>, Value
     (status, Some(page), body)
 }
 
+/// Answers a quote as the page does: with the version of the quote the page shows.
 async fn answer(app: &axum::Router, l: &Link, quote: &str, decision: &str) -> StatusCode {
-    public(app, l, "POST", &format!("/quotes/{quote}"), Some(json!({ "decision": decision })), Some(&l.proof)).await.0
+    let (_, page, _) = view(app, l).await;
+    let version = page.as_ref().map(|p| version(p, quote)).unwrap_or_default();
+    answer_as(app, l, quote, decision, &version).await.0
+}
+
+async fn answer_as(app: &axum::Router, l: &Link, quote: &str, decision: &str, version: &str) -> (StatusCode, Value) {
+    let body = json!({ "decision": decision, "version": version });
+    public(app, l, "POST", &format!("/quotes/{quote}"), Some(body), Some(&l.proof)).await
+}
+
+/// The version of a quote on the page ("" when the page does not list it).
+fn version(page: &Value, quote: &str) -> String {
+    let q = page["quotes"].as_array().unwrap().iter().find(|q| q["id"] == quote);
+    q.and_then(|q| q["version"].as_str()).unwrap_or_default().to_string()
 }
 
 async fn issued(b: &mut Browser, base: &str, body: Value) -> (String, String) {
@@ -335,6 +349,46 @@ async fn customer_portal() {
         (Some("converted"), draft["id"].as_str(), true),
         "{q}"
     );
+
+    // A sent quote moved to another customer leaves the previous customer's portal at once: their open
+    // page can no longer accept it, even before the next automation run.
+    let q_move = sent_quote(&mut ceo, &base, doc(&oasis, today(), month, "1")).await;
+    let (_, before, _) = view(&app, &l).await;
+    let v_move = version(&before.unwrap(), &q_move);
+    assert!(!v_move.is_empty());
+    ceo.ok("PUT", &format!("{base}/quotes/{q_move}"), Some(doc(&mirage, today(), month, "1"))).await;
+    assert_eq!(
+        answer_as(&app, &l, &q_move, "accepted", &v_move).await.0,
+        StatusCode::CONFLICT,
+        "no longer Oasis's quote"
+    );
+    assert_eq!(ceo.ok("GET", &format!("{base}/quotes/{q_move}"), None).await["status"], "sent");
+    let (open,): (Value,) =
+        sqlx::query_as("SELECT open_quotes FROM portals WHERE id = $1::uuid").bind(&l.id).fetch_one(&db).await.unwrap();
+    assert!(!open.to_string().contains(&q_move), "dropped from the previous customer's open quotes: {open}");
+    let (_, after, _) = view(&app, &l).await;
+    assert_eq!(version(&after.unwrap(), &q_move), "", "and from their page");
+    assert_eq!(answer(&app, &lm, &q_move, "accepted").await, StatusCode::OK, "the new customer can answer it");
+
+    // A quote edited while the customer's page is open: answering the old version asks for a reload.
+    let q_price = sent_quote(&mut ceo, &base, doc(&oasis, today(), month, "1")).await;
+    let (_, before, _) = view(&app, &l).await;
+    let v_old = version(&before.unwrap(), &q_price);
+    ceo.ok("PUT", &format!("{base}/quotes/{q_price}"), Some(doc(&oasis, today(), month, "10"))).await;
+    let (status, err) = answer_as(&app, &l, &q_price, "accepted", &v_old).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("quote_changed")), "{err}");
+    assert_eq!(
+        answer_as(&app, &l, &q_price, "accepted", "").await.1["error"],
+        "quote_changed",
+        "a page without versions reloads"
+    );
+    assert_eq!(ceo.ok("GET", &format!("{base}/quotes/{q_price}"), None).await["status"], "sent");
+    let (_, reloaded, _) = view(&app, &l).await;
+    let reloaded = reloaded.unwrap();
+    let shown = reloaded["quotes"].as_array().unwrap().iter().find(|q| q["id"] == q_price.as_str()).unwrap();
+    assert_eq!(shown["total"], "5250.00", "the reloaded page shows the new price");
+    assert_ne!(version(&reloaded, &q_price), v_old);
+    assert_eq!(answer(&app, &l, &q_price, "accepted").await, StatusCode::OK);
 
     // --- A payment refreshes the page within the member's request -------------------------------------
     ceo.ok(
