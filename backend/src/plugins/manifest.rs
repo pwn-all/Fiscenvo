@@ -70,8 +70,11 @@ pub const SETTING_TYPES: [&str; 5] = ["string", "secret", "number", "boolean", "
 /// Host suffixes a manifest may ask for as `net:*.<suffix>`. Each customer of these platforms has its
 /// own subdomain (a Shopify shop is `<shop>.myshopify.com`), so the installer names the exact host at
 /// consent and only that host is granted (docs/PLUGINS.md "Installing"). List a suffix only when every
-/// subdomain of it belongs to one customer of one platform.
-pub const HOST_TEMPLATES: [&str; 1] = ["myshopify.com"];
+/// subdomain of it belongs to one customer of one platform. Adyen's live APIs are on
+/// `<prefix>-checkout-live.adyenpayments.com` (and `-pal-live`), Checkout.com's on `<prefix>.api.checkout.com`
+/// and `<prefix>.api.sandbox.checkout.com` (the first 8 characters of the client id): each one DNS label.
+pub const HOST_TEMPLATES: [&str; 4] =
+    ["myshopify.com", "adyenpayments.com", "api.checkout.com", "api.sandbox.checkout.com"];
 
 /// The suffix of a host template (`net:*.myshopify.com` → `myshopify.com`) on [`HOST_TEMPLATES`].
 pub fn template(id: &str) -> Option<&'static str> {
@@ -665,6 +668,23 @@ mod tests {
         }
         assert!(grants("net:secure.telr.com", "net:secure.telr.com") && !grants("net:a.telr.com", "net:b.telr.com"));
         assert!(held(t, &["ui.extend".into(), "net:x.myshopify.com".into()]) && !held(t, &[t.into()]));
+        // Adyen's live prefix and Checkout.com's per-merchant hosts, one label each, live and sandbox apart.
+        let (adyen, live, sandbox) =
+            ("net:*.adyenpayments.com", "net:*.api.checkout.com", "net:*.api.sandbox.checkout.com");
+        assert!(grants(adyen, "net:1797a841fbb37ca7-adyendemo-checkout-live.adyenpayments.com"));
+        assert!(
+            grants(live, "net:vkuhvk4v.api.checkout.com") && grants(sandbox, "net:vkuhvk4v.api.sandbox.checkout.com")
+        );
+        for (perm, bad) in [
+            (adyen, "net:a.b.adyenpayments.com"),
+            (live, "net:vkuhvk4v.api.sandbox.checkout.com"),
+            (live, "net:api.checkout.com"),
+            (live, "net:x.access.checkout.com"),
+            (sandbox, "net:vkuhvk4v.api.checkout.com"),
+        ] {
+            assert!(!grants(perm, bad), "{perm} {bad}");
+        }
+        assert_eq!(info("net:*.checkout.com"), None, "only the API hosts");
     }
 
     #[test]

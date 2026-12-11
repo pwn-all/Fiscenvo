@@ -154,3 +154,72 @@ pub fn ai(system: &str, prompt: &str, schema: Value) -> Result<Value> {
 pub fn notify(subject: &str, message: &str) -> Result<()> {
     call(host::notify, json!({ "subject": subject, "message": message })).map(|_| ())
 }
+
+// ---------------------------------------------------------------------------
+// Payment provider exports (docs/PLUGINS.md "Exports"): typed inputs and answers
+// ---------------------------------------------------------------------------
+
+/// The input of `payment_create`: a link (or, on demand, a session) for what is due on an invoice.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PaymentCreate {
+    pub invoice_id: String,
+    #[serde(default)]
+    pub number: Option<String>,
+    /// The amount due, a decimal string in major units (`"1050.00"`).
+    pub amount: String,
+    pub currency: String,
+    pub description: String,
+    /// `{ name, email, phone, address, since }` as frozen on the invoice, or `null`.
+    #[serde(default)]
+    pub buyer: Value,
+    /// The invoice's due date (`YYYY-MM-DD`), when it has one.
+    #[serde(default)]
+    pub due_date: Option<String>,
+    /// Today in the UAE (`YYYY-MM-DD`) and the time (RFC 3339, UTC): the sandbox has no clock.
+    pub today: String,
+    pub now: String,
+    /// On-demand providers only: the pay page to send the customer back to, and its language.
+    #[serde(default)]
+    pub return_url: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+/// The input of `payment_refund`: refund `amount` of the payment `reference` (as `payment_status`
+/// reported it). The host asks again with the same `refund_id` (and the `refund_reference` an earlier
+/// answer gave) until the answer is `refunded` or `failed`: one `refund_id` must never refund twice.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PaymentRefund {
+    pub reference: String,
+    /// A decimal string in major units, at most what the payment took less its other refunds.
+    pub amount: String,
+    pub currency: String,
+    /// The credit note's reason, on the member's request (not when asked again).
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub refund_id: String,
+    #[serde(default)]
+    pub refund_reference: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefundStatus {
+    /// Done at the provider: the host records the refund on the credit note.
+    Refunded,
+    /// Accepted, not done yet: the host asks again later.
+    Pending,
+    /// Not made: nothing is recorded.
+    Failed,
+}
+
+/// The answer of `payment_refund`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RefundAnswer {
+    pub status: RefundStatus,
+    /// The provider's id of the refund (up to 200 characters), given back on the next ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refund_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}

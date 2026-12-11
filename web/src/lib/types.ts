@@ -170,7 +170,22 @@ export type Line = {
 };
 
 /** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */
-export type Payment = { id: string; date: string; amount: string; method: string; reference?: string; online?: boolean; applied_with?: string | null };
+export type Payment = { id: string; date: string; amount: string; method: string; reference?: string; online?: boolean; provider?: string | null; applied_with?: string | null };
+
+/** A refund of an online payment through its provider, kept on the invoice that holds the payment (docs/API.md). */
+export type OnlineRefund = {
+	id: string;
+	credit_note_id: string;
+	payment_id: string;
+	provider: string;
+	payment_reference: string;
+	amount: string;
+	status: 'pending' | 'refunded' | 'failed';
+	reference: string | null;
+	message: string | null;
+	created_at: string;
+	recorded: string | null;
+};
 
 export type Totals = {
 	line_total: string;
@@ -233,6 +248,8 @@ export type Invoice = InvoiceInput & {
 	/** Sold to a consumer (an individual without TRN or TIN): a simplified tax invoice, never an e-invoice. On a draft: what issuing makes it. */
 	b2c?: boolean;
 	online_payment?: OnlinePayment;
+	/** Refunds of its online payments through their provider; on a credit note (GET), its own. */
+	online_refunds?: OnlineRefund[];
 	/** Brought over from another app at this cut-over date: never e-invoiced here, not in VAT returns. */
 	imported_cutover?: string | null;
 	created_at: string;

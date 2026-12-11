@@ -8,7 +8,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { isDecimal } from '#lib/validators.ts';
-	import { PAYMENT_MEANS, type Invoice, type InvoiceSummary } from '#lib/types.ts';
+	import { PAYMENT_MEANS, type Invoice, type InvoiceSummary, type OnlineRefund, type Payment } from '#lib/types.ts';
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
 	import StatusBadges from '#lib/components/StatusBadges.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -42,6 +42,7 @@
 			problems = [];
 			try {
 				inv = await get<Invoice>(path);
+				refunds = inv.online_refunds ?? [];
 			} catch (e) {
 				error = errorText(e);
 			}
@@ -112,15 +113,67 @@
 		});
 	}
 
-	function openPay() {
-		pay = { date: today(), amount: inv?.totals.due ?? '', method: inv?.payment_means ?? '30', reference: '' };
+	// A credit note's refunds to the original online payment, through the provider that took it ------------
+	let refunds = $state<OnlineRefund[]>([]);
+	let receipts = $state<{ p: Payment; left: number }[]>([]);
+	/** '' = paid back another way (recorded by hand); else the online payment to refund. */
+	let refundTo = $state('');
+	let refundId = '';
+	const cents = (n: number) => Math.round(n * 100) / 100;
+	// Refunds waiting for their provider hold part of the credit.
+	const creditLeft = $derived(cents(Number(inv?.totals.due ?? 0) - refunds.filter((r) => r.status === 'pending').reduce((a, r) => a + Number(r.amount), 0)));
+	const refundOpts = $derived([
+		{ value: '', label: t('rf.other'), hint: t('rf.other_hint') },
+		...receipts.map(({ p, left }) => ({
+			value: p.id,
+			label: t('rf.payment', { amount: money(p.amount, inv?.currency), reference: p.reference ?? '' }),
+			hint: t('rf.payment_hint', { left: money(String(left), inv?.currency) }),
+			badge: date(p.date)
+		}))
+	]);
+
+	/** The online payments of the invoice a credit note corrects, with what each can still refund. */
+	async function loadReceipts(original: string) {
+		const o = await get<Invoice>(`/api/companies/${cid}/invoices/${original}`);
+		const taken = (p: Payment) => (o.online_refunds ?? []).filter((r) => r.payment_id === p.id && r.status !== 'failed').reduce((a, r) => a + Number(r.amount), 0);
+		return o.payments.filter((p) => p.online && p.provider && p.reference && !p.applied_with).map((p) => ({ p, left: cents(Number(p.amount) - taken(p)) })).filter((r) => r.left > 0);
+	}
+
+	async function openPay() {
+		pay = { date: today(), amount: credit ? creditLeft.toFixed(2) : (inv?.totals.due ?? ''), method: inv?.payment_means ?? '30', reference: '' };
 		payError = '';
+		refundTo = '';
+		refundId = crypto.randomUUID(); // one request: sending it twice never refunds twice
+		const original = credit ? inv?.credit_note?.original_invoice_id : undefined;
+		receipts = original ? await loadReceipts(original).catch(() => []) : [];
 		payOpen = true;
+	}
+
+	function pickRefund(to: string) {
+		const r = receipts.find((x) => x.p.id === to);
+		pay.amount = (r ? Math.min(r.left, creditLeft) : creditLeft).toFixed(2);
+	}
+
+	async function refundOnline() {
+		busy = 'pay';
+		try {
+			const res = await post<Invoice>(`${base}/refunds`, { payment_id: refundTo, amount: pay.amount, refund_id: refundId });
+			[inv, refunds, payOpen] = [res, res.online_refunds ?? [], false];
+			const status = refunds.find((r) => r.id === refundId)?.status;
+			if (status === 'failed') toast(t('rf.failed'), 'err');
+			else toast(t(status === 'refunded' ? 'cr.refunded' : 'rf.sent'));
+		} catch (e) {
+			if (e instanceof ApiError && e.fields.amount) payError = e.fields.amount;
+			else toastError(e);
+		} finally {
+			busy = null;
+		}
 	}
 
 	async function addPayment(e: SubmitEvent) {
 		e.preventDefault();
 		if (!isDecimal(pay.amount, 2) || Number(pay.amount) <= 0) return (payError = 'invalid_decimal');
+		if (credit && refundTo) return refundOnline();
 		const ok = await act(
 			'pay',
 			() => post<Invoice>(`${base}/payments`, { ...pay, reference: pay.reference.trim() || undefined }),
@@ -370,6 +423,13 @@
 					{/if}
 						<section class="card stack tight">
 							<h2>{credit ? t('cr.title') : t('view.payments')}</h2>
+							{#each refunds.filter((r) => r.status !== 'refunded') as r (r.id)}
+								<p class="row wrap small">
+									<span class="badge {r.status === 'failed' ? 'danger' : 'info'}">{t(r.status === 'failed' ? 'rf.failed' : 'rf.pending')}</span>
+									<span class="num strong">{money(r.amount, inv.currency)}</span>
+									{#if r.message}<span class="muted">{r.message}</span>{/if}
+								</p>
+							{/each}
 							{#if inv.payments.length}
 								<ul class="list">
 									{#each inv.payments as p (p.id)}
@@ -404,7 +464,7 @@
 							<div class="row between strong">
 								<span>{credit ? t('cr.left') : t('tot.due')}</span><span class="num">{money(inv.totals.due, inv.currency)}</span>
 							</div>
-							{#if credit && canWrite() && Number(inv.totals.due) > 0}
+							{#if credit && canWrite() && creditLeft > 0}
 								<p class="small muted">{t('cr.hint')}</p>
 								<div class="row wrap">
 									<button class="btn sm" onclick={openApply} disabled={!!busy}>{t('cr.apply')}</button>
@@ -421,15 +481,23 @@
 
 <Modal bind:open={payOpen} title={credit ? t('cr.refund') : t('view.record_payment')}>
 	<form class="stack" onsubmit={addPayment} novalidate>
-		<div class="grid c2">
-			<Field id="pay-date" label={t('pay.date')} type="date" bind:value={pay.date} />
+		{#if credit && receipts.length}
+			<Picker id="rf-to" label={t('rf.to')} bind:value={refundTo} options={refundOpts} onchange={pickRefund} />
+		{/if}
+		{#if refundTo}
 			<Field id="pay-amount" label={t('pay.amount')} bind:value={pay.amount} inputmode="decimal" dir="ltr" error={payError} />
-			<Field id="pay-method" label={t('pay.method')} bind:value={pay.method} options={PAYMENT_MEANS.map((m) => ({ value: m, label: tc('pm', m) }))} />
-			<Field id="pay-ref" label={t('pay.reference')} bind:value={pay.reference} optional dir="ltr" />
-		</div>
+			<p class="small muted">{t('rf.explain')}</p>
+		{:else}
+			<div class="grid c2">
+				<Field id="pay-date" label={t('pay.date')} type="date" bind:value={pay.date} />
+				<Field id="pay-amount" label={t('pay.amount')} bind:value={pay.amount} inputmode="decimal" dir="ltr" error={payError} />
+				<Field id="pay-method" label={t('pay.method')} bind:value={pay.method} options={PAYMENT_MEANS.map((m) => ({ value: m, label: tc('pm', m) }))} />
+				<Field id="pay-ref" label={t('pay.reference')} bind:value={pay.reference} optional dir="ltr" />
+			</div>
+		{/if}
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (payOpen = false)}>{t('common.cancel')}</button>
-			<button type="submit" class="btn primary" disabled={busy === 'pay'}>{credit ? t('cr.refund') : t('pay.add')}</button>
+			<button type="submit" class="btn primary" disabled={busy === 'pay'}>{refundTo ? t('rf.send') : credit ? t('cr.refund') : t('pay.add')}</button>
 		</div>
 	</form>
 </Modal>

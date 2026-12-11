@@ -16,7 +16,12 @@ The preview shows what will be imported, flags lines that are already in the acc
 the file names another IBAN or currency. Duplicates are detected with a hash of date, amount,
 description, reference and the occurrence number of identical lines in the file, salted with a secret
 kept inside the encrypted account, so the hash reveals nothing. Overlapping statements only add new
-lines. An import can be undone as long as none of its lines is reconciled.
+lines. An import can be undone as long as none of its lines is reconciled. Undoing it deletes the lines
+that were never touched; a line that was ever reconciled, categorised or ignored (it has an amendment
+history) is **voided and kept** with that history, for record keeping ([API.md](API.md#trash-mandatory-recycle-bin)):
+it leaves the lists, balances and matching, and importing the statement again adds it as a new line. The
+audit entry `bank.import_undone` lists the kept lines' ids (`kept`), whose history stays readable at
+`/history/bank_transactions/:id`.
 
 ## Reconciliation
 
