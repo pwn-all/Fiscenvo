@@ -1,0 +1,21 @@
+{
+  "id": "ae.fiscenvo.paymob",
+  "name": "Paymob payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Card payments through Paymob UAE: Pay online on an invoice creates a Paymob payment link for the amount due, valid until it is paid, and the payment is recorded on the invoice once Paymob reports it paid.",
+    "ar": "مدفوعات البطاقات عبر Paymob في الإمارات: زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى Paymob بالمبلغ المستحق يبقى صالحًا حتى السداد، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Paymob أنها مدفوعة."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates a Paymob payment link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your Paymob API key, which only this plugin can read" },
+    { "id": "net:uae.paymob.com", "required": true, "reason": "Paymob's UAE API (test and live): creates the payment link, checks whether it is paid, and hosts the page your customers open" }
+  ],
+  "settings": [
+    { "key": "api_key", "type": "secret", "label": { "en": "API key", "ar": "مفتاح API" } },
+    { "key": "integration_id", "type": "string", "label": { "en": "Integration ID (card payments, AED)", "ar": "رقم التكامل (مدفوعات البطاقات بالدرهم)" } },
+    { "key": "environment", "type": "select", "options": ["test", "live"], "label": { "en": "Environment (test or live, as the integration ID)", "ar": "البيئة (اختبار أو فعلية، مثل رقم التكامل)" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED"] } }
+}

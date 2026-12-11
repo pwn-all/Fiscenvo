@@ -1,0 +1,19 @@
+[package]
+name = "paymennt"
+version = "1.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Paymennt payment links for Fiscenvo invoices"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fiscenvo-plugin-sdk = { path = "../sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

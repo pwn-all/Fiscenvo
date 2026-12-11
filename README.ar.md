@@ -242,6 +242,8 @@
   [PayPal](docs/plugins/paypal.md)).
 - **روابط الدفع عبر Mamo Pay وMyFatoorah**: إضافات دفع لزر الدفع الإلكتروني في الفاتورة؛ يبقى الرابط صالحًا لأيام،
   وتُسجَّل الدفعة فور تأكيد المزوّد للسداد ([Mamo Pay](docs/plugins/mamo.md)، [MyFatoorah](docs/plugins/myfatoorah.md)).
+- **الدفع بالبطاقة عبر Paymob وnoon payments وPaymennt**: إضافات دفع أخرى لزر الدفع الإلكتروني، كلٌّ منها رابط دفع
+  يستضيفه المزوّد ([Paymob](docs/plugins/paymob.md)، [noon payments](docs/plugins/noonpay.md)، [Paymennt](docs/plugins/paymennt.md)).
 - إضافتا **Shopify وAmazon.ae**: تصبح الطلبات المدفوعة أو المشحونة مسودات فواتير مرة واحدة لكل طلب، مع استخراج
   ضريبة القيمة المضافة 5% من الأسعار الشاملة للضريبة تمامًا كما تحسبها الفاتورة؛ وتتحول المبالغ المستردة والإلغاءات
   إلى مسودات إشعارات دائنة؛ وحزمة Shopify واحدة لكل المتاجر، ويُحدَّد المتجر عند التثبيت

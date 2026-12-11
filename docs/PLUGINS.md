@@ -30,6 +30,12 @@ admin ticks when installing it.
   payment link that takes one payment and stays valid until it is paid.
 - [MyFatoorah payments](plugins/myfatoorah.md) (`ae.fiscenvo.myfatoorah`): payments in AED through a
   MyFatoorah payment link (UAE accounts), valid until the expiry set in the MyFatoorah profile.
+- [Paymob payments](plugins/paymob.md) (`ae.fiscenvo.paymob`): card payments in AED through a Paymob UAE
+  payment link (QuickLink) that stays valid until it is paid.
+- [noon payments](plugins/noonpay.md) (`ae.fiscenvo.noonpay`): card payments through a noon payments link,
+  valid for 7 days.
+- [Paymennt payments](plugins/paymennt.md) (`ae.fiscenvo.paymennt`): card payments through a Paymennt
+  payment link, valid for 30 days.
 - [Tabby](plugins/tabby.md) (`ae.fiscenvo.tabby`) and [Tamara](plugins/tamara.md) (`ae.fiscenvo.tamara`):
   buy now, pay later in instalments (UAE, AED). Their checkout sessions expire within minutes, so they are
   **on demand**: the invoice carries a lasting Fiscenvo link and each click opens a fresh session for the

@@ -1,0 +1,26 @@
+{
+  "id": "ae.fiscenvo.noonpay",
+  "name": "noon payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Card payments through noon payments: Pay online on an invoice creates a noon payments link for the amount due, valid for 7 days, and the payment is recorded on the invoice once noon payments reports it captured.",
+    "ar": "مدفوعات البطاقات عبر noon payments: زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى noon payments بالمبلغ المستحق صالحًا لمدة 7 أيام، وتُسجَّل الدفعة في الفاتورة عندما تؤكد noon payments تحصيلها."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates a noon payments link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your noon payments application key, which only this plugin can read" },
+    { "id": "net:api.noonpayments.com", "required": true, "reason": "noon payments live API: creates the payment link and reads whether it is paid" },
+    { "id": "net:pay.noonpayments.com", "required": true, "reason": "noon payments live checkout page: the link your customers open (the plugin never calls it)" },
+    { "id": "net:api-test.noonpayments.com", "required": false, "reason": "noon payments test API, only to test with a test account" },
+    { "id": "net:pay-test.noonpayments.com", "required": false, "reason": "noon payments test checkout page, only to test with a test account (the plugin never calls it)" }
+  ],
+  "settings": [
+    { "key": "business_id", "type": "string", "label": { "en": "Business identifier", "ar": "معرّف النشاط التجاري" } },
+    { "key": "app_id", "type": "string", "label": { "en": "Application identifier", "ar": "معرّف التطبيق" } },
+    { "key": "app_key", "type": "secret", "label": { "en": "Application key", "ar": "مفتاح التطبيق" } },
+    { "key": "category", "type": "string", "label": { "en": "Order category (from noon payments, e.g. pay)", "ar": "فئة الطلب (من noon payments، مثل pay)" } },
+    { "key": "environment", "type": "select", "options": ["test", "live"], "label": { "en": "Environment", "ar": "البيئة" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED", "USD", "EUR", "GBP", "SAR"] } }
+}
