@@ -5,11 +5,13 @@
 	import { i18n, t } from '#lib/i18n/index.svelte.ts';
 	import { loc, widgetKind, type Table, type Widget } from '#lib/plugins.ts';
 
-	let { cid }: { cid: string } = $props();
+	// `refresh` changes after a plugin action ran, so counters and lists show its effect.
+	let { cid, refresh = 0 }: { cid: string; refresh?: number } = $props();
 	let widgets = $state<Widget[]>([]);
 
 	$effect(() => {
 		const path = `/api/companies/${cid}/plugins/widgets`;
+		void refresh;
 		// A widget is a bonus: a failure (no plugins, plugins off) shows nothing.
 		untrack(() => get<Widget[]>(path).then((w) => (widgets = w), () => (widgets = [])));
 	});

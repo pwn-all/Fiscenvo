@@ -12,7 +12,7 @@
 	import Icon from './Icon.svelte';
 	import Modal from './Modal.svelte';
 
-	let { cid, context, recordId }: { cid: string; context: ActionContext; recordId?: string } = $props();
+	let { cid, context, recordId, ondone }: { cid: string; context: ActionContext; recordId?: string; ondone?: () => void } = $props();
 	const uid = $props.id();
 
 	let actions = $state<PluginAction[]>([]);
@@ -35,6 +35,7 @@
 		try {
 			const r = await post<ActionResult>(`/api/companies/${cid}/plugins/${a.install}/actions/${a.action}`, { record_id: recordId, confirm: confirm || undefined });
 			const link = r.link && isHttpsUrl(r.link) ? r.link : undefined;
+			ondone?.();
 			if (link || r.table?.columns.length) result = { title: label(a), name: a.name, r: { ...r, link } };
 			else toast(r.message ? `${a.name}: ${r.message}` : t('plg.done', { label: label(a) }));
 		} catch (e) {

@@ -36,6 +36,12 @@
 	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'plugins' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
 	let tab = $state<Tab>((page.url.searchParams.get('tab') as Tab) || 'company');
+	let tabBar = $state<HTMLElement>();
+	// The bar scrolls sideways on narrow screens: keep the open tab in sight.
+	$effect(() => {
+		void tab;
+		requestAnimationFrame(() => tabBar?.querySelector('[aria-selected="true"]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' }));
+	});
 
 	// Company profile ------------------------------------------------------------------
 	let profile = $state<CompanyProfile>({ ...emptyProfile(), ...structuredClone($state.snapshot(app.company?.profile) ?? {}) });
@@ -331,7 +337,7 @@
 		<a class="btn ghost" href="/c/{cid}/trash"><Icon name="trash" size={18} />{t('nav.trash')}</a>
 	</div>
 
-	<div class="tabs" role="tablist">
+	<div class="tabs" role="tablist" bind:this={tabBar}>
 		{#each tabs as x (x.id)}
 			<button role="tab" aria-selected={tab === x.id} onclick={() => (tab = x.id)}>{x.label}</button>
 		{/each}

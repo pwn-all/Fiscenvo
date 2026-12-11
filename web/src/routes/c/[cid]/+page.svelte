@@ -130,6 +130,7 @@
 		range = r;
 		localStorage.setItem('dash_range', String(r));
 	}
+	let pluginRuns = $state(0);
 </script>
 
 <svelte:head><title>{t('nav.dashboard')} · {t('app.name')}</title></svelte:head>
@@ -327,8 +328,8 @@
 			</div>
 		</div>
 		<div class="plugins">
-			<div class="row"><PluginActions {cid} context="dashboard" /></div>
-			<PluginWidgets {cid} />
+			<div class="row"><PluginActions {cid} context="dashboard" ondone={() => pluginRuns++} /></div>
+			<PluginWidgets {cid} refresh={pluginRuns} />
 		</div>
 	{/if}
 </div>
