@@ -518,8 +518,21 @@ async fn currencies_offline_sales_and_simplified_invoice_rules() {
     let sold_at = fiscenvo::rfc3339(time::OffsetDateTime::now_utc() - time::Duration::seconds(60));
     let offline = |seq: u32, device: &str| {
         json!({ "lines": [{ "item_id": dates, "quantity": "1", "unit_price": "40" }, { "item_id": dates, "quantity": "1", "unit_price": "38" }],
-                "payments": [{ "method": "cash", "amount": "100" }], "device": device, "offline": { "seq": seq, "sold_at": sold_at } })
+                "payments": [{ "method": "cash", "amount": "100" }], "device": device, "offline": { "seq": seq, "sold_at": sold_at },
+                "client_id": format!("00000000-0000-4000-8000-00000000000{seq}") })
     };
+    let mut anonymous = offline(4, "dev-A");
+    anonymous.as_object_mut().unwrap().remove("client_id");
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(anonymous)).await;
+    assert_eq!((status, body["fields"]["client_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let mut bare = offline(4, "dev-A");
+    bare.as_object_mut().unwrap().remove("device");
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(bare)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("other_device")),
+        "the device must say so"
+    );
     let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(offline(5, "dev-A"))).await;
     assert_eq!(
         (status, body["error"].as_str()),
@@ -538,7 +551,55 @@ async fn currencies_offline_sales_and_simplified_invoice_rules() {
     );
     let again = ceo.ok("POST", &format!("{pos}/sales"), Some(offline(4, "dev-A"))).await;
     assert_eq!(again["document"]["id"], r["document"]["id"], "a retried sync answers with the same receipt");
-    let mut b2b_offline = offline(5, "dev-A");
+    // Another sale under a number already used is no retry: it is refused, not taken for synced.
+    let mut stale = offline(4, "dev-A");
+    stale["client_id"] = json!("00000000-0000-4000-8000-0000000000aa");
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(stale)).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("number_taken")));
+    let mut moved = offline(5, "dev-A");
+    moved["client_id"] = json!("00000000-0000-4000-8000-000000000004");
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(moved)).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("sale_conflict")), "sale 4 sent as 5");
+
+    // A sale whose issue stopped after it took its number (a restart) is issued when sent again.
+    let mut cut = offline(5, "dev-A");
+    cut["lines"] = json!([{ "item_id": dates, "quantity": "1", "unit_price": "40" }]);
+    cut["payments"] = json!([{ "method": "cash", "amount": "42" }]);
+    let five = ceo.ok("POST", &format!("{pos}/sales"), Some(cut.clone())).await;
+    let five_id = five["document"]["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE invoices SET status = 'draft', number = NULL WHERE id = $1::uuid")
+        .bind(&five_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let resumed = ceo.ok("POST", &format!("{pos}/sales"), Some(cut)).await;
+    assert_eq!(
+        (resumed["document"]["id"].as_str(), resumed["document"]["number"].as_str()),
+        (Some(five_id.as_str()), Some("POS-1-0005"))
+    );
+
+    // A refused offline sale a manager drops: its number is voided on the server, so the next ones go through.
+    let mut refused = offline(6, "dev-A");
+    refused["lines"][0]["discount_percent"] = json!("101");
+    let (status, _) = ceo.call("POST", &format!("{pos}/sales"), Some(refused)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(offline(7, "dev-A"))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("out_of_order")));
+    for (seq, code) in [(7, "out_of_order"), (5, "number_taken")] {
+        let (status, body) = ceo
+            .call("POST", &format!("{pos}/sessions/{sid}/void"), Some(json!({ "seq": seq, "reason": "Refused" })))
+            .await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some(code)), "only the next number");
+    }
+    let voided = ceo
+        .ok("POST", &format!("{pos}/sessions/{sid}/void"), Some(json!({ "seq": 6, "reason": "Refused at sync" })))
+        .await;
+    assert_eq!(voided["number"], "POS-1-0006");
+    let mut seven = offline(7, "dev-A");
+    seven["lines"] = json!([{ "item_id": dates, "quantity": "1", "unit_price": "40" }]);
+    seven["payments"] = json!([{ "method": "cash", "amount": "42" }]);
+    assert_eq!(ceo.ok("POST", &format!("{pos}/sales"), Some(seven)).await["document"]["number"], "POS-1-0007");
+    let mut b2b_offline = offline(8, "dev-A");
     b2b_offline["customer_id"] = json!(firm);
     let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(b2b_offline)).await;
     assert_eq!(
@@ -548,9 +609,9 @@ async fn currencies_offline_sales_and_simplified_invoice_rules() {
     );
 
     // --- Closing counts every currency ------------------------------------------------------------------
-    // AED: 100 + 52 + (42 − 73.45) + 81.90 = 202.45; USD: 11.43 + 20 = 31.43.
+    // AED: 100 + 52 + (42 − 73.45) + 81.90 + 42 + 42 = 286.45; USD: 11.43 + 20 = 31.43.
     let (status, body) =
-        ceo.call("POST", &format!("{pos}/sessions/{sid}/close"), Some(json!({ "counted": "202.45" }))).await;
+        ceo.call("POST", &format!("{pos}/sessions/{sid}/close"), Some(json!({ "counted": "286.45" }))).await;
     assert_eq!(
         (status, body["fields"]["counted_foreign.USD"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
@@ -559,22 +620,23 @@ async fn currencies_offline_sales_and_simplified_invoice_rules() {
         .ok(
             "POST",
             &format!("{pos}/sessions/{sid}/close"),
-            Some(json!({ "counted": "202.45", "counted_foreign": [{ "currency": "USD", "amount": "31.43" }] })),
+            Some(json!({ "counted": "286.45", "counted_foreign": [{ "currency": "USD", "amount": "31.43" }] })),
         )
         .await;
     let z = &closed["report"];
     assert_eq!(
         (z["difference"].as_str(), z["offline"].as_u64(), z["conflicts"].as_u64()),
-        (Some("0.00"), Some(1), Some(1))
+        (Some("0.00"), Some(3), Some(1))
     );
+    assert_eq!(z["voided"], json!(["POS-1-0006"]));
     let usd_sales =
         z["by_currency"].as_array().unwrap().iter().find(|c| c["currency"] == "USD").unwrap()["gross_sales"].clone();
     assert_eq!(usd_sales, "11.43");
     let (status, pdf) = ceo.call("GET", &format!("{pos}/sessions/{sid}/report"), None).await;
     assert!(status.is_success() && pdf.as_str().unwrap().starts_with("%PDF"));
-    // Stock: 10 − 1 − 1 − 1 − 2 = 5.
+    // Stock: 10 − 1 − 1 − 1 − 2 − 1 − 1 = 3.
     let item = ceo.ok("GET", &format!("{base}/items/{dates}"), None).await;
-    assert_eq!(item["stock"]["on_hand"], "5");
+    assert_eq!(item["stock"]["on_hand"], "3");
 }
 
 #[tokio::test]
@@ -686,7 +748,7 @@ async fn registers_sell_and_take_returns_at_their_location() {
         &format!("{pos}/sales"),
         Some(json!({ "lines": [{ "item_id": beans, "quantity": "2", "unit_price": "40" }],
                      "payments": [{ "method": "cash", "amount": "84" }], "device": "d1",
-                     "offline": { "seq": 2, "sold_at": sold_at } })),
+                     "offline": { "seq": 2, "sold_at": sold_at }, "client_id": "00000000-0000-4000-8000-000000000002" })),
     )
     .await;
     let item = ceo.ok("GET", &format!("{base}/items/{beans}"), None).await;

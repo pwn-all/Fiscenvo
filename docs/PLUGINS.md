@@ -326,8 +326,11 @@ and refunds are audited as `plugin.terminal` (install, export and status only).
 A **transaction answer** is `{ status, transaction_id, amount?, currency?, reference?, card?, message? }`:
 `status` is `pending`, `approved`, `declined`, `cancelled` or `failed`; `transaction_id` (up to 200
 characters) is what `terminal_status`, `terminal_cancel` and `terminal_refund` take, and an answer may name
-the transaction anew (Adyen names a payment only once it is approved), so the till keeps the id of the
-latest answer; `amount` is what was charged or refunded (a decimal, at most two places); `reference` is the
+the transaction anew (Adyen names a payment only once it is approved), so Fiscenvo keeps the id of the
+latest answer. Fiscenvo itself calls the plugin and keeps its answers (the till never hands it a
+transaction id), but a plugin must still approve only on the provider's word, never on what a
+`transaction_id` says. `amount` is what was charged or refunded (a decimal, at most two places; less than
+asked for a partial approval); `reference` is the
 provider's own (a PSP reference, up to 100 characters); `card` is masked, at most 40 characters, and is
 dropped when it holds seven or more digits in a row (spaces, dots and dashes between them do not count);
 `message` is cut at 300 characters. An answer without a known `status` or a `transaction_id` is a

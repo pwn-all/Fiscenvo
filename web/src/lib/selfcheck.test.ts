@@ -10,7 +10,7 @@ import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
-import { byCode, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
+import { byCode, cardDue, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
 import { Till, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
 import type { PosItem } from './pos.ts';
 import { readFileSync } from 'node:fs';
@@ -718,4 +718,31 @@ test('offline queue: sealed at rest, sent in order, stops on the network or a re
 	assert.ok(log.some((l) => l.status === 'failed' && l.message === 'refused'));
 	await till.shred();
 	assert.deepEqual([await store.keys('queue'), await store.get('meta', 'key:s1')], [[], undefined]);
+});
+
+test('offline numbers: one counter for every tab, never a queued sale replaced or a dropped number reused', async () => {
+	const store = memoryStore();
+	const [tabA, tabB] = [await Till.open(store, 's2'), await Till.open(store, 's2')];
+	// Both tabs start from the server's next number 4; they never get the same one.
+	const got = await Promise.all([tabA.allocate(4), tabB.allocate(4), tabA.allocate(4), tabB.allocate(4)]);
+	assert.deepEqual([...got].sort(), [4, 5, 6, 7]);
+	assert.equal(await tabA.allocate(10), 10, 'never behind the server');
+	await tabA.enqueue({ seq: 4, body: { sale: 'a' }, receipt: {} }, 'POS-1-0004');
+	await assert.rejects(tabB.enqueue({ seq: 4, body: { sale: 'b' }, receipt: {} }, 'POS-1-0004'), 'a taken number is refused');
+	assert.deepEqual((await tabB.pending()).map((q) => q.body), [{ sale: 'a' }], 'the first sale is kept');
+	await tabA.drop(4, 'POS-1-0004', 'dropped');
+	assert.equal(await tabB.allocate(4), 11, 'a dropped number is not taken again');
+	await tabA.shred();
+	assert.equal(await tabA.allocate(1), 1, 'a new session counts from the server again');
+});
+
+test('terminal: only the unpaid balance is charged, amounts compared as money', () => {
+	const approved = [{ method: 'card' as const, amount: '100', terminal: { operation: 'a' } }];
+	assert.equal(cardDue('105.00', approved), '5.00', 'a partial approval: the rest only');
+	assert.equal(cardDue('100.00', approved), '0.00');
+	assert.equal(cardDue('90', approved), '0.00', 'never below what was approved');
+	assert.equal(cardDue('105', []), '105.00');
+	assert.ok(sameAmount('10', '10.00'));
+	assert.ok(!sameAmount('10', '10.01'));
+	assert.ok(!sameAmount('', 'x'));
 });

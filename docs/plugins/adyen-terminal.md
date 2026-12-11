@@ -66,7 +66,10 @@ letters and digits, unique per terminal) and is sent with the API key in `X-API-
   seconds a plugin request may last.
 - **Following it.** The till asks every few seconds (Adyen suggests five); each time the plugin sends a
   `TransactionStatusRequest` to `/sync` naming the payment's `SaleID` and `ServiceID`. Adyen answers
-  `InProgress` while the shopper is busy, or the payment's own `PaymentResponse` once it ended.
+  `InProgress` while the shopper is busy, or the payment's own `PaymentResponse` once it ended. Only Adyen's
+  answer approves, with its authorised amount and currency: a transaction id that already names an approved
+  payment is asked about again and approved only if Adyen reports that same payment (`failed` when Adyen no
+  longer knows it). Fiscenvo keeps the approval it received itself and never asks again.
 - **Cancel.** An `AbortRequest` (`MerchantAbort`) naming the payment, then a status request: `cancelled`
   (Adyen reports `Aborted`), or `approved` when the shopper was faster.
 - **Refund.** A referenced refund: a `ReversalRequest` to `/sync` naming the payment's `POITransactionID`
@@ -82,7 +85,7 @@ letters and digits, unique per terminal) and is sent with the API key in `X-API-
 | `Aborted` (cancelled from the till), `Cancel` (on the terminal, or a terminal time-out) | `cancelled` |
 | `Refusal`, `WrongPIN`, `InvalidCard`, `PaymentRestriction` | `declined`, with Adyen's `refusalReason` or `message` |
 | `Busy`, `DeviceOut`, `NotAllowed`, `MessageFormat`, `UnavailableDevice`, `UnavailableService`, `UnreachableHost`, `LoggedOut`, `InsertedCard` or anything else in the payment's or refund's own response; a sale or refund Adyen rejected (`EventNotification` `Reject`, `401`/`403`, another region `308`, `4xx`) | `failed`, with the reason (a status request rejected that way is an error the till can retry) |
-| `NotFound` | `pending` for three minutes after the sale was sent, then `failed` (the terminal never took it) |
+| `NotFound` | `pending` for three minutes after the sale was sent, then `failed` (the terminal never took it); `failed` at once for an id that names an approved payment |
 
 A refund answered `Success` is `approved`: Adyen has accepted it (its docs: "Success means we received your
 request"); the final word comes later in Adyen's `CANCEL_OR_REFUND` webhook, which this plugin does not
@@ -95,8 +98,8 @@ receive. Check refunds in the Customer Area if one matters.
   adyen-java-api-library, `pospayment-transaction-status-response.json` and
   `pospayment-reversal-response-success.json` of adyen-dotnet-api-library) and the fields its docs list.
   Unverified: how long a status request waits while a payment is in progress (a request that takes over
-  15 seconds counts as `pending`); whether status requests still find a payment days later (an approved
-  payment's id is final, so the plugin never asks again); and whether Adyen refuses a `ServiceID` sent
+  15 seconds counts as `pending`); whether status requests still find a payment days later (Fiscenvo keeps
+  the approval it received and never asks again); and whether Adyen refuses a `ServiceID` sent
   twice (the status check before each sale avoids it).
 - **Live terminals in Adyen's EU region only**, which includes the UAE. A terminal of another region
   makes Adyen answer `308`; the plugin reports it and the manifest would need that region's site.

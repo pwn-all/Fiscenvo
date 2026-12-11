@@ -396,6 +396,23 @@ fn outcome(status: &str, message: &str, id: TxId) -> Value {
     with_id(json!({ "status": status, "message": message }), id, None)
 }
 
+/// Where a transaction stands from what Adyen answered at `ms` about it (`None`: the terminal does not know
+/// it). Only Adyen's answer approves: an id that already names an approved payment (what the host passes
+/// back) is approved again only when Adyen reports that same payment, with its amount and currency.
+fn status_outcome(id: TxId, found: Option<Found>, ms: i64) -> Value {
+    match found {
+        Some((_, Some(poi))) if id.poi.as_ref().is_some_and(|p| *p != poi) => {
+            outcome("failed", "Adyen reports another payment under this transaction", id)
+        }
+        Some((a, poi)) => with_id(a, id, poi),
+        None if id.poi.is_some() => outcome("failed", "Adyen no longer reports this transaction", id),
+        None if ms - id.sent > STARTED_WITHIN_MS => {
+            outcome("failed", "The terminal never started this transaction", id)
+        }
+        None => with_id(json!({ "status": "pending" }), id, None),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Host calls
 // ---------------------------------------------------------------------------
@@ -507,18 +524,9 @@ pub fn terminal_sale(Json(input): Json<Value>) -> FnResult<Json<Value>> {
 pub fn terminal_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     let call = call_of(&input).map_err(Error::msg)?;
     let id = tx_of(&input).map_err(Error::msg)?;
-    if id.poi.is_some() {
-        // Approved for good: the terminal may have forgotten it by now.
-        return Ok(Json(with_id(json!({ "status": "approved" }), id, None)));
-    }
     let api = Api::load(&call.terminal)?;
-    Ok(Json(match api.status(call.ms, &id).map_err(Error::msg)? {
-        Some((a, poi)) => with_id(a, id, poi),
-        None if call.ms - id.sent > STARTED_WITHIN_MS => {
-            outcome("failed", "The terminal never started this transaction", id)
-        }
-        None => with_id(json!({ "status": "pending" }), id, None),
-    }))
+    let found = api.status(call.ms, &id).map_err(Error::msg)?;
+    Ok(Json(status_outcome(id, found, call.ms)))
 }
 
 #[plugin_fn]
@@ -528,15 +536,12 @@ pub fn terminal_cancel(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     if id.refund {
         return Err(Error::msg("A refund cannot be cancelled").into());
     }
-    if id.poi.is_some() {
-        return Ok(Json(with_id(json!({ "status": "approved", "message": "Already approved" }), id, None)));
-    }
     let api = Api::load(&call.terminal)?;
     // Whatever the abort answers, the payment's own status tells how it ended.
     api.send("sync", &abort_request(&api.poiid, &service_at(call.ms, &format!("A{}", id.service)), &id));
     Ok(Json(match api.status(call.ms + 1, &id).map_err(Error::msg)? {
-        Some((a, poi)) => with_id(a, id, poi),
-        None => outcome("cancelled", "Cancelled before the terminal started it", id),
+        None if id.poi.is_none() => outcome("cancelled", "Cancelled before the terminal started it", id),
+        found => status_outcome(id, found, call.ms),
     }))
 }
 
@@ -797,6 +802,33 @@ mod tests {
         let in_48h: std::collections::HashSet<String> =
             (0..1000).map(|i| at(1_765_440_000_000 + i * 172_800, "S1")).collect();
         assert_eq!(in_48h.len(), 1000);
+    }
+
+    #[test]
+    fn only_adyen_approves_and_an_approved_id_must_match_its_payment() {
+        let payment: Value = serde_json::from_str(STATUS).unwrap();
+        let sent = 1_544_015_000_000;
+        let open = TxId { refund: false, service: "05140342".into(), sent, poi: None };
+        // A pending id: approved from Adyen's answer, with its amount and currency, and named anew.
+        let a = status_outcome(open.clone(), status_answer(&payment["SaleToPOIResponse"]), sent + 5_000);
+        assert_eq!(
+            (a["status"].as_str(), a["amount"].as_str(), a["currency"].as_str()),
+            (Some("approved"), Some("79"), Some("EUR"))
+        );
+        let named = TxId::parse(a["transaction_id"].as_str().unwrap()).unwrap();
+        assert!(named.poi.is_some());
+        // An id that already names a payment is never approved on its own say.
+        let a = status_outcome(named.clone(), None, sent + 5_000);
+        assert_eq!((a["status"].as_str(), a["amount"].as_str()), (Some("failed"), None));
+        let forged =
+            TxId { poi: Some(("57eT001544015027011.9999".into(), "2018-12-05T13:03:47.000Z".into())), ..open.clone() };
+        let a = status_outcome(forged, status_answer(&payment["SaleToPOIResponse"]), sent + 5_000);
+        assert_eq!(a["status"], "failed", "another payment under that id");
+        let a = status_outcome(named, status_answer(&payment["SaleToPOIResponse"]), sent + 5_000);
+        assert_eq!((a["status"].as_str(), a["amount"].as_str()), (Some("approved"), Some("79")));
+        // Unknown to the terminal: pending at first, failed once it should have started.
+        assert_eq!(status_outcome(open.clone(), None, sent + 5_000)["status"], "pending");
+        assert_eq!(status_outcome(open, None, sent + STARTED_WITHIN_MS + 1)["status"], "failed");
     }
 
     #[test]

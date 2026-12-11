@@ -22,10 +22,22 @@ export type PosItem = {
 export type PosCustomer = { id: string; name: string; trn: string | null; consumer: boolean };
 
 export type TenderMethod = 'cash' | 'card';
-/** A card payment on a terminal (a terminal plugin); the server checks it with the plugin. */
-export type TerminalRef = { install: string; terminal: string; transaction_id: string; reference?: string | null; card?: string | null };
+/**
+ * A card payment on a terminal (a terminal plugin). The till names only the `operation` it started; the server
+ * fills in the rest from what the plugin answered the server itself.
+ */
+export type TerminalRef = {
+	operation: string;
+	install?: string;
+	terminal?: string;
+	transaction_id?: string;
+	reference?: string | null;
+	card?: string | null;
+};
 export type Terminal = { install: string; id: string; name: string; refunds: boolean; currencies: string[] };
 export type TerminalTx = {
+	/** The till's id for this payment or refund, the same on every retry. */
+	operation: string;
 	status: 'pending' | 'approved' | 'declined' | 'cancelled' | 'failed';
 	transaction_id: string;
 	amount?: string | null;
@@ -250,6 +262,15 @@ export function tenders(card: string, cash: string, foreign?: { currency: string
 	if (foreign && (cents(foreign.amount) ?? 0n) > 0n) out.push({ method: 'cash', amount: foreign.amount.trim(), currency: foreign.currency });
 	return out;
 }
+
+/** What is left to charge on a terminal: the card amount less what terminals already approved for the sale. */
+export function cardDue(card: string, approved: Tender[]): string {
+	const due = (cents(card) ?? 0n) - approved.reduce((sum, t) => sum + (cents(t.amount) ?? 0n), 0n);
+	return fmtCents(due > 0n ? due : 0n);
+}
+
+/** Two amounts are the same money (`10` and `10.00`). */
+export const sameAmount = (a: string, b: string) => cents(a) !== null && cents(a) === cents(b);
 
 /** A receipt number of a register's series. */
 export const receiptNumber = (series: string, seq: number) => `${series}${String(seq).padStart(4, '0')}`;

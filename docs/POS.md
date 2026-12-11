@@ -180,22 +180,35 @@ recorded manually. A card terminal, a business buyer, refunds and closing need t
 
 - **Numbers.** The register's series makes this possible: the till knows its next number (`next_receipt`
   in the session) and keeps numbering in order. A register session belongs to the device that opened it
-  (a random id the till keeps; `409 other_device` for any other), so two tills never use the same number.
+  (a random id the till keeps; a sale from any other device, or one that does not say which it is, gets
+  `409 other_device`), so two tills never use the same number. On the device, offline numbers come from one
+  counter per session taken in a single IndexedDB transaction, never behind the server's next number, so two
+  tabs never take the same one and a dropped sale's number is never taken again; a queued sale is never
+  replaced by another under the same number.
 - **The sale** is priced from the till's copy of the catalogue, computed as the engine will compute it,
   printed at once with its number and time, and queued. The till's copy of the session, catalogue and
   company and the queue are kept in IndexedDB, **encrypted** (below).
 - **Sending.** When the network is back (and every 30 seconds while something waits) the till sends the
   queue in number order to `POST /pos/sales` with `offline: { seq, sold_at }` and the unit prices it charged.
-  The server accepts a number only if it is exactly the register's next (`409 out_of_order`), so the series
-  stays gapless; a retried send of a sale already issued answers with its receipt. New sales wait until
-  the queue is through. The invoice is issued then, dated the day of the sale (Gulf time): stock, the
+  The server accepts a number only if it is exactly the register's next (`409 out_of_order`; `409
+  number_taken` for one already used or void), so the series stays gapless. Every sale carries the till's
+  own id for it (`client_id`, required offline), from which the server derives its document id: the same
+  sale sent again (a lost answer, two tabs syncing at once) answers with its receipt, while another sale
+  under a used number is refused (`409 number_taken`; `409 sale_conflict` for the same sale under another
+  number), so it is never taken for synced. New sales wait until the queue is through. The invoice is issued then, dated the day of the sale (Gulf time): stock, the
   ledger and the VAT return follow from it as from any sale.
 - **Conflicts.** The receipt the customer holds is a legal document, so an offline sale is recorded at the
   price the till charged even if the catalogue price changed or the item was archived meanwhile; each
   difference is kept on the sale (`conflicts`), shown in the sync log and counted in the Z report for the
   manager. Discount limits still apply. A sale the server refuses (the session was closed elsewhere, a VAT
   period was filed, …) stops the queue, since later numbers depend on it; it is shown in the sync log and an
-  accountant, admin or owner may drop it (it stays in the log). The register cannot close while sales wait.
+  accountant, admin or owner may drop it (it stays in the log). Dropping first voids its number on the
+  server (`POST /pos/sessions/:id/void`, the register's next number only, listed in the Z report), so the
+  sales numbered after it still go through. The register cannot close while sales wait.
+- **A sale interrupted after it took its number** (the server restarted, the connection broke) keeps its
+  number, its card approvals and its draft together; sent again under its `client_id` it is issued under that
+  number. A refund carries a `client_id` the same way. One never sent again is dropped at closing and its number is reused (the last one) or listed as
+  void. A sale that fails to issue gives its number and approvals back at once.
 - **Encryption at rest and the threat model.** Everything the till keeps for offline work is AES-256-GCM
   ciphertext, each record bound to its name, under a key made for the register session in WebCrypto as
   **non-extractable**: scripts can use it but never read it; it is deleted when the session closes, which
@@ -228,18 +241,27 @@ owner can grant; [PLUGINS.md](PLUGINS.md)), the first being [Adyen's cloud Termi
 With one installed, the payment window offers its terminals, and **Card recorded by hand** stays available
 (a terminal not connected to the app, or none at all).
 
-- **Sale.** The till sends the card amount to the chosen terminal (`POST /pos/terminal/sale`, our own unique
-  reference, so a retry never charges twice), polls it every 5 seconds (`POST /pos/terminal/status`) and can
-  cancel it (`POST /pos/terminal/cancel`). Only an approved payment is recorded: the sale goes to
-  `POST /pos/sales` with the card tender's `terminal: { install, terminal, transaction_id }`, and the server
-  asks the plugin itself that it is approved, for that amount and currency (`409 terminal_not_approved`); one
-  approval pays one sale only (`409 terminal_used`). The payment keeps the provider's reference and the
-  masked card, which the receipt prints. If recording the sale fails after the approval, the till keeps the
-  approval and does not charge the card again on the next try.
+- **Operations.** Every charge or refund is an **operation** the till names with its own id (`operation`,
+  the same on every retry). The server stores it in the register session before anything reaches the
+  provider, uses the id as the provider reference, and keeps the plugin's answers to the server's own
+  calls. A retry of an operation the plugin never answered is sent again under the same reference (the
+  provider finds it, so it never charges or refunds twice); one it answered is polled; a final answer never
+  changes. The same id for something else is `409 operation_mismatch`.
+- **Sale.** The till sends the card amount to the chosen terminal (`POST /pos/terminal/sale`), polls it
+  every 5 seconds (`POST /pos/terminal/status`) and can cancel it (`POST /pos/terminal/cancel`). Only an
+  approved payment is recorded: the card tender names its operation (`terminal: { operation }`), and the
+  server takes the approval from its own record, never from the till: approved, in the sale's currency, for
+  exactly the tender's amount (`409 terminal_not_approved`), by this register session, once, also within a
+  split tender (`409 terminal_used`). An approval is used under the same lock as the receipt number, and given
+  back if the sale fails to issue. A partial approval (less than asked) stays the sale's card payment: the
+  till charges only the balance, or the rest is taken another way. The payment keeps the provider's
+  reference and the masked card, which the receipt prints.
 - **Refund.** When the plugin refunds, a card refund of a sale paid on a terminal goes back to that card
-  (`POST /pos/terminal/refund` with the sale and amount, polled the same way); the credit note is then issued
-  with the approved transaction (`terminal` in `RefundIn`). Otherwise the cashier refunds on the terminal by
-  hand and the refund is recorded as a card refund.
+  (`POST /pos/terminal/refund` with the operation, the sale and amount, at most what the card paid less the
+  card refunds recorded, polled the same way); the credit note is then issued naming the operation
+  (`terminal` in `RefundIn`). Until it is recorded, asking again for a refund of that sale and amount answers
+  that refund (it is paid back once); another amount is `409 terminal_refund_open`. Otherwise the cashier
+  refunds on the terminal by hand and the refund is recorded as a card refund.
 - A terminal needs the network: offline, only a card recorded by hand is taken.
 
 ## Printing receipts
@@ -343,26 +365,29 @@ needs the `full` scope (it issues documents or moves the cash drawer), as does `
 | GET | `/pos/sales/:id` | any (a cashier: its sessions' receipts, any sale when it may refund) | – | `Receipt` (`:id` is the invoice or credit note id) |
 | GET | `/pos/sales?number=` | as above | – | `Receipt` of the POS document with that number (any case) |
 | GET | `/pos/terminals` | cashier, accountant+ | – | `{ install, id, name, refunds, currencies }[]` from terminal plugins |
-| POST | `/pos/terminal/sale` | cashier, accountant+ (open session) | `{ install, terminal, amount, currency? }` | `TerminalTx` (`status: pending \| approved \| declined \| cancelled \| failed`, `transaction_id`, `amount?`, `reference?`, `card?`, `message?`) |
-| POST | `/pos/terminal/status`, `/pos/terminal/cancel` | cashier, accountant+ | `{ install, terminal, transaction_id }` | `TerminalTx` (keep the latest `transaction_id`) |
-| POST | `/pos/terminal/refund` | who may refund (open session) | `{ sale_id, amount }` | `TerminalTx` of the refund to the sale's card |
+| POST | `/pos/terminal/sale` | cashier, accountant+ (open session) | `{ operation, install, terminal, amount, currency? }` | `TerminalTx` (`operation`, `status: pending \| approved \| declined \| cancelled \| failed`, `transaction_id`, `amount?` (approved; a partial approval is less), `reference?`, `card?`, `message?`); `409 operation_mismatch` |
+| POST | `/pos/terminal/status`, `/pos/terminal/cancel` | cashier, accountant+ (its open session) | `{ operation }` | `TerminalTx`; `404` for an operation of another session |
+| POST | `/pos/terminal/refund` | who may refund (open session) | `{ operation, sale_id, amount }` | `TerminalTx` of the refund to the sale's card; `422 amount: out_of_range` (above what is left), `409 terminal_refund_open` |
+| POST | `/pos/sessions/:id/void` | accountant+ | `{ seq, reason }` | `{ number, next_receipt }`: the register's next number given up (a dropped offline sale); `409 number_taken \| out_of_order` |
 | POST | `/pos/sales/:id/refund` | cashier if allowed, accountant+ | `RefundIn` | `201 Receipt` of the credit note; `409 not_refundable` for anything but an issued POS sale |
 
 ```ts
 type Tender = { method: 'cash' | 'card'; amount: string; currency?: string;   // currency: foreign cash on an AED sale
-  terminal?: { install: string; terminal: string; transaction_id: string } };   // a card approved on a terminal
+  terminal?: { operation: string } };   // a card approved on a terminal; receipts add install, terminal, transaction_id, reference, card
 type SaleIn = {
   customer_id?: string;   // default: the walk-in customer
   lines: { item_id: string; quantity: string; discount_percent?: string;
            unit_price?: string }[];  // 1–200 catalogue items, not archived; unit_price only offline (what the till charged)
   payments: Tender[];     // what the customer hands over
   currency?: string;      // AED (default) or a configured currency
-  device?: string;        // the till's id; a session takes sales from the device that opened it only
+  device?: string;        // the till's id; a session opened with one takes sales from that device only
+  client_id?: string;     // the till's id for this sale (UUID), the same on every retry; required offline
   offline?: { seq: number; sold_at: string };  // a sale made without the network: its number in the series, its time
   notes?: string;
 };
 type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 'card'; reason?: string;
-  terminal?: { install: string; terminal: string; transaction_id: string } };  // a card refund approved on a terminal
+  terminal?: { operation: string };   // a card refund approved on a terminal (`/pos/terminal/refund`)
+  client_id?: string };               // the till's id for this refund, the same on every retry
 type Receipt = {
   document: Invoice & { seller: CompanyProfile };   // the issued document, seller as issued
   session_id: string; refund_of: string | null;
@@ -399,8 +424,12 @@ Sale errors besides the invoice's own (`422 lines.N.*`, `customer.*`):
 - `payments: insufficient`: less than the total; `payments: out_of_range`: card above the total;
 - `payments.N.method: invalid`; `payments.N.currency: invalid` (not configured, not cash, or not an AED sale);
 - `currency: invalid`; `409 rate_outdated` (the rate is older than yesterday);
-- `409 other_device` (the session belongs to another till), `409 out_of_order` (an offline sale that is not
-  the register's next), `422 offline.sold_at: out_of_range`, `422 customer_id: invalid` (offline: walk-in only).
+- `409 other_device` (the session belongs to another till, or the request names no device), `409 out_of_order`
+  (an offline sale after the register's next), `409 number_taken` (its number is already used or void),
+  `409 sale_conflict` (the same `client_id` under another number), `422 client_id: required` (offline),
+  `422 offline.sold_at: out_of_range`, `422 customer_id: invalid` (offline: walk-in only);
+- `409 terminal_not_approved` (no approval of this session under that operation, or not for this amount and
+  currency), `409 terminal_used`.
 
 ## Limits
 
