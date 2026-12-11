@@ -654,6 +654,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 if let Some(o) = out.as_object_mut() {
                     o.remove("customer"); // snapshot details are noise for the model; the name is enough
                     o.insert("customer_name".into(), json!(inv.doc.customer.as_ref().map(|c| c.data.name.clone())));
+                    // The address send_invoice_email uses, so a model does not conclude there is none.
+                    let email = inv.doc.customer.as_ref().and_then(|c| c.data.email.clone()).filter(|e| !e.is_empty());
+                    o.insert("customer_email".into(), json!(email));
                 }
                 Ok((out, None))
             }

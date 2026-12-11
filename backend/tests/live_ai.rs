@@ -797,11 +797,18 @@ async fn live_receipts() {
         let data = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
         let (status, v) = ceo.call("POST", &format!("{base}/expenses/extract"), Some(json!({ "file": data }))).await;
         let f = &v["suggestion"];
-        let ok = status.is_success()
-            && f["net_amount"].as_str().is_some_and(|n| n.starts_with("1000"))
-            && f["vat_amount"].as_str().is_some_and(|n| n.starts_with("50"))
-            && f["date"] == "2026-10-05"
-            && f["supplier_trn"].as_str().is_some_and(|t| t.replace(' ', "") == "100111222333003");
+        // These providers read images only: a PDF is refused with a clear code instead of guessed at.
+        let images_only =
+            ["xai", "qwen", "deepseek"].contains(&std::env::var("LIVE_PROVIDER").unwrap_or_default().as_str());
+        let ok = if images_only && mime == "application/pdf" {
+            status.as_u16() == 422 && v["fields"]["file"] == "unsupported_for_provider"
+        } else {
+            status.is_success()
+                && f["net_amount"].as_str().is_some_and(|n| n.starts_with("1000"))
+                && f["vat_amount"].as_str().is_some_and(|n| n.starts_with("50"))
+                && f["date"] == "2026-10-05"
+                && f["supplier_trn"].as_str().is_some_and(|t| t.replace(' ', "") == "100111222333003")
+        };
         println!(
             "\n[{}] {mime} → {status}\n  {}",
             if ok { "PASS" } else { "FAIL" },
