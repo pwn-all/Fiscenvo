@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { computeTotals, lineNet, fmtCents, percentOf, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl } from './validators.ts';
-import { autoMap, emirateCode, mapCustomer, mapExpense, normDate, normDecimal, parseCsv } from './importers.ts';
+import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, normDate, normDecimal, parseCsv, readXlsx } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, licenceNotice } from './notices.ts';
 import { formatDuration, parseDuration } from './projects.ts';
@@ -328,4 +328,76 @@ test('time durations: decimal hours, h:mm and minutes', () => {
 	assert.equal(parseDuration('abc'), null);
 	assert.equal(formatDuration(90), '1:30');
 	assert.equal(formatDuration(5), '0:05');
+});
+
+test('payroll register: auto-mapping and row mapping', () => {
+	const csv = parseCsv(
+		'Employee Name,Labour Card No,IBAN,Basic Salary,Housing Allowance,Overtime,Deductions,Net Pay,Date of Joining\n' +
+			'Omar Khan,0012345678,ae07 0331 2345 6789 0123 456,"8,000.00",2000,450,-200,10250,15/01/2025\n'
+	);
+	const map = autoMap(csv.headers, 'payroll');
+	assert.equal(map.person_id, 1);
+	assert.equal(map.basic, 3);
+	const row = mapPayroll(csv.rows[0]!.cells, map, 'DMY');
+	assert.equal(row.person_id, '0012345678');
+	assert.equal(row.iban, 'AE070331234567890123456');
+	assert.equal(row.basic, '8000.00');
+	assert.equal(row.deductions, '200.00', 'deductions are positive whatever the sign');
+	assert.equal(row.joining_date, '2025-01-15');
+	assert.equal(mapPayroll(['45672'], { joining_date: 0 }, 'DMY').joining_date, '2025-01-15', 'Excel day number');
+});
+
+/** A zip with stored (uncompressed) entries, enough to exercise the XLSX reader. */
+function storedZip(files: Record<string, string>): ArrayBuffer {
+	const enc = new TextEncoder();
+	const le = (n: number, bytes: number) => Array.from({ length: bytes }, (_, i) => (n >>> (8 * i)) & 0xff);
+	const zeros = (n: number) => new Array<number>(n).fill(0);
+	const parts: number[] = [];
+	const central: number[] = [];
+	let count = 0;
+	for (const [name, text] of Object.entries(files)) {
+		const [nb, data] = [Array.from(enc.encode(name)), Array.from(enc.encode(text))];
+		const sizes = [...le(0, 4), ...le(data.length, 4), ...le(data.length, 4), ...le(nb.length, 2)];
+		central.push(...le(0x02014b50, 4), ...le(20, 2), ...le(20, 2), ...zeros(8), ...sizes, ...zeros(12), ...le(parts.length, 4), ...nb);
+		parts.push(...le(0x04034b50, 4), ...le(20, 2), ...zeros(8), ...sizes, 0, 0, ...nb, ...data);
+		count++;
+	}
+	const eocd = [...le(0x06054b50, 4), ...zeros(4), ...le(count, 2), ...le(count, 2), ...le(central.length, 4), ...le(parts.length, 4), 0, 0];
+	return new Uint8Array([...parts, ...central, ...eocd]).buffer;
+}
+
+test('XLSX: first worksheet with shared, inline and number cells', async () => {
+	const zip = storedZip({
+		'xl/sharedStrings.xml': '<sst><si><t>Name</t></si><si><r><t>Basic </t></r><r><t>Salary</t></r></si><si><t>Ali &amp; Co</t></si></sst>',
+		'xl/worksheets/sheet1.xml':
+			'<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>' +
+			'<row r="2"><c r="A2" t="s"><v>2</v></c><c r="C2"><v>8000</v></c></row>' +
+			'<row r="3"><c r="A3" t="inlineStr"><is><t>Sara</t></is></c><c r="B3"><v>4000.5</v></c></row></sheetData></worksheet>'
+	});
+	const sheet = await readXlsx(zip);
+	assert.deepEqual(sheet.headers, ['Name', 'Basic Salary']);
+	assert.deepEqual(
+		sheet.rows.map((r) => r.cells),
+		[
+			['Ali & Co', '', '8000'],
+			['Sara', '4000.5']
+		]
+	);
+	assert.equal(sheet.rows[1]!.line, 3);
+	await assert.rejects(readXlsx(new TextEncoder().encode('not a zip').buffer as ArrayBuffer));
+});
+
+import { neighbour, totals, type Deal, type Stage } from './crm.ts';
+
+test('crm board: keyboard moves stop at the ends, totals stay per currency', () => {
+	const stages: Stage[] = ['lead', 'won', 'lost'].map((id) => ({ id, name: id, probability: 0, kind: 'open' }));
+	assert.equal(neighbour(stages, 'lead', 1)?.id, 'won');
+	assert.equal(neighbour(stages, 'lead', -1), null);
+	assert.equal(neighbour(stages, 'lost', 1), null);
+	assert.equal(neighbour(stages, 'gone', 1), null);
+	const deal = (value: string, currency: string) => ({ value, currency, weighted_value: '0' }) as Deal;
+	assert.deepEqual(totals([deal('0.10', 'AED'), deal('0.20', 'AED'), deal('5', 'USD')], 'value'), [
+		{ currency: 'AED', amount: '0.30' },
+		{ currency: 'USD', amount: '5.00' }
+	]);
 });

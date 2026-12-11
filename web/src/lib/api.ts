@@ -108,6 +108,11 @@ export async function getBlob(path: string): Promise<Blob> {
 	return (await request('GET', path)).blob();
 }
 
+/** Signed POST returning a Blob (generated PDF/ZIP bundles). */
+export async function postBlob(path: string, body: unknown): Promise<Blob> {
+	return (await request('POST', path, body)).blob();
+}
+
 const logoCache = new Map<string, string>();
 
 /** Company logo as an object URL (img src cannot carry signature headers). */

@@ -9,6 +9,7 @@
 	import type { ImportResult } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import MigrateWizard from './MigrateWizard.svelte';
 
 	let { cid }: { cid: string } = $props();
 	const MAX_ROWS = 5000;
@@ -193,6 +194,8 @@
 		</div>
 		<p class="small muted">{t('io.export_note')}</p>
 	</section>
+
+	{#if isAdmin()}<MigrateWizard {cid} />{/if}
 
 	{#if isAdmin()}
 		<section class="card stack">

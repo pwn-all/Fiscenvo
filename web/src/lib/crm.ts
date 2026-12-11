@@ -1,0 +1,143 @@
+// CRM, contracts and bank-justification shapes (see docs/CRM.md).
+import { sumAmounts } from './calc.ts';
+
+export type StageKind = 'open' | 'won' | 'lost';
+export type Stage = { id: string; name: string; probability: number; kind: StageKind };
+export type CrmSettings = { stages: Stage[]; private_notes: boolean };
+
+export type Deal = {
+	id: string;
+	title: string;
+	customer_id: string | null;
+	customer_name: string | null;
+	value: string;
+	currency: string;
+	expected_close: string | null;
+	owner_id: string | null;
+	owner_name: string | null;
+	stage: string;
+	stage_name: string;
+	stage_kind: StageKind;
+	probability: number;
+	probability_override: number | null;
+	weighted_value: string;
+	notes: string | null;
+	quote_ids: string[];
+	invoice_ids: string[];
+	closed_at: string | null;
+	history: { stage: string; at: string; by: string }[];
+	created_at: string;
+};
+
+export type Task = {
+	id: string;
+	title: string;
+	notes: string | null;
+	customer_id: string | null;
+	deal_id: string | null;
+	assignee_id: string | null;
+	assignee_name: string | null;
+	due_date: string | null;
+	done: boolean;
+	overdue: boolean;
+	created_at: string;
+};
+
+export type TimelineEvent = {
+	type: string;
+	at: string;
+	id: string;
+	title?: string;
+	text?: string;
+	author?: string;
+	author_id?: string;
+	stage?: string;
+	amount?: string | null;
+	currency?: string | null;
+	link?: string;
+	payment_id?: string;
+};
+
+export type ContractTerms = {
+	title: string | null;
+	parties: string | null;
+	subject: string | null;
+	value: string | null;
+	currency: string | null;
+	start_date: string | null;
+	end_date: string | null;
+	renewal: string | null;
+	notice_days: number | null;
+};
+
+export type Contract = ContractTerms & {
+	id: string;
+	title: string;
+	filename: string;
+	party: 'customer' | 'supplier';
+	customer_id: string | null;
+	customer_name: string | null;
+	supplier_name: string | null;
+	status: 'active' | 'expired' | 'terminated';
+	state: 'active' | 'expired' | 'terminated';
+	invoice_ids: string[];
+	expense_ids: string[];
+	suggestion: (ContractTerms & { confidence: string | null; notes: string | null }) | null;
+	mime: string;
+	size: number;
+	uploaded_by: string;
+	created_at: string;
+};
+
+export type Member = { user_id: string; name: string };
+
+export type Facts = {
+	payment: {
+		date: string | null;
+		amount: string;
+		currency: string;
+		reference: string | null;
+		payer: string | null;
+		description: string | null;
+		direction: 'in' | 'out';
+	};
+	company: { legal_name: string | null; trn: string | null };
+	customer: {
+		id: string;
+		name: string;
+		legal_name: string | null;
+		trn: string | null;
+		licence: string | null;
+		licence_authority: string | null;
+		address: string;
+	} | null;
+	invoices: { id: string; number: string | null; kind: string; issue_date: string; total: string; currency: string; status: string }[];
+	contracts: { id: string; title: string; subject: string | null; start_date: string | null; end_date: string | null; filename: string }[];
+	candidates: { id: string; title: string; start_date: string | null; end_date: string | null }[];
+	missing: ('invoice' | 'contract')[];
+	letter_en: string;
+	letter_ar: string;
+};
+
+/** Reads a picked file as a data URL for the JSON upload endpoints. */
+export function dataUrl(file: File): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const r = new FileReader();
+		r.onload = () => resolve(String(r.result));
+		r.onerror = () => reject(r.error);
+		r.readAsDataURL(file);
+	});
+}
+
+/** The stage one step before/after, for keyboard moves on the board. */
+export function neighbour(stages: Stage[], current: string, step: number): Stage | null {
+	const i = stages.findIndex((s) => s.id === current);
+	return i < 0 ? null : (stages[i + step] ?? null);
+}
+
+/** Exact sums of deal amounts, one per currency (deals are not converted). */
+export function totals(deals: Deal[], key: 'value' | 'weighted_value'): { currency: string; amount: string }[] {
+	const by = new Map<string, string[]>();
+	for (const d of deals) by.set(d.currency, [...(by.get(d.currency) ?? []), d[key]]);
+	return [...by].map(([currency, v]) => ({ currency, amount: sumAmounts(v) }));
+}

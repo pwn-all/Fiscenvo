@@ -1,0 +1,307 @@
+//! Bank feeds through a fake bank bridge (protocol v1, docs/BANK-CONNECTORS.md): connecting with
+//! credentials and through a consent redirect, account mapping, sync through the import pipeline
+//! with dedupe, refreshed connections, expired consent, roles, residency and disconnecting.
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use axum::http::{HeaderMap, StatusCode};
+use axum::{Json, routing::get, routing::post};
+use common::{Browser, test_config};
+use fiscenvo::bankfeeds::Bridge;
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+
+const TOKEN: &str = "bridge-secret";
+const SECRET: &str = "very-secret-credential";
+
+#[derive(Default)]
+struct Fake {
+    calls: Vec<(String, Value)>,
+    expired: bool,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+fn authorised(h: &HeaderMap) -> bool {
+    h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {TOKEN}"))
+}
+
+/// A bridge with two providers: "demo" (credentials) and "demo-redirect" (consent page).
+async fn fake_bridge() -> (String, Shared) {
+    let fake: Shared = Arc::default();
+    let rec = |f: &Shared, path: &str, body: &Value| f.lock().unwrap().calls.push((path.into(), body.clone()));
+    let deny = || (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_request", "message": "token" })));
+    let f1 = fake.clone();
+    let f2 = fake.clone();
+    let f3 = fake.clone();
+    let f4 = fake.clone();
+    let f5 = fake.clone();
+    let f6 = fake.clone();
+    let router = axum::Router::new()
+        .route(
+            "/v1/providers",
+            get(move |h: HeaderMap| async move {
+                if !authorised(&h) {
+                    return deny();
+                }
+                (StatusCode::OK, Json(json!({ "providers": [
+                    { "id": "demo", "name": "Demo Bank", "country": "AE", "auth": "credentials",
+                      "fields": [{ "name": "client_id", "label": "Client id", "secret": false, "required": true },
+                                 { "name": "client_secret", "label": "Client secret", "secret": true, "required": true }],
+                      "features": ["statements", "balances"] },
+                    { "id": "demo-redirect", "name": "Demo Consent Bank", "country": "AE", "auth": "redirect",
+                      "fields": [], "features": ["statements"] }] })))
+            }),
+        )
+        .route(
+            "/v1/connections",
+            post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+                rec(&f1, "connect", &b);
+                if !authorised(&h) {
+                    return deny();
+                }
+                if b["provider"] == "demo-redirect" {
+                    let url = format!("https://consent.example/authorize?state={}", b["state"].as_str().unwrap());
+                    return (StatusCode::OK, Json(json!({ "status": "redirect", "redirect_url": url, "pending": "pend-1" })));
+                }
+                if b["credentials"]["client_secret"] == "wrong" {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_credentials", "message": "no" })));
+                }
+                (StatusCode::OK, Json(json!({ "status": "connected", "connection": "conn-1" })))
+            }),
+        )
+        .route(
+            "/v1/connections/complete",
+            post(move |Json(b): Json<Value>| async move {
+                rec(&f2, "complete", &b);
+                if b["pending"] == "pend-1" && b["callback"]["code"] == "ok" {
+                    (StatusCode::OK, Json(json!({ "status": "connected", "connection": "conn-r1" })))
+                } else {
+                    (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_request", "message": "callback" })))
+                }
+            }),
+        )
+        .route(
+            "/v1/accounts",
+            post(move |Json(b): Json<Value>| async move {
+                rec(&f3, "accounts", &b);
+                Json(json!({ "connection": "conn-2", "accounts": [
+                    { "id": "ext-aed", "name": "Current", "iban": "AE070331234567890123456", "currency": "AED" },
+                    { "id": "ext-usd", "name": "Dollar", "currency": "USD" }] }))
+            }),
+        )
+        .route(
+            "/v1/statements",
+            post(move |Json(b): Json<Value>| async move {
+                rec(&f4, "statements", &b);
+                if f4.lock().unwrap().expired {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "consent_expired", "message": "again" })));
+                }
+                let line = |id: &str, date: &str, amount: &str| {
+                    json!({ "id": id, "booking_date": date, "amount": amount, "currency": "AED", "description": format!("Line {id}") })
+                };
+                let page = if b["cursor"].is_null() {
+                    json!({ "lines": [line("t1", "2026-12-01", "500.00"), line("t2", "2026-12-02", "-120.50")], "next_cursor": "p2" })
+                } else {
+                    json!({ "connection": "conn-3", "lines": [
+                        line("t3", "2026-12-03", "250.00"),
+                        { "id": "t4", "booking_date": "2026-12-03", "amount": "10.00", "currency": "USD", "description": "Other currency" },
+                        { "id": "t5", "booking_date": "03/12/2026", "amount": "1", "currency": "AED" }] })
+                };
+                (StatusCode::OK, Json(page))
+            }),
+        )
+        .route(
+            "/v1/balances",
+            post(move |Json(b): Json<Value>| async move {
+                rec(&f5, "balances", &b);
+                Json(json!({ "current": "1600.00", "available": "1600.00", "currency": "AED", "as_of": "2026-12-03T10:00:00Z" }))
+            }),
+        )
+        .route(
+            "/v1/connections/revoke",
+            post(move |Json(b): Json<Value>| async move {
+                rec(&f6, "revoke", &b);
+                Json(json!({ "ok": true }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, fake)
+}
+
+async fn member(app: &axum::Router, owner: &mut Browser, base: &str, role: &str, run: &str) -> Browser {
+    let email = format!("{role}-{run}@falcon.ae");
+    let token =
+        owner.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let mut b = Browser::new(app);
+    b.register(role, &email, "correct horse battery staple").await;
+    b.ok("POST", "/api/invitations/accept", Some(json!({ "token": token }))).await;
+    b
+}
+
+#[tokio::test]
+async fn bank_feeds_through_the_bridge() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = fake_bridge().await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let ceo_email = format!("feeds-{run}@falcon.ae");
+    ceo.register("Aisha", &ceo_email, "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let feeds = format!("{base}/bank-feeds");
+    let main = ceo
+        .ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main", "opening_balance": "1000" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut viewer = member(&app, &mut ceo, &base, "viewer", &run).await;
+    let mut acct = member(&app, &mut ceo, &base, "accountant", &run).await;
+
+    let list = ceo.ok("GET", &feeds, None).await;
+    assert_eq!((list["configured"].as_bool(), list["connections"].as_array().map(Vec::len)), (Some(true), Some(0)));
+    let providers = ceo.ok("GET", &format!("{feeds}/providers"), None).await;
+    assert_eq!(providers["providers"][0]["name"], "Demo Bank");
+
+    // --- Roles: viewers read, accountants sync, only owners and admins connect -------------------------
+    let connect = json!({ "provider": "demo", "credentials": { "client_id": "C-1", "client_secret": SECRET } });
+    assert_eq!(viewer.call("GET", &feeds, None).await.0, StatusCode::OK);
+    assert_eq!(viewer.call("POST", &feeds, Some(connect.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(acct.call("POST", &feeds, Some(connect.clone())).await.0, StatusCode::FORBIDDEN);
+
+    // --- Credentials: checked against the provider's fields, refused by the bank ---------------------
+    let (status, err) =
+        ceo.call("POST", &feeds, Some(json!({ "provider": "demo", "credentials": { "client_id": "C-1" } }))).await;
+    assert_eq!(
+        (status, err["fields"]["credentials.client_secret"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let bad = json!({ "provider": "demo", "credentials": { "client_id": "C-1", "client_secret": "wrong" } });
+    let (status, err) = ceo.call("POST", &feeds, Some(bad)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bank_invalid_credentials")));
+
+    // --- Connected: no secret comes back or stays readable ---------------------------------------------
+    let c = ceo.ok("POST", &feeds, Some(connect)).await;
+    assert_eq!(c["status"], "connected");
+    assert!(!c.to_string().contains(SECRET) && !c.to_string().contains("conn-1"), "{c}");
+    let id = c["id"].as_str().unwrap().to_string();
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT data FROM bank_feeds WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(&id).unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let raw = String::from_utf8_lossy(&raw);
+    assert!(!raw.contains(SECRET) && !raw.contains("conn-1"), "sealed");
+
+    // --- Accounts and mapping ------------------------------------------------------------------------------
+    let a = ceo.ok("POST", &format!("{feeds}/{id}/accounts"), None).await;
+    assert_eq!(a["accounts"].as_array().unwrap().len(), 2);
+    let (status, err) =
+        ceo.call("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-usd": main } }))).await;
+    assert_eq!(
+        (status, err["fields"]["mapping.ext-usd"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("other_currency"))
+    );
+    assert_eq!(
+        acct.call("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": {} }))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let m = ceo.ok("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+    assert_eq!(m["accounts"][0]["mapped_name"], "Main");
+
+    // --- Sync: through the import pipeline, other currencies and malformed lines skipped ----------------
+    let s = acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    let r = &s["accounts"][0];
+    assert_eq!(
+        (r["imported"].as_u64(), r["skipped"].as_u64(), r["invalid"].as_u64()),
+        (Some(3), Some(1), Some(1)),
+        "{s}"
+    );
+    // Opening 1,000 + 500 − 120.50 + 250 = 1,629.50 in the books; the bank says 1,600.
+    assert_eq!((r["balance"]["book"].as_str(), r["balance"]["difference"].as_str()), (Some("1629.50"), Some("-29.50")));
+    let txs = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await;
+    assert_eq!(txs["total"], 3);
+    {
+        let f = fake.lock().unwrap();
+        let sent: Vec<&str> =
+            f.calls.iter().filter(|c| c.0 == "statements").filter_map(|c| c.1["connection"].as_str()).collect();
+        assert_eq!(sent, ["conn-2", "conn-2"], "the refreshed connection from /accounts is used");
+        assert!(
+            f.calls.iter().filter(|c| c.0 != "connect").all(|c| c.1.get("credentials").is_none()),
+            "credentials sent once"
+        );
+    }
+    // Again: nothing new, the bridge line ids dedupe; the connection from the last page is used now.
+    let again = acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    assert_eq!(
+        (again["accounts"][0]["imported"].as_u64(), again["accounts"][0]["duplicates"].as_u64()),
+        (Some(0), Some(3))
+    );
+    assert_eq!(fake.lock().unwrap().calls.iter().rfind(|c| c.0 == "statements").unwrap().1["connection"], "conn-3");
+    assert_eq!(ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await["total"], 3);
+
+    // --- Expired consent: the connection needs reconnecting ------------------------------------------
+    fake.lock().unwrap().expired = true;
+    let (status, err) = acct.call("POST", &format!("{feeds}/{id}/sync"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bank_consent_expired")));
+    let list = viewer.ok("GET", &feeds, None).await;
+    assert_eq!(
+        (list["connections"][0]["status"].as_str(), list["connections"][0]["last_error"].as_str()),
+        (Some("needs_reconnect"), Some("consent_expired"))
+    );
+    assert_eq!(acct.call("POST", &format!("{feeds}/{id}/sync"), None).await.0, StatusCode::CONFLICT, "not connected");
+
+    // --- Consent redirect: the state must be ours ----------------------------------------------------------
+    let r = ceo.ok("POST", &feeds, Some(json!({ "provider": "demo-redirect" }))).await;
+    assert_eq!(r["status"], "redirect");
+    let pending = r["id"].as_str().unwrap().to_string();
+    let state = r["redirect_url"].as_str().unwrap().split("state=").nth(1).unwrap().to_string();
+    let sent = fake.lock().unwrap().calls.iter().rfind(|c| c.0 == "connect").unwrap().1.clone();
+    assert!(sent["redirect_uri"].as_str().unwrap().ends_with("/bank-feeds/callback"));
+    let complete = format!("{feeds}/{pending}/complete");
+    let (status, err) =
+        ceo.call("POST", &complete, Some(json!({ "state": "forged", "callback": { "code": "ok" } }))).await;
+    assert_eq!((status, err["fields"]["state"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let done =
+        ceo.ok("POST", &complete, Some(json!({ "state": state, "callback": { "code": "ok", "state": state } }))).await;
+    assert_eq!(done["status"], "connected");
+
+    // --- Disconnect: revoked at the bridge, gone here --------------------------------------------------
+    assert_eq!(ceo.call("DELETE", &format!("{feeds}/{pending}"), None).await.0, StatusCode::NO_CONTENT);
+    let revoked = fake.lock().unwrap().calls.iter().rfind(|c| c.0 == "revoke").unwrap().1.clone();
+    assert_eq!(revoked["connection"], "conn-r1");
+    assert_eq!(ceo.ok("GET", &feeds, None).await["connections"].as_array().unwrap().len(), 1);
+
+    // --- Residency: a bridge outside the allowed hosts is refused ------------------------------------------
+    let mut cfg = test_config(url);
+    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    (cfg.residency_ae, cfg.residency_hosts) = (true, vec!["bank-bridge.example.ae".into()]);
+    let app2 = fiscenvo::app(AppState::new(db.clone(), cfg));
+    let mut again = Browser::new(&app2);
+    assert_eq!(again.login_mfa(&ceo_email, "correct horse battery staple").await.0, StatusCode::OK);
+    let (status, err) = again.call("GET", &format!("{feeds}/providers"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("residency_blocked")));
+}

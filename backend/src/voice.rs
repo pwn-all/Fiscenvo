@@ -111,15 +111,31 @@ async fn transcribe(
     ctx: CompanyCtx,
     Input(req): Input<TranscribeIn>,
 ) -> AppResult<Json<Value>> {
-    let s = ai::load(&st, &ctx).await?;
+    let (audio, _, _) = parse_audio(&req.audio)?;
+    let (text, provider, model) = transcribe_audio(&st, &ctx, &audio, &req.language).await?;
+    Ok(Json(json!({ "text": text, "provider": provider, "model": model })))
+}
+
+/// Speech to text with the company's provider: the voice endpoint and messenger voice notes. Returns
+/// the text, the provider and the model.
+pub(crate) async fn transcribe_audio(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    audio: &[u8],
+    lang: &Option<String>,
+) -> AppResult<(String, String, String)> {
+    let s = ai::load(st, ctx).await?;
     let (provider, key) = s.speech_provider().ok_or_else(not_configured)?;
     st.guard.hit(&format!("voice:{}", ctx.auth.user_id), 120, 3600).await?;
-    let (audio, mime, ext) = parse_audio(&req.audio)?;
+    if audio.len() > MAX_AUDIO {
+        return Err(AppError::field("audio", "too_large"));
+    }
+    let (mime, ext) = sniff_audio(audio).ok_or_else(|| AppError::field("audio", "unsupported"))?;
     let model = s.voice().model.unwrap_or_else(|| ai::default_stt_model(&provider).into());
     let text = if provider == "google" {
-        google_transcribe(&st, &key, &model, &audio, mime, language(&req.language)).await?
+        google_transcribe(st, &key, &model, audio, mime, language(lang)).await?
     } else {
-        cloud_transcribe(&st, &provider, &key, &model, &audio, mime, ext, &req.language).await?
+        cloud_transcribe(st, &provider, &key, &model, audio, mime, ext, lang).await?
     };
     ctx.audit(
         &st.db,
@@ -127,7 +143,7 @@ async fn transcribe(
         json!({ "kind": "transcribe", "provider": provider, "model": model, "bytes": audio.len() }),
     )
     .await;
-    Ok(Json(json!({ "text": text, "provider": provider, "model": model })))
+    Ok((text, provider, model))
 }
 
 /// Gemini transcribes inline audio when asked to. Safari's MP4/AAC is listed by Google as `audio/m4a`.

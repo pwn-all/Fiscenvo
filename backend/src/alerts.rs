@@ -100,6 +100,14 @@ pub const ALERTS: &[Alert] = &[
         "تم إلغاء وصول عضو وتدوير مفتاح الشركة.",
     ),
     alert("company.key_rotated", To::Admins, "The company encryption key was rotated.", "تم تدوير مفتاح تشفير الشركة."),
+    alert("bankfeed.connected", To::Admins, "A bank feed was connected to the company.", "تم ربط حساب بنكي بالشركة."),
+    alert("bankfeed.disconnected", To::Admins, "A bank feed was disconnected.", "تم فصل ربط الحساب البنكي."),
+    alert(
+        "webhook.paused",
+        To::Admins,
+        "A webhook endpoint kept failing and was paused. Check it in Settings → Integrations.",
+        "توقفت نقطة ويب هوك مؤقتًا بعد فشل متكرر. تحقّق منها في الإعدادات ← التكاملات.",
+    ),
     alert(
         "smtp.settings_updated",
         To::Admins,
@@ -113,6 +121,24 @@ pub const ALERTS: &[Alert] = &[
         "تمت إزالة خادم البريد للشركة.",
     ),
     alert("ai.enabled", To::Admins, "AI was switched on for the company.", "تم تفعيل الذكاء الاصطناعي للشركة."),
+    alert(
+        "messenger.enabled",
+        To::Admins,
+        "The messenger assistant (Telegram, WhatsApp) was switched on for the company.",
+        "تم تفعيل مساعد المراسلة (تيليجرام، واتساب) للشركة.",
+    ),
+    alert(
+        "messenger.disabled",
+        To::Admins,
+        "The messenger assistant was switched off; every linked chat was disconnected and the key rotated.",
+        "تم إيقاف مساعد المراسلة، وفُصلت جميع المحادثات المرتبطة وتم تدوير المفتاح.",
+    ),
+    alert(
+        "messenger.linked",
+        To::User,
+        "A Telegram or WhatsApp chat was linked to your account.",
+        "تم ربط محادثة تيليجرام أو واتساب بحسابك.",
+    ),
     alert(
         "ai.disabled",
         To::Admins,

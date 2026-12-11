@@ -229,6 +229,33 @@ async fn load_tx(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Tx> {
     decode_tx(ctx, &r)
 }
 
+/// What a bank line says, for answering a bank's question about it (contracts.rs, justification).
+pub struct LineFacts {
+    pub date: Date,
+    /// Signed, in `currency`: money in is positive.
+    pub amount: Decimal,
+    pub currency: String,
+    pub reference: Option<String>,
+    pub description: String,
+    pub counterparty: Option<String>,
+    /// Invoices the line was matched to, with the payment each match recorded.
+    pub invoices: Vec<(Uuid, Option<Uuid>)>,
+}
+
+pub async fn line_facts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<LineFacts> {
+    let t = load_tx(st, ctx, id).await?;
+    let account = load_account(st, ctx, t.account_id).await?;
+    Ok(LineFacts {
+        date: t.date,
+        amount: t.data.amount,
+        currency: account.currency,
+        reference: t.data.reference,
+        description: t.data.description,
+        counterparty: t.data.counterparty,
+        invoices: t.data.links.iter().filter(|l| l.kind == "invoice").map(|l| (l.id, l.payment_id)).collect(),
+    })
+}
+
 async fn save_tx(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
@@ -365,15 +392,13 @@ fn apply_account(a: &mut AccountData, req: AccountIn) -> AppResult<()> {
 }
 
 fn account_json(id: Uuid, a: &AccountData, lines: &[&Tx]) -> Value {
-    let since = a.opening_date.as_deref().and_then(v::parse_date);
-    let moved: Decimal = lines.iter().filter(|t| since.is_none_or(|s| t.date >= s)).map(|t| t.data.amount).sum();
     // Lines arrive newest first: the first one with a bank balance is the latest statement balance.
     let statement = lines.iter().find_map(|t| t.data.balance);
     let unmatched = lines.iter().filter(|t| t.data.status() == "unmatched").count();
     json!({
         "id": id, "name": a.name, "bank": a.bank, "iban": a.iban, "currency": a.currency, "ledger_code": a.ledger_code,
         "opening_balance": a.opening_balance, "opening_date": a.opening_date, "exchange_rate": a.exchange_rate,
-        "balance": a.opening_balance + moved, "statement_balance": statement,
+        "balance": balance(a, lines), "statement_balance": statement,
         "last_date": lines.first().map(|t| t.date.to_string()),
         "counts": { "unmatched": unmatched, "total": lines.len() },
         "has_mapping": a.csv.is_some(),
@@ -599,22 +624,50 @@ async fn import(
             json!({ "import_id": null, "imported": 0, "duplicates": p.keys.len(), "errors": p.parsed.errors.len() });
         return Ok(Json(out).into_response());
     }
-    let import_id = Uuid::now_v7();
     let batch = json!({
         "filename": req.filename.as_deref().map(|f| f.chars().take(200).collect::<String>()),
         "format": p.parsed.format, "lines": fresh.len(), "duplicates": p.keys.len() - fresh.len(),
         "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
         "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
     });
+    let import_id = insert_lines(&st, &ctx, id, &fresh, &batch).await?;
+    if p.parsed.format == "csv" && p.parsed.mapping.is_some() && a.csv != p.parsed.mapping {
+        a.csv = p.parsed.mapping.clone();
+        save_account(&st, &ctx, id, &a).await?;
+    }
+    ctx.audit(&st.db, "bank.imported", json!({ "account_id": id, "import_id": import_id, "lines": fresh.len() })).await;
+    let data = json!({ "object": "bank_import", "id": import_id, "account_id": id, "count": fresh.len() });
+    crate::webhooks::emit(&st, ctx.id, "bank.lines_imported", data).await;
+    let automation = automate(&st, &ctx).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "import_id": import_id, "imported": fresh.len(), "duplicates": p.keys.len() - fresh.len(),
+            "errors": p.parsed.errors.len(), "automation": automation,
+        })),
+    )
+        .into_response())
+}
+
+/// Stores new statement lines as one import batch (undoable as a whole). Lines whose dedupe key is
+/// already on the account are skipped by the unique index.
+async fn insert_lines(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    fresh: &[(&Line, &Vec<u8>)],
+    batch: &Value,
+) -> AppResult<Uuid> {
+    let import_id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO bank_imports (id, company_id, account_id, data) VALUES ($1, $2, $3, $4)")
         .bind(import_id)
         .bind(ctx.id)
         .bind(id)
-        .bind(seal_doc(&ctx.dek, "bank_imports", import_id, &batch))
+        .bind(seal_doc(&ctx.dek, "bank_imports", import_id, batch))
         .execute(&mut *tx)
         .await?;
-    for (l, key) in &fresh {
+    for (l, key) in fresh {
         let tid = Uuid::now_v7();
         let data = TxData {
             amount: round2(l.amount),
@@ -639,20 +692,77 @@ async fn import(
         .await?;
     }
     tx.commit().await?;
-    if p.parsed.format == "csv" && p.parsed.mapping.is_some() && a.csv != p.parsed.mapping {
-        a.csv = p.parsed.mapping.clone();
-        save_account(&st, &ctx, id, &a).await?;
+    Ok(import_id)
+}
+
+/// One line from a bank feed: the feed's own line id, its currency and the line itself.
+pub(crate) struct FeedLine {
+    pub id: String,
+    pub currency: String,
+    pub line: Line,
+}
+
+/// Lines from a bank feed: deduplicated on the feed's own line id (stable across syncs), then stored
+/// exactly like an imported file. Lines in another currency than the account are skipped. Returns
+/// (imported, duplicates, skipped). Rules and matching run afterwards through `automate`.
+pub(crate) async fn feed_import(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    source: &str,
+    lines: &[FeedLine],
+) -> AppResult<(usize, usize, usize)> {
+    let a = load_account(st, ctx, id).await?;
+    let same: Vec<&FeedLine> = lines.iter().filter(|l| l.currency.eq_ignore_ascii_case(&a.currency)).collect();
+    let keys: Vec<Vec<u8>> =
+        same.iter().map(|l| crypto::sha256(format!("{}|feed|{source}|{}", a.salt, l.id).as_bytes()).to_vec()).collect();
+    let existing: HashSet<Vec<u8>> =
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT dedupe FROM bank_transactions WHERE account_id = $1")
+            .bind(id)
+            .fetch_all(&st.db)
+            .await?
+            .into_iter()
+            .collect();
+    let mut seen = HashSet::new();
+    let fresh: Vec<(&Line, &Vec<u8>)> = same
+        .iter()
+        .zip(&keys)
+        .filter(|(_, k)| !existing.contains(*k) && seen.insert((*k).clone()))
+        .map(|(l, k)| (&l.line, k))
+        .collect();
+    let duplicates = same.len() - fresh.len();
+    if !fresh.is_empty() {
+        let batch = json!({
+            "filename": null, "format": "feed", "lines": fresh.len(), "duplicates": duplicates,
+            "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
+            "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
+        });
+        let import_id = insert_lines(st, ctx, id, &fresh, &batch).await?;
+        let details = json!({ "account_id": id, "import_id": import_id, "lines": fresh.len(), "source": "feed" });
+        ctx.audit(&st.db, "bank.imported", details).await;
+        let data = json!({ "object": "bank_import", "id": import_id, "account_id": id, "count": fresh.len() });
+        crate::webhooks::emit(st, ctx.id, "bank.lines_imported", data).await;
     }
-    ctx.audit(&st.db, "bank.imported", json!({ "account_id": id, "import_id": import_id, "lines": fresh.len() })).await;
-    let automation = automate(&st, &ctx).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "import_id": import_id, "imported": fresh.len(), "duplicates": p.keys.len() - fresh.len(),
-            "errors": p.parsed.errors.len(), "automation": automation,
-        })),
-    )
-        .into_response())
+    Ok((fresh.len(), duplicates, lines.len() - same.len()))
+}
+
+/// The app's balance of a bank account (opening balance plus every line since the opening date) and
+/// its currency, for comparing with the bank's own figure.
+pub(crate) async fn book_balance(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Decimal, String)> {
+    let a = load_account(st, ctx, id).await?;
+    let txs = load_txs(st, ctx, Some(id), None).await?;
+    Ok((balance(&a, &txs.iter().collect::<Vec<_>>()), a.currency))
+}
+
+/// The company's bank accounts (id, name, currency), for mapping feed accounts.
+pub(crate) async fn account_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, String, String)>> {
+    Ok(load_accounts(st, ctx).await?.into_iter().map(|(id, a)| (id, a.name, a.currency)).collect())
+}
+
+fn balance(a: &AccountData, lines: &[&Tx]) -> Decimal {
+    let since = a.opening_date.as_deref().and_then(v::parse_date);
+    a.opening_balance
+        + lines.iter().filter(|t| since.is_none_or(|s| t.date >= s)).map(|t| t.data.amount).sum::<Decimal>()
 }
 
 #[derive(Deserialize)]

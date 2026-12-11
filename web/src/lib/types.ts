@@ -218,6 +218,8 @@ export type Invoice = InvoiceInput & {
 	totals: Totals;
 	einvoice: { status: EinvoiceStatus; asp_ref?: string; message?: string; updated_at?: string };
 	online_payment?: OnlinePayment;
+	/** Brought over from another app at this cut-over date: never e-invoiced here, not in VAT returns. */
+	imported_cutover?: string | null;
 	created_at: string;
 	updated_at: string;
 	issued_at?: string;

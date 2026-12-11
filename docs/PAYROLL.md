@@ -22,6 +22,53 @@ business records, and re-encrypted on key rotation.
 Only draft runs can be edited or deleted. Employees who appear in a run cannot be deleted; set their
 last working day instead.
 
+## Importing a register from another payroll system
+
+If pay is calculated in an outside payroll system, import its monthly register instead of entering
+the run by hand. Go to **Payroll → Import from your payroll system**.
+
+1. **Upload** the register as CSV or Excel (`.xlsx`, first worksheet only). The file is read in the
+   browser. One row per employee, with a header row.
+2. **Map the columns.** Headers are matched automatically. You can change the mapping and save it
+   as a **preset** for the company, for example one per payroll provider. Presets are stored
+   encrypted with the payroll settings. No provider formats are built in; "Detect from headers" is
+   the generic preset.
+
+   | Field | Notes |
+   | ----- | ----- |
+   | Employee | Matched in this order: labour card / personal number (leading zeros ignored), Emirates ID, IBAN, then exact name. An `employee_id` field (our id) is accepted through the API. |
+   | Basic, housing, transport, other allowances | The fixed pay as paid this month. It is already pro rata and net of unpaid leave, so it is not pro-rated again. |
+   | Overtime | Overtime, bonus, commission and other variable pay. |
+   | Deductions | Positive or negative in the file; always stored as a deduction. |
+   | Net pay | Optional. Checked against `fixed + overtime − deductions` (±0.01). |
+   | Employer costs | Optional, for example pension contributions on top of pay. |
+   | Period start and end, unpaid leave days | Optional. By default, the employee's days in the month. |
+   | Nationality, joining date, routing code, designation | Used only to create new employees. |
+
+3. **Check** (dry run). Each row shows how the employee was matched, its gross and net, and any
+   problems:
+   - `net_mismatch`;
+   - `exceeds_pay`;
+   - `outside_month`;
+   - `duplicate` (the same employee twice);
+   - the validation errors for an employee who has to be created, for example an invalid IBAN or a
+     missing labour card number or bank routing code. These details are required for WPS.
+
+   Missing employee details can be typed in next to the row and checked again.
+4. **Import.** Employees who are not on the books yet are created only if you tick "Add the new
+   employees". The result is a **draft pay run** marked *Imported* (`source: "imported"`). Approve
+   it, create the WPS file and mark it as paid exactly as for any other run. The ledger postings are
+   the same.
+
+Re-importing a month replaces its draft run. If the run is already approved or paid, the import is
+refused (`409 run_locked`). Nothing is written when a row has a problem. Importing and saving presets
+need the Owner or Admin role and are recorded in the audit log (`payroll.imported`,
+`payroll.import_presets_saved`).
+
+A gratuity accrual column is not imported. Fiscenvo calculates its own end-of-service provision from
+the contractual basic pay (see below), and booking the provider's figure as well would double it. If
+the provider's figure differs, adjust the provision with a journal.
+
 ## WPS salary information file (SIF)
 
 The SIF is plain text with comma-separated fields, one `EDR` line per employee, and one `SCR` control
@@ -88,6 +135,7 @@ The rules above match several secondary sources that quote the article. Other po
 | Run approved (month end) | 6300 Salaries (gross) | 2200 Salaries payable (net), 6300 Salaries (deductions) |
 | Run paid (payment date) | 2200 Salaries payable | payment account (default 1010 Bank) |
 | Gratuity provision (month end) | 6310 End-of-service gratuity | 2300 Gratuity provision |
+| Employer costs on imported runs (month end) | 6300 Salaries | 2500 Accrued expenses |
 
 Deductions reduce the salary cost. Payroll postings appear only in reports viewed by owners and
 admins, so they don't reveal salaries to other roles.
@@ -98,7 +146,9 @@ All routes require Owner or Admin.
 
 | Method | Path | Body / result |
 | ------ | ---- | ------------- |
-| GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, payment_account? }` |
+| GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, payment_account?, import_presets? }` (PUT keeps the presets) |
+| PUT | `/api/companies/:cid/payroll/import-presets` | `{ presets: [{ name, columns: { field: header }, date_format }] }`, at most 20 |
+| POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation? }], dry_run?, create_unknown? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
 | GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, notes?` |
 | GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid |
 | GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`) |

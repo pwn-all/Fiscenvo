@@ -288,8 +288,9 @@ pub async fn put_switch(
     } else if ctx.ai_enabled {
         let mut tx = st.db.begin().await?;
         sqlx::query(
+            // The messenger assistant needs AI: it goes off too (its links are token grants, revoked below).
             "UPDATE companies SET ai_enabled = false, ai_enabled_by = NULL, ai_enabled_at = NULL, \
-             ai_consent_version = NULL WHERE id = $1",
+             ai_consent_version = NULL, messenger_enabled = false WHERE id = $1",
         )
         .bind(ctx.id)
         .execute(&mut *tx)

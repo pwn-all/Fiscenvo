@@ -1,0 +1,1277 @@
+//! CRM: deals on a configurable pipeline, notes and activities on customers, tasks with reminders, and
+//! a customer timeline that mixes them with quotes, invoices, payments and contracts. Everything a
+//! person typed is sealed with the company key. Rules: docs/CRM.md.
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::invoices::{self, InvoiceInput, Line};
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, contracts, customers, rfc3339, sales};
+
+pub const NOTE_KINDS: [&str; 4] = ["note", "call", "meeting", "email"];
+const STAGE_KINDS: [&str; 3] = ["open", "won", "lost"];
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Stage {
+    pub id: String,
+    pub name: String,
+    pub probability: u8,
+    /// "open", "won" or "lost".
+    pub kind: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Settings {
+    pub stages: Vec<Stage>,
+    /// Notes and activities are visible only to their author and to admins.
+    pub private_notes: bool,
+}
+
+fn default_stages() -> Vec<Stage> {
+    [
+        ("lead", "Lead", 10, "open"),
+        ("qualified", "Qualified", 25, "open"),
+        ("proposal", "Proposal", 50, "open"),
+        ("negotiation", "Negotiation", 75, "open"),
+        ("won", "Won", 100, "won"),
+        ("lost", "Lost", 0, "lost"),
+    ]
+    .map(|(id, name, probability, kind)| Stage { id: id.into(), name: name.into(), probability, kind: kind.into() })
+    .to_vec()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct StageChange {
+    pub stage: String,
+    pub at: String,
+    pub by: Option<Uuid>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct DealData {
+    pub title: String,
+    pub customer_id: Option<Uuid>,
+    pub value: Decimal,
+    pub currency: String,
+    pub expected_close: Option<String>,
+    pub owner_id: Option<Uuid>,
+    pub stage: String,
+    /// Overrides the stage's probability.
+    pub probability: Option<u8>,
+    pub notes: Option<String>,
+    pub quote_ids: Vec<Uuid>,
+    pub invoice_ids: Vec<Uuid>,
+    pub closed_at: Option<String>,
+    pub history: Vec<StageChange>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct NoteData {
+    pub customer_id: Option<Uuid>,
+    pub deal_id: Option<Uuid>,
+    /// "note", "call", "meeting" or "email".
+    pub kind: String,
+    pub text: String,
+    pub author_id: Option<Uuid>,
+    pub author: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct TaskData {
+    pub title: String,
+    pub notes: Option<String>,
+    pub customer_id: Option<Uuid>,
+    pub deal_id: Option<Uuid>,
+}
+
+struct Deal {
+    id: Uuid,
+    data: DealData,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+struct Note {
+    id: Uuid,
+    data: NoteData,
+    created_at: OffsetDateTime,
+}
+
+struct Task {
+    id: Uuid,
+    assignee_id: Option<Uuid>,
+    due_date: Option<Date>,
+    done: bool,
+    data: TaskData,
+    created_at: OffsetDateTime,
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "crm_settings.data",
+        aad: "crm_settings",
+        select: "SELECT company_id AS id, data FROM crm_settings WHERE company_id = $1",
+        update: "UPDATE crm_settings SET data = $2 WHERE company_id = $1",
+    },
+    Rotated {
+        column: "crm_deals.data",
+        aad: "crm_deals",
+        select: "SELECT id, data FROM crm_deals WHERE company_id = $1",
+        update: "UPDATE crm_deals SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "crm_notes.data",
+        aad: "crm_notes",
+        select: "SELECT id, data FROM crm_notes WHERE company_id = $1",
+        update: "UPDATE crm_notes SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "crm_tasks.data",
+        aad: "crm_tasks",
+        select: "SELECT id, data FROM crm_tasks WHERE company_id = $1",
+        update: "UPDATE crm_tasks SET data = $2 WHERE id = $1",
+    },
+];
+
+pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
+    let raw: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM crm_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    Ok(match raw {
+        Some(d) => open_doc(&ctx.dek, "crm_settings", ctx.id, &d)?,
+        None => Settings { stages: default_stages(), private_notes: false },
+    })
+}
+
+async fn load_deals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Deal>> {
+    let rows = sqlx::query(
+        "SELECT id, data, created_at, updated_at FROM crm_deals WHERE company_id = $1 AND deleted_at IS NULL \
+         ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Deal {
+                id,
+                data: open_doc(&ctx.dek, "crm_deals", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            })
+        })
+        .collect()
+}
+
+async fn load_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Deal> {
+    load_deals(st, ctx).await?.into_iter().find(|d| d.id == id).ok_or_else(AppError::not_found)
+}
+
+async fn save_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: &DealData, new: bool) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let sealed = seal_doc(&ctx.dek, "crm_deals", id, data);
+    let done = if new {
+        sqlx::query("INSERT INTO crm_deals (id, company_id, data) VALUES ($1, $2, $3)")
+    } else {
+        sqlx::query(
+            "UPDATE crm_deals SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+        )
+    }
+    .bind(id)
+    .bind(ctx.id)
+    .bind(sealed)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn load_notes(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Note>> {
+    let rows = sqlx::query(
+        "SELECT id, data, created_at FROM crm_notes WHERE company_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Note {
+                id,
+                data: open_doc(&ctx.dek, "crm_notes", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                created_at: r.get("created_at"),
+            })
+        })
+        .collect()
+}
+
+async fn load_tasks(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Task>> {
+    let rows = sqlx::query(
+        "SELECT id, assignee_id, due_date, done, data, created_at FROM crm_tasks WHERE company_id = $1 \
+         AND deleted_at IS NULL ORDER BY done, due_date NULLS LAST, created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Task {
+                id,
+                assignee_id: r.get("assignee_id"),
+                due_date: r.get("due_date"),
+                done: r.get("done"),
+                data: open_doc(&ctx.dek, "crm_tasks", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                created_at: r.get("created_at"),
+            })
+        })
+        .collect()
+}
+
+/// Member id → name, for owners, assignees and authors.
+async fn members(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
+    let rows =
+        sqlx::query("SELECT u.id, u.name FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1")
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?;
+    Ok(rows.iter().map(|r| (r.get("id"), r.get("name"))).collect())
+}
+
+fn can_see(ctx: &CompanyCtx, s: &Settings, n: &NoteData) -> bool {
+    !s.private_notes || ctx.role >= Role::Admin || n.author_id == Some(ctx.auth.user_id)
+}
+
+// ---------------------------------------------------------------------------
+// Validation and output
+// ---------------------------------------------------------------------------
+
+fn check_settings(s: &Settings) -> AppResult<()> {
+    let mut e = Errors::default();
+    if !(2..=20).contains(&s.stages.len()) {
+        e.add("stages", "invalid");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (i, st) in s.stages.iter().enumerate() {
+        let ok_id = !st.id.is_empty()
+            && st.id.len() <= 40
+            && st.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !ok_id || !seen.insert(st.id.as_str()) {
+            e.add(format!("stages.{i}.id"), "invalid");
+        }
+        e.text(&format!("stages.{i}.name"), &st.name, 1, 60);
+        if st.probability > 100 {
+            e.add(format!("stages.{i}.probability"), "invalid");
+        }
+        if !STAGE_KINDS.contains(&st.kind.as_str()) {
+            e.add(format!("stages.{i}.kind"), "invalid");
+        }
+    }
+    for kind in STAGE_KINDS {
+        if !s.stages.iter().any(|st| st.kind == kind) {
+            e.add("stages", "needs_open_won_lost");
+        }
+    }
+    e.finish()
+}
+
+async fn is_member(st: &AppState, ctx: &CompanyCtx, user: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2)")
+        .bind(ctx.id)
+        .bind(user)
+        .fetch_one(&st.db)
+        .await?)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct DealIn {
+    pub title: String,
+    pub customer_id: Option<Uuid>,
+    pub value: Option<Decimal>,
+    pub currency: Option<String>,
+    pub expected_close: Option<String>,
+    pub owner_id: Option<Uuid>,
+    pub stage: Option<String>,
+    pub probability: Option<u8>,
+    pub notes: Option<String>,
+}
+
+/// Applies and validates an edit (or a new deal when `d` is the default).
+async fn apply_deal(st: &AppState, ctx: &CompanyCtx, s: &Settings, d: &mut DealData, req: DealIn) -> AppResult<()> {
+    let mut e = Errors::default();
+    d.title = req.title.trim().to_string();
+    e.text("title", &d.title, 1, 200);
+    d.value = req.value.unwrap_or_default();
+    e.decimal("value", d.value, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
+    d.currency =
+        req.currency.map(|c| c.trim().to_ascii_uppercase()).filter(|c| !c.is_empty()).unwrap_or_else(|| "AED".into());
+    if !v::is_currency(&d.currency) {
+        e.add("currency", "invalid");
+    }
+    d.expected_close = req.expected_close.filter(|x| !x.trim().is_empty());
+    e.opt("expected_close", &d.expected_close, |x| v::parse_date(x).is_some(), "invalid_date");
+    d.probability = req.probability;
+    if d.probability.is_some_and(|p| p > 100) {
+        e.add("probability", "invalid");
+    }
+    d.notes = req.notes.filter(|x| !x.trim().is_empty());
+    e.opt_text("notes", &d.notes, 5000);
+    let stage = req.stage.unwrap_or_else(|| d.stage.clone());
+    let stage = if stage.is_empty() {
+        s.stages.iter().find(|x| x.kind == "open").map(|x| x.id.clone()).unwrap_or_default()
+    } else {
+        stage
+    };
+    if !s.stages.iter().any(|x| x.id == stage) {
+        e.add("stage", "invalid");
+    }
+    if stage != d.stage {
+        d.history.push(StageChange {
+            stage: stage.clone(),
+            at: rfc3339(OffsetDateTime::now_utc()),
+            by: Some(ctx.auth.user_id),
+        });
+        let kind = s.stages.iter().find(|x| x.id == stage).map(|x| x.kind.as_str()).unwrap_or("open");
+        d.closed_at = (kind != "open").then(|| invoices::today().to_string());
+        d.stage = stage;
+    }
+    d.customer_id = req.customer_id;
+    if let Some(c) = d.customer_id
+        && customers::load(&st.db, ctx, c).await.is_err()
+    {
+        e.add("customer_id", "invalid");
+    }
+    d.owner_id = req.owner_id.or(d.owner_id).or(Some(ctx.auth.user_id));
+    if let Some(o) = d.owner_id
+        && !is_member(st, ctx, o).await?
+    {
+        e.add("owner_id", "invalid");
+    }
+    e.finish()
+}
+
+fn deal_json(d: &Deal, s: &Settings, names: &HashMap<Uuid, String>, customers: &HashMap<Uuid, String>) -> Value {
+    let stage = s.stages.iter().find(|x| x.id == d.data.stage);
+    let probability = d.data.probability.or(stage.map(|x| x.probability)).unwrap_or(0);
+    let mut out = serde_json::to_value(&d.data).expect("deal serialises");
+    let o = out.as_object_mut().expect("object");
+    o.insert("id".into(), json!(d.id));
+    o.insert("stage_name".into(), json!(stage.map(|x| x.name.clone()).unwrap_or_else(|| d.data.stage.clone())));
+    o.insert("stage_kind".into(), json!(stage.map(|x| x.kind.clone()).unwrap_or_else(|| "open".into())));
+    // `probability` is the effective one; the override (null = the stage's) is what the form edits.
+    o.insert("probability_override".into(), json!(d.data.probability));
+    o.insert("probability".into(), json!(probability));
+    o.insert(
+        "weighted_value".into(),
+        json!(crate::calc::round2(d.data.value * Decimal::from(probability) / Decimal::from(100))),
+    );
+    o.insert("customer_name".into(), json!(d.data.customer_id.and_then(|c| customers.get(&c).cloned())));
+    o.insert("owner_name".into(), json!(d.data.owner_id.and_then(|u| names.get(&u).cloned())));
+    o.insert("created_at".into(), json!(rfc3339(d.created_at)));
+    o.insert("updated_at".into(), json!(rfc3339(d.updated_at)));
+    out
+}
+
+async fn customer_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
+    Ok(customers::load_all(&st.db, ctx).await?.into_iter().map(|c| (c.id, c.data.name)).collect())
+}
+
+fn note_json(n: &Note) -> Value {
+    json!({ "id": n.id, "customer_id": n.data.customer_id, "deal_id": n.data.deal_id, "kind": n.data.kind,
+            "text": n.data.text, "author_id": n.data.author_id, "author": n.data.author,
+            "created_at": rfc3339(n.created_at) })
+}
+
+fn task_json(t: &Task, names: &HashMap<Uuid, String>, today: Date) -> Value {
+    json!({ "id": t.id, "title": t.data.title, "notes": t.data.notes, "customer_id": t.data.customer_id,
+            "deal_id": t.data.deal_id, "assignee_id": t.assignee_id,
+            "assignee_name": t.assignee_id.and_then(|u| names.get(&u).cloned()),
+            "due_date": t.due_date.map(|d| d.to_string()), "done": t.done,
+            "overdue": !t.done && t.due_date.is_some_and(|d| d < today), "created_at": rfc3339(t.created_at) })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/crm/settings", get(get_settings).put(put_settings))
+        .route("/api/companies/{cid}/crm/deals", get(list_deals).post(create_deal))
+        .route("/api/companies/{cid}/crm/deals/{id}", get(read_deal).put(update_deal).delete(remove_deal))
+        .route("/api/companies/{cid}/crm/deals/{id}/stage", post(move_stage))
+        .route("/api/companies/{cid}/crm/deals/{id}/document", post(deal_document))
+        .route("/api/companies/{cid}/crm/notes", post(create_note))
+        .route("/api/companies/{cid}/crm/notes/{id}", axum::routing::put(update_note).delete(remove_note))
+        .route("/api/companies/{cid}/crm/tasks", get(list_tasks).post(create_task))
+        .route("/api/companies/{cid}/crm/tasks/{id}", axum::routing::put(update_task).delete(remove_task))
+        .route("/api/companies/{cid}/customers/{id}/timeline", get(timeline))
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Settings>> {
+    Ok(Json(settings(&st, &ctx).await?))
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut s): Input<Settings>,
+) -> AppResult<Json<Settings>> {
+    ctx.require(Role::Admin)?;
+    for stage in &mut s.stages {
+        stage.name = stage.name.trim().to_string();
+    }
+    check_settings(&s)?;
+    // A stage still holding deals cannot disappear: move the deals first.
+    let deals = load_deals(&st, &ctx).await?;
+    if let Some(gone) = deals.iter().find(|d| !s.stages.iter().any(|x| x.id == d.data.stage)) {
+        return Err(AppError::field("stages", if gone.data.stage.is_empty() { "invalid" } else { "stage_in_use" }));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO crm_settings (company_id, data) VALUES ($1, $2) \
+         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "crm_settings", ctx.id, &s))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "crm.settings_updated", json!({ "stages": s.stages.len(), "private_notes": s.private_notes }))
+        .await;
+    Ok(Json(s))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DealQuery {
+    customer_id: Option<Uuid>,
+    stage: Option<String>,
+}
+
+pub async fn deals_json(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    customer: Option<Uuid>,
+    stage: Option<&str>,
+) -> AppResult<Vec<Value>> {
+    let (s, names, cust) = (settings(st, ctx).await?, members(st, ctx).await?, customer_names(st, ctx).await?);
+    Ok(load_deals(st, ctx)
+        .await?
+        .iter()
+        .filter(|d| customer.is_none_or(|c| d.data.customer_id == Some(c)) && stage.is_none_or(|x| d.data.stage == x))
+        .map(|d| deal_json(d, &s, &names, &cust))
+        .collect())
+}
+
+async fn list_deals(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<DealQuery>,
+) -> AppResult<Json<Vec<Value>>> {
+    Ok(Json(deals_json(&st, &ctx, q.customer_id, q.stage.as_deref()).await?))
+}
+
+pub async fn insert_deal(st: &AppState, ctx: &CompanyCtx, req: DealIn) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let s = settings(st, ctx).await?;
+    let mut d = DealData::default();
+    apply_deal(st, ctx, &s, &mut d, req).await?;
+    let id = Uuid::now_v7();
+    save_deal(st, ctx, id, &d, true).await?;
+    ctx.audit(&st.db, "deal.created", json!({ "deal_id": id })).await;
+    one_deal(st, ctx, id).await
+}
+
+async fn one_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    let (s, names, cust) = (settings(st, ctx).await?, members(st, ctx).await?, customer_names(st, ctx).await?);
+    Ok(deal_json(&load_deal(st, ctx, id).await?, &s, &names, &cust))
+}
+
+async fn create_deal(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<DealIn>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    Ok((StatusCode::CREATED, Json(insert_deal(&st, &ctx, req).await?)))
+}
+
+async fn read_deal(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(one_deal(&st, &ctx, id).await?))
+}
+
+async fn update_deal(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DealIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let s = settings(&st, &ctx).await?;
+    let mut d = load_deal(&st, &ctx, id).await?.data;
+    apply_deal(&st, &ctx, &s, &mut d, req).await?;
+    save_deal(&st, &ctx, id, &d, false).await?;
+    ctx.audit(&st.db, "deal.updated", json!({ "deal_id": id })).await;
+    Ok(Json(one_deal(&st, &ctx, id).await?))
+}
+
+/// Moves a deal to another stage (the Kanban drag).
+pub async fn set_stage(st: &AppState, ctx: &CompanyCtx, id: Uuid, stage: &str) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let s = settings(st, ctx).await?;
+    let d = load_deal(st, ctx, id).await?.data;
+    let req = DealIn {
+        title: d.title.clone(),
+        customer_id: d.customer_id,
+        value: Some(d.value),
+        currency: Some(d.currency.clone()),
+        expected_close: d.expected_close.clone(),
+        owner_id: d.owner_id,
+        stage: Some(stage.to_string()),
+        probability: d.probability,
+        notes: d.notes.clone(),
+    };
+    let mut d = d;
+    apply_deal(st, ctx, &s, &mut d, req).await?;
+    save_deal(st, ctx, id, &d, false).await?;
+    ctx.audit(&st.db, "deal.stage_changed", json!({ "deal_id": id, "stage": stage })).await;
+    one_deal(st, ctx, id).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StageIn {
+    stage: String,
+}
+
+async fn move_stage(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<StageIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(set_stage(&st, &ctx, id, &req.stage).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DocumentIn {
+    /// "quote" or "invoice".
+    kind: String,
+    exchange_rate: Option<Decimal>,
+}
+
+/// A quote or invoice draft for the deal's customer, one line for the deal value, linked to the deal.
+async fn deal_document(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DocumentIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut d = load_deal(&st, &ctx, id).await?.data;
+    let customer = d.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
+    let today = invoices::today();
+    let input = InvoiceInput {
+        customer_id: Some(customer),
+        issue_date: today.to_string(),
+        due_date: (req.kind == "quote").then(|| (today + Duration::days(30)).to_string()),
+        currency: d.currency.clone(),
+        exchange_rate: req.exchange_rate.filter(|_| d.currency != "AED"),
+        lines: vec![Line {
+            description: d.title.clone(),
+            item_type: "S".into(),
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: d.value,
+            tax_category: "S".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let document = match req.kind.as_str() {
+        "quote" => {
+            let q = sales::insert_quote(&st, &ctx, input).await?;
+            let qid: Uuid =
+                q["id"].as_str().and_then(|x| x.parse().ok()).ok_or_else(|| AppError::internal("quote id"))?;
+            d.quote_ids.push(qid);
+            json!({ "kind": "quote", "id": qid })
+        }
+        "invoice" => {
+            let (inv, _) = invoices::insert_draft(&st, &ctx, input).await?;
+            d.invoice_ids.push(inv.id);
+            json!({ "kind": "invoice", "id": inv.id })
+        }
+        _ => return Err(AppError::field("kind", "invalid")),
+    };
+    save_deal(&st, &ctx, id, &d, false).await?;
+    ctx.audit(&st.db, "deal.document_created", json!({ "deal_id": id, "kind": req.kind })).await;
+    Ok(Json(json!({ "deal": one_deal(&st, &ctx, id).await?, "document": document })))
+}
+
+async fn remove_deal(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    crate::trash::move_to_trash(&st, &ctx, "deal", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct NoteIn {
+    pub customer_id: Option<Uuid>,
+    pub deal_id: Option<Uuid>,
+    pub kind: Option<String>,
+    pub text: String,
+}
+
+pub async fn insert_note(st: &AppState, ctx: &CompanyCtx, req: NoteIn) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let kind = req.kind.unwrap_or_else(|| "note".into());
+    let mut e = Errors::default();
+    if !NOTE_KINDS.contains(&kind.as_str()) {
+        e.add("kind", "invalid");
+    }
+    e.text("text", req.text.trim(), 1, 10_000);
+    if req.customer_id.is_none() && req.deal_id.is_none() {
+        e.add("customer_id", "required");
+    }
+    e.finish()?;
+    // A note on a deal also shows on its customer's timeline.
+    let mut customer_id = req.customer_id;
+    if let Some(deal) = req.deal_id {
+        let d = load_deal(st, ctx, deal).await.map_err(|_| AppError::field("deal_id", "invalid"))?;
+        customer_id = customer_id.or(d.data.customer_id);
+    }
+    if let Some(c) = customer_id {
+        customers::load(&st.db, ctx, c).await.map_err(|_| AppError::field("customer_id", "invalid"))?;
+    }
+    let data = NoteData {
+        customer_id,
+        deal_id: req.deal_id,
+        kind,
+        text: req.text.trim().to_string(),
+        author_id: Some(ctx.auth.user_id),
+        author: ctx.auth.name.clone(),
+    };
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let created: OffsetDateTime =
+        sqlx::query_scalar("INSERT INTO crm_notes (id, company_id, data) VALUES ($1, $2, $3) RETURNING created_at")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "crm_notes", id, &data))
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "crm.note_added", json!({ "note_id": id })).await;
+    Ok(note_json(&Note { id, data, created_at: created }))
+}
+
+async fn create_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<NoteIn>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    Ok((StatusCode::CREATED, Json(insert_note(&st, &ctx, req).await?)))
+}
+
+/// Only the author or an admin edits or deletes a note.
+async fn own_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Note> {
+    ctx.require(Role::Accountant)?;
+    let n = load_notes(st, ctx).await?.into_iter().find(|n| n.id == id).ok_or_else(AppError::not_found)?;
+    if n.data.author_id != Some(ctx.auth.user_id) && ctx.role < Role::Admin {
+        return Err(AppError::forbidden());
+    }
+    Ok(n)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NoteEdit {
+    text: String,
+    kind: Option<String>,
+}
+
+async fn update_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<NoteEdit>,
+) -> AppResult<Json<Value>> {
+    let mut n = own_note(&st, &ctx, id).await?;
+    let mut e = Errors::default();
+    e.text("text", req.text.trim(), 1, 10_000);
+    if let Some(k) = &req.kind {
+        if !NOTE_KINDS.contains(&k.as_str()) {
+            e.add("kind", "invalid");
+        }
+        n.data.kind = k.clone();
+    }
+    e.finish()?;
+    n.data.text = req.text.trim().to_string();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE crm_notes SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "crm_notes", id, &n.data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(note_json(&n)))
+}
+
+async fn remove_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    own_note(&st, &ctx, id).await?;
+    crate::trash::move_to_trash(&st, &ctx, "note", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct TaskIn {
+    pub title: String,
+    pub notes: Option<String>,
+    pub due_date: Option<String>,
+    pub assignee_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
+    pub deal_id: Option<Uuid>,
+    pub done: Option<bool>,
+}
+
+async fn check_task(st: &AppState, ctx: &CompanyCtx, req: &TaskIn) -> AppResult<(TaskData, Option<Date>, Uuid)> {
+    let mut e = Errors::default();
+    let title = req.title.trim().to_string();
+    e.text("title", &title, 1, 300);
+    let notes = req.notes.clone().filter(|x| !x.trim().is_empty());
+    e.opt_text("notes", &notes, 5000);
+    let due = req.due_date.as_deref().filter(|x| !x.trim().is_empty());
+    let due_date = due.and_then(v::parse_date);
+    if due.is_some() && due_date.is_none() {
+        e.add("due_date", "invalid_date");
+    }
+    let assignee = req.assignee_id.unwrap_or(ctx.auth.user_id);
+    if !is_member(st, ctx, assignee).await? {
+        e.add("assignee_id", "invalid");
+    }
+    if let Some(c) = req.customer_id
+        && customers::load(&st.db, ctx, c).await.is_err()
+    {
+        e.add("customer_id", "invalid");
+    }
+    if let Some(d) = req.deal_id
+        && load_deal(st, ctx, d).await.is_err()
+    {
+        e.add("deal_id", "invalid");
+    }
+    e.finish()?;
+    Ok((TaskData { title, notes, customer_id: req.customer_id, deal_id: req.deal_id }, due_date, assignee))
+}
+
+pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let (data, due, assignee) = check_task(st, ctx, &req).await?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, done, data) VALUES ($1, $2, $3, $4, false, $5)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(assignee)
+    .bind(due)
+    .bind(seal_doc(&ctx.dek, "crm_tasks", id, &data))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "crm.task_created", json!({ "task_id": id })).await;
+    task_out(st, ctx, id).await
+}
+
+async fn task_out(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    let names = members(st, ctx).await?;
+    let t = load_tasks(st, ctx).await?.into_iter().find(|t| t.id == id).ok_or_else(AppError::not_found)?;
+    Ok(task_json(&t, &names, invoices::today()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TaskQuery {
+    /// "mine" (default) or "all".
+    scope: Option<String>,
+    include_done: Option<bool>,
+    customer_id: Option<Uuid>,
+    deal_id: Option<Uuid>,
+}
+
+pub async fn tasks_json(st: &AppState, ctx: &CompanyCtx, mine: bool, include_done: bool) -> AppResult<Vec<Value>> {
+    let (names, today) = (members(st, ctx).await?, invoices::today());
+    Ok(load_tasks(st, ctx)
+        .await?
+        .iter()
+        .filter(|t| (!mine || t.assignee_id == Some(ctx.auth.user_id)) && (include_done || !t.done))
+        .map(|t| task_json(t, &names, today))
+        .collect())
+}
+
+async fn list_tasks(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<TaskQuery>,
+) -> AppResult<Json<Vec<Value>>> {
+    let mine = q.scope.as_deref() != Some("all");
+    let all = tasks_json(&st, &ctx, mine, q.include_done.unwrap_or(false)).await?;
+    let keep = |t: &Value| {
+        q.customer_id.is_none_or(|c| t["customer_id"] == json!(c)) && q.deal_id.is_none_or(|d| t["deal_id"] == json!(d))
+    };
+    Ok(Json(all.into_iter().filter(keep).collect()))
+}
+
+async fn create_task(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<TaskIn>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    Ok((StatusCode::CREATED, Json(insert_task(&st, &ctx, req).await?)))
+}
+
+async fn update_task(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<TaskIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let old = load_tasks(&st, &ctx).await?.into_iter().find(|t| t.id == id).ok_or_else(AppError::not_found)?;
+    let (data, due, assignee) = check_task(&st, &ctx, &req).await?;
+    let done = req.done.unwrap_or(old.done);
+    let mut tx = ctx.begin(&st.db).await?;
+    // A new due date or assignee gets a fresh reminder.
+    sqlx::query(
+        "UPDATE crm_tasks SET data = $3, due_date = $4, assignee_id = $5, done = $6, updated_at = now(), \
+         reminded_on = CASE WHEN due_date IS DISTINCT FROM $4 OR assignee_id IS DISTINCT FROM $5 THEN NULL ELSE reminded_on END \
+         WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "crm_tasks", id, &data))
+    .bind(due)
+    .bind(assignee)
+    .bind(done)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if done && !old.done {
+        ctx.audit(&st.db, "crm.task_done", json!({ "task_id": id })).await;
+    }
+    Ok(Json(task_out(&st, &ctx, id).await?))
+}
+
+async fn remove_task(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    crate::trash::move_to_trash(&st, &ctx, "task", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Timeline
+// ---------------------------------------------------------------------------
+
+/// Notes, activities, deals, quotes, invoices, payments and contracts of a customer, newest first.
+pub async fn timeline_json(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<Vec<Value>> {
+    customers::load(&st.db, ctx, customer).await?;
+    let s = settings(st, ctx).await?;
+    let mut out: Vec<Value> = load_notes(st, ctx)
+        .await?
+        .iter()
+        .filter(|n| n.data.customer_id == Some(customer) && can_see(ctx, &s, &n.data))
+        .map(|n| {
+            let mut e = note_json(n);
+            e["type"] = json!(n.data.kind);
+            e["at"] = e["created_at"].clone();
+            e
+        })
+        .collect();
+    for d in load_deals(st, ctx).await?.iter().filter(|d| d.data.customer_id == Some(customer)) {
+        let link = format!("/c/{}/crm?deal={}", ctx.id, d.id);
+        out.push(json!({ "type": "deal_created", "at": rfc3339(d.created_at), "title": d.data.title, "id": d.id,
+                         "amount": d.data.value, "currency": d.data.currency, "link": link }));
+        for h in d.data.history.iter().skip(1) {
+            let name =
+                s.stages.iter().find(|x| x.id == h.stage).map(|x| x.name.clone()).unwrap_or_else(|| h.stage.clone());
+            out.push(json!({ "type": "deal_stage", "at": h.at, "title": d.data.title, "stage": name, "id": d.id, "link": link }));
+        }
+    }
+    for inv in
+        invoices::load_all(st, ctx).await?.iter().filter(|i| i.issued() && i.doc.input.customer_id == Some(customer))
+    {
+        let t = inv.doc.totals();
+        let link = format!("/c/{}/invoices/{}", ctx.id, inv.id);
+        let number = inv.number.clone().unwrap_or_default();
+        let kind = if inv.kind == "credit_note" { "credit_note_issued" } else { "invoice_issued" };
+        out.push(json!({ "type": kind, "at": inv.doc.input.issue_date, "title": number, "id": inv.id,
+                         "amount": t.tax_inclusive, "currency": inv.doc.input.currency, "link": link }));
+        for p in inv.doc.payments.iter().filter(|p| p.applied_with.is_none()) {
+            let kind = if inv.kind == "credit_note" { "refund" } else { "payment" };
+            out.push(json!({ "type": kind, "at": p.date, "title": number, "id": inv.id, "payment_id": p.id,
+                             "amount": p.amount, "currency": inv.doc.input.currency, "link": link }));
+        }
+    }
+    out.extend(sales::quote_events(st, ctx, customer).await?);
+    out.extend(contracts::timeline_events(st, ctx, customer).await?);
+    // Dates and timestamps sort together: "2026-12-01" < "2026-12-01T10:00:00Z".
+    out.sort_by(|a, b| b["at"].as_str().unwrap_or_default().cmp(a["at"].as_str().unwrap_or_default()));
+    Ok(out)
+}
+
+async fn timeline(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Vec<Value>>> {
+    Ok(Json(timeline_json(&st, &ctx, id).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Reminders (no company key: only plaintext dates, counts and addresses)
+// ---------------------------------------------------------------------------
+
+/// Emails each assignee once a day about their tasks that are due or overdue. Returns emails sent.
+pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
+    let today = invoices::today();
+    let rows = sqlx::query(
+        "SELECT t.assignee_id, u.email, count(*) AS n FROM crm_tasks t \
+         JOIN memberships m ON m.company_id = t.company_id AND m.user_id = t.assignee_id \
+         JOIN users u ON u.id = t.assignee_id \
+         WHERE NOT t.done AND t.deleted_at IS NULL AND t.due_date <= $1 AND (t.reminded_on IS NULL OR t.reminded_on < $1) \
+         GROUP BY t.assignee_id, u.email",
+    )
+    .bind(today)
+    .fetch_all(&st.db)
+    .await?;
+    let mut sent = 0;
+    for r in rows {
+        let (user, email, n): (Uuid, String, i64) = (r.get("assignee_id"), r.get("email"), r.get("n"));
+        let body = format!(
+            "You have {n} task(s) due or overdue in Fiscenvo. Open Sales → CRM → Tasks to see them.\n\n\
+             لديك {n} مهمة مستحقة أو متأخرة في Fiscenvo. افتح المبيعات ← إدارة العملاء ← المهام لعرضها.{}",
+            crate::mail::FOOTER
+        );
+        if crate::mail::send_later(st, vec![email], "Tasks due / مهام مستحقة".into(), body) {
+            sent += 1;
+        }
+        sqlx::query(
+            "UPDATE crm_tasks SET reminded_on = $2 WHERE assignee_id = $1 AND NOT done AND deleted_at IS NULL \
+             AND due_date <= $2 AND (reminded_on IS NULL OR reminded_on < $2)",
+        )
+        .bind(user)
+        .bind(today)
+        .execute(&st.db)
+        .await?;
+    }
+    Ok(sent)
+}
+
+// ---------------------------------------------------------------------------
+// Agent and MCP tools
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "add_customer_note",
+        description: "Add a note or log an activity (call, meeting, email) on a customer's timeline.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "customer": { "type": "string", "description": "customer id or name" },
+                        "kind": { "type": "string", "enum": NOTE_KINDS }, "text": { "type": "string" } }),
+                &["customer", "text"],
+            )
+        },
+    },
+    Tool {
+        name: "list_customer_timeline",
+        description: "A customer's timeline, newest first: notes, calls, meetings, deals, quotes, invoices, payments and contracts.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "customer": { "type": "string", "description": "customer id or name" }, "limit": { "type": "integer" } }),
+                &["customer"],
+            )
+        },
+    },
+    Tool {
+        name: "create_deal",
+        description: "Create a sales deal (opportunity) on the pipeline. stage: a stage id from list_deals (default: the first open stage).",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "title": { "type": "string" }, "customer": { "type": "string", "description": "customer id or name" },
+                        "value": { "type": "string" }, "currency": { "type": "string", "description": "ISO 4217, default AED" },
+                        "stage": { "type": "string" }, "expected_close": { "type": "string", "description": "YYYY-MM-DD" } }),
+                &["title"],
+            )
+        },
+    },
+    Tool {
+        name: "move_deal_stage",
+        description: "Move a deal to another pipeline stage (by stage id or name), e.g. to won or lost.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "deal": { "type": "string", "description": "deal id or title" }, "stage": { "type": "string" } }),
+                &["deal", "stage"],
+            )
+        },
+    },
+    Tool {
+        name: "list_deals",
+        description: "Deals on the pipeline with stage, value, probability, customer and owner, plus the pipeline's stages.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "stage": { "type": "string" }, "customer": { "type": "string", "description": "customer id or name" } }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "create_task",
+        description: "Create a follow-up task with an optional due date, for the user or another member (by email), linked to a customer or deal.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "title": { "type": "string" }, "due_date": { "type": "string", "description": "YYYY-MM-DD" },
+                        "assignee_email": { "type": "string" }, "customer": { "type": "string", "description": "customer id or name" },
+                        "deal": { "type": "string", "description": "deal id or title" }, "notes": { "type": "string" } }),
+                &["title"],
+            )
+        },
+    },
+    Tool {
+        name: "list_my_tasks",
+        description: "The user's open tasks (overdue first), or including finished ones.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "include_done": { "type": "boolean" } }), &[]),
+    },
+];
+
+/// A customer by id or (unique) name.
+async fn find_customer(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid> {
+    if let Ok(id) = key.parse::<Uuid>() {
+        return Ok(customers::load(&st.db, ctx, id).await?.id);
+    }
+    let key = key.trim().to_lowercase();
+    let all = customers::load_all(&st.db, ctx).await?;
+    let hits: Vec<_> = all
+        .iter()
+        .filter(|c| c.data.name.to_lowercase() == key || c.data.legal_name().to_lowercase() == key)
+        .chain(all.iter().filter(|c| c.data.name.to_lowercase().contains(&key)))
+        .map(|c| c.id)
+        .collect();
+    match hits.first() {
+        Some(first) if hits.iter().all(|h| h == first) => Ok(*first),
+        Some(_) => Err(AppError::field("customer", "ambiguous")),
+        None => Err(AppError::field("customer", "not_found")),
+    }
+}
+
+async fn find_deal(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid> {
+    if let Ok(id) = key.parse::<Uuid>() {
+        return Ok(load_deal(st, ctx, id).await?.id);
+    }
+    let key = key.trim().to_lowercase();
+    let hits: Vec<Uuid> = load_deals(st, ctx)
+        .await?
+        .iter()
+        .filter(|d| d.data.title.to_lowercase().contains(&key))
+        .map(|d| d.id)
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(AppError::field("deal", "not_found")),
+        _ => Err(AppError::field("deal", "ambiguous")),
+    }
+}
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let s = |k: &str| {
+        input[k]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| input[k].is_number().then(|| input[k].to_string()))
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+    };
+    let card =
+        |summary: String, link: String| Some(ChatAction { tool: name.into(), ok: true, summary, link: Some(link) });
+    let result: AppResult<ToolOutput> = async {
+        match name {
+            "add_customer_note" => {
+                let customer = find_customer(st, ctx, &s("customer").unwrap_or_default()).await?;
+                let note = insert_note(st, ctx, NoteIn { customer_id: Some(customer), deal_id: None, kind: s("kind"), text: s("text").unwrap_or_default() }).await?;
+                Ok((json!({ "added": note }), card("Note added".into(), format!("/c/{}/customers/{customer}", ctx.id))))
+            }
+            "list_customer_timeline" => {
+                let customer = find_customer(st, ctx, &s("customer").unwrap_or_default()).await?;
+                let limit = input["limit"].as_u64().unwrap_or(30).min(100) as usize;
+                let mut events = timeline_json(st, ctx, customer).await?;
+                events.truncate(limit);
+                Ok((json!({ "events": events }), None))
+            }
+            "create_deal" => {
+                let customer_id = match s("customer") {
+                    Some(c) => Some(find_customer(st, ctx, &c).await?),
+                    None => None,
+                };
+                let value = s("value").and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
+                let req = DealIn {
+                    title: s("title").unwrap_or_default(),
+                    customer_id,
+                    value,
+                    currency: s("currency"),
+                    expected_close: s("expected_close"),
+                    stage: s("stage"),
+                    ..Default::default()
+                };
+                let d = insert_deal(st, ctx, req).await?;
+                let link = format!("/c/{}/crm?deal={}", ctx.id, d["id"].as_str().unwrap_or_default());
+                Ok((json!({ "created": d }), card(format!("Deal {}", d["title"].as_str().unwrap_or_default()), link)))
+            }
+            "move_deal_stage" => {
+                let id = find_deal(st, ctx, &s("deal").unwrap_or_default()).await?;
+                let wanted = s("stage").unwrap_or_default().to_lowercase();
+                let stages = settings(st, ctx).await?.stages;
+                let stage = stages
+                    .iter()
+                    .find(|x| x.id == wanted || x.name.to_lowercase() == wanted)
+                    .ok_or_else(|| AppError::field("stage", "invalid"))?;
+                let d = set_stage(st, ctx, id, &stage.id).await?;
+                Ok((json!({ "moved": d }), card(format!("Deal moved to {}", stage.name), format!("/c/{}/crm?deal={id}", ctx.id))))
+            }
+            "list_deals" => {
+                let customer = match s("customer") {
+                    Some(c) => Some(find_customer(st, ctx, &c).await?),
+                    None => None,
+                };
+                let mut deals = deals_json(st, ctx, customer, s("stage").as_deref()).await?;
+                deals.truncate(100);
+                Ok((json!({ "stages": settings(st, ctx).await?.stages, "deals": deals }), None))
+            }
+            "create_task" => {
+                let assignee_id = match s("assignee_email") {
+                    Some(email) => Some(
+                        sqlx::query_scalar::<_, Uuid>(
+                            "SELECT u.id FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND u.email = $2",
+                        )
+                        .bind(ctx.id)
+                        .bind(email.to_lowercase())
+                        .fetch_optional(&st.db)
+                        .await?
+                        .ok_or_else(|| AppError::field("assignee_email", "not_a_member"))?,
+                    ),
+                    None => None,
+                };
+                let customer_id = match s("customer") {
+                    Some(c) => Some(find_customer(st, ctx, &c).await?),
+                    None => None,
+                };
+                let deal_id = match s("deal") {
+                    Some(d) => Some(find_deal(st, ctx, &d).await?),
+                    None => None,
+                };
+                let req = TaskIn { title: s("title").unwrap_or_default(), notes: s("notes"), due_date: s("due_date"), assignee_id, customer_id, deal_id, done: None };
+                let t = insert_task(st, ctx, req).await?;
+                Ok((json!({ "created": t }), card(format!("Task: {}", t["title"].as_str().unwrap_or_default()), format!("/c/{}/crm?tab=tasks", ctx.id))))
+            }
+            "list_my_tasks" => {
+                let done = input["include_done"].as_bool().unwrap_or(false);
+                let mut tasks = tasks_json(st, ctx, true, done).await?;
+                tasks.truncate(100);
+                Ok((json!({ "tasks": tasks }), None))
+            }
+            _ => unreachable!("checked above"),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_needs_open_won_and_lost_stages() {
+        let mut s = Settings { stages: default_stages(), private_notes: false };
+        assert!(check_settings(&s).is_ok());
+        s.stages.retain(|x| x.kind != "lost");
+        assert!(check_settings(&s).is_err());
+        let mut dup = Settings { stages: default_stages(), private_notes: false };
+        dup.stages[1].id = "lead".into();
+        assert!(check_settings(&dup).is_err(), "stage ids are unique");
+    }
+}

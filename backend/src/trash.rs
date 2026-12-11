@@ -11,6 +11,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::company::{CompanyCtx, Role, open_doc};
+use crate::contracts::ContractData;
+use crate::crm;
 use crate::customers::CustomerData;
 use crate::documents::DocData;
 use crate::error::{AppError, AppResult};
@@ -21,7 +23,7 @@ use crate::{AppState, filings, rfc3339};
 pub const RETENTION_DAYS: i64 = 30;
 
 /// (type, SQL to trash, SQL to restore). Only draft invoices can be trashed.
-const KINDS: [(&str, &str, &str); 4] = [
+const KINDS: [(&str, &str, &str); 8] = [
     (
         "customer",
         "UPDATE customers SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
@@ -42,6 +44,26 @@ const KINDS: [(&str, &str, &str); 4] = [
         "document",
         "UPDATE documents SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
         "UPDATE documents SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
+    (
+        "deal",
+        "UPDATE crm_deals SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+        "UPDATE crm_deals SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
+    (
+        "note",
+        "UPDATE crm_notes SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+        "UPDATE crm_notes SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
+    (
+        "task",
+        "UPDATE crm_tasks SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+        "UPDATE crm_tasks SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
+    (
+        "contract",
+        "UPDATE contracts SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+        "UPDATE contracts SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
     ),
 ];
 
@@ -66,7 +88,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
-    const QUERIES: [(&str, &str); 4] = [
+    const QUERIES: [(&str, &str); 8] = [
         (
             "customer",
             "SELECT t.id, t.data, t.deleted_at, u.name FROM customers t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
@@ -82,6 +104,22 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         (
             "document",
             "SELECT t.id, t.data, t.deleted_at, u.name FROM documents t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
+        (
+            "deal",
+            "SELECT t.id, t.data, t.deleted_at, u.name FROM crm_deals t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
+        (
+            "note",
+            "SELECT t.id, t.data, t.deleted_at, u.name FROM crm_notes t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
+        (
+            "task",
+            "SELECT t.id, t.data, t.deleted_at, u.name FROM crm_tasks t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
+        (
+            "contract",
+            "SELECT t.id, t.data, t.deleted_at, u.name FROM contracts t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
         ),
     ];
     let mut out: Vec<(OffsetDateTime, Value)> = Vec::new();
@@ -100,6 +138,10 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
                     let e: ExpenseData = open_doc(&ctx.dek, "expenses", id, &data)?;
                     format!("{} · {} · {} {}", e.supplier_name, e.date, e.currency, e.net_amount + e.vat_amount)
                 }
+                "deal" => open_doc::<crm::DealData>(&ctx.dek, "crm_deals", id, &data)?.title,
+                "note" => open_doc::<crm::NoteData>(&ctx.dek, "crm_notes", id, &data)?.text.chars().take(80).collect(),
+                "task" => open_doc::<crm::TaskData>(&ctx.dek, "crm_tasks", id, &data)?.title,
+                "contract" => open_doc::<ContractData>(&ctx.dek, "contracts", id, &data)?.title,
                 _ => open_doc::<DocData>(&ctx.dek, "documents", id, &data)?.filename,
             };
             let deleted_at: OffsetDateTime = r.get("deleted_at");
@@ -152,6 +194,10 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
         "DELETE FROM invoices WHERE deleted_at < now() - interval '30 days' AND status = 'draft'",
         "DELETE FROM expenses WHERE deleted_at < now() - interval '30 days'",
         "DELETE FROM documents WHERE deleted_at < now() - interval '30 days'",
+        "DELETE FROM crm_deals WHERE deleted_at < now() - interval '30 days'",
+        "DELETE FROM crm_notes WHERE deleted_at < now() - interval '30 days'",
+        "DELETE FROM crm_tasks WHERE deleted_at < now() - interval '30 days'",
+        "DELETE FROM contracts WHERE deleted_at < now() - interval '30 days'",
     ] {
         total += sqlx::query(table).execute(db).await?.rows_affected();
     }

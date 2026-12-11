@@ -2,12 +2,13 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
-	import { errorText } from '#lib/state.svelte.ts';
+	import { canWrite, errorText } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { FilingsOverview } from '#lib/types.ts';
 	import FilingRow from '#lib/components/FilingRow.svelte';
 	import Notices from '#lib/components/Notices.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import FafExport from '#lib/components/FafExport.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let data = $state<FilingsOverview | null>(null);
@@ -64,6 +65,7 @@
 						{/if}
 					</section>
 				{/each}
+				{#if canWrite()}<FafExport {cid} />{/if}
 			{/if}
 		</div>
 	{/if}

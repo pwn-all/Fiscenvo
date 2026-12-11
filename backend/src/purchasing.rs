@@ -720,6 +720,8 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
     po.doc.sent_at = Some(now());
     po.doc.sent_to = to;
     save(st, ctx, &mut po).await?;
+    let data = json!({ "object": "purchase_order", "id": po.id, "number": po.number, "status": po.status });
+    crate::webhooks::emit(st, ctx.id, "purchase_order.sent", data).await;
     Ok(po)
 }
 
@@ -1133,6 +1135,10 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, commen
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, if approve { "expense.approved" } else { "expense.rejected" }, json!({ "expense_id": id })).await;
+    if approve {
+        let data = json!({ "object": "expense", "id": id, "status": "approved" });
+        crate::webhooks::emit(st, ctx.id, "expense.approved", data).await;
+    }
     e.approval = approval;
     e.decision = Some(json!(decision));
     if approve {

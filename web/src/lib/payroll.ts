@@ -33,6 +33,9 @@ export type RunLine = {
 	end: string;
 	days: number;
 	fixed_paid: string;
+	/** Imported runs: fixed pay as the payroll system paid it. */
+	paid_fixed?: string | null;
+	employer_costs?: string;
 	gross: string;
 	net: string;
 };
@@ -46,10 +49,25 @@ export type Run = {
 	approved_at?: string;
 	paid_on?: string;
 	paid_by?: string;
+	source?: 'imported' | null;
+	employer_costs?: string;
 };
-export type RunSummary = Pick<Run, 'id' | 'month' | 'status' | 'paid_on'> & { employees: number; gross: string; deductions: string; net: string };
+export type RunSummary = Pick<Run, 'id' | 'month' | 'status' | 'paid_on' | 'source'> & { employees: number; gross: string; deductions: string; net: string };
 
-export type PayrollSettings = { employer_id: string; routing_code: string; reference?: string; payment_account?: string };
+export type ImportPreset = { name: string; columns: Record<string, string>; date_format: string };
+export type PayrollSettings = { employer_id: string; routing_code: string; reference?: string; payment_account?: string; import_presets?: ImportPreset[] };
+
+// POST /payroll/import report (backend/src/payroll/import.rs).
+export type PayrollImportReport = {
+	dry_run: boolean;
+	month: string;
+	existing_run: string | null;
+	replaces_draft: boolean;
+	rows: { row: number; match: 'employee_id' | 'person_id' | 'emirates_id' | 'iban' | 'name' | 'new' | 'unknown'; employee_id: string | null; name: string; gross: string; deductions: string; net: string; employer_costs: string; errors: Record<string, string> }[];
+	problems: number;
+	new_employees: number;
+	totals: { employees: number; gross: string; deductions: string; net: string; employer_costs: string };
+};
 
 export type GratuityRow = {
 	employee_id: string;

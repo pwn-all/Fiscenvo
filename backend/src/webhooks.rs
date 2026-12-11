@@ -1,0 +1,605 @@
+//! Outbound webhooks for Zapier, Make, n8n, ERPs and CRMs (docs/WEBHOOKS.md).
+//!
+//! - **Thin events.** A delivery says what happened (`invoice.paid`, an id, a number, a status), never
+//!   amounts, names or other business data: those are encrypted with the company key, which the server
+//!   does not hold on its own. Receivers fetch details through the API with an API token.
+//! - **Signed.** `Fiscenvo-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`. The
+//!   secret is shown once and stored encrypted under the operator's `WEBHOOK_KEY` (HKDF per endpoint),
+//!   so the background worker can sign without a company key; a leaked `WEBHOOK_KEY` only lets someone
+//!   forge deliveries to these endpoints.
+//! - **Outbox.** Each event and endpoint is a row claimed with `FOR UPDATE SKIP LOCKED` and a lease:
+//!   every instance can deliver, each row at least once, and a crash only delays it. Failures retry with
+//!   exponential backoff for about three days; an endpoint failing again and again is paused and the
+//!   company's admins are alerted.
+//! - **Safe targets.** https only, public addresses only (checked when saved and when dialled), and the
+//!   data residency allow-list; `ALLOW_PRIVATE_WEBHOOKS` allows http and private networks for an
+//!   automation tool running next to the server (e.g. self-hosted n8n).
+
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post, routing::put};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, Role};
+use crate::crypto::{self, Secret32};
+use crate::error::{AppError, AppResult};
+use crate::validate::{Errors, Input};
+use crate::{AppState, rfc3339};
+
+/// Events a company can subscribe to.
+pub const EVENTS: &[&str] = &[
+    "invoice.issued",
+    "invoice.paid",
+    "invoice.partially_paid",
+    "credit_note.issued",
+    "payment.recorded",
+    "payment.deleted",
+    "quote.created",
+    "quote.converted",
+    "expense.created",
+    "expense.approved",
+    "customer.created",
+    "purchase_order.sent",
+    "filing.approved",
+    "filing.filed",
+    "bank.lines_imported",
+];
+/// Sent only by "Send test event", to that endpoint.
+const TEST_EVENT: &str = "webhook.test";
+/// Delays after each failed attempt: about 2.7 days in all, then the delivery is given up.
+const BACKOFF_SECS: &[i64] = &[60, 300, 1800, 7200, 18_000, 36_000, 43_200, 43_200, 43_200, 43_200];
+/// Consecutive failed attempts that pause an endpoint.
+const PAUSE_AFTER: i32 = 20;
+const MAX_ENDPOINTS: i64 = 20;
+
+/// Operator settings (env). Without `WEBHOOK_KEY` webhooks are off.
+#[derive(Clone, Default)]
+pub struct WebhookConfig {
+    pub key: Option<Secret32>,
+    /// `ALLOW_PRIVATE_WEBHOOKS`: http and private addresses (an automation tool on the same network).
+    pub allow_private: bool,
+}
+
+impl std::fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = if self.key.is_some() { "[set]" } else { "[unset]" };
+        f.debug_struct("WebhookConfig").field("key", &key).field("allow_private", &self.allow_private).finish()
+    }
+}
+
+impl WebhookConfig {
+    pub fn from_env() -> Self {
+        let key = std::env::var("WEBHOOK_KEY").ok().filter(|k| !k.trim().is_empty()).map(|k| {
+            let bytes = data_encoding::HEXLOWER_PERMISSIVE.decode(k.trim().as_bytes()).ok().filter(|b| b.len() == 32);
+            let bytes = bytes.unwrap_or_else(|| panic!("WEBHOOK_KEY must be 64 hex characters (openssl rand -hex 32)"));
+            let mut key = zeroize::Zeroizing::new([0u8; 32]);
+            key.copy_from_slice(&bytes);
+            key
+        });
+        let allow_private = std::env::var("ALLOW_PRIVATE_WEBHOOKS").is_ok_and(|v| v.trim() == "true");
+        Self { key, allow_private }
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/webhooks", get(list).post(create))
+        .route("/api/companies/{cid}/webhooks/{id}", put(update).delete(remove))
+        .route("/api/companies/{cid}/webhooks/{id}/deliveries", get(deliveries))
+        .route("/api/companies/{cid}/webhooks/{id}/test", post(test))
+        .route("/api/companies/{cid}/webhooks/{id}/deliveries/{did}/redeliver", post(redeliver))
+}
+
+fn secret_key(key: &Secret32, endpoint: Uuid) -> Secret32 {
+    crypto::hkdf32(key.as_slice(), endpoint.as_bytes(), b"fiscenvo webhook secret")
+}
+
+fn aad(endpoint: Uuid) -> Vec<u8> {
+    format!("webhook:{endpoint}").into_bytes()
+}
+
+/// `t=<ts>,v1=<hex>` for a body sent at `ts`.
+pub fn signature(secret: &str, ts: i64, body: &str) -> String {
+    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).expect("any key length");
+    mac.update(format!("{ts}.{body}").as_bytes());
+    format!("t={ts},v1={}", crypto::hex(&mac.finalize().into_bytes()))
+}
+
+// ---------------------------------------------------------------------------
+// Emitting
+// ---------------------------------------------------------------------------
+
+/// Records `kind` for every active endpoint of the company subscribed to it. Best effort, after the
+/// change committed (like `audit`). `data` holds only `object`, `id`, `number`, `status`-style fields.
+pub async fn emit(st: &AppState, company: Uuid, kind: &str, data: Value) {
+    if st.cfg.webhooks.key.is_none() {
+        return;
+    }
+    let res = sqlx::query(
+        "WITH targets AS (SELECT id FROM webhook_endpoints WHERE company_id = $2 AND active AND $3 = ANY(events)), \
+              event AS (INSERT INTO webhook_events (id, company_id, type, data) \
+                        SELECT $1, $2, $3, $4::jsonb WHERE EXISTS (SELECT 1 FROM targets) RETURNING id) \
+         INSERT INTO webhook_deliveries (id, endpoint_id, event_id) \
+         SELECT gen_random_uuid(), t.id, e.id FROM targets t, event e",
+    )
+    .bind(Uuid::now_v7())
+    .bind(company)
+    .bind(kind)
+    .bind(data.to_string())
+    .execute(&st.db)
+    .await;
+    if let Err(e) = res {
+        tracing::warn!("webhook event {kind} not recorded: {e}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delivery
+// ---------------------------------------------------------------------------
+
+/// Public-only https client, or (ALLOW_PRIVATE_WEBHOOKS) one that may reach the local network.
+fn client(allow_private: bool) -> &'static reqwest::Client {
+    static PUBLIC: OnceLock<reqwest::Client> = OnceLock::new();
+    static PRIVATE: OnceLock<reqwest::Client> = OnceLock::new();
+    let cell = if allow_private { &PRIVATE } else { &PUBLIC };
+    cell.get_or_init(|| crate::asp::client(allow_private))
+}
+
+/// Delivers the pending deliveries that are due; returns how many were attempted. Safe to run on every
+/// instance at once.
+pub async fn deliver_due(st: &AppState) -> AppResult<usize> {
+    let Some(key) = st.cfg.webhooks.key.clone() else { return Ok(0) };
+    let rows = sqlx::query(
+        "UPDATE webhook_deliveries d SET state = 'delivering', lease_until = now() + interval '2 minutes', \
+                attempts = d.attempts + 1 \
+         WHERE d.id IN (SELECT d2.id FROM webhook_deliveries d2 JOIN webhook_endpoints e ON e.id = d2.endpoint_id \
+                        WHERE e.active AND ((d2.state = 'pending' AND d2.next_attempt_at <= now()) \
+                              OR (d2.state = 'delivering' AND d2.lease_until < now())) \
+                        ORDER BY d2.next_attempt_at LIMIT 20 FOR UPDATE OF d2 SKIP LOCKED) \
+         RETURNING d.id, d.endpoint_id, d.event_id, d.attempts, d.created_at",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    // RETURNING has no order: send oldest first (retries can still reorder; events carry created_at).
+    let mut rows = rows;
+    rows.sort_by_key(|r| r.get::<OffsetDateTime, _>("created_at"));
+    for r in &rows {
+        deliver_one(st, &key, r.get("id"), r.get("endpoint_id"), r.get("event_id"), r.get("attempts")).await?;
+    }
+    Ok(rows.len())
+}
+
+async fn deliver_one(
+    st: &AppState,
+    key: &Secret32,
+    id: Uuid,
+    endpoint: Uuid,
+    event: Uuid,
+    attempts: i32,
+) -> AppResult<()> {
+    let e = sqlx::query("SELECT company_id, url, wrapped_secret FROM webhook_endpoints WHERE id = $1")
+        .bind(endpoint)
+        .fetch_one(&st.db)
+        .await?;
+    let ev = sqlx::query("SELECT type, data::text AS data, created_at FROM webhook_events WHERE id = $1")
+        .bind(event)
+        .fetch_one(&st.db)
+        .await?;
+    let company: Uuid = e.get("company_id");
+    let body = json!({
+        "id": event, "type": ev.get::<String, _>("type"), "created_at": rfc3339(ev.get("created_at")),
+        "company_id": company,
+        "data": serde_json::from_str::<Value>(&ev.get::<String, _>("data")).unwrap_or_default(),
+    })
+    .to_string();
+    let secret = crypto::decrypt(&secret_key(key, endpoint), &aad(endpoint), &e.get::<Vec<u8>, _>("wrapped_secret"))
+        .map_err(|_| AppError::internal("webhook secret does not open: WEBHOOK_KEY changed?"))?;
+    let secret = String::from_utf8_lossy(&secret).to_string();
+    let started = Instant::now();
+    let url: String = e.get("url");
+    let outcome: Result<u16, String> = match check_url(st, &url).await {
+        Err(code) => Err(code.to_string()),
+        Ok(url) => {
+            let sent = client(st.cfg.webhooks.allow_private)
+                .post(url)
+                .timeout(Duration::from_secs(10))
+                .header("content-type", "application/json")
+                .header("fiscenvo-signature", signature(&secret, OffsetDateTime::now_utc().unix_timestamp(), &body))
+                .header("fiscenvo-event-id", event.to_string())
+                .body(body)
+                .send()
+                .await;
+            match sent {
+                Ok(res) if res.status().is_success() => Ok(res.status().as_u16()),
+                Ok(res) => Err(format!("HTTP {}", res.status().as_u16())),
+                // The error text can hold the URL with its query string: keep only the kind.
+                Err(e) if e.is_timeout() => Err("timeout".into()),
+                Err(e) if e.is_connect() => Err("connect_failed".into()),
+                Err(_) => Err("request_failed".into()),
+            }
+        }
+    };
+    let ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+    match outcome {
+        Ok(code) => {
+            sqlx::query(
+                "UPDATE webhook_deliveries SET state = 'delivered', last_status = $2, last_error = NULL, duration_ms = $3, \
+                        delivered_at = now(), lease_until = NULL WHERE id = $1",
+            )
+            .bind(id)
+            .bind(i32::from(code))
+            .bind(ms)
+            .execute(&st.db)
+            .await?;
+            sqlx::query("UPDATE webhook_endpoints SET failures = 0 WHERE id = $1")
+                .bind(endpoint)
+                .execute(&st.db)
+                .await?;
+        }
+        Err(err) => {
+            let status: Option<i32> = err.strip_prefix("HTTP ").and_then(|c| c.parse().ok());
+            let gap = BACKOFF_SECS.get((attempts - 1).max(0) as usize).copied();
+            sqlx::query(
+                "UPDATE webhook_deliveries SET state = $2, last_status = $3, last_error = $4, duration_ms = $5, \
+                        next_attempt_at = now() + make_interval(secs => $6), lease_until = NULL WHERE id = $1",
+            )
+            .bind(id)
+            .bind(if gap.is_some() { "pending" } else { "failed" })
+            .bind(status)
+            .bind(&err)
+            .bind(ms)
+            .bind(gap.unwrap_or(0) as f64)
+            .execute(&st.db)
+            .await?;
+            let paused: Option<bool> = sqlx::query_scalar(
+                "UPDATE webhook_endpoints SET failures = failures + 1, \
+                        active = CASE WHEN failures + 1 >= $2 THEN false ELSE active END, \
+                        paused_reason = CASE WHEN failures + 1 >= $2 THEN 'failing' ELSE paused_reason END \
+                 WHERE id = $1 AND active RETURNING NOT active",
+            )
+            .bind(endpoint)
+            .bind(PAUSE_AFTER)
+            .fetch_optional(&st.db)
+            .await?;
+            if paused == Some(true) {
+                crate::audit(&st.db, Some(company), None, "webhook.paused", json!({ "endpoint_id": endpoint }), "")
+                    .await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delivers due events every few seconds and prunes old ones hourly. Runs on every instance.
+pub async fn worker(st: AppState) {
+    let mut round: u64 = 0;
+    loop {
+        if let Err(e) = deliver_due(&st).await {
+            tracing::warn!("webhook delivery failed: {e:?}");
+        }
+        if round % 1200 == 0 {
+            let _ = sqlx::query("DELETE FROM webhook_events WHERE created_at < now() - interval '30 days'")
+                .execute(&st.db)
+                .await;
+        }
+        round += 1;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoints (owner and admin, browser sessions only)
+// ---------------------------------------------------------------------------
+
+/// A public https URL on the residency allow-list, or `ALLOW_PRIVATE_WEBHOOKS`.
+async fn check_url(st: &AppState, raw: &str) -> Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "invalid_url")?;
+    let private_ok = st.cfg.webhooks.allow_private;
+    if url.scheme() != "https" && !(private_ok && url.scheme() == "http") {
+        return Err("https_required");
+    }
+    let host = url.host_str().ok_or("invalid_url")?.to_string();
+    if !st.cfg.outbound_allowed(&host) {
+        return Err("residency_blocked");
+    }
+    if !private_ok {
+        // Resolved now for a clear error; the client's resolver checks again when it dials.
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host.trim_start_matches('[').trim_end_matches(']'), port)),
+        )
+        .await
+        .map_err(|_| "unresolved")?
+        .map_err(|_| "unresolved")?
+        .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| !crate::asp::is_public(a.ip())) {
+            return Err("private_address");
+        }
+    }
+    Ok(url)
+}
+
+fn admin_session(ctx: &CompanyCtx) -> AppResult<()> {
+    if ctx.auth.token.is_some() {
+        return Err(AppError::forbidden());
+    }
+    ctx.require(Role::Admin)
+}
+
+fn endpoint_json(r: &sqlx::postgres::PgRow) -> Value {
+    json!({
+        "id": r.get::<Uuid, _>("id"), "url": r.get::<String, _>("url"), "description": r.get::<String, _>("description"),
+        "events": r.get::<Vec<String>, _>("events"), "active": r.get::<bool, _>("active"),
+        "paused_reason": r.get::<Option<String>, _>("paused_reason"), "failures": r.get::<i32, _>("failures"),
+        "created_at": rfc3339(r.get("created_at")),
+    })
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    admin_session(&ctx)?;
+    let rows = sqlx::query(
+        "SELECT id, url, description, events, active, paused_reason, failures, created_at FROM webhook_endpoints \
+         WHERE company_id = $1 ORDER BY created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(Json(json!({
+        "enabled": st.cfg.webhooks.key.is_some(),
+        "events": EVENTS,
+        "endpoints": rows.iter().map(endpoint_json).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EndpointIn {
+    url: Option<String>,
+    description: Option<String>,
+    events: Option<Vec<String>>,
+    active: Option<bool>,
+}
+
+async fn validate(st: &AppState, req: &EndpointIn, creating: bool) -> AppResult<()> {
+    let mut e = Errors::default();
+    match &req.url {
+        Some(url) => {
+            if let Err(code) = check_url(st, url).await {
+                e.add("url", code);
+            }
+        }
+        None if creating => e.add("url", "required"),
+        None => {}
+    }
+    match &req.events {
+        Some(ev) if ev.is_empty() => e.add("events", "required"),
+        Some(ev) if ev.iter().any(|x| !EVENTS.contains(&x.as_str())) => e.add("events", "invalid"),
+        None if creating => e.add("events", "required"),
+        _ => {}
+    }
+    e.opt_text("description", &req.description, 200);
+    e.finish()
+}
+
+async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<EndpointIn>) -> AppResult<Response> {
+    admin_session(&ctx)?;
+    let Some(key) = st.cfg.webhooks.key.clone() else {
+        return Err(AppError::conflict("webhooks_disabled", "The server has no WEBHOOK_KEY: webhooks are off"));
+    };
+    validate(&st, &req, true).await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_endpoints WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    if count >= MAX_ENDPOINTS {
+        return Err(AppError::field("url", "too_many"));
+    }
+    let id = Uuid::now_v7();
+    let secret = format!("whsec_{}", crypto::b64u(&crypto::random_bytes::<32>()));
+    let mut events = req.events.unwrap_or_default();
+    events.sort();
+    events.dedup();
+    let row = sqlx::query(
+        "INSERT INTO webhook_endpoints (id, company_id, url, description, events, wrapped_secret, created_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         RETURNING id, url, description, events, active, paused_reason, failures, created_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(req.url.unwrap_or_default().trim())
+    .bind(req.description.unwrap_or_default().trim())
+    .bind(&events)
+    .bind(crypto::encrypt(&secret_key(&key, id), &aad(id), secret.as_bytes()))
+    .bind(ctx.auth.user_id)
+    .fetch_one(&st.db)
+    .await?;
+    ctx.audit(&st.db, "webhook.created", json!({ "endpoint_id": id, "events": events })).await;
+    // The secret is shown once.
+    Ok((StatusCode::CREATED, Json(json!({ "endpoint": endpoint_json(&row), "secret": secret }))).into_response())
+}
+
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<EndpointIn>,
+) -> AppResult<Json<Value>> {
+    admin_session(&ctx)?;
+    validate(&st, &req, false).await?;
+    let mut events = req.events.clone();
+    if let Some(ev) = events.as_mut() {
+        ev.sort();
+        ev.dedup();
+    }
+    // Resuming clears the failure count and the pause reason.
+    let row = sqlx::query(
+        "UPDATE webhook_endpoints SET url = COALESCE($3, url), description = COALESCE($4, description), \
+                events = COALESCE($5, events), active = COALESCE($6, active), \
+                failures = CASE WHEN $6 THEN 0 ELSE failures END, \
+                paused_reason = CASE WHEN $6 IS NULL THEN paused_reason WHEN $6 THEN NULL ELSE 'paused' END \
+         WHERE id = $1 AND company_id = $2 \
+         RETURNING id, url, description, events, active, paused_reason, failures, created_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(req.url.as_deref().map(str::trim))
+    .bind(req.description.as_deref().map(str::trim))
+    .bind(events)
+    .bind(req.active)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let action = match req.active {
+        Some(false) => "webhook.paused",
+        Some(true) => "webhook.resumed",
+        None => "webhook.updated",
+    };
+    ctx.audit(&st.db, action, json!({ "endpoint_id": id })).await;
+    Ok(Json(endpoint_json(&row)))
+}
+
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    admin_session(&ctx)?;
+    let done = sqlx::query("DELETE FROM webhook_endpoints WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, "webhook.deleted", json!({ "endpoint_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn owned(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let found: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM webhook_endpoints WHERE id = $1 AND company_id = $2)")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    if found { Ok(()) } else { Err(AppError::not_found()) }
+}
+
+/// The latest 50 deliveries: status and timing only (no response bodies are kept).
+async fn deliveries(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    admin_session(&ctx)?;
+    owned(&st, &ctx, id).await?;
+    let rows = sqlx::query(
+        "SELECT d.id, d.event_id, ev.type, d.state, d.attempts, d.last_status, d.last_error, d.duration_ms, \
+                d.created_at, d.delivered_at, d.next_attempt_at \
+         FROM webhook_deliveries d JOIN webhook_events ev ON ev.id = d.event_id \
+         WHERE d.endpoint_id = $1 ORDER BY d.created_at DESC LIMIT 50",
+    )
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<Uuid, _>("id"), "event_id": r.get::<Uuid, _>("event_id"), "type": r.get::<String, _>("type"),
+                "state": r.get::<String, _>("state"), "attempts": r.get::<i32, _>("attempts"),
+                "last_status": r.get::<Option<i32>, _>("last_status"), "last_error": r.get::<Option<String>, _>("last_error"),
+                "duration_ms": r.get::<Option<i32>, _>("duration_ms"), "created_at": rfc3339(r.get("created_at")),
+                "delivered_at": r.get::<Option<OffsetDateTime>, _>("delivered_at").map(rfc3339),
+                "next_attempt_at": rfc3339(r.get("next_attempt_at")),
+            })
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+/// Sends a `webhook.test` event to this endpoint now and reports the outcome.
+async fn test(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    admin_session(&ctx)?;
+    owned(&st, &ctx, id).await?;
+    let Some(key) = st.cfg.webhooks.key.clone() else {
+        return Err(AppError::conflict("webhooks_disabled", "The server has no WEBHOOK_KEY: webhooks are off"));
+    };
+    st.guard.hit(&format!("webhook-test:{id}"), 10, 600).await?;
+    let (event, delivery) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut tx = st.db.begin().await?;
+    sqlx::query("INSERT INTO webhook_events (id, company_id, type, data) VALUES ($1, $2, $3, $4::jsonb)")
+        .bind(event)
+        .bind(ctx.id)
+        .bind(TEST_EVENT)
+        .bind(json!({ "object": "webhook_endpoint", "id": id }).to_string())
+        .execute(&mut *tx)
+        .await?;
+    // Claimed straight away (attempt 1) so the worker leaves it to this request.
+    sqlx::query(
+        "INSERT INTO webhook_deliveries (id, endpoint_id, event_id, state, attempts, lease_until) \
+         VALUES ($1, $2, $3, 'delivering', 1, now() + interval '2 minutes')",
+    )
+    .bind(delivery)
+    .bind(id)
+    .bind(event)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    deliver_one(&st, &key, delivery, id, event, 1).await?;
+    let r = sqlx::query("SELECT state, last_status, last_error, duration_ms FROM webhook_deliveries WHERE id = $1")
+        .bind(delivery)
+        .fetch_one(&st.db)
+        .await?;
+    Ok(Json(json!({
+        "ok": r.get::<String, _>("state") == "delivered", "status": r.get::<Option<i32>, _>("last_status"),
+        "error": r.get::<Option<String>, _>("last_error"), "duration_ms": r.get::<Option<i32>, _>("duration_ms"),
+    })))
+}
+
+/// Queues a delivery again (a failed one, or one the receiver lost).
+async fn redeliver(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, did)): Path<(Uuid, Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    admin_session(&ctx)?;
+    owned(&st, &ctx, id).await?;
+    let done = sqlx::query(
+        "UPDATE webhook_deliveries SET state = 'pending', next_attempt_at = now(), attempts = 0, lease_until = NULL \
+         WHERE id = $1 AND endpoint_id = $2 AND state <> 'delivering'",
+    )
+    .bind(did)
+    .bind(id)
+    .execute(&st.db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn signature_matches_the_documented_recipe() {
+        // HMAC-SHA256("whsec_test", "1700000000.{}") computed independently (Python hmac).
+        let s = super::signature("whsec_test", 1_700_000_000, "{}");
+        assert_eq!(s, "t=1700000000,v1=35495024f4ef3f94e5a93e22221544c4b75e9a42300cd965ab81cb85cd994e91");
+    }
+}

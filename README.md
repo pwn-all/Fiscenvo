@@ -138,7 +138,8 @@ Fiscenvo is the opposite:
 - **Group consolidation** of your companies: profit and loss, balance sheet and trial balance with
   the trade between them eliminated by TRN ([details](docs/CONSOLIDATION.md)).
 - **Bank** ([details](docs/BANK.md)):
-  - statement import: CSV with mapping, MT940, CAMT.053;
+  - statement import: CSV with mapping, MT940, CAMT.053, or live bank feeds through a separately deployed
+    bank bridge ([details](docs/BANK-CONNECTORS.md));
   - reconciliation suggestions, one-click payment recording, AI categorisation, rules and bulk
     acceptance.
 - **Payroll** ([details](docs/PAYROLL.md)):
@@ -160,6 +161,9 @@ Fiscenvo is the opposite:
   level is a setting.
 - **Voice control** in the assistant: speak, hear the answer, or use the hands-free conversation mode.
   Speech recognition runs on OpenAI, xAI or Google, with the browser as a fallback ([details](docs/VOICE.md)).
+- **The assistant in Telegram and WhatsApp** (optional, per company): text or voice notes, Confirm buttons
+  for critical actions, one chat per company. It lets the server open a linked company's key without a
+  signed-in member, so read [the trade-off](docs/MESSENGERS.md#security-trade-off) first.
 
 **Payments**
 
@@ -277,6 +281,10 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 | `STRIPE_API_URL` | `https://api.stripe.com` | Override only for testing; the Stripe key is configured per company in the app. |
 | `DATA_RESIDENCY` | `off` | `ae`: company data is only sent to the hosts in `RESIDENCY_ALLOWED_HOSTS`; other providers are blocked and switched off in the app. |
 | `RESIDENCY_ALLOWED_HOSTS` | – | Comma-separated in-country host names, e.g. an AI gateway, your ASP and your SMTP server. |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_USERNAME` / `TELEGRAM_WEBHOOK_SECRET` | – (off) | A Telegram bot for the assistant ([setup](docs/MESSENGERS.md#telegram)). |
+| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` / `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_NUMBER` | – (off) | A WhatsApp Cloud API number for the assistant ([setup](docs/MESSENGERS.md#whatsapp-meta-whatsapp-cloud-api)). |
+| `MESSENGER_KEY` | – | 32 bytes in hex (`openssl rand -hex 32`), required with Telegram or WhatsApp: encrypts linked chats' secrets. Keep it in a secret store. |
+| `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (off) | The bank bridge for live bank feeds ([protocol](docs/BANK-CONNECTORS.md)). |
 | `RUST_LOG` | `info` | Log filter. |
 | `LOG_FORMAT` | text | `json`: one JSON object per line for a SIEM; security events use the `security` target. |
 

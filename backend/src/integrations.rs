@@ -163,9 +163,9 @@ async fn grant_targets(st: &AppState, auth: &Auth, ids: &[Uuid]) -> AppResult<Ve
 }
 
 /// Creates a token with its own key pair and seals each granted company's key to it. Returns its id
-/// and secret (shown once, never stored).
+/// and secret (shown once, never stored). `kind` is `api`, or `messenger` for a linked chat.
 #[allow(clippy::too_many_arguments)]
-async fn insert_token(
+pub(crate) async fn insert_token(
     st: &AppState,
     user: &Session,
     home: Uuid,
@@ -175,14 +175,35 @@ async fn insert_token(
     days: Option<i32>,
     client: Option<Uuid>,
     active: bool,
+    kind: &str,
+) -> AppResult<(Uuid, Secret32)> {
+    let mut tx = st.db.begin().await?;
+    let out = insert_token_tx(&mut tx, user, home, grants, name, scope, days, client, active, kind).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// `insert_token` inside the caller's transaction: a messenger link commits its token, grant and link
+/// row together.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_token_tx(
+    tx: &mut sqlx::PgConnection,
+    user: &Session,
+    home: Uuid,
+    grants: &[CompanyCtx],
+    name: &str,
+    scope: Scope,
+    days: Option<i32>,
+    client: Option<Uuid>,
+    active: bool,
+    kind: &str,
 ) -> AppResult<(Uuid, Secret32)> {
     let id = Uuid::now_v7();
     let (secret, (key, public)) = (crypto::random_key(), crypto::keypair());
-    let mut tx = st.db.begin().await?;
     sqlx::query(
         "INSERT INTO api_tokens (id, user_id, company_id, client_id, name, scope, secret_hash, wrapped_secret_key, \
-                                 public_key, active, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() + make_interval(days => $11))",
+                                 public_key, active, expires_at, kind) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() + make_interval(days => $11), $12)",
     )
     .bind(id)
     .bind(user.user_id)
@@ -195,6 +216,7 @@ async fn insert_token(
     .bind(public.as_slice())
     .bind(active)
     .bind(days)
+    .bind(kind)
     .execute(&mut *tx)
     .await?;
     for g in grants {
@@ -219,7 +241,6 @@ async fn insert_token(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
     Ok((id, secret))
 }
 
@@ -235,21 +256,28 @@ pub(crate) async fn drop_orphans(db: &mut sqlx::PgConnection) -> AppResult<()> {
 
 /// Unlocks the session behind a token, or `invalid_token`.
 pub async fn token_session(st: &AppState, raw: &str, ip: &str) -> AppResult<Session> {
+    let (id, secret) = parse_token(PREFIX, raw).ok_or_else(|| AppError::unauthorized("invalid_token"))?;
+    open_token(st, id, secret.as_slice(), ip, "api").await
+}
+
+/// Opens a token of `kind` with its secret: `api` for HTTP and MCP clients, `messenger` for a linked
+/// chat (whose secret only the server holds, under MESSENGER_KEY, so it never authenticates HTTP).
+pub(crate) async fn open_token(st: &AppState, id: Uuid, secret: &[u8], ip: &str, kind: &str) -> AppResult<Session> {
     let invalid = || AppError::unauthorized("invalid_token");
-    let (id, secret) = parse_token(PREFIX, raw).ok_or_else(invalid)?;
     let row = sqlx::query(
         "SELECT t.user_id, t.name, t.scope, t.secret_hash, t.wrapped_secret_key, t.public_key, t.last_used_at, \
                 u.email, u.name AS user_name, \
                 ARRAY(SELECT k.company_id FROM token_company_keys k JOIN companies c ON c.id = k.company_id \
                       WHERE k.token_id = t.id AND c.ai_enabled ORDER BY k.company_id) AS companies \
          FROM api_tokens t JOIN users u ON u.id = t.user_id \
-         WHERE t.id = $1 AND t.active AND (t.expires_at IS NULL OR t.expires_at > now())",
+         WHERE t.id = $1 AND t.kind = $2 AND t.active AND (t.expires_at IS NULL OR t.expires_at > now())",
     )
     .bind(id)
+    .bind(kind)
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(invalid)?;
-    if !crypto::ct_eq(token_hash(secret.as_slice(), id).as_slice(), &row.get::<Vec<u8>, _>("secret_hash")) {
+    if !crypto::ct_eq(token_hash(secret, id).as_slice(), &row.get::<Vec<u8>, _>("secret_hash")) {
         return Err(invalid());
     }
     let companies: Vec<Uuid> = row.get("companies");
@@ -257,12 +285,9 @@ pub async fn token_session(st: &AppState, raw: &str, ip: &str) -> AppResult<Sess
         return Err(invalid()); // nothing left to reach: the connector must be approved again
     }
     let user_id: Uuid = row.get("user_id");
-    let token_secret = crypto::decrypt_key(
-        &token_key(secret.as_slice(), id),
-        &key_aad(id),
-        &row.get::<Vec<u8>, _>("wrapped_secret_key"),
-    )
-    .map_err(|_| invalid())?;
+    let token_secret =
+        crypto::decrypt_key(&token_key(secret, id), &key_aad(id), &row.get::<Vec<u8>, _>("wrapped_secret_key"))
+            .map_err(|_| invalid())?;
     st.guard.hit(&format!("token:{id}"), 600, 60).await?;
     let last: Option<OffsetDateTime> = row.get("last_used_at");
     if last.is_none_or(|t| (OffsetDateTime::now_utc() - t).whole_seconds() > 60) {
@@ -293,9 +318,20 @@ pub async fn token_session(st: &AppState, raw: &str, ip: &str) -> AppResult<Sess
 // HTTP API access rules for tokens
 // ---------------------------------------------------------------------------
 
-/// Company paths a token never reaches: team, keys, tokens, the company's mail server, and the
-/// in-app chat (whose confirmations are meant for a person).
-const SESSION_ONLY: &[&str] = &["members", "invitations", "rotate-key", "recovery-key", "tokens", "smtp", "chats"];
+/// Company paths a token never reaches: team, keys, tokens, the company's mail server, bank feeds, and
+/// the in-app chat (whose confirmations are meant for a person).
+const SESSION_ONLY: &[&str] = &[
+    "members",
+    "invitations",
+    "rotate-key",
+    "recovery-key",
+    "tokens",
+    "smtp",
+    "chats",
+    "messengers",
+    "bank-feeds",
+    "webhooks",
+];
 /// Settings, changed with PUT, need the full scope.
 const SETTINGS: &[&str] = &["", "logo", "einvoicing", "tax-settings", "filing-provider", "ai", "payment-settings"];
 /// Last path segments of critical POSTs (irreversible or with an external effect).
@@ -372,7 +408,8 @@ async fn create_token(State(st): State<AppState>, ctx: CompanyCtx, Input(req): I
     }
     st.guard.hit(&format!("token-create:{}", ctx.auth.user_id), 20, 3600).await?;
     let grants = grant_targets(&st, &ctx.auth, &req.company_ids.unwrap_or_else(|| vec![ctx.id])).await?;
-    let (id, secret) = insert_token(&st, &ctx.auth, ctx.id, &grants, name, scope, req.expires_days, None, true).await?;
+    let (id, secret) =
+        insert_token(&st, &ctx.auth, ctx.id, &grants, name, scope, req.expires_days, None, true, "api").await?;
     for g in &grants {
         g.audit(&st.db, "token.created", json!({ "token_id": id, "name": name, "scope": scope.as_str() })).await;
     }
@@ -396,7 +433,7 @@ async fn list_tokens(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
          LEFT JOIN LATERAL (SELECT max(expires_at) AS until FROM oauth_refresh_tokens \
                             WHERE token_id = t.id AND used_at IS NULL) r ON true \
          WHERE t.id IN (SELECT token_id FROM token_company_keys WHERE company_id = $1) \
-           AND t.active AND (t.user_id = $2 OR $3) ORDER BY t.created_at DESC",
+           AND t.kind = 'api' AND t.active AND (t.user_id = $2 OR $3) ORDER BY t.created_at DESC",
     )
     .bind(ctx.id)
     .bind(ctx.auth.user_id)
@@ -428,7 +465,7 @@ async fn revoke_token(
 ) -> AppResult<StatusCode> {
     let row = sqlx::query(
         "SELECT t.name, t.user_id FROM api_tokens t JOIN token_company_keys k ON k.token_id = t.id \
-         WHERE t.id = $1 AND k.company_id = $2",
+         WHERE t.id = $1 AND k.company_id = $2 AND t.kind = 'api'",
     )
     .bind(id)
     .bind(ctx.id)
@@ -681,7 +718,8 @@ async fn authorize(State(st): State<AppState>, auth: Auth, Input(req): Input<Aut
         .await?;
 
     let (token_id, secret) =
-        insert_token(&st, &auth, grants[0].id, &grants, &client_name, scope, Some(1), Some(client_id), false).await?;
+        insert_token(&st, &auth, grants[0].id, &grants, &client_name, scope, Some(1), Some(client_id), false, "api")
+            .await?;
     let code: [u8; 32] = crypto::random_bytes();
     sqlx::query(
         "INSERT INTO oauth_codes (code_hash, token_id, client_id, redirect_uri, code_challenge, wrapped_token_secret, expires_at) \
@@ -1071,7 +1109,7 @@ async fn tools_call(st: &AppState, auth: &Auth, token: &TokenInfo, params: &Valu
     if ctx.role < tool.min_role {
         return Ok(tool_error(&format!("Your role ({}) cannot use {name}", ctx.role.as_str())));
     }
-    if tool.access > token.scope.max_access() {
+    if registry::effective_access(tool, &args) > token.scope.max_access() {
         return Ok(tool_error(&format!(
             "This connection's scope ({}) does not allow {name}; reconnect with the full scope to allow critical actions",
             token.scope.as_str()

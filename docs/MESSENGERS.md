@@ -1,0 +1,147 @@
+# The assistant in Telegram and WhatsApp
+
+Members can talk to the Fiscenvo assistant from a Telegram bot or a WhatsApp business number, by text
+or voice note. It is the same assistant as the chat in the app, with the same tools, the member's own
+role, and the same rule that actions which issue, send or delete wait for a person's Confirm.
+
+> [!IMPORTANT]
+> **This relaxes one security property, for the companies that opt in.** Everywhere else, the server
+> cannot open a company's data unless a member is signed in or an AI token presents its secret. A bot
+> must answer when a message arrives, with nobody signed in, so for a linked chat the server can open
+> that company's key on its own. Read [the trade-off](#security-trade-off) before switching it on.
+
+## How it works
+
+1. **The operator** configures a bot (Telegram, WhatsApp or both) with the environment variables
+   below. Without them the feature is hidden.
+2. **An owner or admin** switches AI on for the company, then switches on *Assistant in Telegram and
+   WhatsApp* in Settings → Integrations, with an explicit consent. Who and when are recorded.
+3. **Each member** links their own chat in Settings → Integrations: *Connect Telegram* opens
+   `https://t.me/<bot>?start=<code>`, *Connect WhatsApp* opens `https://wa.me/<number>?text=link <code>`
+   (also as a QR code). The code is single-use and valid for 10 minutes. The bot confirms the company and
+   the member's role.
+4. From then on the chat talks to that company. `/stop` (or `stop`) in the chat disconnects it, `/help`
+   explains what the bot can do. One chat reaches one company; linking it again replaces the old link.
+
+**Voice notes** are downloaded from the platform, transcribed with the company's speech-to-text
+provider (Settings → AI assistant → Voice) and answered like text; the bot first shows what it heard.
+
+**Confirmations:** a critical action (issue an invoice, email it, cancel a payment…) comes back as a
+message with *Confirm* and *Cancel* buttons (Telegram inline keyboard, WhatsApp reply buttons). A button
+only works in the chat whose conversation prepared it. In messengers a person always confirms, even
+when the company lets the in-app assistant act without asking.
+
+The conversation is a normal chat of the member: encrypted with the company key, visible in the app's
+chat history, deleted 90 days after the last message.
+
+## Security trade-off
+
+| | API tokens and AI connectors | Messenger links |
+| --- | --- | --- |
+| Key pair, company key sealed to it | yes | yes (the link is a token of kind `messenger`) |
+| Who holds the secret that opens it | the client (AI app, script) | until the code is used: nobody (wrapped under the one-time code); after: **the server**, encrypted under `MESSENGER_KEY` |
+| Covered by key rotation, member removal, AI switch-off | yes | yes |
+| Can authenticate an HTTP API request | yes | **never** |
+
+What this means:
+
+- A stolen database alone still opens nothing: link secrets are encrypted under a key derived from
+  `MESSENGER_KEY`, which lives only in the server's environment.
+- A link code that is never used gives the server nothing: until the code arrives from the member's
+  chat, the link's secret is wrapped under the code itself (stored only as a hash). Unused codes expire
+  after 10 minutes and are deleted, token and grant included.
+- Someone who controls the running server (or has the database **and** `MESSENGER_KEY`) can read the
+  data of companies that have **linked** chats. Keep `MESSENGER_KEY` in a secret store, never in the
+  repository.
+- **If `MESSENGER_KEY` leaks, replace it and restart.** At start-up the server revokes every link made
+  under another key (each link records a fingerprint of its key, never the key) and logs how many. The
+  key of each affected company is rotated the next time an owner or admin opens it in the app, so data
+  written afterwards is safe from the old key. Members then link their chats again.
+- Messages to bots pass through Telegram's or Meta's servers and are **not end-to-end encrypted** for
+  bots. Do not switch this on where company data must not leave the UAE.
+- The chat id is never stored, only a keyed hash of it (on WhatsApp the chat id is the phone number).
+- Group chats are ignored: company data only goes to a private chat.
+- **Revocation:** `/stop` in the chat; *Disconnect* in Settings (a member for their own links, owners
+  and admins for everyone's); removing the member; switching AI off; switching the messenger assistant
+  off (this also revokes codes not used yet). The last two also **rotate the company key**. Settings
+  keep showing linked chats and the switch even after the operator removes a bot, so they can still be
+  revoked.
+- Every message re-checks that the link exists, the person is still a member (and uses their current
+  role), and AI and the messenger assistant are still on.
+- Audit trail: `messenger.enabled`, `messenger.disabled`, `messenger.linked`, `messenger.unlinked`, and
+  each assistant turn as `ai.agent` with `via_token: Telegram|WhatsApp` (no message text). Owners and
+  admins are emailed when the switch changes; members when a chat is linked to their account.
+
+## Data residency
+
+With `DATA_RESIDENCY=ae` the bots only work when their API hosts are in `RESIDENCY_ALLOWED_HOSTS`
+(`api.telegram.org`; `graph.facebook.com` and, for WhatsApp voice notes, the media host Meta returns,
+usually `lookaside.fbsbx.com`). Telegram and Meta process messages outside the UAE, so a deployment
+that must keep data in the country should leave messengers off.
+
+## Operator setup
+
+Generate the server key once: `openssl rand -hex 32` → `MESSENGER_KEY`.
+
+### Telegram
+
+1. Talk to [@BotFather](https://t.me/BotFather): `/newbot`, pick a name and a username ending in `bot`.
+   Copy the token.
+2. Optional: `/setprivacy` → *Enable* (the bot only reads messages sent to it).
+3. Set the variables and restart. At start-up the server registers its webhook
+   (`setWebhook` to `PUBLIC_URL/api/messengers/telegram`, with `TELEGRAM_WEBHOOK_SECRET` as the secret
+   token, for `message` and `callback_query` updates) and logs the result.
+
+| Variable | Value |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | the token from BotFather |
+| `TELEGRAM_BOT_USERNAME` | the bot's username, without `@` |
+| `TELEGRAM_WEBHOOK_SECRET` | a random string (A–Z, a–z, 0–9, `_`, `-`), e.g. `openssl rand -hex 24` |
+
+### WhatsApp (Meta WhatsApp Cloud API)
+
+1. In [Meta for Developers](https://developers.facebook.com/), create an app of type *Business* and add
+   the *WhatsApp* product. Add and verify the business phone number.
+2. Note the **phone number ID** (WhatsApp → API setup) and create a **permanent access token** for a
+   system user with the `whatsapp_business_messaging` permission (Business settings → System users).
+3. Copy the **app secret** (App settings → Basic).
+4. WhatsApp → Configuration → Webhook: callback URL `PUBLIC_URL/api/messengers/whatsapp`, verify token
+   = `WHATSAPP_VERIFY_TOKEN`; subscribe to the `messages` field.
+
+| Variable | Value |
+| --- | --- |
+| `WHATSAPP_ACCESS_TOKEN` | the permanent token |
+| `WHATSAPP_PHONE_NUMBER_ID` | the phone number ID |
+| `WHATSAPP_APP_SECRET` | the app secret (checks `X-Hub-Signature-256` on every delivery) |
+| `WHATSAPP_VERIFY_TOKEN` | any random string, also entered in Meta's webhook settings |
+| `WHATSAPP_NUMBER` | the business number in international format, for `wa.me` links |
+| `WHATSAPP_API_URL` | optional, default `https://graph.facebook.com/v24.0`; move to a newer Graph API version when Meta retires this one |
+
+Business-initiated messages need approved templates; the bot only ever **replies** to a message the
+member sent, within WhatsApp's 24-hour service window, so no template is needed.
+
+All variables of a platform must be set together, and `MESSENGER_KEY` whenever any platform is set;
+otherwise the server refuses to start. `TELEGRAM_API_URL` and `WHATSAPP_API_URL` exist for tests.
+
+## Webhooks
+
+| Method | Path | Checked by |
+| --- | --- | --- |
+| POST | `/api/messengers/telegram` | header `X-Telegram-Bot-Api-Secret-Token` (constant-time) |
+| GET | `/api/messengers/whatsapp` | `hub.verify_token` (Meta's subscription check; echoes `hub.challenge`) |
+| POST | `/api/messengers/whatsapp` | `X-Hub-Signature-256`: HMAC-SHA256 of the raw body with the app secret |
+
+Bodies are limited to 256 KB. WhatsApp deliveries for other business numbers of the same Meta app are
+ignored (`metadata.phone_number_id` must be `WHATSAPP_PHONE_NUMBER_ID`).
+
+Each delivery is **stored before it is acknowledged**, encrypted under a key derived from
+`MESSENGER_KEY`; if the database is unavailable the webhook answers `503` and the platform retries.
+Each Telegram `update_id` and WhatsApp message id is stored once (platforms retry deliveries), then
+answered in the background, and its payload is deleted once handled. Deliveries of one chat run in
+arrival order, one at a time across instances (a lease per link). A worker on every instance picks up
+deliveries not handled at once, every few seconds. A delivery interrupted mid-turn by a restart is not
+run again, because its actions may already be done; the chat gets a message asking the member to check
+before repeating it.
+
+Each link is limited to 30 assistant turns per 10 minutes; a voice note counts before it is downloaded
+or transcribed, and voice notes from chats that are not linked are not downloaded at all.

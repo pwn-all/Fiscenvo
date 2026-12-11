@@ -1,7 +1,8 @@
 # Bank accounts and reconciliation
 
 Import bank statements and reconcile every line with the books. Rules and unambiguous matches are
-applied automatically; everything else gets ranked suggestions.
+applied automatically; everything else gets ranked suggestions. With a bank bridge configured, lines
+can also arrive by themselves as bank feeds ([BANK-CONNECTORS.md](BANK-CONNECTORS.md)).
 
 ## Statements
 

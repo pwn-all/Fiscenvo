@@ -6,17 +6,21 @@ pub mod alerts;
 pub mod asp;
 pub mod auth;
 pub mod bank;
+pub mod bankfeeds;
 pub mod budgets;
 pub mod calc;
 pub mod company;
 pub mod config;
 pub mod consolidation;
+pub mod contracts;
 pub mod corporate_tax;
+pub mod crm;
 pub mod crypto;
 pub mod customers;
 pub mod documents;
 pub mod error;
 pub mod expenses;
+pub mod faf;
 pub mod filings;
 pub mod inbound;
 pub mod integrations;
@@ -25,11 +29,14 @@ pub mod io;
 pub mod items;
 pub mod ledger;
 pub mod mail;
+pub mod messengers;
+pub mod migrate;
 pub mod passkeys;
 pub mod payments;
 pub mod payroll;
 pub mod pdf;
 pub mod pint_ae;
+pub mod practice;
 pub mod projects;
 pub mod purchasing;
 pub mod registry;
@@ -40,6 +47,7 @@ pub mod trash;
 pub mod validate;
 pub mod voice;
 pub mod web;
+pub mod webhooks;
 
 use std::sync::Arc;
 
@@ -249,7 +257,18 @@ async fn housekeeping_round(st: &AppState) {
     let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM invitations WHERE expires_at < now() - interval '30 days'").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM password_resets WHERE expires_at < now()").execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM data_migrations WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM email_codes WHERE expires_at < now()").execute(&st.db).await;
+    // Messenger link codes that expired unused (the link token and grant go with them; the messenger
+    // worker also does this every few seconds) and old webhook deliveries.
+    let _ = sqlx::query(
+        "DELETE FROM api_tokens WHERE id IN (SELECT id FROM messenger_links \
+         WHERE chat_hash IS NULL AND code_expires_at < now())",
+    )
+    .execute(&st.db)
+    .await;
+    let _ =
+        sqlx::query("DELETE FROM messenger_updates WHERE seen_at < now() - interval '2 days'").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM email_verifications WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM webauthn_challenges WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM oauth_codes WHERE expires_at < now() - interval '1 day'").execute(&st.db).await;
@@ -268,6 +287,16 @@ async fn housekeeping_round(st: &AppState) {
         Ok(0) => {}
         Ok(n) => tracing::info!("sent {n} tax deadline reminder(s)"),
         Err(e) => tracing::warn!("reminders failed: {e:?}"),
+    }
+    match crm::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} task reminder(s)"),
+        Err(e) => tracing::warn!("task reminders failed: {e:?}"),
+    }
+    match contracts::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} contract reminder(s)"),
+        Err(e) => tracing::warn!("contract reminders failed: {e:?}"),
     }
     st.guard.purge().await;
 }

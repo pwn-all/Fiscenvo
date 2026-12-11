@@ -18,8 +18,9 @@ data-encoding = "2"
 ed25519-dalek = { version = "3", default-features = false }
 getrandom = "0.4"
 hkdf = "0.13"
+hmac = "0.13" # WhatsApp webhook signatures (X-Hub-Signature-256)
 # PDF copies of invoices (pdf.rs): krilla writes the file, rustybuzz shapes, unicode-bidi orders mixed EN/AR text.
-krilla = { version = "0.8", default-features = false }
+krilla = { version = "0.8", default-features = false, features = ["pdf", "raster-images"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier"] }
 p256 = { version = "0.14", features = ["ecdsa"] }
 roxmltree = "0.21"

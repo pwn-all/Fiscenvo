@@ -1,0 +1,311 @@
+//! Outbound webhooks: thin signed events, retries with backoff, auto-pause, safe outbox claims across
+//! instances, safe targets and roles (docs/WEBHOOKS.md).
+mod common;
+
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app, webhooks};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+type Seen = Arc<Mutex<Vec<(HeaderMap, String)>>>;
+
+/// A receiver that records every delivery and answers with the status in `code`.
+async fn receiver() -> (String, Seen, Arc<AtomicU16>) {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let code = Arc::new(AtomicU16::new(200));
+    let (s, c) = (seen.clone(), code.clone());
+    let router = Router::new().route(
+        "/hook",
+        post(move |headers: HeaderMap, body: String| {
+            s.lock().unwrap().push((headers, body));
+            let status = StatusCode::from_u16(c.load(Ordering::SeqCst)).unwrap();
+            async move { status }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, seen, code)
+}
+
+fn profile() -> Value {
+    json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+            "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+            "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" } })
+}
+
+fn verify(secret: &str, headers: &HeaderMap, body: &str) -> bool {
+    let sig = headers["fiscenvo-signature"].to_str().unwrap();
+    let ts: i64 = sig.split(',').next().unwrap().trim_start_matches("t=").parse().unwrap();
+    webhooks::signature(secret, ts, body) == sig
+}
+
+#[tokio::test]
+async fn webhooks_deliver_signed_thin_events() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState::new(db.clone(), test_config(url.clone()));
+    let app = app(state.clone());
+    let (hook, seen, code) = receiver().await;
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("wh-{run}@falcon.ae"), "correct horse battery staple").await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+
+    // --- Endpoints: admin-only, the secret is shown once ------------------------------------------
+    let (status, err) = ceo
+        .call("POST", &format!("{base}/webhooks"), Some(json!({ "url": hook, "events": ["invoice.exploded"] })))
+        .await;
+    assert_eq!((status, err["fields"]["events"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let events = ["customer.created", "invoice.issued", "invoice.paid", "payment.recorded"];
+    let created = ceo
+        .ok("POST", &format!("{base}/webhooks"), Some(json!({ "url": hook, "events": events, "description": "n8n" })))
+        .await;
+    let secret = created["secret"].as_str().unwrap().to_string();
+    let endpoint = created["endpoint"]["id"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("whsec_"));
+    let list = ceo.ok("GET", &format!("{base}/webhooks"), None).await;
+    assert_eq!(list["enabled"], true);
+    assert!(!list.to_string().contains(&secret), "the secret is never shown again");
+
+    // --- Events: thin, signed, delivered by the worker ----------------------------------------------
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let draft = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": "1000", "tax_category": "S" }] }),
+            ),
+        )
+        .await;
+    let inv = draft["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{inv}/payments"),
+        Some(json!({ "date": "2026-12-02", "amount": "1050", "method": "30" })),
+    )
+    .await;
+    assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 4);
+    {
+        let got = seen.lock().unwrap();
+        let types: Vec<String> = got
+            .iter()
+            .map(|(_, b)| serde_json::from_str::<Value>(b).unwrap()["type"].as_str().unwrap().into())
+            .collect();
+        assert_eq!(types, ["customer.created", "invoice.issued", "payment.recorded", "invoice.paid"]);
+        for (headers, body) in got.iter() {
+            assert!(verify(&secret, headers, body), "signature checks out");
+            assert!(headers.contains_key("fiscenvo-event-id"));
+            // Ids, numbers and statuses only: no names, no amounts.
+            assert!(!body.contains("Oasis") && !body.contains("1050") && !body.contains("1000"), "{body}");
+        }
+        let paid: Value = serde_json::from_str(&got[3].1).unwrap();
+        assert_eq!(
+            (paid["data"]["object"].as_str(), paid["data"]["number"].as_str(), paid["data"]["status"].as_str()),
+            (Some("invoice"), Some("INV-00001"), Some("paid"))
+        );
+        assert_eq!(paid["company_id"], cid.as_str());
+    }
+    assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 0, "nothing left");
+
+    // --- Failures: backoff, then auto-pause with an alert -------------------------------------------
+    code.store(500, Ordering::SeqCst);
+    let emit = || async {
+        fiscenvo::webhooks::emit(
+            &state,
+            cid.parse().unwrap(),
+            "customer.created",
+            json!({ "object": "customer", "id": Uuid::now_v7() }),
+        )
+        .await
+    };
+    emit().await;
+    webhooks::deliver_due(&state).await.unwrap();
+    let (attempts, secs): (i32, f64) = sqlx::query_as(
+        "SELECT attempts, extract(epoch FROM next_attempt_at - now())::float8 FROM webhook_deliveries \
+         WHERE endpoint_id = $1 AND state = 'pending'",
+    )
+    .bind(endpoint.parse::<Uuid>().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(attempts, 1);
+    assert!((50.0..=61.0).contains(&secs), "first retry after a minute, got {secs}");
+    sqlx::query("UPDATE webhook_deliveries SET next_attempt_at = now() WHERE endpoint_id = $1 AND state = 'pending'")
+        .bind(endpoint.parse::<Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    webhooks::deliver_due(&state).await.unwrap();
+    let secs: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM next_attempt_at - now())::float8 FROM webhook_deliveries WHERE endpoint_id = $1 AND state = 'pending'",
+    )
+    .bind(endpoint.parse::<Uuid>().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(secs > 250.0, "then five minutes, got {secs}");
+    // Many failures in a row pause the endpoint and alert the admins.
+    sqlx::query("UPDATE webhook_endpoints SET failures = 19 WHERE id = $1")
+        .bind(endpoint.parse::<Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE webhook_deliveries SET next_attempt_at = now() WHERE endpoint_id = $1 AND state = 'pending'")
+        .bind(endpoint.parse::<Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    webhooks::deliver_due(&state).await.unwrap();
+    let list = ceo.ok("GET", &format!("{base}/webhooks"), None).await;
+    assert_eq!(
+        (list["endpoints"][0]["active"].as_bool(), list["endpoints"][0]["paused_reason"].as_str()),
+        (Some(false), Some("failing"))
+    );
+    let alerted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'webhook.paused' AND alert_pending)",
+    )
+    .bind(cid.parse::<Uuid>().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(alerted);
+    // A paused endpoint gets nothing; resuming delivers what waited.
+    code.store(200, Ordering::SeqCst);
+    let before = seen.lock().unwrap().len();
+    sqlx::query("UPDATE webhook_deliveries SET next_attempt_at = now() WHERE endpoint_id = $1 AND state = 'pending'")
+        .bind(endpoint.parse::<Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 0, "paused");
+    let resumed = ceo.ok("PUT", &format!("{base}/webhooks/{endpoint}"), Some(json!({ "active": true }))).await;
+    assert_eq!((resumed["active"].as_bool(), resumed["failures"].as_i64()), (Some(true), Some(0)));
+    assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 1);
+    assert_eq!(seen.lock().unwrap().len(), before + 1);
+
+    // --- Test event and redelivery ----------------------------------------------------------------
+    let t = ceo.ok("POST", &format!("{base}/webhooks/{endpoint}/test"), None).await;
+    assert_eq!((t["ok"].as_bool(), t["status"].as_i64()), (Some(true), Some(200)));
+    assert!(seen.lock().unwrap().last().unwrap().1.contains("webhook.test"));
+    let log = ceo.ok("GET", &format!("{base}/webhooks/{endpoint}/deliveries"), None).await;
+    let first = log.as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+    let before = seen.lock().unwrap().len();
+    let (status, _) = ceo.call("POST", &format!("{base}/webhooks/{endpoint}/deliveries/{first}/redeliver"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    webhooks::deliver_due(&state).await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), before + 1);
+
+    // --- Two instances never deliver the same row twice ---------------------------------------------
+    let other = AppState::new(db.clone(), test_config(url.clone()));
+    let before = seen.lock().unwrap().len();
+    for _ in 0..12 {
+        emit().await;
+    }
+    let (a, b) = tokio::join!(webhooks::deliver_due(&state), webhooks::deliver_due(&other));
+    assert_eq!(a.unwrap() + b.unwrap(), 12);
+    let (count, ids) = {
+        let got = seen.lock().unwrap();
+        let ids: std::collections::BTreeSet<String> =
+            got[before..].iter().map(|(h, _)| h["fiscenvo-event-id"].to_str().unwrap().to_string()).collect();
+        (got.len() - before, ids.len())
+    };
+    assert_eq!((count, ids), (12, 12), "each event delivered exactly once");
+
+    // --- Roles: only owners and admins ---------------------------------------------------------------
+    let token = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("acct-{run}@falcon.ae"), "role": "accountant" })),
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut acct = Browser::new(&app);
+    acct.register("Omar", &format!("acct-{run}@falcon.ae"), "correct horse battery staple").await;
+    acct.ok("POST", "/api/invitations/accept", Some(json!({ "token": token }))).await;
+    assert_eq!(acct.call("GET", &format!("{base}/webhooks"), None).await.0, StatusCode::FORBIDDEN);
+    let (status, _) =
+        acct.call("POST", &format!("{base}/webhooks"), Some(json!({ "url": hook, "events": events }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // --- Delete ---------------------------------------------------------------------------------------
+    assert_eq!(ceo.call("DELETE", &format!("{base}/webhooks/{endpoint}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(ceo.ok("GET", &format!("{base}/webhooks"), None).await["endpoints"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn webhook_targets_must_be_public_and_the_key_set() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut cfg = test_config(url.clone());
+    cfg.webhooks.allow_private = false;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("wh2-{run}@falcon.ae"), "correct horse battery staple").await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hooks = format!("/api/companies/{cid}/webhooks");
+    for (target, code) in [
+        ("http://hooks.example.com/x", "https_required"),
+        ("https://127.0.0.1/x", "private_address"),
+        ("https://localhost:8443/x", "private_address"),
+        ("https://10.0.0.7/x", "private_address"),
+        ("not a url", "invalid_url"),
+    ] {
+        let (status, err) = ceo.call("POST", &hooks, Some(json!({ "url": target, "events": ["invoice.paid"] }))).await;
+        assert_eq!((status, err["fields"]["url"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{target}");
+    }
+
+    // Without WEBHOOK_KEY the feature is off.
+    let mut cfg = test_config(url);
+    cfg.webhooks.key = None;
+    let keyless = fiscenvo::app(AppState::new(db.clone(), cfg));
+    let mut owner = Browser::new(&keyless);
+    owner.register("Aisha", &format!("wh3-{run}@falcon.ae"), "correct horse battery staple").await;
+    let cid = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hooks = format!("/api/companies/{cid}/webhooks");
+    assert_eq!(owner.ok("GET", &hooks, None).await["enabled"], false);
+    let (status, err) = owner
+        .call("POST", &hooks, Some(json!({ "url": "https://hooks.example.com/x", "events": ["invoice.paid"] })))
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("webhooks_disabled")));
+}

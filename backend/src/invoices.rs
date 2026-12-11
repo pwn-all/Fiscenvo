@@ -173,6 +173,9 @@ pub struct Stored {
     pub status: String,
     pub number: Option<String>,
     pub doc: InvoiceDoc,
+    /// Brought over from another app at this cut-over date (docs/MIGRATION.md): its amounts are in
+    /// the opening journal, so the books and VAT returns skip it; it is never submitted as an e-invoice.
+    pub imported: Option<time::Date>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
@@ -208,6 +211,7 @@ impl Stored {
         obj.insert("status".into(), json!(self.status));
         obj.insert("number".into(), json!(self.number));
         obj.insert("payment_status".into(), json!(self.payment_status(&totals)));
+        obj.insert("imported_cutover".into(), json!(self.imported.map(|d| d.to_string())));
         if self.doc.customer.is_none() {
             obj.insert("customer".into(), json!(live_customer));
         }
@@ -224,6 +228,7 @@ impl Stored {
             "number": self.number, "issue_date": self.doc.input.issue_date, "due_date": self.doc.input.due_date,
             "currency": self.doc.input.currency, "customer_id": self.doc.input.customer_id, "customer_name": customer_name, "total": t.tax_inclusive, "due": t.due,
             "total_aed": t.tax_inclusive_aed, "einvoice_status": self.doc.einvoice.status, "overdue": self.overdue(&t, today),
+            "imported_cutover": self.imported.map(|d| d.to_string()),
         })
     }
 
@@ -245,6 +250,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
         status: r.get("status"),
         number: r.get("number"),
         doc: open_doc(&ctx.dek, "invoices", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        imported: r.get("imported_cutover"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -252,7 +258,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
 
 pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
     let r = sqlx::query(
-        "SELECT id, kind, status, number, data, created_at, updated_at FROM invoices WHERE id = $1 AND company_id = $2 \
+        "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices WHERE id = $1 AND company_id = $2 \
          AND deleted_at IS NULL",
     )
     .bind(id)
@@ -267,7 +273,7 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored
 // add encrypted per-period aggregates when a tenant reaches hundreds of thousands of invoices.
 pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
     let rows = sqlx::query(
-        "SELECT id, kind, status, number, data, created_at, updated_at FROM invoices WHERE company_id = $1 \
+        "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices WHERE company_id = $1 \
          AND deleted_at IS NULL ORDER BY created_at DESC",
     )
     .bind(ctx.id)
@@ -579,6 +585,7 @@ pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInp
         status: "draft".into(),
         number: None,
         doc,
+        imported: None,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     };
@@ -702,6 +709,9 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     }
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.issued", json!({ "invoice_id": id, "number": number })).await;
+    let event = if s.kind == "credit_note" { "credit_note.issued" } else { "invoice.issued" };
+    let data = json!({ "object": s.kind, "id": id, "number": number, "status": "issued" });
+    crate::webhooks::emit(st, ctx.id, event, data).await;
     s.status = "issued".into();
     s.number = Some(number);
     s.updated_at = OffsetDateTime::now_utc();
@@ -766,6 +776,7 @@ async fn credit_note(
         status: "draft".into(),
         number: None,
         doc,
+        imported: None,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     };
@@ -825,7 +836,20 @@ pub async fn record_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Paym
     save(st, ctx, &s).await?;
     let action = if s.kind == "credit_note" { "invoice.refund_recorded" } else { "invoice.payment_recorded" };
     ctx.audit(&st.db, action, json!({ "invoice_id": id, "payment_id": pid })).await;
+    emit_payment(st, ctx, &s, pid).await;
     Ok(s)
+}
+
+/// Webhook events for a payment recorded on `s`: `payment.recorded`, and for an invoice whether it is
+/// now paid in full or in part.
+pub async fn emit_payment(st: &AppState, ctx: &CompanyCtx, s: &Stored, payment: Uuid) {
+    let status = s.payment_status(&s.doc.totals());
+    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": payment });
+    crate::webhooks::emit(st, ctx.id, "payment.recorded", data.clone()).await;
+    if s.kind == "invoice" {
+        let event = if status == "paid" { "invoice.paid" } else { "invoice.partially_paid" };
+        crate::webhooks::emit(st, ctx.id, event, data).await;
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -924,6 +948,9 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
         None => save(st, ctx, &s).await?,
     }
     ctx.audit(&st.db, "invoice.payment_removed", json!({ "invoice_id": id, "payment_id": pid })).await;
+    let status = s.payment_status(&s.doc.totals());
+    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": pid });
+    crate::webhooks::emit(st, ctx.id, "payment.deleted", data).await;
     Ok(s)
 }
 
@@ -947,6 +974,9 @@ pub async fn submit(
     let mut s = load(&st, &ctx, id).await?;
     if !s.issued() {
         return Err(AppError::conflict("conflict", "Issue the document before submitting it"));
+    }
+    if s.imported.is_some() {
+        return Err(AppError::conflict("imported", "Documents brought over from another app are not e-invoiced here"));
     }
     if ["submitted", "accepted"].contains(&s.doc.einvoice.status.as_str()) {
         return Err(AppError::conflict("conflict", "Already submitted"));
@@ -1028,6 +1058,9 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
                 overdue_count += 1;
             }
         }
+        if s.imported.is_some() {
+            continue; // revenue of the previous app's books; the receivable above still counts
+        }
         let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
         let revenue = sign(s) * round2(t.tax_exclusive * fx);
         if date.year() == today.year() {
@@ -1044,7 +1077,7 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
     // Purchases (net of VAT, like revenue) over the same 12 months.
     let first = v::parse_date(&format!("{}-01", months[0])).expect("valid month");
     let expenses = crate::expenses::load_range(st, ctx, Some(first), None).await?;
-    for e in &expenses {
+    for e in expenses.iter().filter(|e| e.imported.is_none()) {
         let Some(date) = v::parse_date(&e.data.date) else { continue };
         if let Some(m) = monthly.get_mut(&month_key(date)) {
             m.2 += e.data.totals().net_aed;

@@ -301,26 +301,26 @@ fn too_many(rows: usize) -> AppResult<()> {
     if rows > MAX_ROWS { Err(AppError::field("rows", "too_long")) } else { Ok(()) }
 }
 
-struct CustomerIndex {
+pub(crate) struct CustomerIndex {
     trns: HashMap<String, Uuid>,
     names: HashMap<String, Uuid>,
 }
 
 impl CustomerIndex {
-    fn new(existing: &[Customer]) -> Self {
+    pub(crate) fn new(existing: &[Customer]) -> Self {
         let mut idx = Self { trns: HashMap::new(), names: HashMap::new() };
         for c in existing {
             idx.add(&c.data, c.id);
         }
         idx
     }
-    fn add(&mut self, d: &CustomerData, id: Uuid) {
+    pub(crate) fn add(&mut self, d: &CustomerData, id: Uuid) {
         if let Some(t) = &d.trn {
             self.trns.insert(t.clone(), id);
         }
         self.names.insert(d.name.to_lowercase(), id);
     }
-    fn find(&self, d: &CustomerData) -> Option<Uuid> {
+    pub(crate) fn find(&self, d: &CustomerData) -> Option<Uuid> {
         d.trn.as_ref().and_then(|t| self.trns.get(t)).or_else(|| self.names.get(&d.name.to_lowercase())).copied()
     }
 }
@@ -351,7 +351,7 @@ fn expense_key(d: &ExpenseData) -> (String, String, String) {
     )
 }
 
-async fn insert_customers(
+pub(crate) async fn insert_customers(
     st: &AppState,
     ctx: &CompanyCtx,
     rows: &[(Uuid, CustomerData)],
@@ -458,7 +458,7 @@ struct BackupIn {
 }
 
 /// Highest numeric suffix among `numbers` that start with `prefix` (e.g. INV-00042 → 42).
-fn max_sequence<'a>(numbers: impl Iterator<Item = &'a str>, prefix: &str) -> i64 {
+pub(crate) fn max_sequence<'a>(numbers: impl Iterator<Item = &'a str>, prefix: &str) -> i64 {
     numbers.filter_map(|n| n.strip_prefix(prefix)?.parse::<i64>().ok()).max().unwrap_or(0)
 }
 

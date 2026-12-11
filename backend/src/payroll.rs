@@ -29,6 +29,8 @@ use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, rfc3339};
 
+mod import;
+
 // ---------------------------------------------------------------------------
 // Data
 // ---------------------------------------------------------------------------
@@ -131,6 +133,8 @@ pub struct PayrollSettings {
     pub reference: Option<String>,
     /// Ledger account the salaries are paid from (default 1010 Bank).
     pub payment_account: Option<String>,
+    /// Saved column mappings for importing registers from other payroll systems.
+    pub import_presets: Vec<import::Preset>,
 }
 
 impl PayrollSettings {
@@ -173,6 +177,11 @@ pub struct RunLine {
     /// Pay period inside the salary month (shorter for joiners and leavers).
     pub start: String,
     pub end: String,
+    /// Imported runs: the fixed pay as the payroll system paid it (already pro rata and net of unpaid
+    /// leave), used instead of the computed share.
+    pub paid_fixed: Option<Decimal>,
+    /// Employer costs on top of pay (e.g. pension contributions), booked as salary cost and accrued.
+    pub employer_costs: Decimal,
 }
 
 impl RunLine {
@@ -189,6 +198,9 @@ impl RunLine {
 
     /// Fixed pay for the days worked: pro rata to the calendar days of the month, minus unpaid leave.
     pub fn fixed_paid(&self) -> Decimal {
+        if let Some(paid) = self.paid_fixed {
+            return paid;
+        }
         let (s, _) = self.period();
         let month_days = Decimal::from(month_bounds(s).1.day());
         let paid_days = Decimal::from(self.days().saturating_sub(self.leave_days));
@@ -219,6 +231,8 @@ pub struct RunData {
     pub approved_at: Option<String>,
     pub paid_on: Option<String>,
     pub paid_by: Option<String>,
+    /// "imported" when the run came from an external payroll system's register.
+    pub source: Option<String>,
 }
 
 struct Run {
@@ -243,14 +257,15 @@ impl Run {
             }).collect::<Vec<_>>(),
             "totals": { "employees": self.data.lines.len(), "gross": gross, "deductions": deductions, "net": net },
             "approved_by": self.data.approved_by, "approved_at": self.data.approved_at,
-            "paid_on": self.data.paid_on, "paid_by": self.data.paid_by,
+            "paid_on": self.data.paid_on, "paid_by": self.data.paid_by, "source": self.data.source,
+            "employer_costs": round2(self.data.lines.iter().map(|l| l.employer_costs).sum()),
         })
     }
 
     fn summary(&self) -> Value {
         let (gross, deductions, net) = totals(&self.data.lines);
         json!({ "id": self.id, "month": month_key(self.month), "status": self.status, "employees": self.data.lines.len(),
-                "gross": gross, "deductions": deductions, "net": net, "paid_on": self.data.paid_on })
+                "gross": gross, "deductions": deductions, "net": net, "paid_on": self.data.paid_on, "source": self.data.source })
     }
 }
 
@@ -600,6 +615,20 @@ fn run_postings(runs: &[Run], employees: &[Employee], pay_account: &str) -> Vec<
             memo: "Salaries".into(),
             lines,
         });
+        let employer = round2(r.data.lines.iter().map(|l| l.employer_costs).sum());
+        if !employer.is_zero() {
+            out.push(Posting {
+                date: month_end,
+                source: "payroll",
+                source_id: Some(r.id),
+                reference: reference.clone(),
+                memo: "Employer contributions".into(),
+                lines: vec![
+                    PostLine::debit(acct::SALARIES, employer),
+                    PostLine::credit(acct::ACCRUED_EXPENSES, employer),
+                ],
+            });
+        }
         if let Some(paid) = r.data.paid_on.as_deref().and_then(v::parse_date) {
             out.push(Posting {
                 date: paid,
@@ -654,6 +683,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/payroll/runs/{id}/paid", post(post_paid))
         .route("/api/companies/{cid}/payroll/runs/{id}/sif", get(get_sif))
         .route("/api/companies/{cid}/payroll/gratuity", get(get_gratuity))
+        .route("/api/companies/{cid}/payroll/import", post(import::import_register))
+        .route("/api/companies/{cid}/payroll/import-presets", axum::routing::put(import::put_presets))
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<PayrollSettings>> {
@@ -670,6 +701,7 @@ async fn put_settings(
     s.employer_id = v::compact_upper(&s.employer_id);
     s.routing_code = v::compact_upper(&s.routing_code);
     s.validate()?;
+    s.import_presets = load_settings(&st, &ctx).await?.import_presets; // saved on their own route
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE companies SET payroll_enc = $2 WHERE id = $1")
         .bind(ctx.id)
@@ -1127,6 +1159,7 @@ mod tests {
             routing_code: "203526101".into(),
             reference: Some("NOV".into()),
             payment_account: None,
+            import_presets: Vec::new(),
         };
         let lines = [
             line("6250", "0", "0", 0, "2026-11-01", "2026-11-30"),

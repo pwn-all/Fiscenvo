@@ -1,0 +1,2426 @@
+//! Moving a company from another accounting app (docs/MIGRATION.md): Zoho Books, QuickBooks Online and
+//! Xero through their APIs (OAuth 2.0), Tally through its XML export.
+//!
+//! Cut-over model: the books open at the chosen date with one journal holding the old app's trial
+//! balance. Documents still open at that date come over as live documents marked `imported_cutover`
+//! (the books and VAT returns skip them; only later payments post). Settled documents before the
+//! cut-over go to a read-only archive. Nothing dated after the cut-over is brought over.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use reqwest::Method;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::customers::{Customer, CustomerData};
+use crate::error::{AppError, AppResult};
+use crate::expenses::ExpenseData;
+use crate::invoices::{InvoiceDoc, InvoiceInput, Line, Payment};
+use crate::items::ItemData;
+use crate::ledger::{AccountType, CustomAccount, JournalData, JournalLine, acct};
+use crate::registry::Rotated;
+use crate::validate::{self as v, Input};
+use crate::{AppState, crypto, customers, invoices, io, items, ledger, rfc3339};
+
+pub const SOURCES: [&str; 4] = ["zoho", "qbo", "xero", "tally"];
+const DOC_KINDS: [&str; 4] = ["invoice", "credit_note", "bill", "vendor_credit"];
+/// Zoho data centres: (code, accounts server, API domain).
+const ZOHO_DCS: [(&str, &str, &str); 8] = [
+    ("com", "https://accounts.zoho.com", "https://www.zohoapis.com"),
+    ("eu", "https://accounts.zoho.eu", "https://www.zohoapis.eu"),
+    ("in", "https://accounts.zoho.in", "https://www.zohoapis.in"),
+    ("com.au", "https://accounts.zoho.com.au", "https://www.zohoapis.com.au"),
+    ("jp", "https://accounts.zoho.jp", "https://www.zohoapis.jp"),
+    ("ca", "https://accounts.zohocloud.ca", "https://www.zohoapis.ca"),
+    ("sa", "https://accounts.zoho.sa", "https://www.zohoapis.sa"),
+    ("uk", "https://accounts.zoho.uk", "https://www.zohoapis.uk"),
+];
+const CLEARING: &str = "3999";
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "data_migrations.data",
+        aad: "data_migrations",
+        select: "SELECT id, data FROM data_migrations WHERE company_id = $1",
+        update: "UPDATE data_migrations SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "archived_documents.data",
+        aad: "archived_documents",
+        select: "SELECT id, data FROM archived_documents WHERE company_id = $1",
+        update: "UPDATE archived_documents SET data = $2 WHERE id = $1",
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// The operator's OAuth apps (env). A source without its app is offered as "not configured".
+#[derive(Clone, Default)]
+pub struct MigrateConfig {
+    pub zoho: Option<OAuthApp>,
+    pub qbo: Option<OAuthApp>,
+    pub xero: Option<OAuthApp>,
+    /// Tests only: every provider URL starts here (`{base}/zoho-accounts`, `{base}/qbo-api`, …).
+    pub test_base: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct OAuthApp {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl std::fmt::Debug for MigrateConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the client secrets.
+        f.debug_struct("MigrateConfig")
+            .field("zoho", &self.zoho.is_some())
+            .field("qbo", &self.qbo.is_some())
+            .field("xero", &self.xero.is_some())
+            .finish()
+    }
+}
+
+impl MigrateConfig {
+    pub fn from_env() -> Self {
+        let var = |n: &str| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let app = |id: &str, secret: &str| match (var(id), var(secret)) {
+            (Some(client_id), Some(client_secret)) => Some(OAuthApp { client_id, client_secret }),
+            (None, None) => None,
+            _ => panic!("{id} and {secret} must be set together"),
+        };
+        Self {
+            zoho: app("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET"),
+            qbo: app("QBO_CLIENT_ID", "QBO_CLIENT_SECRET"),
+            xero: app("XERO_CLIENT_ID", "XERO_CLIENT_SECRET"),
+            test_base: None,
+        }
+    }
+
+    fn app(&self, source: &str) -> Option<&OAuthApp> {
+        match source {
+            "zoho" => self.zoho.as_ref(),
+            "qbo" => self.qbo.as_ref(),
+            "xero" => self.xero.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// A provider URL, or the test server's stand-in for it.
+    fn url(&self, name: &str, real: &str) -> String {
+        match &self.test_base {
+            Some(base) => format!("{base}/{name}"),
+            None => real.to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The source data, normalised
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct Bundle {
+    pub organisation: String,
+    pub accounts: Vec<SrcAccount>,
+    /// Trial balance at the cut-over, per source account: debit positive.
+    pub balances: Vec<(String, Decimal)>,
+    pub contacts: Vec<SrcContact>,
+    pub items: Vec<SrcItem>,
+    pub documents: Vec<SrcDoc>,
+    /// Problems found while reading the source (shown in the report).
+    pub problems: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct SrcAccount {
+    pub id: String,
+    pub code: Option<String>,
+    pub name: String,
+    /// asset, liability, equity, income or expense.
+    pub kind: String,
+    /// The source's own account type, used for suggestions.
+    pub hint: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct SrcContact {
+    pub id: String,
+    pub name: String,
+    pub email: Option<String>,
+    pub trn: Option<String>,
+    pub customer: bool,
+    pub supplier: bool,
+    pub street: String,
+    pub city: String,
+    pub country: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct SrcItem {
+    pub id: String,
+    pub name: String,
+    pub sku: Option<String>,
+    pub description: Option<String>,
+    pub price: Decimal,
+    pub service: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct SrcDoc {
+    pub id: String,
+    /// invoice, credit_note, bill or vendor_credit.
+    pub kind: String,
+    pub number: String,
+    pub date: String,
+    pub due_date: Option<String>,
+    pub contact: String,
+    pub contact_name: String,
+    pub currency: String,
+    pub rate: Option<Decimal>,
+    pub lines: Vec<SrcLine>,
+    pub total: Decimal,
+    pub tax: Decimal,
+    /// Still due (or credit still unused) in the document currency.
+    pub balance: Decimal,
+    pub status: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct SrcLine {
+    pub description: String,
+    pub quantity: Decimal,
+    /// Excluding tax.
+    pub price: Decimal,
+    /// Tax label as the source names it ("VAT 5%", "Exempt", …).
+    pub tax: String,
+    /// Tax rate in percent.
+    pub rate: Decimal,
+}
+
+// ---------------------------------------------------------------------------
+// A move in progress (sealed row)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct MoveData {
+    cutover: String,
+    zoho_dc: String,
+    sandbox: bool,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    /// Zoho API domain, QuickBooks realm, Xero tenant.
+    api_domain: Option<String>,
+    realm_id: Option<String>,
+    tenant_id: Option<String>,
+    org_id: Option<String>,
+    bundle: Option<Bundle>,
+    error: Option<String>,
+    result: Option<Value>,
+}
+
+struct Move {
+    id: Uuid,
+    source: String,
+    status: String,
+    state_hash: Option<Vec<u8>>,
+    data: MoveData,
+}
+
+const AAD: &str = "data_migrations";
+
+async fn load_move(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Move> {
+    let r = sqlx::query(
+        "SELECT id, source, status, state_hash, data FROM data_migrations WHERE id = $1 AND company_id = $2 \
+         AND expires_at > now()",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    Ok(Move {
+        id,
+        source: r.get("source"),
+        status: r.get("status"),
+        state_hash: r.get("state_hash"),
+        data: open_doc(&ctx.dek, AAD, id, r.get::<Vec<u8>, _>("data").as_slice())?,
+    })
+}
+
+async fn save_move(st: &AppState, ctx: &CompanyCtx, m: &Move) -> AppResult<()> {
+    sqlx::query("UPDATE data_migrations SET status = $3, state_hash = $4, data = $5, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(m.id)
+        .bind(ctx.id)
+        .bind(&m.status)
+        .bind(&m.state_hash)
+        .bind(seal_doc(&ctx.dek, AAD, m.id, &m.data))
+        .execute(&st.db)
+        .await?;
+    Ok(())
+}
+
+/// Owners and admins, in the app: never an API token or a messenger link.
+fn guard(ctx: &CompanyCtx) -> AppResult<()> {
+    ctx.require(Role::Admin)?;
+    if ctx.auth.token.is_some() {
+        return Err(AppError::forbidden());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    let base = "/api/companies/{cid}/migrate";
+    Router::new()
+        .route(base, get(overview).post(start))
+        .route(&format!("{base}/{{id}}"), get(status).delete(cancel))
+        .route(&format!("{base}/{{id}}/callback"), post(callback))
+        .route(&format!("{base}/{{id}}/tally"), post(tally_upload))
+        .route(&format!("{base}/{{id}}/import"), post(import))
+        .route("/api/companies/{cid}/archive", get(archive))
+}
+
+async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    guard(&ctx)?;
+    let current: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, source, status FROM data_migrations WHERE company_id = $1 AND expires_at > now() \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?;
+    let archived: i64 = sqlx::query_scalar("SELECT count(*) FROM archived_documents WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    let m = &st.cfg.migrate;
+    Ok(Json(json!({
+        "sources": { "zoho": m.zoho.is_some(), "qbo": m.qbo.is_some(), "xero": m.xero.is_some(), "tally": true },
+        "zoho_dcs": ZOHO_DCS.iter().map(|d| d.0).collect::<Vec<_>>(),
+        "redirect_uri": redirect_uri(&st),
+        "current": current.map(|(id, source, status)| json!({ "id": id, "source": source, "status": status })),
+        "archived": archived,
+    })))
+}
+
+fn redirect_uri(st: &AppState) -> String {
+    format!("{}/migrate/callback", st.cfg.public_url)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StartIn {
+    source: String,
+    cutover: String,
+    zoho_dc: Option<String>,
+    sandbox: bool,
+}
+
+async fn start(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<StartIn>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    guard(&ctx)?;
+    let mut e = v::Errors::default();
+    if !SOURCES.contains(&req.source.as_str()) {
+        e.add("source", "invalid");
+    } else if req.source != "tally" && st.cfg.migrate.app(&req.source).is_none() {
+        e.add("source", "not_configured");
+    }
+    match v::parse_date(&req.cutover) {
+        None => e.add("cutover", if req.cutover.is_empty() { "required" } else { "invalid_date" }),
+        Some(d) if d > invoices::today() => e.add("cutover", "in_future"),
+        Some(_) => {}
+    }
+    let dc = req.zoho_dc.unwrap_or_else(|| "com".into());
+    if req.source == "zoho" && !ZOHO_DCS.iter().any(|d| d.0 == dc) {
+        e.add("zoho_dc", "invalid");
+    }
+    e.finish()?;
+    st.guard.hit(&format!("migrate:{}", ctx.id), 20, 3600).await?;
+    // One move at a time per company.
+    sqlx::query("DELETE FROM data_migrations WHERE company_id = $1").bind(ctx.id).execute(&st.db).await?;
+    let id = Uuid::now_v7();
+    let state = crypto::b64u(&crypto::random_bytes::<32>());
+    let oauth = req.source != "tally";
+    let data =
+        MoveData { cutover: req.cutover.clone(), zoho_dc: dc.clone(), sandbox: req.sandbox, ..Default::default() };
+    sqlx::query(
+        "INSERT INTO data_migrations (id, company_id, user_id, source, status, state_hash, data, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + interval '24 hours')",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .bind(&req.source)
+    .bind(if oauth { "connecting" } else { "upload" })
+    .bind(oauth.then(|| crypto::sha256(state.as_bytes()).to_vec()))
+    .bind(seal_doc(&ctx.dek, AAD, id, &data))
+    .execute(&st.db)
+    .await?;
+    ctx.audit(&st.db, "migration.started", json!({ "source": req.source, "cutover": req.cutover })).await;
+    let authorize_url = oauth.then(|| authorize_url(&st, &req.source, &dc, &state));
+    Ok((StatusCode::CREATED, Json(json!({ "id": id, "authorize_url": authorize_url }))))
+}
+
+fn authorize_url(st: &AppState, source: &str, dc: &str, state: &str) -> String {
+    let m = &st.cfg.migrate;
+    let app = m.app(source).expect("checked by the caller");
+    let enc = |s: &str| url_encode(s);
+    let redirect = enc(&redirect_uri(st));
+    match source {
+        "zoho" => {
+            let accounts = ZOHO_DCS.iter().find(|d| d.0 == dc).map_or(ZOHO_DCS[0].1, |d| d.1);
+            let scope = "ZohoBooks.settings.READ,ZohoBooks.contacts.READ,ZohoBooks.invoices.READ,ZohoBooks.creditnotes.READ,\
+                         ZohoBooks.bills.READ,ZohoBooks.debitnotes.READ,ZohoBooks.accountants.READ,ZohoBooks.reports.READ";
+            format!(
+                "{}/oauth/v2/auth?scope={}&client_id={}&response_type=code&access_type=offline&prompt=consent&redirect_uri={redirect}&state={}",
+                m.url("zoho-accounts", accounts),
+                enc(scope),
+                enc(&app.client_id),
+                enc(state)
+            )
+        }
+        "qbo" => format!(
+            "{}?client_id={}&response_type=code&scope=com.intuit.quickbooks.accounting&redirect_uri={redirect}&state={}",
+            m.url("qbo-auth", "https://appcenter.intuit.com/connect/oauth2"),
+            enc(&app.client_id),
+            enc(state)
+        ),
+        _ => format!(
+            "{}?response_type=code&client_id={}&redirect_uri={redirect}&scope={}&state={}",
+            m.url("xero-auth", "https://login.xero.com/identity/connect/authorize"),
+            enc(&app.client_id),
+            enc(
+                "offline_access accounting.settings.read accounting.contacts.read accounting.transactions.read accounting.reports.read"
+            ),
+            enc(state)
+        ),
+    }
+}
+
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CallbackIn {
+    state: String,
+    code: String,
+    error: Option<String>,
+    /// QuickBooks sends the company id with the code.
+    realm_id: Option<String>,
+    /// Zoho sends the accounts server of the user's data centre.
+    accounts_server: Option<String>,
+}
+
+/// The browser comes back from the provider: check the state, exchange the code, start reading.
+async fn callback(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<CallbackIn>,
+) -> AppResult<Json<Value>> {
+    guard(&ctx)?;
+    let mut m = load_move(&st, &ctx, id).await?;
+    let fresh = sqlx::query_scalar::<_, bool>(
+        "SELECT user_id = $3 AND updated_at > now() - interval '30 minutes' FROM data_migrations WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .fetch_one(&st.db)
+    .await?;
+    let expected = m.state_hash.clone().unwrap_or_default();
+    if m.status != "connecting" || !fresh || !crypto::ct_eq(&expected, &crypto::sha256(req.state.as_bytes())) {
+        return Err(AppError::conflict("invalid_state", "This sign-in link expired; start the move again"));
+    }
+    m.state_hash = None; // single use
+    if req.error.is_some() || req.code.is_empty() {
+        fail(&st, &ctx, &mut m, "access_denied".into()).await;
+        save_move(&st, &ctx, &m).await?;
+        return Err(AppError::conflict("access_denied", "Access was not granted in the other app"));
+    }
+    if let Err(e) = exchange(&st, &mut m, &req).await {
+        fail(&st, &ctx, &mut m, reason(&e)).await;
+        save_move(&st, &ctx, &m).await?;
+        return Err(e);
+    }
+    m.status = "fetching".into();
+    save_move(&st, &ctx, &m).await?;
+    // Reading can take a few minutes (pagination, rate limits): finish it in the background; the
+    // wizard polls `status`. The key stays in this task's memory only while it runs.
+    let (st2, ctx2) = (st.clone(), ctx.clone());
+    tokio::spawn(async move {
+        let mut m = m;
+        let result = fetch(&st2, &m).await;
+        match result {
+            Ok(bundle) => {
+                m.status = "ready".into();
+                m.data.bundle = Some(bundle);
+            }
+            Err(e) => fail(&st2, &ctx2, &mut m, reason(&e)).await,
+        }
+        if let Err(e) = save_move(&st2, &ctx2, &m).await {
+            tracing::warn!("migration {} could not be saved: {e:?}", m.id);
+        }
+    });
+    Ok(Json(json!({ "id": id, "status": "fetching" })))
+}
+
+/// What the wizard shows when a move fails; internal errors stay in the server log.
+fn reason(e: &AppError) -> String {
+    match e {
+        AppError::Api { message, .. } => message.clone(),
+        AppError::Validation(fields) => fields.iter().map(|(f, c)| format!("{f}: {c}")).collect::<Vec<_>>().join(", "),
+        AppError::Internal(detail) => {
+            tracing::warn!("migration failed: {detail}");
+            "internal error".into()
+        }
+    }
+}
+
+/// A move that cannot go on: forget the tokens now rather than at expiry, and audit it (no details).
+async fn fail(st: &AppState, ctx: &CompanyCtx, m: &mut Move, error: String) {
+    m.status = "failed".into();
+    m.data.error = Some(error.chars().take(300).collect());
+    m.data.access_token = None;
+    m.data.refresh_token = None;
+    ctx.audit(&st.db, "migration.failed", json!({ "source": m.source })).await;
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TallyIn {
+    xml: String,
+}
+
+async fn tally_upload(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<TallyIn>,
+) -> AppResult<Json<Value>> {
+    guard(&ctx)?;
+    let mut m = load_move(&st, &ctx, id).await?;
+    if m.source != "tally" {
+        return Err(AppError::not_found());
+    }
+    let cutover = v::parse_date(&m.data.cutover).ok_or_else(|| AppError::field("cutover", "invalid_date"))?;
+    let bundle = tally::parse(&req.xml, cutover).ok_or_else(|| AppError::field("xml", "invalid"))?;
+    m.status = "ready".into();
+    m.data.bundle = Some(bundle);
+    save_move(&st, &ctx, &m).await?;
+    status_json(&st, &ctx, &m).await.map(Json)
+}
+
+async fn status(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    guard(&ctx)?;
+    let m = load_move(&st, &ctx, id).await?;
+    status_json(&st, &ctx, &m).await.map(Json)
+}
+
+async fn status_json(st: &AppState, ctx: &CompanyCtx, m: &Move) -> AppResult<Value> {
+    let mut out = json!({
+        "id": m.id, "source": m.source, "status": m.status, "cutover": m.data.cutover,
+        "error": m.data.error, "result": m.data.result,
+        "connected": m.data.access_token.is_some(),
+    });
+    if m.status == "ready"
+        && let Some(b) = &m.data.bundle
+    {
+        let p = plan(st, ctx, m, b, &Mapping::default()).await?;
+        out["report"] = p.report;
+    }
+    Ok(out)
+}
+
+async fn cancel(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    guard(&ctx)?;
+    sqlx::query("DELETE FROM data_migrations WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ImportIn {
+    dry_run: bool,
+    /// Source account id → our account code, or "new" for a new account with the source's name.
+    accounts: HashMap<String, String>,
+    /// Source tax label → VAT category (S, Z, E, O).
+    taxes: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct Mapping {
+    accounts: HashMap<String, String>,
+    taxes: HashMap<String, String>,
+}
+
+async fn import(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ImportIn>,
+) -> AppResult<Json<Value>> {
+    guard(&ctx)?;
+    let mut m = load_move(&st, &ctx, id).await?;
+    if m.status != "ready" {
+        return Err(AppError::conflict("not_ready", "The data is not ready to import"));
+    }
+    let bundle = m.data.bundle.clone().ok_or_else(|| AppError::conflict("not_ready", "Nothing fetched yet"))?;
+    let mapping = Mapping { accounts: req.accounts, taxes: req.taxes };
+    let p = plan(&st, &ctx, &m, &bundle, &mapping).await?;
+    if req.dry_run {
+        return Ok(Json(json!({ "dry_run": true, "report": p.report })));
+    }
+    if !p.blocking.is_empty() {
+        return Err(AppError::conflict("cannot_import", p.blocking.join("; ")));
+    }
+    let counts = p.report["counts"].clone();
+    apply(&st, &ctx, &m.source, p).await?;
+    // Done: forget the tokens and the fetched copy; keep the counts until the row expires.
+    m.status = "done".into();
+    m.data.access_token = None;
+    m.data.refresh_token = None;
+    m.data.bundle = None;
+    m.data.result = Some(counts.clone());
+    save_move(&st, &ctx, &m).await?;
+    ctx.audit(&st.db, "migration.completed", json!({ "source": m.source, "counts": counts })).await;
+    Ok(Json(json!({ "dry_run": false, "result": counts })))
+}
+
+// ---------------------------------------------------------------------------
+// OAuth
+// ---------------------------------------------------------------------------
+
+async fn exchange(st: &AppState, m: &mut Move, req: &CallbackIn) -> AppResult<()> {
+    let cfg = &st.cfg.migrate;
+    let app =
+        cfg.app(&m.source).ok_or_else(|| AppError::conflict("not_configured", "This source is not configured"))?;
+    let redirect = redirect_uri(st);
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", req.code.as_str()),
+        ("redirect_uri", redirect.as_str()),
+        ("client_id", app.client_id.as_str()),
+        ("client_secret", app.client_secret.as_str()),
+    ];
+    let token_url = match m.source.as_str() {
+        "zoho" => {
+            // Zoho names the user's data centre; accept only its own servers.
+            let chosen = ZOHO_DCS.iter().find(|d| d.0 == m.data.zoho_dc).unwrap_or(&ZOHO_DCS[0]);
+            let server = req
+                .accounts_server
+                .as_deref()
+                .and_then(|s| ZOHO_DCS.iter().find(|d| d.1 == s.trim_end_matches('/')))
+                .unwrap_or(chosen);
+            m.data.api_domain = Some(server.2.to_string());
+            format!("{}/oauth/v2/token", cfg.url("zoho-accounts", server.1))
+        }
+        "qbo" => {
+            m.data.realm_id = Some(
+                req.realm_id
+                    .clone()
+                    .filter(|r| r.bytes().all(|b| b.is_ascii_digit()) && !r.is_empty())
+                    .ok_or_else(|| AppError::field("realm_id", "required"))?,
+            );
+            cfg.url("qbo-token", "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer")
+        }
+        _ => cfg.url("xero-token", "https://identity.xero.com/connect/token"),
+    };
+    let res = st
+        .outbound(Method::POST, &token_url)?
+        .basic_auth(&app.client_id, Some(&app.client_secret))
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(form.iter().map(|(k, v)| format!("{k}={}", url_encode(v))).collect::<Vec<_>>().join("&"))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|_| source_error("token exchange failed"))?;
+    if !res.status().is_success() {
+        return Err(source_error(&format!("token exchange returned {}", res.status())));
+    }
+    let v: Value = res.json().await.map_err(|_| source_error("invalid token response"))?;
+    m.data.access_token = Some(v["access_token"].as_str().ok_or_else(|| source_error("no access token"))?.to_string());
+    m.data.refresh_token = v["refresh_token"].as_str().map(str::to_string);
+    if m.source == "zoho"
+        && let Some(api) = v["api_domain"].as_str()
+        && let Some(dc) = ZOHO_DCS.iter().find(|d| d.2 == api.trim_end_matches('/'))
+    {
+        m.data.api_domain = Some(dc.2.to_string());
+    }
+    if m.source == "xero" {
+        let tenants =
+            get_json(st, &cfg.url("xero-connections", "https://api.xero.com/connections"), &auth_headers(m)).await?;
+        let tenant = tenants.as_array().and_then(|t| t.first()).ok_or_else(|| source_error("no Xero organisation"))?;
+        m.data.tenant_id = tenant["tenantId"].as_str().map(str::to_string);
+    }
+    Ok(())
+}
+
+fn source_error(message: &str) -> AppError {
+    AppError::new(StatusCode::BAD_GATEWAY, "source_error", message.to_string())
+}
+
+fn auth_headers(m: &Move) -> Vec<(&'static str, String)> {
+    let token = m.data.access_token.clone().unwrap_or_default();
+    let mut h = vec![("Accept", "application/json".to_string())];
+    match m.source.as_str() {
+        "zoho" => h.push(("Authorization", format!("Zoho-oauthtoken {token}"))),
+        _ => h.push(("Authorization", format!("Bearer {token}"))),
+    }
+    if let Some(t) = &m.data.tenant_id {
+        h.push(("Xero-tenant-id", t.clone()));
+    }
+    h
+}
+
+/// One GET with retries on rate limits (429, honouring Retry-After up to 30 s).
+async fn get_json(st: &AppState, url: &str, headers: &[(&'static str, String)]) -> AppResult<Value> {
+    for _ in 0..5 {
+        let mut req = st.outbound(Method::GET, url)?.timeout(Duration::from_secs(60));
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        let res = req.send().await.map_err(|_| source_error("the other app did not answer"))?;
+        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+            let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(5);
+            tokio::time::sleep(Duration::from_secs(wait.min(30))).await;
+            continue;
+        }
+        if !res.status().is_success() {
+            return Err(source_error(&format!("the other app answered {}", res.status())));
+        }
+        return res.json().await.map_err(|_| source_error("the other app sent invalid JSON"));
+    }
+    Err(source_error("the other app kept rate-limiting the requests"))
+}
+
+fn dec(v: &Value) -> Decimal {
+    match v {
+        Value::Number(n) => n.to_string().parse().unwrap_or_default(),
+        Value::String(s) => s.trim().replace(',', "").parse().unwrap_or_default(),
+        _ => Decimal::ZERO,
+    }
+}
+
+fn text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn opt_text(v: &Value) -> Option<String> {
+    Some(text(v)).filter(|s| !s.is_empty())
+}
+
+/// Reads everything the move needs from the source.
+async fn fetch(st: &AppState, m: &Move) -> AppResult<Bundle> {
+    let cutover = v::parse_date(&m.data.cutover).ok_or_else(|| AppError::field("cutover", "invalid_date"))?;
+    match m.source.as_str() {
+        "zoho" => zoho(st, m, cutover).await,
+        "qbo" => qbo(st, m, cutover).await,
+        "xero" => xero(st, m, cutover).await,
+        _ => Err(AppError::bad_request("Tally data is uploaded, not fetched")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zoho Books (API v3)
+// ---------------------------------------------------------------------------
+
+async fn zoho(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
+    let cfg = &st.cfg.migrate;
+    let api = format!("{}/books/v3", cfg.url("zoho-api", m.data.api_domain.as_deref().unwrap_or(ZOHO_DCS[0].2)));
+    let h = auth_headers(m);
+    let orgs = get_json(st, &format!("{api}/organizations"), &h).await?;
+    let list = orgs["organizations"].as_array().cloned().unwrap_or_default();
+    let org = list
+        .iter()
+        .find(|o| o["is_default_org"] == true)
+        .or(list.first())
+        .ok_or_else(|| source_error("no Zoho Books organisation"))?;
+    let org_id = text(&org["organization_id"]);
+    let mut b = Bundle { organisation: text(&org["name"]), ..Default::default() };
+    let pages = async |path: &str, key: &str, extra: &str| -> AppResult<Vec<Value>> {
+        let mut out = Vec::new();
+        for page in 1..=200 {
+            let v = get_json(st, &format!("{api}/{path}?organization_id={org_id}&page={page}&per_page=200{extra}"), &h)
+                .await?;
+            out.extend(v[key].as_array().cloned().unwrap_or_default());
+            if v["page_context"]["has_more_page"] != true {
+                break;
+            }
+        }
+        Ok(out)
+    };
+    for a in pages("chartofaccounts", "chartofaccounts", "").await? {
+        let hint = text(&a["account_type"]);
+        b.accounts.push(SrcAccount {
+            id: text(&a["account_id"]),
+            code: opt_text(&a["account_code"]),
+            name: text(&a["account_name"]),
+            kind: kind_from_hint(&hint),
+            hint,
+        });
+    }
+    match get_json(
+        st,
+        &format!("{api}/reports/trialbalance?organization_id={org_id}&to_date={cutover}&cash_based=false"),
+        &h,
+    )
+    .await
+    {
+        Ok(tb) => b.balances = balances_in(&tb, "account_id", &["debit", "net_debit"], &["credit", "net_credit"]),
+        Err(_) => b.problems.push("trial_balance_unavailable".into()),
+    }
+    for c in pages("contacts", "contacts", "").await? {
+        let a = &c["billing_address"];
+        let kind = text(&c["contact_type"]);
+        b.contacts.push(SrcContact {
+            id: text(&c["contact_id"]),
+            name: opt_text(&c["company_name"]).unwrap_or_else(|| text(&c["contact_name"])),
+            email: opt_text(&c["email"]),
+            trn: opt_text(&c["tax_reg_no"]).or_else(|| opt_text(&c["trn"])),
+            customer: kind == "customer",
+            supplier: kind == "vendor",
+            street: text(&a["address"]),
+            city: text(&a["city"]),
+            country: text(&a["country_code"]),
+        });
+    }
+    for i in pages("items", "items", "").await? {
+        b.items.push(SrcItem {
+            id: text(&i["item_id"]),
+            name: text(&i["name"]),
+            sku: opt_text(&i["sku"]),
+            description: opt_text(&i["description"]),
+            price: dec(&i["rate"]),
+            service: text(&i["product_type"]) != "goods",
+        });
+    }
+    let until = format!("&date_end={cutover}");
+    let lists = [
+        ("invoices", "invoices", "invoice", "invoice_id", "invoice_number", "customer_id", "customer_name"),
+        (
+            "creditnotes",
+            "creditnotes",
+            "credit_note",
+            "creditnote_id",
+            "creditnote_number",
+            "customer_id",
+            "customer_name",
+        ),
+        ("bills", "bills", "bill", "bill_id", "bill_number", "vendor_id", "vendor_name"),
+        (
+            "vendorcredits",
+            "vendor_credits",
+            "vendor_credit",
+            "vendor_credit_id",
+            "vendor_credit_number",
+            "vendor_id",
+            "vendor_name",
+        ),
+    ];
+    for (path, key, kind, id_key, number_key, contact_key, name_key) in lists {
+        for d in pages(path, key, &until).await? {
+            let status = text(&d["status"]).to_lowercase();
+            let mut doc = SrcDoc {
+                id: text(&d[id_key]),
+                kind: kind.into(),
+                number: text(&d[number_key]),
+                date: text(&d["date"]),
+                due_date: opt_text(&d["due_date"]),
+                contact: text(&d[contact_key]),
+                contact_name: text(&d[name_key]),
+                currency: opt_text(&d["currency_code"]).unwrap_or_else(|| "AED".into()),
+                rate: Some(dec(&d["exchange_rate"])).filter(|r| !r.is_zero()),
+                total: dec(&d["total"]),
+                tax: dec(&d["tax_total"]),
+                balance: dec(&d["balance"]),
+                status,
+                ..Default::default()
+            };
+            if open_at(&doc, cutover) {
+                // Lines only for documents that come over live (the archive keeps the header).
+                let detail = get_json(st, &format!("{api}/{path}/{}?organization_id={org_id}", doc.id), &h).await?;
+                let one = detail
+                    .as_object()
+                    .and_then(|o| o.values().find(|x| x["line_items"].is_array()))
+                    .cloned()
+                    .unwrap_or_default();
+                let inclusive = one["is_inclusive_tax"] == true;
+                for l in one["line_items"].as_array().cloned().unwrap_or_default() {
+                    let rate = dec(&l["tax_percentage"]);
+                    let mut price = dec(&l["rate"]);
+                    if inclusive && !rate.is_zero() {
+                        price = (price * Decimal::from(100) / (Decimal::from(100) + rate)).round_dp(4);
+                    }
+                    doc.lines.push(SrcLine {
+                        description: opt_text(&l["description"]).or_else(|| opt_text(&l["name"])).unwrap_or_default(),
+                        quantity: dec(&l["quantity"]),
+                        price,
+                        tax: opt_text(&l["tax_name"]).unwrap_or_else(|| format!("{rate}%")),
+                        rate,
+                    });
+                }
+            }
+            b.documents.push(doc);
+        }
+    }
+    Ok(b)
+}
+
+/// Rows of a trial balance report, wherever they sit in the JSON: objects with an account id and
+/// debit/credit amounts.
+fn balances_in(v: &Value, id_key: &str, debit: &[&str], credit: &[&str]) -> Vec<(String, Decimal)> {
+    let mut out: BTreeMap<String, Decimal> = BTreeMap::new();
+    fn walk(v: &Value, f: &mut dyn FnMut(&serde_json::Map<String, Value>)) {
+        match v {
+            Value::Object(o) => {
+                f(o);
+                o.values().for_each(|x| walk(x, f));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, f)),
+            _ => {}
+        }
+    }
+    walk(v, &mut |o| {
+        let Some(id) = o.get(id_key).map(text).filter(|s| !s.is_empty()) else { return };
+        let pick = |keys: &[&str]| keys.iter().find_map(|k| o.get(*k)).map(dec);
+        let (Some(dr), Some(cr)) = (pick(debit), pick(credit)) else { return };
+        *out.entry(id).or_default() += dr - cr;
+    });
+    out.into_iter().filter(|(_, x)| !x.is_zero()).collect()
+}
+
+fn kind_from_hint(hint: &str) -> String {
+    let h = hint.to_lowercase();
+    let has = |w: &[&str]| w.iter().any(|x| h.contains(x));
+    if has(&["equity"]) {
+        "equity"
+    } else if has(&["liabil", "payable", "credit_card", "creditcard", "output", "currliab", "termliab"]) {
+        "liability"
+    } else if has(&["asset", "cash", "bank", "receivable", "stock", "input", "current", "fixed", "prepay"]) {
+        "asset"
+    } else if has(&["income", "revenue", "sales"]) {
+        "income"
+    } else {
+        "expense"
+    }
+    .into()
+}
+
+/// Open at the cut-over: dated on or before it, still due, not void or draft.
+fn open_at(d: &SrcDoc, cutover: Date) -> bool {
+    counted(d, cutover) && d.balance > Decimal::ZERO
+}
+
+fn counted(d: &SrcDoc, cutover: Date) -> bool {
+    let status = d.status.to_lowercase();
+    v::parse_date(&d.date).is_some_and(|x| x <= cutover)
+        && !["void", "voided", "draft", "deleted"].contains(&status.as_str())
+}
+
+// ---------------------------------------------------------------------------
+// QuickBooks Online (API v3)
+// ---------------------------------------------------------------------------
+
+async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
+    let cfg = &st.cfg.migrate;
+    let host =
+        if m.data.sandbox { "https://sandbox-quickbooks.api.intuit.com" } else { "https://quickbooks.api.intuit.com" };
+    let realm = m.data.realm_id.clone().unwrap_or_default();
+    let api = format!("{}/v3/company/{realm}", cfg.url("qbo-api", host));
+    let h = auth_headers(m);
+    let query = async |entity: &str, filter: &str| -> AppResult<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut start = 1;
+        loop {
+            let q = format!("SELECT * FROM {entity}{filter} STARTPOSITION {start} MAXRESULTS 1000");
+            let v = get_json(st, &format!("{api}/query?query={}&minorversion=75", url_encode(&q)), &h).await?;
+            let page = v["QueryResponse"][entity].as_array().cloned().unwrap_or_default();
+            let n = page.len();
+            out.extend(page);
+            if n < 1000 {
+                break;
+            }
+            start += 1000;
+        }
+        Ok(out)
+    };
+    let info = get_json(st, &format!("{api}/companyinfo/{realm}?minorversion=75"), &h).await.unwrap_or_default();
+    let mut b = Bundle { organisation: text(&info["CompanyInfo"]["CompanyName"]), ..Default::default() };
+    for a in query("Account", "").await? {
+        let hint = format!("{} {}", text(&a["Classification"]), text(&a["AccountType"]));
+        b.accounts.push(SrcAccount {
+            id: text(&a["Id"]),
+            code: opt_text(&a["AcctNum"]),
+            name: text(&a["Name"]),
+            kind: kind_from_hint(&hint),
+            hint,
+        });
+    }
+    match get_json(st, &format!("{api}/reports/TrialBalance?end_date={cutover}&minorversion=75"), &h).await {
+        Ok(tb) => {
+            // Rows → ColData [{value: name, id}, {value: debit}, {value: credit}].
+            let mut out = BTreeMap::new();
+            fn rows(v: &Value, out: &mut BTreeMap<String, Decimal>) {
+                if let Some(cols) = v["ColData"].as_array()
+                    && let Some(id) = cols.first().and_then(|c| opt_text(&c["id"]))
+                {
+                    let dr = cols.get(1).map(|c| dec(&c["value"])).unwrap_or_default();
+                    let cr = cols.get(2).map(|c| dec(&c["value"])).unwrap_or_default();
+                    *out.entry(id).or_default() += dr - cr;
+                }
+                for r in v["Rows"]["Row"].as_array().into_iter().flatten() {
+                    rows(r, out);
+                }
+            }
+            rows(&tb, &mut out);
+            b.balances = out.into_iter().filter(|(_, x): &(String, Decimal)| !x.is_zero()).collect();
+        }
+        Err(_) => b.problems.push("trial_balance_unavailable".into()),
+    }
+    for (entity, customer) in [("Customer", true), ("Vendor", false)] {
+        for c in query(entity, "").await? {
+            let a = &c["BillAddr"];
+            b.contacts.push(SrcContact {
+                id: format!("{}:{}", if customer { "c" } else { "v" }, text(&c["Id"])),
+                name: opt_text(&c["CompanyName"]).unwrap_or_else(|| text(&c["DisplayName"])),
+                email: opt_text(&c["PrimaryEmailAddr"]["Address"]),
+                trn: opt_text(&c["PrimaryTaxIdentifier"]).or_else(|| opt_text(&c["TaxIdentifier"])),
+                customer,
+                supplier: !customer,
+                street: text(&a["Line1"]),
+                city: text(&a["City"]),
+                country: text(&a["Country"]),
+            });
+        }
+    }
+    for i in query("Item", "").await? {
+        b.items.push(SrcItem {
+            id: text(&i["Id"]),
+            name: text(&i["Name"]),
+            sku: opt_text(&i["Sku"]),
+            description: opt_text(&i["Description"]),
+            price: dec(&i["UnitPrice"]),
+            service: text(&i["Type"]) == "Service",
+        });
+    }
+    let until = format!(" WHERE TxnDate <= '{cutover}'");
+    for (entity, kind, contact, prefix, balance_key) in [
+        ("Invoice", "invoice", "CustomerRef", "c", "Balance"),
+        ("CreditMemo", "credit_note", "CustomerRef", "c", "RemainingCredit"),
+        ("Bill", "bill", "VendorRef", "v", "Balance"),
+        ("VendorCredit", "vendor_credit", "VendorRef", "v", "Balance"),
+    ] {
+        for d in query(entity, &until).await? {
+            let total = dec(&d["TotalAmt"]);
+            let tax = dec(&d["TxnTaxDetail"]["TotalTax"]);
+            let inclusive = text(&d["GlobalTaxCalculation"]) == "TaxInclusive";
+            let rate = if total > tax && !tax.is_zero() {
+                (tax * Decimal::from(100) / (total - tax)).round_dp(0)
+            } else {
+                Decimal::ZERO
+            };
+            let mut doc = SrcDoc {
+                id: text(&d["Id"]),
+                kind: kind.into(),
+                number: opt_text(&d["DocNumber"]).unwrap_or_else(|| text(&d["Id"])),
+                date: text(&d["TxnDate"]),
+                due_date: opt_text(&d["DueDate"]),
+                contact: format!("{prefix}:{}", text(&d[contact]["value"])),
+                contact_name: text(&d[contact]["name"]),
+                currency: opt_text(&d["CurrencyRef"]["value"]).unwrap_or_else(|| "AED".into()),
+                rate: Some(dec(&d["ExchangeRate"])).filter(|r| !r.is_zero()),
+                total,
+                tax,
+                balance: dec(&d[balance_key]),
+                status: if d["Balance"] == json!(0) { "paid".into() } else { "open".into() },
+                ..Default::default()
+            };
+            for l in d["Line"].as_array().cloned().unwrap_or_default() {
+                let detail = l
+                    .as_object()
+                    .and_then(|o| {
+                        o.iter().find(|(k, _)| k.ends_with("LineDetail") && k.as_str() != "SubTotalLineDetail")
+                    })
+                    .map(|(_, x)| x.clone());
+                let Some(detail) = detail else { continue };
+                let amount = dec(&l["Amount"]);
+                let qty = Some(dec(&detail["Qty"])).filter(|q| !q.is_zero()).unwrap_or(Decimal::ONE);
+                let taxed = !detail["TaxCodeRef"].is_null() && text(&detail["TaxCodeRef"]["value"]) != "NON";
+                let line_rate = if taxed { rate } else { Decimal::ZERO };
+                let mut price = (amount / qty).round_dp(4);
+                if inclusive && !line_rate.is_zero() {
+                    price = (price * Decimal::from(100) / (Decimal::from(100) + line_rate)).round_dp(4);
+                }
+                doc.lines.push(SrcLine {
+                    description: opt_text(&l["Description"]).unwrap_or_else(|| text(&detail["ItemRef"]["name"])),
+                    quantity: qty,
+                    price,
+                    tax: format!("{line_rate}%"),
+                    rate: line_rate,
+                });
+            }
+            b.documents.push(doc);
+        }
+    }
+    Ok(b)
+}
+
+// ---------------------------------------------------------------------------
+// Xero (Accounting API 2.0)
+// ---------------------------------------------------------------------------
+
+async fn xero(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
+    let cfg = &st.cfg.migrate;
+    let api = cfg.url("xero-api", "https://api.xero.com/api.xro/2.0");
+    let h = auth_headers(m);
+    let paged = async |path: &str, key: &str, filter: &str| -> AppResult<Vec<Value>> {
+        let mut out = Vec::new();
+        for page in 1..=500 {
+            let v = get_json(st, &format!("{api}/{path}?page={page}{filter}"), &h).await?;
+            let rows = v[key].as_array().cloned().unwrap_or_default();
+            let n = rows.len();
+            out.extend(rows);
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(out)
+    };
+    let org = get_json(st, &format!("{api}/Organisation"), &h).await.unwrap_or_default();
+    let mut b = Bundle { organisation: text(&org["Organisations"][0]["Name"]), ..Default::default() };
+    let accounts = get_json(st, &format!("{api}/Accounts"), &h).await?;
+    for a in accounts["Accounts"].as_array().cloned().unwrap_or_default() {
+        let hint = format!("{} {} {}", text(&a["Class"]), text(&a["Type"]), text(&a["SystemAccount"]));
+        b.accounts.push(SrcAccount {
+            id: text(&a["AccountID"]),
+            code: opt_text(&a["Code"]),
+            name: text(&a["Name"]),
+            kind: kind_from_hint(&hint),
+            hint,
+        });
+    }
+    match get_json(st, &format!("{api}/Reports/TrialBalance?date={cutover}"), &h).await {
+        Ok(tb) => {
+            // Rows of cells: [name (Attributes: account id), Debit, Credit, YTD Debit, YTD Credit].
+            let mut out = BTreeMap::new();
+            fn rows(v: &Value, out: &mut BTreeMap<String, Decimal>) {
+                if let Some(cells) = v["Cells"].as_array()
+                    && let Some(id) = cells.first().and_then(|c| {
+                        c["Attributes"].as_array()?.iter().find(|a| a["Id"] == "account").map(|a| text(&a["Value"]))
+                    })
+                {
+                    let at = |i: usize| cells.get(i).map(|c| dec(&c["Value"])).unwrap_or_default();
+                    let (dr, cr) = if cells.len() >= 5 { (at(3), at(4)) } else { (at(1), at(2)) };
+                    *out.entry(id).or_default() += dr - cr;
+                }
+                for r in v["Rows"].as_array().into_iter().flatten() {
+                    rows(r, out);
+                }
+            }
+            for r in tb["Reports"].as_array().into_iter().flatten() {
+                rows(r, &mut out);
+            }
+            b.balances = out.into_iter().filter(|(_, x): &(String, Decimal)| !x.is_zero()).collect();
+        }
+        Err(_) => b.problems.push("trial_balance_unavailable".into()),
+    }
+    for c in paged("Contacts", "Contacts", "").await? {
+        let a = c["Addresses"]
+            .as_array()
+            .and_then(|l| l.iter().find(|x| !text(&x["AddressLine1"]).is_empty()))
+            .cloned()
+            .unwrap_or_default();
+        b.contacts.push(SrcContact {
+            id: text(&c["ContactID"]),
+            name: text(&c["Name"]),
+            email: opt_text(&c["EmailAddress"]),
+            trn: opt_text(&c["TaxNumber"]),
+            customer: c["IsCustomer"] == true,
+            supplier: c["IsSupplier"] == true,
+            street: text(&a["AddressLine1"]),
+            city: text(&a["City"]),
+            country: text(&a["Country"]),
+        });
+    }
+    let items = get_json(st, &format!("{api}/Items"), &h).await?;
+    for i in items["Items"].as_array().cloned().unwrap_or_default() {
+        b.items.push(SrcItem {
+            id: text(&i["ItemID"]),
+            name: opt_text(&i["Name"]).unwrap_or_else(|| text(&i["Code"])),
+            sku: opt_text(&i["Code"]),
+            description: opt_text(&i["Description"]),
+            price: dec(&i["SalesDetails"]["UnitPrice"]),
+            service: i["IsTrackedAsInventory"] != true,
+        });
+    }
+    let (y, mo, d) = (cutover.year(), u8::from(cutover.month()), cutover.day());
+    let filter = format!("&where={}", url_encode(&format!("Date <= DateTime({y},{mo},{d})")));
+    for (path, key, number_key, balance_key) in [
+        ("Invoices", "Invoices", "InvoiceNumber", "AmountDue"),
+        ("CreditNotes", "CreditNotes", "CreditNoteNumber", "RemainingCredit"),
+    ] {
+        for x in paged(path, key, &filter).await? {
+            let kind = match text(&x["Type"]).as_str() {
+                "ACCREC" => "invoice",
+                "ACCPAY" => "bill",
+                "ACCRECCREDIT" => "credit_note",
+                _ => "vendor_credit",
+            };
+            let inclusive = text(&x["LineAmountTypes"]) == "Inclusive";
+            let mut doc = SrcDoc {
+                id: text(&x[if path == "Invoices" { "InvoiceID" } else { "CreditNoteID" }]),
+                kind: kind.into(),
+                number: opt_text(&x[number_key]).unwrap_or_else(|| opt_text(&x["Reference"]).unwrap_or_default()),
+                date: text(&x["DateString"]).chars().take(10).collect(),
+                due_date: opt_text(&x["DueDateString"]).map(|s| s.chars().take(10).collect()),
+                contact: text(&x["Contact"]["ContactID"]),
+                contact_name: text(&x["Contact"]["Name"]),
+                currency: opt_text(&x["CurrencyCode"]).unwrap_or_else(|| "AED".into()),
+                rate: Some(dec(&x["CurrencyRate"]))
+                    .filter(|r| !r.is_zero() && *r != Decimal::ONE)
+                    .map(|r| (Decimal::ONE / r).round_dp(6)),
+                total: dec(&x["Total"]),
+                tax: dec(&x["TotalTax"]),
+                balance: dec(&x[balance_key]),
+                status: text(&x["Status"]),
+                ..Default::default()
+            };
+            for l in x["LineItems"].as_array().cloned().unwrap_or_default() {
+                let qty = Some(dec(&l["Quantity"])).filter(|q| !q.is_zero()).unwrap_or(Decimal::ONE);
+                let amount = dec(&l["LineAmount"]);
+                let tax = dec(&l["TaxAmount"]);
+                let net = if inclusive { amount - tax } else { amount };
+                let rate = if net.is_zero() { Decimal::ZERO } else { (tax * Decimal::from(100) / net).round_dp(0) };
+                doc.lines.push(SrcLine {
+                    description: text(&l["Description"]),
+                    quantity: qty,
+                    price: (net / qty).round_dp(4),
+                    tax: opt_text(&l["TaxType"]).unwrap_or_else(|| format!("{rate}%")),
+                    rate,
+                });
+            }
+            b.documents.push(doc);
+        }
+    }
+    Ok(b)
+}
+
+// ---------------------------------------------------------------------------
+// Tally (TallyPrime XML export)
+// ---------------------------------------------------------------------------
+
+pub mod tally {
+    use super::*;
+
+    /// Tally's primary groups: name → (kind, hint).
+    fn primary(group: &str) -> Option<(&'static str, &'static str)> {
+        Some(match group.to_lowercase().as_str() {
+            "sundry debtors" => ("asset", "receivable"),
+            "sundry creditors" => ("liability", "payable"),
+            "bank accounts" | "bank od a/c" => ("asset", "bank"),
+            "cash-in-hand" => ("asset", "cash"),
+            "current assets" | "deposits (asset)" | "loans & advances (asset)" | "misc. expenses (asset)" => {
+                ("asset", "current asset")
+            }
+            "stock-in-hand" => ("asset", "stock"),
+            "fixed assets" | "investments" => ("asset", "fixed asset"),
+            "duties & taxes" => ("liability", "vat tax"),
+            "current liabilities"
+            | "provisions"
+            | "loans (liability)"
+            | "secured loans"
+            | "unsecured loans"
+            | "suspense a/c" => ("liability", "current liability"),
+            "capital account" => ("equity", "capital"),
+            "reserves & surplus" => ("equity", "retained"),
+            "sales accounts" => ("income", "sales"),
+            "direct incomes" | "indirect incomes" => ("income", "other income"),
+            "purchase accounts" | "direct expenses" => ("expense", "cost of sales"),
+            "indirect expenses" => ("expense", "expense"),
+            _ => return None,
+        })
+    }
+
+    /// Tally writes control characters as numeric entities that XML 1.0 forbids.
+    fn clean(xml: &str) -> String {
+        let mut out = String::with_capacity(xml.len());
+        let mut rest = xml;
+        while let Some(i) = rest.find("&#") {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            let end = tail.find(';').filter(|e| *e < 10);
+            let code = end.and_then(|e| tail[2..e].parse::<u32>().ok());
+            match (end, code) {
+                (Some(e), Some(c)) if c < 32 && ![9, 10, 13].contains(&c) => rest = &tail[e + 1..],
+                _ => {
+                    out.push_str("&#");
+                    rest = &tail[2..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn num(s: &str) -> Decimal {
+        // "1500.00", "-1500.00", "100.00/Nos", "2 Nos"
+        let s: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+        s.parse().unwrap_or_default()
+    }
+
+    fn child<'a>(n: roxmltree::Node<'a, 'a>, tag: &str) -> String {
+        n.children().find(|c| c.has_tag_name(tag)).and_then(|c| c.text()).unwrap_or_default().trim().to_string()
+    }
+
+    fn name_of(n: roxmltree::Node) -> String {
+        n.attribute("NAME").map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| child(n, "NAME"))
+    }
+
+    fn entries<'a>(v: roxmltree::Node<'a, 'a>, tags: &[&str]) -> Vec<roxmltree::Node<'a, 'a>> {
+        v.children().filter(|c| tags.iter().any(|t| c.has_tag_name(*t))).collect()
+    }
+
+    /// The data a TallyPrime XML export holds; `None` when it is not one.
+    pub fn parse(xml: &str, cutover: Date) -> Option<Bundle> {
+        let xml = clean(xml);
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let mut b = Bundle { organisation: "Tally".into(), ..Default::default() };
+        let all: Vec<roxmltree::Node> = doc.descendants().collect();
+        // Groups: walk each group up to a primary one.
+        let parents: HashMap<String, String> = all
+            .iter()
+            .filter(|n| n.has_tag_name("GROUP"))
+            .map(|g| (name_of(*g).to_lowercase(), child(*g, "PARENT")))
+            .collect();
+        let resolve = |group: &str| -> Option<(&'static str, &'static str)> {
+            let mut g = group.to_string();
+            for _ in 0..20 {
+                if let Some(p) = primary(&g) {
+                    return Some(p);
+                }
+                g = parents.get(&g.to_lowercase())?.clone();
+            }
+            None
+        };
+        // Ledgers: parties become contacts (rolled into receivables/payables), the rest accounts.
+        let mut ledger_kind: HashMap<String, (&str, &str)> = HashMap::new();
+        let mut balance: BTreeMap<String, Decimal> = BTreeMap::new();
+        for l in all.iter().filter(|n| n.has_tag_name("LEDGER")) {
+            let name = name_of(*l);
+            let (kind, hint) = resolve(&child(*l, "PARENT")).unwrap_or(("expense", "expense"));
+            ledger_kind.insert(name.clone(), (kind, hint));
+            // Tally signs debits negative.
+            *balance.entry(name.clone()).or_default() -= num(&child(*l, "OPENINGBALANCE"));
+            if hint == "receivable" || hint == "payable" {
+                let address = l
+                    .descendants()
+                    .filter(|n| n.has_tag_name("ADDRESS"))
+                    .filter_map(|n| n.text())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let trn = ["VATTINNUMBER", "TRN", "PARTYGSTIN", "TAXREGISTRATIONNUMBER"]
+                    .iter()
+                    .map(|t| child(*l, t))
+                    .find(|t| !t.is_empty());
+                b.contacts.push(SrcContact {
+                    id: name.clone(),
+                    name: name.clone(),
+                    email: Some(child(*l, "EMAIL")).filter(|s| !s.is_empty()),
+                    trn,
+                    customer: hint == "receivable",
+                    supplier: hint == "payable",
+                    street: address,
+                    city: String::new(),
+                    country: child(*l, "COUNTRYNAME"),
+                });
+            } else {
+                b.accounts.push(SrcAccount {
+                    id: name.clone(),
+                    code: None,
+                    name: name.clone(),
+                    kind: kind.into(),
+                    hint: hint.into(),
+                });
+            }
+        }
+        for (id, name, kind, hint) in [
+            ("tally:debtors", "Sundry Debtors", "asset", "receivable"),
+            ("tally:creditors", "Sundry Creditors", "liability", "payable"),
+        ] {
+            b.accounts.push(SrcAccount {
+                id: id.into(),
+                code: None,
+                name: name.into(),
+                kind: kind.into(),
+                hint: hint.into(),
+            });
+        }
+        for i in all.iter().filter(|n| n.has_tag_name("STOCKITEM")) {
+            let name = name_of(*i);
+            b.items.push(SrcItem {
+                id: name.clone(),
+                name,
+                sku: None,
+                description: None,
+                price: num(&child(*i, "OPENINGRATE")),
+                service: false,
+            });
+        }
+        // Vouchers: balances to the cut-over, documents, and settlements against bill references.
+        let mut settled: HashMap<(String, String), Decimal> = HashMap::new();
+        let mut docs = Vec::new();
+        for vch in all.iter().filter(|n| n.has_tag_name("VOUCHER")) {
+            if child(*vch, "ISCANCELLED").eq_ignore_ascii_case("yes") {
+                continue;
+            }
+            let raw_date = child(*vch, "DATE");
+            let date = if raw_date.len() == 8 {
+                format!("{}-{}-{}", &raw_date[..4], &raw_date[4..6], &raw_date[6..])
+            } else {
+                raw_date
+            };
+            let Some(day) = v::parse_date(&date) else { continue };
+            let vtype = vch
+                .attribute("VCHTYPE")
+                .map(str::to_string)
+                .unwrap_or_else(|| child(*vch, "VOUCHERTYPENAME"))
+                .to_lowercase();
+            let lines = entries(*vch, &["ALLLEDGERENTRIES.LIST", "LEDGERENTRIES.LIST"]);
+            if day <= cutover {
+                for e in &lines {
+                    *balance.entry(child(*e, "LEDGERNAME")).or_default() -= num(&child(*e, "AMOUNT"));
+                }
+            }
+            let party = child(*vch, "PARTYLEDGERNAME");
+            for e in &lines {
+                for a in entries(*e, &["BILLALLOCATIONS.LIST"]) {
+                    if child(a, "BILLTYPE").eq_ignore_ascii_case("agst ref") && day <= cutover {
+                        *settled.entry((child(*e, "LEDGERNAME"), child(a, "NAME"))).or_default() +=
+                            num(&child(a, "AMOUNT")).abs();
+                    }
+                }
+            }
+            let kind = if vtype.contains("credit note") {
+                "credit_note"
+            } else if vtype.contains("debit note") {
+                "vendor_credit"
+            } else if vtype.contains("sales") {
+                "invoice"
+            } else if vtype.contains("purchase") {
+                "bill"
+            } else {
+                continue;
+            };
+            let is_tax =
+                |e: &roxmltree::Node| ledger_kind.get(&child(*e, "LEDGERNAME")).is_some_and(|k| k.1 == "vat tax");
+            let party_entry = lines.iter().find(|e| child(**e, "LEDGERNAME") == party);
+            let total = party_entry.map(|e| num(&child(*e, "AMOUNT")).abs()).unwrap_or_default();
+            let tax: Decimal = lines.iter().filter(|e| is_tax(e)).map(|e| num(&child(*e, "AMOUNT")).abs()).sum();
+            let rate = if total > tax && !tax.is_zero() {
+                (tax * Decimal::from(100) / (total - tax)).round_dp(0)
+            } else {
+                Decimal::ZERO
+            };
+            let label = if rate.is_zero() { "No VAT".to_string() } else { format!("VAT {rate}%") };
+            let reference = party_entry
+                .and_then(|e| {
+                    entries(*e, &["BILLALLOCATIONS.LIST"])
+                        .into_iter()
+                        .find(|a| child(*a, "BILLTYPE").eq_ignore_ascii_case("new ref"))
+                })
+                .map(|a| child(a, "NAME"));
+            let mut doc = SrcDoc {
+                id: format!("{}:{}", vtype, child(*vch, "VOUCHERNUMBER")),
+                kind: kind.into(),
+                number: child(*vch, "VOUCHERNUMBER"),
+                date,
+                contact: party.clone(),
+                contact_name: party.clone(),
+                currency: "AED".into(),
+                total,
+                tax,
+                status: "posted".into(),
+                ..Default::default()
+            };
+            let stock = entries(*vch, &["ALLINVENTORYENTRIES.LIST", "INVENTORYENTRIES.LIST"]);
+            if stock.is_empty() {
+                for e in lines.iter().filter(|e| child(**e, "LEDGERNAME") != party && !is_tax(e)) {
+                    doc.lines.push(SrcLine {
+                        description: child(*e, "LEDGERNAME"),
+                        quantity: Decimal::ONE,
+                        price: num(&child(*e, "AMOUNT")).abs(),
+                        tax: label.clone(),
+                        rate,
+                    });
+                }
+            } else {
+                for s in stock {
+                    let qty = Some(num(&child(s, "ACTUALQTY")).abs()).filter(|q| !q.is_zero()).unwrap_or(Decimal::ONE);
+                    let amount = num(&child(s, "AMOUNT")).abs();
+                    doc.lines.push(SrcLine {
+                        description: child(s, "STOCKITEMNAME"),
+                        quantity: qty,
+                        price: (amount / qty).round_dp(4),
+                        tax: label.clone(),
+                        rate,
+                    });
+                }
+            }
+            docs.push((doc, reference));
+        }
+        let billwise = docs.iter().any(|(_, r)| r.is_some());
+        if !billwise && !docs.is_empty() {
+            b.problems.push("tally_no_billwise".into());
+        }
+        for (mut doc, reference) in docs {
+            let paid = reference.map(|r| settled.get(&(doc.contact.clone(), r)).copied().unwrap_or_default());
+            // Without bill-wise details nothing says what is still due: treat it as settled.
+            doc.balance = paid.map_or(Decimal::ZERO, |p| (doc.total - p).max(Decimal::ZERO));
+            b.documents.push(doc);
+        }
+        // Parties roll into the receivables and payables control accounts.
+        let mut out: BTreeMap<String, Decimal> = BTreeMap::new();
+        for (name, amount) in balance {
+            let id = match ledger_kind.get(&name).map(|k| k.1) {
+                Some("receivable") => "tally:debtors".to_string(),
+                Some("payable") => "tally:creditors".to_string(),
+                Some(_) => name,
+                None => continue,
+            };
+            *out.entry(id).or_default() += amount;
+        }
+        b.balances = out.into_iter().filter(|(_, x)| !x.is_zero()).collect();
+        Some(b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plan (dry run) and apply
+// ---------------------------------------------------------------------------
+
+/// What the import writes, computed first so a dry run shows exactly the same thing.
+struct Plan {
+    report: Value,
+    blocking: Vec<String>,
+    new_accounts: Vec<CustomAccount>,
+    journals: Vec<(Uuid, JournalData)>,
+    customers: Vec<(Uuid, CustomerData)>,
+    items: Vec<(Uuid, ItemData)>,
+    invoices: Vec<(Uuid, String, String, InvoiceDoc)>,
+    expenses: Vec<(Uuid, Date, ExpenseData)>,
+    archive: Vec<(Uuid, String, Option<String>, Date, Value)>,
+    records: Vec<(String, String, String)>,
+    cutover: Date,
+}
+
+/// A suggested account for a source account: one of ours, or "new" to keep it as its own account.
+fn suggest(a: &SrcAccount) -> &'static str {
+    let n = format!("{} {}", a.hint, a.name).to_lowercase();
+    let has = |w: &[&str]| w.iter().any(|x| n.contains(x));
+    match a.kind.as_str() {
+        "asset" => {
+            if has(&["receivable", "debtor"]) {
+                acct::RECEIVABLES
+            } else if has(&["input", "recoverable"]) && has(&["vat", "tax", "gst"]) {
+                acct::VAT_INPUT
+            } else if has(&["bank"]) {
+                acct::BANK
+            } else if has(&["cash", "petty"]) {
+                acct::CASH
+            } else if has(&["inventory", "stock"]) {
+                acct::INVENTORY
+            } else if has(&["prepaid", "prepayment"]) {
+                acct::PREPAID
+            } else if has(&["accumulated dep", "accum"]) {
+                acct::ACCUMULATED_DEPRECIATION
+            } else if has(&["fixed", "equipment", "furniture", "vehicle", "computer", "property"]) {
+                acct::FIXED_ASSETS
+            } else {
+                "new"
+            }
+        }
+        "liability" => {
+            if has(&["payable", "creditor"]) && !has(&["vat", "tax", "salar", "wage"]) {
+                acct::PAYABLES
+            } else if has(&["corporate tax", "income tax"]) {
+                acct::CORPORATE_TAX_PAYABLE
+            } else if has(&["vat", "tax", "gst"]) {
+                acct::VAT_OUTPUT
+            } else if has(&["salar", "wage", "payroll"]) {
+                acct::SALARIES_PAYABLE
+            } else if has(&["gratuity", "end of service"]) {
+                acct::GRATUITY_PROVISION
+            } else if has(&["deferred", "unearned", "advance"]) {
+                acct::DEFERRED_REVENUE
+            } else if has(&["accrued", "accrual"]) {
+                acct::ACCRUED_EXPENSES
+            } else {
+                "new"
+            }
+        }
+        "equity" => {
+            if has(&["capital", "share"]) && !has(&["working"]) {
+                acct::SHARE_CAPITAL
+            } else if has(&["drawing", "dividend"]) {
+                acct::OWNER_DRAWINGS
+            } else {
+                acct::RETAINED_EARNINGS
+            }
+        }
+        "income" => {
+            if has(&["other", "interest", "gain", "discount received"]) {
+                acct::OTHER_INCOME
+            } else {
+                acct::SALES
+            }
+        }
+        _ => {
+            if has(&["cost of", "cogs", "purchase", "direct"]) {
+                acct::COST_OF_SALES
+            } else if has(&["rent"]) {
+                acct::RENT
+            } else if has(&["utilit", "electric", "water", "dewa"]) {
+                acct::UTILITIES
+            } else if has(&["gratuity"]) {
+                acct::GRATUITY
+            } else if has(&["salar", "wage", "payroll", "staff"]) {
+                acct::SALARIES
+            } else if has(&["travel", "flight", "hotel"]) {
+                acct::TRAVEL
+            } else if has(&["entertain", "meal"]) {
+                acct::ENTERTAINMENT
+            } else if has(&["vehicle", "fuel", "car "]) {
+                acct::VEHICLES
+            } else if has(&["professional", "legal", "audit", "consult", "accountan"]) {
+                acct::PROFESSIONAL_FEES
+            } else if has(&["software", "subscription", "saas"]) {
+                acct::SOFTWARE
+            } else if has(&["marketing", "advertis"]) {
+                acct::MARKETING
+            } else if has(&["office", "stationery", "supplies"]) {
+                acct::OFFICE
+            } else if has(&["bank charge", "bank fee", "merchant"]) {
+                acct::BANK_CHARGES
+            } else if has(&["depreciation"]) {
+                acct::DEPRECIATION
+            } else if has(&["exchange", "forex", "fx "]) {
+                acct::FX_DIFFERENCES
+            } else if has(&["corporate tax", "income tax"]) {
+                acct::CORPORATE_TAX
+            } else {
+                "new"
+            }
+        }
+    }
+}
+
+fn account_type(kind: &str) -> AccountType {
+    match kind {
+        "asset" => AccountType::Asset,
+        "liability" => AccountType::Liability,
+        "equity" => AccountType::Equity,
+        "income" => AccountType::Income,
+        _ => AccountType::Expense,
+    }
+}
+
+/// The next free code in the range of an account type.
+fn next_code(kind: AccountType, used: &HashSet<String>) -> Option<String> {
+    let ranges: &[(u32, u32)] = match kind {
+        AccountType::Asset => &[(1600, 1999)],
+        AccountType::Liability => &[(2700, 2999)],
+        AccountType::Equity => &[(3300, 3998)],
+        AccountType::Income => &[(4200, 4999)],
+        AccountType::Expense => &[(7400, 7899), (8100, 9999)],
+    };
+    ranges.iter().flat_map(|(a, b)| *a..=*b).map(|c| c.to_string()).find(|c| !used.contains(c))
+}
+
+/// VAT category for a source tax label: the mapping, else by name and rate.
+fn tax_category(label: &str, rate: Decimal, taxes: &HashMap<String, String>) -> String {
+    if let Some(c) = taxes.get(label).filter(|c| ["S", "Z", "E", "O"].contains(&c.as_str())) {
+        return c.clone();
+    }
+    let l = label.to_lowercase();
+    if rate > Decimal::ZERO {
+        "S"
+    } else if l.contains("exempt") {
+        "E"
+    } else if l.contains("zero") || (l.contains("vat") && l.contains("0%")) {
+        "Z"
+    } else {
+        "O"
+    }
+    .into()
+}
+
+async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &Mapping) -> AppResult<Plan> {
+    let cutover = v::parse_date(&m.data.cutover).ok_or_else(|| AppError::field("cutover", "invalid_date"))?;
+    let source = m.source.as_str();
+    let mut problems: Vec<Value> = b.problems.iter().map(|p| json!({ "code": p })).collect();
+    let mut blocking = Vec::new();
+    let done: HashMap<(String, String), String> = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT kind, source_id, target FROM migration_records WHERE company_id = $1 AND source = $2",
+    )
+    .bind(ctx.id)
+    .bind(source)
+    .fetch_all(&st.db)
+    .await?
+    .into_iter()
+    .map(|(k, s, t)| ((k, s), t))
+    .collect();
+    let mut records = Vec::new();
+    let mut already = 0usize;
+
+    // Accounts: ours, or new ones named like the source's.
+    let settings = ledger::settings(st, ctx).await?;
+    let mut chart = ledger::chart(&settings);
+    let mut used: HashSet<String> = chart.iter().map(|a| a.code.clone()).collect();
+    let mut new_accounts = Vec::new();
+    let mut targets: HashMap<String, String> = HashMap::new();
+    let mut account_rows = Vec::new();
+    let tb: HashMap<&str, Decimal> = b.balances.iter().map(|(k, x)| (k.as_str(), *x)).collect();
+    for a in &b.accounts {
+        let suggested = suggest(a);
+        let chosen = mapping.accounts.get(&a.id).cloned().unwrap_or_else(|| suggested.to_string());
+        let code = if chosen == "new" {
+            match done.get(&("account".into(), a.id.clone())) {
+                Some(code) if used.contains(code) => code.clone(),
+                _ => {
+                    let kind = account_type(&a.kind);
+                    match next_code(kind, &used) {
+                        Some(code) => {
+                            used.insert(code.clone());
+                            let name: String = a.name.chars().take(100).collect();
+                            new_accounts.push(CustomAccount {
+                                code: code.clone(),
+                                name: if name.is_empty() { a.id.clone() } else { name },
+                                kind,
+                            });
+                            records.push(("account".into(), a.id.clone(), code.clone()));
+                            code
+                        }
+                        None => {
+                            blocking.push(format!("no free account code for {}", a.name));
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else if used.contains(&chosen) {
+            chosen.clone()
+        } else {
+            problems.push(json!({ "code": "unknown_account", "account": a.name }));
+            suggested.to_string()
+        };
+        account_rows.push(json!({
+            "id": a.id, "code": a.code, "name": a.name, "kind": a.kind,
+            "balance": tb.get(a.id.as_str()).copied().unwrap_or_default(), "suggested": suggested, "target": chosen,
+        }));
+        targets.insert(a.id.clone(), code);
+    }
+    chart.extend(new_accounts.iter().map(|a| ledger::Account {
+        code: a.code.clone(),
+        name: a.name.clone(),
+        kind: a.kind,
+        custom: true,
+    }));
+
+    // Opening journal: the trial balance at the cut-over, by our accounts.
+    let mut journals = Vec::new();
+    let mut by_code: BTreeMap<String, Decimal> = BTreeMap::new();
+    for (id, amount) in &b.balances {
+        match targets.get(id) {
+            Some(code) => *by_code.entry(code.clone()).or_default() += amount,
+            None => {
+                problems.push(json!({ "code": "unmapped_balance", "account": id }));
+                blocking.push(format!("a balance sits on an unknown account {id}"));
+            }
+        }
+    }
+    let (debits, credits) = by_code
+        .values()
+        .fold((Decimal::ZERO, Decimal::ZERO), |(d, c), x| if *x > Decimal::ZERO { (d + x, c) } else { (d, c - x) });
+    let opening_key = ("opening".to_string(), cutover.to_string());
+    let mut lines: Vec<JournalLine> = by_code
+        .iter()
+        .filter(|(_, x)| !x.is_zero())
+        .map(|(code, x)| JournalLine {
+            account: code.clone(),
+            debit: (*x).max(Decimal::ZERO),
+            credit: (-*x).max(Decimal::ZERO),
+        })
+        .collect();
+    let difference = debits - credits;
+    let needs_clearing = !difference.is_zero() || lines.len() > 100;
+    if difference.abs() > Decimal::ONE {
+        blocking.push(format!("the trial balance does not balance (difference {difference})"));
+    } else if !difference.is_zero() {
+        problems.push(json!({ "code": "rounding_difference", "amount": difference }));
+    }
+    if needs_clearing && !used.contains(CLEARING) {
+        used.insert(CLEARING.into());
+        let clearing =
+            CustomAccount { code: CLEARING.into(), name: "Opening balance clearing".into(), kind: AccountType::Equity };
+        chart.push(ledger::Account {
+            code: CLEARING.into(),
+            name: clearing.name.clone(),
+            kind: clearing.kind,
+            custom: true,
+        });
+        new_accounts.push(clearing);
+    }
+    if done.contains_key(&opening_key) {
+        already += 1;
+    } else if !lines.is_empty() {
+        // A journal holds at most 100 lines: larger trial balances go in parts through a clearing
+        // account that nets to zero across them (and absorbs a rounding difference up to AED 1).
+        let validator = ledger::Chart(chart.iter().map(|a| (a.code.clone(), a.clone())).collect());
+        let mut parts: Vec<Vec<JournalLine>> = Vec::new();
+        while !lines.is_empty() {
+            let take = lines.len().min(99);
+            parts.push(lines.drain(..take).collect());
+        }
+        let n = parts.len();
+        for (i, mut part) in parts.into_iter().enumerate() {
+            let net: Decimal = part.iter().map(|l| l.debit - l.credit).sum();
+            if !net.is_zero() {
+                part.push(JournalLine {
+                    account: CLEARING.into(),
+                    debit: (-net).max(Decimal::ZERO),
+                    credit: net.max(Decimal::ZERO),
+                });
+            }
+            let j = JournalData {
+                date: cutover.to_string(),
+                reference: Some(format!("{} opening", source_name(source))),
+                memo: if n > 1 {
+                    format!("Opening balances from {} ({}/{n})", source_name(source), i + 1)
+                } else {
+                    format!("Opening balances from {}", source_name(source))
+                },
+                lines: part,
+                reverses: None,
+            };
+            if let Err(e) = j.validate(&validator) {
+                blocking.push(format!("opening journal: {e:?}"));
+            }
+            journals.push((Uuid::now_v7(), j));
+        }
+        records.push(("opening".into(), cutover.to_string(), "journal".into()));
+    }
+
+    // Contacts: customers (suppliers live on their bills).
+    let existing_customers = customers::load_all(&st.db, ctx).await?;
+    let mut index = io::CustomerIndex::new(&existing_customers);
+    let mut snapshots: HashMap<Uuid, CustomerData> =
+        existing_customers.iter().map(|c| (c.id, c.data.clone())).collect();
+    let mut customer_of: HashMap<String, Uuid> = HashMap::new();
+    let mut new_customers = Vec::new();
+    let used_contacts: HashSet<&str> = b
+        .documents
+        .iter()
+        .filter(|d| ["invoice", "credit_note"].contains(&d.kind.as_str()) && open_at(d, cutover))
+        .map(|d| d.contact.as_str())
+        .collect();
+    for c in b.contacts.iter().filter(|c| c.customer || used_contacts.contains(c.id.as_str())) {
+        if let Some(id) = done.get(&("contact".into(), c.id.clone())).and_then(|t| t.parse().ok()) {
+            customer_of.insert(c.id.clone(), id);
+            already += 1;
+            continue;
+        }
+        let mut d = CustomerData {
+            kind: "business".into(),
+            name: c.name.chars().take(200).collect(),
+            legal_name: Some(c.name.chars().take(200).collect()),
+            email: c.email.clone(),
+            trn: c
+                .trn
+                .as_ref()
+                .map(|t| t.chars().filter(char::is_ascii_digit).collect())
+                .filter(|t: &String| v::is_trn(t)),
+            ..Default::default()
+        };
+        d.address.street = c.street.chars().take(200).collect();
+        d.address.city = c.city.chars().take(100).collect();
+        d.address.country = country_code(&c.country);
+        d.normalize();
+        if d.name.is_empty() {
+            problems.push(json!({ "code": "contact_without_name", "id": c.id }));
+            continue;
+        }
+        let id = match index.find(&d) {
+            Some(existing) => existing,
+            None => {
+                let id = Uuid::now_v7();
+                index.add(&d, id);
+                snapshots.insert(id, d.clone());
+                new_customers.push((id, d));
+                id
+            }
+        };
+        customer_of.insert(c.id.clone(), id);
+        records.push(("contact".into(), c.id.clone(), id.to_string()));
+    }
+
+    // Items.
+    let existing_items: HashSet<String> =
+        items::load_items(st, ctx).await?.into_iter().map(|i| i.data.name.to_lowercase()).collect();
+    let mut new_items = Vec::new();
+    for i in &b.items {
+        if done.contains_key(&("item".into(), i.id.clone())) || existing_items.contains(&i.name.to_lowercase()) {
+            already += 1;
+            continue;
+        }
+        let mut d = ItemData {
+            name: i.name.chars().take(200).collect(),
+            description: i.description.clone().map(|s| s.chars().take(1000).collect()),
+            sku: i.sku.clone().map(|s| s.chars().take(64).collect()),
+            item_type: if i.service { "S".into() } else { "G".into() },
+            unit_code: if i.service { "C62".into() } else { "H87".into() },
+            price: i.price.max(Decimal::ZERO).round_dp(4),
+            currency: "AED".into(),
+            tax_category: "S".into(),
+            ..Default::default()
+        };
+        d.normalize();
+        if !d.errors().is_empty() {
+            problems.push(json!({ "code": "item_invalid", "name": i.name }));
+            continue;
+        }
+        let id = Uuid::now_v7();
+        records.push(("item".into(), i.id.clone(), id.to_string()));
+        new_items.push((id, d));
+    }
+
+    // Documents.
+    let profile = ctx.profile(&st.db).await?;
+    let mut numbers: HashSet<String> =
+        invoices::load_all(st, ctx).await?.into_iter().filter_map(|s| s.number).collect();
+    let (mut invoices_out, mut expenses_out, mut archive_out) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut after, mut skipped) = (0usize, 0usize);
+    let mut open_counts: BTreeMap<&str, (usize, Decimal)> = BTreeMap::new();
+    let (mut ar_docs, mut ap_docs) = (Decimal::ZERO, Decimal::ZERO);
+    let now = rfc3339(OffsetDateTime::now_utc());
+    let mut taxes_seen: BTreeMap<String, Decimal> = BTreeMap::new();
+    for d in &b.documents {
+        if !DOC_KINDS.contains(&d.kind.as_str()) {
+            continue;
+        }
+        let Some(date) = v::parse_date(&d.date) else {
+            problems.push(json!({ "code": "document_without_date", "number": d.number }));
+            continue;
+        };
+        if date > cutover {
+            after += 1;
+            continue;
+        }
+        if !counted(d, cutover) {
+            skipped += 1;
+            continue;
+        }
+        let fx = if d.currency == "AED" { Decimal::ONE } else { d.rate.unwrap_or(Decimal::ONE) };
+        // The checks compare the source with itself, so documents brought over on an earlier pass count too.
+        if open_at(d, cutover) {
+            let amount = (d.balance * fx).round_dp(2);
+            match d.kind.as_str() {
+                "invoice" => ar_docs += amount,
+                "credit_note" => ar_docs -= amount,
+                "bill" => ap_docs += amount,
+                _ => ap_docs -= amount,
+            }
+        }
+        let key = (if open_at(d, cutover) { d.kind.clone() } else { "archive".into() }, format!("{}:{}", d.kind, d.id));
+        if done.contains_key(&key) {
+            already += 1;
+            continue;
+        }
+        for l in &d.lines {
+            taxes_seen.entry(l.tax.clone()).or_insert(l.rate);
+        }
+        if !open_at(d, cutover) {
+            let id = Uuid::now_v7();
+            let data = json!({
+                "source": source, "kind": d.kind, "number": d.number, "date": d.date, "due_date": d.due_date,
+                "contact": d.contact_name, "currency": d.currency, "total": d.total, "tax": d.tax,
+                "balance": d.balance, "status": d.status, "lines": d.lines,
+            });
+            archive_out.push((id, d.kind.clone(), Some(d.number.clone()).filter(|n| !n.is_empty()), date, data));
+            records.push((key.0, key.1, id.to_string()));
+            continue;
+        }
+        let entry = open_counts
+            .entry(match d.kind.as_str() {
+                "invoice" => "invoices",
+                "credit_note" => "credit_notes",
+                "bill" => "bills",
+                _ => "vendor_credits",
+            })
+            .or_default();
+        entry.0 += 1;
+        entry.1 += d.balance * fx;
+        let origin = format!("{} {}", source_name(source), d.number);
+        if d.kind == "invoice" || d.kind == "credit_note" {
+            let Some(customer_id) = customer_of.get(&d.contact).copied() else {
+                problems.push(json!({ "code": "document_without_customer", "number": d.number }));
+                continue;
+            };
+            let mut lines: Vec<Line> = d
+                .lines
+                .iter()
+                .map(|l| Line {
+                    description: Some(l.description.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Item")
+                        .chars()
+                        .take(1000)
+                        .collect(),
+                    item_type: "S".into(),
+                    quantity: if l.quantity.is_zero() { Decimal::ONE } else { l.quantity.abs() },
+                    unit_code: "C62".into(),
+                    unit_price: l.price.abs().round_dp(4),
+                    tax_category: tax_category(&l.tax, l.rate, &mapping.taxes),
+                    ..Default::default()
+                })
+                .collect();
+            let snapshot = Customer {
+                id: customer_id,
+                data: snapshots.get(&customer_id).cloned().unwrap_or_default(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            let mut doc = InvoiceDoc {
+                input: InvoiceInput {
+                    kind: d.kind.clone(),
+                    customer_id: Some(customer_id),
+                    issue_date: date.to_string(),
+                    due_date: d.due_date.clone().filter(|x| v::parse_date(x).is_some()),
+                    currency: d.currency.to_uppercase(),
+                    exchange_rate: (d.currency != "AED").then_some(fx),
+                    transaction_flags: "00000000".into(),
+                    payment_means: "30".into(),
+                    notes: Some(format!("Brought over from {origin}")),
+                    lines: lines.clone(),
+                    ..Default::default()
+                },
+                uuid: Some(Uuid::now_v7()),
+                type_code: Some(if d.kind == "invoice" { "380".into() } else { "381".into() }),
+                customer: Some(snapshot),
+                seller: Some(profile.clone()),
+                ..Default::default()
+            };
+            // The document shows what is still due: what our arithmetic adds up to beyond the
+            // balance was settled before the cut-over; a shortfall (rounding) becomes a line.
+            let total = doc.totals().tax_inclusive;
+            if total < d.balance || lines.is_empty() {
+                lines.push(Line {
+                    description: format!("Balance carried from {origin}"),
+                    item_type: "S".into(),
+                    quantity: Decimal::ONE,
+                    unit_code: "C62".into(),
+                    unit_price: (d.balance - if lines.is_empty() { Decimal::ZERO } else { total }).round_dp(2),
+                    tax_category: "O".into(),
+                    ..Default::default()
+                });
+                doc.input.lines = lines;
+            }
+            let total = doc.totals().tax_inclusive;
+            if total > d.balance {
+                doc.payments.push(Payment {
+                    id: Uuid::now_v7(),
+                    date: cutover.to_string(),
+                    amount: total - d.balance,
+                    method: "30".into(),
+                    reference: Some(format!("Settled before the move ({origin})")),
+                    ..Default::default()
+                });
+            }
+            let mut number =
+                Some(d.number.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| d.id.clone());
+            if !numbers.insert(number.clone()) {
+                problems.push(json!({ "code": "number_taken", "number": number }));
+                number = format!("{number}-{}", source.to_uppercase());
+                numbers.insert(number.clone());
+            }
+            let id = Uuid::now_v7();
+            records.push((key.0, key.1, id.to_string()));
+            invoices_out.push((id, d.kind.clone(), number, doc));
+        } else {
+            let supplier = b.contacts.iter().find(|c| c.id == d.contact);
+            let mut e = ExpenseData {
+                date: date.to_string(),
+                supplier_name: Some(d.contact_name.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| supplier.map(|s| s.name.clone()))
+                    .unwrap_or_else(|| "Supplier".into())
+                    .chars()
+                    .take(200)
+                    .collect(),
+                supplier_trn: supplier
+                    .and_then(|s| s.trn.as_ref())
+                    .map(|t| t.chars().filter(char::is_ascii_digit).collect())
+                    .filter(|t: &String| v::is_trn(t)),
+                supplier_country: supplier.map(|s| country_code(&s.country)).unwrap_or_else(|| "AE".into()),
+                document_number: Some(d.number.clone()).filter(|n| !n.is_empty()),
+                description: format!(
+                    "Open {} brought over from {origin}",
+                    if d.kind == "bill" { "bill" } else { "supplier credit" }
+                ),
+                category: "other".into(),
+                currency: d.currency.to_uppercase(),
+                exchange_rate: (d.currency != "AED").then_some(fx),
+                net_amount: money(d.balance),
+                vat_amount: Decimal::ZERO,
+                treatment: "out_of_scope".into(),
+                recoverable_percent: Decimal::from(100),
+                credit_note: d.kind == "vendor_credit",
+                notes: Some(format!("Total {} {}; still due at the cut-over {}", d.total, d.currency, d.balance)),
+                ..Default::default()
+            };
+            e.normalize();
+            if let Err(err) = e.validate() {
+                problems.push(json!({ "code": "bill_invalid", "number": d.number, "detail": format!("{err:?}").chars().take(200).collect::<String>() }));
+                continue;
+            }
+            let id = Uuid::now_v7();
+            records.push((key.0, key.1, id.to_string()));
+            expenses_out.push((id, date, e));
+        }
+    }
+
+    // Receivables and payables in the trial balance should equal the open documents.
+    let control = |code: &str| by_code.get(code).copied().unwrap_or_default();
+    let no_negative_zero = |d: Decimal| if d.is_zero() { Decimal::ZERO } else { d };
+    let (ar_tb, ap_tb) = (no_negative_zero(control(acct::RECEIVABLES)), no_negative_zero(-control(acct::PAYABLES)));
+    for (code, tb_amount, docs) in [("receivables_mismatch", ar_tb, ar_docs), ("payables_mismatch", ap_tb, ap_docs)] {
+        if (tb_amount - docs).abs() > Decimal::ONE && !b.balances.is_empty() {
+            problems.push(json!({ "code": code, "trial_balance": tb_amount, "documents": docs }));
+        }
+    }
+    let taxes: Vec<Value> = taxes_seen
+        .iter()
+        .map(|(label, rate)| json!({ "label": label, "rate": rate, "suggested": tax_category(label, *rate, &HashMap::new()), "target": tax_category(label, *rate, &mapping.taxes) }))
+        .collect();
+    let open = |k: &str| {
+        open_counts.get(k).map_or(
+            json!({ "count": 0, "amount": Decimal::ZERO }),
+            |(n, a)| json!({ "count": n, "amount": a.round_dp(2) }),
+        )
+    };
+    let report = json!({
+        "organisation": b.organisation,
+        "cutover": cutover.to_string(),
+        "accounts": account_rows,
+        "taxes": taxes,
+        "chart": chart.iter().map(|a| json!({ "code": a.code, "name": a.name, "type": a.kind })).collect::<Vec<_>>(),
+        "counts": {
+            "accounts_new": new_accounts.len(),
+            "journal_lines": journals.iter().map(|j| j.1.lines.len()).sum::<usize>(),
+            "customers_new": new_customers.len(),
+            "items_new": new_items.len(),
+            "invoices": open("invoices"), "credit_notes": open("credit_notes"),
+            "bills": open("bills"), "vendor_credits": open("vendor_credits"),
+            "archived": archive_out.len(),
+            "after_cutover": after,
+            "skipped": skipped,
+            "already_imported": already,
+        },
+        "checks": { "debits": debits, "credits": credits, "receivables": { "trial_balance": ar_tb, "documents": ar_docs }, "payables": { "trial_balance": ap_tb, "documents": ap_docs } },
+        "problems": problems,
+        "blocking": blocking,
+    });
+    let _ = profile;
+    Ok(Plan {
+        report,
+        blocking,
+        new_accounts,
+        journals,
+        customers: new_customers,
+        items: new_items,
+        invoices: invoices_out,
+        expenses: expenses_out,
+        archive: archive_out,
+        records,
+        cutover,
+    })
+}
+
+/// An amount with two decimals, as the rest of the app stores money.
+fn money(x: Decimal) -> Decimal {
+    let mut x = x.round_dp(2);
+    x.rescale(2);
+    x
+}
+
+fn source_name(source: &str) -> &'static str {
+    match source {
+        "zoho" => "Zoho Books",
+        "qbo" => "QuickBooks",
+        "xero" => "Xero",
+        _ => "Tally",
+    }
+}
+
+/// ISO 3166 alpha-2 from what a source stores (code or English name); UAE when unknown.
+fn country_code(s: &str) -> String {
+    let t = s.trim();
+    if t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return t.to_ascii_uppercase();
+    }
+    match t.to_lowercase().as_str() {
+        "united arab emirates" | "uae" | "u.a.e." => "AE",
+        "saudi arabia" | "ksa" => "SA",
+        "oman" => "OM",
+        "qatar" => "QA",
+        "bahrain" => "BH",
+        "kuwait" => "KW",
+        "india" => "IN",
+        "united kingdom" | "uk" => "GB",
+        "united states" | "usa" | "us" => "US",
+        _ => "AE",
+    }
+    .into()
+}
+
+/// Writes the whole move in one transaction: all of it lands, or none.
+async fn apply(st: &AppState, ctx: &CompanyCtx, source: &str, p: Plan) -> AppResult<()> {
+    let profile = ctx.profile(&st.db).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    if !p.new_accounts.is_empty() {
+        let mut s = ledger::settings(st, ctx).await?;
+        s.accounts.extend(p.new_accounts.iter().cloned());
+        sqlx::query(
+            "INSERT INTO ledger_settings (company_id, data) VALUES ($1, $2) \
+             ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+        )
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "ledger_settings", ctx.id, &s))
+        .execute(&mut *tx)
+        .await?;
+    }
+    for (id, j) in &p.journals {
+        sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "journals", *id, j))
+            .execute(&mut *tx)
+            .await?;
+    }
+    io::insert_customers(st, ctx, &p.customers, &mut tx).await?;
+    for (id, d) in &p.items {
+        sqlx::query("INSERT INTO items (id, company_id, data) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "items", *id, d))
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (id, kind, number, doc) in &p.invoices {
+        sqlx::query(
+            "INSERT INTO invoices (id, company_id, kind, status, number, data, imported_cutover) VALUES ($1, $2, $3, 'issued', $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(kind)
+        .bind(number)
+        .bind(seal_doc(&ctx.dek, "invoices", *id, doc))
+        .bind(p.cutover)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for (id, date, e) in &p.expenses {
+        sqlx::query("INSERT INTO expenses (id, company_id, date, data, imported_cutover) VALUES ($1, $2, $3, $4, $5)")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(date)
+            .bind(seal_doc(&ctx.dek, "expenses", *id, e))
+            .bind(p.cutover)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (id, kind, number, date, data) in &p.archive {
+        sqlx::query("INSERT INTO archived_documents (id, company_id, source, kind, number, date, data) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(source)
+            .bind(kind)
+            .bind(number)
+            .bind(date)
+            .bind(seal_doc(&ctx.dek, "archived_documents", *id, data))
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (kind, source_id, target) in &p.records {
+        sqlx::query(
+            "INSERT INTO migration_records (company_id, source, kind, source_id, target) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(ctx.id)
+        .bind(source)
+        .bind(kind)
+        .bind(source_id)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // Our numbering continues past imported numbers that share our prefixes.
+    let numbers = |k: &str| p.invoices.iter().filter(|x| x.1 == k).map(|x| x.2.as_str()).collect::<Vec<_>>();
+    let inv = io::max_sequence(numbers("invoice").into_iter(), &profile.invoice_prefix);
+    let cn = io::max_sequence(numbers("credit_note").into_iter(), &profile.credit_note_prefix);
+    sqlx::query("UPDATE companies SET invoice_seq = GREATEST(invoice_seq, $2), credit_note_seq = GREATEST(credit_note_seq, $3) WHERE id = $1")
+        .bind(ctx.id)
+        .bind(inv)
+        .bind(cn)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Archive
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ArchiveQuery {
+    q: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// Documents from before the cut-over, for reference: read-only, outside the books.
+async fn archive(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<ArchiveQuery>,
+) -> AppResult<Json<Vec<Value>>> {
+    let from = q.from.as_deref().and_then(v::parse_date);
+    let to = q.to.as_deref().and_then(v::parse_date);
+    let rows = sqlx::query(
+        "SELECT id, data FROM archived_documents WHERE company_id = $1 AND ($2::date IS NULL OR date >= $2) \
+         AND ($3::date IS NULL OR date <= $3) ORDER BY date DESC LIMIT 5000",
+    )
+    .bind(ctx.id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&st.db)
+    .await?;
+    let needle = q.q.unwrap_or_default().trim().to_lowercase();
+    let mut out = Vec::new();
+    for r in rows {
+        let id: Uuid = r.get("id");
+        let mut d: Value = open_doc(&ctx.dek, "archived_documents", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        let hay = format!("{} {}", text(&d["number"]), text(&d["contact"])).to_lowercase();
+        if !needle.is_empty() && !hay.contains(&needle) {
+            continue;
+        }
+        d["id"] = json!(id);
+        out.push(d);
+        if out.len() >= 200 {
+            break;
+        }
+    }
+    Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(kind: &str, name: &str) -> SrcAccount {
+        SrcAccount { id: name.into(), code: None, name: name.into(), kind: kind.into(), hint: String::new() }
+    }
+
+    #[test]
+    fn suggestions_follow_the_meaning() {
+        assert_eq!(suggest(&account("asset", "Accounts Receivable")), acct::RECEIVABLES);
+        assert_eq!(suggest(&account("asset", "Emirates NBD current account (bank)")), acct::BANK);
+        assert_eq!(suggest(&account("liability", "VAT Payable")), acct::VAT_OUTPUT);
+        assert_eq!(suggest(&account("liability", "Accounts Payable")), acct::PAYABLES);
+        assert_eq!(suggest(&account("expense", "Office Rent")), acct::RENT);
+        assert_eq!(suggest(&account("income", "Interest income")), acct::OTHER_INCOME);
+        assert_eq!(suggest(&account("asset", "Security deposit")), "new");
+    }
+
+    #[test]
+    fn free_codes_by_type() {
+        let used: HashSet<String> = ["1600".to_string()].into_iter().collect();
+        assert_eq!(next_code(AccountType::Asset, &used).as_deref(), Some("1601"));
+        assert_eq!(next_code(AccountType::Expense, &HashSet::new()).as_deref(), Some("7400"));
+    }
+
+    #[test]
+    fn tax_labels_to_categories() {
+        let none = HashMap::new();
+        assert_eq!(tax_category("VAT 5%", Decimal::from(5), &none), "S");
+        assert_eq!(tax_category("Exempt", Decimal::ZERO, &none), "E");
+        assert_eq!(tax_category("Zero rated", Decimal::ZERO, &none), "Z");
+        assert_eq!(tax_category("", Decimal::ZERO, &none), "O");
+        let mapped: HashMap<String, String> = [("Exempt".to_string(), "O".to_string())].into_iter().collect();
+        assert_eq!(tax_category("Exempt", Decimal::ZERO, &mapped), "O");
+    }
+
+    #[test]
+    fn trial_balance_rows_anywhere() {
+        let v = json!({ "trialbalance": [{ "account_transactions": [
+            { "account_id": "1", "debit": "100.50", "credit": 0 }, { "account_id": "2", "debit": 0, "credit": 100.5 }] }] });
+        let b = balances_in(&v, "account_id", &["debit"], &["credit"]);
+        assert_eq!(b, vec![("1".to_string(), Decimal::new(10050, 2)), ("2".to_string(), Decimal::new(-10050, 2))]);
+    }
+
+    #[test]
+    fn url_encoding() {
+        assert_eq!(url_encode("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+    }
+}

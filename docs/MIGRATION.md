@@ -1,0 +1,147 @@
+# Moving from Zoho Books, QuickBooks Online, Xero or Tally
+
+Settings → Import / Export → **Move from Zoho Books, QuickBooks, Xero or Tally** brings a company's
+books over at a **cut-over date**. Zoho Books, QuickBooks Online and Xero are read through their
+official OAuth 2.0 APIs (read-only scopes). Tally is read from a TallyPrime XML export the user uploads.
+
+Only owners and admins can do this, and only in a signed-in session: API tokens, AI connectors and the
+messenger assistant cannot. (The CSV mapping in the same tab remains for spreadsheets and partial imports.)
+
+## What comes over
+
+| From the old app | Here |
+| ---------------- | ---- |
+| Chart of accounts | Each account maps to one of ours: suggested by name and type, changeable in the wizard. "New account" adds a custom account with the source name and a free code in the right range. |
+| Trial balance at the cut-over | **One opening journal** dated on the cut-over, posted to the mapped accounts. More than 99 accounts split into several journals that balance through account 3999 "Opening balance clearing" (net zero). A rounding difference up to AED 1 goes to 3999; a larger one blocks the import. |
+| Contacts | Customers (matched on TRN, then name; existing ones are reused). Suppliers stay as names on their bills. |
+| Items | Items (matched on name). Stock quantities are not moved. |
+| Invoices and credit notes **open** at the cut-over | Issued documents with their **original numbers**, lines, VAT categories and the customer snapshot. Whatever was already paid before the cut-over is carried as one prior payment, so the amount due matches the source to the fils. |
+| Bills and supplier credits **open** at the cut-over | Unpaid purchases (expenses) for the open amount, out of VAT scope. |
+| Documents **settled** by the cut-over | A read-only, encrypted **archive** (Settings → Import / Export, search by number or name). Not in the books, not in VAT. |
+| Documents dated **after** the cut-over | Nothing; they are counted in the report. Keep using the old app until the cut-over, then switch. |
+
+Tax codes map to the UAE VAT categories S (standard 5%), Z (zero-rated), E (exempt) and O (out of
+scope). The wizard suggests a category from the code's name and rate; the user reviews it.
+
+### How imported documents behave
+
+Imported invoices, credit notes and purchases carry `imported_cutover` (the cut-over date). This is a
+database column set only by the move, never through the API, so it cannot be used to keep a document
+out of VAT.
+
+- **Ledger.** Their value is already inside the opening receivables and payables, so issuing them
+  posts nothing. Only payments dated **after** the cut-over post (Dr bank / Cr receivables, a refund
+  of a credit note Dr receivables / Cr bank, a bill paid Dr payables / Cr bank).
+- **VAT.** They are left out of VAT returns here: their VAT was reported in the old app.
+- **E-invoicing.** They are never submitted (`409 imported`) and show a "Brought over" badge.
+- **Numbering.** Our invoice and credit-note sequences continue after the highest imported number. A
+  number that already exists here gets the source as a suffix (`INV-0001-XERO`) and the report says so.
+- **Dashboard.** Their revenue is not counted again; what is still due counts in receivables.
+
+### The checks
+
+Before anything is written the wizard shows a dry run: counts, the trial balance totals, and
+receivables and payables in the trial balance against the open documents. A mismatch is shown (for
+example documents in another currency, or a manual journal to the receivables account), and the user
+decides. "Check again" re-runs the dry run with the edited mapping. **Import** writes everything in one
+database transaction.
+
+Running the move again (a second pass after more documents were settled, or an interrupted first one)
+brings nothing twice: every imported record is remembered by its source id (`migration_records`),
+including the opening journal per cut-over date.
+
+## Choosing the cut-over date
+
+Use the last day the old app is used, usually today, or the end of a VAT period. It cannot be in the
+future. Enter everything up to that day in the old app first; after it, enter new documents here only.
+
+## Security
+
+- The OAuth `state` is 256 random bits, stored only as a SHA-256 hash, single use, bound to the company
+  and the user who started, and valid for 30 minutes. A callback with any other state is refused.
+- Access and refresh tokens are sealed with the company key (like every company record) and kept only
+  during the move: they are deleted when the import is done or fails, and every move row is deleted
+  after 24 hours whatever its state.
+- Everything read from the source (the snapshot used for the dry run, the archive) is sealed with the
+  company key and covered by key rotation.
+- All calls to the providers go through the server's outbound policy: https only, and with
+  `DATA_RESIDENCY=ae` only to hosts in `RESIDENCY_ALLOWED_HOSTS` (see below). A rate-limited answer
+  (429) is retried after the provider's `Retry-After`, up to five times.
+- Audited: `migration.started` (source, cut-over), `migration.completed` (source, counts),
+  `migration.failed` (source). No names, amounts or tokens go into the audit log.
+- At most 20 moves per company per hour.
+
+## Server setup (operator)
+
+Each provider needs one OAuth app registered by the operator of this server. A source without its app
+shows as "Not set up on this server". Tally needs nothing.
+
+The redirect URI for all three is:
+
+```
+${PUBLIC_URL}/migrate/callback          e.g. https://books.example.ae/migrate/callback
+```
+
+`PUBLIC_URL` must be the https address users open. Set the variables in `.env` (both of a pair, or
+neither; the server refuses to start with only one):
+
+```
+ZOHO_CLIENT_ID=     ZOHO_CLIENT_SECRET=
+QBO_CLIENT_ID=      QBO_CLIENT_SECRET=
+XERO_CLIENT_ID=     XERO_CLIENT_SECRET=
+```
+
+**Zoho Books.** In the Zoho API Console create a *Server-based Application* with the redirect URI
+above. In its settings turn on **Multi-DC** so users in every data centre can sign in; the user picks
+the data centre (`.com`, `.eu`, `.in`, `.com.au`, `.jp`, `.ca`, `.sa`, `.uk`) in the wizard. Scopes
+requested: `ZohoBooks.settings.READ`, `contacts.READ`, `invoices.READ`, `creditnotes.READ`,
+`bills.READ`, `debitnotes.READ`, `accountants.READ`, `reports.READ`.
+
+**QuickBooks Online.** In the Intuit developer portal create an app with the *Accounting* scope and
+add the redirect URI under the keys. Development keys work only with sandbox companies (tick
+"QuickBooks sandbox company" in the wizard); production keys only with real companies. Scope:
+`com.intuit.quickbooks.accounting`.
+
+**Xero.** In the Xero developer portal create a *Web app* with the redirect URI above. Scopes:
+`offline_access accounting.settings.read accounting.contacts.read accounting.transactions.read
+accounting.reports.read`. If the organisation has more than one Xero tenant connected, the first one
+is read.
+
+**Data residency.** With `DATA_RESIDENCY=ae`, add the hosts of the providers you offer to
+`RESIDENCY_ALLOWED_HOSTS`:
+
+- Zoho: `accounts.zoho.<dc>` (Canada: `accounts.zohocloud.ca`) and `www.zohoapis.<dc>`;
+- QuickBooks: `oauth.platform.intuit.com`, `quickbooks.api.intuit.com`,
+  `sandbox-quickbooks.api.intuit.com`;
+- Xero: `identity.xero.com`, `api.xero.com`.
+
+These services are outside the UAE: moving data from them brings it in, and only the OAuth code,
+tokens and read requests go out.
+
+## Tally
+
+In TallyPrime: *Export → Masters and Transactions*, format **XML**, for the company and a period that
+ends on or after the cut-over. Upload the file in the wizard (up to about 6 MB; split a larger export
+by period and run the move once per file, which brings nothing twice).
+
+- Groups map to account types through Tally's primary groups; ledgers become accounts. Party ledgers
+  under Sundry Debtors and Sundry Creditors become contacts, and their balances roll into receivables
+  and payables.
+- Opening balances are the ledgers' opening balances plus every voucher up to the cut-over.
+- Sales and Credit Note vouchers become invoices and credit notes, Purchase and Debit Note vouchers
+  bills and supplier credits.
+- Open amounts come from **bill-wise details** (New Ref against Agst Ref). Without them every document
+  goes to the archive and the report warns that receivables come over as one balance.
+
+## Limits
+
+- The opening balances are taken in AED as the source's trial balance reports them. Foreign-currency
+  documents keep their currency and the source's exchange rate; the receivables and payables checks
+  then show any revaluation difference.
+- Stock quantities, fixed-asset registers, bank rules, recurring profiles, attachments and payroll
+  are not moved.
+- For Zoho, archived documents keep their header (number, date, contact, totals, status) without
+  lines, to save API calls.
+- Tokens are not refreshed: a fetch that takes longer than the provider's access-token lifetime
+  (Zoho and QuickBooks 1 hour, Xero 30 minutes) fails and is started again.
+- The connection to the old app is never written to: all scopes are read-only.

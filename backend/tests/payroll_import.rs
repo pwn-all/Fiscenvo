@@ -1,0 +1,173 @@
+//! Importing a payroll register from another payroll system: presets, matching and creating employees,
+//! the imported draft run with its postings and WPS file, replacing a draft, refusing an approved run,
+//! and roles.
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+
+const PW: &str = "correct horse battery staple";
+
+fn employee(name: &str, person: &str, iban: &str) -> Value {
+    json!({
+        "name": name, "person_id": person, "nationality": "IN", "designation": "Engineer", "joining_date": "2025-01-01",
+        "routing_code": "803320101", "iban": iban, "basic": "8000", "housing": "2000", "transport": "500", "other_allowances": "0"
+    })
+}
+
+fn account(tb: &Value, code: &str) -> (String, String) {
+    let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code).cloned().unwrap_or_default();
+    (row["debit"].as_str().unwrap_or("0").to_string(), row["credit"].as_str().unwrap_or("0").to_string())
+}
+
+#[tokio::test]
+async fn payroll_register_import() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pimp-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let omar = ceo
+        .ok(
+            "POST",
+            &format!("{base}/employees"),
+            Some(employee("Omar Khan", "12345678901234", "AE070331234567890123456")),
+        )
+        .await;
+
+    // --- Presets live with the payroll settings and survive saving the WPS details -------------------
+    let preset = json!({ "name": "Generic register", "date_format": "DMY",
+                         "columns": { "person_id": "Labour Card", "basic": "Basic Salary", "net": "Net Pay" } });
+    ceo.ok("PUT", &format!("{base}/payroll/import-presets"), Some(json!({ "presets": [preset] }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/payroll/settings"),
+        Some(json!({ "employer_id": "330894", "routing_code": "203526101", "reference": "NOV" })),
+    )
+    .await;
+    let settings = ceo.ok("GET", &format!("{base}/payroll/settings"), None).await;
+    assert_eq!(settings["import_presets"][0]["columns"]["person_id"], "Labour Card", "{settings}");
+    let (status, err) = ceo
+        .call(
+            "PUT",
+            &format!("{base}/payroll/import-presets"),
+            Some(json!({ "presets": [{ "name": "", "date_format": "XYZ" }] })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["presets.0.name"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+
+    // --- Dry run: one known employee, one unknown with missing WPS details, one net that does not add up
+    let import = format!("{base}/payroll/import");
+    let known = json!({ "person_id": "12345678901234", "basic": "8000", "housing": "2000", "transport": "500",
+                        "overtime": "450", "deductions": "200", "net": "10750", "employer_costs": "0" });
+    let mut sara = json!({ "name": "Sara Ali", "person_id": "98765432109876", "iban": "1234567890123456",
+                           "basic": "4000", "housing": "1000", "start": "2026-11-16", "end": "2026-11-30" });
+    let wrong = json!({ "name": "Omar Khan", "basic": "1", "net": "5" });
+    let dry = ceo
+        .ok("POST", &import, Some(json!({ "month": "2026-11", "dry_run": true, "rows": [known, sara, wrong] })))
+        .await;
+    let rows = dry["rows"].as_array().unwrap();
+    assert_eq!((rows[0]["match"].as_str(), rows[0]["employee_id"].clone()), (Some("person_id"), omar["id"].clone()));
+    assert_eq!(rows[0]["net"], "10750.00");
+    assert_eq!(rows[1]["match"], "unknown");
+    assert_eq!(rows[1]["errors"]["employee.routing_code"], "required", "{dry}");
+    assert_eq!(rows[2]["errors"]["net"], "net_mismatch");
+    assert_eq!(rows[2]["errors"]["employee"], "duplicate", "Omar twice");
+    assert_eq!(dry["problems"], 2);
+
+    // The unknown person's WPS details complete it: offered for creation, refused unless asked to.
+    sara["routing_code"] = json!("803320101");
+    sara["nationality"] = json!("PH");
+    sara["joining_date"] = json!("2026-11-16");
+    let body = json!({ "month": "2026-11", "rows": [known.clone(), sara.clone()] });
+    let mut dry_body = body.clone();
+    dry_body["dry_run"] = json!(true);
+    assert_eq!(ceo.ok("POST", &import, Some(dry_body)).await["rows"][1]["match"], "new");
+    let (status, refused) = ceo.call("POST", &import, Some(body.clone())).await;
+    assert_eq!(
+        (status, refused["rows"][1]["errors"]["employee"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("unknown"))
+    );
+    let mut go = body.clone();
+    go["create_unknown"] = json!(true);
+    let imported = ceo.ok("POST", &import, Some(go.clone())).await;
+    assert_eq!((imported["new_employees"].as_i64(), imported["replaced"].as_bool()), (Some(1), Some(false)));
+    let r = &imported["run"];
+    assert_eq!((r["status"].as_str(), r["source"].as_str()), (Some("draft"), Some("imported")));
+    // The register's amounts are kept as paid (no second pro-rata cut for Sara's half month).
+    assert_eq!(r["totals"]["gross"], "15950.00", "{r}"); // 10500 + 450 + 5000
+    assert_eq!(r["totals"]["net"], "15750.00");
+    assert_eq!(ceo.ok("GET", &format!("{base}/employees"), None).await.as_array().unwrap().len(), 2);
+
+    // --- Re-importing the month replaces the draft (with employer costs this time) -------------------
+    go["rows"][1]["employer_costs"] = json!("300");
+    go["rows"][1]["person_id"] = json!("98765432109876");
+    let again = ceo.ok("POST", &import, Some(go.clone())).await;
+    assert_eq!(
+        (again["replaced"].as_bool(), again["new_employees"].as_i64()),
+        (Some(true), Some(0)),
+        "Sara is known now"
+    );
+    let run_id = again["run"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ceo.ok("GET", &format!("{base}/payroll/runs"), None).await.as_array().unwrap().len(), 1);
+
+    // --- Approved: the usual WPS file and ledger postings; a further import is refused ---------------
+    ceo.ok("POST", &format!("{base}/payroll/runs/{run_id}/approve"), None).await;
+    let sif = ceo.ok("GET", &format!("{base}/payroll/runs/{run_id}/sif"), None).await;
+    let content = sif["content"].as_str().unwrap();
+    assert!(
+        content.contains(
+            "EDR,12345678901234,803320101,AE070331234567890123456,2026-11-01,2026-11-30,30,10500.00,250.00,0"
+        ),
+        "{content}"
+    );
+    assert!(
+        content.contains("EDR,98765432109876,803320101,1234567890123456,2026-11-16,2026-11-30,15,5000.00,0.00,0"),
+        "{content}"
+    );
+    let tb = ceo
+        .ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30&to=2026-11-30&basis=accrual"), None)
+        .await;
+    assert_eq!(account(&tb, "6300").0, "16050.00", "salaries 15950 − 200 deductions + 300 employer costs: {tb}");
+    assert_eq!(account(&tb, "2200").1, "15750.00", "net pay owed");
+    assert_eq!(account(&tb, "2500").1, "300.00", "employer contributions accrued");
+    let (status, err) = ceo.call("POST", &import, Some(go)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("run_locked")));
+
+    // --- Roles: payroll stays with owners and admins -------------------------------------------------
+    let invite = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("acct-{run}@falcon.ae"), "role": "accountant" })),
+        )
+        .await;
+    let mut acct = Browser::new(&app);
+    acct.register("Omar Accountant", &format!("acct-{run}@falcon.ae"), PW).await;
+    acct.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let (status, _) =
+        acct.call("POST", &import, Some(json!({ "month": "2026-12", "dry_run": true, "rows": [known] }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = acct.call("PUT", &format!("{base}/payroll/import-presets"), Some(json!({ "presets": [] }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

@@ -1,0 +1,249 @@
+//! CRM: pipeline stages and deals, notes and the customer timeline, tasks and their reminders, roles,
+//! private notes, encryption at rest, key rotation and the trash. Rules: docs/CRM.md.
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, Inbox, fake_smtp, test_config, verify_email};
+use fiscenvo::{AppState, app, crm};
+use serde_json::{Value, json};
+
+const PW: &str = "correct horse battery staple";
+
+/// A member invited with `role`, registered, verified and joined.
+async fn member(app: &axum::Router, owner: &mut Browser, base: &str, inbox: &Inbox, role: &str) -> Browser {
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("{role}-{run}@falcon.ae");
+    let token =
+        owner.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let mut b = Browser::new(app);
+    b.register(role, &email, PW).await;
+    verify_email(&mut b, inbox, &email).await;
+    b.ok("POST", "/api/invitations/accept", Some(json!({ "token": token }))).await;
+    b
+}
+
+fn types(timeline: &Value) -> Vec<String> {
+    timeline.as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn pipeline_notes_tasks_and_roles() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let state = AppState::new(db.clone(), cfg);
+    let app = app(state.clone());
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let email = format!("crm-{run}@falcon.ae");
+    ceo.register("Aisha", &email, PW).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // --- Pipeline stages ------------------------------------------------------------------------------
+    let settings = ceo.ok("GET", &format!("{base}/crm/settings"), None).await;
+    assert_eq!(settings["stages"].as_array().unwrap().len(), 6, "default pipeline");
+    let mut stages = settings["stages"].clone();
+    stages.as_array_mut().unwrap().retain(|s| s["kind"] != "lost");
+    let (status, err) = ceo.call("PUT", &format!("{base}/crm/settings"), Some(json!({ "stages": stages }))).await;
+    assert_eq!(
+        (status, err["fields"]["stages"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("needs_open_won_lost"))
+    );
+    let mut stages = settings["stages"].clone();
+    stages
+        .as_array_mut()
+        .unwrap()
+        .insert(2, json!({ "id": "demo", "name": "Demo", "probability": 40, "kind": "open" }));
+    let saved = ceo.ok("PUT", &format!("{base}/crm/settings"), Some(json!({ "stages": stages }))).await;
+    assert_eq!(saved["stages"][2]["name"], "Demo");
+
+    // --- Deals -------------------------------------------------------------------------------------------
+    let deal = ceo
+        .ok(
+            "POST",
+            &format!("{base}/crm/deals"),
+            Some(json!({ "title": "Fit-out of the Khalifa St store", "customer_id": customer, "value": "48000" })),
+        )
+        .await;
+    let deal_id = deal["id"].as_str().unwrap().to_string();
+    assert_eq!((deal["stage"].as_str(), deal["probability"].as_u64()), (Some("lead"), Some(10)));
+    assert_eq!(
+        (deal["weighted_value"].as_str(), deal["customer_name"].as_str()),
+        (Some("4800.00"), Some("Oasis Retail"))
+    );
+    let (status, _) =
+        ceo.call("POST", &format!("{base}/crm/deals/{deal_id}/stage"), Some(json!({ "stage": "nope" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let moved = ceo.ok("POST", &format!("{base}/crm/deals/{deal_id}/stage"), Some(json!({ "stage": "demo" }))).await;
+    assert_eq!((moved["stage_name"].as_str(), moved["closed_at"].as_str()), (Some("Demo"), None));
+    let won = ceo.ok("POST", &format!("{base}/crm/deals/{deal_id}/stage"), Some(json!({ "stage": "won" }))).await;
+    assert_eq!(won["stage_kind"], "won");
+    assert!(won["closed_at"].is_string());
+    assert_eq!(won["history"].as_array().unwrap().len(), 3, "lead → demo → won");
+    // A stage that still holds deals cannot be removed.
+    let mut fewer = saved["stages"].clone();
+    fewer.as_array_mut().unwrap().retain(|s| s["id"] != "won");
+    fewer.as_array_mut().unwrap().push(json!({ "id": "closed", "name": "Closed", "probability": 100, "kind": "won" }));
+    let (status, err) = ceo.call("PUT", &format!("{base}/crm/settings"), Some(json!({ "stages": fewer }))).await;
+    assert_eq!((status, err["fields"]["stages"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("stage_in_use")));
+    // Won: an invoice draft and a quote for the deal, linked to it.
+    let made =
+        ceo.ok("POST", &format!("{base}/crm/deals/{deal_id}/document"), Some(json!({ "kind": "invoice" }))).await;
+    let draft = ceo.ok("GET", &format!("{base}/invoices/{}", made["document"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (draft["status"].as_str(), draft["totals"]["tax_inclusive"].as_str()),
+        (Some("draft"), Some("50400.00"))
+    );
+    let made = ceo.ok("POST", &format!("{base}/crm/deals/{deal_id}/document"), Some(json!({ "kind": "quote" }))).await;
+    assert_eq!(made["deal"]["quote_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(made["deal"]["invoice_ids"].as_array().unwrap().len(), 1);
+    let won_list = ceo.ok("GET", &format!("{base}/crm/deals?stage=won"), None).await;
+    assert_eq!(won_list.as_array().unwrap().len(), 1);
+
+    // --- Notes and the timeline -----------------------------------------------------------------------
+    ceo.ok(
+        "POST",
+        &format!("{base}/crm/notes"),
+        Some(json!({ "customer_id": customer, "kind": "call", "text": "Called Omar about the store layout" })),
+    )
+    .await;
+    let on_deal = ceo
+        .ok("POST", &format!("{base}/crm/notes"), Some(json!({ "deal_id": deal_id, "text": "Site visit booked" })))
+        .await;
+    assert_eq!(on_deal["customer_id"], customer, "a note on a deal lands on its customer's timeline");
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{}/payments", issued["id"].as_str().unwrap()),
+        Some(json!({ "date": "2026-12-05", "amount": "1000", "method": "30" })),
+    )
+    .await;
+    let timeline = ceo.ok("GET", &format!("{base}/customers/{customer}/timeline"), None).await;
+    let kinds = types(&timeline);
+    for kind in ["call", "note", "deal_created", "deal_stage", "invoice_issued", "payment", "quote_created"] {
+        assert!(kinds.contains(&kind.to_string()), "{kind} in {kinds:?}");
+    }
+
+    // --- Tasks and reminders --------------------------------------------------------------------------
+    let task = ceo
+        .ok(
+            "POST",
+            &format!("{base}/crm/tasks"),
+            Some(json!({ "title": "Send the revised layout", "due_date": "2026-01-02", "customer_id": customer, "deal_id": deal_id })),
+        )
+        .await;
+    assert_eq!((task["overdue"].as_bool(), task["assignee_name"].as_str()), (Some(true), Some("Aisha")));
+    let mine = ceo.ok("GET", &format!("{base}/crm/tasks"), None).await;
+    assert_eq!(mine.as_array().unwrap().len(), 1);
+    let before = inbox.lock().unwrap().len();
+    assert!(crm::send_reminders(&state).await.unwrap() >= 1);
+    assert_eq!(crm::send_reminders(&state).await.unwrap(), 0, "once a day");
+    for _ in 0..100 {
+        if inbox.lock().unwrap().len() > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let reminder =
+        inbox.lock().unwrap()[before..].iter().find(|m| m.contains(&email)).cloned().expect("reminder emailed");
+    assert!(!common::decode_mail(&reminder).contains("revised layout"), "no task titles leave the encrypted store");
+    let done = ceo
+        .ok(
+            "PUT",
+            &format!("{base}/crm/tasks/{}", task["id"].as_str().unwrap()),
+            Some(json!({ "title": "Send the revised layout", "done": true })),
+        )
+        .await;
+    assert_eq!(done["done"], true);
+    assert_eq!(ceo.ok("GET", &format!("{base}/crm/tasks"), None).await.as_array().unwrap().len(), 0, "done tasks hide");
+
+    // --- Encryption at rest ---------------------------------------------------------------------------
+    for (table, secret) in [
+        ("SELECT data FROM crm_deals WHERE company_id = $1", "Khalifa St store"),
+        ("SELECT data FROM crm_notes WHERE company_id = $1", "store layout"),
+        ("SELECT data FROM crm_tasks WHERE company_id = $1", "revised layout"),
+    ] {
+        let rows: Vec<Vec<u8>> =
+            sqlx::query_scalar(table).bind(uuid::Uuid::parse_str(&cid).unwrap()).fetch_all(&db).await.unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| !String::from_utf8_lossy(r).contains(secret)), "{table} holds plaintext");
+    }
+
+    // --- Roles and private notes --------------------------------------------------------------------
+    let mut viewer = member(&app, &mut ceo, &base, &inbox, "viewer").await;
+    let mut acct = member(&app, &mut ceo, &base, &inbox, "accountant").await;
+    assert_eq!(viewer.ok("GET", &format!("{base}/crm/deals"), None).await.as_array().unwrap().len(), 1);
+    let (status, _) = viewer.call("POST", &format!("{base}/crm/deals"), Some(json!({ "title": "x" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) =
+        viewer.call("POST", &format!("{base}/crm/notes"), Some(json!({ "customer_id": customer, "text": "x" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = acct.call("PUT", &format!("{base}/crm/settings"), Some(json!({ "stages": stages }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only admins shape the pipeline");
+    let own = acct
+        .ok(
+            "POST",
+            &format!("{base}/crm/notes"),
+            Some(json!({ "customer_id": customer, "kind": "meeting", "text": "Met their CFO" })),
+        )
+        .await;
+    let ceo_note =
+        timeline.as_array().unwrap().iter().find(|e| e["type"] == "call").unwrap()["id"].as_str().unwrap().to_string();
+    let (status, _) =
+        acct.call("PUT", &format!("{base}/crm/notes/{ceo_note}"), Some(json!({ "text": "rewritten" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "notes are edited by their author or an admin");
+    let mut private = saved.clone();
+    private["private_notes"] = json!(true);
+    ceo.ok("PUT", &format!("{base}/crm/settings"), Some(private)).await;
+    let seen = types(&acct.ok("GET", &format!("{base}/customers/{customer}/timeline"), None).await);
+    assert!(seen.contains(&"meeting".to_string()) && !seen.contains(&"call".to_string()), "{seen:?}");
+    let all = types(&ceo.ok("GET", &format!("{base}/customers/{customer}/timeline"), None).await);
+    assert!(all.contains(&"meeting".to_string()) && all.contains(&"call".to_string()), "admins see every note");
+
+    // --- Key rotation, trash --------------------------------------------------------------------------
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_eq!(
+        ceo.ok("GET", &format!("{base}/crm/deals/{deal_id}"), None).await["title"],
+        "Fit-out of the Khalifa St store"
+    );
+    assert_eq!(ceo.ok("GET", &format!("{base}/crm/settings"), None).await["private_notes"], true);
+    ceo.ok("DELETE", &format!("{base}/crm/deals/{deal_id}"), None).await;
+    ceo.ok("DELETE", &format!("{base}/crm/notes/{}", own["id"].as_str().unwrap()), None).await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/crm/deals"), None).await.as_array().unwrap().len(), 0);
+    let trash = ceo.ok("GET", &format!("{base}/trash"), None).await;
+    let labels: Vec<&str> = trash.as_array().unwrap().iter().filter_map(|t| t["label"].as_str()).collect();
+    assert!(labels.contains(&"Fit-out of the Khalifa St store") && labels.contains(&"Met their CFO"), "{labels:?}");
+    ceo.ok("POST", &format!("{base}/trash/deal/{deal_id}/restore"), None).await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/crm/deals"), None).await.as_array().unwrap().len(), 1);
+}

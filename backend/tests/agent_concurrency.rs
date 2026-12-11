@@ -1,0 +1,113 @@
+//! A chat turn that is still waiting for the model must not undo a decision made meanwhile: the
+//! confirmed action stays confirmed and cannot run twice.
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::{Json, routing::post};
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+
+/// Fake Claude: "trash it" prepares delete_customer; any other message is answered after a delay.
+async fn fake_claude() -> String {
+    let seen = Arc::new(Mutex::new(0usize));
+    let router = axum::Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                *seen.lock().unwrap() += 1;
+                let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+                let text = last["content"].as_str().map(str::to_string).unwrap_or_default();
+                let after_tool = last["content"].as_array().is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"));
+                if text.contains("trash it") && !after_tool {
+                    return Json(json!({ "stop_reason": "tool_use", "content": [
+                        { "type": "tool_use", "id": "t1", "name": "delete_customer", "input": { "customer_id": text.split_whitespace().last().unwrap() } }] }));
+                }
+                if !after_tool {
+                    tokio::time::sleep(Duration::from_millis(1500)).await; // a slow model
+                }
+                Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Done." }] }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn a_slow_turn_does_not_undo_a_confirmation() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut cfg = test_config(url);
+    cfg.ai_anthropic_url = fake_claude().await;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("race-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/ai"),
+        Some(json!({ "provider": "anthropic", "api_key": "sk-test", "consent": true })),
+    )
+    .await;
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A critical action waits for Confirm.
+    let chat =
+        ceo.ok("POST", &format!("{base}/chats"), Some(json!({ "message": format!("trash it {customer}") }))).await;
+    let chat_id = chat["id"].as_str().unwrap().to_string();
+    let action = chat["messages"][1]["pending"][0]["id"].as_str().unwrap().to_string();
+
+    // A slow turn starts first; the Confirm lands while it waits for the model.
+    let mut talker = ceo.clone();
+    let turn_path = format!("{base}/chats/{chat_id}/messages");
+    let turn =
+        tokio::spawn(async move { talker.ok("POST", &turn_path, Some(json!({ "message": "anything else?" }))).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let decide = format!("{base}/chats/{chat_id}/actions/{action}");
+    ceo.ok("POST", &decide, Some(json!({ "confirm": true }))).await;
+    let after = turn.await.unwrap();
+
+    // The turn kept the decision, and a second Confirm is refused.
+    let states: Vec<&str> = after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["pending"].as_array().into_iter().flatten())
+        .filter_map(|p| p["state"].as_str())
+        .collect();
+    assert_eq!(states, ["confirmed"], "{after}");
+    let (status, err) = ceo.call("POST", &decide, Some(json!({ "confirm": true }))).await;
+    assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("already_decided")));
+    assert_eq!(ceo.ok("GET", &format!("{base}/customers"), None).await.as_array().unwrap().len(), 0, "trashed once");
+}

@@ -14,8 +14,8 @@ use crate::company::{CompanyCtx, Role};
 use crate::error::AppResult;
 use crate::ledger::Posting;
 use crate::{
-    AppState, agent, bank, budgets, consolidation, corporate_tax, inbound, integrations, items, ledger, passkeys,
-    payroll, projects, purchasing, sales, smtp, voice,
+    AppState, agent, bank, bankfeeds, budgets, consolidation, contracts, corporate_tax, crm, faf, inbound,
+    integrations, items, ledger, migrate, passkeys, payroll, projects, purchasing, sales, smtp, voice,
 };
 
 // ---------------------------------------------------------------------------
@@ -67,6 +67,8 @@ const TOOLSETS: &[&[Tool]] = &[
     budgets::TOOLS,
     projects::TOOLS,
     purchasing::TOOLS,
+    crm::TOOLS,
+    contracts::TOOLS,
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static Tool> {
@@ -76,6 +78,16 @@ pub fn tools() -> impl Iterator<Item = &'static Tool> {
 /// Tools this member may use, at most up to `max` access.
 pub fn tools_for(ctx: &CompanyCtx, max: Access) -> Vec<&'static Tool> {
     tools().filter(|t| ctx.role >= t.min_role && t.access <= max).collect()
+}
+
+/// What one call can change: the tool's access, raised when the input itself has an external effect
+/// that nobody confirms later (a recurring schedule that issues or emails invoices on its own).
+pub fn effective_access(tool: &Tool, input: &Value) -> Access {
+    let on = |k: &str| input[k].as_bool() == Some(true) || input[k].as_str() == Some("true");
+    if tool.name == "create_recurring_invoice" && (on("auto_issue") || on("auto_send")) {
+        return Access::Critical;
+    }
+    tool.access
 }
 
 pub fn find(name: &str) -> Option<&'static Tool> {
@@ -112,6 +124,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = budgets::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = crm::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = contracts::call(st, ctx, name, input).await {
         return r;
     }
     Ok((json!({ "error": "unknown tool" }), None))
@@ -183,6 +201,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     items::ROTATED,
     sales::ROTATED,
     bank::ROTATED,
+    bankfeeds::ROTATED,
     payroll::ROTATED,
     inbound::ROTATED,
     integrations::ROTATED,
@@ -191,6 +210,9 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     purchasing::ROTATED,
     budgets::ROTATED,
     smtp::ROTATED,
+    migrate::ROTATED,
+    crm::ROTATED,
+    contracts::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -232,6 +254,8 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<P
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     Ok(json!({
         "sales": sales::automate(st, ctx).await?,
+        // Feeds first, so rules and matching below also see the lines that just arrived.
+        "bank_feeds": bankfeeds::automate(st, ctx).await?,
         "bank": bank::automate(st, ctx).await?,
     }))
 }
@@ -239,6 +263,10 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 async fn automation_run(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     if ctx.role < Role::Accountant {
         return Ok(Json(json!({ "skipped": "role" })));
+    }
+    // Messenger links of a replaced MESSENGER_KEY were revoked at start-up; the key rotates here, once.
+    if crate::messengers::rotate_if_requested(&st, &ctx).await? {
+        return Ok(Json(json!({ "rotated": true }))); // this request's key is old now: automation runs next time
     }
     Ok(Json(automate(&st, &ctx).await?))
 }
@@ -254,7 +282,9 @@ pub fn private_routes() -> Router<AppState> {
         .merge(items::routes())
         .merge(sales::routes())
         .merge(bank::routes())
+        .merge(bankfeeds::routes())
         .merge(payroll::routes())
+        .merge(faf::routes())
         .merge(inbound::routes())
         .merge(passkeys::routes())
         .merge(integrations::routes())
@@ -264,7 +294,13 @@ pub fn private_routes() -> Router<AppState> {
         .merge(purchasing::routes())
         .merge(budgets::routes())
         .merge(consolidation::routes())
+        .merge(crate::messengers::routes())
         .merge(smtp::routes())
+        .merge(crate::webhooks::routes())
+        .merge(crate::practice::routes())
+        .merge(migrate::routes())
+        .merge(crm::routes())
+        .merge(contracts::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {
@@ -273,4 +309,19 @@ pub fn public_routes() -> Router<AppState> {
         .merge(inbound::public_routes())
         .merge(passkeys::public_routes())
         .merge(integrations::public_routes())
+        .merge(crate::messengers::public_routes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedules_that_act_alone_are_critical() {
+        let tool = find("create_recurring_invoice").unwrap();
+        assert_eq!(tool.access, Access::Write);
+        assert_eq!(effective_access(tool, &json!({ "name": "Retainer" })), Access::Write);
+        assert_eq!(effective_access(tool, &json!({ "auto_issue": true })), Access::Critical);
+        assert_eq!(effective_access(tool, &json!({ "auto_send": "true" })), Access::Critical);
+    }
 }

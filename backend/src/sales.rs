@@ -231,6 +231,35 @@ async fn load_quotes(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Quote>> {
     rows.iter().map(|r| decode_quote(ctx, r)).collect()
 }
 
+/// A customer's quotes as CRM timeline events: created, sent and accepted.
+pub(crate) async fn quote_events(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<Vec<Value>> {
+    let mut out = Vec::new();
+    for q in load_quotes(st, ctx).await?.iter().filter(|q| q.doc.input.customer_id == Some(customer)) {
+        let t = q.totals();
+        let base = json!({ "title": q.number, "id": q.id, "amount": t.tax_inclusive, "currency": q.doc.input.currency,
+                           "link": format!("/c/{}/quotes/{}", ctx.id, q.id) });
+        let at = [
+            ("quote_created", Some(rfc3339(q.created_at))),
+            ("quote_sent", q.doc.sent_at.clone()),
+            ("quote_accepted", q.doc.accepted_at.clone()),
+        ];
+        for (kind, when) in at {
+            if let Some(when) = when {
+                let mut e = base.clone();
+                e["type"] = json!(kind);
+                e["at"] = json!(when);
+                out.push(e);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// An issued invoice or credit note (or a draft) as its PDF copy.
+pub(crate) async fn invoice_pdf_bytes(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Vec<u8>> {
+    render_pdf(invoice_print(st, ctx, s).await?).await
+}
+
 async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
@@ -283,6 +312,8 @@ pub async fn insert_quote(st: &AppState, ctx: &CompanyCtx, input: InvoiceInput) 
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "quote.created", json!({ "quote_id": id, "number": number })).await;
+    let data = json!({ "object": "quote", "id": id, "number": number, "status": "draft" });
+    crate::webhooks::emit(st, ctx.id, "quote.created", data).await;
     let q = Quote {
         id,
         number,
@@ -423,6 +454,8 @@ pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Va
     q.doc.converted_at = Some(now());
     save_quote(st, ctx, &q).await?;
     ctx.audit(&st.db, "quote.converted", json!({ "quote_id": id, "invoice_id": inv.id })).await;
+    let data = json!({ "object": "quote", "id": id, "number": q.number, "status": "converted", "invoice_id": inv.id });
+    crate::webhooks::emit(st, ctx.id, "quote.converted", data).await;
     Ok((quote_json(st, ctx, &q).await?, inv))
 }
 

@@ -52,6 +52,29 @@ services:
       DATA_RESIDENCY: ${DATA_RESIDENCY:-off}
       RESIDENCY_ALLOWED_HOSTS: ${RESIDENCY_ALLOWED_HOSTS:-}
       ALLOW_PRIVATE_SMTP: ${ALLOW_PRIVATE_SMTP:-false}
+      # Assistant in Telegram / WhatsApp (docs/MESSENGERS.md); empty values leave a platform off.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+      WHATSAPP_NUMBER: ${WHATSAPP_NUMBER:-}
+      MESSENGER_KEY: ${MESSENGER_KEY:-}
+      # Live bank feeds through a bank bridge (docs/BANK-CONNECTORS.md); empty leaves them off.
+      BANK_BRIDGE_URL: ${BANK_BRIDGE_URL:-}
+      BANK_BRIDGE_TOKEN: ${BANK_BRIDGE_TOKEN:-}
+      # Outbound webhooks (docs/WEBHOOKS.md); empty WEBHOOK_KEY leaves them off.
+      WEBHOOK_KEY: ${WEBHOOK_KEY:-}
+      ALLOW_PRIVATE_WEBHOOKS: ${ALLOW_PRIVATE_WEBHOOKS:-false}
+      # Moving from another app (docs/MIGRATION.md); empty values leave a source off.
+      ZOHO_CLIENT_ID: ${ZOHO_CLIENT_ID:-}
+      ZOHO_CLIENT_SECRET: ${ZOHO_CLIENT_SECRET:-}
+      QBO_CLIENT_ID: ${QBO_CLIENT_ID:-}
+      QBO_CLIENT_SECRET: ${QBO_CLIENT_SECRET:-}
+      XERO_CLIENT_ID: ${XERO_CLIENT_ID:-}
+      XERO_CLIENT_SECRET: ${XERO_CLIENT_SECRET:-}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "127.0.0.1:8080:8080"

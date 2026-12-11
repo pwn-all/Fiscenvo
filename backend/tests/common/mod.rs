@@ -46,10 +46,20 @@ pub fn test_config(url: String) -> Config {
         stripe_api_url: "http://127.0.0.1:9".into(),
         residency_ae: false,
         residency_hosts: vec![],
+        messengers: Default::default(),
+        bank_bridge: None,
+        // Webhooks on (a fixed test key); delivering to the local fake needs allow_private.
+        webhooks: fiscenvo::webhooks::WebhookConfig {
+            key: Some(zeroize::Zeroizing::new([7u8; 32])),
+            allow_private: true,
+        },
+        migrate: Default::default(),
     }
 }
 
-/// A simulated browser: its own device key, fingerprint and cookie jar.
+/// A simulated browser: its own device key, fingerprint and cookie jar. A clone is a second tab of the
+/// same session.
+#[derive(Clone)]
 pub struct Browser {
     pub app: Router,
     pub key: SigningKey,

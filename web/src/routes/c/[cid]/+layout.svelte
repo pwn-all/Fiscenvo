@@ -80,7 +80,7 @@
 			key: 'sales',
 			label: t('nav.sales'),
 			icon: 'file',
-			items: [invoices, link('/quotes', t('nav.quotes'), 'clipboard'), link('/recurring', t('nav.recurring'), 'repeat'), customers, link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
+			items: [invoices, link('/quotes', t('nav.quotes'), 'clipboard'), link('/recurring', t('nav.recurring'), 'repeat'), customers, link('/crm', t('crm.nav'), 'kanban'), link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
 		},
 		{
 			key: 'purchases',
@@ -213,6 +213,7 @@
 			{#each others as c (c.id)}
 				<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
 			{/each}
+			<a class="menu-item" href="/c/{cid}/practice"><Icon name="clipboard" />{t('pr.menu')}</a>
 		{/if}
 		<a class="menu-item" href="/onboarding"><Icon name="plus" />{t('nav.create_company')}</a>
 	</div>
@@ -303,6 +304,7 @@
 			{#each others as c (c.id)}
 				<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
 			{/each}
+			{#if others.length}<a class="menu-item" href="/c/{cid}/practice"><Icon name="clipboard" />{t('pr.menu')}</a>{/if}
 			<a class="menu-item" href="/onboarding"><Icon name="plus" />{t('nav.create_company')}</a>
 			<div class="menu-item plain"><LangSwitch /></div>
 			{@render themeButton()}

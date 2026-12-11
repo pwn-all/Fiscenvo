@@ -7,6 +7,8 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
 
 1. A stolen database (dump, backup, replica, leaked volume) reveals no business data.
 2. Stolen server secrets plus a stolen database still reveal no business data: there is no master key.
+   One opt-in exception: a company that links Telegram or WhatsApp chats lets the server open its key
+   for those chats (see [Messenger links](#messenger-links-telegram-whatsapp)).
 3. Access to a company is cryptographic. Removing a member removes their ability to decrypt.
 4. A stolen session cookie is useless on another device.
 5. Every security-relevant action leaves an audit record.
@@ -196,6 +198,43 @@ example an in-country AI gateway, your ASP and your SMTP server):
 
 Connections that AI assistants open to the MCP server are inbound and are not covered by this list:
 whoever connects an assistant decides where that data goes.
+
+## Messenger links (Telegram, WhatsApp)
+
+The assistant can answer in a Telegram or WhatsApp chat ([MESSENGERS.md](MESSENGERS.md)). A bot must
+reply when a message arrives, with nobody signed in, so **for a company that opts in, the server can
+open the company key on its own while a chat is linked.** This is the one exception to goal 2.
+
+- **Opt-in per company:** an owner or admin switches it on (AI must already be on) and accepts a consent
+  that says so; who, when and the consent version are stored.
+- **A link is a token of kind `messenger`:** its own X25519 key pair, the company key sealed to it only
+  for that company, exactly like an AI connector grant. Key rotation re-seals it; removing the member,
+  switching AI off or switching the messenger assistant off deletes it, and the two switches rotate the
+  company key.
+- **When the server can open it:** a new link starts with its secret wrapped under HKDF(one-time code,
+  link id), and the code is stored only as a hash, so a link nobody has used opens nothing, even with
+  `MESSENGER_KEY`. When the member's chat sends the code, the server unwraps the secret and re-wraps it
+  under HKDF(`MESSENGER_KEY`, link id); from then until the link is revoked, the database **plus**
+  `MESSENGER_KEY` (or control of the running server) opens that company. A database dump alone opens
+  nothing. A messenger token can never authenticate an HTTP API request. Unused codes expire after 10
+  minutes and are deleted with their token and grant.
+- **Replacing `MESSENGER_KEY`** (for example after a leak) revokes every link at start-up (each paired
+  link records a fingerprint of the key that wrapped it), and the key of each affected company is rotated
+  the next time an owner or admin opens it. Members link their chats again.
+- **Linking** needs a one-time code (10 minutes, stored hashed) created by the member in a multi-factor
+  session; the token, its grant and the link row are created in one transaction that conflicts with the
+  two switches, so switching off revokes every grant, used or not. Chats are stored only as a keyed hash
+  of their id; group chats are ignored.
+- **Webhooks** are verified before any work (Telegram secret token; WhatsApp HMAC-SHA256 signature with
+  the app secret and the configured business number), size-limited, and stored before they are
+  acknowledged (encrypted under a key derived from `MESSENGER_KEY`, payload deleted once handled), so a
+  database error makes the platform retry and a restart loses nothing. Deliveries of a chat run in order,
+  one at a time across instances; one interrupted by a restart is not run again (its actions may be
+  done), the chat is told instead. Each link is rate-limited, before any voice note is downloaded.
+- **Critical actions** always wait for a Confirm button pressed in the same chat, whatever the company's
+  autonomy setting. Every message re-checks the membership, role and both switches.
+- Messages to bots pass through Telegram's or Meta's servers without end-to-end encryption, and with
+  `DATA_RESIDENCY=ae` the bots are blocked unless their hosts are explicitly allowed.
 
 ## Email, AI and data export
 

@@ -199,7 +199,7 @@
 
 	const fieldLabel = (path: string) => path.replace(/^lines\.(\d+)\./, (_, n) => `${t('ed.line_n', { n: Number(n) + 1 })} · `);
 	const einvClass: Record<string, string> = { not_sent: '', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
-	const canSubmit = $derived(!!inv && inv.status === 'issued' && ['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status));
+	const canSubmit = $derived(!!inv && inv.status === 'issued' && !inv.imported_cutover && ['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status));
 	const title = $derived(inv?.number ?? (inv?.kind === 'credit_note' ? t('ed.new_credit') : t('inv.draft_number')));
 </script>
 
@@ -217,6 +217,7 @@
 				<div class="row">
 					<h1 class="mono">{title}</h1>
 					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} />
+					{#if inv.imported_cutover}<span class="badge info" title={date(inv.imported_cutover)}>{t('mig.imported_badge')}</span>{/if}
 				</div>
 				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}</p>
 			</div>
@@ -232,6 +233,7 @@
 					{#if canWrite()}
 						{#if inv.kind === 'invoice'}
 							<button class="btn" onclick={creditNote} disabled={!!busy}><Icon name="receipt" size={18} />{t('view.credit_note')}</button>
+							<a class="btn" href="/c/{cid}/justify?invoice={inv.id}"><Icon name="file" size={18} />{t('crm.justify')}</a>
 							{#if inv.payment_status !== 'paid'}
 								<button class="btn" onclick={openPay} disabled={!!busy}>{t('view.record_payment')}</button>
 							{/if}
@@ -334,6 +336,11 @@
 													{/if}
 												</span>
 											</span>
+											{#if canWrite() && !credit && !p.applied_with}
+												<a class="btn ghost icon sm" href="/c/{cid}/justify?invoice={inv.id}&payment={p.id}" aria-label={t('crm.justify')} title={t('crm.justify')}>
+													<Icon name="file" size={16} />
+												</a>
+											{/if}
 											{#if canWrite()}
 												<button class="btn ghost icon sm" aria-label={t('pay.remove')} onclick={() => removePayment(p.id)} disabled={!!busy}>
 													<Icon name="trash" size={16} />

@@ -136,7 +136,13 @@ Design: [SECURITY-MODEL.md → Data residency](SECURITY-MODEL.md#data-residency)
   grant and rotates the company key.
 - **Inbound AI connections** (ChatGPT, Claude, Grok, Gemini through MCP) are authorized per company
   by a person and can be revoked at any time.
-- **Evidence:** `backend/tests/residency.rs`, `backend/tests/ai_scope.rs`.
+- **Messengers (Telegram, WhatsApp)** are off unless the operator configures a bot and an owner or admin
+  switches them on per company with consent. Messages then flow through Telegram's or Meta's servers
+  outside the UAE (not end-to-end encrypted for bots), and the server can open the key of a company with
+  linked chats without a signed-in member ([MESSENGERS.md](MESSENGERS.md)). With `DATA_RESIDENCY=ae`
+  the bots are blocked unless their hosts are allowed; an accredited deployment that must keep data in
+  the UAE should leave them off.
+- **Evidence:** `backend/tests/residency.rs`, `backend/tests/ai_scope.rs`, `backend/tests/messengers.rs`.
 
 ## 7. ISO 22301 business continuity
 

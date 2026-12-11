@@ -1,9 +1,8 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, get } from '#lib/api.ts';
-	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { get } from '#lib/api.ts';
+	import { canWrite, errorText, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import type { Customer } from '#lib/types.ts';
 	import CustomerForm from '#lib/components/CustomerForm.svelte';
@@ -14,7 +13,6 @@
 	let items = $state<Customer[] | null>(null);
 	let error = $state('');
 	let q = $state('');
-	let editing = $state<Customer | null>(null);
 	let open = $state(false);
 
 	$effect(() => {
@@ -23,7 +21,7 @@
 			items = null;
 			try {
 				items = await get<Customer[]>(`/api/companies/${id}/customers`);
-				if (page.url.searchParams.has('new')) edit(null); // dashboard quick action
+				if (page.url.searchParams.has('new') && canWrite()) open = true; // dashboard quick action
 			} catch (e) {
 				error = errorText(e);
 			}
@@ -36,29 +34,12 @@
 			.sort((a, b) => a.name.localeCompare(b.name))
 	);
 
-	function edit(c: Customer | null) {
-		editing = c;
-		open = true;
-	}
-
 	function saved(c: Customer) {
 		const list = items ?? [];
 		const i = list.findIndex((x) => x.id === c.id);
 		items = i >= 0 ? list.with(i, c) : [...list, c];
 		open = false;
 		toast(t('cust.saved'));
-	}
-
-	async function remove(c: Customer) {
-		if (!(await ask({ title: t('cust.delete_title'), body: t('cust.delete_body'), confirm: t('trash.move'), danger: true }))) return;
-		try {
-			await del(`/api/companies/${cid}/customers/${c.id}`);
-			items = (items ?? []).filter((x) => x.id !== c.id);
-			open = false;
-			toast(t('cust.deleted'));
-		} catch (e) {
-			toastError(e);
-		}
 	}
 </script>
 
@@ -67,7 +48,7 @@
 <div class="page">
 	<div class="page-head">
 		<h1>{t('cust.title')}</h1>
-		{#if canWrite()}<button class="btn primary" onclick={() => edit(null)}><Icon name="plus" size={18} />{t('cust.new')}</button>{/if}
+		{#if canWrite()}<button class="btn primary" onclick={() => (open = true)}><Icon name="plus" size={18} />{t('cust.new')}</button>{/if}
 	</div>
 
 	{#if items?.length}
@@ -85,13 +66,13 @@
 			<div class="empty">
 				<h3>{t('cust.empty')}</h3>
 				<p>{t('cust.empty_sub')}</p>
-				{#if canWrite()}<button class="btn primary" style="margin-top: 16px" onclick={() => edit(null)}><Icon name="plus" size={18} />{t('cust.new')}</button>{/if}
+				{#if canWrite()}<button class="btn primary" style="margin-top: 16px" onclick={() => (open = true)}><Icon name="plus" size={18} />{t('cust.new')}</button>{/if}
 			</div>
 		{:else}
 			<ul class="list">
 				{#each shown as c (c.id)}
 					<li>
-						<button type="button" class="list-item item" onclick={() => edit(c)} disabled={!canWrite()}>
+						<a class="list-item item" href="/c/{cid}/customers/{c.id}">
 							<span class="avatar" aria-hidden="true">{c.name.slice(0, 1).toUpperCase()}</span>
 							<span class="grow stack tight">
 								<span class="strong">{c.name}</span>
@@ -99,8 +80,8 @@
 									{tc('kind', c.kind)}{#if c.trn} · TRN <span class="mono">{c.trn}</span>{/if}{#if c.address.city} · {c.address.city}{/if}
 								</span>
 							</span>
-							{#if canWrite()}<Icon name="chevron" size={18} />{/if}
-						</button>
+							<Icon name="chevron" size={18} />
+						</a>
 					</li>
 				{/each}
 			</ul>
@@ -108,10 +89,8 @@
 	</section>
 </div>
 
-<Modal bind:open title={editing ? t('cust.edit') : t('cust.new')} wide>
-	{#key editing}
-		<CustomerForm {cid} customer={editing} onsaved={saved} oncancel={() => (open = false)} ondelete={editing ? () => remove(editing!) : undefined} />
-	{/key}
+<Modal bind:open title={t('cust.new')} wide>
+	{#if open}<CustomerForm {cid} onsaved={saved} oncancel={() => (open = false)} />{/if}
 </Modal>
 
 <style>
@@ -124,11 +103,9 @@
 		text-align: start;
 		cursor: pointer;
 	}
-	.item:hover:not(:disabled) {
+	.item:hover {
 		background: var(--surface-2);
-	}
-	.item:disabled {
-		cursor: default;
+		text-decoration: none;
 	}
 	.avatar {
 		display: grid;

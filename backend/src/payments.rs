@@ -340,6 +340,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     invoices::save(st, ctx, s).await?;
     if added > 0 {
         ctx.audit(&st.db, "payments.online_recorded", json!({ "invoice_id": s.id, "count": added })).await;
+        if let Some(p) = s.doc.payments.last() {
+            invoices::emit_payment(st, ctx, s, p.id).await;
+        }
     }
     Ok(added)
 }

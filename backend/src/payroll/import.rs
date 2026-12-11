@@ -1,0 +1,365 @@
+//! A payroll register from another payroll system becomes a draft payroll run, so the usual approval,
+//! WPS salary file and ledger postings apply. The browser parses the file (CSV or XLSX) and maps the
+//! columns; here every row is matched to an employee and validated. Unknown people can be created
+//! from the register when it carries their WPS details. See docs/PAYROLL.md, "Importing a register".
+use std::collections::{BTreeMap, HashSet};
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{
+    Employee, EmployeeData, Run, RunData, RunLine, load_employees, load_settings, month_bounds, month_key, parse_month,
+};
+use crate::AppState;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::validate::{self as v, Errors, Input};
+
+const MAX_ROWS: usize = 2000;
+
+/// A saved column mapping: which register column feeds which field.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Preset {
+    pub name: String,
+    /// Field → column header in the register.
+    pub columns: BTreeMap<String, String>,
+    /// How ambiguous dates are read: "DMY", "MDY" or "YMD".
+    pub date_format: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct PresetsIn {
+    presets: Vec<Preset>,
+}
+
+pub async fn put_presets(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<PresetsIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    if req.presets.len() > 20 {
+        e.add("presets", "too_long");
+    }
+    for (i, p) in req.presets.iter().enumerate() {
+        e.text(&format!("presets.{i}.name"), &p.name, 1, 60);
+        if p.columns.len() > 40 || p.columns.iter().any(|(k, c)| k.len() > 40 || c.chars().count() > 100) {
+            e.add(format!("presets.{i}.columns"), "invalid");
+        }
+        if !["", "DMY", "MDY", "YMD"].contains(&p.date_format.as_str()) {
+            e.add(format!("presets.{i}.date_format"), "invalid");
+        }
+    }
+    e.finish()?;
+    let mut s = load_settings(&st, &ctx).await?;
+    s.import_presets = req.presets;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE companies SET payroll_enc = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "companies-payroll", ctx.id, &s))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "payroll.import_presets_saved", json!({ "presets": s.import_presets.len() })).await;
+    Ok(Json(json!({ "presets": s.import_presets })))
+}
+
+/// One register line, already mapped to our fields by the browser. Amounts are what the payroll
+/// system paid for the month (pro rata and net of unpaid leave).
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+struct RowIn {
+    // Who: the first of these that matches an existing employee wins.
+    employee_id: Option<Uuid>,
+    person_id: Option<String>,
+    emirates_id: Option<String>,
+    iban: Option<String>,
+    name: Option<String>,
+    // Pay.
+    basic: Decimal,
+    housing: Decimal,
+    transport: Decimal,
+    other_allowances: Decimal,
+    /// Overtime, bonus, commission.
+    overtime: Decimal,
+    deductions: Decimal,
+    /// The register's net pay, checked against the components when given.
+    net: Option<Decimal>,
+    employer_costs: Decimal,
+    leave_days: u32,
+    start: Option<String>,
+    end: Option<String>,
+    // Only to create an employee the register does not match.
+    nationality: Option<String>,
+    joining_date: Option<String>,
+    routing_code: Option<String>,
+    designation: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ImportIn {
+    month: String,
+    rows: Vec<RowIn>,
+    dry_run: bool,
+    /// Create the employees the register names but the company does not have yet.
+    create_unknown: bool,
+}
+
+fn clean(s: &Option<String>) -> Option<String> {
+    s.as_deref().map(v::compact_upper).filter(|x| !x.is_empty())
+}
+
+/// Index of the employee a row means: by employee id, labour card (person) number, Emirates ID,
+/// IBAN, then exact name.
+fn find(employees: &[Employee], r: &RowIn) -> Option<(usize, &'static str)> {
+    let by = |f: &dyn Fn(&Employee) -> bool| employees.iter().position(f);
+    if let Some(id) = r.employee_id {
+        return by(&|e| e.id == id).map(|i| (i, "employee_id"));
+    }
+    if let Some(p) = clean(&r.person_id) {
+        let p = p.trim_start_matches('0').to_string();
+        if let Some(i) = by(&|e| e.data.person_id.trim_start_matches('0') == p) {
+            return Some((i, "person_id"));
+        }
+    }
+    if let Some(x) = clean(&r.emirates_id).map(|x| x.replace('-', "")) {
+        if let Some(i) = by(&|e| e.data.emirates_id.as_deref() == Some(x.as_str())) {
+            return Some((i, "emirates_id"));
+        }
+    }
+    if let Some(x) = clean(&r.iban) {
+        if let Some(i) = by(&|e| e.data.iban == x) {
+            return Some((i, "iban"));
+        }
+    }
+    let name = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
+    by(&|e| e.data.name.trim().eq_ignore_ascii_case(name)).map(|i| (i, "name"))
+}
+
+/// The employee a row would create, from the WPS details it carries.
+fn new_employee(r: &RowIn) -> EmployeeData {
+    let mut d = EmployeeData {
+        name: r.name.clone().unwrap_or_default().trim().to_string(),
+        emirates_id: clean(&r.emirates_id).map(|x| x.replace('-', "")),
+        person_id: clean(&r.person_id).unwrap_or_default(),
+        nationality: r.nationality.clone().unwrap_or_default().trim().to_string(),
+        designation: r.designation.clone().filter(|x| !x.trim().is_empty()),
+        joining_date: r.joining_date.clone().unwrap_or_default(),
+        routing_code: clean(&r.routing_code).unwrap_or_default(),
+        iban: clean(&r.iban).unwrap_or_default(),
+        basic: r.basic,
+        housing: r.housing,
+        transport: r.transport,
+        other_allowances: r.other_allowances,
+        ..Default::default()
+    };
+    d.normalize();
+    d
+}
+
+pub async fn import_register(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<ImportIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    let first = parse_month(&req.month).ok_or_else(|| AppError::field("month", "invalid"))?;
+    let (start, end) = month_bounds(first);
+    if req.rows.is_empty() || req.rows.len() > MAX_ROWS {
+        return Err(AppError::field("rows", if req.rows.is_empty() { "required" } else { "too_long" }));
+    }
+    let mut employees = load_employees(&st, &ctx).await?;
+    let known = employees.len();
+    let existing: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT id, status FROM payroll_runs WHERE company_id = $1 AND month = $2")
+            .bind(ctx.id)
+            .bind(start)
+            .fetch_optional(&st.db)
+            .await?;
+    let locked = existing.as_ref().is_some_and(|(_, status)| status != "draft");
+
+    let max = Decimal::from(10_000_000);
+    let mut lines = Vec::new();
+    let mut rows_out = Vec::new();
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    let mut problems = 0;
+    for (i, r) in req.rows.iter().enumerate() {
+        let mut e = Errors::default();
+        for (k, val) in [
+            ("basic", r.basic),
+            ("housing", r.housing),
+            ("transport", r.transport),
+            ("other_allowances", r.other_allowances),
+            ("overtime", r.overtime),
+            ("deductions", r.deductions),
+            ("employer_costs", r.employer_costs),
+        ] {
+            e.decimal(k, val, Decimal::ZERO, max, 2);
+        }
+        let fixed = r.basic + r.housing + r.transport + r.other_allowances;
+        let (gross, net) = (fixed + r.overtime, fixed + r.overtime - r.deductions);
+        if net < Decimal::ZERO {
+            e.add("deductions", "exceeds_pay");
+        }
+        if r.net.is_some_and(|n| (n - net).abs() > Decimal::new(1, 2)) {
+            e.add("net", "net_mismatch");
+        }
+        // Who.
+        let (idx, matched) = match find(&employees, r) {
+            Some((idx, how)) => (Some(idx), how),
+            None => {
+                let d = new_employee(r);
+                match d.validate() {
+                    Ok(()) => {
+                        employees.push(Employee { id: Uuid::now_v7(), data: d });
+                        (Some(employees.len() - 1), "new")
+                    }
+                    Err(AppError::Validation(fields)) => {
+                        for (k, c) in fields {
+                            e.add(format!("employee.{k}"), c);
+                        }
+                        (None, "unknown")
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        };
+        if matched == "new" && !req.create_unknown && !req.dry_run {
+            e.add("employee", "unknown");
+        }
+        // When: the register's period, else the employee's days in the month.
+        let emp = idx.map(|k| &employees[k]);
+        let default = emp.and_then(|x| x.data.active_in(start, end)).unwrap_or((start, end));
+        let from = r.start.as_deref().filter(|x| !x.is_empty()).map(v::parse_date).unwrap_or(Some(default.0));
+        let to = r.end.as_deref().filter(|x| !x.is_empty()).map(v::parse_date).unwrap_or(Some(default.1));
+        let period = match (from, to) {
+            (Some(f), Some(t)) if start <= f && f <= t && t <= end => Some((f, t)),
+            _ => {
+                e.add("start", "outside_month");
+                None
+            }
+        };
+        if let Some((f, t)) = period {
+            if i64::from(r.leave_days) > (t - f).whole_days() + 1 {
+                e.add("leave_days", "out_of_range");
+            }
+        }
+        if let Some(x) = emp {
+            if !seen.insert(x.id) {
+                e.add("employee", "duplicate");
+            }
+        }
+        let errors = match e.finish() {
+            Ok(()) => json!({}),
+            Err(AppError::Validation(f)) => json!(f.into_iter().collect::<BTreeMap<_, _>>()),
+            Err(other) => return Err(other),
+        };
+        let ok = errors.as_object().is_some_and(serde_json::Map::is_empty);
+        problems += usize::from(!ok);
+        rows_out.push(json!({
+            "row": i, "match": matched, "employee_id": emp.map(|x| x.id), "name": emp.map_or_else(|| r.name.clone().unwrap_or_default(), |x| x.data.name.clone()),
+            "gross": round2(gross), "deductions": round2(r.deductions), "net": round2(net), "employer_costs": round2(r.employer_costs),
+            "errors": errors,
+        }));
+        if let (true, Some(x), Some((f, t))) = (ok, emp, period) {
+            lines.push(RunLine {
+                employee_id: x.id,
+                name: x.data.name.clone(),
+                nationality: x.data.nationality.clone(),
+                person_id: x.data.person_id.clone(),
+                routing_code: x.data.routing_code.clone(),
+                iban: x.data.iban.clone(),
+                // Gratuity accrues on the contractual basic, not on a month's pro-rata share.
+                basic: if x.data.basic.is_zero() { r.basic } else { x.data.basic },
+                fixed,
+                paid_fixed: Some(fixed),
+                variable: r.overtime,
+                deductions: r.deductions,
+                leave_days: r.leave_days,
+                start: f.to_string(),
+                end: t.to_string(),
+                employer_costs: r.employer_costs,
+            });
+        }
+    }
+    let new_employees = &employees[known..];
+    let total = |f: fn(&RunLine) -> Decimal| round2(lines.iter().map(f).sum());
+    let mut report = json!({
+        "dry_run": req.dry_run, "month": month_key(start),
+        "existing_run": existing.as_ref().map(|(_, s)| s.clone()), "replaces_draft": existing.is_some() && !locked,
+        "rows": rows_out, "problems": problems, "new_employees": new_employees.len(),
+        "totals": { "employees": lines.len(), "gross": total(RunLine::gross), "deductions": total(|l| l.deductions),
+                    "net": total(RunLine::net), "employer_costs": total(|l| l.employer_costs) },
+    });
+    if req.dry_run {
+        return Ok(Json(report).into_response());
+    }
+    if locked {
+        return Err(AppError::conflict("run_locked", "This month's payroll run is already approved or paid"));
+    }
+    if problems > 0 {
+        report["imported"] = json!(false);
+        return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(report)).into_response());
+    }
+
+    let run = Run {
+        id: Uuid::now_v7(),
+        month: start,
+        status: "draft".into(),
+        data: RunData { lines, source: Some("imported".into()), ..Default::default() },
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    for x in new_employees {
+        sqlx::query("INSERT INTO employees (id, company_id, data) VALUES ($1, $2, $3)")
+            .bind(x.id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "employees", x.id, &x.data))
+            .execute(&mut *tx)
+            .await?;
+    }
+    // Replace a draft; an approved or paid run (also one approved meanwhile) is never touched.
+    let replaced = sqlx::query("DELETE FROM payroll_runs WHERE company_id = $1 AND month = $2 AND status = 'draft'")
+        .bind(ctx.id)
+        .bind(start)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    let inserted = sqlx::query(
+        "INSERT INTO payroll_runs (id, company_id, month, status, data) VALUES ($1, $2, $3, 'draft', $4) \
+         ON CONFLICT (company_id, month) DO NOTHING",
+    )
+    .bind(run.id)
+    .bind(ctx.id)
+    .bind(start)
+    .bind(seal_doc(&ctx.dek, "payroll_runs", run.id, &run.data))
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(AppError::conflict("run_locked", "This month's payroll run is already approved or paid"));
+    }
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "payroll.imported",
+        json!({ "run_id": run.id, "month": month_key(start), "employees": run.data.lines.len(),
+                "new_employees": new_employees.len(), "replaced": replaced }),
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "run": run.to_json(), "new_employees": new_employees.len(), "replaced": replaced })),
+    )
+        .into_response())
+}

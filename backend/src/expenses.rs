@@ -282,6 +282,9 @@ pub struct StoredExpense {
     /// Who submitted it and the last decision (see `purchasing::Decision`), when approvals apply.
     pub submitted_by: Option<Uuid>,
     pub decision: Option<Value>,
+    /// An open bill brought over from another app at this cut-over date (docs/MIGRATION.md): the
+    /// opening journal holds it, so only its payment after the cut-over posts, and VAT skips it.
+    pub imported: Option<time::Date>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -298,6 +301,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<StoredExpens
             .get::<Option<Vec<u8>>, _>("approval_enc")
             .map(|b| open_doc(&ctx.dek, "expenses-approval", id, &b))
             .transpose()?,
+        imported: r.get("imported_cutover"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -332,7 +336,7 @@ async fn load(
     all: bool,
 ) -> AppResult<Vec<StoredExpense>> {
     let rows = sqlx::query(
-        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND ($4 OR approval IS NULL) \
+        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND ($4 OR approval IS NULL) \
          AND ($2::date IS NULL OR date >= $2) AND ($3::date IS NULL OR date <= $3) ORDER BY date DESC, created_at DESC"
     )
     .bind(ctx.id)
@@ -347,7 +351,7 @@ async fn load(
 /// Expenses waiting for approval or rejected, newest first (the approval queue).
 pub async fn awaiting(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredExpense>> {
     let rows = sqlx::query(
-        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NOT NULL \
+        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NOT NULL \
          ORDER BY date DESC, created_at DESC LIMIT 500"
     )
     .bind(ctx.id)
@@ -377,6 +381,7 @@ fn out(e: &StoredExpense, locked: bool) -> Value {
     o.insert("attachment_type".into(), json!(e.attachment_type));
     o.insert("totals".into(), json!(e.data.totals()));
     o.insert("locked".into(), json!(locked));
+    o.insert("imported_cutover".into(), json!(e.imported.map(|d| d.to_string())));
     o.insert("approval".into(), json!(e.approval));
     o.insert("submitted_by".into(), json!(e.submitted_by));
     o.insert("decision".into(), json!(e.decision));
@@ -415,7 +420,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range
 
 pub async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<StoredExpense> {
     let r = sqlx::query(
-        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, created_at, updated_at FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL"
+        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL"
     )
     .bind(id)
     .bind(ctx.id)
@@ -463,6 +468,8 @@ pub async fn insert(
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "expense.created", json!({ "expense_id": id, "approval": approval })).await;
+    let event = json!({ "object": "expense", "id": id, "status": approval.as_deref().unwrap_or("recorded") });
+    crate::webhooks::emit(st, ctx.id, "expense.created", event).await;
     let e = StoredExpense {
         id,
         data,
@@ -470,6 +477,7 @@ pub async fn insert(
         approval,
         submitted_by: Some(ctx.auth.user_id),
         decision: None,
+        imported: None,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     };

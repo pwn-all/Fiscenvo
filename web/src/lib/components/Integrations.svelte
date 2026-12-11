@@ -8,6 +8,7 @@
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
+	import Messengers from './Messengers.svelte';
 
 	let { cid }: { cid: string } = $props();
 
@@ -242,6 +243,7 @@
 			</ul>
 		{/if}
 	</section>
+	<Messengers {cid} />
 </div>
 
 <Modal bind:open={showCreated} title={t('intg.created_title')} onclose={() => (created = null)}>

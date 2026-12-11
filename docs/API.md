@@ -16,18 +16,73 @@ Each module documents its own endpoints and behaviour:
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover }`) |
 | Items and inventory | [ITEMS.md](ITEMS.md) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
+| CRM (deals, pipeline, tasks, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
 | Bank accounts and reconciliation | [BANK.md](BANK.md) |
-| Payroll and WPS | [PAYROLL.md](PAYROLL.md) |
+| Payroll and WPS | [PAYROLL.md](PAYROLL.md) (register import: `POST /api/companies/:cid/payroll/import`, `PUT /api/companies/:cid/payroll/import-presets`) |
+| FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`) |
 | Incoming e-invoices | [INBOUND.md](INBOUND.md) |
 | Purchase orders and expense approvals | [PURCHASING.md](PURCHASING.md) |
 | Passkeys and email verification | [PASSKEYS.md](PASSKEYS.md) |
 | API tokens, OAuth 2.1, MCP | [INTEGRATIONS.md](INTEGRATIONS.md) |
 | Voice | [VOICE.md](VOICE.md) |
+| Assistant in Telegram and WhatsApp (webhooks under `/api/messengers`) | [MESSENGERS.md](MESSENGERS.md) |
+| Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
 reminders and bank rules. The app calls it when a member opens it; an API token can call it from a
-scheduler. The server never holds a company key on its own.
+scheduler. The server never holds a company key on its own, except for companies with linked messenger
+chats ([MESSENGERS.md](MESSENGERS.md)). When an owner or admin opens a company whose messenger links
+were revoked because `MESSENGER_KEY` was replaced, this call rotates the company key once instead and
+answers `{ "rotated": true }`; automation runs on the next call.
+
+### Bank feeds (session only; no API token reaches these)
+
+Through the operator's bank bridge ([BANK-CONNECTORS.md](BANK-CONNECTORS.md)); `configured: false` and
+no other route works when `BANK_BRIDGE_URL` is unset.
+
+```ts
+type Feed = {
+  id: string; provider: string; status: "pending" | "connected" | "needs_reconnect" | "error";
+  last_sync_at: string | null; last_error: string | null; // a bridge error code
+  accounts: { id: string; name: string; iban: string | null; currency: string; type: string | null;
+              mapped_to: string | null; mapped_name: string | null }[];
+  last: { at: string; accounts: { account: string; bank_account_id: string; imported: number; duplicates: number;
+          skipped: number; invalid: number;
+          balance: { bank: string; book: string; currency: string; as_of: string; difference: string | null } | null }[] } | null;
+};
+```
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/bank-feeds` | – | `{configured, connections: Feed[], bank_accounts: {id, name, currency}[]}` |
+| GET | `/api/companies/:cid/bank-feeds/providers` | – | `{providers}` from the bridge (cached 5 minutes). Owner/admin |
+| POST | `/api/companies/:cid/bank-feeds` | `{provider, credentials?}` | `Feed`, or `{id, status: "redirect", redirect_url}` for a consent page. Owner/admin. `422` field errors `credentials.<name>`; `bank_*` errors from the bridge |
+| POST | `/api/companies/:cid/bank-feeds/:id/complete` | `{state, callback}` | `Feed`. Owner/admin who started it, within 15 minutes; `422 state: invalid \| expired` |
+| POST | `/api/companies/:cid/bank-feeds/:id/accounts` | – | `Feed` with the bank's accounts. Owner/admin |
+| PUT | `/api/companies/:cid/bank-feeds/:id/mapping` | `{mapping: {<bank account id>: <app bank account id> \| null}}` | `Feed`. Owner/admin; `422 mapping.<id>: invalid \| other_currency` |
+| POST | `/api/companies/:cid/bank-feeds/:id/sync` | – | `{imported, accounts, automation}`. Accountant+; `409 not_connected \| bank_consent_expired` |
+| DELETE | `/api/companies/:cid/bank-feeds/:id` | – | `204`; revoked at the bridge when possible, removed in any case. Owner/admin |
+
+Automation (`POST /automation/run`) also syncs connections not synced for six hours.
+
+### Messengers (session only; no API token reaches these)
+
+```ts
+type Messengers = {
+  enabled: boolean; enabled_by: string | null; enabled_at: string | null; ai_enabled: boolean;
+  can_manage: boolean; // owner or admin
+  platforms: { id: "telegram" | "whatsapp"; configured: boolean; allowed: boolean /* data residency */ }[];
+  links: { id: string; platform: "telegram" | "whatsapp"; user_name: string; mine: boolean; linked_at: string | null }[];
+};
+```
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/messengers` | – | `Messengers` (links: own; owners and admins see all) |
+| PUT | `/api/companies/:cid/messengers/enabled` | `{enabled, consent}` | `Messengers`. Owner/admin. On: AI must be on (`409 ai_disabled`), `consent: true` required. Off: deletes every link and rotates the company key |
+| POST | `/api/companies/:cid/messengers/links` | `{platform}` | `{id, platform, url, code, qr_svg, expires_in_minutes}`: a pending link, valid 10 minutes (`409 messenger_disabled`, `403 residency_blocked`) |
+| DELETE | `/api/companies/:cid/messengers/links/:id` | – | `204` (own link, or any link for owners and admins) |
 
 ## Errors
 
@@ -280,6 +335,7 @@ type Invoice = {
   totals: Totals;
   einvoice: { status: "not_sent" | "submitted" | "accepted" | "rejected" | "failed";
               asp_ref?: string; message?: string; updated_at?: string };
+  imported_cutover: string | null; // set only by a move from another app (MIGRATION.md): not e-invoiced, not in VAT
   created_at: string; updated_at: string; issued_at?: string;
 };
 
@@ -306,7 +362,7 @@ changed, `C` consideration altered, `D` goods or services returned, `E` tax char
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents) |
 | GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only) |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
-| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP) |
+| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP); `409 imported` for documents brought over from another app |
 | POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (polls the ASP for status) |
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
@@ -483,6 +539,7 @@ type Expense = ExpenseInput & {
   id: string; created_at: string; updated_at: string; has_attachment: boolean; attachment_type?: string;
   totals: { net_aed: string; vat_aed: string; recoverable_vat_aed: string; total_aed: string };
   locked: boolean;              // inside a filed VAT period: read-only
+  imported_cutover: string | null; // brought over from another app (MIGRATION.md): no input VAT, posts only payments after it
 };
 ```
 
@@ -616,12 +673,14 @@ call is written to the audit log (`ai.request`).
 
 ## Trash (mandatory recycle bin)
 
-Deleting a customer, a draft invoice, an expense or a document **moves it to the trash**. It can be
+Deleting a customer, a draft invoice, an expense, a document or a CRM record (deal, note, task,
+contract) **moves it to the trash**. It can be
 restored for 30 days; after that it is purged automatically (hourly job). There is no "delete forever":
 the 30 days always apply. Trashed records disappear from lists, reports and tax figures.
 
 ```ts
-type TrashItem = { type: "customer" | "invoice" | "expense" | "document"; id: string; label: string;
+type TrashItem = { type: "customer" | "invoice" | "expense" | "document" | "deal" | "note" | "task" | "contract";
+                   id: string; label: string;
                    deleted_at: string; deleted_by: string | null; purge_at: string };
 ```
 
@@ -676,6 +735,46 @@ Up to 5,000 rows per request. CSV files from other apps (Zoho Books, QuickBooks,
 are parsed **in the browser**, mapped to these inputs and sent as rows. The server validates every row
 exactly like a manual entry. Imported issued invoices keep their numbers, and the numbering sequence
 continues after the highest imported number.
+
+### Moving from another app (owner/admin, session only)
+
+A whole company at a cut-over date: chart of accounts, opening balances, customers, items, open
+documents and an archive of settled ones ([MIGRATION.md](MIGRATION.md)). API tokens and messenger
+sessions get `403`.
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/migrate` | – | `{sources: {zoho, qbo, xero, tally}: boolean, zoho_dcs: string[], redirect_uri, current: {id, source, status} \| null, archived: number}` |
+| POST | `/api/companies/:cid/migrate` | `{source: "zoho"\|"qbo"\|"xero"\|"tally", cutover, zoho_dc?, sandbox?}` | `{id, authorize_url}` (`null` for Tally). Replaces an earlier unfinished move. `422` `source: not_configured`, `cutover: in_future`; 20 per company per hour |
+| POST | `…/migrate/:id/callback` | `{state, code?, error?, realm_id?, accounts_server?}` | `{id, status: "fetching"}`; reading continues in the background. `409 invalid_state` (wrong, used or expired state, another user), `409 access_denied`, `502 source_error` |
+| POST | `…/migrate/:id/tally` | `{xml}` | `MoveStatus`; `422 xml: invalid` |
+| GET / DELETE | `…/migrate/:id` | – | `MoveStatus` / `204` |
+| POST | `…/migrate/:id/import` | `{dry_run?, accounts?: {source_id: code \| "new"}, taxes?: {label: "S"\|"Z"\|"E"\|"O"}}` | dry run: `{dry_run: true, report}`; otherwise `{dry_run: false, result: counts}`; `409 cannot_import` while the report has blocking problems, `409 not_ready` before the data is read |
+| GET | `/api/companies/:cid/archive?q=&from=&to=` | – | Settled documents from the old app, newest first, up to 200: `[{id, source, kind, number, date, contact, currency, total, tax, balance, status, lines}]` |
+
+```ts
+type MoveStatus = {
+  id: string; source: string; cutover: string;
+  status: "connecting" | "upload" | "fetching" | "ready" | "done" | "failed";
+  error: string | null; connected: boolean;              // connected: tokens are held right now
+  result: Counts | null;                                 // after the import
+  report?: Report;                                       // when ready: the dry run with the suggested mapping
+};
+type Report = {
+  organisation: string; cutover: string;
+  accounts: { id: string; code: string | null; name: string; kind: string; balance: string; suggested: string; target: string }[];
+  taxes: { label: string; rate: string; suggested: string; target: string }[];
+  chart: { code: string; name: string; type: string }[];  // targets to choose from
+  counts: Counts;
+  checks: { debits: string; credits: string;
+            receivables: { trial_balance: string; documents: string }; payables: { trial_balance: string; documents: string } };
+  problems: { code: string; [k: string]: unknown }[];     // warnings
+  blocking: string[];                                     // must be fixed before importing
+};
+type Counts = { accounts_new: number; journal_lines: number; customers_new: number; items_new: number;
+  invoices: { count: number; amount: string }; credit_notes: …; bills: …; vendor_credits: …;
+  archived: number; after_cutover: number; skipped: number; already_imported: number };
+```
 
 ---
 
@@ -743,3 +842,49 @@ Tools available to the agent:
 
 The agent never issues invoices, deletes anything, files returns or changes settings. For those it links
 the user to the right page. Replies are plain text with `**bold**` and line breaks.
+
+# Webhooks and the practice view
+
+## Webhooks (owner and admin, browser sessions only)
+
+Events, payloads, signatures and retries: [WEBHOOKS.md](WEBHOOKS.md).
+
+```ts
+type WebhookEndpoint = { id: string; url: string; description: string; events: string[]; active: boolean;
+                         paused_reason: "failing" | "paused" | null; failures: number; created_at: string };
+type WebhookDelivery = { id: string; event_id: string; type: string; state: "pending" | "delivering" | "delivered" | "failed";
+                         attempts: number; last_status: number | null; last_error: string | null; duration_ms: number | null;
+                         created_at: string; delivered_at: string | null; next_attempt_at: string };
+```
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/webhooks` | – | `{enabled, events: string[], endpoints: WebhookEndpoint[]}` (`enabled` is false without `WEBHOOK_KEY`) |
+| POST | `/api/companies/:cid/webhooks` | `{url, events, description?}` | `201 {endpoint, secret}`: the signing secret, shown only here |
+| PUT | `/api/companies/:cid/webhooks/:id` | `{url?, events?, description?, active?}` | `WebhookEndpoint`; `active: true` resumes and clears the failure count |
+| DELETE | `/api/companies/:cid/webhooks/:id` | – | `204` |
+| GET | `/api/companies/:cid/webhooks/:id/deliveries` | – | `WebhookDelivery[]` (latest 50) |
+| POST | `/api/companies/:cid/webhooks/:id/test` | – | `{ok, status, error, duration_ms}`: a `webhook.test` event sent now |
+| POST | `/api/companies/:cid/webhooks/:id/deliveries/:did/redeliver` | – | `202`: queued again |
+
+Errors: `409 webhooks_disabled`; `422` with `url`: `invalid_url`, `https_required`, `private_address`,
+`unresolved`, `residency_blocked`, `too_many` (20 endpoints per company); `events`: `required`, `invalid`.
+API tokens and messengers cannot reach these routes.
+
+## Practice view
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/practice` | – | `{companies: PracticeRow[], total, truncated}` (first 200 companies) |
+
+```ts
+type Due = { period_start: string; due_date: string; days_left: number; status: string; state: string } | null;
+type PracticeRow = { id: string; name: string; role: Role; available: boolean; // false: key not granted yet
+  ai_enabled?: boolean; receivable?: string; overdue?: string; overdue_count?: number; draft_count?: number;
+  tax_configured?: boolean; vat?: Due; ct?: Due; // the next unfiled period of each
+  approvals?: number; // expenses waiting for a decision (owners and admins; 0 for others)
+  last_bank_import?: string | null };
+```
+
+Only the signed-in person's own memberships, each read with their own keys. Browser sessions only
+(`403` for API tokens and messengers).

@@ -221,7 +221,7 @@ fn check(out: &mut Vec<Check>, code: &str, severity: &str, refs: Vec<String>) {
 }
 
 /// Tax point used for the return: the date of supply when given, else the issue date.
-fn tax_date(s: &Stored) -> Option<Date> {
+pub(crate) fn tax_date(s: &Stored) -> Option<Date> {
     v::parse_date(s.doc.input.supply_date.as_deref().unwrap_or(&s.doc.input.issue_date))
 }
 
@@ -242,6 +242,9 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
     let (mut invoices, mut drafts) = (Vec::new(), Vec::new());
     for s in all {
+        if s.imported.is_some() {
+            continue; // reported in the previous app's returns (docs/MIGRATION.md)
+        }
         if s.status == "issued" && in_period(&s) {
             invoices.push(s);
         } else if s.status == "draft"
@@ -250,9 +253,32 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
             drafts.push(s);
         }
     }
-    let expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
+    let mut expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
+    expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
     let pending = expenses::pending_ids(st, ctx, p.start, p.end).await?;
     Ok(Inputs { invoices, drafts, expenses, pending })
+}
+
+/// The documents and VAT figures a return for `[start, end]` uses, so other exports (the FTA Audit
+/// File) select exactly the same documents and can reconcile with it.
+pub(crate) struct VatSnapshot {
+    pub invoices: Vec<Stored>,
+    pub expenses: Vec<StoredExpense>,
+    pub drafts: usize,
+    pub pending: usize,
+    pub figures: Value,
+}
+
+pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<VatSnapshot> {
+    let inp = inputs(st, ctx, &Period { start, end, due: end }).await?;
+    let (figures, _) = vat_figures(&ctx.profile(&st.db).await?, &inp, &BTreeMap::new(), false);
+    Ok(VatSnapshot {
+        drafts: inp.drafts.len(),
+        pending: inp.pending.len(),
+        figures,
+        invoices: inp.invoices,
+        expenses: inp.expenses,
+    })
 }
 
 fn vat_figures(
@@ -1178,6 +1204,8 @@ pub async fn approve(
     f.status = "approved".into();
     save(&st, &ctx, &f).await?;
     ctx.audit(&st.db, "filing.approved", json!({ "kind": kind, "period_start": start })).await;
+    let data = json!({ "object": "filing", "kind": kind, "period_start": start, "status": "approved" });
+    crate::webhooks::emit(&st, ctx.id, "filing.approved", data).await;
     Ok(Json(render(&st, &ctx, &f).await?))
 }
 
@@ -1243,6 +1271,8 @@ async fn mark_filed(
     f.status = "filed".into();
     save(&st, &ctx, &f).await?;
     ctx.audit(&st.db, "filing.filed", json!({ "kind": kind, "period_start": start, "reference": req.reference })).await;
+    let data = json!({ "object": "filing", "kind": kind, "period_start": start, "status": "filed" });
+    crate::webhooks::emit(&st, ctx.id, "filing.filed", data).await;
     Ok(Json(render(&st, &ctx, &f).await?))
 }
 

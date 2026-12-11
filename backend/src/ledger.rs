@@ -282,7 +282,7 @@ pub fn chart(s: &LedgerSettings) -> Vec<Account> {
 }
 
 /// Account type for a code outside the chart (e.g. a bank module account), by its first digit.
-fn kind_by_code(code: &str) -> AccountType {
+pub(crate) fn kind_by_code(code: &str) -> AccountType {
     match code.as_bytes().first() {
         Some(b'1') => AccountType::Asset,
         Some(b'2') => AccountType::Liability,
@@ -292,10 +292,10 @@ fn kind_by_code(code: &str) -> AccountType {
     }
 }
 
-struct Chart(HashMap<String, Account>);
+pub(crate) struct Chart(pub(crate) HashMap<String, Account>);
 
 impl Chart {
-    fn new(s: &LedgerSettings) -> Self {
+    pub(crate) fn new(s: &LedgerSettings) -> Self {
         Self(chart(s).into_iter().map(|a| (a.code.clone(), a)).collect())
     }
     fn get(&self, code: &str) -> Account {
@@ -404,6 +404,9 @@ fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<(Date, Dec
 }
 
 pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
+    if let Some(cutover) = s.imported {
+        return imported_invoice_postings(s, cutover);
+    }
     let Some(issue) = v::parse_date(&s.doc.input.issue_date) else { return Vec::new() };
     let t = s.doc.totals();
     let (gross, vat) = (t.tax_inclusive_aed, t.tax_total_aed);
@@ -487,6 +490,31 @@ pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     out
 }
 
+/// An open document brought over from another app (docs/MIGRATION.md): the opening journal already
+/// holds its receivable, so only money moving after the cut-over posts, whatever the basis.
+fn imported_invoice_postings(s: &Stored, cutover: Date) -> Vec<Posting> {
+    let t = s.doc.totals();
+    let reference = s.number.clone().unwrap_or_default();
+    let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
+    let refund = s.kind == "credit_note";
+    payments_aed(s, t.tax_inclusive_aed, t.due.is_zero())
+        .into_iter()
+        .filter(|(d, _, _)| *d > cutover)
+        .map(|(d, aed, account)| {
+            let (kind, memo, lines) = if refund {
+                ("refund", "Refund paid", vec![PostLine::debit(acct::RECEIVABLES, aed), PostLine::credit(account, aed)])
+            } else {
+                (
+                    "payment",
+                    "Payment received",
+                    vec![PostLine::debit(account, aed), PostLine::credit(acct::RECEIVABLES, aed)],
+                )
+            };
+            entry(d, kind, s.id, &reference, &format!("{memo}: {who}"), lines)
+        })
+        .collect()
+}
+
 /// Cost of an expense in AED: net plus the VAT that cannot be recovered.
 pub fn expense_cost(e: &StoredExpense) -> Decimal {
     let t = e.data.totals();
@@ -503,12 +531,32 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
             approval: None,
             submitted_by: None,
             decision: None,
+            imported: e.imported,
             created_at: e.created_at,
             updated_at: e.updated_at,
         };
         return expense_postings(&purchase, basis).into_iter().map(flipped).collect();
     }
     let d = &e.data;
+    if let Some(cutover) = e.imported {
+        // An open bill brought over from another app: the opening journal holds the payable, so only
+        // its payment after the cut-over posts (an explicit paid date; until then it stays unpaid).
+        let paid = d.paid_at.as_deref().and_then(v::parse_date).filter(|p| *p > cutover);
+        let Some(paid) = paid else { return Vec::new() };
+        let t = d.totals();
+        let to_pay = t.net_aed + t.vat_aed;
+        let money = if d.payment_method.as_deref() == Some("cash") { acct::CASH } else { acct::BANK };
+        let memo = format!("Paid: {}", d.supplier_name);
+        let reference = d.document_number.clone().unwrap_or_default();
+        return vec![entry(
+            paid,
+            "expense_payment",
+            e.id,
+            &reference,
+            &memo,
+            vec![PostLine::debit(acct::PAYABLES, to_pay), PostLine::credit(money, to_pay)],
+        )];
+    }
     let (Some(date), Some(paid)) = (v::parse_date(&d.date), d.paid_date()) else { return Vec::new() };
     let t = d.totals();
     let cost = expense_cost(e);
@@ -804,7 +852,7 @@ pub struct JournalData {
 }
 
 impl JournalData {
-    fn validate(&self, chart: &Chart) -> AppResult<Date> {
+    pub(crate) fn validate(&self, chart: &Chart) -> AppResult<Date> {
         let mut e = Errors::default();
         let date = v::parse_date(&self.date);
         if date.is_none() {
@@ -1966,6 +2014,7 @@ mod tests {
             kind: kind.into(),
             status: "issued".into(),
             number: Some("INV-1".into()),
+            imported: None,
             doc: InvoiceDoc {
                 input: InvoiceInput {
                     kind: kind.into(),
@@ -2012,6 +2061,7 @@ mod tests {
             approval: None,
             submitted_by: None,
             decision: None,
+            imported: None,
             created_at: time::OffsetDateTime::now_utc(),
             updated_at: time::OffsetDateTime::now_utc(),
         }

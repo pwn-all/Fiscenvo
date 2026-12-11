@@ -208,7 +208,7 @@ fn day(s: &str) -> String {
     s.split('-').rev().collect::<Vec<_>>().join("/")
 }
 
-fn address(a: &Address) -> String {
+pub fn address(a: &Address) -> String {
     let po = a.po_box.as_ref().map(|p| format!("P.O. Box {p}"));
     let country = (a.country != "AE").then(|| a.country.clone());
     [
@@ -585,9 +585,123 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
 }
 
 fn finish(l: &Layout, title: &str) -> Result<Vec<u8>, String> {
-    let fonts = [REGULAR, BOLD].map(|data| Font::new(data.into(), 0).expect("embedded font parses"));
     let mut doc = Document::new();
     doc.set_metadata(Metadata::new().title(title.trim().to_string()).creator("Fiscenvo".into()));
+    draw(&mut doc, l);
+    doc.finish().map_err(|e| format!("PDF: {e:?}"))
+}
+
+/// A file appended to a bundle after its cover letter.
+pub enum Attachment {
+    /// Every page is embedded as it is.
+    Pdf { name: String, bytes: Vec<u8> },
+    /// A photo or scan, fitted on an A4 page.
+    Image { name: String, mime: String, bytes: Vec<u8> },
+}
+
+/// The cover letter of a bundle: a title, the letter in English and in Arabic, and what is enclosed.
+pub struct Cover {
+    pub title: String,
+    pub letter_en: String,
+    pub letter_ar: String,
+    pub enclosures: Vec<String>,
+}
+
+/// One PDF: the cover letter, then each attachment's pages. An attachment that cannot be read gets a
+/// page saying so instead of failing the whole bundle.
+pub fn bundle(c: &Cover, attachments: &[Attachment]) -> Result<Vec<u8>, String> {
+    let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+    let content = W - 2.0 * M;
+    let top = M + 24.0;
+    let mut y = top;
+    l.text(M, y, 15.0, true, INK, &c.title);
+    y += 30.0;
+    // English from the left, Arabic from the right; a long letter flows onto more pages.
+    for (text, rtl) in [(&c.letter_en, false), (&c.letter_ar, true)] {
+        for line in l.sh.wrap(text, 10.0, false, content) {
+            if y + 14.0 > BOTTOM {
+                l.pages.push(Vec::new());
+                y = top;
+            }
+            if rtl {
+                l.right(W - M, y, 10.0, false, INK, &line)
+            } else {
+                l.text(M, y, 10.0, false, INK, &line)
+            }
+            y += 14.0;
+        }
+        y += 16.0;
+    }
+    if !c.enclosures.is_empty() {
+        if y + 30.0 > BOTTOM {
+            l.pages.push(Vec::new());
+            y = top;
+        }
+        l.text(M, y, 10.0, true, INK, &bi("Enclosures", "المرفقات"));
+        y += 16.0;
+        for (i, e) in c.enclosures.iter().enumerate() {
+            if y + 14.0 > BOTTOM {
+                l.pages.push(Vec::new());
+                y = top;
+            }
+            l.text(M, y, 9.5, false, MUTED, &format!("{}. {e}", i + 1));
+            y += 14.0;
+        }
+    }
+    let mut doc = Document::new();
+    doc.set_metadata(Metadata::new().title(c.title.trim().to_string()).creator("Fiscenvo".into()));
+    draw(&mut doc, &l);
+    let size = PageSettings::from_wh(W, H).expect("A4 is a valid size");
+    for a in attachments {
+        let failed = match a {
+            Attachment::Pdf { name, bytes } => match krilla::pdf::Pdf::new(bytes.clone()) {
+                Ok(pdf) => {
+                    let pages: Vec<usize> = (0..pdf.pages().len()).collect();
+                    doc.embed_pdf_pages(&krilla::pdf::PdfDocument::new(std::sync::Arc::new(pdf)), &pages);
+                    None
+                }
+                Err(_) => Some(name),
+            },
+            Attachment::Image { name, mime, bytes } => {
+                let data: krilla::Data = bytes.clone().into();
+                let image = match mime.as_str() {
+                    "image/png" => krilla::image::Image::from_png(data, true),
+                    "image/jpeg" => krilla::image::Image::from_jpeg(data, true),
+                    "image/webp" => krilla::image::Image::from_webp(data, true),
+                    _ => Err("unsupported".into()),
+                };
+                match image {
+                    Ok(image) => {
+                        let (iw, ih) = image.size();
+                        let scale = (content / iw as f32).min((H - 2.0 * M) / ih as f32).min(1.0);
+                        let (w, h) = (iw as f32 * scale, ih as f32 * scale);
+                        let mut page = doc.start_page_with(size.clone());
+                        let mut surface = page.surface();
+                        surface.push_transform(&krilla::geom::Transform::from_translate((W - w) / 2.0, M));
+                        if let Some(s) = krilla::geom::Size::from_wh(w, h) {
+                            surface.draw_image(image, s);
+                        }
+                        surface.pop();
+                        surface.finish();
+                        page.finish();
+                        None
+                    }
+                    Err(_) => Some(name),
+                }
+            }
+        };
+        if let Some(name) = failed {
+            let mut note = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+            note.text(M, top, 11.0, false, RED, &format!("Could not include / تعذر تضمين: {name}"));
+            draw(&mut doc, &note);
+        }
+    }
+    doc.finish().map_err(|e| format!("PDF: {e:?}"))
+}
+
+/// Draws a layout's pages into a document.
+fn draw(doc: &mut Document, l: &Layout) {
+    let fonts = [REGULAR, BOLD].map(|data| Font::new(data.into(), 0).expect("embedded font parses"));
     let size = PageSettings::from_wh(W, H).expect("A4 is a valid size");
     for ops in &l.pages {
         let mut page = doc.start_page_with(size.clone());
@@ -624,7 +738,6 @@ fn finish(l: &Layout, title: &str) -> Result<Vec<u8>, String> {
         surface.finish();
         page.finish();
     }
-    doc.finish().map_err(|e| format!("PDF: {e:?}"))
 }
 
 #[cfg(test)]

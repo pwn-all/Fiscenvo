@@ -15,9 +15,17 @@ import * as projects from './modules/projects';
 import * as purchasing from './modules/purchasing';
 import * as residency from './modules/residency';
 import * as smtp from './modules/smtp';
+import * as migrate from './modules/migrate';
 import * as security from './modules/security';
 import * as mfa from './modules/mfa';
 import * as aiscope from './modules/aiscope';
+import * as messengers from './modules/messengers';
+import * as bankfeeds from './modules/bankfeeds';
+import * as webhooks from './modules/webhooks';
+import * as practice from './modules/practice';
+import * as payrollimport from './modules/payrollimport';
+import * as faf from './modules/faf';
+import * as crm from './modules/crm';
 
 const en = {
 	...coreEn,
@@ -35,9 +43,17 @@ const en = {
 	...purchasing.en,
 	...residency.en,
 	...smtp.en,
+	...bankfeeds.en,
+	...migrate.en,
 	...security.en,
 	...mfa.en,
 	...aiscope.en,
+	...messengers.en,
+	...webhooks.en,
+	...practice.en,
+	...payrollimport.en,
+	...faf.en,
+	...crm.en,
 };
 
 export type Locale = 'en' | 'ar';
@@ -59,9 +75,17 @@ const ar: Record<Key, string> = {
 	...purchasing.ar,
 	...residency.ar,
 	...smtp.ar,
+	...bankfeeds.ar,
+	...migrate.ar,
 	...security.ar,
 	...mfa.ar,
 	...aiscope.ar,
+	...messengers.ar,
+	...webhooks.ar,
+	...practice.ar,
+	...payrollimport.ar,
+	...faf.ar,
+	...crm.ar,
 };
 
 const dicts: Record<Locale, Record<Key, string>> = { en, ar };

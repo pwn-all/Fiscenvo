@@ -88,6 +88,29 @@ export const SYNONYMS = {
 		vat: ['vat', 'vatamount', 'tax', 'taxamount'],
 		total: ['total', 'totalamount', 'gross', 'grosstotal', 'amountinclvat'],
 		currency: ['currency', 'currencycode']
+	},
+	// A payroll register from another payroll system (one line per employee for the month). The labour
+	// card number is deliberately not matched to a generic "employee id": that is the other system's code.
+	payroll: {
+		name: ['employeename', 'name', 'fullname', 'employee', 'staffname'],
+		person_id: ['labourcard', 'laborcard', 'labourcardno', 'labourcardnumber', 'personid', 'personcode', 'mohrepersonid', 'molid', 'workpermitno'],
+		emirates_id: ['emiratesid', 'eid', 'emiratesidno', 'emiratesidnumber', 'nationalid'],
+		iban: ['iban', 'ibanno', 'bankaccount', 'accountnumber', 'salarycard', 'cardnumber'],
+		basic: ['basic', 'basicsalary', 'basicpay', 'basicwage'],
+		housing: ['housing', 'housingallowance', 'hra', 'accommodation', 'accommodationallowance'],
+		transport: ['transport', 'transportallowance', 'transportation', 'conveyance'],
+		other_allowances: ['otherallowances', 'otherallowance', 'allowances', 'fixedallowances'],
+		overtime: ['overtime', 'ot', 'bonus', 'commission', 'variablepay', 'variable', 'incentive'],
+		deductions: ['deductions', 'totaldeductions', 'deduction', 'loanrecovery'],
+		net: ['net', 'netpay', 'netsalary', 'nettransfer', 'netamount', 'salarytransferred'],
+		employer_costs: ['employercost', 'employercosts', 'employercontribution', 'employerpension', 'gpssaemployer'],
+		leave_days: ['leavedays', 'unpaidleave', 'unpaidleavedays', 'lopdays', 'lop'],
+		start: ['startdate', 'periodstart', 'payfrom', 'from'],
+		end: ['enddate', 'periodend', 'payto', 'to'],
+		nationality: ['nationality'],
+		joining_date: ['joiningdate', 'dateofjoining', 'doj', 'hiredate'],
+		routing_code: ['routingcode', 'agentid', 'bankroutingcode', 'routing', 'wpsagentid'],
+		designation: ['designation', 'jobtitle', 'position']
 	}
 } as const;
 
@@ -183,6 +206,118 @@ export function mapCustomer(cells: string[], map: Mapping): CustomerInput {
 			postal_code: opt(get('postal_code'))
 		}
 	};
+}
+
+/** Excel stores dates as day numbers since 1899-12-30; registers exported as XLSX keep them that way. */
+function excelDate(s: string): string | null {
+	if (!/^\d{5}(\.\d+)?$/.test(s)) return null;
+	const n = Math.floor(Number(s));
+	if (n < 20000 || n > 80000) return null;
+	return new Date(Date.UTC(1899, 11, 30) + n * 86_400_000).toISOString().slice(0, 10);
+}
+
+export type PayrollRow = Record<string, string | number | undefined>;
+
+/** One register line for POST /payroll/import; the server matches the employee and checks everything. */
+export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): PayrollRow {
+	const get = cellOf(cells, map);
+	const amount = (f: string) => normDecimal(get(f)) ?? (get(f) ? get(f) : undefined);
+	const day = (f: string) => (get(f) ? (excelDate(get(f)) ?? normDate(get(f), fmt) ?? get(f)) : undefined);
+	const row: PayrollRow = {
+		name: opt(get('name')),
+		person_id: opt(get('person_id').replace(/\D/g, '')),
+		emirates_id: opt(get('emirates_id').replace(/\D/g, '')),
+		iban: opt(get('iban').replace(/\s/g, '').toUpperCase()),
+		basic: amount('basic') ?? '0',
+		housing: amount('housing'),
+		transport: amount('transport'),
+		other_allowances: amount('other_allowances'),
+		overtime: amount('overtime'),
+		deductions: amount('deductions'),
+		net: amount('net'),
+		employer_costs: amount('employer_costs'),
+		leave_days: get('leave_days') ? Math.round(Number(get('leave_days'))) || 0 : undefined,
+		start: day('start'),
+		end: day('end'),
+		nationality: opt(countryCode(get('nationality')) ?? get('nationality')),
+		joining_date: day('joining_date'),
+		routing_code: opt(get('routing_code').replace(/\D/g, '')),
+		designation: opt(get('designation'))
+	};
+	// Deductions are entered as positive amounts, whatever sign the register used.
+	if (typeof row.deductions === 'string') row.deductions = row.deductions.replace(/^-/, '');
+	return Object.fromEntries(Object.entries(row).filter(([, v]) => v !== undefined));
+}
+
+// XLSX: a zip of XML parts. Only what a register needs is read: the first worksheet, shared and inline
+// strings, numbers. shortcut: formats, formulas without cached values and dates styled as text are
+// read as they are stored; use CSV export from the payroll system if a column comes out wrong.
+const u16 = (b: Uint8Array, o: number) => b[o]! | (b[o + 1]! << 8);
+const u32 = (b: Uint8Array, o: number) => (u16(b, o) | (u16(b, o + 2) << 16)) >>> 0;
+
+async function unzip(buf: ArrayBuffer): Promise<Map<string, string>> {
+	const b = new Uint8Array(buf);
+	let eocd = -1;
+	for (let i = b.length - 22; i >= Math.max(0, b.length - 66_000); i--) {
+		if (u32(b, i) === 0x06054b50) {
+			eocd = i;
+			break;
+		}
+	}
+	if (eocd < 0) throw new Error('not a zip file');
+	const out = new Map<string, string>();
+	let p = u32(b, eocd + 16);
+	for (let n = u16(b, eocd + 10); n > 0; n--) {
+		if (u32(b, p) !== 0x02014b50) throw new Error('bad zip directory');
+		const method = u16(b, p + 10);
+		const size = u32(b, p + 20);
+		const [nameLen, extraLen, commentLen] = [u16(b, p + 28), u16(b, p + 30), u16(b, p + 32)];
+		const local = u32(b, p + 42);
+		const name = new TextDecoder().decode(b.subarray(p + 46, p + 46 + nameLen));
+		p += 46 + nameLen + extraLen + commentLen;
+		if (!name.endsWith('.xml')) continue;
+		const start = local + 30 + u16(b, local + 26) + u16(b, local + 28);
+		const raw = b.slice(start, start + size);
+		let data: Uint8Array = raw;
+		if (method === 8) {
+			const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+			data = new Uint8Array(await new Response(stream).arrayBuffer());
+		} else if (method !== 0) continue;
+		out.set(name, new TextDecoder().decode(data));
+	}
+	return out;
+}
+
+const xmlText = (s: string) =>
+	s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (_, e: string) =>
+		e[0] === '#' ? String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1))) : ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" } as Record<string, string>)[e]!
+	);
+const runs = (s: string) => [...s.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map((m) => xmlText(m[1]!)).join('');
+
+/** The first worksheet of an XLSX file as rows of text, like `parseCsv`. */
+export async function readXlsx(buf: ArrayBuffer): Promise<Csv> {
+	const files = await unzip(buf);
+	const shared = [...(files.get('xl/sharedStrings.xml') ?? '').matchAll(/<si>([\s\S]*?)<\/si>/g)].map((m) => runs(m[1]!));
+	const sheet = [...files.keys()].filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/.test(k)).sort((a, b) => a.length - b.length || a.localeCompare(b))[0];
+	if (!sheet) throw new Error('no worksheet');
+	const records: CsvRow[] = [];
+	for (const row of files.get(sheet)!.matchAll(/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g)) {
+		const cells: string[] = [];
+		for (const c of (row[1] ?? '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+			const attrs = c[1]!;
+			const ref = /\br="([A-Z]+)\d+"/.exec(attrs)?.[1] ?? '';
+			const col = ref ? [...ref].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1 : cells.length;
+			const type = /\bt="(\w+)"/.exec(attrs)?.[1];
+			const body = c[2] ?? '';
+			const v = /<v>([\s\S]*?)<\/v>/.exec(body)?.[1];
+			const value = type === 's' ? (shared[Number(v)] ?? '') : type === 'inlineStr' ? runs(body) : xmlText(v ?? '');
+			cells[col] = value;
+		}
+		const filled = Array.from(cells, (x) => x ?? '');
+		if (filled.some((x) => x.trim() !== '')) records.push({ line: Number(/\br="(\d+)"/.exec(row[0])?.[1] ?? records.length + 1), cells: filled });
+	}
+	const [head, ...rows] = records;
+	return { headers: (head?.cells ?? []).map((h) => h.trim()), rows };
 }
 
 export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): ExpenseInput {

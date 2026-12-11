@@ -51,6 +51,14 @@ pub struct Config {
     pub residency_ae: bool,
     /// `RESIDENCY_ALLOWED_HOSTS`: in-country hosts (lowercase) the operator allows outbound calls to.
     pub residency_hosts: Vec<String>,
+    /// Telegram and WhatsApp bots for the assistant (docs/MESSENGERS.md).
+    pub messengers: crate::messengers::MessengerConfig,
+    /// `BANK_BRIDGE_URL` and `BANK_BRIDGE_TOKEN`: the bank feed bridge (docs/BANK-CONNECTORS.md).
+    pub bank_bridge: Option<crate::bankfeeds::Bridge>,
+    /// Outbound webhooks: `WEBHOOK_KEY` and `ALLOW_PRIVATE_WEBHOOKS` (docs/WEBHOOKS.md).
+    pub webhooks: crate::webhooks::WebhookConfig,
+    /// OAuth apps for moving from Zoho Books, QuickBooks Online and Xero (docs/MIGRATION.md).
+    pub migrate: crate::migrate::MigrateConfig,
 }
 
 /// GLEIF's public LEI API (company wizard lookup).
@@ -115,6 +123,10 @@ impl Config {
                 .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
                 .filter(|h| !h.is_empty())
                 .collect(),
+            messengers: crate::messengers::MessengerConfig::from_env(),
+            bank_bridge: crate::bankfeeds::Bridge::from_env(),
+            webhooks: crate::webhooks::WebhookConfig::from_env(),
+            migrate: crate::migrate::MigrateConfig::from_env(),
         };
         if let Err(problems) = cfg.check_transport() {
             panic!("insecure configuration: {problems}");
@@ -169,6 +181,9 @@ impl Config {
             if !https_or_local(url) {
                 bad.push(format!("{name} must be https unless it points to this machine (got {url})"));
             }
+        }
+        if let Some(b) = self.bank_bridge.as_ref().filter(|b| !https_or_local(&b.url)) {
+            bad.push(format!("BANK_BRIDGE_URL must be https unless it points to this machine (got {})", b.url));
         }
         if !db_secure(&self.database_url) {
             bad.push(
@@ -248,6 +263,10 @@ mod tests {
             residency_hosts: vec![],
             allow_private_smtp: false,
             allow_insecure_smtp: false,
+            messengers: Default::default(),
+            bank_bridge: None,
+            webhooks: Default::default(),
+            migrate: Default::default(),
         }
     }
 

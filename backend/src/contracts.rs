@@ -1,0 +1,1063 @@
+//! Contracts with customers and suppliers (an encrypted file plus terms), and the answer to a bank
+//! asking what a payment was for: the invoice, the contract, the customer's details and a cover
+//! letter in English and Arabic, as one PDF or a ZIP of the originals. Rules: docs/CRM.md.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::ai::{self, Part, nullable};
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::crypto;
+use crate::error::{AppError, AppResult};
+use crate::pdf::{Attachment, Cover};
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, bank, customers, expenses, invoices, rfc3339, sales};
+
+pub const STATUSES: [&str; 3] = ["active", "expired", "terminated"];
+pub const RENEWALS: [&str; 3] = ["none", "auto", "manual"];
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ContractData {
+    pub title: String,
+    pub filename: String,
+    /// "customer" or "supplier".
+    pub party: String,
+    pub customer_id: Option<Uuid>,
+    pub supplier_name: Option<String>,
+    /// The parties as written in the contract.
+    pub parties: Option<String>,
+    pub subject: Option<String>,
+    pub value: Option<Decimal>,
+    pub currency: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    /// "none", "auto" or "manual".
+    pub renewal: Option<String>,
+    pub notice_days: Option<u32>,
+    pub status: String,
+    pub invoice_ids: Vec<Uuid>,
+    pub expense_ids: Vec<Uuid>,
+    /// What the AI read from the file, until a person confirms it.
+    pub suggestion: Option<Value>,
+    pub uploaded_by: String,
+}
+
+struct Contract {
+    id: Uuid,
+    mime: String,
+    size: i32,
+    data: ContractData,
+    created_at: OffsetDateTime,
+}
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "contracts.data",
+        aad: "contracts",
+        select: "SELECT id, data FROM contracts WHERE company_id = $1",
+        update: "UPDATE contracts SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "contracts.file_enc",
+        aad: "contracts-file",
+        select: "SELECT id, file_enc AS data FROM contracts WHERE company_id = $1",
+        update: "UPDATE contracts SET file_enc = $2 WHERE id = $1",
+    },
+];
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/contracts", get(list).post(upload))
+        .route("/api/companies/{cid}/contracts/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/contracts/{id}/file", get(file))
+        .route("/api/companies/{cid}/contracts/{id}/read", post(read_with_ai))
+        .route("/api/companies/{cid}/justification", post(justify))
+        .route("/api/companies/{cid}/justification/draft", post(draft))
+        .route("/api/companies/{cid}/justification/pdf", post(bundle_pdf))
+        .route("/api/companies/{cid}/justification/zip", post(bundle_zip))
+}
+
+// ---------------------------------------------------------------------------
+// Contracts
+// ---------------------------------------------------------------------------
+
+async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Contract>> {
+    let rows = sqlx::query(
+        "SELECT id, mime, size, data, created_at FROM contracts WHERE company_id = $1 AND deleted_at IS NULL \
+         ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Contract {
+                id,
+                mime: r.get("mime"),
+                size: r.get("size"),
+                data: open_doc(&ctx.dek, "contracts", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                created_at: r.get("created_at"),
+            })
+        })
+        .collect()
+}
+
+async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Contract> {
+    load_all(st, ctx).await?.into_iter().find(|c| c.id == id).ok_or_else(AppError::not_found)
+}
+
+async fn load_file(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<u8>> {
+    let enc: Vec<u8> =
+        sqlx::query_scalar("SELECT file_enc FROM contracts WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    Ok(crypto::decrypt(&ctx.dek, format!("contracts-file:{id}").as_bytes(), &enc)?.to_vec())
+}
+
+/// "expired" once the end date has passed, whatever was stored.
+fn state(d: &ContractData, today: Date) -> &str {
+    let ended = d.end_date.as_deref().and_then(v::parse_date).is_some_and(|e| e < today);
+    if d.status == "active" && ended { "expired" } else { &d.status }
+}
+
+fn out(c: &Contract, customers: &std::collections::HashMap<Uuid, String>, today: Date) -> Value {
+    let mut o = serde_json::to_value(&c.data).expect("contract serialises");
+    let m = o.as_object_mut().expect("object");
+    m.insert("id".into(), json!(c.id));
+    m.insert("mime".into(), json!(c.mime));
+    m.insert("size".into(), json!(c.size));
+    m.insert("state".into(), json!(state(&c.data, today)));
+    m.insert("customer_name".into(), json!(c.data.customer_id.and_then(|id| customers.get(&id).cloned())));
+    m.insert("created_at".into(), json!(rfc3339(c.created_at)));
+    o
+}
+
+async fn names(st: &AppState, ctx: &CompanyCtx) -> AppResult<std::collections::HashMap<Uuid, String>> {
+    Ok(customers::load_all(&st.db, ctx).await?.into_iter().map(|c| (c.id, c.data.name)).collect())
+}
+
+/// The terms a person edits; the file is uploaded separately (or with the first save).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct TermsIn {
+    pub title: Option<String>,
+    pub party: Option<String>,
+    pub customer_id: Option<Uuid>,
+    pub supplier_name: Option<String>,
+    pub parties: Option<String>,
+    pub subject: Option<String>,
+    pub value: Option<Decimal>,
+    pub currency: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub renewal: Option<String>,
+    pub notice_days: Option<u32>,
+    pub status: Option<String>,
+    pub invoice_ids: Option<Vec<Uuid>>,
+    pub expense_ids: Option<Vec<Uuid>>,
+    /// Upload only.
+    pub file: Option<String>,
+    pub filename: Option<String>,
+}
+
+fn blank(o: Option<String>) -> Option<String> {
+    o.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
+}
+
+/// Applies the terms on top of `d` and validates the whole.
+async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn) -> AppResult<()> {
+    if let Some(x) = t.title {
+        d.title = x.trim().to_string();
+    }
+    if let Some(x) = t.party {
+        d.party = x;
+    }
+    if t.customer_id.is_some() || d.party != "customer" {
+        d.customer_id = t.customer_id.filter(|_| d.party == "customer");
+    }
+    if t.supplier_name.is_some() {
+        d.supplier_name = blank(t.supplier_name);
+    }
+    if t.parties.is_some() {
+        d.parties = blank(t.parties);
+    }
+    if t.subject.is_some() {
+        d.subject = blank(t.subject);
+    }
+    if t.value.is_some() {
+        d.value = t.value;
+    }
+    if t.currency.is_some() {
+        d.currency = blank(t.currency).map(|c| c.to_ascii_uppercase());
+    }
+    if t.start_date.is_some() {
+        d.start_date = blank(t.start_date);
+    }
+    if t.end_date.is_some() {
+        d.end_date = blank(t.end_date);
+    }
+    if t.renewal.is_some() {
+        d.renewal = blank(t.renewal);
+    }
+    if t.notice_days.is_some() {
+        d.notice_days = t.notice_days;
+    }
+    if let Some(s) = t.status {
+        d.status = s;
+    }
+    if let Some(ids) = t.invoice_ids {
+        d.invoice_ids = ids;
+    }
+    if let Some(ids) = t.expense_ids {
+        d.expense_ids = ids;
+    }
+    if d.status.is_empty() {
+        d.status = "active".into();
+    }
+    let mut e = Errors::default();
+    e.text("title", &d.title, 1, 200);
+    if !["customer", "supplier"].contains(&d.party.as_str()) {
+        e.add("party", "invalid");
+    }
+    match (d.party.as_str(), d.customer_id) {
+        ("customer", Some(c)) if customers::load(&st.db, ctx, c).await.is_err() => e.add("customer_id", "invalid"),
+        ("customer", None) => e.add("customer_id", "required"),
+        ("supplier", _) if d.supplier_name.is_none() => e.add("supplier_name", "required"),
+        _ => {}
+    }
+    e.opt_text("supplier_name", &d.supplier_name, 200);
+    e.opt_text("parties", &d.parties, 1000);
+    e.opt_text("subject", &d.subject, 2000);
+    if let Some(x) = d.value {
+        e.decimal("value", x, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
+    }
+    e.opt("currency", &d.currency, v::is_currency, "invalid");
+    e.opt("start_date", &d.start_date, |x| v::parse_date(x).is_some(), "invalid_date");
+    e.opt("end_date", &d.end_date, |x| v::parse_date(x).is_some(), "invalid_date");
+    if let (Some(a), Some(b)) =
+        (d.start_date.as_deref().and_then(v::parse_date), d.end_date.as_deref().and_then(v::parse_date))
+        && b < a
+    {
+        e.add("end_date", "before_start");
+    }
+    e.opt("renewal", &d.renewal, |x| RENEWALS.contains(&x), "invalid");
+    if d.notice_days.is_some_and(|n| n > 3650) {
+        e.add("notice_days", "invalid");
+    }
+    if !STATUSES.contains(&d.status.as_str()) {
+        e.add("status", "invalid");
+    }
+    if d.invoice_ids.len() > 200 || d.expense_ids.len() > 200 {
+        e.add("invoice_ids", "too_many");
+    }
+    for id in &d.invoice_ids {
+        if invoices::load(st, ctx, *id).await.is_err() {
+            e.add("invoice_ids", "invalid");
+            break;
+        }
+    }
+    let all_expenses: Vec<Uuid> = if d.expense_ids.is_empty() {
+        vec![]
+    } else {
+        expenses::load_range_all(st, ctx, None, None).await?.into_iter().map(|x| x.id).collect()
+    };
+    if d.expense_ids.iter().any(|id| !all_expenses.contains(id)) {
+        e.add("expense_ids", "invalid");
+    }
+    e.finish()
+}
+
+/// Plaintext dates the reminders read without a key.
+fn dates(d: &ContractData) -> (Option<Date>, Option<Date>) {
+    let end = d.end_date.as_deref().and_then(v::parse_date);
+    let notice = end.zip(d.notice_days).map(|(e, n)| e - Duration::days(n.into()));
+    (end, notice)
+}
+
+async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Input<TermsIn>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    st.guard.hit(&format!("contract-upload:{}", ctx.auth.user_id), 100, 3600).await?;
+    // shortcut: files are capped at 5 MB like receipts (one request body); raise with the body limit if needed.
+    let (bytes, mime) =
+        expenses::parse_file(req.file.take().as_deref().ok_or_else(|| AppError::field("file", "required"))?)?;
+    let filename: String = req
+        .filename
+        .take()
+        .unwrap_or_default()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect();
+    let mut d = ContractData { filename: filename.clone(), uploaded_by: ctx.auth.name.clone(), ..Default::default() };
+    if req.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        req.title = Some(if filename.is_empty() { "Contract".into() } else { filename });
+    }
+    if req.party.is_none() {
+        req.party = Some(if req.supplier_name.is_some() { "supplier".into() } else { "customer".into() });
+    }
+    apply(&st, &ctx, &mut d, req).await?;
+    let id = Uuid::now_v7();
+    let (end, notice) = dates(&d);
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO contracts (id, company_id, mime, size, file_enc, data, end_date, notice_date) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(mime)
+    .bind(bytes.len() as i32)
+    .bind(crypto::encrypt(&ctx.dek, format!("contracts-file:{id}").as_bytes(), &bytes))
+    .bind(seal_doc(&ctx.dek, "contracts", id, &d))
+    .bind(end)
+    .bind(notice)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "contract.uploaded", json!({ "contract_id": id, "mime": mime })).await;
+    let c = load(&st, &ctx, id).await?;
+    Ok((StatusCode::CREATED, Json(out(&c, &names(&st, &ctx).await?, invoices::today()))).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ListQuery {
+    customer_id: Option<Uuid>,
+    invoice_id: Option<Uuid>,
+}
+
+pub async fn list_json(st: &AppState, ctx: &CompanyCtx, customer: Option<Uuid>) -> AppResult<Vec<Value>> {
+    let (n, today) = (names(st, ctx).await?, invoices::today());
+    Ok(load_all(st, ctx)
+        .await?
+        .iter()
+        .filter(|c| customer.is_none_or(|id| c.data.customer_id == Some(id)))
+        .map(|c| out(c, &n, today))
+        .collect())
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
+    let all = list_json(&st, &ctx, q.customer_id).await?;
+    Ok(Json(
+        all.into_iter()
+            .filter(|c| q.invoice_id.is_none_or(|i| c["invoice_ids"].as_array().is_some_and(|a| a.contains(&json!(i)))))
+            .collect(),
+    ))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(out(&load(&st, &ctx, id).await?, &names(&st, &ctx).await?, invoices::today())))
+}
+
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<TermsIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut c = load(&st, &ctx, id).await?;
+    apply(&st, &ctx, &mut c.data, req).await?;
+    // Confirmed terms replace what the AI suggested.
+    c.data.suggestion = None;
+    save(&st, &ctx, &c).await?;
+    ctx.audit(&st.db, "contract.updated", json!({ "contract_id": id })).await;
+    Ok(Json(out(&c, &names(&st, &ctx).await?, invoices::today())))
+}
+
+async fn save(st: &AppState, ctx: &CompanyCtx, c: &Contract) -> AppResult<()> {
+    let (end, notice) = dates(&c.data);
+    let mut tx = ctx.begin(&st.db).await?;
+    // New dates get a fresh reminder.
+    sqlx::query(
+        "UPDATE contracts SET data = $3, updated_at = now(), end_date = $4, notice_date = $5, \
+         reminded_on = CASE WHEN end_date IS DISTINCT FROM $4 OR notice_date IS DISTINCT FROM $5 THEN NULL ELSE reminded_on END \
+         WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(c.id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "contracts", c.id, &c.data))
+    .bind(end)
+    .bind(notice)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn file(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
+    let c = load(&st, &ctx, id).await?;
+    let bytes = load_file(&st, &ctx, id).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, c.mime),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, "inline".into()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    crate::trash::move_to_trash(&st, &ctx, "contract", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+const READ_SYSTEM: &str = "You read business contracts for a UAE company so a person can file their key terms. \
+Return only what the document states; use null for anything not written in it. Dates as YYYY-MM-DD. \
+Amounts as plain decimals. Never guess.";
+
+fn read_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "parties", "subject", "value", "currency", "start_date", "end_date", "renewal", "notice_days", "confidence", "notes"],
+        "properties": {
+            "title": nullable("Short title, e.g. 'Supply agreement with Oasis Retail'"),
+            "parties": nullable("The contracting parties as written"),
+            "subject": nullable("What the contract is for, in one or two sentences"),
+            "value": nullable("Total contract value as a plain decimal, if stated"),
+            "currency": nullable("ISO 4217 code of the value"),
+            "start_date": nullable("Start or effective date, YYYY-MM-DD"),
+            "end_date": nullable("End or expiry date, YYYY-MM-DD"),
+            "renewal": { "anyOf": [{ "type": "string", "enum": RENEWALS }, { "type": "null" }] },
+            "notice_days": nullable("Notice period for termination or non-renewal, in days, as digits"),
+            "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+            "notes": nullable("Anything a person should check (unclear terms, missing signature, etc.)"),
+        }
+    })
+}
+
+/// Reads the file with the company's AI provider. The result is stored as a suggestion only.
+async fn read_with_ai(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut c = load(&st, &ctx, id).await?;
+    let bytes = load_file(&st, &ctx, id).await?;
+    let settings = ai::load(&st, &ctx).await?;
+    let part =
+        if c.mime == "application/pdf" { Part::Pdf(bytes) } else { Part::Image { mime: c.mime.clone(), data: bytes } };
+    let prompt = Part::Text("Extract the contract's key terms.".into());
+    let raw =
+        ai::json_call(&st, &ctx, &settings, "contract_read", READ_SYSTEM, vec![part, prompt], read_schema()).await?;
+    c.data.suggestion = Some(sanitize(&raw));
+    save(&st, &ctx, &c).await?;
+    ctx.audit(&st.db, "contract.read_by_ai", json!({ "contract_id": id })).await;
+    Ok(Json(out(&c, &names(&st, &ctx).await?, invoices::today())))
+}
+
+/// AI output is untrusted: keep only well-formed values.
+fn sanitize(raw: &Value) -> Value {
+    let text = |k: &str, max: usize| {
+        raw[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(|x| x.chars().take(max).collect::<String>())
+    };
+    let date = |k: &str| text(k, 10).filter(|x| v::parse_date(x).is_some());
+    let value =
+        text("value", 30).and_then(|x| x.replace(',', "").parse::<Decimal>().ok()).filter(|x| *x >= Decimal::ZERO);
+    let notice = text("notice_days", 5).and_then(|x| x.parse::<u32>().ok()).filter(|n| *n <= 3650);
+    json!({
+        "title": text("title", 200), "parties": text("parties", 1000), "subject": text("subject", 2000),
+        "value": value, "currency": text("currency", 3).map(|c| c.to_ascii_uppercase()).filter(|c| v::is_currency(c)),
+        "start_date": date("start_date"), "end_date": date("end_date"),
+        "renewal": text("renewal", 10).filter(|r| RENEWALS.contains(&r.as_str())), "notice_days": notice,
+        "confidence": text("confidence", 10).filter(|c| ["high", "medium", "low"].contains(&c.as_str())),
+        "notes": text("notes", 1000),
+    })
+}
+
+/// A customer's contracts as CRM timeline events.
+pub async fn timeline_events(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<Vec<Value>> {
+    Ok(load_all(st, ctx)
+        .await?
+        .iter()
+        .filter(|c| c.data.customer_id == Some(customer))
+        .map(|c| {
+            json!({ "type": "contract", "at": rfc3339(c.created_at), "title": c.data.title, "id": c.id,
+                    "amount": c.data.value, "currency": c.data.currency, "link": format!("/c/{}/customers/{customer}?tab=contracts", ctx.id) })
+        })
+        .collect())
+}
+
+/// Emails owners and admins once a week while a contract's notice date or end date is within 7 days.
+pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
+    let today = invoices::today();
+    let soon = today + Duration::days(7);
+    let rows = sqlx::query(
+        "SELECT company_id, count(*) AS n FROM contracts WHERE deleted_at IS NULL \
+         AND ((notice_date BETWEEN $1 AND $2) OR (end_date BETWEEN $1 AND $2)) \
+         AND (reminded_on IS NULL OR reminded_on <= $1 - 7) GROUP BY company_id",
+    )
+    .bind(today)
+    .bind(soon)
+    .fetch_all(&st.db)
+    .await?;
+    let mut sent = 0;
+    for r in rows {
+        let (company, n): (Uuid, i64) = (r.get("company_id"), r.get("n"));
+        let to: Vec<String> = sqlx::query_scalar(
+            "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
+        )
+        .bind(company)
+        .fetch_all(&st.db)
+        .await?;
+        let body = format!(
+            "{n} contract(s) reach their notice date or end date within 7 days. Open Fiscenvo → Sales → CRM → Contracts to review them.\n\n\
+             {n} عقد يصل إلى موعد الإشعار أو تاريخ الانتهاء خلال 7 أيام. افتح Fiscenvo ← المبيعات ← إدارة العملاء ← العقود لمراجعتها.{}",
+            crate::mail::FOOTER
+        );
+        if crate::mail::send_later(st, to, "Contracts to review / عقود للمراجعة".into(), body) {
+            sent += 1;
+        }
+        sqlx::query(
+            "UPDATE contracts SET reminded_on = $2 WHERE company_id = $1 AND deleted_at IS NULL \
+             AND ((notice_date BETWEEN $2 AND $3) OR (end_date BETWEEN $2 AND $3))",
+        )
+        .bind(company)
+        .bind(today)
+        .bind(soon)
+        .execute(&st.db)
+        .await?;
+    }
+    Ok(sent)
+}
+
+// ---------------------------------------------------------------------------
+// Bank payment justification
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct JustifyIn {
+    /// A bank line matched to invoices…
+    pub bank_tx_id: Option<Uuid>,
+    /// …or an invoice, optionally one of its payments.
+    pub invoice_id: Option<Uuid>,
+    pub payment_id: Option<Uuid>,
+    /// More contracts to enclose than the ones linked to the invoices.
+    pub contract_ids: Vec<Uuid>,
+    /// The letter as edited by the user (PDF and ZIP).
+    pub letter_en: Option<String>,
+    pub letter_ar: Option<String>,
+}
+
+/// Everything known about a payment, with what is missing and a template letter.
+pub struct Facts {
+    pub json: Value,
+    invoices: Vec<invoices::Stored>,
+    contracts: Vec<Contract>,
+}
+
+fn money(amount: Decimal, currency: &str) -> String {
+    format!("{currency} {}", amount.round_dp(2))
+}
+
+pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResult<Facts> {
+    ctx.require(Role::Accountant)?;
+    // The payment: a bank line, or an invoice payment.
+    let (mut pay, links): (Value, Vec<(Uuid, Option<Uuid>)>) = match (req.bank_tx_id, req.invoice_id) {
+        (Some(tx), _) => {
+            let l = bank::line_facts(st, ctx, tx).await?;
+            let pay = json!({ "date": l.date.to_string(), "amount": l.amount.abs(), "currency": l.currency,
+                              "reference": l.reference, "payer": l.counterparty, "description": l.description,
+                              "direction": if l.amount >= Decimal::ZERO { "in" } else { "out" } });
+            (pay, l.invoices)
+        }
+        (None, Some(inv)) => (json!({}), vec![(inv, req.payment_id)]),
+        _ => return Err(AppError::field("bank_tx_id", "required")),
+    };
+    let mut invs = Vec::new();
+    for (id, payment) in &links {
+        let s = invoices::load(st, ctx, *id).await?;
+        if pay.get("date").is_none() {
+            // No bank line: the chosen payment, else the latest one.
+            let p =
+                s.doc.payments.iter().filter(|p| p.applied_with.is_none()).rfind(|p| payment.is_none_or(|x| p.id == x));
+            if payment.is_some() && p.is_none() {
+                return Err(AppError::field("payment_id", "invalid"));
+            }
+            pay = match p {
+                Some(p) => {
+                    json!({ "date": p.date, "amount": p.amount, "currency": s.doc.input.currency, "reference": p.reference,
+                                   "payer": null, "description": null, "direction": "in" })
+                }
+                None => json!({ "date": null, "amount": s.doc.totals().tax_inclusive, "currency": s.doc.input.currency,
+                                "reference": null, "payer": null, "description": null, "direction": "in" }),
+            };
+        }
+        invs.push(s);
+    }
+    let customer = match invs.first() {
+        Some(s) => match (&s.doc.customer, s.doc.input.customer_id) {
+            (Some(c), _) => Some(c.clone()),
+            (None, Some(c)) => customers::load(&st.db, ctx, c).await.ok(),
+            _ => None,
+        },
+        None => None,
+    };
+    let inv_ids: Vec<Uuid> = invs.iter().map(|s| s.id).collect();
+    let all = load_all(st, ctx).await?;
+    let (mut chosen, rest): (Vec<Contract>, Vec<Contract>) = all
+        .into_iter()
+        .partition(|c| c.data.invoice_ids.iter().any(|i| inv_ids.contains(i)) || req.contract_ids.contains(&c.id));
+    chosen.sort_by_key(|c| c.created_at);
+    let customer_id = customer.as_ref().map(|c| c.id);
+    let candidates: Vec<Value> = rest
+        .iter()
+        .filter(|c| customer_id.is_some() && c.data.customer_id == customer_id)
+        .map(|c| json!({ "id": c.id, "title": c.data.title, "start_date": c.data.start_date, "end_date": c.data.end_date }))
+        .collect();
+    let mut missing = Vec::new();
+    if invs.is_empty() {
+        missing.push("invoice");
+    }
+    if chosen.is_empty() {
+        missing.push("contract");
+    }
+    let profile = ctx.profile(&st.db).await?;
+    let company = json!({ "legal_name": profile.legal_name, "trn": profile.trn });
+    let cust = customer.as_ref().map(|c| {
+        json!({ "id": c.id, "name": c.data.name, "legal_name": c.data.legal_name(), "trn": c.data.trn,
+                "licence": c.data.legal_id.as_ref().map(|id| format!("{} {}", c.data.legal_id_type.clone().unwrap_or_default(), id).trim().to_string()),
+                "licence_authority": c.data.legal_id_authority, "address": crate::pdf::address(&c.data.address) })
+    });
+    let inv_json: Vec<Value> = invs
+        .iter()
+        .map(|s| {
+            json!({ "id": s.id, "number": s.number, "kind": s.kind, "issue_date": s.doc.input.issue_date,
+                         "total": s.doc.totals().tax_inclusive, "currency": s.doc.input.currency, "status": s.status })
+        })
+        .collect();
+    let con_json: Vec<Value> = chosen
+        .iter()
+        .map(|c| json!({ "id": c.id, "title": c.data.title, "subject": c.data.subject, "start_date": c.data.start_date,
+                         "end_date": c.data.end_date, "value": c.data.value, "currency": c.data.currency, "filename": c.data.filename }))
+        .collect();
+    let mut json = json!({ "payment": pay, "company": company, "customer": cust, "invoices": inv_json,
+                           "contracts": con_json, "candidates": candidates, "missing": missing });
+    let (en, ar) = letter(&json);
+    json["letter_en"] = json!(en);
+    json["letter_ar"] = json!(ar);
+    Ok(Facts { json, invoices: invs, contracts: chosen })
+}
+
+/// The template letter, from the facts only. Gaps stay visible as [brackets] for the user to fill.
+fn letter(f: &Value) -> (String, String) {
+    let s = |v: &Value| v.as_str().map(str::to_string).filter(|x| !x.is_empty());
+    let p = &f["payment"];
+    let amount = p["amount"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| p["amount"].as_f64().map(|x| x.to_string()))
+        .unwrap_or_default();
+    let amount = money(amount.parse().unwrap_or_default(), p["currency"].as_str().unwrap_or("AED"));
+    let date = s(&p["date"]).unwrap_or_else(|| "[date]".into());
+    let reference = s(&p["reference"]).map(|r| format!(" (reference {r})")).unwrap_or_default();
+    let reference_ar = s(&p["reference"]).map(|r| format!(" (المرجع {r})")).unwrap_or_default();
+    let payer = s(&f["customer"]["legal_name"]).or_else(|| s(&p["payer"])).unwrap_or_else(|| "[payer]".into());
+    let numbers: Vec<String> = f["invoices"].as_array().into_iter().flatten().filter_map(|i| s(&i["number"])).collect();
+    let invoices_en = if numbers.is_empty() {
+        "[describe the goods or services]".into()
+    } else {
+        format!("our invoice(s) {}", numbers.join(", "))
+    };
+    let invoices_ar = if numbers.is_empty() {
+        "[صف السلع أو الخدمات]".into()
+    } else {
+        format!("فاتورتنا/فواتيرنا {}", numbers.join("، "))
+    };
+    let contracts: Vec<String> = f["contracts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| match s(&c["start_date"]) {
+            Some(d) => format!("\"{}\" dated {d}", c["title"].as_str().unwrap_or_default()),
+            None => format!("\"{}\"", c["title"].as_str().unwrap_or_default()),
+        })
+        .collect();
+    let under_en = if contracts.is_empty() {
+        String::new()
+    } else {
+        format!(", issued under the contract {}", contracts.join(" and "))
+    };
+    let under_ar = if contracts.is_empty() {
+        String::new()
+    } else {
+        format!("، الصادرة بموجب العقد {}", contracts.join(" و"))
+    };
+    let cust = &f["customer"];
+    let ids_en = [s(&cust["trn"]).map(|t| format!("TRN {t}")), s(&cust["licence"]).map(|l| format!("licence {l}"))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ids_ar = [
+        s(&cust["trn"]).map(|t| format!("رقم التسجيل الضريبي {t}")),
+        s(&cust["licence"]).map(|l| format!("الرخصة {l}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("، ");
+    let company = s(&f["company"]["legal_name"]).unwrap_or_default();
+    let company_trn = s(&f["company"]["trn"]).map(|t| format!(", TRN {t}")).unwrap_or_default();
+    let enclosed_en =
+        if contracts.is_empty() { "The invoice is enclosed." } else { "The invoice and the contract are enclosed." };
+    let enclosed_ar = if contracts.is_empty() {
+        "مرفق طيه الفاتورة."
+    } else {
+        "مرفق طيه الفاتورة والعقد."
+    };
+    let en = format!(
+        "To the Compliance Department\nDate: {today}\nSubject: Payment of {amount} received on {date}{reference}\n\nDear Sir or Madam,\n\n\
+         We confirm that the payment of {amount} received on {date}{reference} from {payer} is the payment for {invoices_en}{under_en}.\n\n\
+         {payer}{ids} is our customer.\n\n{enclosed_en}\n\nYours faithfully,\n{company}{company_trn}",
+        today = invoices::today(),
+        ids = if ids_en.is_empty() { String::new() } else { format!(" ({ids_en})") },
+    );
+    let ar = format!(
+        "إلى إدارة الامتثال\nالتاريخ: {today}\nالموضوع: دفعة بقيمة {amount} مستلمة بتاريخ {date}{reference_ar}\n\nالسادة المحترمون،\n\n\
+         نؤكد أن الدفعة البالغة {amount} المستلمة بتاريخ {date}{reference_ar} من {payer} هي سداد {invoices_ar}{under_ar}.\n\n\
+         {payer}{ids} عميل لدينا.\n\n{enclosed_ar}\n\nوتفضلوا بقبول فائق الاحترام،\n{company}{company_trn}",
+        today = invoices::today(),
+        ids = if ids_ar.is_empty() { String::new() } else { format!(" ({ids_ar})") },
+    );
+    (en, ar)
+}
+
+async fn justify(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<JustifyIn>) -> AppResult<Json<Value>> {
+    Ok(Json(facts(&st, &ctx, &req).await?.json))
+}
+
+const DRAFT_SYSTEM: &str = "You write short, formal letters from a UAE company to its bank's compliance team explaining \
+what a payment was for. Use ONLY the facts in the JSON you are given: never add amounts, dates, names, goods, services \
+or documents that are not in it. Where a needed fact is missing, write it as [brackets] for the user to fill in. \
+Write the same letter in English (letter_en) and in Modern Standard Arabic (letter_ar), signed by the company.";
+
+/// An AI draft of the letter (when AI is on). It is returned for the user to edit; nothing is sent.
+async fn draft(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<JustifyIn>) -> AppResult<Json<Value>> {
+    let f = facts(&st, &ctx, &req).await?;
+    let settings = ai::load(&st, &ctx).await?;
+    let mut given = f.json.clone();
+    if let Some(o) = given.as_object_mut() {
+        o.remove("letter_en");
+        o.remove("letter_ar");
+        o.remove("candidates");
+    }
+    let schema = json!({ "type": "object", "additionalProperties": false, "required": ["letter_en", "letter_ar"],
+                         "properties": { "letter_en": { "type": "string" }, "letter_ar": { "type": "string" } } });
+    let raw = ai::json_call(
+        &st,
+        &ctx,
+        &settings,
+        "justification_letter",
+        DRAFT_SYSTEM,
+        vec![Part::Text(given.to_string())],
+        schema,
+    )
+    .await?;
+    let take = |k: &str| raw[k].as_str().map(|x| x.chars().take(6000).collect::<String>()).unwrap_or_default();
+    Ok(Json(json!({ "letter_en": take("letter_en"), "letter_ar": take("letter_ar") })))
+}
+
+/// The originals: invoice PDFs (rendered) and contract files, with their file names.
+async fn originals(st: &AppState, ctx: &CompanyCtx, f: &Facts) -> AppResult<Vec<(String, String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for s in &f.invoices {
+        let name = format!("{}.pdf", s.number.clone().unwrap_or_else(|| "invoice".into()));
+        out.push((name, "application/pdf".into(), sales::invoice_pdf_bytes(st, ctx, s).await?));
+    }
+    for (i, c) in f.contracts.iter().enumerate() {
+        let ext = match c.mime.as_str() {
+            "application/pdf" => "pdf",
+            "image/png" => "png",
+            "image/webp" => "webp",
+            _ => "jpg",
+        };
+        let base =
+            if c.data.filename.is_empty() { format!("contract-{}.{ext}", i + 1) } else { c.data.filename.clone() };
+        out.push((base, c.mime.clone(), load_file(st, ctx, c.id).await?));
+    }
+    Ok(out)
+}
+
+fn letters(f: &Facts, req: &JustifyIn) -> (String, String) {
+    let pick = |edited: &Option<String>, k: &str| {
+        edited
+            .clone()
+            .filter(|x| !x.trim().is_empty())
+            .unwrap_or_else(|| f.json[k].as_str().unwrap_or_default().to_string())
+    };
+    let (en, ar) = (pick(&req.letter_en, "letter_en"), pick(&req.letter_ar, "letter_ar"));
+    (en.chars().take(20_000).collect(), ar.chars().take(20_000).collect())
+}
+
+fn download(mime: &str, name: &str, bytes: Vec<u8>) -> Response {
+    let disposition = format!("attachment; filename=\"{name}\"");
+    (
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn bundle_name(f: &Facts) -> String {
+    let date = f.json["payment"]["date"].as_str().unwrap_or("payment").to_string();
+    format!("payment-{date}")
+}
+
+async fn bundle_pdf(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<JustifyIn>) -> AppResult<Response> {
+    let f = facts(&st, &ctx, &req).await?;
+    let (letter_en, letter_ar) = letters(&f, &req);
+    let files = originals(&st, &ctx, &f).await?;
+    let cover = Cover {
+        title: "Payment confirmation / تأكيد الدفعة".into(),
+        letter_en,
+        letter_ar,
+        enclosures: files.iter().map(|(n, ..)| n.clone()).collect(),
+    };
+    let attachments: Vec<Attachment> = files
+        .into_iter()
+        .map(|(name, mime, bytes)| {
+            if mime == "application/pdf" {
+                Attachment::Pdf { name, bytes }
+            } else {
+                Attachment::Image { name, mime, bytes }
+            }
+        })
+        .collect();
+    let pdf = tokio::task::spawn_blocking(move || crate::pdf::bundle(&cover, &attachments))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+        .map_err(AppError::internal)?;
+    ctx.audit(
+        &st.db,
+        "justification.prepared",
+        json!({ "format": "pdf", "invoices": f.invoices.len(), "contracts": f.contracts.len() }),
+    )
+    .await;
+    Ok(download("application/pdf", &format!("{}.pdf", bundle_name(&f)), pdf))
+}
+
+async fn bundle_zip(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<JustifyIn>) -> AppResult<Response> {
+    let f = facts(&st, &ctx, &req).await?;
+    let (letter_en, letter_ar) = letters(&f, &req);
+    let mut files: Vec<(String, Vec<u8>)> =
+        vec![("letter.txt".into(), format!("{letter_en}\n\n\n{letter_ar}\n").into_bytes())];
+    for (name, _, bytes) in originals(&st, &ctx, &f).await? {
+        // Two files with one name would overwrite each other when unpacked.
+        let name = if files.iter().any(|(n, _)| *n == name) { format!("{}-{name}", files.len()) } else { name };
+        files.push((name, bytes));
+    }
+    ctx.audit(
+        &st.db,
+        "justification.prepared",
+        json!({ "format": "zip", "invoices": f.invoices.len(), "contracts": f.contracts.len() }),
+    )
+    .await;
+    Ok(download("application/zip", &format!("{}.zip", bundle_name(&f)), zip(&files)))
+}
+
+/// A ZIP archive of stored (uncompressed) files: PDFs and photos are already compressed.
+fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for (name, data) in files {
+        let (offset, crc, size, name_len) = (out.len() as u32, crc32(data), data.len() as u32, name.len() as u16);
+        // Local header: version 2.0, UTF-8 names (flag 0x0800), stored, no time.
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        for x in [20u16, 0x0800, 0, 0, 0x21] {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [crc, size, size] {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        for x in [20u16, 20, 0x0800, 0, 0, 0x21] {
+            central.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [crc, size, size] {
+            central.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [name_len, 0, 0, 0, 0] {
+            central.extend_from_slice(&x.to_le_bytes());
+        }
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let (cd_offset, cd_size, count) = (out.len() as u32, central.len() as u32, files.len() as u16);
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    for x in [0u16, 0, count, count] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Agent and MCP tools
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_contracts",
+        description: "Contracts with customers and suppliers: title, party, value, dates, notice period, state and linked invoices.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "customer_id": { "type": "string" } }), &[]),
+    },
+    Tool {
+        name: "prepare_payment_justification",
+        description: "Prepare the answer to a bank asking what a payment was for: the matched invoice(s), linked contracts, the customer's details and a draft cover letter. Give a bank line id, or an invoice (id or number) and optionally its payment id. Returns what is missing and a link where the user reviews the letter and downloads the PDF; nothing is sent.",
+        access: Access::Read,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "bank_line_id": { "type": "string" }, "invoice": { "type": "string", "description": "invoice id or number" },
+                        "payment_id": { "type": "string" } }),
+                &[],
+            )
+        },
+    },
+];
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let s = |k: &str| input[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    let result: AppResult<ToolOutput> = async {
+        match name {
+            "list_contracts" => {
+                let customer = s("customer_id").and_then(|c| c.parse().ok());
+                let mut list = list_json(st, ctx, customer).await?;
+                for c in &mut list {
+                    if let Some(o) = c.as_object_mut() {
+                        o.remove("suggestion");
+                    }
+                }
+                list.truncate(100);
+                Ok((json!({ "contracts": list }), None))
+            }
+            "prepare_payment_justification" => {
+                let mut req =
+                    JustifyIn { bank_tx_id: s("bank_line_id").and_then(|x| x.parse().ok()), ..Default::default() };
+                if req.bank_tx_id.is_none() {
+                    let key = s("invoice").ok_or_else(|| AppError::field("invoice", "required"))?;
+                    let id = match key.parse::<Uuid>() {
+                        Ok(id) => id,
+                        Err(_) => invoices::load_all(st, ctx)
+                            .await?
+                            .into_iter()
+                            .find(|i| i.number.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&key)))
+                            .map(|i| i.id)
+                            .ok_or_else(|| AppError::field("invoice", "not_found"))?,
+                    };
+                    req.invoice_id = Some(id);
+                    req.payment_id = s("payment_id").and_then(|x| x.parse().ok());
+                }
+                let f = facts(st, ctx, &req).await?;
+                let query = match (req.bank_tx_id, req.invoice_id, req.payment_id) {
+                    (Some(tx), ..) => format!("tx={tx}"),
+                    (None, Some(i), Some(p)) => format!("invoice={i}&payment={p}"),
+                    (None, Some(i), None) => format!("invoice={i}"),
+                    _ => String::new(),
+                };
+                let link = format!("/c/{}/justify?{query}", ctx.id);
+                let mut out = f.json.clone();
+                if let Some(o) = out.as_object_mut() {
+                    o.remove("letter_ar");
+                }
+                out["review_link"] = json!(link);
+                let card = Some(ChatAction {
+                    tool: name.into(),
+                    ok: true,
+                    summary: "Bank response ready to review".into(),
+                    link: Some(link),
+                });
+                Ok((out, card))
+            }
+            _ => unreachable!("checked above"),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_is_well_formed() {
+        let z = zip(&[("a.txt".into(), b"hello".to_vec()), ("b.pdf".into(), vec![1, 2, 3])]);
+        assert_eq!(&z[..4], &0x0403_4b50u32.to_le_bytes());
+        // CRC-32 of "hello" sits at offset 14 of the first local header.
+        assert_eq!(&z[14..18], &0x3610_a686u32.to_le_bytes());
+        let end = z.len() - 22;
+        assert_eq!(&z[end..end + 4], &0x0605_4b50u32.to_le_bytes());
+        assert_eq!(u16::from_le_bytes([z[end + 10], z[end + 11]]), 2, "two entries");
+    }
+
+    #[test]
+    fn notice_date_is_counted_back_from_the_end() {
+        let d = ContractData { end_date: Some("2027-03-31".into()), notice_days: Some(30), ..Default::default() };
+        let (end, notice) = dates(&d);
+        assert_eq!(end.map(|x| x.to_string()).as_deref(), Some("2027-03-31"));
+        assert_eq!(notice.map(|x| x.to_string()).as_deref(), Some("2027-03-01"));
+    }
+}

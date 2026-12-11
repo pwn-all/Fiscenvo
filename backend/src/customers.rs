@@ -175,6 +175,7 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
             .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "customer.created", json!({ "customer_id": id })).await;
+    crate::webhooks::emit(st, ctx.id, "customer.created", json!({ "object": "customer", "id": id })).await;
     Ok(Customer { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) })
 }
 

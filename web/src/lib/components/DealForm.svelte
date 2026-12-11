@@ -1,0 +1,208 @@
+<script lang="ts">
+	// Create or edit a deal; a won deal can become a quote or a draft invoice. The server repeats every check.
+	import { goto } from '$app/navigation';
+	import { del, post, put } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { app, canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateTime } from '#lib/format.ts';
+	import { CURRENCIES } from '#lib/types.ts';
+	import type { CrmSettings, Deal, Member } from '#lib/crm.ts';
+	import Field from './Field.svelte';
+	import Icon from './Icon.svelte';
+
+	let {
+		cid,
+		deal = null,
+		settings,
+		members,
+		customers,
+		customerId = '',
+		onsaved,
+		ondeleted
+	}: {
+		cid: string;
+		deal?: Deal | null;
+		settings: CrmSettings;
+		members: Member[];
+		customers: { id: string; name: string }[];
+		customerId?: string;
+		onsaved: (d: Deal) => void;
+		ondeleted?: () => void;
+	} = $props();
+
+	const initial = () => {
+		const s = deal ? $state.snapshot(deal) : null;
+		return {
+			title: s?.title ?? '',
+			customer_id: s?.customer_id ?? customerId,
+			value: s?.value ?? '',
+			currency: s?.currency ?? 'AED',
+			stage: s?.stage ?? settings.stages.find((x) => x.kind === 'open')?.id ?? '',
+			probability: s?.probability_override?.toString() ?? '',
+			expected_close: s?.expected_close ?? '',
+			owner_id: s?.owner_id ?? app.me?.user.id ?? '',
+			notes: s?.notes ?? ''
+		};
+	};
+	let d = $state(initial());
+	let rate = $state('');
+	let busy = $state(false);
+	let error = $state('');
+	let errors = $state<Record<string, string>>({});
+	const readonly = !canWrite();
+	const stage = $derived(settings.stages.find((x) => x.id === d.stage));
+
+	async function submit(e: SubmitEvent) {
+		e.preventDefault();
+		const body = {
+			...d,
+			customer_id: d.customer_id || null,
+			value: d.value.trim() || '0',
+			probability: d.probability.trim() === '' ? null : Number(d.probability),
+			expected_close: d.expected_close || null,
+			owner_id: d.owner_id || null,
+			notes: d.notes.trim() || null
+		};
+		busy = true;
+		error = '';
+		errors = {};
+		try {
+			onsaved(deal ? await put<Deal>(`/api/companies/${cid}/crm/deals/${deal.id}`, body) : await post<Deal>(`/api/companies/${cid}/crm/deals`, body));
+		} catch (err) {
+			error = errorText(err);
+			errors = fieldErrors(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function createDocument(kind: 'quote' | 'invoice') {
+		if (!deal) return;
+		busy = true;
+		try {
+			const res = await post<{ deal: Deal; document: { kind: string; id: string } }>(`/api/companies/${cid}/crm/deals/${deal.id}/document`, {
+				kind,
+				exchange_rate: d.currency !== 'AED' && rate.trim() ? rate.trim() : null
+			});
+			toast(t(kind === 'quote' ? 'crm.quote_created' : 'crm.invoice_created'));
+			await goto(kind === 'quote' ? `/c/${cid}/quotes/${res.document.id}` : `/c/${cid}/invoices/${res.document.id}/edit`);
+		} catch (err) {
+			error = errorText(err);
+			errors = fieldErrors(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function remove() {
+		if (!deal || !(await ask({ title: t('crm.delete_deal'), body: t('trash.confirm_body'), confirm: t('trash.move'), danger: true }))) return;
+		try {
+			await del(`/api/companies/${cid}/crm/deals/${deal.id}`);
+			toast(t('trash.moved'));
+			ondeleted?.();
+		} catch (err) {
+			toastError(err);
+		}
+	}
+
+	const stageName = (id: string) => settings.stages.find((x) => x.id === id)?.name ?? id;
+</script>
+
+<form class="stack" onsubmit={submit} novalidate>
+	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+	<fieldset class="stack plain" disabled={readonly}>
+		<Field id="deal-title" label={t('crm.f_title')} bind:value={d.title} error={errors.title} maxlength={200} />
+		<div class="grid c2">
+			<Field
+				id="deal-customer"
+				label={t('crm.f_customer')}
+				bind:value={d.customer_id}
+				error={errors.customer_id}
+				options={[{ value: '', label: t('crm.no_customer') }, ...customers.map((c) => ({ value: c.id, label: c.name }))]}
+			/>
+			<Field id="deal-stage" label={t('crm.f_stage')} bind:value={d.stage} error={errors.stage} options={settings.stages.map((x) => ({ value: x.id, label: x.name }))} />
+			<Field id="deal-value" label={t('crm.f_value')} bind:value={d.value} inputmode="decimal" dir="ltr" error={errors.value} />
+			<Field id="deal-currency" label={t('crm.f_currency')} bind:value={d.currency} error={errors.currency} options={CURRENCIES.map((c) => ({ value: c, label: c }))} />
+			<Field
+				id="deal-probability"
+				label={t('crm.f_probability')}
+				bind:value={d.probability}
+				inputmode="numeric"
+				dir="ltr"
+				optional
+				hint={t('crm.f_probability_hint', { n: stage?.probability ?? 0 })}
+				error={errors.probability}
+			/>
+			<Field id="deal-close" label={t('crm.f_expected_close')} type="date" bind:value={d.expected_close} optional error={errors.expected_close} />
+			<Field
+				id="deal-owner"
+				label={t('crm.f_owner')}
+				bind:value={d.owner_id}
+				error={errors.owner_id}
+				options={members.map((m) => ({ value: m.user_id, label: m.name }))}
+			/>
+		</div>
+		<Field id="deal-notes" label={t('crm.f_notes')} type="textarea" rows={2} bind:value={d.notes} optional error={errors.notes} />
+	</fieldset>
+
+	{#if deal}
+		{#if deal.stage_kind === 'won' && canWrite() && deal.customer_id}
+			<section class="won stack tight">
+				<p class="small">{t('crm.won_hint')}</p>
+				{#if d.currency !== 'AED'}
+					<Field id="deal-rate" label={t('crm.exchange_rate')} bind:value={rate} inputmode="decimal" dir="ltr" error={errors.exchange_rate} />
+				{/if}
+				<div class="row">
+					<button type="button" class="btn sm" disabled={busy} onclick={() => createDocument('quote')}><Icon name="clipboard" size={16} />{t('crm.create_quote')}</button>
+					<button type="button" class="btn sm" disabled={busy} onclick={() => createDocument('invoice')}><Icon name="file" size={16} />{t('crm.create_invoice')}</button>
+				</div>
+			</section>
+		{/if}
+		{#if deal.quote_ids.length || deal.invoice_ids.length}
+			<div class="stack tight">
+				<span class="section-title">{t('crm.documents')}</span>
+				<div class="row">
+					{#each deal.quote_ids as id, i (id)}<a class="btn sm ghost" href="/c/{cid}/quotes/{id}">{t('crm.open_quote')} {i + 1}</a>{/each}
+					{#each deal.invoice_ids as id, i (id)}<a class="btn sm ghost" href="/c/{cid}/invoices/{id}">{t('crm.open_invoice')} {i + 1}</a>{/each}
+				</div>
+			</div>
+		{/if}
+		{#if deal.history.length}
+			<details>
+				<summary class="small">{t('crm.history')}</summary>
+				<ol class="history small muted">
+					{#each deal.history.toReversed() as h (h.at + h.stage)}
+						<li>{t('crm.history_line', { stage: stageName(h.stage), when: dateTime(h.at), by: h.by })}</li>
+					{/each}
+				</ol>
+			</details>
+		{/if}
+	{/if}
+
+	{#if !readonly}
+		<div class="row between">
+			{#if deal}<button type="button" class="btn ghost danger" onclick={remove}><Icon name="trash" size={16} />{t('trash.move')}</button>{:else}<span></span>{/if}
+			<button class="btn primary" type="submit" disabled={busy}>{t('common.save')}</button>
+		</div>
+	{/if}
+	{#if deal}<p class="small muted">{tc('crm.kind', deal.stage_kind)} · {deal.probability}%</p>{/if}
+</form>
+
+<style>
+	.plain {
+		border: 0;
+		padding: 0;
+		margin: 0;
+		min-width: 0;
+	}
+	.won {
+		padding: var(--s2);
+		border-radius: var(--radius-sm);
+		background: var(--ok-soft);
+	}
+	.history {
+		margin: var(--s1) 0 0;
+		padding-inline-start: var(--s3);
+	}
+</style>

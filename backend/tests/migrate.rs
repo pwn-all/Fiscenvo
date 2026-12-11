@@ -1,0 +1,486 @@
+//! Moving from another app (docs/MIGRATION.md): Xero, Zoho Books and QuickBooks through fake APIs that
+//! answer like the real ones, and Tally through an XML export. Checks the opening trial balance, open
+//! documents and their due amounts, the archive, VAT and the books staying clean, idempotent re-runs,
+//! roles and token clean-up.
+mod common;
+
+use axum::http::{StatusCode, Uri};
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app, migrate};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+const PW: &str = "correct horse battery staple";
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(b'?'));
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The three providers, answering like their APIs do (only what the move reads).
+async fn fake(uri: Uri) -> axum::Json<Value> {
+    let path = uri.path().to_string();
+    let query = decode(uri.query().unwrap_or_default());
+    let page_one = !query.contains("page=2");
+    let v = match path.as_str() {
+        // OAuth
+        "/xero-token" | "/qbo-token" => json!({ "access_token": "at", "refresh_token": "rt", "expires_in": 1800 }),
+        "/zoho-accounts/oauth/v2/token" => {
+            json!({ "access_token": "at", "refresh_token": "rt", "api_domain": "https://www.zohoapis.com" })
+        }
+        "/xero-connections" => json!([{ "tenantId": "tenant-1", "tenantName": "Falcon" }]),
+        // Xero
+        "/xero-api/Organisation" => json!({ "Organisations": [{ "Name": "Falcon (Xero)" }] }),
+        "/xero-api/Accounts" => json!({ "Accounts": [
+            { "AccountID": "a-bank", "Code": "090", "Name": "Business Bank Account", "Class": "ASSET", "Type": "BANK" },
+            { "AccountID": "a-ar", "Code": "610", "Name": "Accounts Receivable", "Class": "ASSET", "Type": "CURRENT", "SystemAccount": "DEBTORS" },
+            { "AccountID": "a-ap", "Code": "800", "Name": "Accounts Payable", "Class": "LIABILITY", "Type": "CURRLIAB", "SystemAccount": "CREDITORS" },
+            { "AccountID": "a-vat", "Code": "820", "Name": "VAT", "Class": "LIABILITY", "Type": "CURRLIAB" },
+            { "AccountID": "a-eq", "Code": "881", "Name": "Owner Funds Introduced", "Class": "EQUITY", "Type": "EQUITY" },
+            { "AccountID": "a-sales", "Code": "200", "Name": "Sales", "Class": "REVENUE", "Type": "REVENUE" },
+            { "AccountID": "a-dep", "Code": "720", "Name": "Security Deposit", "Class": "ASSET", "Type": "NONCURRENT" },
+            { "AccountID": "a-rent", "Code": "469", "Name": "Office Rent", "Class": "EXPENSE", "Type": "OVERHEADS" }
+        ]}),
+        "/xero-api/Reports/TrialBalance" => {
+            let row = |id: &str, dr: &str, cr: &str| {
+                json!({ "RowType": "Row", "Cells": [
+                { "Value": id, "Attributes": [{ "Id": "account", "Value": id }] }, { "Value": "" }, { "Value": "" }, { "Value": dr }, { "Value": cr }] })
+            };
+            json!({ "Reports": [{ "Rows": [{ "RowType": "Section", "Rows": [
+                row("a-bank", "50000.00", ""), row("a-ar", "3150.00", ""), row("a-ap", "", "1050.00"), row("a-vat", "", "1000.00"),
+                row("a-eq", "", "20000.00"), row("a-sales", "", "40000.00"), row("a-dep", "2900.00", ""), row("a-rent", "6000.00", "")
+            ]}]}]})
+        }
+        "/xero-api/Contacts" if page_one => json!({ "Contacts": [
+            { "ContactID": "c-oasis", "Name": "Oasis Retail LLC", "EmailAddress": "ap@oasis.example", "TaxNumber": "100765432100003",
+              "IsCustomer": true, "Addresses": [{ "AddressLine1": "Khalifa St", "City": "Abu Dhabi", "Country": "United Arab Emirates" }] },
+            { "ContactID": "c-gulf", "Name": "Gulf Supplies LLC", "IsSupplier": true }
+        ]}),
+        "/xero-api/Items" => {
+            json!({ "Items": [{ "ItemID": "i-1", "Code": "CONS", "Name": "Consulting hour", "SalesDetails": { "UnitPrice": 500 } }] })
+        }
+        "/xero-api/Invoices" if page_one => {
+            let line = json!([{ "Description": "Consulting", "Quantity": 4, "UnitAmount": 500, "LineAmount": 2000, "TaxAmount": 100, "TaxType": "OUTPUT" }]);
+            let inv = |id: &str, n: &str, date: &str, total: i64, due: i64, status: &str, kind: &str, contact: &str| {
+                json!({
+                "InvoiceID": id, "InvoiceNumber": n, "Type": kind, "Contact": { "ContactID": contact, "Name": "x" },
+                "DateString": format!("{date}T00:00:00"), "DueDateString": "2026-07-31T00:00:00", "CurrencyCode": "AED",
+                "Total": total, "TotalTax": total / 21, "AmountDue": due, "Status": status, "LineAmountTypes": "Exclusive",
+                "LineItems": if total == 2100 { line.clone() } else { json!([]) } })
+            };
+            json!({ "Invoices": [
+                inv("x1", "INV-0001", "2026-03-10", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
+                inv("x2", "INV-0002", "2026-05-15", 2100, 1050, "AUTHORISED", "ACCREC", "c-oasis"),
+                inv("x3", "INV-0003", "2026-02-01", 525, 0, "PAID", "ACCREC", "c-oasis"),
+                inv("x4", "INV-0004", "2026-07-05", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
+                inv("b1", "B-77", "2026-06-01", 1050, 1050, "AUTHORISED", "ACCPAY", "c-gulf")
+            ]})
+        }
+        "/xero-api/Contacts" | "/xero-api/Invoices" => json!({ "Contacts": [], "Invoices": [] }),
+        "/xero-api/CreditNotes" => json!({ "CreditNotes": [] }),
+        // Zoho Books
+        "/zoho-api/books/v3/organizations" => {
+            json!({ "organizations": [{ "organization_id": "z1", "name": "Falcon (Zoho)", "is_default_org": true }] })
+        }
+        "/zoho-api/books/v3/chartofaccounts" => json!({ "chartofaccounts": [
+            { "account_id": "z-ar", "account_name": "Accounts Receivable", "account_type": "accounts_receivable" },
+            { "account_id": "z-bank", "account_name": "Main current account", "account_type": "bank" },
+            { "account_id": "z-sales", "account_name": "Sales", "account_type": "income" },
+            { "account_id": "z-eq", "account_name": "Owner's Equity", "account_type": "equity" }
+        ], "page_context": { "has_more_page": false } }),
+        "/zoho-api/books/v3/reports/trialbalance" => json!({ "trialbalance": [{ "account_transactions": [
+            { "account_id": "z-bank", "debit": 9475, "credit": 0 }, { "account_id": "z-ar", "debit": 525, "credit": 0 },
+            { "account_id": "z-eq", "debit": 0, "credit": 9000 }, { "account_id": "z-sales", "debit": 0, "credit": 1000 }
+        ]}]}),
+        "/zoho-api/books/v3/contacts" => {
+            json!({ "contacts": [{ "contact_id": "zc1", "contact_name": "Falcon Client", "contact_type": "customer" }], "page_context": {} })
+        }
+        "/zoho-api/books/v3/items" => json!({ "items": [], "page_context": {} }),
+        "/zoho-api/books/v3/invoices" => {
+            json!({ "invoices": [{ "invoice_id": "zi1", "invoice_number": "INV-000101", "date": "2026-05-01",
+            "customer_id": "zc1", "customer_name": "Falcon Client", "currency_code": "AED", "total": 1050, "balance": 525, "status": "partially_paid" }], "page_context": {} })
+        }
+        "/zoho-api/books/v3/invoices/zi1" => json!({ "invoice": { "line_items": [
+            { "name": "Design", "description": "Logo design", "quantity": 1, "rate": 1000, "tax_percentage": 5, "tax_name": "VAT" }] } }),
+        "/zoho-api/books/v3/creditnotes" => json!({ "creditnotes": [], "page_context": {} }),
+        "/zoho-api/books/v3/bills" => json!({ "bills": [], "page_context": {} }),
+        "/zoho-api/books/v3/vendorcredits" => json!({ "vendor_credits": [], "page_context": {} }),
+        // QuickBooks Online
+        "/qbo-api/v3/company/123/companyinfo/123" => json!({ "CompanyInfo": { "CompanyName": "Falcon (QBO)" } }),
+        "/qbo-api/v3/company/123/reports/TrialBalance" => json!({ "Rows": { "Row": [
+            { "ColData": [{ "value": "Bank", "id": "q-bank" }, { "value": "1000.00" }, { "value": "" }] },
+            { "ColData": [{ "value": "AR", "id": "q-ar" }, { "value": "105.00" }, { "value": "" }] },
+            { "ColData": [{ "value": "Equity", "id": "q-eq" }, { "value": "" }, { "value": "1000.00" }] },
+            { "ColData": [{ "value": "Income", "id": "q-inc" }, { "value": "" }, { "value": "100.00" }] },
+            { "ColData": [{ "value": "VAT", "id": "q-vat" }, { "value": "" }, { "value": "5.00" }] }
+        ]}}),
+        "/qbo-api/v3/company/123/query" => {
+            let entity =
+                query.split("FROM ").nth(1).and_then(|s| s.split_whitespace().next()).unwrap_or_default().to_string();
+            let rows = match entity.as_str() {
+                "Account" => json!([
+                    { "Id": "q-bank", "Name": "Checking", "Classification": "Asset", "AccountType": "Bank" },
+                    { "Id": "q-ar", "Name": "Accounts Receivable (A/R)", "Classification": "Asset", "AccountType": "Accounts Receivable" },
+                    { "Id": "q-eq", "Name": "Opening Balance Equity", "Classification": "Equity", "AccountType": "Equity" },
+                    { "Id": "q-inc", "Name": "Services", "Classification": "Revenue", "AccountType": "Income" },
+                    { "Id": "q-vat", "Name": "VAT Payable", "Classification": "Liability", "AccountType": "Other Current Liability" }
+                ]),
+                "Customer" => {
+                    json!([{ "Id": "7", "DisplayName": "Amy's Bird Sanctuary", "CompanyName": "Amy's Bird Sanctuary LLC" }])
+                }
+                "Invoice" => {
+                    json!([{ "Id": "130", "DocNumber": "1001", "TxnDate": "2026-04-20", "DueDate": "2026-05-20",
+                    "CustomerRef": { "value": "7", "name": "Amy's Bird Sanctuary" }, "CurrencyRef": { "value": "AED" },
+                    "TotalAmt": 105, "Balance": 105, "TxnTaxDetail": { "TotalTax": 5 }, "GlobalTaxCalculation": "TaxExcluded",
+                    "Line": [{ "Amount": 100, "Description": "Gardening", "DetailType": "SalesItemLineDetail",
+                               "SalesItemLineDetail": { "Qty": 1, "UnitPrice": 100, "TaxCodeRef": { "value": "TAX" } } },
+                             { "Amount": 100, "DetailType": "SubTotalLineDetail", "SubTotalLineDetail": {} }] }])
+                }
+                _ => json!([]),
+            };
+            json!({ "QueryResponse": { entity: rows } })
+        }
+        _ => json!({}),
+    };
+    axum::Json(v)
+}
+
+const TALLY: &str = r#"<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA>
+<TALLYMESSAGE><LEDGER NAME="Emirates NBD"><PARENT>Bank Accounts</PARENT><OPENINGBALANCE>-10000.00</OPENINGBALANCE></LEDGER></TALLYMESSAGE>
+<TALLYMESSAGE><LEDGER NAME="Capital"><PARENT>Capital Account</PARENT><OPENINGBALANCE>10000.00</OPENINGBALANCE></LEDGER></TALLYMESSAGE>
+<TALLYMESSAGE><LEDGER NAME="Desert Rose Trading"><PARENT>Sundry Debtors</PARENT><EMAIL>ap@rose.example</EMAIL></LEDGER></TALLYMESSAGE>
+<TALLYMESSAGE><LEDGER NAME="Sales"><PARENT>Sales Accounts</PARENT></LEDGER></TALLYMESSAGE>
+<TALLYMESSAGE><LEDGER NAME="Output VAT 5%"><PARENT>Duties &amp; Taxes</PARENT></LEDGER></TALLYMESSAGE>
+<TALLYMESSAGE><STOCKITEM NAME="Widget"><BASEUNITS>Nos</BASEUNITS><OPENINGRATE>100.00/Nos</OPENINGRATE></STOCKITEM></TALLYMESSAGE>
+<TALLYMESSAGE><VOUCHER VCHTYPE="Sales"><DATE>20260310</DATE><VOUCHERNUMBER>S-1</VOUCHERNUMBER><PARTYLEDGERNAME>Desert Rose Trading</PARTYLEDGERNAME>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Desert Rose Trading</LEDGERNAME><AMOUNT>-1050.00</AMOUNT><BILLALLOCATIONS.LIST><NAME>S-1</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>-1050.00</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>1000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Output VAT 5%</LEDGERNAME><AMOUNT>50.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+</VOUCHER></TALLYMESSAGE>
+<TALLYMESSAGE><VOUCHER VCHTYPE="Sales"><DATE>20260315</DATE><VOUCHERNUMBER>S-2</VOUCHERNUMBER><PARTYLEDGERNAME>Desert Rose Trading</PARTYLEDGERNAME>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Desert Rose Trading</LEDGERNAME><AMOUNT>-2100.00</AMOUNT><BILLALLOCATIONS.LIST><NAME>S-2</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>-2100.00</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>2000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Output VAT 5%</LEDGERNAME><AMOUNT>100.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+</VOUCHER></TALLYMESSAGE>
+<TALLYMESSAGE><VOUCHER VCHTYPE="Receipt"><DATE>20260320</DATE><VOUCHERNUMBER>R-1</VOUCHERNUMBER><PARTYLEDGERNAME>Desert Rose Trading</PARTYLEDGERNAME>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Desert Rose Trading</LEDGERNAME><AMOUNT>2100.00</AMOUNT><BILLALLOCATIONS.LIST><NAME>S-2</NAME><BILLTYPE>Agst Ref</BILLTYPE><AMOUNT>2100.00</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Emirates NBD</LEDGERNAME><AMOUNT>-2100.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+</VOUCHER></TALLYMESSAGE>
+</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"#;
+
+async fn company(ceo: &mut Browser, name: &str) -> String {
+    let profile = json!({
+        "legal_name": name, "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Starts a move, signs in at the fake provider and waits until the data is read.
+async fn connect(ceo: &mut Browser, base: &str, source: &str, extra: Value) -> (String, Value) {
+    let mut body = json!({ "source": source, "cutover": "2026-06-30" });
+    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let started = ceo.ok("POST", &format!("{base}/migrate"), Some(body)).await;
+    let id = started["id"].as_str().unwrap().to_string();
+    let url = started["authorize_url"].as_str().unwrap();
+    let state = decode(url.split("state=").nth(1).unwrap().split('&').next().unwrap());
+    let mut cb = json!({ "state": state, "code": "code-1" });
+    if source == "qbo" {
+        cb["realm_id"] = json!("123");
+    }
+    ceo.ok("POST", &format!("{base}/migrate/{id}/callback"), Some(cb)).await;
+    for _ in 0..100 {
+        let s = ceo.ok("GET", &format!("{base}/migrate/{id}"), None).await;
+        if s["status"] != "fetching" {
+            assert_eq!(s["status"], "ready", "{s}");
+            return (id, s);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the fetch did not finish");
+}
+
+fn tb_row(tb: &Value, code: &str) -> (Decimal, Decimal) {
+    let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code);
+    let num = |v: &Value| v.as_str().map_or(Decimal::ZERO, |s| s.parse().unwrap());
+    row.map_or((Decimal::ZERO, Decimal::ZERO), |r| (num(&r["debit"]), num(&r["credit"])))
+}
+
+fn d(s: &str) -> Decimal {
+    s.parse().unwrap()
+}
+
+#[tokio::test]
+async fn moving_from_other_apps() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(fake)).await.unwrap() });
+    let mut cfg = test_config(url);
+    let app_cfg = || Some(migrate::OAuthApp { client_id: "client".into(), client_secret: "secret".into() });
+    cfg.migrate =
+        migrate::MigrateConfig { zoho: app_cfg(), qbo: app_cfg(), xero: app_cfg(), test_base: Some(fake_url) };
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("move-{run}@falcon.ae"), PW).await;
+
+    // ---- Xero: the full check ---------------------------------------------------------------------
+    let cid = company(&mut ceo, "Falcon Trading LLC").await;
+    let base = format!("/api/companies/{cid}");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    // Owners and admins only.
+    let token = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("acc-{run}@falcon.ae"), "role": "accountant" })),
+        )
+        .await;
+    let mut acct = Browser::new(&app);
+    acct.register("Omar", &format!("acc-{run}@falcon.ae"), PW).await;
+    acct.ok("POST", "/api/invitations/accept", Some(json!({ "token": token["token"] }))).await;
+    let (status, _) =
+        acct.call("POST", &format!("{base}/migrate"), Some(json!({ "source": "xero", "cutover": "2026-06-30" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // A forged state is refused.
+    let started =
+        ceo.ok("POST", &format!("{base}/migrate"), Some(json!({ "source": "xero", "cutover": "2026-06-30" }))).await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/migrate/{}/callback", started["id"].as_str().unwrap()),
+            Some(json!({ "state": "forged", "code": "x" })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invalid_state")));
+    // Consent refused at the provider: the move fails, is audited, and the state cannot be replayed.
+    let started =
+        ceo.ok("POST", &format!("{base}/migrate"), Some(json!({ "source": "xero", "cutover": "2026-06-30" }))).await;
+    let (mid, url) = (started["id"].as_str().unwrap(), started["authorize_url"].as_str().unwrap());
+    let state = decode(url.split("state=").nth(1).unwrap().split('&').next().unwrap());
+    let cb = json!({ "state": state, "error": "access_denied" });
+    let (status, err) = ceo.call("POST", &format!("{base}/migrate/{mid}/callback"), Some(cb.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("access_denied")));
+    let s = ceo.ok("GET", &format!("{base}/migrate/{mid}"), None).await;
+    assert_eq!((s["status"].as_str(), s["connected"].as_bool()), (Some("failed"), Some(false)));
+    let (status, _) = ceo.call("POST", &format!("{base}/migrate/{mid}/callback"), Some(cb)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action = 'migration.failed' AND details->>'source' = 'xero'",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(failed, 1);
+
+    let (id, ready) = connect(&mut ceo, &base, "xero", json!({})).await;
+    let report = &ready["report"];
+    let counts = &report["counts"];
+    assert_eq!(report["organisation"], "Falcon (Xero)");
+    assert_eq!(
+        (
+            counts["invoices"]["count"].as_u64(),
+            counts["bills"]["count"].as_u64(),
+            counts["archived"].as_u64(),
+            counts["after_cutover"].as_u64()
+        ),
+        (Some(2), Some(1), Some(1), Some(1)),
+        "{report}"
+    );
+    assert_eq!(
+        (counts["customers_new"].as_u64(), counts["items_new"].as_u64(), counts["accounts_new"].as_u64()),
+        (Some(1), Some(1), Some(1))
+    );
+    let suggested =
+        |id: &str| report["accounts"].as_array().unwrap().iter().find(|a| a["id"] == id).unwrap()["suggested"].clone();
+    assert_eq!(
+        (suggested("a-ar"), suggested("a-vat"), suggested("a-rent"), suggested("a-dep")),
+        (json!("1100"), json!("2100"), json!("6100"), json!("new"))
+    );
+    assert!(report["problems"].as_array().unwrap().is_empty(), "receivables and payables reconcile: {report}");
+    // A dry run writes nothing.
+    let dry = ceo
+        .ok(
+            "POST",
+            &format!("{base}/migrate/{id}/import"),
+            Some(json!({ "dry_run": true, "accounts": { "a-eq": "3000" } })),
+        )
+        .await;
+    assert_eq!(
+        dry["report"]["accounts"].as_array().unwrap().iter().find(|a| a["id"] == "a-eq").unwrap()["target"],
+        "3000"
+    );
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), 0);
+    let done =
+        ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({ "accounts": { "a-eq": "3000" } }))).await;
+    assert_eq!(done["result"]["invoices"]["count"], 2);
+
+    // The opening trial balance equals the source's.
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
+    assert_eq!(tb_row(&tb, "1010"), (d("50000"), Decimal::ZERO), "{tb}");
+    assert_eq!(tb_row(&tb, "1100"), (d("3150"), Decimal::ZERO));
+    assert_eq!(tb_row(&tb, "2000"), (Decimal::ZERO, d("1050")));
+    assert_eq!(tb_row(&tb, "2100"), (Decimal::ZERO, d("1000")));
+    assert_eq!(tb_row(&tb, "3000"), (Decimal::ZERO, d("20000")));
+    assert_eq!(tb_row(&tb, "4000"), (Decimal::ZERO, d("40000")));
+    assert_eq!(tb_row(&tb, "6100"), (d("6000"), Decimal::ZERO));
+    assert_eq!(tb["total_debit"], tb["total_credit"]);
+    let deposit = tb["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Security Deposit")
+        .expect("a new account keeps the source's name");
+    assert_eq!(deposit["debit"], "2900.00");
+
+    // Open documents keep their numbers and exactly what is still due.
+    let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
+    let inv = |n: &str| list.as_array().unwrap().iter().find(|i| i["number"] == n).cloned().unwrap_or_default();
+    assert_eq!(
+        (inv("INV-0001")["due"].as_str(), inv("INV-0002")["due"].as_str()),
+        (Some("2100.00"), Some("1050.00")),
+        "{list}"
+    );
+    assert_eq!(inv("INV-0003"), Value::Null, "settled documents go to the archive");
+    assert_eq!(inv("INV-0004"), Value::Null, "nothing after the cut-over");
+    let second = inv("INV-0002")["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{second}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("imported")));
+    // A payment after the cut-over posts; nothing else from the imported documents does.
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{second}/payments"),
+        Some(json!({ "date": "2026-07-10", "amount": "1050", "method": "30" })),
+    )
+    .await;
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-07-31"), None).await;
+    assert_eq!((tb_row(&tb, "1100"), tb_row(&tb, "1010")), ((d("2100"), Decimal::ZERO), (d("51050"), Decimal::ZERO)));
+    assert_eq!(tb_row(&tb, "4000"), (Decimal::ZERO, d("40000")), "no second revenue from imported invoices");
+    // The open bill is an unpaid expense outside VAT; the archive holds the settled invoice.
+    let expenses = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    let bill = expenses.as_array().unwrap().iter().find(|e| e["document_number"] == "B-77").expect("open bill");
+    assert_eq!((bill["net_amount"].as_str(), bill["imported_cutover"].as_str()), (Some("1050.00"), Some("2026-06-30")));
+    let vat = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    let box8 = vat["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "8").unwrap().clone();
+    assert_eq!(box8["vat"], "0.00", "imported documents were reported by the previous app: {box8}");
+    let archive = ceo.ok("GET", &format!("{base}/archive?q=inv-0003"), None).await;
+    assert_eq!((archive[0]["number"].as_str(), archive[0]["source"].as_str()), (Some("INV-0003"), Some("xero")));
+
+    // Tokens are gone once done; a second run brings nothing twice.
+    let s = ceo.ok("GET", &format!("{base}/migrate/{id}"), None).await;
+    assert_eq!((s["status"].as_str(), s["connected"].as_bool()), (Some("done"), Some(false)));
+    let (id2, again) = connect(&mut ceo, &base, "xero", json!({})).await;
+    let c = &again["report"]["counts"];
+    assert_eq!(
+        (
+            c["invoices"]["count"].as_u64(),
+            c["customers_new"].as_u64(),
+            c["journal_lines"].as_u64(),
+            c["archived"].as_u64()
+        ),
+        (Some(0), Some(0), Some(0), Some(0)),
+        "{c}"
+    );
+    assert!(c["already_imported"].as_u64().unwrap() >= 5);
+    // The checks still compare the whole source: no false mismatch on a second pass.
+    assert_eq!(again["report"]["problems"], json!([]), "{}", again["report"]);
+    ceo.ok("POST", &format!("{base}/migrate/{id2}/import"), Some(json!({}))).await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await.as_array().unwrap().len(), 2);
+    assert_eq!(
+        ceo.ok("GET", &format!("{base}/ledger/journals"), None).await.as_array().unwrap().len(),
+        1,
+        "one opening journal"
+    );
+
+    // ---- Zoho Books ---------------------------------------------------------------------------------
+    let cid = company(&mut ceo, "Falcon Zoho LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let (id, ready) = connect(&mut ceo, &base, "zoho", json!({ "zoho_dc": "eu" })).await;
+    assert_eq!(ready["report"]["counts"]["invoices"]["count"], 1, "{}", ready["report"]);
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
+    assert_eq!(
+        (list[0]["number"].as_str(), list[0]["total"].as_str(), list[0]["due"].as_str()),
+        (Some("INV-000101"), Some("1050.00"), Some("525.00"))
+    );
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
+    assert_eq!((tb_row(&tb, "1010"), tb_row(&tb, "1100")), ((d("9475"), Decimal::ZERO), (d("525"), Decimal::ZERO)));
+
+    // ---- QuickBooks Online --------------------------------------------------------------------------
+    let cid = company(&mut ceo, "Falcon QBO LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let (id, ready) = connect(&mut ceo, &base, "qbo", json!({ "sandbox": true })).await;
+    assert_eq!(ready["report"]["organisation"], "Falcon (QBO)");
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
+    assert_eq!((list[0]["number"].as_str(), list[0]["due"].as_str()), (Some("1001"), Some("105.00")), "{list}");
+    let customers = ceo.ok("GET", &format!("{base}/customers"), None).await;
+    assert_eq!(customers[0]["name"], "Amy's Bird Sanctuary LLC");
+
+    // ---- Tally (XML upload) -------------------------------------------------------------------------
+    let cid = company(&mut ceo, "Falcon Tally LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let started =
+        ceo.ok("POST", &format!("{base}/migrate"), Some(json!({ "source": "tally", "cutover": "2026-06-30" }))).await;
+    assert!(started["authorize_url"].is_null());
+    let id = started["id"].as_str().unwrap();
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/migrate/{id}/tally"), Some(json!({ "xml": "not xml" }))).await;
+    assert_eq!((status, err["fields"]["xml"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let ready = ceo.ok("POST", &format!("{base}/migrate/{id}/tally"), Some(json!({ "xml": TALLY }))).await;
+    let counts = &ready["report"]["counts"];
+    assert_eq!(
+        (counts["invoices"]["count"].as_u64(), counts["archived"].as_u64(), counts["items_new"].as_u64()),
+        (Some(1), Some(1), Some(1)),
+        "{}",
+        ready["report"]
+    );
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
+    assert_eq!(
+        (tb_row(&tb, "1010"), tb_row(&tb, "1100"), tb_row(&tb, "3000"), tb_row(&tb, "4000"), tb_row(&tb, "2100")),
+        (
+            (d("12100"), Decimal::ZERO),
+            (d("1050"), Decimal::ZERO),
+            (Decimal::ZERO, d("10000")),
+            (Decimal::ZERO, d("3000")),
+            (Decimal::ZERO, d("150"))
+        ),
+        "{tb}"
+    );
+    let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
+    assert_eq!((list[0]["number"].as_str(), list[0]["due"].as_str()), (Some("S-1"), Some("1050.00")));
+}

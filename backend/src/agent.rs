@@ -63,11 +63,11 @@ pub struct PendingAction {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
-struct ChatData {
+pub struct ChatData {
     title: String,
     provider: String,
     model: String,
-    messages: Vec<ChatMessage>,
+    pub messages: Vec<ChatMessage>,
 }
 
 pub fn routes() -> Router<AppState> {
@@ -490,6 +490,7 @@ async fn before_confirm(st: &AppState, ctx: &CompanyCtx, name: &str, input: &mut
             let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await.map_err(failure)?;
             let pid = one_payment(&inv, s(input, "payment_id").as_deref())?.id;
             input["payment_id"] = json!(pid);
+            input["invoice"] = json!(inv.id); // confirm acts on exactly the document checked here
         }
         "send_invoice_email" => {
             let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await.map_err(failure)?;
@@ -502,6 +503,7 @@ async fn before_confirm(st: &AppState, ctx: &CompanyCtx, name: &str, input: &mut
                     json!({ "needs": "to", "note": "The customer has no email address on file: ask the user where to send it." }),
                 );
             }
+            input["invoice"] = json!(inv.id); // confirm acts on exactly the document checked here
         }
         _ => {}
     }
@@ -568,11 +570,28 @@ async fn find_invoice(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<i
     if let Ok(id) = key.parse::<Uuid>() {
         return invoices::load(st, ctx, id).await;
     }
-    invoices::load_all(st, ctx)
-        .await?
-        .into_iter()
-        .find(|s| s.number.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(key.trim())))
-        .ok_or_else(AppError::not_found)
+    let all = invoices::load_all(st, ctx).await?;
+    if let Some(i) = all.iter().position(|s| s.number.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(key.trim()))) {
+        return Ok(all.into_iter().nth(i).expect("found"));
+    }
+    // Speech and typing loosen numbers ("INV 0001", "inv-1"): match prefix and value, only if unique.
+    let wanted = number_key(key).ok_or_else(AppError::not_found)?;
+    let mut hits = all.into_iter().filter(|s| s.number.as_deref().and_then(number_key) == Some(wanted.clone()));
+    match (hits.next(), hits.next()) {
+        (Some(one), None) => Ok(one),
+        _ => Err(AppError::not_found()),
+    }
+}
+
+/// A document number as (series, sequence): "INV-00012", "inv 12" and "INV0012" are the same, while
+/// the series keeps every earlier digit ("INV-02-00001" and "INV-2-00001" stay different).
+fn number_key(n: &str) -> Option<(String, u64)> {
+    let n = n.trim().to_ascii_uppercase();
+    let start = n.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+    let (series, seq) = n.split_at(start);
+    let series: String = series.chars().filter(char::is_ascii_alphanumeric).collect();
+    let letters = series.chars().any(|c| c.is_ascii_alphabetic());
+    (letters && !seq.is_empty() && seq.len() <= 18).then(|| (series, seq.parse().unwrap_or(0)))
 }
 
 /// Runs `name` if it is one of the core tools.
@@ -878,7 +897,15 @@ async fn execute(
     if let Err(ask) = before_confirm(st, ctx, name, &mut input).await {
         return (ask, None, None);
     }
-    if tool.access == Access::Critical && autonomy != "auto" {
+    let access = registry::effective_access(tool, &input);
+    if access == Access::Critical && autonomy == "prepare" {
+        return (
+            json!({ "error": "This needs a person in the app: it issues or sends invoices on its own. Create it without auto-issue/auto-send, or ask the user to switch those on in the app." }),
+            None,
+            None,
+        );
+    }
+    if access == Access::Critical && autonomy != "auto" {
         let pending = PendingAction {
             id: Uuid::now_v7(),
             tool: name.into(),
@@ -1113,6 +1140,14 @@ async fn run(
             let body = json!({ "instructions": system, "input": input, "tools": tool_defs,
                                "include": ["reasoning.encrypted_content"] });
             let v = ai::openai_responses(st, settings, body).await?;
+            if v["status"] == "incomplete" {
+                // Cut off (e.g. the output limit): partial tool calls must not run, and silence is no answer.
+                let why = v["incomplete_details"]["reason"].as_str().unwrap_or("incomplete").replace('_', " ");
+                let text = format!(
+                    "The AI provider stopped before finishing ({why}). Please try again or narrow the request down."
+                );
+                return Ok(Outcome { text, actions, pending, tools_used: used });
+            }
             let output = v["output"].as_array().cloned().unwrap_or_default();
             let calls: Vec<Value> = output.iter().filter(|o| o["type"] == "function_call").cloned().collect();
             if calls.is_empty() {
@@ -1124,6 +1159,8 @@ async fn run(
                     .filter_map(|c| c["text"].as_str().or(c["refusal"].as_str()).map(str::to_string))
                     .collect::<Vec<_>>()
                     .join("\n");
+                let text =
+                    if text.trim().is_empty() { "I have no answer to that. Please rephrase.".into() } else { text };
                 return Ok(Outcome { text, actions, pending, tools_used: used });
             }
             // Reasoning and calls go back unchanged (stateless: nothing is stored at OpenAI).
@@ -1287,7 +1324,12 @@ async fn converse(st: &AppState, ctx: &CompanyCtx, data: &mut ChatData, message:
         return Err(AppError::conflict("ai_not_configured", "Enable an AI provider in Settings → AI assistant"));
     }
     st.guard.hit(&format!("agent:{}", ctx.auth.user_id), 60, 3600).await?;
-    let autonomy = autonomy(st, ctx).await?;
+    let mut autonomy = autonomy(st, ctx).await?;
+    // Outside the app (a token session: only messengers reach the chat that way) a person always
+    // confirms critical actions, whatever the company setting.
+    if ctx.auth.token.is_some() && autonomy == "auto" {
+        autonomy = "ask".into();
+    }
     let outcome = run(st, ctx, &settings, &data.messages, &message, &autonomy).await?;
     let now = rfc3339(OffsetDateTime::now_utc());
     if data.title.is_empty() {
@@ -1312,22 +1354,65 @@ async fn converse(st: &AppState, ctx: &CompanyCtx, data: &mut ChatData, message:
     Ok(())
 }
 
-async fn start(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<MessageIn>) -> AppResult<Response> {
-    let mut data = ChatData::default();
-    converse(&st, &ctx, &mut data, req.message).await?;
-    let id = Uuid::now_v7();
+/// One user message: in chat `id`, or in a new chat when `None`. Runs the agent and saves both turns.
+/// The in-app chat and the messengers both come through here.
+pub(crate) async fn say(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+    message: String,
+) -> AppResult<(Uuid, ChatData, OffsetDateTime, OffsetDateTime)> {
+    let Some(id) = id else {
+        let mut data = ChatData::default();
+        converse(st, ctx, &mut data, message).await?;
+        let id = Uuid::now_v7();
+        let mut tx = ctx.begin(&st.db).await?;
+        let r = sqlx::query(
+            "INSERT INTO chats (id, company_id, user_id, data) VALUES ($1, $2, $3, $4) RETURNING created_at, updated_at",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(ctx.auth.user_id)
+        .bind(seal_doc(&ctx.dek, "chats", id, &data))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok((id, data, r.get("created_at"), r.get("updated_at")));
+    };
+    let (mut data, created, _) = load(st, ctx, id).await?;
+    let before = data.messages.len();
+    converse(st, ctx, &mut data, message).await?;
+    // The model call takes seconds: in the meantime a Confirm may have changed this chat. Append this
+    // turn to the row as it is now, so a decision made meanwhile is never undone (and never repeated).
     let mut tx = ctx.begin(&st.db).await?;
-    let r = sqlx::query(
-        "INSERT INTO chats (id, company_id, user_id, data) VALUES ($1, $2, $3, $4) RETURNING created_at, updated_at",
+    let raw: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM chats WHERE id = $1 AND company_id = $2 AND user_id = $3 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(ctx.auth.user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    let mut latest: ChatData = open_doc(&ctx.dek, "chats", id, &raw)?;
+    latest.messages.extend(data.messages.drain(before..));
+    if latest.title.is_empty() {
+        latest.title = data.title;
+    }
+    let updated: OffsetDateTime = sqlx::query_scalar(
+        "UPDATE chats SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(ctx.auth.user_id)
-    .bind(seal_doc(&ctx.dek, "chats", id, &data))
+    .bind(seal_doc(&ctx.dek, "chats", id, &latest))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(chat_out(id, &data, r.get("created_at"), r.get("updated_at")))).into_response())
+    Ok((id, latest, created, updated))
+}
+
+async fn start(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<MessageIn>) -> AppResult<Response> {
+    let (id, data, created, updated) = say(&st, &ctx, None, req.message).await?;
+    Ok((StatusCode::CREATED, Json(chat_out(id, &data, created, updated))).into_response())
 }
 
 async fn reply(
@@ -1336,18 +1421,7 @@ async fn reply(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<MessageIn>,
 ) -> AppResult<Json<Value>> {
-    let (mut data, created, _) = load(&st, &ctx, id).await?;
-    converse(&st, &ctx, &mut data, req.message).await?;
-    let mut tx = ctx.begin(&st.db).await?;
-    let updated: OffsetDateTime = sqlx::query_scalar(
-        "UPDATE chats SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
-    )
-    .bind(id)
-    .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "chats", id, &data))
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let (id, data, created, updated) = say(&st, &ctx, Some(id), req.message).await?;
     Ok(Json(chat_out(id, &data, created, updated)))
 }
 
@@ -1365,6 +1439,19 @@ async fn decide(
     Path((_, id, action)): Path<(Uuid, Uuid, Uuid)>,
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
+    let (data, created, updated) = decide_action(&st, &ctx, id, action, req.confirm).await?;
+    Ok(Json(chat_out(id, &data, created, updated)))
+}
+
+/// Confirms or cancels a prepared action in chat `id` (the in-app buttons and the messenger buttons).
+pub(crate) async fn decide_action(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    action: Uuid,
+    confirm: bool,
+) -> AppResult<(ChatData, OffsetDateTime, OffsetDateTime)> {
+    let req = DecisionIn { confirm };
     let mut tx = ctx.begin(&st.db).await?;
     // The row lock makes a double click run the action once.
     let r =
@@ -1388,8 +1475,8 @@ async fn decide(
     p.state = if req.confirm { "confirmed" } else { "cancelled" }.into();
     let (name, input) = (p.tool.clone(), p.input.clone());
     if req.confirm {
-        let card = match registry::tools_for(&ctx, Access::Critical).into_iter().find(|t| t.name == name) {
-            Some(tool) => run_tool(&st, &ctx, tool, &name, &input).await.1,
+        let card = match registry::tools_for(ctx, Access::Critical).into_iter().find(|t| t.name == name) {
+            Some(tool) => run_tool(st, ctx, tool, &name, &input).await.1,
             None => None,
         };
         let card = card.unwrap_or_else(|| ChatAction {
@@ -1415,7 +1502,7 @@ async fn decide(
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "ai.action_decided", json!({ "tool": name, "confirmed": req.confirm })).await;
-    Ok(Json(chat_out(id, &data, r.get("created_at"), updated)))
+    Ok((data, r.get("created_at"), updated))
 }
 
 async fn remove(
@@ -1445,6 +1532,17 @@ pub async fn purge(db: &sqlx::PgPool) -> AppResult<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn document_numbers_match_loosely() {
+        let k = super::number_key;
+        assert_eq!(k("INV-00012"), k("inv 12"));
+        assert_eq!(k("INV-0001"), k("INV-00001"));
+        assert_ne!(k("INV-00001"), k("CN-00001"));
+        assert_eq!(k("00012"), None, "a prefix is needed");
+        assert_ne!(k("INV-02-00001"), k("INV-2-00001"), "series digits are kept");
+        assert_eq!(k("INV-02-00001"), k("inv 02 1"));
+    }
+
     use super::*;
 
     #[test]

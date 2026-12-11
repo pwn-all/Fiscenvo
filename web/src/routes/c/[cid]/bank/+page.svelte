@@ -16,6 +16,7 @@
 	import Amount from '#lib/components/Amount.svelte';
 	import BankImportWizard from '#lib/components/BankImport.svelte';
 	import BankReconcile from '#lib/components/BankReconcile.svelte';
+	import BankFeeds from '#lib/components/BankFeeds.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const api = $derived(`/api/companies/${cid}/bank`);
@@ -282,6 +283,8 @@
 			</div>
 		{/if}
 	</div>
+
+	{#if overview}<BankFeeds {cid} onsynced={() => (loadOverview(), loadTxs())} />{/if}
 
 	{#if error}
 		<div class="alert danger" role="alert">{error}</div>

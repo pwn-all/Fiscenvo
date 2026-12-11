@@ -22,6 +22,7 @@
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
 	import type { VoiceInfo } from '#lib/voice.ts';
 	import Integrations from '#lib/components/Integrations.svelte';
+	import Webhooks from '#lib/components/Webhooks.svelte';
 	import CtProfileCard from '#lib/components/CtProfileCard.svelte';
 	import AutonomySetting from '#lib/components/AutonomySetting.svelte';
 	import AiSwitch from '#lib/components/AiSwitch.svelte';
@@ -628,6 +629,7 @@
 		{#if isAdmin()}<SmtpSettings {cid} />{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
 	{:else if tab === 'integrations'}
 		<Integrations {cid} />
+		{#if isAdmin()}<Webhooks {cid} />{/if}
 	{:else if tab === 'security'}
 		<div class="stack loose">
 			<section class="card stack">

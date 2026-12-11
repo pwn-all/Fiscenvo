@@ -11,6 +11,7 @@
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import PayrollImport from '#lib/components/PayrollImport.svelte';
 
 	type Tab = 'runs' | 'employees' | 'gratuity' | 'settings';
 	const cid = $derived(page.params.cid!);
@@ -56,6 +57,7 @@
 	let edits = $state<Record<string, { variable: string; deductions: string; leave_days: number }>>({});
 	let lineErrors = $state<Record<string, string>>({});
 	let paidOn = $state(today());
+	let importOpen = $state(false);
 
 	async function createRun(e: SubmitEvent) {
 		e.preventDefault();
@@ -86,12 +88,12 @@
 		}
 	}
 
-	/** Live preview of the server's formula: fixed pay pro rata to the month's calendar days. */
+	/** Live preview of the server's formula: fixed pay pro rata to the month's calendar days (imported runs: as paid). */
 	function preview(l: Run['lines'][number]) {
 		const ed = edits[l.employee_id] ?? { variable: '0', deductions: '0', leave_days: 0 };
 		const [y, m] = l.start.split('-').map(Number);
 		const monthDays = new Date(Date.UTC(y!, m!, 0)).getUTCDate();
-		const fixed = Math.round((Number(l.fixed) * Math.max(0, l.days - Number(ed.leave_days || 0))) / monthDays * 100) / 100;
+		const fixed = l.paid_fixed != null ? Number(l.paid_fixed) : Math.round((Number(l.fixed) * Math.max(0, l.days - Number(ed.leave_days || 0))) / monthDays * 100) / 100;
 		return fixed + Number(ed.variable || 0) - Number(ed.deductions || 0);
 	}
 	const previewTotal = $derived(run ? run.lines.reduce((s, l) => s + preview(l), 0) : 0);
@@ -262,6 +264,7 @@
 				<form class="card row new-run" onsubmit={createRun}>
 					<div class="grow"><Field id="prl-month" label={t('prl.month')} type="month" bind:value={newMonth} /></div>
 					<button class="btn primary" type="submit" disabled={!!busy || !newMonth}><Icon name="plus" size={18} />{t('prl.new_run')}</button>
+					<button class="btn" type="button" onclick={() => (importOpen = true)}><Icon name="upload" size={18} />{t('pim.open')}</button>
 				</form>
 				<section class="card flush" aria-live="polite">
 					{#if !runs}
@@ -275,7 +278,7 @@
 									<button type="button" class="list-item item" onclick={() => openRun(r.id)}>
 										<span class="grow stack tight">
 											<span class="strong">{monthLabel(r.month)} {r.month.slice(0, 4)}</span>
-											<span class="small muted">{t('prl.employees_count', { n: r.employees })}{#if r.paid_on}{' · '}{t('prl.paid_on', { date: date(r.paid_on) })}{/if}</span>
+											<span class="small muted">{t('prl.employees_count', { n: r.employees })}{#if r.source === 'imported'}{' · '}{t('pim.source')}{/if}{#if r.paid_on}{' · '}{t('prl.paid_on', { date: date(r.paid_on) })}{/if}</span>
 										</span>
 										<span class="stack tight end">
 											<span class="strong num">{money(r.net)}</span>
@@ -380,6 +383,17 @@
 		{/if}
 	{/if}
 </div>
+
+<PayrollImport
+	{cid}
+	bind:open={importOpen}
+	onimported={(r) => {
+		showRun(r);
+		runs = null;
+		employees = null; // the import may have added people
+		load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
+	}}
+/>
 
 <Modal bind:open={runOpen} title={run ? `${t('prl.title')} · ${monthLabel(run.month)} ${run.month.slice(0, 4)}` : ''} wide>
 	{#if run}
