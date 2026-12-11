@@ -9,7 +9,7 @@
 **Open-source accounting, tax compliance and CRM for UAE businesses, ready for the e-invoicing mandate.**
 
 PINT AE e-invoices validated against the official rules · per-company encryption with member-held keys ·
-English & Arabic · installable on phone, tablet and desktop
+English & Arabic (interface also in Russian, Chinese, Hindi, Spanish) · installable on phone, tablet and desktop
 
 [![CI](https://github.com/pwn-all/Fiscenvo/actions/workflows/ci.yml/badge.svg)](https://github.com/pwn-all/Fiscenvo/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
@@ -234,7 +234,7 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   age, VAT estimate, deadlines, recent activity), pill navigation, and a phone layout with quick actions and a
   bottom tab bar. Dark by default with a light theme, smooth page transitions and animated figures that turn
   off when the system asks for reduced motion.
-- Full **Arabic RTL** interface and English, switchable at any time.
+- Full **Arabic RTL** interface and English, switchable at any time; the interface is also in **Russian, Chinese, Hindi and Spanish** (tax-return labels and printed documents stay in English and Arabic, as the FTA uses them).
 - No business data is ever cached on the device.
 
 ## Screenshots

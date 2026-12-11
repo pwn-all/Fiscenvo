@@ -8,6 +8,11 @@ import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, licenceNotice } from './notices.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { niceTicks } from './chart.ts';
+import { en } from './i18n/dicts.ts';
+import { ru } from './i18n/locales/ru.ts';
+import { zh } from './i18n/locales/zh.ts';
+import { hi } from './i18n/locales/hi.ts';
+import { es } from './i18n/locales/es.ts';
 import type { Line } from './types.ts';
 
 const line = (p: Partial<Line>): Line => ({
@@ -428,4 +433,20 @@ test('chart ticks are signed and always include zero', () => {
 	assert.deepEqual(niceTicks(-5000, 0), [-6000, -4000, -2000, 0]); // a month of credit notes only
 	assert.deepEqual(niceTicks(-1000, 3000), [-1000, 0, 1000, 2000, 3000]);
 	assert.deepEqual(niceTicks(0, 0), [0]);
+});
+
+// Official VAT 201 and Corporate Tax labels, tax categories and printed-document labels stay in English.
+const KEEP_ENGLISH = ['box.', 'ct.', 'tax.', 'p.'];
+const holes = (s: string) => (s.match(/\{[a-z_]+\}/g) ?? []).sort().join();
+
+test('panel translations: real keys, the same placeholders, official labels left in English', () => {
+	const source: Record<string, string> = en;
+	for (const [name, dict] of Object.entries({ ru, zh, hi, es })) {
+		for (const [k, v] of Object.entries(dict)) {
+			assert.ok(k in source, `${name}: unknown key ${k}`);
+			assert.ok(!KEEP_ENGLISH.some((p) => k.startsWith(p)), `${name}: ${k} must stay in English`);
+			assert.equal(holes(v), holes(source[k]), `${name}: placeholders of ${k}`);
+			assert.ok(v.trim(), `${name}: ${k} is empty`);
+		}
+	}
 });

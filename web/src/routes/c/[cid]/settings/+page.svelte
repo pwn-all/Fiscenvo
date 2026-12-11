@@ -5,7 +5,7 @@
 	import { logout } from '#lib/auth.ts';
 	import { emptyProfile, normalizeProfile, profileErrors, validateStep } from '#lib/profile.ts';
 	import { allowed, app, errorText, fieldErrors, isAdmin, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
-	import { applyLocale, i18n, intlLocale, t, tc, type Locale } from '#lib/i18n/index.svelte.ts';
+	import { applyLocale, i18n, intlLocale, LOCALES, t, tc, type Locale } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
 	import { type Company, type CompanyProfile, type EinvoicingSettings, type FilingProvider, type PaymentSettings, type Session, type TaxSettings } from '#lib/types.ts';
@@ -584,7 +584,7 @@
 		<section class="card stack">
 			<fieldset class="stack tight">
 				<legend class="label">{t('nav.language')}</legend>
-				{#each ['en', 'ar'] as const as l (l)}
+				{#each LOCALES as l (l)}
 					<label class="check" lang={l}>
 						<input type="radio" name="lang" checked={i18n.locale === l} onchange={() => applyLocale(l as Locale)} />
 						<span>{t(`lang.${l}`)}</span>

@@ -1,0 +1,101 @@
+// Every string of the app: English, Arabic (complete), and each feature's module merged in. Plain TypeScript
+// (no runes) so self-checks can import it.
+import { en as coreEn } from './en.ts';
+import { ar as coreAr } from './ar.ts';
+// Each feature keeps its strings in its own file.
+import * as ledger from './modules/ledger.ts';
+import * as items from './modules/items.ts';
+import * as sales from './modules/sales.ts';
+import * as bank from './modules/bank.ts';
+import * as payroll from './modules/payroll.ts';
+import * as inbound from './modules/inbound.ts';
+import * as passkeys from './modules/passkeys.ts';
+import * as integrations from './modules/integrations.ts';
+import * as voice from './modules/voice.ts';
+import * as reporting from './modules/reporting.ts';
+import * as projects from './modules/projects.ts';
+import * as purchasing from './modules/purchasing.ts';
+import * as residency from './modules/residency.ts';
+import * as smtp from './modules/smtp.ts';
+import * as migrate from './modules/migrate.ts';
+import * as security from './modules/security.ts';
+import * as mfa from './modules/mfa.ts';
+import * as aiscope from './modules/aiscope.ts';
+import * as messengers from './modules/messengers.ts';
+import * as bankfeeds from './modules/bankfeeds.ts';
+import * as webhooks from './modules/webhooks.ts';
+import * as practice from './modules/practice.ts';
+import * as payrollimport from './modules/payrollimport.ts';
+import * as faf from './modules/faf.ts';
+import * as crm from './modules/crm.ts';
+import * as calls from './modules/calls.ts';
+import * as outreach from './modules/outreach.ts';
+import * as setup from './modules/setup.ts';
+
+export const en = {
+	...coreEn,
+	...ledger.en,
+	...items.en,
+	...sales.en,
+	...bank.en,
+	...payroll.en,
+	...inbound.en,
+	...passkeys.en,
+	...integrations.en,
+	...voice.en,
+	...reporting.en,
+	...projects.en,
+	...purchasing.en,
+	...residency.en,
+	...smtp.en,
+	...bankfeeds.en,
+	...migrate.en,
+	...security.en,
+	...mfa.en,
+	...aiscope.en,
+	...messengers.en,
+	...webhooks.en,
+	...practice.en,
+	...payrollimport.en,
+	...faf.en,
+	...crm.en,
+	...calls.en,
+	...outreach.en,
+	...setup.en,
+};
+
+export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
+export const LOCALES: Locale[] = ['en', 'ar', 'ru', 'zh', 'hi', 'es'];
+export type Key = keyof typeof en;
+
+export const ar: Record<Key, string> = {
+	...coreAr,
+	...ledger.ar,
+	...items.ar,
+	...sales.ar,
+	...bank.ar,
+	...payroll.ar,
+	...inbound.ar,
+	...passkeys.ar,
+	...integrations.ar,
+	...voice.ar,
+	...reporting.ar,
+	...projects.ar,
+	...purchasing.ar,
+	...residency.ar,
+	...smtp.ar,
+	...bankfeeds.ar,
+	...migrate.ar,
+	...security.ar,
+	...mfa.ar,
+	...aiscope.ar,
+	...messengers.ar,
+	...webhooks.ar,
+	...practice.ar,
+	...payrollimport.ar,
+	...faf.ar,
+	...crm.ar,
+	...calls.ar,
+	...outreach.ar,
+	...setup.ar,
+};
