@@ -7,6 +7,7 @@ import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, normDate, no
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, licenceNotice } from './notices.ts';
 import { formatDuration, parseDuration } from './projects.ts';
+import { niceTicks } from './chart.ts';
 import type { Line } from './types.ts';
 
 const line = (p: Partial<Line>): Line => ({
@@ -420,4 +421,11 @@ test('calls: µ-law matches G.711 and the microphone is brought down to 8 kHz', 
 	const zeros = new Array(22050).fill(0);
 	const n = d.push(zeros).length + d.push(zeros).length;
 	assert.ok(Math.abs(n - 8000) <= 1, String(n)); // one sample of floating-point slack
+});
+
+test('chart ticks are signed and always include zero', () => {
+	assert.deepEqual(niceTicks(0, 10_000), [0, 2500, 5000, 7500, 10_000]);
+	assert.deepEqual(niceTicks(-5000, 0), [-6000, -4000, -2000, 0]); // a month of credit notes only
+	assert.deepEqual(niceTicks(-1000, 3000), [-1000, 0, 1000, 2000, 3000]);
+	assert.deepEqual(niceTicks(0, 0), [0]);
 });

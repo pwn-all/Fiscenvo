@@ -11,6 +11,7 @@
 	import {
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
+		VAT_ADJUSTABLE_BOXES,
 		type AiSettings,
 		type CtInputs,
 		type Filing,
@@ -48,7 +49,7 @@
 	function apply(next: Filing) {
 		f = next;
 		const a: Record<string, string> = { ...next.adjustments };
-		for (const b of next.vat?.boxes ?? []) if (b.adjustment !== null) a[b.box] ??= b.adjustment;
+		for (const b of next.vat?.boxes ?? []) if (VAT_ADJUSTABLE_BOXES.includes(b.box) && b.adjustment !== null) a[b.box] ??= b.adjustment;
 		adj = a;
 		notes = next.notes ?? '';
 		sbr = next.ct?.sbr_elected ?? false;
@@ -116,7 +117,8 @@
 	async function save() {
 		adjErrors = validateAdj();
 		if (Object.keys(adjErrors).length) return toast(t('common.fix_errors'), 'err');
-		const adjustments = Object.fromEntries(Object.entries(adj).map(([k, v]) => [k, v?.trim() || '0']));
+		const sent = Object.entries(adj).filter(([k]) => kind === 'ct' || VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId));
+		const adjustments = Object.fromEntries(sent.map(([k, v]) => [k, v?.trim() || '0']));
 		const body: Record<string, unknown> = { adjustments, notes: notes.trim() || undefined };
 		if (kind === 'ct') {
 			body.sbr_elected = sbr;
@@ -265,7 +267,7 @@
 											<td class="num">
 												{#if !b || b.adjustment === null}
 													—
-												{:else if editable}
+												{:else if editable && VAT_ADJUSTABLE_BOXES.includes(id)}
 													<input
 														class="adj"
 														aria-label="{t('fw.col_adjustment')} {id}"

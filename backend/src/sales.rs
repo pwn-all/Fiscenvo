@@ -1369,6 +1369,10 @@ fn upcoming(d: &RecurringData, next: Option<Date>, runs_done: u32, count: usize)
 }
 
 async fn checked_recurring(st: &AppState, ctx: &CompanyCtx, mut d: RecurringData) -> AppResult<RecurringData> {
+    // A schedule that issues or emails on its own is critical, as in MCP (`registry::effective_access`).
+    if d.auto_issue || d.auto_send {
+        crate::integrations::require_full_scope(&ctx.auth)?;
+    }
     let mut e = Errors::default();
     e.text("name", &d.name, 0, 120);
     if !FREQUENCIES.contains(&d.frequency.as_str()) {
@@ -1685,7 +1689,7 @@ async fn save_recurring_state(
 }
 
 /// Creates the next due invoice of one schedule. The run is claimed (row lock + unique run date)
-/// before the invoice exists, so concurrent callers never bill a customer twice.
+/// in the transaction that creates the draft, so concurrent callers never bill a customer twice.
 async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms: u32) -> AppResult<RunOutcome> {
     let mut tx = ctx.begin(&st.db).await?;
     let Some(row) = sqlx::query(
@@ -1720,23 +1724,21 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
         .bind(next_after(&data, Some(date), runs as u32))
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     if !claimed {
+        tx.commit().await?;
         return Ok(RunOutcome::Skipped);
     }
 
+    // The draft commits with the claim and the next date: an error, crash or dropped request before
+    // the commit leaves this date due, never claimed without its invoice.
     let mut input = data.template.clone();
     input.issue_date = date.to_string();
     input.due_date = Some((date + Duration::days(data.due_days.unwrap_or(terms).into())).to_string());
-    let inv = match invoices::insert_draft(st, ctx, input).await {
-        Ok((inv, _)) => inv,
+    let inv = match invoices::insert_draft_in(st, ctx, &mut tx, input).await {
+        Ok(id) => id,
         Err(e) => {
-            // Release the date and pause with the reason, so a fix + resume retries it.
-            sqlx::query("DELETE FROM recurring_runs WHERE recurring_id = $1 AND run_date = $2")
-                .bind(rid)
-                .bind(date)
-                .execute(&st.db)
-                .await?;
+            let _ = tx.rollback().await; // releases the date and the row lock
+            // Pause with the reason, so a fix + resume retries it.
             data.last_error = Some(format!("{date}: {}", describe(&e)));
             save_recurring_state(st, ctx, rid, Some(date), true, &data).await?;
             ctx.audit(&st.db, "recurring.failed", json!({ "recurring_id": rid, "run_date": date.to_string() })).await;
@@ -1746,17 +1748,19 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     sqlx::query("UPDATE recurring_runs SET invoice_id = $3 WHERE recurring_id = $1 AND run_date = $2")
         .bind(rid)
         .bind(date)
-        .bind(inv.id)
-        .execute(&st.db)
+        .bind(inv)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": data.template.kind })).await;
     ctx.audit(
         &st.db,
         "recurring.invoice_created",
-        json!({ "recurring_id": rid, "invoice_id": inv.id, "run_date": date.to_string() }),
+        json!({ "recurring_id": rid, "invoice_id": inv, "run_date": date.to_string() }),
     )
     .await;
     if data.auto_issue {
-        if let Err(e) = invoices::issue_one(st, ctx, inv.id).await {
+        if let Err(e) = invoices::issue_one(st, ctx, inv).await {
             // The draft stays (linked to this run); pause so someone fixes and issues it.
             let next: Option<Date> =
                 sqlx::query_scalar("SELECT next_run FROM recurring WHERE id = $1").bind(rid).fetch_one(&st.db).await?;
@@ -1770,7 +1774,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
         message: data.message.clone(),
         ..Default::default()
     });
-    Ok(RunOutcome::Created { invoice: inv.id, issued: data.auto_issue, send })
+    Ok(RunOutcome::Created { invoice: inv, issued: data.auto_issue, send })
 }
 
 async fn run_recurring(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {

@@ -44,6 +44,9 @@ const FIRST_SYNC_DAYS: i64 = 90;
 const OVERLAP_DAYS: i64 = 5;
 /// Pages per account and sync, so a misbehaving bridge cannot loop forever.
 const MAX_PAGES: usize = 200;
+/// A sync stops starting bridge calls after this long and resumes next time: its 10-minute lease
+/// (`crate::try_lock`) must outlast it, or a second sync could overwrite the sealed row.
+const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);
 
 pub const ROTATED: &[Rotated] = &[Rotated {
     column: "bank_feeds.data",
@@ -599,12 +602,19 @@ async fn sync_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value>
 }
 
 async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    let started = Instant::now();
     let mut f = load(st, ctx, id).await?;
     connected(&f)?;
     let today = invoices::today();
     let mut results = Vec::new();
     let mut imported_total = 0;
     for (ext, app) in f.data.mapping.clone() {
+        if started.elapsed() > SYNC_BUDGET {
+            results.push(
+                json!({ "account": ext, "bank_account_id": app, "imported": 0, "duplicates": 0, "incomplete": true }),
+            );
+            continue; // its checkpoint is untouched: the next sync starts there
+        }
         let handover = f.data.handover.get(&ext).and_then(|d| date(d));
         let resume = f.data.resume.get(&ext).cloned();
         let (from, to, mut cursor) = match resume.as_ref().and_then(|r| Some((date(&r.from)?, date(&r.to)?, &r.cursor)))
@@ -622,6 +632,9 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
         };
         let (mut lines, mut bad, mut latest) = (Vec::new(), 0, None::<Date>);
         for _ in 0..MAX_PAGES {
+            if started.elapsed() > SYNC_BUDGET {
+                break; // the cursor is kept below, so the next sync resumes here
+            }
             let mut body = json!({ "provider": f.provider, "connection": f.data.connection, "account": ext,
                                    "from": from.to_string(), "to": to.to_string() });
             if let Some(c) = &cursor {
@@ -665,7 +678,8 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
                 }
             }
         }
-        let balance = balance_check(st, ctx, &mut f, &ext, app).await;
+        let balance =
+            if started.elapsed() > SYNC_BUDGET { Value::Null } else { balance_check(st, ctx, &mut f, &ext, app).await };
         results.push(json!({ "account": ext, "bank_account_id": app, "imported": imported, "duplicates": duplicates,
                              "skipped": skipped, "invalid": bad, "balance": balance, "incomplete": incomplete }));
     }

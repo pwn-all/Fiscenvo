@@ -105,7 +105,8 @@ stateDiagram-v2
   filing shows *changed since approval*, so you can reopen before filing.
 - **AI review (optional).** The configured assistant reads the figures, the checks and an anonymised
   document list. Counterparty names and addresses are removed; amounts, dates, treatments and
-  descriptions are sent. It returns findings for the accountant. It never approves or files anything.
+  descriptions are sent. It returns findings for the accountant. It never approves or files anything,
+  and does not run on a filed return.
 - **Corrections after filing** go into a later period: up to AED 10,000 net difference in a later return,
   above that a voluntary disclosure. Filed returns cannot be reopened.
 

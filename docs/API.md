@@ -64,7 +64,7 @@ type Feed = {
 | POST | `/api/companies/:cid/bank-feeds/:id/complete` | `{state, callback}` | `Feed`. Owner/admin who started it, within 15 minutes; `422 state: invalid \| expired` |
 | POST | `/api/companies/:cid/bank-feeds/:id/accounts` | – | `Feed` with the bank's accounts. Owner/admin |
 | PUT | `/api/companies/:cid/bank-feeds/:id/mapping` | `{mapping: {<bank account id>: <app bank account id> \| null}}` | `Feed`. Owner/admin; `422 mapping.<id>: invalid \| other_currency`; `409 sync_running` |
-| POST | `/api/companies/:cid/bank-feeds/:id/sync` | – | `{imported, accounts, automation}` (`accounts[].incomplete`: the page cap was hit, the next sync resumes). Accountant+; `409 not_connected \| bank_consent_expired` |
+| POST | `/api/companies/:cid/bank-feeds/:id/sync` | – | `{imported, accounts, automation}` (`accounts[].incomplete`: the page cap or the 8-minute limit was hit, the next sync resumes). Accountant+; `409 not_connected \| bank_consent_expired` |
 | DELETE | `/api/companies/:cid/bank-feeds/:id` | – | `204`; revoked at the bridge when possible, removed in any case. Owner/admin |
 
 Automation (`POST /automation/run`) also syncs connections not synced for six hours.
@@ -146,7 +146,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
 | 403 | `forbidden`, `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
-| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request) |
+| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `exchange_rate_mismatch` |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
 | 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
@@ -403,7 +403,7 @@ changed, `C` consideration altered, `D` goods or services returned, `E` tax char
 | POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice |
 | POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice) |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
-| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer and currency, no money moves. Defaults: the corrected invoice, the most both allow, today |
+| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today |
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents) |
 | GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only) |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
@@ -483,7 +483,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
 | 403 | `forbidden`, `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
-| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request) |
+| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `exchange_rate_mismatch` |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
 | 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
@@ -740,7 +740,7 @@ changed, `C` consideration altered, `D` goods or services returned, `E` tax char
 | POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice |
 | POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice) |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
-| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer and currency, no money moves. Defaults: the corrected invoice, the most both allow, today |
+| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today |
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents) |
 | GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only) |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
@@ -1020,15 +1020,18 @@ Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, 
 | Method | Path | Body | Who | Effect |
 | ------ | ---- | ---- | --- | ------ |
 | GET | `/api/companies/:cid/filings/:kind/:start` | – | all | live figures (or the approved snapshot plus `changed_since_approval`) |
-| PUT | `…/:kind/:start` | `{adjustments, notes?, sbr_elected?, refund_requested?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 7, 9, 10. Boxes 2 and 6 are prefilled by the FTA on EmaraTax; our figures are estimates for reconciliation. |
+| PUT | `…/:kind/:start` | `{adjustments, notes?, sbr_elected?, refund_requested?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 7, 9, 10 (any sign); the totals 8 and 11 are computed (`422 adjustments.8: invalid`). Boxes 2 and 6 are prefilled by the FTA on EmaraTax; our figures are estimates for reconciliation. |
 | POST | `…/:kind/:start/request-review` | – | accountant+ | status → `in_review`; emails owners, admins and accountants asking them to confirm the checklist |
 | POST | `…/:kind/:start/confirm` | `{item, note?, confirmed: boolean}` | accountant+ | ticks or unticks a checklist item |
-| POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` |
+| POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` (not on a `filed` return: `409 conflict`) |
 | POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed → freezes a snapshot, status `approved` |
 | POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`) |
 | POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http`) → `submitted`/`filed`; `manual` → `409` |
 | POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period |
 | GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download) |
+
+Every change is written only over the filing as the request read it: a request that raced another
+change (a reopen or AI review against marking the return filed) gets `409 filing_changed`; reload and retry.
 
 ## AI assistant settings
 
@@ -1106,7 +1109,7 @@ type DocumentItem = {
 | GET | `/api/companies/:cid/documents/:id/file` | – | file bytes |
 | POST | `/api/companies/:cid/documents/:id/parse` | – | `DocumentItem` (AI; `409 ai_not_configured`; on AI failure the item has `status: "failed"` and `error`) |
 | PUT | `/api/companies/:cid/documents/:id/parsed` | `{raw, engine: "ocr" \| "gemini-nano"}` | `DocumentItem`: stores a result read **on the user's device**; `raw` has the same shape as the AI output and is re-validated |
-| POST | `/api/companies/:cid/documents/:id/convert` | `{expense: ExpenseInput}` | `{document, expense}`: creates the expense with this file as its attachment |
+| POST | `/api/companies/:cid/documents/:id/convert` | `{expense: ExpenseInput}` | `{document, expense}`: creates the expense with this file as its attachment; the expense and the converted mark commit together, so a second conversion gets `409 conflict` and creates nothing |
 | DELETE | `/api/companies/:cid/documents/:id` | – | `204` (to trash) |
 
 ## Import and export
@@ -1116,8 +1119,8 @@ type DocumentItem = {
 | POST | `/api/companies/:cid/export` | `{password}` | admin+ | JSON backup download (`format: "fiscenvo/backup"`, `version: 1`): profile, tax settings, customers, invoices (with snapshots), expenses. Files (logo, receipts) are not included. |
 | GET | `/api/companies/:cid/export/customers.csv` \| `invoices.csv` \| `expenses.csv` | – | accountant+ | CSV download (UTF-8 with BOM for Excel) |
 | POST | `/api/companies/:cid/import/customers` | `{rows: CustomerInput[], dry_run?: boolean}` | accountant+ | `ImportResult` |
-| POST | `/api/companies/:cid/import/expenses` | `{rows: ExpenseInput[], dry_run?: boolean}` | accountant+ | `ImportResult` |
-| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | `ImportResult` (customers, invoices, expenses) |
+| POST | `/api/companies/:cid/import/expenses` | `{rows: ExpenseInput[], dry_run?: boolean}` | accountant+ | `ImportResult`. With expense approvals on, rows follow the same rule as a manual entry: they may be created `pending` (out of the books until approved) |
+| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | `ImportResult` (customers, invoices, expenses). Pending and rejected expenses stay so; applied credit and credit notes keep pointing at their (restored or already present) documents |
 
 ```ts
 type ImportResult = {
@@ -1200,12 +1203,14 @@ type OnlinePayment = {
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| POST | `/api/companies/:cid/invoices/:id/payment-link` | – | `Invoice` with an active `online_payment` for the current amount due (accountant+; issued invoices with `due > 0`; a previous link is deactivated). `409 payments_not_configured` when Stripe is not set up. |
+| POST | `/api/companies/:cid/invoices/:id/payment-link` | – | `Invoice` with an active `online_payment` for the current amount due (accountant+; issued invoices with `due > 0`; a previous link is first synced, then deactivated, so `409 conflict` when it was already paid). `409 payments_not_configured` when Stripe is not set up. |
 | DELETE | `/api/companies/:cid/invoices/:id/payment-link` | – | `Invoice` (link deactivated) |
 | POST | `/api/companies/:cid/payments/sync` | – | `{ recorded: number }`: checks every invoice with an active link (the client calls this when it opens the invoice list or the dashboard) |
 
 `GET /api/companies/:cid/invoices/:id` also syncs that invoice's link, at most once a minute. Recording a
-manual payment deactivates a link whose amount no longer matches the amount due.
+manual payment deactivates a link whose amount no longer matches the amount due. A replaced or deactivated
+link is still synced for 24 hours (a Checkout session opened on it can still be paid); each Stripe payment
+is recorded once, by its payment intent id.
 
 ## AI agent (chat)
 

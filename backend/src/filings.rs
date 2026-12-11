@@ -418,8 +418,10 @@ fn vat_figures(
         inp.invoices
             .iter()
             .filter(|s| {
-                tax_date(s).is_some_and(|d| d >= mandate)
-                    && !["accepted", "submitted"].contains(&s.doc.einvoice.status.as_str())
+                // "Submitted" without a provider reference never reached the provider (an unreadable reply).
+                let sent = s.doc.einvoice.status == "accepted"
+                    || (s.doc.einvoice.status == "submitted" && s.doc.einvoice.asp_ref.is_some());
+                tax_date(s).is_some_and(|d| d >= mandate) && !sent
             })
             .map(|s| s.id.to_string())
             .collect(),
@@ -644,6 +646,8 @@ struct Ctx {
     period: Period,
     status: String,
     data: FilingData,
+    /// `updated_at` of the row as loaded (`None`: no row yet); `save` writes only over that version.
+    read_at: Option<OffsetDateTime>,
 }
 
 fn filing_aad(company: Uuid, kind: &str, start: Date) -> String {
@@ -675,13 +679,15 @@ async fn resolve(st: &AppState, ctx: &CompanyCtx, kind: &str, start: &str) -> Ap
 }
 
 async fn load(st: &AppState, ctx: &CompanyCtx, kind: &str, p: Period) -> AppResult<Ctx> {
-    let row = sqlx::query("SELECT status, data FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3")
-        .bind(ctx.id)
-        .bind(kind)
-        .bind(p.start)
-        .fetch_optional(&st.db)
-        .await?;
-    let (status, data) = match row {
+    let row = sqlx::query(
+        "SELECT status, data, updated_at FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(p.start)
+    .fetch_optional(&st.db)
+    .await?;
+    let (status, data, read_at) = match row {
         Some(r) => {
             let enc: Vec<u8> = r.get("data");
             let aad = filing_aad(ctx.id, kind, p.start);
@@ -690,30 +696,41 @@ async fn load(st: &AppState, ctx: &CompanyCtx, kind: &str, p: Period) -> AppResu
             (
                 r.get("status"),
                 serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?,
+                Some(r.get("updated_at")),
             )
         }
-        None => ("open".to_string(), FilingData::default()),
+        None => ("open".to_string(), FilingData::default(), None),
     };
-    Ok(Ctx { kind: kind.into(), period: p, status, data })
+    Ok(Ctx { kind: kind.into(), period: p, status, data, read_at })
 }
 
+/// Writes `f` only over the version `load` read: a request that raced another change (marking the
+/// return filed during a reopen or an AI review) gets `409 filing_changed` instead of undoing it.
 async fn save(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
     let json = zeroize::Zeroizing::new(serde_json::to_vec(&f.data).expect("filing serialises"));
     let enc = crate::crypto::encrypt(&ctx.dek, filing_aad(ctx.id, &f.kind, f.period.start).as_bytes(), &json);
-    let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query(
+    let sql = if f.read_at.is_some() {
+        "UPDATE filings SET period_end = $4, due_date = $5, status = $6, data = $7, updated_at = now() \
+         WHERE company_id = $1 AND kind = $2 AND period_start = $3 AND updated_at = $8"
+    } else {
         "INSERT INTO filings (company_id, kind, period_start, period_end, due_date, status, data) VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         ON CONFLICT (company_id, kind, period_start) DO UPDATE SET period_end = $4, due_date = $5, status = $6, data = $7, updated_at = now()",
-    )
-    .bind(ctx.id)
-    .bind(&f.kind)
-    .bind(f.period.start)
-    .bind(f.period.end)
-    .bind(f.period.due)
-    .bind(&f.status)
-    .bind(enc)
-    .execute(&mut *tx)
-    .await?;
+         ON CONFLICT (company_id, kind, period_start) DO NOTHING"
+    };
+    let mut q = sqlx::query(sql)
+        .bind(ctx.id)
+        .bind(&f.kind)
+        .bind(f.period.start)
+        .bind(f.period.end)
+        .bind(f.period.due)
+        .bind(&f.status)
+        .bind(enc);
+    if let Some(read_at) = f.read_at {
+        q = q.bind(read_at);
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    if q.execute(&mut *tx).await?.rows_affected() == 0 {
+        return Err(AppError::conflict("filing_changed", "This return was changed meanwhile; reload it"));
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -1043,6 +1060,10 @@ pub async fn filing_data(st: &AppState, ctx: &CompanyCtx, kind: &str, start: Opt
     render(st, ctx, &f).await
 }
 
+fn not_filed(f: &Ctx) -> AppResult<()> {
+    if f.status == "filed" { Err(AppError::conflict("conflict", "The return is already filed")) } else { Ok(()) }
+}
+
 fn editable(f: &Ctx) -> AppResult<()> {
     if f.status == "open" || f.status == "in_review" {
         Ok(())
@@ -1078,7 +1099,7 @@ async fn update(
         if kind == "vat" {
             if !VAT_ADJUSTABLE.contains(&k.as_str()) {
                 e.add(field, "invalid");
-            } else if k.starts_with('1') && *val > Decimal::ZERO {
+            } else if EMIRATE_BOXES.iter().any(|(b, _)| b == k) && *val > Decimal::ZERO {
                 e.add(field, "out_of_range"); // output adjustments only reduce tax (bad debt relief etc.)
             } else {
                 e.decimal(&field, *val, -max, max, 2);
@@ -1270,7 +1291,7 @@ async fn mark_filed(
     });
     f.status = "filed".into();
     save(&st, &ctx, &f).await?;
-    ctx.audit(&st.db, "filing.filed", json!({ "kind": kind, "period_start": start, "reference": req.reference })).await;
+    ctx.audit(&st.db, "filing.filed", json!({ "kind": kind, "period_start": start })).await;
     let data = json!({ "object": "filing", "kind": kind, "period_start": start, "status": "filed" });
     crate::webhooks::emit(&st, ctx.id, "filing.filed", data).await;
     Ok(Json(render(&st, &ctx, &f).await?))
@@ -1465,7 +1486,8 @@ async fn ai_review(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
-    let mut f = load(&st, &ctx, &kind, p).await?;
+    let f = load(&st, &ctx, &kind, p).await?;
+    not_filed(&f)?;
     let settings = ai::load(&st, &ctx).await?;
     let (fig, checks, inp) = figures(&st, &ctx, &f).await?;
     // Data minimisation: amounts, dates, treatments and descriptions only; no names or addresses.
@@ -1534,6 +1556,9 @@ async fn ai_review(
             })
         })
         .collect();
+    // The call takes seconds: add only the review to the return as it is now, never the stale state.
+    let mut f = load(&st, &ctx, &kind, p).await?;
+    not_filed(&f)?;
     f.data.ai_review = Some(json!({
         "provider": settings.provider, "model": settings.model.clone().unwrap_or_else(|| ai::default_model(&settings.provider).into()),
         "at": ai::now(), "findings": findings,

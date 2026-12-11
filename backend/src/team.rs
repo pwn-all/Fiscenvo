@@ -254,6 +254,12 @@ async fn accept(
         ));
     }
     let mut tx = st.db.begin().await?;
+    // Claim the invitation in this transaction: one cancelled since it was read grants nothing.
+    sqlx::query("DELETE FROM invitations WHERE id = $1 AND expires_at > now() RETURNING id")
+        .bind(inv.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
     let version: i32 = sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1 FOR KEY SHARE")
         .bind(inv.company_id)
         .fetch_one(&mut *tx)
@@ -271,7 +277,6 @@ async fn accept(
     .bind(wrapped)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM invitations WHERE id = $1").bind(inv.id).execute(&mut *tx).await?;
     tx.commit().await?;
     if added.rows_affected() == 0 {
         return Err(AppError::conflict("conflict", "You are already a member of this company"));

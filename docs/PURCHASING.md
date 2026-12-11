@@ -65,7 +65,9 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
   Rejecting needs a reason; approving takes an optional comment.
 - **Effect:** pending and rejected expenses stay out of the VAT return, the ledger, Corporate Tax, the
   dashboard and the CSV export. `expenses::load_range` returns approved expenses only.
-  - Lists and backups still include them, marked `approval: "pending" | "rejected"`.
+  - Lists and backups still include them, marked `approval: "pending" | "rejected"`. Restoring a
+    backup keeps that state (the restored ones have no known submitter, so any admin decides).
+  - Imported expense rows follow the same rule as one entered by hand (no email per row).
   - A VAT or CT return warns with `expense_pending_approval` when pending expenses are dated in its period.
 - **Re-review:** an expense goes back to pending when it is edited by someone whose change would need
   approval. A rejected expense is resubmitted this way.

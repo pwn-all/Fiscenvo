@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::agent::ChatAction;
 use crate::company::{CompanyCtx, Role};
 use crate::error::AppResult;
-use crate::ledger::Posting;
+use crate::ledger::{Basis, Posting};
 use crate::{
     AppState, agent, bank, bankfeeds, budgets, consolidation, contracts, corporate_tax, crm, faf, inbound,
     integrations, items, ledger, migrate, passkeys, payroll, projects, purchasing, sales, smtp, voice,
@@ -245,9 +245,10 @@ pub fn rotated_columns() -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// Postings contributed by modules other than the ledger core (stock, bank lines, payroll).
-pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
-    let mut all = items::postings(st, ctx).await?;
-    all.extend(bank::postings(st, ctx).await?);
+/// Postings derived from module data, each with the only basis it belongs to (`None`: both).
+pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
+    let mut all: Vec<_> = items::postings(st, ctx).await?.into_iter().map(|p| (None, p)).collect();
+    all.extend(bank::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     all.extend(payroll::postings(st, ctx).await?);
     Ok(all)
 }

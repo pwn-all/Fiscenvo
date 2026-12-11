@@ -142,6 +142,10 @@ The rules above match several secondary sources that quote the article. Other po
 | Gratuity provision (month end) | 6310 End-of-service gratuity | 2300 Gratuity provision |
 | Employer costs on imported runs (month end) | 6300 Salaries | 2500 Accrued expenses |
 
+These are the accrual-basis postings. On the cash basis a paid run books only 6300 Salaries (net pay)
+against the payment account on the payment date; unpaid runs and the gratuity provision post nothing.
+Employer costs stay at the month end on both bases, as payroll does not record their payment.
+
 Deductions reduce the salary cost. Payroll postings appear only in reports viewed by owners and
 admins, so they don't reveal salaries to other roles.
 

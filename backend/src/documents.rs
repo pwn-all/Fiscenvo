@@ -93,14 +93,27 @@ async fn load_file(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<u
 
 async fn save(st: &AppState, ctx: &CompanyCtx, d: &Doc) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE documents SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
-        .bind(d.id)
-        .bind(ctx.id)
-        .bind(&d.status)
-        .bind(seal_doc(&ctx.dek, "documents", d.id, &d.data))
-        .execute(&mut *tx)
-        .await?;
+    save_in(&mut tx, ctx, d).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Saves unless the document was converted meanwhile: the conversion wins and the late writer gets a
+/// 409, so a slow AI read cannot reopen a converted document and a second conversion books nothing.
+async fn save_in(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, d: &Doc) -> AppResult<()> {
+    let done = sqlx::query(
+        "UPDATE documents SET status = $3, data = $4, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND status <> 'converted'",
+    )
+    .bind(d.id)
+    .bind(ctx.id)
+    .bind(&d.status)
+    .bind(seal_doc(&ctx.dek, "documents", d.id, &d.data))
+    .execute(db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::conflict("conflict", "Already saved as an expense"));
+    }
     Ok(())
 }
 
@@ -269,10 +282,14 @@ async fn convert(
         other => other,
     })?;
     let bytes = load_file(&st, &ctx, id).await?;
-    let expense = expenses::insert(&st, &ctx, data, date, Some((&bytes, &doc.mime))).await?;
+    // One commit for the expense and the converted mark: a retry or a second tab gets a 409 and its
+    // expense is rolled back.
+    let (expense, mut tx) = expenses::insert_tx(&st, &ctx, data, date, Some((&bytes, &doc.mime))).await?;
     doc.data.expense_id = Some(expense.id);
     doc.status = "converted".into();
-    save(&st, &ctx, &doc).await?;
+    save_in(&mut tx, &ctx, &doc).await?;
+    tx.commit().await?;
+    expenses::inserted(&st, &ctx, &expense).await;
     ctx.audit(&st.db, "document.converted", json!({ "document_id": id, "expense_id": expense.id })).await;
     Ok(Json(json!({ "document": out(&doc), "expense": expenses::to_json(&expense) })))
 }

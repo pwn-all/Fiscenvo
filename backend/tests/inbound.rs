@@ -87,8 +87,15 @@ async fn inbound_e_invoices() {
     let junk = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": "<nope/>" }))).await;
     assert_eq!(junk["status"], "invalid");
 
-    // Convert: an expense with the XML attached.
-    let done = ceo.ok("POST", &format!("{buyer}/inbound/{first_id}/convert"), Some(json!({}))).await;
+    // Convert: an expense with the XML attached. Two tabs converting at once still make one.
+    let path = format!("{buyer}/inbound/{first_id}/convert");
+    let mut tab = ceo.clone();
+    let (a, b) = tokio::join!(ceo.call("POST", &path, Some(json!({}))), tab.call("POST", &path, Some(json!({}))));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    let done = if a.0 == StatusCode::OK { a.1 } else { b.1 };
+    assert_eq!(ceo.ok("GET", &format!("{buyer}/expenses"), None).await.as_array().unwrap().len(), 1);
     let expense = &done["expense"];
     assert_eq!((expense["net_amount"].as_str(), expense["vat_amount"].as_str()), (Some("1200.00"), Some("60.00")));
     assert_eq!((expense["treatment"].as_str(), expense["category"].as_str()), (Some("standard"), Some("software")));

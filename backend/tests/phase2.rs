@@ -10,7 +10,9 @@ use common::{Browser, fake_ai, fake_smtp, test_config, verify_email, wait_mail};
 use fiscenvo::filings::{self, Settings};
 use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use time::Duration;
+use tokio::sync::Notify;
 
 fn profile() -> Value {
     json!({
@@ -165,6 +167,14 @@ async fn expenses_filings_email_and_ai() {
 
     let (status, _) = ceo.call("PUT", &fpath, Some(json!({ "adjustments": { "1b": "25" } }))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "output adjustments can only reduce tax");
+    let (status, err) = ceo.call("PUT", &fpath, Some(json!({ "adjustments": { "8": "0.00", "11": "0.00" } }))).await;
+    assert_eq!((status, err["fields"]["adjustments.8"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    // An input-tax adjustment may be positive; the form sends every adjustable box, even on a notes-only save.
+    let adjustable = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "7", "9", "10"];
+    let mut adj: serde_json::Map<String, Value> = adjustable.iter().map(|b| (b.to_string(), json!("0.00"))).collect();
+    adj["10"] = json!("25.00");
+    let f = ceo.ok("PUT", &fpath, Some(json!({ "adjustments": adj, "notes": "Late reverse-charge claim" }))).await;
+    assert_eq!(find_box(&f, "13")["vat"], "418.63");
     let f = ceo
         .ok("PUT", &fpath, Some(json!({ "adjustments": { "1b": "-40.00" }, "notes": "Bad debt relief INV-7" })))
         .await;
@@ -434,6 +444,119 @@ async fn expenses_filings_email_and_ai() {
         .count();
     assert!(first >= expected, "sent {first}, expected at least {expected} for this company");
     assert_eq!(filings::send_reminders(&state).await.unwrap(), 0, "each stage is sent once");
+}
+
+/// A fake Anthropic API that answers only when the test releases it, so a review can be held mid-call.
+async fn held_ai() -> (String, Arc<Notify>, Arc<Notify>) {
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (a, r) = (arrived.clone(), release.clone());
+    let router = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(move || {
+            let (a, r) = (a.clone(), r.clone());
+            async move {
+                a.notify_one();
+                r.notified().await;
+                let review = json!({ "findings": [{ "severity": "info", "title": "OK", "detail": "Nothing found." }] });
+                axum::Json(json!({ "model": "claude-haiku-5-5", "stop_reason": "end_turn",
+                                   "content": [{ "type": "text", "text": review.to_string() }] }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, arrived, release)
+}
+
+async fn approve(b: &mut Browser, fpath: &str) {
+    for item in filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{fpath}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{fpath}/approve"), None).await;
+}
+
+/// Requests that read a return before it was filed (an AI review, a reopen) never write over the filing.
+#[tokio::test]
+async fn stale_filing_writes_never_unlock_a_filed_period() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (ai_url, arrived, release) = held_ai().await;
+    let mut cfg = test_config(url);
+    cfg.ai_anthropic_url = ai_url;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha CEO", &format!("race-{run}@falcon.ae"), "correct horse battery staple").await;
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await;
+    let cid: uuid::Uuid = company["company"]["id"].as_str().unwrap().parse().unwrap();
+    let base = format!("/api/companies/{cid}");
+    let settings = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/ai"),
+        Some(json!({ "provider": "anthropic", "api_key": "sk-test", "consent": true })),
+    )
+    .await;
+    let locked = async |day: time::Date| filings::is_locked(&db, cid, Some(day)).await.unwrap();
+
+    // An AI review started on the approved January return; the return is filed while the model answers.
+    let jan = format!("{base}/filings/vat/2026-01-01");
+    approve(&mut ceo, &jan).await;
+    let (mut tab, path) = (ceo.clone(), format!("{jan}/ai-review"));
+    let review = tokio::spawn(async move { tab.call("POST", &path, None).await });
+    arrived.notified().await;
+    ceo.ok("POST", &format!("{jan}/mark-filed"), Some(json!({ "reference": "FTA-VAT-1", "filed_at": "2026-02-20" })))
+        .await;
+    release.notify_one();
+    let (status, err) = review.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    let f = ceo.ok("GET", &jan, None).await;
+    assert_eq!((f["status"].as_str(), f["filing"]["reference"].as_str()), (Some("filed"), Some("FTA-VAT-1")));
+    assert!(locked(time::macros::date!(2026 - 01 - 15)).await);
+    let (status, _) = ceo.call("POST", &format!("{jan}/ai-review"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a filed return is not reviewed");
+
+    // A reopen reads the approved February return, then waits on the row while the return is filed.
+    let feb = format!("{base}/filings/vat/2026-02-01");
+    approve(&mut ceo, &feb).await;
+    let mut filing = db.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = '2026-02-01' FOR UPDATE",
+    )
+    .bind(cid)
+    .execute(&mut *filing)
+    .await
+    .unwrap();
+    let (mut tab, path) = (ceo.clone(), format!("{feb}/reopen"));
+    let reopen = tokio::spawn(async move { tab.call("POST", &path, None).await });
+    let waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' AND query LIKE '%filings%')";
+    let until_waiting = async {
+        while !sqlx::query_scalar::<_, bool>(waiting).fetch_one(&db).await.unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), until_waiting).await.expect("the reopen waits on the row");
+    // What mark-filed commits, as far as the period lock is concerned.
+    sqlx::query(
+        "UPDATE filings SET status = 'filed', updated_at = now() \
+         WHERE company_id = $1 AND kind = 'vat' AND period_start = '2026-02-01'",
+    )
+    .bind(cid)
+    .execute(&mut *filing)
+    .await
+    .unwrap();
+    filing.commit().await.unwrap();
+    let (status, err) = reopen.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("filing_changed")), "{err}");
+    assert!(locked(time::macros::date!(2026 - 02 - 15)).await);
 }
 
 /// A 1×1 PNG.

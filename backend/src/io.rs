@@ -23,6 +23,7 @@ use crate::error::{AppError, AppResult};
 use crate::expenses::{self, ExpenseData};
 use crate::filings::{self, csv_cell};
 use crate::invoices::{self, InvoiceDoc};
+use crate::purchasing;
 use crate::validate::{self as v, Input};
 use crate::{AppState, auth, rfc3339};
 
@@ -374,16 +375,26 @@ pub(crate) async fn insert_customers(
     Ok(())
 }
 
-async fn insert_expenses(ctx: &CompanyCtx, rows: &[(ExpenseData, Date)], tx: &mut sqlx::PgConnection) -> AppResult<()> {
-    for (d, date) in rows {
+/// Rows are (data, date, approval): `approval` NULL means the expense is in the books.
+async fn insert_expenses(
+    ctx: &CompanyCtx,
+    rows: &[(ExpenseData, Date, Option<String>)],
+    submitted_by: Option<Uuid>,
+    tx: &mut sqlx::PgConnection,
+) -> AppResult<()> {
+    for (d, date, approval) in rows {
         let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO expenses (id, company_id, date, data) VALUES ($1, $2, $3, $4)")
-            .bind(id)
-            .bind(ctx.id)
-            .bind(date)
-            .bind(seal_doc(&ctx.dek, "expenses", id, d))
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO expenses (id, company_id, date, data, approval, submitted_by) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(date)
+        .bind(seal_doc(&ctx.dek, "expenses", id, d))
+        .bind(approval)
+        .bind(submitted_by)
+        .execute(&mut *tx)
+        .await?;
     }
     Ok(())
 }
@@ -428,6 +439,7 @@ async fn import_expenses(
     ctx.require(Role::Accountant)?;
     too_many(req.rows.len())?;
     let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
+    let rules = purchasing::settings(&st, &ctx).await?;
     let mut seen: HashSet<(String, String, String)> =
         expenses::load_range(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
     let mut report = Report::default();
@@ -437,7 +449,9 @@ async fn import_expenses(
             Err(e) => report.error("expenses", i, e),
             Ok((d, date)) => {
                 if seen.insert(expense_key(&d)) {
-                    valid.push((d, date));
+                    // The same approval rule as an expense entered by hand.
+                    let pending = purchasing::needs_approval(&rules, ctx.role, d.totals().total_aed);
+                    valid.push((d, date, pending.then(|| "pending".to_string())));
                 } else {
                     report.skipped += 1;
                 }
@@ -446,7 +460,7 @@ async fn import_expenses(
     }
     if !req.dry_run && !valid.is_empty() {
         let mut tx = ctx.begin(&st.db).await?;
-        insert_expenses(&ctx, &valid, &mut tx).await?;
+        insert_expenses(&ctx, &valid, Some(ctx.auth.user_id), &mut tx).await?;
         tx.commit().await?;
         ctx.audit(&st.db, "data.imported", json!({ "expenses": valid.len() })).await;
     }
@@ -512,8 +526,10 @@ async fn import_backup(
 
     // Invoices: drafts become drafts; issued documents keep their number, UUID and snapshots.
     let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
-    let mut numbers: HashSet<String> =
-        invoices::load_all(&st, &ctx).await?.into_iter().filter_map(|s| s.number).collect();
+    let mut numbers: HashMap<String, Uuid> =
+        invoices::load_all(&st, &ctx).await?.into_iter().filter_map(|s| Some((s.number?, s.id))).collect();
+    // Backup id → id here (new, or the existing document a duplicate was matched to).
+    let mut doc_ids: HashMap<Uuid, Uuid> = HashMap::new();
     let mut new_invoices: Vec<(Uuid, String, String, Option<String>, InvoiceDoc)> = Vec::new();
     for (i, row) in raw_invoices.into_iter().enumerate() {
         // Brought over at a cut-over: only meaningful with their opening journal, which this partial
@@ -525,8 +541,10 @@ async fn import_backup(
         let kind = row["kind"].as_str().unwrap_or_default().to_string();
         let status = row["status"].as_str().unwrap_or_default().to_string();
         let number = row["number"].as_str().map(str::to_string);
+        let old_id: Option<Uuid> = row["id"].as_str().and_then(|s| s.parse().ok());
+        let id = Uuid::now_v7();
         let parsed: Result<InvoiceDoc, _> = serde_json::from_value(row["doc"].clone());
-        let result: AppResult<Option<InvoiceDoc>> = (|| {
+        let result: AppResult<(Uuid, Option<InvoiceDoc>)> = (|| {
             let mut doc = parsed.map_err(|_| AppError::field("doc", "invalid"))?;
             if !["invoice", "credit_note"].contains(&kind.as_str()) || !["draft", "issued"].contains(&status.as_str()) {
                 return Err(AppError::field("status", "invalid"));
@@ -546,18 +564,36 @@ async fn import_backup(
                 if tax_date.is_some_and(|d| filed.iter().any(|(s, e)| *s <= d && d <= *e)) {
                     return Err(AppError::field("issue_date", "period_locked"));
                 }
-                if !numbers.insert(n) {
-                    return Ok(None); // already present: skip
+                if let Some(&existing) = numbers.get(&n) {
+                    return Ok((existing, None)); // already present: skip
                 }
+                numbers.insert(n, id);
             }
-            Ok(Some(doc))
+            Ok((id, Some(doc)))
         })();
         match result {
             Err(e) => report.error("invoices", i, e),
-            Ok(None) => report.skipped += 1,
-            Ok(Some(doc)) => {
-                new_invoices.push((Uuid::now_v7(), kind, status.clone(), number.filter(|_| status == "issued"), doc))
+            Ok((id, doc)) => {
+                if let Some(old) = old_id {
+                    doc_ids.insert(old, id);
+                }
+                match doc {
+                    None => report.skipped += 1,
+                    Some(doc) => {
+                        new_invoices.push((id, kind, status.clone(), number.filter(|_| status == "issued"), doc))
+                    }
+                }
             }
+        }
+    }
+    // Applied credit and the invoice a credit note corrects point at the backup's ids.
+    let remap = |id: Uuid| doc_ids.get(&id).copied().unwrap_or(id);
+    for (_, _, _, _, doc) in &mut new_invoices {
+        for p in &mut doc.payments {
+            p.applied_with = p.applied_with.map(remap);
+        }
+        if let Some(c) = doc.input.credit_note.as_mut() {
+            c.original_invoice_id = c.original_invoice_id.map(remap);
         }
     }
 
@@ -570,9 +606,11 @@ async fn import_backup(
             report.error("expenses", i, AppError::field("imported_cutover", "not_restorable"));
             continue;
         }
+        // Pending and rejected expenses stay out of the books, as in the backup.
+        let approval = row["approval"].as_str().filter(|a| ["pending", "rejected"].contains(a)).map(str::to_string);
         match expense_row(row, &filed) {
             Err(e) => report.error("expenses", i, e),
-            Ok((d, date)) if seen.insert(expense_key(&d)) => new_expenses.push((d, date)),
+            Ok((d, date)) if seen.insert(expense_key(&d)) => new_expenses.push((d, date, approval)),
             Ok(_) => report.skipped += 1,
         }
     }
@@ -594,7 +632,8 @@ async fn import_backup(
             .execute(&mut *tx)
             .await?;
         }
-        insert_expenses(&ctx, &new_expenses, &mut tx).await?;
+        // The submitter is not in the backup: any admin may decide on restored pending expenses.
+        insert_expenses(&ctx, &new_expenses, None, &mut tx).await?;
         // Continue numbering after the highest imported number so new documents never collide.
         let issued = || new_invoices.iter().filter_map(|(_, k, _, n, _)| n.as_deref().map(|n| (k.as_str(), n)));
         let inv_max = max_sequence(issued().filter(|(k, _)| *k == "invoice").map(|(_, n)| n), &profile.invoice_prefix);

@@ -240,6 +240,40 @@ async fn purchase_orders_and_approvals() {
         (1, Some(true))
     );
 
+    // Imported rows follow the same rule: pending, out of the VAT return until approved.
+    let before = box9(&ceo.ok("GET", &vat, None).await);
+    let rows: Vec<Value> = ["IMP-1", "IMP-2"]
+        .iter()
+        .map(|n| {
+            let mut row = expense("1000", "50", "Import Co");
+            row["document_number"] = json!(n);
+            row
+        })
+        .collect();
+    let imported = acc.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": rows }))).await;
+    assert_eq!(imported["created"]["expenses"], 2);
+    assert_eq!(box9(&ceo.ok("GET", &vat, None).await), before, "imported expenses wait for approval");
+    let by_number =
+        |list: &Value, n: &str| list.as_array().unwrap().iter().find(|e| e["document_number"] == n).cloned();
+    let queue = ceo.ok("GET", &format!("{base}/expense-approvals"), None).await;
+    let imp1 = by_number(&queue["pending"], "IMP-1").expect("pending")["id"].as_str().unwrap().to_string();
+    assert!(by_number(&queue["pending"], "IMP-2").is_some());
+    ceo.ok("POST", &format!("{base}/expenses/{imp1}/reject"), Some(json!({ "comment": "Duplicate" }))).await;
+    // A restore keeps pending and rejected expenses out of the books.
+    let backup = ceo.ok("POST", &format!("{base}/export"), Some(json!({ "password": pw }))).await;
+    let restored = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let restored = format!("/api/companies/{restored}");
+    ceo.ok("POST", &format!("{restored}/import/backup"), Some(json!({ "backup": backup }))).await;
+    let list = ceo.ok("GET", &format!("{restored}/expenses"), None).await;
+    let approval = |n: &str| by_number(&list, n).expect("restored")["approval"].clone();
+    assert_eq!(
+        (approval("IMP-1"), approval("IMP-2"), approval("INV-77")),
+        (json!("rejected"), json!("pending"), Value::Null)
+    );
+
     // --- A supplier e-invoice bills the matching open order ------------------------------------------
     let supplier_profile = json!({
         "legal_name": "Gulf Office Supplies LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2", "legal_id_authority": "DET",

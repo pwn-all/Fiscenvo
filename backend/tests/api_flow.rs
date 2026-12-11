@@ -7,6 +7,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use common::{Browser, emailed_code, fake_smtp, test_config, verify_email};
 use fiscenvo::crypto;
 use fiscenvo::{AppState, app};
@@ -241,6 +242,13 @@ async fn full_business_and_security_flow() {
     ceo.ok("DELETE", &format!("{base}/members/{acct_id}"), None).await;
     assert_eq!(acct.call("GET", &base, None).await.0, StatusCode::NOT_FOUND, "revoked member loses access");
     assert_eq!(ceo.ok("GET", &base, None).await["key_version"], 2);
+    // A cancelled invitation grants nothing.
+    let again =
+        ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": acct_email, "role": "viewer" }))).await;
+    ceo.ok("DELETE", &format!("{base}/invitations/{}", again["invitation"]["id"].as_str().unwrap()), None).await;
+    let (status, _) = acct.call("POST", "/api/invitations/accept", Some(json!({ "token": again["token"] }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(acct.call("GET", &base, None).await.0, StatusCode::NOT_FOUND, "still not a member");
     // Data was re-encrypted under the new key and is still readable by the remaining members.
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await["number"], "INV-00001");
     assert_eq!(ceo.ok("GET", &format!("{base}/customers"), None).await[0]["name"], "Oasis Retail");
@@ -328,4 +336,154 @@ async fn full_business_and_security_flow() {
     for want in ["company.created", "invoice.issued", "member.joined", "member.revoked", "user.recovered"] {
         assert!(actions.contains(&want), "missing audit action {want}: {actions:?}");
     }
+}
+
+/// Waits until `n` requests are blocked on an `UPDATE invoices` (behind a row lock the test holds).
+async fn blocked_updates(db: &sqlx::PgPool, n: i64) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE invoices SET %'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{n} invoice updates never queued");
+}
+
+#[tokio::test]
+async fn concurrent_writes_fx_credit_and_provider_errors() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    // Fake e-invoicing provider: an HTML page with 200 first, then a proper answer.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let keys = seen.clone();
+    let asp = axum::Router::new().route(
+        "/documents",
+        axum::routing::post(move |h: axum::http::HeaderMap| {
+            let keys = keys.clone();
+            async move {
+                let mut k = keys.lock().unwrap();
+                k.push(h["idempotency-key"].to_str().unwrap().to_string());
+                if k.len() == 1 {
+                    axum::response::Html("<html>Gateway login</html>").into_response()
+                } else {
+                    axum::Json(json!({ "id": "ASP-1", "status": "submitted" })).into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asp_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, asp).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha CEO", &format!("race-{run}@falcon.ae"), "correct horse battery staple").await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": company_profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({
+                "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                "address": { "street": "Khalifa Street", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" }
+            })),
+        )
+        .await;
+    let invoice = |currency: &str, rate: Option<&str>| {
+        json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": currency,
+                "exchange_rate": rate, "payment_means": "30", "transaction_flags": "00000000",
+                "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] })
+    };
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("AED", None))).await;
+    let id = draft["id"].as_str().unwrap().to_string();
+    let path = format!("{base}/invoices/{id}");
+
+    // Two payments that both fit the balance race: one lands, the other is refused, none is lost.
+    ceo.ok("POST", &format!("{path}/issue"), None).await;
+    let mut lock = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM invoices WHERE id = $1::uuid FOR UPDATE").bind(&id).execute(&mut *lock).await.unwrap();
+    let pay = |amount: &str| {
+        let (mut b, p) = (ceo.clone(), format!("{path}/payments"));
+        let body = json!({ "date": "2026-12-05", "amount": amount, "method": "30" });
+        tokio::spawn(async move { b.call("POST", &p, Some(body)).await })
+    };
+    let (first, second) = (pay("40"), pay("60"));
+    blocked_updates(&db, 2).await;
+    lock.commit().await.unwrap();
+    let mut results = [first.await.unwrap(), second.await.unwrap()];
+    results.sort_by_key(|r| r.0);
+    assert_eq!((results[0].0, results[1].0), (StatusCode::OK, StatusCode::CONFLICT));
+    assert_eq!(results[1].1["error"], "invoice_changed");
+    let now = ceo.ok("GET", &path, None).await;
+    assert_eq!(now["payments"].as_array().unwrap().len(), 1, "{now}");
+    assert_eq!(now["payments"][0]["amount"], results[0].1["payments"][0]["amount"], "the acknowledged payment is kept");
+
+    // A draft edit that started before the document was issued cannot overwrite it.
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("AED", None))).await;
+    let id = draft["id"].as_str().unwrap().to_string();
+    let path = format!("{base}/invoices/{id}");
+    let mut lock = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM invoices WHERE id = $1::uuid FOR UPDATE").bind(&id).execute(&mut *lock).await.unwrap();
+    let (mut b, p) = (ceo.clone(), format!("{path}/issue"));
+    let issuing = tokio::spawn(async move { b.call("POST", &p, None).await });
+    blocked_updates(&db, 1).await;
+    let mut edit = draft.clone();
+    edit["notes"] = json!("late edit");
+    let (mut b, p) = (ceo.clone(), path.clone());
+    let editing = tokio::spawn(async move { b.call("PUT", &p, Some(edit)).await });
+    blocked_updates(&db, 2).await;
+    lock.commit().await.unwrap();
+    let (issued, edited) = (issuing.await.unwrap(), editing.await.unwrap());
+    assert_eq!(issued.0, StatusCode::OK, "{}", issued.1);
+    assert_eq!((edited.0, edited.1["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")));
+    let now = ceo.ok("GET", &path, None).await;
+    assert_eq!((now["status"].as_str(), now["notes"].as_str()), (Some("issued"), None));
+    assert_eq!(
+        (&now["number"], &now["uuid"], &now["issued_at"]),
+        (&issued.1["number"], &issued.1["uuid"], &issued.1["issued_at"])
+    );
+
+    // A credit at another exchange rate cannot be applied: the AED amounts would not clear.
+    let eur = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("EUR", Some("4")))).await;
+    let eur_id = eur["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{eur_id}/issue"), None).await;
+    let mut cn = ceo.ok("POST", &format!("{base}/invoices/{eur_id}/credit-note"), None).await;
+    let cn_id = cn["id"].as_str().unwrap().to_string();
+    cn["exchange_rate"] = json!("4.1");
+    ceo.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(cn)).await;
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    assert_eq!(cn["payments"], json!([]), "not applied automatically either");
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices/{cn_id}/apply-credit"), Some(json!({ "invoice_id": eur_id }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("exchange_rate_mismatch")));
+
+    // A provider answering 200 with an HTML page records nothing; the retry reuses the same key.
+    ceo.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "http", "endpoint_url": asp_url }))).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{eur_id}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")));
+    let now = ceo.ok("GET", &format!("{base}/invoices/{eur_id}"), None).await;
+    assert_eq!(now["einvoice"]["status"], "not_sent");
+    let sent = ceo.ok("POST", &format!("{base}/invoices/{eur_id}/submit"), None).await;
+    assert_eq!(
+        (sent["einvoice"]["status"].as_str(), sent["einvoice"]["asp_ref"].as_str()),
+        (Some("submitted"), Some("ASP-1"))
+    );
+    let keys = seen.lock().unwrap().clone();
+    assert_eq!((keys.len(), &keys[0]), (2, &keys[1]));
 }

@@ -466,7 +466,7 @@ async fn mailbox_put(
         sqlx::query("DELETE FROM outreach_mailbox_state WHERE company_id = $1").bind(ctx.id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
-    ctx.audit(&st.db, "outreach.mailbox_updated", json!({ "host": settings.host })).await;
+    ctx.audit(&st.db, "outreach.mailbox_updated", json!({})).await;
     Ok(Json(mailbox_json(Some(&settings))))
 }
 

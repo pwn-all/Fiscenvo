@@ -101,13 +101,18 @@ pub fn checked_url(st: &AppState, base: Option<&str>, path: &str) -> AppResult<r
     Ok(url)
 }
 
-/// Maps the bridge protocol response `{ "id", "status", "message" }` to our state.
+/// Maps the bridge protocol response `{ "id", "status", "message" }` to our state. Only a 4xx
+/// (rejected) or a 2xx JSON object with a reference is recorded; anything else (5xx, a redirect, an
+/// HTML error page, no `id`) is an `asp_error` and nothing changes, so a retry is safe.
 async fn read_state(res: reqwest::Response, fallback_ref: Option<&str>) -> AppResult<EInvoiceState> {
     let code = res.status();
     let body: Value = res.json().await.unwrap_or_default();
     let message = body["message"].as_str().map(str::to_string);
-    if code.is_server_error() {
-        return Err(asp_error(message.unwrap_or_else(|| format!("Provider returned HTTP {code}"))));
+    let asp_ref = body["id"].as_str().or(fallback_ref).map(str::to_string);
+    if !code.is_client_error() && (!code.is_success() || !body.is_object() || asp_ref.is_none()) {
+        return Err(asp_error(
+            message.unwrap_or_else(|| format!("Provider returned an unusable response (HTTP {code})")),
+        ));
     }
     let status = if code.is_client_error() {
         "rejected"
@@ -119,12 +124,7 @@ async fn read_state(res: reqwest::Response, fallback_ref: Option<&str>) -> AppRe
             _ => "submitted",
         }
     };
-    Ok(EInvoiceState {
-        status: status.into(),
-        asp_ref: body["id"].as_str().map(str::to_string).or_else(|| fallback_ref.map(str::to_string)),
-        message,
-        updated_at: Some(rfc3339(OffsetDateTime::now_utc())),
-    })
+    Ok(EInvoiceState { status: status.into(), asp_ref, message, updated_at: Some(rfc3339(OffsetDateTime::now_utc())) })
 }
 
 pub async fn submit(st: &AppState, s: &AspSettings, xml: &str, uuid: Uuid) -> AppResult<EInvoiceState> {

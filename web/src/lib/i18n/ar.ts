@@ -50,6 +50,10 @@ export const ar: Record<keyof typeof en, string> = {
 
 	'lang.en': 'English',
 	'lang.ar': 'العربية',
+	'lang.ru': 'Русский',
+	'lang.zh': '中文',
+	'lang.hi': 'हिन्दी',
+	'lang.es': 'Español',
 
 	'offline.banner': 'أنت غير متصل بالإنترنت. لا يمكن حفظ التغييرات حتى يعود الاتصال.',
 	'update.available': 'يتوفر إصدار جديد.',
@@ -641,6 +645,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'team.emailed': 'تم إرسال الدعوة بالبريد الإلكتروني إلى {email}.',
 	'err.ai_not_configured': 'لم يتم إعداد المساعد الذكي لهذه الشركة.',
 	'err.period_locked': 'يقع هذا التاريخ ضمن فترة ضريبية تم تقديم إقرارها بالفعل.',
+	'err.invoice_changed': 'تم تغيير هذه الفاتورة في الأثناء. أعد تحميلها وحاول مجددًا.',
+	'err.exchange_rate_mismatch': 'لا يمكن تطبيق إشعار دائن إلا على فاتورة بسعر الصرف نفسه.',
+	'err.filing_changed': 'تم تغيير هذا الإقرار في الأثناء. أعد تحميله وحاول مجددًا.',
 	'v.unsupported_for_provider': 'لا يستطيع مزوّد الذكاء الاصطناعي المحدد قراءة هذا النوع من الملفات. ارفع صورة بدلًا منه.',
 	'v.file_too_large': 'حجم الملف أكبر من 5 ميغابايت',
 	'v.invalid_file': 'استخدم ملف PNG أو JPEG أو WebP أو PDF',

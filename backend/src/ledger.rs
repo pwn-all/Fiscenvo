@@ -946,7 +946,8 @@ pub struct Sources {
     expenses: Vec<StoredExpense>,
     assets: Vec<StoredAsset>,
     journals: Vec<Journal>,
-    module: Vec<Posting>,
+    /// Module postings with the only basis each belongs to (`None`: both).
+    module: Vec<(Option<Basis>, Posting)>,
 }
 
 pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
@@ -965,7 +966,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     out.extend(src.expenses.iter().flat_map(|e| expense_postings(e, basis)));
     out.extend(assets(&src.assets, &src.expenses).iter().flat_map(|a| asset_postings(a, basis)));
     out.extend(src.journals.iter().filter_map(journal_posting));
-    out.extend(src.module.iter().cloned());
+    out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
     out.sort_by_key(|p| p.date);
     out
 }
@@ -1074,7 +1075,8 @@ pub struct ProfitAndLoss {
     /// the AED 3m cash-basis and Small Business Relief tests and the AED 50m IFRS for SMEs test.
     pub income_accrual_basis: Decimal,
     pub income_cash_basis: Decimal,
-    /// Sale proceeds of fixed assets disposed of in the period (part of "revenue" for thresholds).
+    /// Sale proceeds of fixed assets disposed of in the period that this basis's income does not
+    /// already hold (accrual: proceeds minus the gain; cash: none), added to "revenue" for thresholds.
     pub disposal_proceeds: Decimal,
     pub tax: TaxSummary,
 }
@@ -1110,13 +1112,14 @@ fn tax_summary(
         if cost.is_zero() {
             continue;
         }
-        *out.by_deductibility.entry(tag.deductibility.clone()).or_default() += cost;
-        out.private_use += cost * tag.private_percent / Decimal::ONE_HUNDRED;
+        // The private share is added back whole; only the business share follows its category's rule.
+        let private = round2(cost * tag.private_percent / Decimal::ONE_HUNDRED);
+        *out.by_deductibility.entry(tag.deductibility.clone()).or_default() += cost - private;
+        out.private_use += private;
         if tag.connected_person {
             out.connected_persons += cost;
         }
     }
-    out.private_use = round2(out.private_use);
     out
 }
 
@@ -1195,10 +1198,16 @@ fn profit_and_loss_of(src: &Sources, chart: &Chart, from: Date, to: Date, basis:
     let mut pl = pl_of(&postings, chart, from, to, basis);
     pl.income_accrual_basis = income_total(accrual, chart, from, to);
     pl.income_cash_basis = income_total(cash, chart, from, to);
-    pl.disposal_proceeds = accrual
+    // Proceeds not already in this basis's income: the cash basis books them whole, accrual only the gain.
+    pl.disposal_proceeds = postings
         .iter()
         .filter(|p| p.source == "disposal" && p.date >= from && p.date <= to)
-        .flat_map(|p| p.lines.iter().filter(|l| l.account == acct::BANK).map(|l| l.debit))
+        .flat_map(|p| &p.lines)
+        .map(|l| match l.account.as_str() {
+            acct::BANK => l.debit,
+            acct::OTHER_INCOME => -l.credit,
+            _ => Decimal::ZERO,
+        })
         .sum();
     pl.tax = tax_summary(&postings, chart, &tags(src), from, to);
     pl
@@ -2354,6 +2363,70 @@ mod tests {
         assert_eq!(pl.tax.private_use, d("525.00")); // 25% of 2,100 (vehicle VAT is blocked)
         assert_eq!(pl.tax.connected_persons, d("2100"));
         assert_eq!((pl.income_accrual_basis, pl.income_cash_basis), (d("5000"), Decimal::ZERO));
+    }
+
+    #[test]
+    fn private_share_and_category_add_back_never_exceed_the_cost() {
+        // AED 1,000 (no VAT), half private: the private half is added back once, the business half by its rule.
+        for (tag, added_back) in [("fine_penalty", "1000"), ("client_entertainment", "750")] {
+            let e = expense("2026-05-01", "1000", "other", |x| {
+                x.vat_amount = Decimal::ZERO;
+                x.private_percent = d("50");
+                x.deductibility = Some(tag.into());
+            });
+            let pl = profit_and_loss_of(
+                &sources_of(vec![], vec![e]),
+                &chart0(),
+                day("2026-01-01"),
+                day("2026-12-31"),
+                Basis::Accrual,
+            );
+            assert_eq!((pl.tax.by_deductibility[tag], pl.tax.private_use), (d("500"), d("500")), "{tag}");
+            assert_eq!(crate::corporate_tax::add_backs(&pl, &BTreeMap::new()).total(), d(added_back), "{tag}");
+        }
+    }
+
+    #[test]
+    fn asset_sale_counts_once_in_revenue_for_the_cash_basis_limit() {
+        use crate::corporate_tax as ct;
+        // Sales received in the year plus AED 60,000 from selling a van bought for 50,000 (a gain on accrual).
+        let revenue = |sales: &str| {
+            let gross = (d(sales) * d("1.05")).to_string();
+            let inv = invoice("invoice", "2026-03-01", sales, None, &[("2026-03-10", gross.as_str())]);
+            let van = StoredAsset {
+                id: Uuid::now_v7(),
+                expense_id: None,
+                data: AssetData {
+                    name: "Van".into(),
+                    acquired: "2026-01-10".into(),
+                    cost: d("50000"),
+                    useful_life_months: 60,
+                    paid_from: acct::BANK.into(),
+                    disposed: Some("2026-06-30".into()),
+                    proceeds: Some(d("60000")),
+                    ..Default::default()
+                },
+            };
+            let books = Books { src: Sources { assets: vec![van], ..sources_of(vec![inv], vec![]) }, chart: chart0() };
+            let profile = ct::Profile { basis: ct::Basis::Cash, ..Default::default() };
+            let (year_start, year_end) = (day("2026-01-01"), day("2026-12-31"));
+            let no_adj = BTreeMap::new();
+            let (input, _) = ct::period_input(
+                &books,
+                &profile,
+                year_start,
+                year_end,
+                false,
+                &Default::default(),
+                &no_adj,
+                false,
+                vec![],
+                vec![],
+            );
+            (input.accrual.revenue, input.cash.as_ref().unwrap().revenue, ct::compute_basis(&input))
+        };
+        assert_eq!(revenue("2900000"), (d("2960000"), d("2960000"), ct::Basis::Cash));
+        assert_eq!(revenue("2950000"), (d("3010000"), d("3010000"), ct::Basis::Accrual), "over AED 3m");
     }
 
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {

@@ -24,7 +24,7 @@ use crate::agent::ChatAction;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
-use crate::ledger::{PostLine, Posting, acct};
+use crate::ledger::{Basis, PostLine, Posting, acct};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, rfc3339};
@@ -590,7 +590,8 @@ pub fn sif(settings: &PayrollSettings, month: Date, lines: &[RunLine], created: 
 // Ledger
 // ---------------------------------------------------------------------------
 
-pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+/// Payroll postings, each with the only basis it belongs to (`None`: both).
+pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     if ctx.role < Role::Admin {
         // Salaries are visible to admins only; reports for others show payroll from the expense lines.
         return Ok(Vec::new());
@@ -603,9 +604,15 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
     Ok(run_postings(&runs, &employees, &pay_account))
 }
 
-fn run_postings(runs: &[Run], employees: &[Employee], pay_account: &str) -> Vec<Posting> {
+/// Accrual: pay and the gratuity provision are costs at the month end, payment clears 2200. Cash: net
+/// pay is a cost on the payment date and there is no provision. `runs` must be sorted by month.
+fn run_postings(runs: &[Run], employees: &[Employee], pay_account: &str) -> Vec<(Option<Basis>, Posting)> {
+    use std::collections::HashMap;
+    let accrual = Some(Basis::Accrual);
+    let employees: HashMap<Uuid, &Employee> = employees.iter().map(|e| (e.id, e)).collect();
     let mut out = Vec::new();
-    let mut provided: std::collections::HashMap<Uuid, Decimal> = Default::default();
+    let mut provided: HashMap<Uuid, Decimal> = HashMap::new();
+    let mut unpaid: HashMap<Uuid, u32> = HashMap::new();
     for r in runs.iter().filter(|r| r.status != "draft") {
         let (gross, deductions, net) = totals(&r.data.lines);
         let month_end = month_bounds(r.month).1;
@@ -615,62 +622,77 @@ fn run_postings(runs: &[Run], employees: &[Employee], pay_account: &str) -> Vec<
             // Deductions (absence, advance recovery) reduce the salary cost.
             lines.push(PostLine::credit(acct::SALARIES, deductions));
         }
-        out.push(Posting {
-            date: month_end,
-            source: "payroll",
-            source_id: Some(r.id),
-            reference: reference.clone(),
-            memo: "Salaries".into(),
-            lines,
-        });
-        let employer = round2(r.data.lines.iter().map(|l| l.employer_costs).sum());
-        if !employer.is_zero() {
-            out.push(Posting {
+        out.push((
+            accrual,
+            Posting {
                 date: month_end,
                 source: "payroll",
                 source_id: Some(r.id),
                 reference: reference.clone(),
-                memo: "Employer contributions".into(),
-                lines: vec![
-                    PostLine::debit(acct::SALARIES, employer),
-                    PostLine::credit(acct::ACCRUED_EXPENSES, employer),
-                ],
-            });
+                memo: "Salaries".into(),
+                lines,
+            },
+        ));
+        let employer = round2(r.data.lines.iter().map(|l| l.employer_costs).sum());
+        if !employer.is_zero() {
+            // shortcut: employer costs are paid outside payroll, so both bases book them at the month end;
+            // date them by their payment on the cash basis once payroll records that payment.
+            out.push((
+                None,
+                Posting {
+                    date: month_end,
+                    source: "payroll",
+                    source_id: Some(r.id),
+                    reference: reference.clone(),
+                    memo: "Employer contributions".into(),
+                    lines: vec![
+                        PostLine::debit(acct::SALARIES, employer),
+                        PostLine::credit(acct::ACCRUED_EXPENSES, employer),
+                    ],
+                },
+            ));
         }
         if let Some(paid) = r.data.paid_on.as_deref().and_then(v::parse_date) {
-            out.push(Posting {
+            let posting = |debit: &str| Posting {
                 date: paid,
                 source: "payroll",
                 source_id: Some(r.id),
                 reference: reference.clone(),
                 memo: "Salaries paid".into(),
-                lines: vec![PostLine::debit(acct::SALARIES_PAYABLE, net), PostLine::credit(pay_account, net)],
-            });
+                lines: vec![PostLine::debit(debit, net), PostLine::credit(pay_account, net)],
+            };
+            out.push((accrual, posting(acct::SALARIES_PAYABLE)));
+            out.push((Some(Basis::Cash), posting(acct::SALARIES)));
         }
         // Gratuity provision: re-measured to the accrued amount at each payroll month end.
+        for l in &r.data.lines {
+            *unpaid.entry(l.employee_id).or_default() += l.leave_days;
+        }
         let mut provision = Decimal::ZERO;
         for line in r.data.lines.iter().filter(|l| l.nationality != "AE") {
-            let Some(e) = employees.iter().find(|e| e.id == line.employee_id) else { continue };
+            let Some(e) = employees.get(&line.employee_id) else { continue };
             let Some(joining) = v::parse_date(&e.data.joining_date) else { continue };
             let until = e.data.end_date.as_deref().and_then(v::parse_date).map_or(month_end, |l| l.min(month_end));
-            let unpaid = unpaid_days(runs, e.id, month_end);
-            let accrued = gratuity(line.basic, joining, until, unpaid, false).1;
+            let accrued = gratuity(line.basic, joining, until, unpaid[&e.id], false).1;
             let before = provided.insert(e.id, accrued).unwrap_or_default();
             provision += accrued - before;
         }
         let provision = round2(provision);
         if provision > Decimal::ZERO {
-            out.push(Posting {
-                date: month_end,
-                source: "payroll",
-                source_id: Some(r.id),
-                reference,
-                memo: "End-of-service gratuity provision".into(),
-                lines: vec![
-                    PostLine::debit(acct::GRATUITY, provision),
-                    PostLine::credit(acct::GRATUITY_PROVISION, provision),
-                ],
-            });
+            out.push((
+                accrual,
+                Posting {
+                    date: month_end,
+                    source: "payroll",
+                    source_id: Some(r.id),
+                    reference,
+                    memo: "End-of-service gratuity provision".into(),
+                    lines: vec![
+                        PostLine::debit(acct::GRATUITY, provision),
+                        PostLine::credit(acct::GRATUITY_PROVISION, provision),
+                    ],
+                },
+            ));
         }
     }
     out
@@ -943,7 +965,7 @@ async fn get_sif(
         return Err(AppError::conflict("payroll_settings_missing", "Add the employer WPS details in payroll settings"));
     }
     let (content, name) = sif(&settings, run.month, &run.data.lines, uae_now());
-    ctx.audit(&st.db, "payroll.sif_created", json!({ "run_id": id, "file": name })).await;
+    ctx.audit(&st.db, "payroll.sif_created", json!({ "run_id": id })).await; // the name holds the employer id
     // JSON, because the file name carries the creation time and must match the SCR record.
     Ok(Json(json!({ "name": name, "content": content })).into_response())
 }
@@ -1214,10 +1236,21 @@ mod tests {
             mk(date!(2026 - 11 - 01), "approved", None),
             mk(date!(2026 - 12 - 01), "draft", None),
         ];
-        let posts = run_postings(&runs, &[employee], "1010");
-        assert!(posts.iter().all(Posting::is_balanced));
+        let tagged = run_postings(&runs, &[employee], "1010");
+        let on = |basis: Basis| -> Vec<&Posting> {
+            tagged.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p).collect()
+        };
+        let posts = on(Basis::Accrual);
+        assert!(posts.iter().all(|p| p.is_balanced()));
         assert_eq!(posts.iter().filter(|p| p.memo == "Salaries").count(), 2, "drafts are not booked");
         assert_eq!(posts.iter().filter(|p| p.memo == "Salaries paid").count(), 1);
+        // Cash basis: only the October payment, as salary cost on the day it was paid.
+        let cash = on(Basis::Cash);
+        assert_eq!(cash.len(), 1);
+        assert_eq!(
+            (cash[0].date, &cash[0].lines[0]),
+            (date!(2026 - 10 - 28), &PostLine::debit(acct::SALARIES, d("6150")))
+        );
         let provisions: Vec<Decimal> =
             posts.iter().filter(|p| p.memo.starts_with("End-of-service")).map(|p| p.lines[0].debit).collect();
         // October catches up from the joining date; November adds about one month (21 days / 12).

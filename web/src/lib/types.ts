@@ -389,6 +389,8 @@ export type VatBoxId = (typeof VAT_BOXES)[number];
 export const FTA_PREFILLED_BOXES: VatBoxId[] = ['2', '6'];
 /** Adjustments on boxes 1a–1g reduce output tax (bad debt relief etc.), so they must be ≤ 0. */
 export const NON_POSITIVE_ADJUSTMENT_BOXES: VatBoxId[] = ['1a', '1b', '1c', '1d', '1e', '1f', '1g'];
+/** Boxes that take an adjustment (the server's list); 8 and 11 only show the computed totals. */
+export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXES, '7', '9', '10'];
 export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null; adjustment: string | null };
 export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'foreign_tax_credit'] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];

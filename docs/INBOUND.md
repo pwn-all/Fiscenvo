@@ -82,7 +82,7 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 | POST | `/api/companies/:cid/inbound` | Accountant+. `{ xml, filename? }` → detail (`status: ready \| invalid`). |
 | GET | `/api/companies/:cid/inbound/:id` | Detail, with `parsed` (lines, taxes, totals) and `suggestion` (treatment, category). |
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |
-| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, allow_duplicate? }` → `{ inbound, expense }`. Errors: `409 not_ready`, `409 duplicate`, `409 credit_note`. |
+| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, allow_duplicate? }` → `{ inbound, expense }`. Errors: `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 credit_note`. |
 | POST | `/api/companies/:cid/inbound/:id/dismiss` | Accountant+. |
 | GET, POST, DELETE | `/api/companies/:cid/inbox` | Admin+. Status; create or replace the address (returns `{ url }` once); turn off. |
 | POST | `/api/inbound/:token` | Public delivery endpoint. Raw XML body. |

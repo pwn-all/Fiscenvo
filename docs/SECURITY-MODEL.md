@@ -24,6 +24,9 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
   the tax calendar (VAT period length, period start, financial year end) and filing statuses. Reminders
   need the calendar while nobody is logged in. Everything a customer, line item, amount, address,
   identifier, note, receipt, logo, tax figure or credential contains is encrypted.
+  The audit log (`audit_log.details`) is plaintext too, so it holds only row ids, statuses, counts
+  and such metadata; migration 0035 stripped amounts, file names, filing references and mail server
+  hosts that older versions logged there.
 - Browser fingerprinting is a weak signal on its own. It is one layer among several (see below).
 
 ## Primitives

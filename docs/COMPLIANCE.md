@@ -149,7 +149,7 @@ Design: [SECURITY-MODEL.md → Data residency](SECURITY-MODEL.md#data-residency)
 Details: [OPERATIONS.md](OPERATIONS.md).
 
 - **No single point of failure in the application:** rate limits and replay protection live in
-  PostgreSQL; background jobs take advisory locks, so any number of instances can run.
+  PostgreSQL; background jobs take leases and row locks there, so any number of instances can run.
 - **Backups and recovery:** WAL archiving with point-in-time recovery, encrypted, kept in the UAE;
   suggested RTO and RPO; a restore drill procedure.
 - **Key continuity:** company recovery keys and their custody, so data stays recoverable if owners

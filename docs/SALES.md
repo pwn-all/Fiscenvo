@@ -93,7 +93,8 @@ RecurringIn = { name?: string; template: InvoiceInput; frequency: "weekly"|"mont
 
 Dates are counted from the start, so month ends never drift (31 Jan → 28/29 Feb → 31 Mar).
 Each run creates an invoice dated on its run date, due after `due_days`, issued and emailed when
-enabled.
+enabled. Through an API token, creating or updating a schedule with `auto_issue` or `auto_send` needs
+the `full` scope (`403 insufficient_scope`), as the matching MCP tool does.
 
 ## Automation without server-held keys
 
@@ -103,10 +104,12 @@ assistants: [MESSENGERS.md](MESSENGERS.md), [OUTREACH.md](OUTREACH.md)), so due 
 the company (and which an API token or an external scheduler can call). Sales automation does:
 
 1. **Recurring runs**, catching up missed dates (up to 36 per schedule per call). Each run is claimed
-   under a row lock (`FOR UPDATE SKIP LOCKED`) with a unique `(schedule, date)` row before the invoice
-   exists, so concurrent callers never bill twice. If the draft cannot be created, the claim is
-   released and the schedule is paused with the reason; if issuing fails, the draft stays linked and
-   the schedule is paused.
+   under a row lock (`FOR UPDATE SKIP LOCKED`) with a unique `(schedule, date)` row, and the claim, the
+   draft and the next date commit together, so concurrent callers never bill twice and an interrupted
+   run (crash, closed tab) never skips a date. If the draft cannot be created, nothing is claimed and
+   the schedule is paused with the reason; if issuing fails, the draft stays linked and the schedule
+   is paused. Issuing and emailing follow the commit: if they are interrupted, the draft is there to
+   issue and send by hand.
 2. **Payment reminders** for overdue issued invoices with a customer email.
 
 ## Payment reminders

@@ -4,6 +4,7 @@ mod common;
 use axum::http::StatusCode;
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 async fn company(b: &mut Browser) -> String {
@@ -165,6 +166,29 @@ async fn payroll_wps_and_gratuity() {
     assert_eq!(ravi_g["entitlement"], "16800.00");
     let lena_g = g["employees"].as_array().unwrap().iter().find(|e| e["name"] == "Lena Haddad").unwrap().clone();
     assert_eq!(lena_g["entitlement"], "0.00", "no gratuity before one year");
+
+    // December pay, paid in January: a cost of December on the accrual basis, of January on the cash
+    // basis; the gratuity provision is accrual only.
+    let dec = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let dec_id = dec["id"].as_str().unwrap();
+    assert_eq!(dec["totals"]["net"], "20000.00", "8,500 + 11,500 for full months");
+    ceo.ok("POST", &format!("{base}/payroll/runs/{dec_id}/approve"), None).await;
+    ceo.ok("POST", &format!("{base}/payroll/runs/{dec_id}/paid"), Some(json!({ "date": "2027-01-05" }))).await;
+    let mut costs = async |from: &str, to: &str, basis: &str| {
+        let q = format!("{base}/ledger/reports/profit-and-loss?from={from}&to={to}&basis={basis}");
+        let pl = ceo.ok("GET", &q, None).await;
+        let amount = |code: &str| {
+            let line = pl["lines"].as_array().unwrap().iter().find(|l| l["code"] == code);
+            line.map_or(Decimal::ZERO, |l| l["amount"].as_str().unwrap().parse().unwrap())
+        };
+        (amount("6300"), amount("6310"))
+    };
+    let (dec_accrual, gratuity) = costs("2026-12-01", "2026-12-31", "accrual").await;
+    assert!(dec_accrual == Decimal::from(20000) && gratuity > Decimal::ZERO, "{dec_accrual} {gratuity}");
+    assert_eq!(costs("2026-12-01", "2026-12-31", "cash").await, (Decimal::ZERO, Decimal::ZERO));
+    assert_eq!(costs("2027-01-01", "2027-01-31", "cash").await, (Decimal::from(20000), Decimal::ZERO));
+    assert_eq!(costs("2027-01-01", "2027-01-31", "accrual").await, (Decimal::ZERO, Decimal::ZERO));
+    assert_eq!(costs("2026-01-01", "2026-12-31", "cash").await, ("14366.67".parse().unwrap(), Decimal::ZERO));
 
     // Key rotation keeps payroll readable.
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;

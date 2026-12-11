@@ -121,10 +121,11 @@ Both return JSON:
 { "id": "asp-reference", "status": "submitted | accepted | delivered | rejected | failed", "message": "optional detail" }
 ```
 
-- `2xx` → state from `status` (`delivered` is shown as accepted).
+- `2xx` with a JSON object carrying `id` → state from `status` (`delivered` is shown as accepted).
 - `4xx` → the document is marked *rejected* and `message` is shown to the user.
-- `5xx` or network errors → nothing changes; the user sees the error and can retry. The
-  `Idempotency-Key` makes retries safe.
+- Anything else (`5xx`, a redirect, a `2xx` that is not JSON or has no `id`) or network errors → nothing
+  changes; the user sees the error (`424 asp_error`) and can retry. The `Idempotency-Key` makes retries safe.
+  A document recorded as submitted without a reference (older versions) can be submitted again.
 
 Native adapters for specific ASPs are welcome as contributions: implement them in
 [`backend/src/asp.rs`](../backend/src/asp.rs).

@@ -448,6 +448,21 @@ pub async fn insert(
     date: Date,
     file: Option<(&[u8], &str)>,
 ) -> AppResult<StoredExpense> {
+    let (e, tx) = insert_tx(st, ctx, data, date, file).await?;
+    tx.commit().await?;
+    inserted(st, ctx, &e).await;
+    Ok(e)
+}
+
+/// `insert` with its transaction left open, so a conversion commits the expense together with marking
+/// its source; call `inserted` once committed.
+pub async fn insert_tx(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    data: ExpenseData,
+    date: Date,
+    file: Option<(&[u8], &str)>,
+) -> AppResult<(StoredExpense, sqlx::Transaction<'static, sqlx::Postgres>)> {
     filings::ensure_unlocked(&st.db, ctx.id, date).await?;
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let id = Uuid::now_v7();
@@ -466,10 +481,6 @@ pub async fn insert(
     .bind(ctx.auth.user_id)
     .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "expense.created", json!({ "expense_id": id, "approval": approval })).await;
-    let event = json!({ "object": "expense", "id": id, "status": approval.as_deref().unwrap_or("recorded") });
-    crate::webhooks::emit(st, ctx.id, "expense.created", event).await;
     let e = StoredExpense {
         id,
         data,
@@ -481,10 +492,17 @@ pub async fn insert(
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     };
+    Ok((e, tx))
+}
+
+/// Audit entry, webhook and approvers' notice for a committed new expense.
+pub async fn inserted(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) {
+    ctx.audit(&st.db, "expense.created", json!({ "expense_id": e.id, "approval": e.approval })).await;
+    let event = json!({ "object": "expense", "id": e.id, "status": e.approval.as_deref().unwrap_or("recorded") });
+    crate::webhooks::emit(st, ctx.id, "expense.created", event).await;
     if e.approval.is_some() {
-        purchasing::notify_submitted(st, ctx, &e).await;
+        purchasing::notify_submitted(st, ctx, e).await;
     }
-    Ok(e)
 }
 
 pub fn to_json(e: &StoredExpense) -> Value {

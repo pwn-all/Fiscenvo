@@ -143,10 +143,8 @@ async fn bank_import_and_reconciliation() {
     let paid = ceo.ok("GET", &format!("{base}/invoices/{}", inv1["id"].as_str().unwrap()), None).await;
     assert_eq!(paid["payment_status"], "paid");
     assert_eq!(paid["payments"].as_array().unwrap().len(), 1, "exactly one payment recorded");
-    assert_eq!(
-        (paid["payments"][0]["method"].as_str(), paid["payments"][0]["reference"].as_str()),
-        (Some("30"), Some("R1"))
-    );
+    assert_eq!(paid["payments"][0]["method"], "30");
+    assert!(paid["payments"][0]["reference"].as_str().unwrap().starts_with("R1 · "), "the bank reference and the line");
     let again = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(None, CSV))).await;
     assert_eq!((again["imported"].as_u64(), again["duplicates"].as_u64()), (Some(0), Some(5)));
     let mapped = ceo.ok("GET", &format!("{bank}/accounts"), None).await;
@@ -305,4 +303,118 @@ async fn bank_import_and_reconciliation() {
     assert_eq!(again["duplicates"], 5);
     let (status, _) = ceo.call("DELETE", &format!("{bank}/accounts/{acc_id}"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "an account with reconciled lines cannot be deleted");
+}
+
+/// A line is reconciled once, for what it says: a wrong amount cannot pay an imported bill, two matches
+/// at once give one 409, and a retry reuses the payment an interrupted match left instead of adding one.
+#[tokio::test]
+async fn bank_match_is_exact_and_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("once-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, bank) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/bank"));
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let (x, y) = (issue(&mut ceo, &base, &customer).await, issue(&mut ceo, &base, &customer).await);
+    let bill = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-11-20", "supplier_name": "Gulf Supplies", "document_number": "B-1", "description": "Stock",
+                         "category": "other", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" })),
+        )
+        .await;
+    let bill_id = bill["id"].as_str().unwrap().to_string();
+    // An open bill brought over at a cut-over (docs/MIGRATION.md): the bank match is its payment.
+    sqlx::query("UPDATE expenses SET imported_cutover = '2026-11-30' WHERE id = $1::uuid")
+        .bind(&bill_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let acc = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current" }))).await;
+    let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n05/12/2026;GULF SUPPLIES;P1;100.00;\n\
+                     06/12/2026;GULF SUPPLIES;P2;1,050.00;\n07/12/2026;TRANSFER FROM CLIENT;C1;;1,050.00\n";
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{}/import", acc["id"].as_str().unwrap()),
+        Some(json!({ "content": statement, "filename": "statement" })),
+    )
+    .await;
+    let tx = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions"), None).await);
+    let line = |r: &str| tx[r]["id"].as_str().unwrap().to_string();
+    let matching = |r: &str| format!("{bank}/transactions/{}/match", line(r));
+
+    // Money out: an imported bill is paid only by exactly what it owes.
+    let to_bill = |amount: Option<&str>| json!({ "links": [{ "kind": "expense", "id": bill_id, "amount": amount }] });
+    let (status, err) = ceo.call("POST", &matching("P1"), Some(to_bill(None))).await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_amount_mismatch")),
+        "AED 100 does not pay an AED 1,050 bill"
+    );
+    let (status, err) = ceo.call("POST", &matching("P1"), Some(to_bill(Some("1050")))).await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount"))
+    );
+    let bill_path = format!("{base}/expenses/{bill_id}");
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null, "nothing was paid");
+    assert_eq!(ceo.ok("POST", &matching("P2"), Some(to_bill(None))).await["status"], "matched");
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], "2026-12-06");
+
+    // Money in: two different matches of one line at once; one wins, nothing lands on the other invoice.
+    let to = |inv: &Value| json!({ "links": [{ "kind": "invoice", "id": inv["id"] }] });
+    let (path, reset) = (matching("C1"), format!("{bank}/transactions/{}/reset", line("C1")));
+    let mut tab = ceo.clone();
+    let (a, b) = tokio::join!(ceo.call("POST", &path, Some(to(&x))), tab.call("POST", &path, Some(to(&y))));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    let (x_path, y_path) = (
+        format!("{base}/invoices/{}", x["id"].as_str().unwrap()),
+        format!("{base}/invoices/{}", y["id"].as_str().unwrap()),
+    );
+    let paid = |v: &Value| v["payments"].as_array().unwrap().len();
+    let both = paid(&ceo.ok("GET", &x_path, None).await) + paid(&ceo.ok("GET", &y_path, None).await);
+    assert_eq!(both, 1, "one payment in total");
+    ceo.ok("POST", &reset, None).await;
+    assert_eq!(paid(&ceo.ok("GET", &x_path, None).await) + paid(&ceo.ok("GET", &y_path, None).await), 0);
+
+    // A match interrupted after recording its payment: the retry reuses it, or replaces it when the
+    // amount changed, and never adds a second one.
+    let leftover = |amount: &str| json!({ "date": "2026-12-07", "amount": amount, "method": "30", "reference": format!("C1 · {}", line("C1")) });
+    let pay = format!("{x_path}/payments");
+    let left = ceo.ok("POST", &pay, Some(leftover("1050"))).await["payments"][0]["id"].clone();
+    let m = ceo.ok("POST", &path, Some(to(&x))).await;
+    let inv = ceo.ok("GET", &x_path, None).await;
+    assert_eq!((paid(&inv), inv["payment_status"].as_str()), (1, Some("paid")));
+    assert_eq!(m["links"][0]["payment_id"], left, "the payment is reused");
+    ceo.ok("POST", &reset, None).await;
+    ceo.ok("POST", &pay, Some(leftover("400"))).await;
+    ceo.ok("POST", &path, Some(to(&x))).await;
+    let inv = ceo.ok("GET", &x_path, None).await;
+    assert_eq!((paid(&inv), inv["payments"][0]["amount"].as_str()), (1, Some("1050.00")), "replaced: {inv}");
 }

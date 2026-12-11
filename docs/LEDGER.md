@@ -26,6 +26,8 @@ basis), 8000 Corporate Tax. Admins add custom 4-digit accounts; the first digit 
 | Revenue | On the invoice date, or spread by days over the invoice's service period (`period_start`–`period_end`), or on an earlier/later date of supply | When the payment is received |
 | Costs | On the expense date, or spread by days over the expense's service period | On `paid_at` (default: the expense date) |
 | Capital purchases | Fixed asset (1500), depreciated monthly | Cost when paid (no depreciation) |
+| Payroll | Pay at the run's month end through 2200 Salaries payable; gratuity provision (2300) | Net pay when the run is paid; no provision |
+| Asset sales | Gain or loss on disposal | Proceeds when received (4100) |
 | Availability | Always | Revenue measured on the cash basis up to AED 3,000,000 |
 
 The company setting is the default; every report and `profit_and_loss` can show either basis.
@@ -87,8 +89,9 @@ computation: `deductibility` (`normal`, `client_entertainment` — default for t
 category —, `staff_entertainment`, `fine_penalty`, `donation_non_qualifying`, `donation_qualifying`,
 `bribe`, `distribution`, `corporate_tax`, `foreign_tax`, `owner_drawings`, `pension`),
 `private_percent` (owner's private use) and `connected_person`. `ProfitAndLoss.tax` sums the P&L
-cost of the period per tag, the private share and the connected-person total (depreciation of a
-capitalised expense counts against that expense's tags).
+cost of the period per tag (business share only), the private share and the connected-person total
+(depreciation of a capitalised expense counts against that expense's tags). So a cost that is 50%
+private is never added back beyond its amount: the private half, plus the business half by its tag.
 
 ## API
 
@@ -119,7 +122,8 @@ operating_expenses / tax, `amount`), totals (`revenue`, `cost_of_sales`, `gross_
 `operating_expenses`, `other_income`, `profit_before_tax`, `corporate_tax`, `net_profit`),
 `income_accrual_basis` and `income_cash_basis` (all income of the period on each basis, for the
 AED 3m cash-basis and Small Business Relief tests and the AED 50m IFRS for SMEs test),
-`disposal_proceeds`, and `tax` (see above). Rust callers use `ledger::profit_and_loss`.
+`disposal_proceeds` (sale proceeds this basis's income does not hold yet: accrual, the proceeds minus
+the gain; cash, none; so threshold revenue counts each sale once), and `tax` (see above). Rust callers use `ledger::profit_and_loss`.
 
 Agent and MCP tools: `get_profit_and_loss`, `get_balance_sheet`, `get_trial_balance`,
 `get_account_ledger`, `list_fixed_assets` (read), `create_journal_entry`, `create_fixed_asset`
@@ -133,5 +137,7 @@ Only ids, `expense_id` links and timestamps are plaintext.
 
 ## Known limits
 
-- Payments in a foreign currency use the invoice rate: no realised exchange differences yet.
+- Payments in a foreign currency use the invoice rate: no realised exchange differences yet. For the
+  same reason credit is applied only between documents with the same exchange rate
+  (`409 exchange_rate_mismatch`); otherwise record a refund on the credit note and a payment on the invoice.
 - Other modules may post to account codes outside the chart; they appear under their code.

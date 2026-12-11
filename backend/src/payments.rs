@@ -34,6 +34,29 @@ pub struct OnlinePayment {
     pub active: bool,
     pub created_at: String,
     pub last_checked_at: Option<String>,
+    /// Links switched off in the last day: a Checkout session opened on one before can still be paid
+    /// (sessions live 24 h), so they are still reconciled.
+    pub retired: Vec<RetiredLink>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct RetiredLink {
+    pub link_id: String,
+    pub at: String,
+}
+
+impl OnlinePayment {
+    fn retire(&mut self) {
+        self.active = false;
+        self.retired.push(RetiredLink { link_id: self.link_id.clone(), at: rfc3339(OffsetDateTime::now_utc()) });
+    }
+}
+
+/// Whether a retired link may still receive a payment.
+fn retired_recently(r: &RetiredLink) -> bool {
+    OffsetDateTime::parse(&r.at, &time::format_description::well_known::Rfc3339)
+        .is_ok_and(|t| OffsetDateTime::now_utc() - t < time::Duration::hours(24))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -193,14 +216,21 @@ pub async fn create_for(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<
     if !s.issued() || s.kind != "invoice" {
         return Err(AppError::conflict("conflict", "Only issued invoices can be paid online"));
     }
+    // The current (or a retired) link may have been paid since the last sync: record that first.
+    sync_one(st, ctx, &mut s, true).await?;
     let due = s.doc.totals().due;
     if due <= Decimal::ZERO {
         return Err(AppError::conflict("conflict", "Nothing is due on this invoice"));
     }
     let currency = s.doc.input.currency.to_ascii_lowercase();
     let cents = minor_units(due, &s.doc.input.currency)?;
-    if let Some(old) = s.doc.online_payment.as_ref().filter(|o| o.active) {
-        deactivate(st, key, &old.link_id).await;
+    let mut retired = Vec::new();
+    if let Some(old) = s.doc.online_payment.as_mut() {
+        if old.active {
+            deactivate(st, key, &old.link_id).await;
+            old.retire();
+        }
+        retired = std::mem::take(&mut old.retired);
     }
     let seller = s.doc.seller.as_ref().map(|p| p.display_name().to_string()).unwrap_or_default();
     let number = s.number.clone().unwrap_or_default();
@@ -249,9 +279,10 @@ pub async fn create_for(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<
         active: true,
         created_at: rfc3339(OffsetDateTime::now_utc()),
         last_checked_at: None,
+        retired,
     });
-    invoices::save(st, ctx, &s).await?;
-    ctx.audit(&st.db, "payments.link_created", json!({ "invoice_id": id, "amount": due })).await;
+    invoices::save(st, ctx, &mut s).await?;
+    ctx.audit(&st.db, "payments.link_created", json!({ "invoice_id": id })).await;
     Ok(s)
 }
 
@@ -271,20 +302,28 @@ async fn remove_link(
     ctx.require(Role::Accountant)?;
     let mut s = invoices::load(&st, &ctx, id).await?;
     let Some(link) = s.doc.online_payment.as_mut().filter(|o| o.active) else { return Ok(Json(s.to_json(None))) };
-    link.active = false;
+    link.retire();
     let link_id = link.link_id.clone();
     if let Ok(key) = require_stripe(&load_settings(&st, &ctx).await?) {
         deactivate(&st, key, &link_id).await;
     }
-    invoices::save(&st, &ctx, &s).await?;
+    invoices::save(&st, &ctx, &mut s).await?;
     ctx.audit(&st.db, "payments.link_deactivated", json!({ "invoice_id": id })).await;
     Ok(Json(s.to_json(None)))
 }
 
-/// Records paid Checkout Sessions of the invoice's active link. Returns how many payments were added.
-/// `force = false` checks at most once a minute per invoice.
+/// Records paid Checkout Sessions of the invoice's active link and of links retired in the last day.
+/// Returns how many payments were added. `force = false` checks at most once a minute per invoice.
 pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bool) -> AppResult<usize> {
-    let Some(link) = s.doc.online_payment.clone().filter(|o| o.active) else { return Ok(0) };
+    let Some(link) = s.doc.online_payment.clone() else { return Ok(0) };
+    let mut links: Vec<String> =
+        link.retired.iter().filter(|r| retired_recently(r)).map(|r| r.link_id.clone()).collect();
+    if link.active {
+        links.push(link.link_id.clone());
+    }
+    if links.is_empty() {
+        return Ok(0);
+    }
     let recent = link
         .last_checked_at
         .as_deref()
@@ -295,22 +334,27 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     }
     let settings = load_settings(st, ctx).await?;
     let Ok(key) = require_stripe(&settings) else { return Ok(0) };
-    let sessions = stripe(
-        st,
-        key,
-        reqwest::Method::GET,
-        "/v1/checkout/sessions",
-        &[("payment_link", link.link_id.clone()), ("status", "complete".into()), ("limit", "100".into())],
-    )
-    .await?;
-    let known: HashSet<String> = s.doc.payments.iter().filter_map(|p| p.reference.clone()).collect();
+    let mut sessions = Vec::new();
+    for link_id in links {
+        let found = stripe(
+            st,
+            key,
+            reqwest::Method::GET,
+            "/v1/checkout/sessions",
+            &[("payment_link", link_id), ("status", "complete".into()), ("limit", "100".into())],
+        )
+        .await?;
+        sessions.extend(found["data"].as_array().cloned().unwrap_or_default());
+    }
+    // A receipt is recorded once, whichever link it came through.
+    let mut known: HashSet<String> = s.doc.payments.iter().filter_map(|p| p.reference.clone()).collect();
     let mut added = 0;
-    for session in sessions["data"].as_array().into_iter().flatten() {
+    for session in &sessions {
         if session["payment_status"] != "paid" {
             continue;
         }
         let reference = session["payment_intent"].as_str().or(session["id"].as_str()).unwrap_or_default().to_string();
-        if reference.is_empty() || known.contains(&reference) {
+        if reference.is_empty() || !known.insert(reference.clone()) {
             continue;
         }
         let cents = session["amount_total"].as_i64().unwrap_or(0);
@@ -330,13 +374,12 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         });
         added += 1;
     }
-    let paid_in_full = s.doc.totals().due <= Decimal::ZERO;
     if let Some(l) = s.doc.online_payment.as_mut() {
         l.last_checked_at = Some(rfc3339(OffsetDateTime::now_utc()));
-        if added > 0 || paid_in_full {
-            l.active = false; // a link accepts exactly one payment
-        }
+        l.retired.retain(retired_recently);
     }
+    // The amount due changed (or the link was paid): switch off a link that no longer matches it.
+    after_manual_payment(st, ctx, s).await;
     invoices::save(st, ctx, s).await?;
     if added > 0 {
         ctx.audit(&st.db, "payments.online_recorded", json!({ "invoice_id": s.id, "count": added })).await;
@@ -350,7 +393,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
 async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let mut recorded = 0;
     for mut s in invoices::load_all(&st, &ctx).await? {
-        if s.doc.online_payment.as_ref().is_some_and(|o| o.active) {
+        if s.doc.online_payment.as_ref().is_some_and(|o| o.active || o.retired.iter().any(retired_recently)) {
             recorded += sync_one(&st, &ctx, &mut s, false).await.unwrap_or_else(|e| {
                 tracing::warn!("payment sync failed for invoice {}: {e:?}", s.id);
                 0
@@ -364,7 +407,7 @@ async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
 pub async fn after_manual_payment(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) {
     let due = s.doc.totals().due;
     let Some(link) = s.doc.online_payment.as_mut().filter(|o| o.active && o.amount != due) else { return };
-    link.active = false;
+    link.retire();
     let link_id = link.link_id.clone();
     if let Ok(settings) = load_settings(st, ctx).await {
         if let Ok(key) = require_stripe(&settings) {

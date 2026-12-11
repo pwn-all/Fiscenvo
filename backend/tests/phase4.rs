@@ -216,6 +216,50 @@ async fn payments_and_agent() {
         stripe.lock().unwrap().requests.iter().any(|r| r.0 == "/v1/payment_links/plink_2" && r.2 == "active=false")
     );
 
+    // Paid but not synced yet: asking for a new link records the payment instead of replacing the link.
+    let session = |link: &str, pi: &str| {
+        json!({ "id": format!("cs_{pi}"), "payment_link": link, "payment_status": "paid", "amount_total": 105000,
+                "payment_intent": pi, "created": 1_796_000_000 })
+    };
+    let inv3_id = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv3_id}/payment-link"), None).await;
+    stripe.lock().unwrap().paid.push(session("plink_3", "pi_3"));
+    let (status, _) = ceo.call("POST", &format!("{base}/invoices/{inv3_id}/payment-link"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "nothing is due any more");
+    let inv3 = ceo.ok("GET", &format!("{base}/invoices/{inv3_id}"), None).await;
+    assert_eq!(
+        (inv3["payment_status"].as_str(), inv3["payments"][0]["reference"].as_str()),
+        (Some("paid"), Some("pi_3"))
+    );
+    assert_eq!(stripe.lock().unwrap().links, 3, "no second link was created");
+    // A replaced link paid afterwards (its Checkout session was already open) is still recorded once.
+    let inv4_id = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv4_id}/payment-link"), None).await;
+    let replaced = ceo.ok("POST", &format!("{base}/invoices/{inv4_id}/payment-link"), None).await;
+    assert_eq!(replaced["online_payment"]["url"], "https://buy.stripe.com/test_5");
+    stripe.lock().unwrap().paid.push(session("plink_4", "pi_4"));
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 1);
+    let inv4 = ceo.ok("GET", &format!("{base}/invoices/{inv4_id}"), None).await;
+    assert_eq!(
+        (inv4["payment_status"].as_str(), inv4["payments"][0]["reference"].as_str()),
+        (Some("paid"), Some("pi_4"))
+    );
+    assert_eq!(inv4["online_payment"]["active"], false);
+    assert!(
+        stripe.lock().unwrap().requests.iter().any(|r| r.0 == "/v1/payment_links/plink_5" && r.2 == "active=false"),
+        "the current link cannot take the money a second time"
+    );
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 0);
+    // The link-created audit entry carries no amount (audit details are plaintext).
+    let amount: Option<String> = sqlx::query_scalar(
+        "SELECT details->>'amount' FROM audit_log WHERE company_id = $1::uuid AND action = 'payments.link_created' LIMIT 1",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(amount, None);
+
     // --- AI agent --------------------------------------------------------------------------------
     let (status, err) = ceo.call("POST", &format!("{base}/chats"), Some(json!({ "message": "hi" }))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("ai_disabled")));

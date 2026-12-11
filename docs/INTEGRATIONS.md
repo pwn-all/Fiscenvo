@@ -44,7 +44,7 @@ afterwards. Audited as `ai.disabled`.
   | Scope | HTTP API | MCP tools |
   | ----- | -------- | --------- |
   | `read` | `GET` only | read tools |
-  | `write` | no `DELETE`, no POST to `…/issue`, `…/submit`, `…/send`, `…/approve`, `…/reopen`, `…/mark-filed`, `…/file`, `…/finalize`, `…/pay`, no settings `PUT` | read and write tools |
+  | `write` | no `DELETE`, no POST to `…/issue`, `…/submit`, `…/email`, `…/approve`, `…/reopen`, `…/mark-filed`, `…/paid`, no settings `PUT` (company settings and any `…/settings`), no recurring schedule with `auto_issue` or `auto_send` (create or update) | read and write tools |
   | `full` | everything the role allows | all tools, including critical ones |
 
 - **Never reachable with a token:** account endpoints (`/api/auth/*`), company creation, team and

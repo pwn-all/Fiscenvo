@@ -49,6 +49,8 @@ accounting basis**:
     - credit card: when the card bill is settled;
     - cheque: when it is cashed (each post-dated rent cheque counts when it clears).
   - Capital purchases are deducted when paid; there is no depreciation (CTGDTI1 §10.3.7).
+  - Salaries are deducted when the pay run is paid (December pay paid in January counts in January).
+    Payroll and gratuity provisions exist only on the accrual basis; gratuity counts when paid out.
 - **Choosing and switching the basis.**
   - The basis is chosen in each return (CTGTXR1 §4.1.4).
   - Above AED 3m of cash revenue, the accrual basis is required.
@@ -88,6 +90,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - The accrual basis is the default.
    - The cash basis is accepted only within the AED 3m limit, or with FTA approval.
    - The accrual "revenue" used for thresholds includes all income, net of VAT.
+   - Asset sale proceeds count in that revenue once, in full, on both bases (the accrual gain is not
+     counted again).
 4. **Accounting income** comes from the ledger on the chosen basis. On the accrual basis that includes:
    - prepayments, accruals and deferred revenue;
    - depreciation of capital items;
@@ -99,7 +103,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - In full: fines and penalties (except compensation for damages or breach of contract),
      non-qualifying donations, bribes, distributions, Corporate Tax, foreign tax, and a natural-person
      owner's drawings (Art. 33).
-   - The owner's private share of mixed costs.
+   - The owner's private share of mixed costs. The rules above apply to the business share only, so a
+     cost is never added back beyond its amount.
    - Payments to connected persons above market value (Art. 36; you assess the excess).
    - Costs of earning exempt income.
    - Exempt income is deducted only when it is included in accounting income.

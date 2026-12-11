@@ -305,22 +305,39 @@ pub async fn customer_map(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<
     Ok(map)
 }
 
-pub async fn save(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
-    save_all(st, ctx, &[s]).await
+pub async fn save(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    save_all(st, ctx, &mut [s]).await
 }
 
-/// Saves several documents in one transaction (both sides of an applied credit).
-async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &[&Stored]) -> AppResult<()> {
+/// The row changed after it was loaded: a write based on it would undo that change.
+fn changed() -> AppError {
+    AppError::conflict("invoice_changed", "The invoice changed meanwhile; reload and try again")
+}
+
+/// Saves several documents in one transaction (both sides of an applied credit), each only if it is
+/// unchanged since it was loaded (same `updated_at`); otherwise nothing is saved (409 `invoice_changed`).
+/// The new `updated_at` is set on each document, so it can be saved again.
+async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored]) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    for s in docs {
-        sqlx::query("UPDATE invoices SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
-            .bind(s.id)
-            .bind(ctx.id)
-            .bind(seal_doc(&ctx.dek, "invoices", s.id, &s.doc))
-            .execute(&mut *tx)
-            .await?;
+    let mut stamps = Vec::with_capacity(docs.len());
+    for s in docs.iter() {
+        // greatest(…): the revision always moves, even if the clock repeats a value.
+        let stamp: Option<OffsetDateTime> = sqlx::query_scalar(
+            "UPDATE invoices SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+             WHERE id = $1 AND company_id = $2 AND updated_at = $4 RETURNING updated_at",
+        )
+        .bind(s.id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "invoices", s.id, &s.doc))
+        .bind(s.updated_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+        stamps.push(stamp.ok_or_else(changed)?);
     }
     tx.commit().await?;
+    for (s, t) in docs.iter_mut().zip(stamps) {
+        s.updated_at = t;
+    }
     Ok(())
 }
 
@@ -557,6 +574,32 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(input): Input
     Ok((StatusCode::CREATED, Json(s.to_json(Some(&customer)))).into_response())
 }
 
+/// `insert_draft` inside the caller's transaction, returning the new id (a recurring run commits its
+/// claim and the draft together). The caller writes the audit entry.
+pub async fn insert_draft_in(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    db: &mut sqlx::PgConnection,
+    mut input: InvoiceInput,
+) -> AppResult<Uuid> {
+    ctx.require(Role::Accountant)?;
+    normalize(&mut input);
+    validate(&input)?;
+    customers::load(&st.db, ctx, input.customer_id.unwrap())
+        .await
+        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    let id = Uuid::now_v7();
+    let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
+    sqlx::query("INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(&doc.input.kind)
+        .bind(seal_doc(&ctx.dek, "invoices", id, &doc))
+        .execute(db)
+        .await?;
+    Ok(id)
+}
+
 /// Validates and stores a new draft (used by the API and the AI agent).
 pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput) -> AppResult<(Stored, Customer)> {
     ctx.require(Role::Accountant)?;
@@ -612,9 +655,8 @@ pub async fn update(
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     s.doc.input = input;
-    save(&st, &ctx, &s).await?;
+    save(&st, &ctx, &mut s).await?;
     ctx.audit(&st.db, "invoice.draft_updated", json!({ "invoice_id": id })).await;
-    s.updated_at = OffsetDateTime::now_utc();
     Ok(Json(s.to_json(Some(&customer))))
 }
 
@@ -689,19 +731,22 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     let mut tx = ctx.begin(&st.db).await?;
     let seq: i64 = sqlx::query_scalar(next_number).bind(ctx.id).fetch_one(&mut *tx).await?;
     let number = format!("{prefix}{seq:05}");
-    let updated = sqlx::query(
-        "UPDATE invoices SET status = 'issued', number = $3, data = $4, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND status = 'draft'",
+    // Only the draft as loaded is issued: an edit (or issue) committed meanwhile is never overwritten.
+    let updated: Result<Option<OffsetDateTime>, _> = sqlx::query_scalar(
+        "UPDATE invoices SET status = 'issued', number = $3, data = $4, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND status = 'draft' AND updated_at = $5 RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(&number)
     .bind(seal_doc(&ctx.dek, "invoices", id, &s.doc))
-    .execute(&mut *tx)
+    .bind(s.updated_at)
+    .fetch_optional(&mut *tx)
     .await;
     match updated {
-        Ok(r) if r.rows_affected() == 1 => {}
-        Ok(_) => return Err(AppError::conflict("conflict", "Already issued")),
+        Ok(Some(t)) => s.updated_at = t,
+        Ok(None) => return Err(changed()),
         Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
             return Err(AppError::conflict("conflict", format!("Number {number} is already used; change the prefix")));
         }
@@ -714,7 +759,6 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     crate::webhooks::emit(st, ctx.id, event, data).await;
     s.status = "issued".into();
     s.number = Some(number);
-    s.updated_at = OffsetDateTime::now_utc();
     // A credit note first settles what the customer still owes on the invoice it corrects; whatever
     // is left stays as credit to apply elsewhere or refund.
     if let Some(original) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
@@ -837,7 +881,7 @@ pub async fn record_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Paym
         applied_with: None,
     });
     crate::payments::after_manual_payment(st, ctx, &mut s).await;
-    save(st, ctx, &s).await?;
+    save(st, ctx, &mut s).await?;
     let action = if s.kind == "credit_note" { "invoice.refund_recorded" } else { "invoice.payment_recorded" };
     ctx.audit(&st.db, action, json!({ "invoice_id": id, "payment_id": pid })).await;
     emit_payment(st, ctx, &s, pid).await;
@@ -893,6 +937,14 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
     if !inv.issued() || inv.kind != "invoice" || a.currency != b.currency || a.customer_id != b.customer_id {
         return Err(AppError::field("invoice_id", "invalid"));
     }
+    // Applied credit is not posted (no money moves), so different AED values would leave a
+    // receivable balance with both documents settled; realised FX is not booked (docs/LEDGER.md).
+    if inv.doc.fx() != cn.doc.fx() {
+        return Err(AppError::conflict(
+            "exchange_rate_mismatch",
+            "The credit note and the invoice use different exchange rates; record a refund and a payment instead",
+        ));
+    }
     let open = cn.doc.totals().due.min(inv.doc.totals().due);
     let amount = round2(req.amount.unwrap_or(open));
     let date = req.date.unwrap_or_else(|| today().to_string());
@@ -918,7 +970,7 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
     inv.doc.payments.push(for_inv);
     cn.doc.payments.push(for_cn);
     crate::payments::after_manual_payment(st, ctx, &mut inv).await;
-    save_all(st, ctx, &[&inv, &cn]).await?;
+    save_all(st, ctx, &mut [&mut inv, &mut cn]).await?;
     ctx.audit(
         &st.db,
         "invoice.credit_applied",
@@ -955,9 +1007,9 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
         Some(other) => {
             let mut o = load(st, ctx, other).await?;
             o.doc.payments.retain(|p| p.id != pid);
-            save_all(st, ctx, &[&s, &o]).await?;
+            save_all(st, ctx, &mut [&mut s, &mut o]).await?;
         }
-        None => save(st, ctx, &s).await?,
+        None => save(st, ctx, &mut s).await?,
     }
     ctx.audit(&st.db, "invoice.payment_removed", json!({ "invoice_id": id, "payment_id": pid })).await;
     let status = s.payment_status(&s.doc.totals());
@@ -990,13 +1042,15 @@ pub async fn submit(
     if s.imported.is_some() {
         return Err(AppError::conflict("imported", "Documents brought over from another app are not e-invoiced here"));
     }
-    if ["submitted", "accepted"].contains(&s.doc.einvoice.status.as_str()) {
+    // Without a provider reference nothing can be refreshed, so the document may be sent again (same
+    // Idempotency-Key); older versions could record "submitted" without one.
+    if s.doc.einvoice.asp_ref.is_some() && ["submitted", "accepted"].contains(&s.doc.einvoice.status.as_str()) {
         return Err(AppError::conflict("conflict", "Already submitted"));
     }
     let settings = load_asp(&st, &ctx).await?;
     let xml = pint_ae::to_xml(s.number.as_deref().unwrap_or_default(), &s.doc)?;
     s.doc.einvoice = asp::submit(&st, &settings, &xml, s.doc.uuid.unwrap_or_default()).await?;
-    save(&st, &ctx, &s).await?;
+    save(&st, &ctx, &mut s).await?;
     ctx.audit(&st.db, "einvoice.submitted", json!({ "invoice_id": id, "status": s.doc.einvoice.status })).await;
     Ok(Json(s.to_json(None)))
 }
@@ -1011,7 +1065,7 @@ async fn refresh(
     let asp_ref = s.doc.einvoice.asp_ref.clone().ok_or_else(|| AppError::conflict("conflict", "Not submitted yet"))?;
     let settings = load_asp(&st, &ctx).await?;
     s.doc.einvoice = asp::status(&st, &settings, &asp_ref).await?;
-    save(&st, &ctx, &s).await?;
+    save(&st, &ctx, &mut s).await?;
     Ok(Json(s.to_json(None)))
 }
 

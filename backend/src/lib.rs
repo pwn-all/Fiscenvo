@@ -153,29 +153,39 @@ pub async fn audit(
 /// A lease on `key` for up to 10 minutes: `None` when another instance (or request) holds it. Keep the
 /// returned guard alive for the critical section. Unlike an advisory lock it holds no pool connection
 /// while the work runs (many companies automating at once could otherwise exhaust the pool). Released
-/// when dropped; expires on its own if the instance dies.
+/// when dropped; expires on its own if the instance dies. Work that may outlast it must stop in time.
 pub async fn try_lock(db: &PgPool, key: &str) -> Result<Option<Lease>, AppError> {
+    let owner = Uuid::new_v4();
     let got: Option<String> = sqlx::query_scalar(
-        "INSERT INTO job_leases (key, until) VALUES ($1, now() + interval '10 minutes') \
-         ON CONFLICT (key) DO UPDATE SET until = EXCLUDED.until WHERE job_leases.until < now() RETURNING key",
+        "INSERT INTO job_leases (key, until, owner) VALUES ($1, now() + interval '10 minutes', $2) \
+         ON CONFLICT (key) DO UPDATE SET until = EXCLUDED.until, owner = EXCLUDED.owner \
+         WHERE job_leases.until < now() RETURNING key",
     )
     .bind(key)
+    .bind(owner)
     .fetch_optional(db)
     .await?;
-    Ok(got.map(|key| Lease { db: db.clone(), key }))
+    Ok(got.map(|key| Lease { db: db.clone(), key, owner }))
 }
 
 pub struct Lease {
     db: PgPool,
     key: String,
+    /// This acquisition: once the lease expired and another took it over, releasing leaves theirs alone.
+    owner: Uuid,
 }
 
 impl Lease {
     /// Releases the lease now; dropping it releases it in the background.
     pub async fn release(mut self) {
         let key = std::mem::take(&mut self.key);
-        let _ = sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(key).execute(&self.db).await;
+        let _ = release_lease(&self.db, &key, self.owner).await;
     }
+}
+
+async fn release_lease(db: &PgPool, key: &str, owner: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM job_leases WHERE key = $1 AND owner = $2").bind(key).bind(owner).execute(db).await?;
+    Ok(())
 }
 
 impl Drop for Lease {
@@ -183,9 +193,9 @@ impl Drop for Lease {
         if self.key.is_empty() {
             return; // already released
         }
-        let (db, key) = (self.db.clone(), std::mem::take(&mut self.key));
+        let (db, key, owner) = (self.db.clone(), std::mem::take(&mut self.key), self.owner);
         tokio::spawn(async move {
-            let _ = sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(key).execute(&db).await;
+            let _ = release_lease(&db, &key, owner).await;
         });
     }
 }

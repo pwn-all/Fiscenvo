@@ -35,7 +35,8 @@ out of VAT.
   date on or before the cut-over is refused (`before_cutover`), and the carried prior payment cannot
   be deleted (`409 opening_settlement`).
 - **Bank.** Matching a bank line dated after the cut-over to an open imported bill sets its paid date
-  (bank transfer), so the payment posts; undoing the match clears it again.
+  (bank transfer), so the payment posts; undoing the match clears it again. The line must pay the
+  whole bill in its currency; part payments of imported bills are not supported.
 - **Backups.** A backup marks them with `imported_cutover`; restoring a backup skips them
   (`not_restorable`), since without their opening journal they would be booked twice.
 - **VAT.** They are left out of VAT returns here: their VAT was reported in the old app.

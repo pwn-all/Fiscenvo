@@ -259,18 +259,30 @@ pub async fn line_facts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<
     })
 }
 
-async fn save_tx(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<()> {
+/// Saves the line if its status is still `from` (what it was when loaded): whoever reconciled it in
+/// the meantime (another tab, automation, the assistant) wins and this gets a 409.
+async fn save_tx(st: &AppState, ctx: &CompanyCtx, t: &Tx, from: &str) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query(
-        "UPDATE bank_transactions SET data = $3, status = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+    save_line(&mut tx, ctx, t, from).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn save_line(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, t: &Tx, from: &str) -> AppResult<()> {
+    let done = sqlx::query(
+        "UPDATE bank_transactions SET data = $3, status = $4, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND status = $5",
     )
     .bind(t.id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "bank_transactions", t.id, &t.data))
     .bind(t.data.status())
-    .execute(&mut *tx)
+    .bind(from)
+    .execute(db)
     .await?;
-    tx.commit().await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it"));
+    }
     Ok(())
 }
 
@@ -1119,7 +1131,9 @@ fn require_open(t: &Tx) -> AppResult<()> {
     Ok(())
 }
 
-/// Matches a line to invoices (recording the payments) or expenses. All or nothing.
+/// Matches a line to invoices (recording the payments) or expenses. All or nothing: the line is claimed
+/// with the planned links before any document changes, so a second match of it (another tab,
+/// automation, the assistant) gets a 409; a failure undoes what was recorded and releases the line.
 async fn apply_match(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1135,9 +1149,10 @@ async fn apply_match(
     }
     let incoming = t.data.amount > Decimal::ZERO;
     let mut out = Vec::new();
+    // Per invoice link: the payment of an interrupted earlier match of this line, to replace.
+    let mut stale = Vec::new();
     if incoming {
         // Validate every allocation before recording anything.
-        let mut plan = Vec::new();
         let mut remaining = t.data.amount;
         for l in &links {
             if l.kind != "invoice" {
@@ -1147,35 +1162,27 @@ async fn apply_match(
             if !inv.issued() || inv.kind != "invoice" || inv.doc.input.currency != a.currency {
                 return Err(AppError::field("links", "invoice_not_payable"));
             }
-            let due = inv.doc.totals().due;
+            let earlier = inv.doc.payments.iter().find(|p| recorded_by(p, t.id));
+            let due = inv.doc.totals().due + earlier.map_or(Decimal::ZERO, |p| p.amount);
             let amount = round2(l.amount.unwrap_or(remaining.min(due)));
             if amount <= Decimal::ZERO || amount > due {
                 return Err(AppError::field("links", "amount_exceeds_due"));
             }
             remaining -= amount;
-            plan.push((inv, amount));
+            // That payment is reused, never recorded a second time.
+            let reused = earlier.filter(|p| p.amount == amount).map(|p| p.id);
+            stale.push(earlier.map(|p| p.id).filter(|_| reused.is_none()));
+            out.push(Link {
+                kind: "invoice".into(),
+                id: inv.id,
+                payment_id: reused,
+                amount,
+                label: inv.number.clone().unwrap_or_default(),
+                settled: false,
+            });
         }
         if !remaining.is_zero() {
             return Err(AppError::field("links", "allocations_must_equal_amount"));
-        }
-        let reference = t.data.reference.clone().unwrap_or_else(|| t.data.description.chars().take(100).collect());
-        for (inv, amount) in plan {
-            let payment =
-                PaymentIn { date: t.date.to_string(), amount, method: "30".into(), reference: Some(reference.clone()) };
-            match invoices::record_payment(st, ctx, inv.id, payment).await {
-                Ok(saved) => out.push(Link {
-                    kind: "invoice".into(),
-                    id: inv.id,
-                    payment_id: saved.doc.payments.last().map(|p| p.id),
-                    amount,
-                    label: inv.number.clone().unwrap_or_default(),
-                    settled: false,
-                }),
-                Err(e) => {
-                    undo_links(st, ctx, &out).await;
-                    return Err(e);
-                }
-            }
         }
     } else {
         let linked: HashSet<Uuid> = load_txs(st, ctx, None, Some("matched"))
@@ -1183,6 +1190,7 @@ async fn apply_match(
             .into_iter()
             .flat_map(|x| x.data.links.into_iter().map(|l| l.id))
             .collect();
+        let (paid, mut settling) = (-t.data.amount, Decimal::ZERO);
         for l in &links {
             if l.kind != "expense" {
                 return Err(AppError::field("links", "money_out_matches_expenses"));
@@ -1193,6 +1201,15 @@ async fn apply_match(
             let e = expenses::load_one(st, ctx, l.id).await?;
             // An imported bill posts only its payment, and only once it has a paid date: the match is it.
             let settle = e.imported.is_some_and(|c| t.date > c) && e.data.paid_at.is_none();
+            if settle {
+                // The ledger then pays what the bill owes out of this bank account: the money must be that.
+                // shortcut: no part payments of imported bills; add them when bills carry their own payments.
+                let owed = round2(e.data.net_amount + e.data.vat_amount);
+                if e.data.credit_note || e.data.currency != a.currency || round2(l.amount.unwrap_or(paid)) != owed {
+                    return Err(AppError::field("links", "bill_amount_mismatch"));
+                }
+                settling += owed;
+            }
             out.push(Link {
                 kind: "expense".into(),
                 id: e.id,
@@ -1202,31 +1219,80 @@ async fn apply_match(
                 settled: settle,
             });
         }
-        for l in out.iter().filter(|l| l.settled) {
-            let paid = Some((t.date.to_string(), "bank_transfer".to_string()));
-            if let Err(e) = expenses::set_paid(st, ctx, l.id, paid).await {
-                undo_links(st, ctx, &out).await;
-                return Err(e);
-            }
+        if settling > paid {
+            return Err(AppError::field("links", "allocations_must_equal_amount"));
         }
     }
+    let before = t.data.clone();
     t.data.links = out;
     t.data.by = by.map(str::to_string);
-    save_tx(st, ctx, t).await?;
+    save_tx(st, ctx, t, "unmatched").await?;
+    if let Err(e) = record_links(st, ctx, t, &stale).await {
+        undo_links(st, ctx, t.id, &t.data.links).await;
+        t.data = before;
+        if let Err(release) = save_tx(st, ctx, t, "matched").await {
+            tracing::warn!("bank: line {} stays matched after a failed match (undo it): {release:?}", t.id);
+        }
+        return Err(e);
+    }
     ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "links": t.data.links.len(), "by": by })).await;
     Ok(())
 }
 
+/// The document changes of a claimed match: payments on invoices (their ids saved on the line at the
+/// end) and paid dates on the imported bills it settles.
+async fn record_links(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, stale: &[Option<Uuid>]) -> AppResult<()> {
+    let date = t.date.to_string();
+    let reference = payment_reference(t);
+    for (l, old) in t.data.links.iter_mut().zip(stale) {
+        if l.payment_id.is_some() {
+            continue;
+        }
+        if let Some(old) = old {
+            invoices::delete_payment(st, ctx, l.id, *old).await?;
+        }
+        let payment =
+            PaymentIn { date: date.clone(), amount: l.amount, method: "30".into(), reference: Some(reference.clone()) };
+        l.payment_id = invoices::record_payment(st, ctx, l.id, payment).await?.doc.payments.last().map(|p| p.id);
+    }
+    for l in t.data.links.iter().filter(|l| l.settled) {
+        expenses::set_paid(st, ctx, l.id, Some((date.clone(), "bank_transfer".into()))).await?;
+    }
+    if !stale.is_empty() {
+        save_tx(st, ctx, t, "matched").await?;
+    }
+    Ok(())
+}
+
+/// The bank's reference and the line id: a payment an interrupted match left behind is recognised by
+/// it (`recorded_by`), so a retry or an undo finds it instead of recording another.
+fn payment_reference(t: &Tx) -> String {
+    let bank: String = t.data.reference.as_deref().unwrap_or(&t.data.description).chars().take(60).collect();
+    format!("{bank} · {}", t.id).trim_start_matches(" · ").to_string()
+}
+
+fn recorded_by(p: &invoices::Payment, line: Uuid) -> bool {
+    p.reference.as_deref().is_some_and(|r| r.ends_with(&line.to_string()))
+}
+
 /// Removes the payments a match recorded on invoices and the paid dates it set on imported bills
 /// (best effort: a payment already deleted by hand is fine).
-async fn undo_links(st: &AppState, ctx: &CompanyCtx, links: &[Link]) {
+async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link]) {
     for l in links.iter().filter(|l| l.kind == "expense" && l.settled) {
         if let Err(e) = expenses::set_paid(st, ctx, l.id, None).await {
             tracing::debug!("bank undo: paid date on expense {} not cleared: {e:?}", l.id);
         }
     }
     for l in links.iter().filter(|l| l.kind == "invoice") {
-        if let Some(pid) = l.payment_id {
+        // No id: the match was interrupted before saving it, and its payment (if any) names the line.
+        let pid = match l.payment_id {
+            Some(pid) => Some(pid),
+            None => invoices::load(st, ctx, l.id)
+                .await
+                .ok()
+                .and_then(|inv| inv.doc.payments.iter().find(|p| recorded_by(p, line)).map(|p| p.id)),
+        };
+        if let Some(pid) = pid {
             if let Err(e) = invoices::delete_payment(st, ctx, l.id, pid).await {
                 tracing::debug!("bank undo: payment {pid} on invoice {} not removed: {e:?}", l.id);
             }
@@ -1248,7 +1314,8 @@ async fn match_tx(
 
 async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
-    undo_links(st, ctx, &t.data.links).await;
+    let from = t.data.status();
+    undo_links(st, ctx, t.id, &t.data.links).await;
     t.data = TxData {
         links: Vec::new(),
         account: None,
@@ -1258,7 +1325,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
         note: None,
         ..t.data.clone()
     };
-    save_tx(st, ctx, t).await?;
+    save_tx(st, ctx, t, from).await?;
     ctx.audit(&st.db, "bank.reset", json!({ "transaction_id": t.id })).await;
     Ok(())
 }
@@ -1300,11 +1367,12 @@ async fn categorise_tx(
     if note.as_ref().is_some_and(|n| n.chars().count() > 500) {
         return Err(AppError::field("note", "too_long"));
     }
+    let from = t.data.status();
     t.data.account = Some(code.to_string());
     t.data.note = note;
     t.data.rule_id = rule;
     t.data.by = rule.map(|_| "rule".to_string());
-    save_tx(st, ctx, t).await?;
+    save_tx(st, ctx, t, from).await?;
     ctx.audit(&st.db, "bank.categorised", json!({ "transaction_id": t.id, "account": code })).await;
     Ok(())
 }
@@ -1336,8 +1404,9 @@ async fn ignore(
     if !matches!(t.data.status(), "unmatched" | "ignored") {
         return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
     }
+    let from = t.data.status();
     t.data.ignored = req.ignored;
-    save_tx(&st, &ctx, &t).await?;
+    save_tx(&st, &ctx, &t, from).await?;
     Ok(Json(tx_json(&t)))
 }
 
@@ -1356,7 +1425,7 @@ async fn expense_for_line(
     }
     data.normalize();
     let date = data.validate()?;
-    let e = expenses::insert(st, ctx, data, date, None).await?;
+    let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None).await?;
     t.data.links = vec![Link {
         kind: "expense".into(),
         id: e.id,
@@ -1366,7 +1435,10 @@ async fn expense_for_line(
         settled: false,
     }];
     t.data.by = by.map(str::to_string);
-    save_tx(st, ctx, t).await?;
+    // One commit with the expense: a second request for the line gets a 409 and creates nothing.
+    save_line(&mut tx, ctx, t, "unmatched").await?;
+    tx.commit().await?;
+    expenses::inserted(st, ctx, &e).await;
     ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "expense_id": e.id, "created": true, "by": by }))
         .await;
     Ok(e)

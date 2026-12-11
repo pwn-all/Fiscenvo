@@ -552,15 +552,24 @@ async fn convert(
     }
     data.normalize();
     let date = data.validate()?;
-    let expense = expenses::insert(st, ctx, data, date, Some((item.doc.xml.as_bytes(), "application/xml"))).await?;
-    let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE inbound_invoices SET status = 'converted', expense_id = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(expense.id)
-        .execute(&mut *tx)
-        .await?;
+    // One commit for the expense and the converted mark, and only from `ready`: a retry or a second tab
+    // gets a 409 and its expense is rolled back.
+    let (expense, mut tx) =
+        expenses::insert_tx(st, ctx, data, date, Some((item.doc.xml.as_bytes(), "application/xml"))).await?;
+    let done = sqlx::query(
+        "UPDATE inbound_invoices SET status = 'converted', expense_id = $3, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND status = 'ready'",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(expense.id)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::conflict("not_ready", "This invoice was converted or dismissed meanwhile"));
+    }
     tx.commit().await?;
+    expenses::inserted(st, ctx, &expense).await;
     ctx.audit(&st.db, "inbound.converted", json!({ "inbound_id": id, "expense_id": expense.id })).await;
     let mut item = all.into_iter().nth(pos).expect("position is valid");
     item.status = "converted".into();

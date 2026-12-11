@@ -316,6 +316,33 @@ async fn quotes_sharing_email_recurring_and_reminders() {
             .unwrap();
     assert_eq!(runs, 4);
 
+    // A run cut off at any point (the tab closes mid-request) never leaves a date claimed without its
+    // invoice, so no date is skipped.
+    let cut = ceo
+        .ok(
+            "POST",
+            &format!("{base}/recurring"),
+            Some(json!({ "template": doc(today().to_string(), None), "frequency": "weekly",
+                         "start_date": (today() - Duration::weeks(6)).to_string(), "name": "Interrupted" })),
+        )
+        .await;
+    let cut_id = cut["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+    let runs_of = |invoiced: bool| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM recurring_runs WHERE recurring_id = $1 AND (invoice_id IS NOT NULL) = $2",
+        )
+        .bind(cut_id)
+        .bind(invoiced)
+        .fetch_one(&db)
+    };
+    for ms in [1, 2, 4, 8, 16, 32] {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(ms), ceo.call("POST", &path, None)).await;
+        assert_eq!(runs_of(false).await.unwrap(), 0, "no claimed date without its invoice after {ms} ms");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // cut-off requests roll back
+    ceo.ok("POST", &path, None).await;
+    assert_eq!(runs_of(true).await.unwrap(), 7, "every weekly date of the last 6 weeks has its invoice");
+
     // Auto-issue and auto-send.
     let auto = ceo
         .ok(

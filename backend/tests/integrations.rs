@@ -558,6 +558,65 @@ async fn tokens_oauth_mcp_and_confirmations() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+/// Sending outside the company is critical on HTTP as in MCP: an emailed invoice, a schedule that sends.
+#[tokio::test]
+async fn write_tokens_cannot_send_to_customers() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = common::fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db, cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let email = format!("ceo-{run}@falcon.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &email, "correct horse battery staple").await;
+    common::verify_email(&mut ceo, &inbox, &email).await;
+    let cid = company(&mut ceo, "Falcon").await;
+    let base = format!("/api/companies/{cid}");
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "email": format!("ap-{run}@oasis.ae"),
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let inv = draft(&mut ceo, &base, &customer).await;
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    let write = token(&mut ceo, &base, "Writer", "write").await;
+    let full = token(&mut ceo, &base, "Full", "full").await;
+
+    let path = format!("{base}/invoices/{inv}/email");
+    let (status, err) = bearer(&app, &write, "POST", &path, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("insufficient_scope")));
+    let (status, sent) = bearer(&app, &full, "POST", &path, Some(json!({}))).await;
+    assert_eq!((status, sent["ok"].as_bool()), (StatusCode::OK, Some(true)), "{sent}");
+
+    let template = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2027-01-01", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+    let plain = json!({ "template": template, "frequency": "monthly", "start_date": "2027-01-01" });
+    let mut auto = plain.clone();
+    auto["auto_issue"] = json!(true);
+    auto["auto_send"] = json!(true);
+    let (status, err) = bearer(&app, &write, "POST", &format!("{base}/recurring"), Some(auto.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("insufficient_scope")));
+    let (status, created) = bearer(&app, &write, "POST", &format!("{base}/recurring"), Some(plain)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let one = format!("{base}/recurring/{}", created["id"].as_str().unwrap());
+    let (status, err) = bearer(&app, &write, "PUT", &one, Some(auto.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("insufficient_scope")));
+    let (status, updated) = bearer(&app, &full, "PUT", &one, Some(auto)).await;
+    assert_eq!((status, updated["auto_send"].as_bool()), (StatusCode::OK, Some(true)), "{updated}");
+}
+
 fn pairs(v: &[(String, String)]) -> Vec<(&str, &str)> {
     v.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
 }

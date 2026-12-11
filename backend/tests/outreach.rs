@@ -606,6 +606,14 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
         keys.retain(|k| *k != "via_token");
         assert_eq!(keys, ["campaign", "channel", "target"], "no content in the audit trail");
     }
+    let mailbox_logs: Vec<Value> = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE company_id = $1 AND action = 'outreach.mailbox_updated'",
+    )
+    .bind(company)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(!mailbox_logs.is_empty() && mailbox_logs.iter().all(|d| d.get("host").is_none()), "no mail server either");
 
     // --- Encryption at rest -------------------------------------------------------------------------------
     for (sql, needle) in [

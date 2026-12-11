@@ -123,8 +123,16 @@ async fn trash_documents_import_export() {
     let mut expense = parsed["parsed"]["suggestion"].clone();
     assert_eq!(expense["supplier_trn"], "100111222333003");
     expense["description"] = json!("Electricity October");
-    let converted =
-        ceo.ok("POST", &format!("{base}/documents/{doc_id}/convert"), Some(json!({ "expense": expense }))).await;
+    // Two tabs (or a double click) convert at once: one expense.
+    let (path, body) = (format!("{base}/documents/{doc_id}/convert"), json!({ "expense": expense }));
+    let mut tab = ceo.clone();
+    let (a, b) = tokio::join!(ceo.call("POST", &path, Some(body.clone())), tab.call("POST", &path, Some(body)));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    let converted = if a.0 == StatusCode::OK { a.1 } else { b.1 };
+    let dewa = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    assert_eq!(dewa.as_array().unwrap().iter().filter(|e| e["description"] == "Electricity October").count(), 1);
     assert_eq!(converted["document"]["status"], "converted");
     assert_eq!(converted["expense"]["has_attachment"], true, "the original file travels with the expense");
     let (status, _) = ceo
@@ -163,6 +171,11 @@ async fn trash_documents_import_export() {
     ]);
     let r = ceo.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": exp_rows }))).await;
     assert_eq!((r["created"]["expenses"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(1)));
+    // A credit note settles the invoice it corrects: one applied-credit entry links both documents.
+    let iid = issued["id"].as_str().unwrap();
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{iid}/credit-note"), None).await;
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{}/issue", cn["id"].as_str().unwrap()), None).await;
+    assert_eq!(cn["payments"][0]["applied_with"], iid);
 
     // --- CSV export and full backup → restore into a second company --------------------------------
     let (status, csv) = ceo.call("GET", &format!("{base}/export/customers.csv"), None).await;
@@ -173,7 +186,7 @@ async fn trash_documents_import_export() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "backup needs the password");
     let backup = ceo.ok("POST", &format!("{base}/export"), Some(json!({ "password": pw }))).await;
     assert_eq!(backup["format"], "fiscenvo/backup");
-    assert_eq!(backup["invoices"].as_array().unwrap().len(), 1);
+    assert_eq!(backup["invoices"].as_array().unwrap().len(), 2);
 
     let cid2 = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile("Falcon Two LLC") }))).await["company"]
         ["id"]
@@ -183,12 +196,24 @@ async fn trash_documents_import_export() {
     let base2 = format!("/api/companies/{cid2}");
     let dry =
         ceo.ok("POST", &format!("{base2}/import/backup"), Some(json!({ "backup": backup, "dry_run": true }))).await;
-    assert_eq!(dry["created"], json!({ "customers": 3, "invoices": 1, "expenses": 2 }), "{dry}");
+    assert_eq!(dry["created"], json!({ "customers": 3, "invoices": 2, "expenses": 2 }), "{dry}");
     ceo.ok("POST", &format!("{base2}/import/backup"), Some(json!({ "backup": backup }))).await;
     let again = ceo.ok("POST", &format!("{base2}/import/backup"), Some(json!({ "backup": backup }))).await;
     assert_eq!(again["created"], json!({ "customers": 0, "invoices": 0, "expenses": 0 }), "re-importing is idempotent");
     let invoices2 = ceo.ok("GET", &format!("{base2}/invoices"), None).await;
-    assert_eq!(invoices2[0]["number"], "INV-00001", "issued invoices keep their numbers");
+    let restored = |n: &str| {
+        let found = invoices2.as_array().unwrap().iter().find(|i| i["number"] == n);
+        found.expect("issued invoices keep their numbers")["id"].as_str().unwrap().to_string()
+    };
+    let (inv2_id, cn2_id) = (restored("INV-00001"), restored("CN-00001"));
+    // The restored documents point at each other, so the applied credit can be undone.
+    let cn2 = ceo.ok("GET", &format!("{base2}/invoices/{cn2_id}"), None).await;
+    assert_eq!(cn2["credit_note"]["original_invoice_id"], inv2_id.as_str());
+    assert_eq!(cn2["payments"][0]["applied_with"], inv2_id.as_str());
+    let pid = cn2["payments"][0]["id"].as_str().unwrap();
+    let undone = ceo.ok("DELETE", &format!("{base2}/invoices/{inv2_id}/payments/{pid}"), None).await;
+    assert_eq!(undone["totals"]["due"], "1050.00");
+    assert_eq!(ceo.ok("GET", &format!("{base2}/invoices/{cn2_id}"), None).await["payments"], json!([]));
     // Numbering continues after the imported invoice.
     let customers2 = ceo.ok("GET", &format!("{base2}/customers"), None).await;
     let oasis2 = customers2.as_array().unwrap().iter().find(|c| c["name"] == "Oasis").unwrap()["id"]
@@ -200,8 +225,7 @@ async fn trash_documents_import_export() {
     let d2 = ceo.ok("POST", &format!("{base2}/invoices"), Some(inv)).await;
     let i2 = ceo.ok("POST", &format!("{base2}/invoices/{}/issue", d2["id"].as_str().unwrap()), None).await;
     assert_eq!(i2["number"], "INV-00002");
-    let (status, xml) =
-        ceo.call("GET", &format!("{base2}/invoices/{}/xml", invoices2[0]["id"].as_str().unwrap()), None).await;
+    let (status, xml) = ceo.call("GET", &format!("{base2}/invoices/{inv2_id}/xml"), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         xml.as_str().unwrap().contains("<cbc:ID>INV-00001</cbc:ID>"),

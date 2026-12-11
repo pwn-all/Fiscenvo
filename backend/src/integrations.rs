@@ -335,11 +335,27 @@ const SESSION_ONLY: &[&str] = &[
     "do-not-call",
     "outreach",
 ];
-/// Settings, changed with PUT, need the full scope.
+/// Settings, changed with PUT, need the full scope (so does any PUT to a path ending in `/settings`).
 const SETTINGS: &[&str] = &["", "logo", "einvoicing", "tax-settings", "filing-provider", "ai", "payment-settings"];
-/// Last path segments of critical POSTs (irreversible or with an external effect).
-const CRITICAL_VERBS: &[&str] =
-    &["issue", "submit", "send", "approve", "reopen", "mark-filed", "file", "finalize", "pay"];
+/// Last path segments of critical POSTs (irreversible or with an external effect). `email` sends a
+/// document to a customer or supplier, `paid` books a payroll run as paid.
+const CRITICAL_VERBS: &[&str] = &["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid"];
+
+fn insufficient(scope: Scope) -> AppError {
+    AppError::new(
+        StatusCode::FORBIDDEN,
+        "insufficient_scope",
+        format!("The token's scope ({}) does not allow this", scope.as_str()),
+    )
+}
+
+/// For critical operations the path cannot reveal (a body flag): API tokens need the `full` scope.
+pub fn require_full_scope(auth: &Session) -> AppResult<()> {
+    match &auth.token {
+        Some(t) if t.scope != Scope::Full => Err(insufficient(t.scope)),
+        _ => Ok(()),
+    }
+}
 
 fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
     let read = *method == Method::GET || *method == Method::HEAD;
@@ -357,19 +373,13 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
     if SESSION_ONLY.contains(&first) || tail == "import/backup" || (tail == "export" && !read) || tail == "ai/enabled" {
         return Err(denied());
     }
+    let last = tail.rsplit('/').next().unwrap_or("");
     let critical = *method == Method::DELETE
-        || (*method == Method::POST && CRITICAL_VERBS.contains(&tail.rsplit('/').next().unwrap_or("")))
-        || ((*method == Method::PUT || *method == Method::PATCH) && SETTINGS.contains(&first));
-    let insufficient = || {
-        AppError::new(
-            StatusCode::FORBIDDEN,
-            "insufficient_scope",
-            format!("The token's scope ({}) does not allow this", t.scope.as_str()),
-        )
-    };
+        || (*method == Method::POST && CRITICAL_VERBS.contains(&last))
+        || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));
     match t.scope {
-        Scope::Read if !read => Err(insufficient()),
-        Scope::Write if critical => Err(insufficient()),
+        Scope::Read if !read => Err(insufficient(t.scope)),
+        Scope::Write if critical => Err(insufficient(t.scope)),
         _ => Ok(()),
     }
 }
@@ -1286,6 +1296,12 @@ mod tests {
         assert!(!ok(Scope::Write, Method::PUT, &p("")));
         assert!(ok(Scope::Write, Method::PUT, &p("/customers/x")));
         assert!(ok(Scope::Full, Method::POST, &p("/invoices/x/issue")));
+        for tail in ["/invoices/x/email", "/quotes/x/email", "/purchase-orders/x/email", "/payroll/runs/x/paid"] {
+            assert!(!ok(Scope::Write, Method::POST, &p(tail)), "{tail}");
+            assert!(ok(Scope::Full, Method::POST, &p(tail)), "{tail}");
+        }
+        assert!(!ok(Scope::Write, Method::PUT, &p("/sales/settings")), "reminder emails are a setting");
+        assert!(ok(Scope::Write, Method::POST, &p("/invoices/x/payment-link")));
         assert!(!ok(Scope::Full, Method::POST, &p("/members/x/regrant")));
         assert!(!ok(Scope::Full, Method::GET, &p("/tokens")));
         assert!(!ok(Scope::Full, Method::POST, &p("/chats")));

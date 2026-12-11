@@ -1,5 +1,5 @@
 //! Several instances on one database behave like one: shared rate limits, signature replay
-//! protection and advisory locks; security alerts are emailed once, whichever instance sends them.
+//! protection and job leases; security alerts are emailed once, whichever instance sends them.
 //! Run with DATABASE_URL_TEST (see tests/api_flow.rs).
 mod common;
 
@@ -59,6 +59,19 @@ async fn instances_share_limits_replay_and_locks() {
     assert!(try_lock(&b.db, &lock).await.unwrap().is_none());
     held.unwrap().release().await;
     assert!(try_lock(&b.db, &lock).await.unwrap().is_some());
+    // A holder whose lease expired and was taken over cannot release its successor's lease.
+    let slow = format!("slow:{run}");
+    let stale = try_lock(&a.db, &slow).await.unwrap().unwrap();
+    sqlx::query("UPDATE job_leases SET until = now() - interval '1 second' WHERE key = $1")
+        .bind(&slow)
+        .execute(&db)
+        .await
+        .unwrap();
+    let successor = try_lock(&b.db, &slow).await.unwrap().expect("an expired lease is taken over");
+    stale.release().await;
+    assert!(try_lock(&a.db, &slow).await.unwrap().is_none(), "the successor still holds it");
+    successor.release().await;
+    assert!(try_lock(&a.db, &slow).await.unwrap().is_some());
 
     // Overhead of the shared state: one round trip per guarded request.
     let n = 200;

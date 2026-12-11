@@ -48,6 +48,10 @@ export const en = {
 
 	'lang.en': 'English',
 	'lang.ar': 'العربية',
+	'lang.ru': 'Русский',
+	'lang.zh': '中文',
+	'lang.hi': 'हिन्दी',
+	'lang.es': 'Español',
 
 	'offline.banner': 'You are offline. Changes can’t be saved until the connection is back.',
 	'update.available': 'A new version is available.',
@@ -639,6 +643,9 @@ export const en = {
 	'team.emailed': 'Invitation emailed to {email}.',
 	'err.ai_not_configured': 'The AI assistant is not set up for this company.',
 	'err.period_locked': 'This date falls in a VAT period that has already been filed.',
+	'err.invoice_changed': 'This invoice was changed meanwhile. Reload it and try again.',
+	'err.exchange_rate_mismatch': 'A credit note can only be applied to an invoice with the same exchange rate.',
+	'err.filing_changed': 'This return was changed meanwhile. Reload it and try again.',
 	'v.unsupported_for_provider': 'The selected AI provider can’t read this file type. Upload an image instead.',
 	'v.file_too_large': 'The file is larger than 5 MB',
 	'v.invalid_file': 'Use a PNG, JPEG, WebP or PDF file',
