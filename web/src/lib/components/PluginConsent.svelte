@@ -76,7 +76,7 @@
 				{:else}
 					<div class="alert danger warning" role="alert">
 						<p><span class="bang" aria-hidden="true">(!)</span> <strong>{t('plg.warn_title')}</strong> {t('plg.warn_body')}</p>
-						<p class="small">{t('plg.publisher')}: <strong>{ins.publisher.name}</strong></p>
+						<p class="small"><strong>{t('plg.claims', { publisher: ins.publisher.name })}</strong></p>
 					</div>
 					{#if owner}
 						<label class="check"><input type="checkbox" bind:checked={accept} /><span class="strong">{t('plg.accept_risks')}</span></label>

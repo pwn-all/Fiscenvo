@@ -37,6 +37,8 @@ const STRANGER: [u8; 32] = [22u8; 32];
 struct Fake {
     links: Mutex<Vec<Value>>,
     paid: AtomicBool,
+    /// The date `payment_status` reports (2026-12-05 when empty).
+    date: Mutex<String>,
     hits: AtomicUsize,
     redirected: AtomicUsize,
 }
@@ -71,8 +73,9 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
                 async move {
                     let link = f.links.lock().unwrap().iter().find(|l| l["id"] == id).cloned().unwrap_or_default();
                     let status = if f.paid.load(Ordering::SeqCst) { "paid" } else { "pending" };
+                    let date = Some(f.date.lock().unwrap().clone()).filter(|d| !d.is_empty());
                     axum::Json(json!({ "status": status, "amount": link["amount"], "currency": link["currency"],
-                                       "date": "2026-12-05", "reference": format!("PAY-{id}") }))
+                                       "date": date.as_deref().unwrap_or("2026-12-05"), "reference": format!("PAY-{id}") }))
                 }
             }),
         )
@@ -397,6 +400,14 @@ async fn packages_trust_and_consent() {
         .await
         .unwrap();
     assert_eq!(packages, 0, "a package nobody uses is deleted");
+    // An older (or the same) version never replaces it: it would run with the grants given to this one.
+    for older in [&m, &v2] {
+        let pkg = json!({ "package": package(older, PROBE, &TRUSTED) });
+        for path in [&inspect, &plugins] {
+            let (status, err) = admin.call("POST", path, Some(pkg.clone())).await;
+            assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_newer")), "{path} {older}");
+        }
+    }
 
     // Accepting one pending permission leaves the other pending; a critical one needs the owner.
     let perms = format!("{base}/plugins/{id}/permissions");
@@ -557,17 +568,29 @@ async fn host_functions_check_permissions_roles_and_sites() {
 async fn actions_widgets_and_a_payment_provider() {
     let Some(mut w) = world(|_| {}).await else { return };
     let base = w.base.clone();
-    let m = probe("1.0.0", &["sales.read", "payments.record", "payments.provider", "net:pay.probe.test"]);
-    let id = w
-        .install(
-            &m,
-            PROBE,
-            &TRUSTED,
-            &["ui.extend", "sales.read", "payments.record", "payments.provider", "net:pay.probe.test"],
-        )
-        .await;
+    let perms =
+        ["sales.read", "payments.record", "payments.provider", "net:pay.probe.test", "customers.write", "email.send"];
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&probe("1.0.0", &perms), PROBE, &TRUSTED, &granted).await;
     let customer = w.customer().await;
     let inv = w.invoice(&customer).await;
+    let cid: Uuid = w.cid.parse().unwrap();
+    let db = w.db.clone();
+    // Customers, and the plugin's emails to the owners.
+    let made = || {
+        let db = db.clone();
+        async move {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT (SELECT count(*) FROM customers WHERE company_id = $1), \
+                        (SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'plugin.notified')",
+            )
+            .bind(cid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
 
     // --- Critical work from a button asks the member first -------------------------------------------
     let listed = w.owner.ok("GET", &format!("{base}/plugins/actions?context=invoice"), None).await;
@@ -578,24 +601,45 @@ async fn actions_widgets_and_a_payment_provider() {
         (status, err["error"].as_str(), err["summary"].as_str()),
         (StatusCode::CONFLICT, Some("confirmation_required"), Some("Probe: Pay"))
     );
-    w.script(&id, json!([{ "fn": "write", "arg": { "op": "record_payment", "input": { "invoice": inv, "amount": "100", "date": "2026-12-02", "method": "30" } } }]))
-        .await;
+    let walk_in =
+        json!({ "kind": "individual", "name": "Walk-in", "street": "SZR", "city": "Dubai", "emirate": "DXB" });
+    w.script(
+        &id,
+        json!([
+            { "fn": "write", "arg": { "op": "record_payment", "input": { "invoice": inv, "amount": "100", "date": "2026-12-02", "method": "30" } } },
+            { "fn": "write", "arg": { "op": "create_customer", "input": walk_in } },
+            { "fn": "http", "arg": { "url": "https://pay.probe.test/api/time/current/zone" } },
+            { "fn": "notify", "arg": { "subject": "Paid", "message": "Recorded" } }
+        ]),
+    )
+    .await;
     let mut owner = w.owner.clone();
     let (status, err) = w.results(&mut owner, &id, false).await;
     assert_eq!(status, StatusCode::CONFLICT, "an undeclared critical step stops too: {err}");
     assert!(err["summary"].as_str().unwrap().starts_with("Probe: Record payment"), "{err}");
     let paid = |v: &Value| v["payments"].as_array().unwrap().len();
     assert_eq!(paid(&w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await), 0);
+    assert_eq!((made().await, w.fake.hits.load(Ordering::SeqCst)), ((1, 0), 0), "the module stopped at the refusal");
     let out = w.owner.ok("POST", &format!("{base}/plugins/{id}/actions/run"), Some(json!({ "confirm": true }))).await;
     assert_eq!(out["link"], "https://pay.probe.test/receipt");
-    assert_eq!(out["table"], json!({ "columns": ["fn", "ok"], "rows": [["call", true]] }));
+    assert_eq!(
+        out["table"],
+        json!({ "columns": ["fn", "ok"], "rows": [["call", true], ["call", true], ["call", true], ["call", true]] })
+    );
     let after = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
     assert_eq!((paid(&after), after["totals"]["due"].as_str()), (1, Some("950.00")));
+    assert_eq!((made().await, w.fake.hits.load(Ordering::SeqCst)), ((2, 1), 1));
 
-    // --- Widgets: data only, under the plugin's name -------------------------------------------------
+    // --- Widgets: data only, under the plugin's name; showing one changes nothing -------------------
     let widgets = w.owner.ok("GET", &format!("{base}/plugins/widgets"), None).await;
     assert_eq!(widgets[0]["data"], json!({ "value": 42, "caption": "answer" }), "no HTML gets through");
     assert_eq!((widgets[0]["name"].as_str(), widgets[0]["title"]["ar"].as_str()), (Some("Probe"), Some("الجواب")));
+    assert_eq!(made().await, (2, 1), "no write or email from a widget");
+    assert_eq!(w.fake.hits.load(Ordering::SeqCst), 2, "the internet, for an owner");
+    let mut viewer = w.member("viewer").await;
+    let widgets = viewer.ok("GET", &format!("{base}/plugins/widgets"), None).await;
+    assert_eq!(widgets[0]["data"]["value"], 42);
+    assert_eq!(w.fake.hits.load(Ordering::SeqCst), 2, "not for a viewer");
 
     // --- Pay online through the plugin; each provider payment is recorded once -----------------------
     let (status, err) = w
@@ -627,6 +671,104 @@ async fn actions_widgets_and_a_payment_provider() {
         w.owner.call("POST", &format!("{base}/invoices/{inv}/payment-link"), Some(json!({ "provider": id }))).await;
     assert_eq!(status, StatusCode::CONFLICT, "nothing is due");
     assert_eq!(paid(&w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await), 2);
+    assert_eq!(made().await, (2, 1), "payment_status only reads");
+
+    // --- A reported payment is dated as a manual one: after any cut-over, from the issue date to today -
+    let tomorrow = (fiscenvo::invoices::today() + time::Duration::days(1)).to_string();
+    for (date, cutover) in [("2026-11-30", None), (tomorrow.as_str(), None), ("2026-12-02", Some("2026-12-02"))] {
+        let inv = w.invoice(&customer).await;
+        sqlx::query("UPDATE invoices SET imported_cutover = $2::date WHERE id = $1::uuid")
+            .bind(&inv)
+            .bind(cutover)
+            .execute(&w.db)
+            .await
+            .unwrap();
+        w.owner.ok("POST", &format!("{base}/invoices/{inv}/payment-link"), Some(json!({ "provider": id }))).await;
+        *w.fake.date.lock().unwrap() = date.to_string();
+        let seen = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+        assert_eq!((paid(&seen), seen["payment_status"].as_str()), (0, Some("unpaid")), "{date}");
+    }
+    let skipped: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'payments.misdated_skipped'",
+    )
+    .bind(cid)
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert_eq!(skipped, 3, "left to the audit log for reconciliation");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_payment_link_is_checked_with_its_own_provider() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let granted = ["ui.extend", "payments.provider", "net:pay.probe.test"];
+    let a = w.install(&probe("1.0.0", &granted[1..]), PROBE, &TRUSTED, &granted).await;
+    let mut other = probe("1.0.0", &granted[1..]);
+    other["id"] = json!("test.fiscenvo.probe2");
+    let b = w.install(&other, PROBE, &TRUSTED, &granted).await;
+    let customer = w.customer().await;
+    let inv = w.invoice(&customer).await;
+    let path = format!("{base}/invoices/{inv}/payment-link");
+    w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
+    w.owner.ok("POST", &path, Some(json!({ "provider": b }))).await;
+    // B cannot read A's link (here: it lost its site); A's link is still checked through A.
+    let grant = |install: &str, granted: &[&str]| {
+        (format!("{base}/plugins/{install}/permissions"), json!({ "granted": granted }))
+    };
+    let (to, body) = grant(&b, &granted[..2]);
+    w.owner.ok("PUT", &to, Some(body)).await;
+    w.fake.paid.store(true, Ordering::SeqCst);
+    let seen = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(
+        (seen["payment_status"].as_str(), seen["payments"][0]["reference"].as_str()),
+        (Some("paid"), Some("PAY-L-1"))
+    );
+
+    // A provider switched off does not block a new link: its links wait until it runs again.
+    let (to, body) = grant(&b, &granted);
+    w.owner.ok("PUT", &to, Some(body)).await;
+    w.fake.paid.store(false, Ordering::SeqCst);
+    let inv = w.invoice(&customer).await;
+    let path = format!("{base}/invoices/{inv}/payment-link");
+    w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
+    w.owner.ok("PUT", &format!("{base}/plugins/{a}/enabled"), Some(json!({ "enabled": false }))).await;
+    let replaced = w.owner.ok("POST", &path, Some(json!({ "provider": b }))).await;
+    assert_eq!(replaced["online_payment"]["url"], "https://pay.probe.test/l/L-4");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_call_ends_with_the_calls_time() {
+    // An AI provider slower than a plugin call may last (20 s).
+    let router = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            axum::Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "{}" }] }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let Some(mut w) = world(|c| c.ai_anthropic_url = ai).await else { return };
+    let base = w.base.clone();
+    let id = w.install(&probe("1.0.0", &["ai.use"]), PROBE, &TRUSTED, &["ui.extend", "ai.use"]).await;
+    w.owner.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    w.owner
+        .ok(
+            "PUT",
+            &format!("{base}/ai"),
+            Some(json!({ "provider": "anthropic", "api_key": "sk-ant-test", "consent": true })),
+        )
+        .await;
+    w.script(&id, json!([{ "fn": "ai", "arg": { "prompt": "Slow?", "schema": { "type": "object" } } }])).await;
+    let started = std::time::Instant::now();
+    let mut owner = w.owner.clone();
+    let (status, r) = w.results(&mut owner, &id, false).await;
+    // A background job's 2-minute lease must outlive every call, or another worker runs it again.
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(30), "{took:?}: {status} {r}");
+    assert!(status == StatusCode::BAD_GATEWAY || r[0]["error"] == "ai_error", "{status} {r}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

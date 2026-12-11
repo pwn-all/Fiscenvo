@@ -280,6 +280,27 @@ pub fn is_semver(v: &str) -> bool {
         && build.is_none_or(ident)
 }
 
+/// Precedence of two versions [`is_semver`] accepts (semver.org §11): build metadata is ignored, a
+/// pre-release comes before its release. Numbers compare by length first, so any number of digits works.
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    // Ok (numeric) sorts before Err (alphanumeric), as the spec orders pre-release identifiers.
+    fn ids(s: &str) -> Vec<Result<(usize, &str), &str>> {
+        s.split('.').map(|p| if p.bytes().all(|b| b.is_ascii_digit()) { Ok((p.len(), p)) } else { Err(p) }).collect()
+    }
+    fn parts(v: &str) -> (&str, Option<&str>) {
+        let v = v.split('+').next().unwrap_or_default();
+        v.split_once('-').map_or((v, None), |(core, pre)| (core, Some(pre)))
+    }
+    let ((ca, pa), (cb, pb)) = (parts(a), parts(b));
+    ids(ca).cmp(&ids(cb)).then_with(|| match (pa, pb) {
+        (None, None) => Equal,
+        (None, Some(_)) => Greater,
+        (Some(_), None) => Less,
+        (Some(x), Some(y)) => ids(x).cmp(&ids(y)),
+    })
+}
+
 /// Reverse-domain id: `ae.example.telr`.
 fn is_plugin_id(id: &str) -> bool {
     let parts: Vec<&str> = id.split('.').collect();
@@ -625,6 +646,13 @@ mod tests {
         for v in ["1.0", "01.0.0", "1.0.0-", "v1.0.0", "1.0.0-be ta"] {
             assert!(!is_semver(v), "{v}");
         }
+        let ordered = ["0.9.9", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta.2", "1.0.0-beta.11"];
+        let ordered = [&ordered[..], &["1.0.0-rc.1", "1.0.0", "1.0.1", "1.2.0", "1.10.0", "10.0.0"]].concat();
+        for pair in ordered.windows(2) {
+            assert_eq!(version_cmp(pair[0], pair[1]), std::cmp::Ordering::Less, "{pair:?}");
+            assert_eq!(version_cmp(pair[1], pair[0]), std::cmp::Ordering::Greater, "{pair:?}");
+        }
+        assert_eq!(version_cmp("1.2.3+build.5", "1.2.3"), std::cmp::Ordering::Equal);
         assert!(is_plugin_id("ae.example.telr") && is_plugin_id("com.acme"));
         assert!(!is_plugin_id("telr") && !is_plugin_id("Ae.example") && !is_plugin_id("ae..x"));
     }

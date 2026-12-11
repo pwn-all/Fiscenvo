@@ -1,5 +1,6 @@
 //! Test plugin: every extension point, and an action that runs the host calls in its `script` setting
-//! (a JSON array of `{ "fn": "read", "arg": {…} }`) and returns their answers.
+//! (a JSON array of `{ "fn": "read", "arg": {…} }`) and returns their answers. Widgets, background work
+//! and `payment_status` run the script too.
 
 use extism_pdk::*;
 use serde_json::{Value, json};
@@ -56,6 +57,7 @@ pub fn action(Json(input): Json<Value>) -> FnResult<Json<Value>> {
 
 #[plugin_fn]
 pub fn widget(Json(_input): Json<Value>) -> FnResult<Json<Value>> {
+    run_script();
     Ok(Json(json!({ "value": 42, "caption": "answer", "html": "<script>alert(1)</script>" })))
 }
 
@@ -98,6 +100,7 @@ pub fn payment_create(Json(input): Json<Value>) -> FnResult<Json<Value>> {
 pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     let url = format!("https://pay.probe.test/links/{}", input["reference"].as_str().unwrap_or_default());
     let res = host("http", &json!({ "url": url }));
+    run_script();
     Ok(Json(res["ok"]["body"].as_str().and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default()))
 }
 

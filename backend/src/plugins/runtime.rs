@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -18,14 +18,15 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{Install, manifest};
-use crate::company::{CompanyCtx, open_doc, seal_doc};
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::registry::{self, Access};
 use crate::{AppState, ai, documents, invoices, mail};
 
 /// 64 KiB pages: 32 MiB of linear memory.
 const MEMORY_PAGES: u32 = 512;
-/// Wall time of one call, host calls included (checked whenever the module runs).
+/// Wall time of one call, host calls included: the module is stopped when it runs past it, a host call
+/// does not start after it and `http` and `ai` end at it (a background job's 2-minute lease outlives it).
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_OUTPUT: usize = 1024 * 1024;
 const HTTP_CALLS: u32 = 20;
@@ -97,6 +98,9 @@ pub enum Trigger {
     /// A member pressed a button or opened a page: their role applies; critical operations need
     /// `confirmed` (the member confirmed this run).
     Member { confirmed: bool },
+    /// A member opened a page that shows what the plugin answers (a widget, a payment's or a filing's
+    /// status): their role applies and nothing may be changed (`write` and `notify` are refused).
+    View,
     /// Events, schedules and webhooks, with the plugin's background grant (accountant at most).
     Background,
 }
@@ -118,6 +122,14 @@ struct Host {
     rt: tokio::runtime::Handle,
     confirm: Mutex<Option<String>>,
     http_calls: AtomicU32,
+    deadline: Instant,
+}
+
+impl Host {
+    /// What is left of the call's time.
+    fn left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
 }
 
 fn failed(message: impl Into<String>) -> AppError {
@@ -142,11 +154,19 @@ fn functions() -> Vec<Function> {
         .map(|&name| {
             Function::new(name, [PTR], [PTR], UserData::new(()), move |plugin, inputs, outputs, _| {
                 let host = plugin.host_context::<Arc<Host>>()?.clone();
+                // The sandbox's timer only stops the module while it runs: no host call starts after it.
+                if host.left().is_zero() {
+                    return Err(extism::Error::msg("The plugin ran out of time"));
+                }
                 let raw: String = plugin.memory_get_val(&inputs[0])?;
                 let arg: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
                 // A blocking-pool thread: waiting here for the database or the network is fine.
                 let reply = match host.rt.block_on(dispatch(&host, name, arg)) {
                     Ok(v) => json!({ "ok": v }),
+                    // Stops the module: nothing it does after a refused critical step may happen.
+                    Err(AppError::Api { code: "confirmation_required", .. }) => {
+                        return Err(extism::Error::msg("A member must confirm this action"));
+                    }
                     Err(e) => error_json(e),
                 };
                 plugin.memory_set_val(&mut outputs[0], reply.to_string())?;
@@ -223,6 +243,7 @@ pub async fn call(
         rt: tokio::runtime::Handle::current(),
         confirm: Mutex::new(None),
         http_calls: AtomicU32::new(0),
+        deadline: Instant::now() + TIMEOUT,
     });
     let (export, input, h) = (export.to_string(), input.to_string(), host.clone());
     let out = tokio::task::spawn_blocking(move || -> AppResult<String> {
@@ -281,6 +302,13 @@ async fn dispatch(h: &Host, name: &str, arg: Value) -> AppResult<Value> {
     }
     let need =
         |perm: &str| if granted.iter().any(|g| g == perm) { Ok(()) } else { Err(denied(&format!("use {perm}"))) };
+    if h.trigger == Trigger::View && matches!(name, "write" | "notify") {
+        return Err(denied("change anything while it is only shown"));
+    }
+    // Like `read` and `write`, these act for the member (or the background grant's role): not a viewer.
+    if matches!(name, "http" | "secret" | "ai" | "notify") && h.ctx.role < Role::Accountant {
+        return Err(denied(&format!("use {name} with the {} role", h.ctx.role.as_str())));
+    }
     match name {
         "log" => {
             // No control characters: one plugin line stays one log line.
@@ -312,7 +340,10 @@ async fn dispatch(h: &Host, name: &str, arg: Value) -> AppResult<Value> {
                 h.name,
                 arg["system"].as_str().unwrap_or_default().chars().take(4000).collect::<String>()
             );
-            ai::json_call(&h.st, &h.ctx, &settings, "plugin", &system, vec![ai::Part::Text(prompt)], schema).await
+            let call = ai::json_call(&h.st, &h.ctx, &settings, "plugin", &system, vec![ai::Part::Text(prompt)], schema);
+            tokio::time::timeout(h.left(), call)
+                .await
+                .unwrap_or_else(|_| Err(ai::ai_error("The plugin's time ran out")))
         }
         "notify" => {
             need("email.send")?;
@@ -421,7 +452,7 @@ async fn http(h: &Host, granted: &[String], arg: Value) -> AppResult<Value> {
         }
         None => url.to_string(),
     };
-    let mut builder = client(pinned.is_some()).request(method, &target).timeout(HTTP_TIMEOUT);
+    let mut builder = client(pinned.is_some()).request(method, &target).timeout(HTTP_TIMEOUT.min(h.left()));
     for (k, v) in &req.headers {
         let k = k.to_ascii_lowercase();
         if !["host", "content-length", "connection", "transfer-encoding", "upgrade"].contains(&k.as_str()) {
@@ -500,7 +531,7 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
     let critical = write && (manifest::is_critical(perm) || access == Access::Critical);
     if critical {
         match h.trigger {
-            Trigger::Member { confirmed: false } => {
+            Trigger::Member { confirmed: false } | Trigger::View => {
                 let summary = format!("{}: {}", h.name, crate::agent::describe(&h.st, ctx, name, &input).await);
                 *h.confirm.lock().expect("confirm") = Some(summary);
                 return Err(AppError::conflict("confirmation_required", "A member must confirm this action"));
@@ -635,7 +666,7 @@ pub fn paid(v: &Value, currency: &str) -> Option<(String, Decimal, String)> {
     };
     let date = v["date"].as_str().filter(|d| crate::validate::parse_date(d).is_some())?.to_string();
     let reference = short(&v["reference"], 100).filter(|r| !r.trim().is_empty())?;
-    let currency_ok = v["currency"].as_str().is_none_or(|c| c.eq_ignore_ascii_case(currency));
+    let currency_ok = v["currency"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(currency));
     (amount > Decimal::ZERO && amount.normalize().scale() <= 2 && currency_ok).then_some((reference, amount, date))
 }
 
@@ -669,6 +700,11 @@ mod tests {
         assert_eq!(widget_output(&json!(["a", { "k": [1] }])), json!(["a", { "k": "[1]" }]));
         let v = json!({ "status": "paid", "amount": "105.50", "date": "2026-12-02", "reference": "T-1", "currency": "aed" });
         assert_eq!(paid(&v, "AED").map(|p| p.1.to_string()), Some("105.50".into()));
+        let mut other = v.clone();
+        other["currency"] = json!("USD");
+        assert_eq!(paid(&other, "AED"), None);
+        other.as_object_mut().unwrap().remove("currency");
+        assert_eq!(paid(&other, "AED"), None, "the currency must be stated");
         assert_eq!(
             paid(&json!({ "status": "paid", "amount": "-1", "date": "2026-12-02", "reference": "T" }), "AED"),
             None

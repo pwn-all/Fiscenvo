@@ -45,12 +45,15 @@ pub struct OnlinePayment {
 pub struct RetiredLink {
     pub link_id: String,
     pub at: String,
+    /// The provider it was made with (empty on links retired before it was kept: the current one's).
+    pub provider: String,
 }
 
 impl OnlinePayment {
     fn retire(&mut self) {
         self.active = false;
-        self.retired.push(RetiredLink { link_id: self.link_id.clone(), at: rfc3339(OffsetDateTime::now_utc()) });
+        let at = rfc3339(OffsetDateTime::now_utc());
+        self.retired.push(RetiredLink { link_id: self.link_id.clone(), at, provider: self.provider.clone() });
     }
 }
 
@@ -183,7 +186,15 @@ async fn stripe(
     Ok(v)
 }
 
-/// Currencies Stripe treats with two decimals; zero-decimal ones (JPY, KRW…) are refused for simplicity.
+/// Currencies Stripe counts in thousandths (amounts must end in 0, as two-decimal ones do here).
+const THREE_DECIMAL: [&str; 5] = ["BHD", "JOD", "KWD", "OMR", "TND"];
+
+/// Decimals of a currency's minor unit at Stripe.
+fn stripe_scale(currency: &str) -> u32 {
+    if THREE_DECIMAL.contains(&currency.to_ascii_uppercase().as_str()) { 3 } else { 2 }
+}
+
+/// An amount in the currency's minor unit at Stripe; zero-decimal ones (JPY, KRW…) are refused for simplicity.
 fn minor_units(amount: Decimal, currency: &str) -> AppResult<i64> {
     const ZERO_DECIMAL: [&str; 16] = [
         "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
@@ -191,7 +202,7 @@ fn minor_units(amount: Decimal, currency: &str) -> AppResult<i64> {
     if ZERO_DECIMAL.contains(&currency) {
         return Err(AppError::conflict("conflict", "Online payment is not available for this currency"));
     }
-    (round2(amount) * Decimal::ONE_HUNDRED)
+    (round2(amount) * Decimal::from(10i64.pow(stripe_scale(currency))))
         .trunc()
         .to_string()
         .parse()
@@ -358,9 +369,14 @@ async fn remove_link(
 /// earlier link could not be checked, so the amount due is never taken from an inconclusive check.
 pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bool) -> AppResult<usize> {
     let Some(link) = s.doc.online_payment.clone() else { return Ok(0) };
-    let mut links: Vec<String> = link.retired.iter().map(|r| r.link_id.clone()).collect();
+    // (provider, link id): each link is checked with the provider that made it.
+    let mut links: Vec<(String, String)> = link
+        .retired
+        .iter()
+        .map(|r| (if r.provider.is_empty() { link.provider.clone() } else { r.provider.clone() }, r.link_id.clone()))
+        .collect();
     if link.active {
-        links.push(link.link_id.clone());
+        links.push((link.provider.clone(), link.link_id.clone()));
     }
     if links.is_empty() {
         return Ok(0);
@@ -373,56 +389,89 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     if recent && !force {
         return Ok(0);
     }
-    // Paid receipts as (provider reference, amount, date), from Stripe or the payment plugin.
+    // Paid receipts as (provider reference, amount, date, reported by a plugin), from Stripe or a plugin.
     let started = OffsetDateTime::now_utc();
-    let mut found: Vec<(String, Decimal, String)> = Vec::new();
+    let mut found: Vec<(String, Decimal, String, bool)> = Vec::new();
     let (mut unread, mut gone) = (HashSet::new(), HashSet::new());
     // An unread link that may still have been paid: a new link must wait for it.
     let mut inconclusive = false;
-    if let Some(install) = link.provider.strip_prefix("plugin:") {
-        for link_id in links {
+    let stripe_key = if links.iter().any(|(p, _)| !p.starts_with("plugin:")) {
+        require_stripe(&load_settings(st, ctx).await?).ok().map(str::to_string)
+    } else {
+        None
+    };
+    if stripe_key.is_none() && links.iter().all(|(p, _)| !p.starts_with("plugin:")) {
+        return Ok(0); // Stripe switched off and nothing else to ask
+    }
+    for (provider, link_id) in links {
+        if let Some(install) = provider.strip_prefix("plugin:") {
             match crate::plugins::payment_status(st, ctx, install, &link_id, &s.doc.input.currency).await {
-                Ok(paid) => found.extend(paid),
+                Ok(paid) => found.extend(paid.map(|(r, a, d)| (r, a, d, true))),
                 Err(e) => {
                     tracing::warn!("payments: plugin link {link_id} of invoice {} not checked: {e:?}", s.id);
                     // A plugin switched off or uninstalled is the admin's choice and must not block the
                     // invoice; its links are checked again once it runs.
-                    inconclusive |= !matches!(e, AppError::Validation(_));
+                    let off = matches!(e, AppError::Validation(_) | AppError::Api { code: "provider_unavailable", .. });
+                    inconclusive |= !off;
                     unread.insert(link_id);
                 }
             }
+            continue;
         }
-    } else {
-        let settings = load_settings(st, ctx).await?;
-        let Ok(key) = require_stripe(&settings) else { return Ok(0) };
-        for link_id in links {
-            let asked = [("payment_link", link_id.clone()), ("status", "complete".into()), ("limit", "100".into())];
-            match stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked).await {
-                Ok(sessions) => found.extend(sessions["data"].as_array().into_iter().flatten().filter_map(stripe_paid)),
-                Err(e) if link.active && link_id == link.link_id => return Err(e),
-                // A retired link Stripe no longer knows (another account or mode since) is never readable
-                // again: stop asking, and leave it to the audit trail for reconciliation.
-                Err(AppError::Api { code: "payment_not_found", .. }) => {
-                    tracing::warn!("payments: retired link {link_id} of invoice {} is unknown to Stripe", s.id);
-                    gone.insert(link_id);
-                }
-                Err(e) => {
-                    tracing::warn!("payments: retired link {link_id} of invoice {} not checked: {e:?}", s.id);
-                    inconclusive = true;
-                    unread.insert(link_id);
-                }
+        // Stripe switched off is the admin's choice too: its links wait until it is set up again.
+        let Some(key) = stripe_key.as_deref() else {
+            unread.insert(link_id);
+            continue;
+        };
+        let asked = [("payment_link", link_id.clone()), ("status", "complete".into()), ("limit", "100".into())];
+        match stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked).await {
+            Ok(sessions) => found.extend(
+                sessions["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(stripe_paid)
+                    .map(|(r, a, d)| (r, a, d, false)),
+            ),
+            Err(e) if link.active && link_id == link.link_id => return Err(e),
+            // A retired link Stripe no longer knows (another account or mode since) is never readable
+            // again: stop asking, and leave it to the audit trail for reconciliation.
+            Err(AppError::Api { code: "payment_not_found", .. }) => {
+                tracing::warn!("payments: retired link {link_id} of invoice {} is unknown to Stripe", s.id);
+                gone.insert(link_id);
+            }
+            Err(e) => {
+                tracing::warn!("payments: retired link {link_id} of invoice {} not checked: {e:?}", s.id);
+                inconclusive = true;
+                unread.insert(link_id);
             }
         }
     }
     // A receipt is recorded once, whichever link it came through.
     let mut known: HashSet<String> = s.doc.payments.iter().filter_map(|p| p.reference.clone()).collect();
-    let (mut added, mut over) = (Vec::new(), 0);
-    for (reference, amount, date) in found {
+    let (mut added, mut over, mut misdated) = (Vec::new(), 0, 0);
+    // A plugin reports dates itself: as for a manual payment, after any import cut-over (the opening
+    // balance holds what came before), and from the issue date to today.
+    let issued = crate::validate::parse_date(&s.doc.input.issue_date);
+    let date_ok = |d: &str| {
+        crate::validate::parse_date(d).is_some_and(|d| {
+            s.imported.is_none_or(|c| d > c) && issued.is_none_or(|i| d >= i) && d <= invoices::today()
+        })
+    };
+    for (reference, amount, date, plugin) in found {
         if reference.is_empty() || !known.insert(reference.clone()) {
             continue;
         }
+        if plugin && !date_ok(&date) {
+            tracing::warn!(
+                "payments: plugin payment {reference} on invoice {} has a date out of range; not recorded",
+                s.id
+            );
+            misdated += 1;
+            continue;
+        }
         // A plugin reports amounts itself: never more than is still due.
-        if link.provider != "stripe" && amount > s.doc.totals().due {
+        if plugin && amount > s.doc.totals().due {
             tracing::warn!(
                 "payments: plugin payment {reference} on invoice {} exceeds the amount due; not recorded",
                 s.id
@@ -467,6 +516,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         // Money the provider took beyond what is due: left for the admin to reconcile and refund.
         ctx.audit(&st.db, "payments.overpayment_skipped", json!({ "invoice_id": s.id, "count": over })).await;
     }
+    if misdated > 0 {
+        ctx.audit(&st.db, "payments.misdated_skipped", json!({ "invoice_id": s.id, "count": misdated })).await;
+    }
     if force && inconclusive {
         return Err(stripe_error("An earlier payment link of this invoice could not be checked; try again shortly"));
     }
@@ -484,7 +536,8 @@ fn stripe_paid(session: &Value) -> Option<(String, Decimal, String)> {
         .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
         .map(|t| t.to_offset(time::macros::offset!(+4)).date().to_string())
         .unwrap_or_else(|| invoices::today().to_string());
-    Some((reference, Decimal::new(session["amount_total"].as_i64().unwrap_or(0), 2), paid_at))
+    let scale = stripe_scale(session["currency"].as_str().unwrap_or_default());
+    Some((reference, Decimal::new(session["amount_total"].as_i64().unwrap_or(0), scale), paid_at))
 }
 
 async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -530,7 +583,11 @@ mod tests {
     #[test]
     fn amounts_in_minor_units() {
         assert_eq!(minor_units(Decimal::from_str("1050.5").unwrap(), "AED").unwrap(), 105050);
+        assert_eq!(minor_units(Decimal::from_str("1050.5").unwrap(), "KWD").unwrap(), 1050500, "thousandths");
         assert!(minor_units(Decimal::ONE, "JPY").is_err());
+        let session = |currency: &str, minor: i64| json!({ "payment_status": "paid", "id": "cs_1", "currency": currency, "amount_total": minor, "created": 1_765_000_000 });
+        assert_eq!(stripe_paid(&session("kwd", 1050500)).unwrap().1, Decimal::from_str("1050.5").unwrap());
+        assert_eq!(stripe_paid(&session("aed", 105050)).unwrap().1, Decimal::from_str("1050.5").unwrap());
         assert_eq!(mode(&Some("rk_test_x".into())), Some("test"));
         assert_eq!(mode(&Some("sk_live_x".into())), Some("live"));
     }
@@ -538,7 +595,11 @@ mod tests {
     #[test]
     fn retired_link_window_is_judged_when_the_sync_started() {
         let started = OffsetDateTime::now_utc();
-        let r = RetiredLink { link_id: "plink_1".into(), at: rfc3339(started - time::Duration::seconds(86_395)) };
+        let r = RetiredLink {
+            link_id: "plink_1".into(),
+            at: rfc3339(started - time::Duration::seconds(86_395)),
+            ..Default::default()
+        };
         assert!(retired_recently(&r, started), "read before its window closed: kept for one more read");
         assert!(!retired_recently(&r, started + time::Duration::seconds(10)));
     }

@@ -140,7 +140,7 @@
 							<span class="badge danger"><strong aria-hidden="true">(!)</strong>{t('plg.unverified')}</span>
 						{/if}
 					</div>
-					<p class="small muted">{t('plg.by', { publisher: p.publisher.name })} · {t('plg.version', { version: p.version })} · <code dir="ltr">{p.plugin_id}</code></p>
+					<p class="small muted">{t(p.verified ? 'plg.by' : 'plg.claims', { publisher: p.publisher.name })} · {t('plg.version', { version: p.version })} · <code dir="ltr">{p.plugin_id}</code></p>
 					{#if loc(p.description, i18n.locale)}<p class="muted">{loc(p.description, i18n.locale)}</p>{/if}
 				</div>
 			</div>

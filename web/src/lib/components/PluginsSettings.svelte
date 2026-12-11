@@ -99,7 +99,7 @@
 					<span class="ico" class:bad={!p.verified} aria-hidden="true"><Icon name={p.verified ? 'box' : 'alert'} size={20} /></span>
 					<div class="stack tight text">
 						<h3><a href="/c/{cid}/settings/plugins/{p.id}">{p.name}</a></h3>
-						<p class="small muted">{t('plg.by', { publisher: p.publisher.name })} · {t('plg.version', { version: p.version })}</p>
+						<p class="small muted">{t(p.verified ? 'plg.by' : 'plg.claims', { publisher: p.publisher.name })} · {t('plg.version', { version: p.version })}</p>
 						<div class="row tags">
 							{#if p.verified}
 								<span class="badge ok"><Icon name="check" size={12} />{t('plg.verified')}</span>

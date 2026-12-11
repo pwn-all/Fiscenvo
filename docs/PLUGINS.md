@@ -42,7 +42,8 @@ anything is shown:
 2. **Publisher.** The publisher is **verified** when its public key is on the instance's trusted list (the
    Fiscenvo key is built in; operators add their own with `PLUGIN_TRUSTED_KEYS`). Anyone else is
    **unverified**: the dialog shows the (!) warning below, only an owner can continue, and an extra box
-   "I understand the risks" must be ticked. `PLUGINS=verified` forbids unverified plugins, `PLUGINS=off`
+   "I understand the risks" must be ticked. Its publisher name is the manifest's own word, so it is shown
+   as a claim everywhere ("Claims to be: <name> (not verified)"). `PLUGINS=verified` forbids unverified plugins, `PLUGINS=off`
    disables plugins. A key or package on `PLUGIN_REVOKED` cannot be installed and is switched off.
 3. **Permissions.** One checkbox per permission, unticked by default, each with its risk level, a plain
    description and the publisher's reason (from the manifest). Permissions the plugin cannot work without are
@@ -66,10 +67,12 @@ The unverified warning reads:
 > allow. Continue only if you got this publisher's key through a channel you already trust. Only an owner can
 > install it.
 
-**Updates** are signed by the same publisher key (another key is a different plugin). A new version that
-asks for more permissions or sites installs with the new ones **off** (`pending`) until an owner or admin
-accepts the difference; removed permissions apply at once. **Uninstalling** deletes the plugin's settings,
-secrets, storage, queued work and background grant. A **kill switch** on the plugin page stops its
+**Updates** are signed by the same publisher key (another key is a different plugin) and must be a newer
+version (semver): an older or the same version is refused (`409 not_newer`), since it would run with the
+grants given to the newer one; to go back, uninstall first. A new version that asks for more permissions
+or sites installs with the new ones **off** (`pending`) until an owner or admin accepts the difference;
+removed permissions apply at once. **Uninstalling** deletes the plugin's settings, secrets, storage, queued
+work and background grant. A **kill switch** on the plugin page stops its
 background work (events, schedules, webhooks) at once: the three background permissions are revoked,
 queued work and webhook addresses are dropped, the grant is deleted and the company key rotated.
 
@@ -129,12 +132,17 @@ template grants one named site) or private network access, and acting as a membe
   permission is granted; every call is checked again against the grant as it is now, the company and — for
   a button a member pressed — that member's role
   (the effective right is the intersection). A background job acts with the plugin's grant only, capped at
-  the accountant role.
+  the accountant role. `http`, `secret`, `ai` and `notify` need at least the accountant role of whoever the
+  call acts for: for a viewer the plugin may only read.
+- **Showing is read-only.** `widget` (on every dashboard load), `payment_status` and `filing_status` run with
+  `write` and `notify` refused (`permission_denied`); they may read, keep their own storage and call their
+  sites. A payment `payment_status` reports is recorded by Fiscenvo itself, after its checks.
 - **Critical actions** (`sales.issue`, `payments.record`, `payments.refund`, `tax.file`, bulk email) from a
   button ask the member to confirm each time; from background work they need the critical permission and are
   logged as such (`plugin.critical`). An action the manifest marks `critical` asks before it runs; any
-  other action that reaches a critical change without the member's confirmation stops there with
-  `409 confirmation_required` and a summary of the change, and the app asks and runs it again. Reading
+  other action that reaches a critical change without the member's confirmation stops there (the module is
+  stopped at once: nothing after that step runs) with `409 confirmation_required` and a summary of the
+  change, and the app asks and runs it again. Reading
   (even payroll, a critical permission) never needs a confirmation. A plugin tool called by the AI
   assistant cannot make critical changes at all.
 - **Internet** requests go through the host: HTTPS on port 443 only, the exact host must be granted (for a
@@ -144,7 +152,8 @@ template grants one named site) or private network access, and acting as a membe
   15 seconds each. Every request is logged (host and status) to the `security` log target.
 - **Data the plugin returns** to the AI assistant or the screen is treated as data, never as instructions,
   and shown under the plugin's name.
-- **Limits** per call: 32 MiB of memory, 20 seconds (host calls included), 1 MiB of output; a fresh
+- **Limits** per call: 32 MiB of memory, 20 seconds (host calls included: none starts after them, and
+  `http` and `ai` end at them, so a background job's 2-minute lease outlives every call), 1 MiB of output; a fresh
   sandbox (Extism on Wasmtime, no WASI: no files, clock, environment or sockets) per call and company.
   The plugin's own storage holds 256 KiB.
 - **Background work** needs `PLUGIN_KEY` on the server: the company key is sealed for the plugin when an
@@ -236,7 +245,7 @@ All exports take and return JSON.
 | `action` | `{ action, context, record_id?, role }`; `record_id` is the record's UUID, or `"<kind>/<period_start>"` for a tax return (e.g. `vat/2026-01-01`), absent on the dashboard | `{ message?, link?, table?: { columns, rows } }`: text up to 2,000 characters, an https link, up to 200 rows of scalars |
 | `widget` | `{ widget }` | a number or string, or `{ value, caption? }` (a big number); an array of strings or flat objects (a list, 20 items); `{ columns, rows }` (a table, 20 rows). Anything else shows nothing |
 | `payment_create` | `{ invoice_id, number, amount, currency, description, buyer }` (`amount`: the amount due, a decimal string; `buyer`: `{ name, email }` as frozen on the invoice, or `null`) | `{ reference, url }`: the provider's reference and an https link on one of its granted hosts |
-| `payment_status` | `{ reference }` | `{ status: "paid" \| …, amount, currency?, date: "YYYY-MM-DD", reference }`: a `paid` answer is recorded once per `reference` (method 54), never above the amount due |
+| `payment_status` | `{ reference }` | `{ status: "paid" \| …, amount, currency, date: "YYYY-MM-DD", reference }`: a `paid` answer in the invoice's currency is recorded once per `reference` (method 54), never above the amount due and only dated from the invoice's issue date to today (UAE time) and after any import cut-over, as a manual payment; others are left to the audit log (`payments.overpayment_skipped`, `payments.misdated_skipped`). Each link is checked with the provider that made it, also after the invoice moved to another one; a provider switched off or uninstalled does not block a new link |
 | `filing_submit` | the return's export JSON (`GET …/export?format=json`) | `{ status: "submitted" \| "filed" \| "rejected", id?, reference?, message? }` |
 | `filing_status` | `{ id }` (the `id` `filing_submit` returned) | as `filing_submit`; asked when someone opens a submitted return |
 | `on_event` | `{ event, data }` (the thin event: `object`, `id`, `number`, `status`) | ignored |
@@ -301,8 +310,8 @@ this JSON).
 | Method | Path | Role | Body → Response |
 | --- | --- | --- | --- |
 | GET | `/api/plugins/policy` | signed in | `{ policy: "off" \| "verified" \| "any", background: bool, catalog: [{ id, group, risk, critical }] }` |
-| POST | `/api/companies/:cid/plugins/inspect` | admin | `{ package }` → `{ manifest, verified, publisher, package_hash, permissions: [{ id, required, reason, group, risk, critical }], hosts: [string], combos: [{ code, permissions: [id] }], installed: null \| { id, version, granted }, added: [id], removed: [id] }`; nothing is stored |
-| POST | `/api/companies/:cid/plugins` | admin (owner for critical or unverified) | `{ package, granted: [id], accept_risks?: bool }` → `201 Install` (a host template is granted as `net:<name>.<suffix>`, one name; an update of the installed plugin of that id keeps the grants it still asks for, new ones go to `pending`, `granted` is ignored); `422 granted: required_missing \| invalid \| residency_blocked`, `422 accept_risks: required`, `403 owner_required`, `409 unverified_forbidden \| plugins_off \| revoked \| other_publisher \| background_unavailable` (a background permission without `PLUGIN_KEY`) |
+| POST | `/api/companies/:cid/plugins/inspect` | admin | `{ package }` (`409 other_publisher \| not_newer` as installing) → `{ manifest, verified, publisher, package_hash, permissions: [{ id, required, reason, group, risk, critical }], hosts: [string], combos: [{ code, permissions: [id] }], installed: null \| { id, version, granted }, added: [id], removed: [id] }`; nothing is stored |
+| POST | `/api/companies/:cid/plugins` | admin (owner for critical or unverified) | `{ package, granted: [id], accept_risks?: bool }` → `201 Install` (a host template is granted as `net:<name>.<suffix>`, one name; an update of the installed plugin of that id keeps the grants it still asks for, new ones go to `pending`, `granted` is ignored); `422 granted: required_missing \| invalid \| residency_blocked`, `422 accept_risks: required`, `403 owner_required`, `409 unverified_forbidden \| plugins_off \| revoked \| other_publisher \| not_newer` (an update that is not a newer version) `\| background_unavailable` (a background permission without `PLUGIN_KEY`) |
 | GET | `/api/companies/:cid/plugins` | admin | `[Install]` |
 | GET | `/api/companies/:cid/plugins/:id` | admin | `Install` |
 | PUT | `/api/companies/:cid/plugins/:id/permissions` | admin (owner for critical, or any new grant of an unverified plugin) | `{ granted: [id] }` → `Install`: pending ones in `granted` are accepted (the others stay pending), granted ones left out are revoked; the same `422`/`403` as installing |

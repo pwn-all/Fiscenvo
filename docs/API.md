@@ -946,9 +946,14 @@ link is still synced for 24 hours (a Checkout session opened on it can still be 
 that started after that window succeeds; while such a link cannot be checked, creating a new link fails
 with `424 payment_error`. A replaced link Stripe no longer knows (another account or mode since) is no
 longer checked: it is written to the audit log as `payments.link_unreadable` for manual reconciliation.
-Each Stripe payment is recorded once, by its payment intent id. A payment plugin's link is synced through its
-`payment_status` and each payment it reports is recorded once by the provider's reference (never more than is
-due: a larger one is written to the audit log as `payments.overpayment_skipped`).
+Each Stripe payment is recorded once, by its payment intent id. Stripe counts BHD, JOD, KWD, OMR and TND in
+thousandths and those amounts are converted accordingly; zero-decimal currencies (JPY, KRW…) are refused. A
+payment plugin's link is synced through its `payment_status` and each payment it reports is recorded once by
+the provider's reference (never more than is due: a larger one is written to the audit log as
+`payments.overpayment_skipped`; a date before the invoice's issue date, after today or on or before an import
+cut-over, as for a manual payment, as `payments.misdated_skipped`). Each link, active or replaced, is checked
+with the provider that made it; a payment plugin or Stripe switched off does not block a new link (its links
+are checked again once it is back).
 
 ## AI agent (chat)
 

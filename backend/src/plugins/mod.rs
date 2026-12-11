@@ -413,8 +413,22 @@ fn check_package(st: &AppState, p: &PackageIn) -> AppResult<(manifest::Package, 
     Ok((pkg, verified))
 }
 
-fn other_publisher() -> AppError {
-    AppError::conflict("other_publisher", "This update is signed by another publisher than the installed plugin")
+/// An update must come from the installed plugin's publisher and be a newer version: an older signed
+/// package would otherwise run with the grants given to the newer one.
+fn check_update(old: &Install, pkg: &manifest::Package) -> AppResult<()> {
+    if old.key != pkg.key {
+        return Err(AppError::conflict(
+            "other_publisher",
+            "This update is signed by another publisher than the installed plugin",
+        ));
+    }
+    if manifest::version_cmp(&pkg.manifest.version, &old.version) != std::cmp::Ordering::Greater {
+        return Err(AppError::conflict(
+            "not_newer",
+            format!("Version {} is installed: an update must be newer (uninstall to reinstall it)", old.version),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]
@@ -429,8 +443,8 @@ async fn inspect(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
     let (pkg, verified) = check_package(&st, &req.package)?;
     let m = &pkg.manifest;
     let existing = by_plugin_id(&st, ctx.id, &m.id).await?;
-    if existing.as_ref().is_some_and(|i| i.key != pkg.key) {
-        return Err(other_publisher());
+    if let Some(old) = &existing {
+        check_update(old, &pkg)?;
     }
     let requested = m.requested();
     let before = existing.as_ref().map(|i| i.manifest.requested()).unwrap_or_default();
@@ -518,9 +532,7 @@ async fn install(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
     let (granted, pending) = match &existing {
         None => (check_grant(&st, &ctx, m, &req.granted, &[])?, Vec::new()),
         Some(old) => {
-            if old.key != pkg.key {
-                return Err(other_publisher());
-            }
+            check_update(old, &pkg)?;
             // Removed permissions go at once; new ones wait for an owner's or admin's consent.
             let before = old.manifest.requested();
             let kept: Vec<String> = old.granted.iter().filter(|g| m.covers(g)).cloned().collect();
@@ -889,16 +901,7 @@ async fn widgets(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<
     let mut out = Vec::new();
     for i in runnable(&st, ctx.id).await?.into_iter().filter(|i| i.has("ui.extend")) {
         for w in &i.manifest.widgets {
-            let data = match runtime::call(
-                &st,
-                &ctx,
-                &i,
-                "widget",
-                &json!({ "widget": w.id }),
-                Trigger::Member { confirmed: false },
-            )
-            .await
-            {
+            let data = match runtime::call(&st, &ctx, &i, "widget", &json!({ "widget": w.id }), Trigger::View).await {
                 Ok(o) if o.confirm.is_none() => runtime::widget_output(&o.value),
                 Ok(_) => Value::Null,
                 Err(e) => {
@@ -996,15 +999,8 @@ pub async fn payment_status(
     currency: &str,
 ) -> AppResult<Option<(String, rust_decimal::Decimal, String)>> {
     let i = provider(st, ctx, install, "payments.provider").await?;
-    let out = runtime::call(
-        st,
-        ctx,
-        &i,
-        "payment_status",
-        &json!({ "reference": reference }),
-        Trigger::Member { confirmed: false },
-    )
-    .await?;
+    // Read-only: the payment it reports is recorded by `payments::sync_one`, after its checks.
+    let out = runtime::call(st, ctx, &i, "payment_status", &json!({ "reference": reference }), Trigger::View).await?;
     Ok(runtime::paid(&out.value, currency))
 }
 
@@ -1025,8 +1021,7 @@ pub async fn filing_submit(st: &AppState, ctx: &CompanyCtx, install: &str, body:
 /// `filing_status` of a submitted return: the same answer as `filing_submit`.
 pub async fn filing_status(st: &AppState, ctx: &CompanyCtx, install: &str, id: &str) -> AppResult<Value> {
     let i = provider(st, ctx, install, "tax.file").await?;
-    let out =
-        runtime::call(st, ctx, &i, "filing_status", &json!({ "id": id }), Trigger::Member { confirmed: false }).await?;
+    let out = runtime::call(st, ctx, &i, "filing_status", &json!({ "id": id }), Trigger::View).await?;
     filing_answer(&out.value)
 }
 
