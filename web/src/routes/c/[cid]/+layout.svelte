@@ -91,6 +91,7 @@
 				documents,
 				link('/purchases', t('nav.incoming'), 'inbox'),
 				link('/purchase-orders', t('nav.purchase_orders'), 'cart'),
+				link('/inventory', t('stk.nav'), 'database'),
 				{ ...link('/approvals', t('nav.approvals'), 'approve'), badge: approvalCount }
 			]
 		},

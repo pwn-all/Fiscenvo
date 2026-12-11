@@ -9,6 +9,7 @@
 	import type { Item } from '#lib/items.ts';
 	import { UNIT_CODES, type Line } from '#lib/types.ts';
 	import type { PoInput, PoLine, PurchaseOrder, Supplier } from '#lib/purchasing.ts';
+	import type { Locations } from '#lib/inventory.ts';
 	import Field from './Field.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
@@ -18,17 +19,22 @@
 	const blankLine = (): PoLine => ({ item_id: '', description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S' });
 	// svelte-ignore state_referenced_locally
 	const start: PoInput = order
-		? $state.snapshot({ supplier: order.supplier, issue_date: order.issue_date, expected_date: order.expected_date ?? '', currency: order.currency, exchange_rate: order.exchange_rate ?? '', lines: order.lines.map((l) => ({ ...l, item_id: l.item_id ?? '' })), notes: order.notes ?? '' })
-		: { supplier: { name: '', country: 'AE' }, issue_date: today(), expected_date: '', currency: 'AED', exchange_rate: '', lines: [blankLine()], notes: '' };
+		? $state.snapshot({ supplier: order.supplier, issue_date: order.issue_date, expected_date: order.expected_date ?? '', currency: order.currency, exchange_rate: order.exchange_rate ?? '', lines: order.lines.map((l) => ({ ...l, item_id: l.item_id ?? '' })), notes: order.notes ?? '', location_id: order.location_id ?? '' })
+		: { supplier: { name: '', country: 'AE' }, issue_date: today(), expected_date: '', currency: 'AED', exchange_rate: '', lines: [blankLine()], notes: '', location_id: '' };
 	let f = $state<PoInput>(start);
 	let errs = $state<Record<string, string>>({});
 	let busy = $state(false);
 	let catalogue = $state<Item[]>([]);
 	let suppliers = $state<Supplier[]>([]);
+	let locs = $state<Locations | null>(null);
 
 	onMount(() => {
 		get<Item[]>(`/api/companies/${cid}/items`).then((x) => (catalogue = x), () => {});
 		get<Supplier[]>(`/api/companies/${cid}/purchase-orders/suppliers`).then((x) => (suppliers = x), () => {});
+		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => {
+			locs = l;
+			f.location_id ||= l.default_location_id;
+		}, () => {});
 	});
 
 	// Picking a known supplier fills the rest of their details.
@@ -62,6 +68,7 @@
 			expected_date: blank(f.expected_date),
 			exchange_rate: f.currency === 'AED' ? null : blank(f.exchange_rate),
 			notes: blank(f.notes),
+			location_id: tracked ? blank(f.location_id) : null,
 			lines: f.lines.map((l) => ({ ...l, item_id: l.item_id || null }))
 		};
 		try {
@@ -115,6 +122,15 @@
 			<Field id="po-currency" label={t('po.currency')} bind:value={f.currency} error={errs.currency} maxlength={3} dir="ltr" />
 			{#if f.currency.trim().toUpperCase() !== 'AED'}
 				<Field id="po-rate" label={t('po.exchange_rate')} bind:value={f.exchange_rate} error={errs.exchange_rate} inputmode="decimal" dir="ltr" />
+			{/if}
+			{#if tracked && (locs?.locations.filter((l) => !l.archived).length ?? 0) > 1}
+				<Field
+					id="po-loc"
+					label={t('stk.deliver_to')}
+					bind:value={f.location_id}
+					options={locs!.locations.filter((l) => !l.archived || l.id === f.location_id).map((l) => ({ value: l.id, label: l.name || t('stk.main') }))}
+					error={errs.location_id}
+				/>
 			{/if}
 		</div>
 	</section>

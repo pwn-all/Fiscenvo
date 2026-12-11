@@ -15,7 +15,8 @@ use crate::error::AppResult;
 use crate::ledger::{Basis, Posting};
 use crate::{
     AppState, agent, bank, bankfeeds, budgets, consolidation, contracts, corporate_tax, crm, faf, inbound,
-    integrations, items, ledger, migrate, packs, passkeys, payroll, projects, purchasing, reports, sales, smtp, voice,
+    integrations, inventory, items, ledger, migrate, packs, passkeys, payroll, projects, purchasing, reports, sales,
+    smtp, voice,
 };
 
 // ---------------------------------------------------------------------------
@@ -60,6 +61,7 @@ const TOOLSETS: &[&[Tool]] = &[
     agent::TOOLS,
     ledger::TOOLS,
     items::TOOLS,
+    inventory::TOOLS,
     sales::TOOLS,
     bank::TOOLS,
     payroll::TOOLS,
@@ -107,6 +109,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = items::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = inventory::call(st, ctx, name, input).await {
         return r;
     }
     if let Some(r) = sales::call(st, ctx, name, input).await {
@@ -203,6 +208,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     CORE_ROTATED,
     ledger::ROTATED,
     items::ROTATED,
+    inventory::ROTATED,
     sales::ROTATED,
     bank::ROTATED,
     bankfeeds::ROTATED,
@@ -295,6 +301,7 @@ pub fn private_routes() -> Router<AppState> {
         .route("/api/companies/{cid}/automation/run", post(automation_run))
         .merge(ledger::routes())
         .merge(items::routes())
+        .merge(inventory::routes())
         .merge(sales::routes())
         .merge(bank::routes())
         .merge(bankfeeds::routes())

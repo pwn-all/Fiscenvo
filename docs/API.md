@@ -16,7 +16,7 @@ Each module documents its own endpoints and behaviour:
 | Group consolidation (account-level `/api/groups`) | [CONSOLIDATION.md](CONSOLIDATION.md) |
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover }`) |
 | Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `GET/PUT /filings/ct/:start/classification`, `GET /filings/ct/:start/transfer-pricing`, `PUT/DELETE /api/groups/:id/tax-group`, `GET /api/groups/:id/corporate-tax`) |
-| Items and inventory | [ITEMS.md](ITEMS.md) |
+| Items and inventory: locations, transfers, stock counts, reorder points, stock valuation | [ITEMS.md](ITEMS.md) (`/items`, `/stock`, `/stock/locations`, `/stock/settings`, `/stock/transfers`, `/stock/counts`, `/stock/reorder`, `/stock/reorder/orders`, `/stock/valuation?date=&location=&format=csv\|xlsx\|pdf`, `/items/:id/movements?location=&format=`) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
 | CRM (deals, pipeline, tasks, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
@@ -387,6 +387,8 @@ type Invoice = {
                   reason?: string };
   lines: Line[];
   notes?: string; terms?: string;
+  location_id?: string;           // stock location goods leave from (credit notes: return to); when a line has
+                                  // an item_id it is set on issue: this one if active, else the issuer's default
   payments: Payment[];
   totals: Totals;
   einvoice: { status: "not_sent" | "submitted" | "accepted" | "rejected" | "failed";
@@ -567,7 +569,8 @@ key rotation.
   aging: { current: string; days_1_30: string; days_31_60: string; days_61_plus: string }; // outstanding by days past due
   top_customers: { id: string; name: string; revenue: string }[];  // up to 4, by revenue this calendar year
   recent: InvoiceSummary[];                                        // 5 newest invoices and credit notes
-  recent_expenses: { id: string; date: string; supplier_name: string; category: string; total: string }[] } // 5 newest
+  recent_expenses: { id: string; date: string; supplier_name: string; category: string; total: string }[]; // 5 newest
+  low_stock: number }             // items at or below a reorder point (ITEMS.md "Reorder points")
 ```
 
 Revenue and expenses are net of VAT. The `aging` buckets add up to `receivable`.

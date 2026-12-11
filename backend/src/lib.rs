@@ -25,6 +25,7 @@ pub mod faf;
 pub mod filings;
 pub mod inbound;
 pub mod integrations;
+pub mod inventory;
 pub mod invoices;
 pub mod io;
 pub mod items;

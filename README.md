@@ -131,6 +131,10 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 
 - A **product and service catalogue** with stock, moving-average cost and cost of sales. Items can be
   **added with AI** from text, a photo, a PDF or a price list ([details](docs/ITEMS.md)).
+- **Inventory across warehouses and shops**: stock per location, transfers with goods in transit, stock
+  counts with variances and approval posted to the books, reorder points that turn into purchase orders
+  to the preferred supplier, and a stock valuation by location as at any date (CSV, XLSX, PDF)
+  ([details](docs/ITEMS.md#locations)).
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
   **payment reminders** ([details](docs/SALES.md)).
@@ -429,6 +433,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/inbound.rs                      incoming supplier e-invoices, sealed provider inbox
   src/documents.rs                    document inbox (photos/PDF → expenses)
   src/items.rs                        catalogue, stock, moving-average cost
+  src/inventory.rs                    locations, transfers, stock counts, reorder points, valuation report
   src/ledger.rs                       double-entry books, accruals, fixed assets, reports
   src/bank.rs                         statement import, reconciliation, rules
   src/payroll.rs                      payroll runs, WPS files, gratuity
@@ -497,6 +502,8 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Payroll with WPS files and gratuity; Corporate Tax computation on the accrual or cash basis
 - [x] Passkeys (WebAuthn PRF) and email verification; MCP server, OAuth and API tokens; voice control
 - [x] Purchase orders with receipts into stock; expense approvals
+- [x] Inventory across locations: transfers, stock counts with approval, reorder points to purchase orders,
+      stock valuation as at a date
 - [x] Projects, time tracking and timesheets with invoicing of unbilled work and profitability
 - [x] Multiple instances (shared rate limits and replay protection), security alerts, JSON logs,
       dependency and code scanning

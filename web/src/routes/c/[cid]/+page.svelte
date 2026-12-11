@@ -7,7 +7,7 @@
 	import { date, money, today } from '#lib/format.ts';
 	import type { Dashboard, Filing, FilingsOverview, FilingSummary } from '#lib/types.ts';
 	import Notices from '#lib/components/Notices.svelte';
-	import { licenceNotice } from '#lib/notices.ts';
+	import { licenceNotice, lowStockNotice } from '#lib/notices.ts';
 	import CashflowChart from '#lib/components/CashflowChart.svelte';
 	import AgingGauge from '#lib/components/AgingGauge.svelte';
 	import Amount from '#lib/components/Amount.svelte';
@@ -72,6 +72,7 @@
 	const notices = $derived(
 		[
 			licenceNotice(app.company?.profile.licence_expiry, today(), isAdmin() ? `/c/${cid}/settings?tab=company#co-licence_expiry` : undefined),
+			lowStockNotice(data?.low_stock, today(), `/c/${cid}/inventory?tab=reorder`, t('stk.view_reorder')),
 			...(filings?.notices ?? [])
 		].filter((n) => n !== null)
 	);

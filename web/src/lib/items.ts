@@ -1,5 +1,6 @@
 // Catalogue and inventory types (backend/src/items.rs, docs/ITEMS.md).
 import type { ItemType, TaxCategory } from './types.ts';
+import type { Supplier } from './purchasing.ts';
 
 export type ItemData = {
 	name: string;
@@ -14,11 +15,16 @@ export type ItemData = {
 	cost?: string;
 	track_stock: boolean;
 	reorder_level?: string;
+	reorder_quantity?: string;
+	/** Per-location reorder points; they replace the overall one. */
+	reorder?: { location_id: string; level: string; quantity?: string }[];
+	supplier?: Supplier | null;
 	archived: boolean;
 };
-export type Stock = { on_hand: string; average: string; value: string; low: boolean };
+/** `locations`: units per location id; `in_transit`: sent on a transfer, not received yet. */
+export type Stock = { on_hand: string; average: string; value: string; low: boolean; locations: Record<string, string>; in_transit: string };
 export type Item = ItemData & { id: string; created_at: string; updated_at: string; stock: Stock | null };
-export type MovementKind = 'opening' | 'receipt' | 'adjustment' | 'return' | 'sale';
+export type MovementKind = 'opening' | 'receipt' | 'transfer' | 'adjustment' | 'return' | 'sale';
 export type Movement = {
 	date: string;
 	kind: MovementKind;
@@ -27,6 +33,8 @@ export type Movement = {
 	value: string;
 	on_hand: string;
 	average: string;
+	location_id: string;
+	location_on_hand: string;
 	source_id: string;
 	reference: string;
 };

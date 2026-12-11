@@ -205,6 +205,8 @@ export type InvoiceInput = {
 	lines: Line[];
 	notes?: string;
 	terms?: string;
+	/** Stock location goods leave from (catalogue items); set on issue when empty. */
+	location_id?: string;
 };
 
 export type Invoice = InvoiceInput & {
@@ -271,6 +273,8 @@ export type Dashboard = {
 	top_customers: { id: string; name: string; revenue: string }[];
 	recent: InvoiceSummary[];
 	recent_expenses: { id: string; date: string; supplier_name: string; category: string; total: string }[];
+	/** Items at or below a reorder point. */
+	low_stock: number;
 };
 
 export type VatReport = {

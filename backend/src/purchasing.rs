@@ -88,6 +88,34 @@ pub struct Supplier {
     pub address: Option<String>,
 }
 
+impl Supplier {
+    pub fn normalize(&mut self) {
+        self.name = self.name.trim().to_string();
+        self.trn = self.trn.take().map(|t| v::compact_upper(&t)).filter(|t| !t.is_empty());
+        self.email = self.email.take().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+        self.country =
+            if self.country.trim().is_empty() { "AE".into() } else { self.country.trim().to_ascii_uppercase() };
+        self.address = self.address.take().map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+    }
+
+    /// Field errors under `prefix` (`supplier.` on orders and items).
+    pub fn check(&self, e: &mut Errors, prefix: &str) {
+        let f = |k: &str| format!("{prefix}{k}");
+        e.text(&f("name"), &self.name, 1, 200);
+        e.opt(&f("trn"), &self.trn, v::is_trn, "invalid_trn");
+        e.opt(&f("email"), &self.email, v::is_email, "invalid_email");
+        if !v::is_country(&self.country) {
+            e.add(f("country"), "invalid");
+        }
+        e.opt_text(&f("address"), &self.address, 500);
+    }
+
+    /// Orders and purchases of one supplier: same TRN, else same name.
+    pub fn key(&self) -> String {
+        self.trn.clone().unwrap_or_else(|| self.name.to_lowercase())
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct PoLine {
@@ -137,6 +165,8 @@ pub struct PoInput {
     pub lines: Vec<PoLine>,
     /// Delivery address, instructions and terms for the supplier.
     pub notes: Option<String>,
+    /// Stock location the goods are received into (default: the receiver's default location).
+    pub location_id: Option<Uuid>,
 }
 
 impl Default for PoInput {
@@ -149,6 +179,7 @@ impl Default for PoInput {
             exchange_rate: None,
             lines: Vec::new(),
             notes: None,
+            location_id: None,
         }
     }
 }
@@ -189,12 +220,7 @@ impl PoInput {
     }
 
     fn normalize(&mut self) {
-        let s = &mut self.supplier;
-        s.name = s.name.trim().to_string();
-        s.trn = s.trn.take().map(|t| v::compact_upper(&t)).filter(|t| !t.is_empty());
-        s.email = s.email.take().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
-        s.country = if s.country.trim().is_empty() { "AE".into() } else { s.country.trim().to_ascii_uppercase() };
-        s.address = s.address.take().map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+        self.supplier.normalize();
         self.currency = self.currency.trim().to_ascii_uppercase();
         if self.currency == "AED" {
             self.exchange_rate = None;
@@ -211,14 +237,7 @@ impl PoInput {
 
     fn validate(&self, catalogue: &[items::Item]) -> AppResult<()> {
         let mut e = Errors::default();
-        let s = &self.supplier;
-        e.text("supplier.name", &s.name, 1, 200);
-        e.opt("supplier.trn", &s.trn, v::is_trn, "invalid_trn");
-        e.opt("supplier.email", &s.email, v::is_email, "invalid_email");
-        if !v::is_country(&s.country) {
-            e.add("supplier.country", "invalid");
-        }
-        e.opt_text("supplier.address", &s.address, 500);
+        self.supplier.check(&mut e, "supplier.");
         let issue = v::parse_date(&self.issue_date);
         if issue.is_none() {
             e.add("issue_date", if self.issue_date.is_empty() { "required" } else { "invalid_date" });
@@ -332,7 +351,7 @@ pub struct Po {
 }
 
 impl Po {
-    fn summary(&self) -> Value {
+    pub fn summary(&self) -> Value {
         let t = self.doc.totals();
         json!({
             "id": self.id, "number": self.number, "status": self.status, "expense_id": self.expense_id,
@@ -407,9 +426,12 @@ async fn save(st: &AppState, ctx: &CompanyCtx, po: &mut Po) -> AppResult<()> {
     Ok(())
 }
 
-async fn checked(st: &AppState, ctx: &CompanyCtx, mut input: PoInput) -> AppResult<PoInput> {
+pub async fn checked(st: &AppState, ctx: &CompanyCtx, mut input: PoInput) -> AppResult<PoInput> {
     input.normalize();
     input.validate(&items::load_items(st, ctx).await?)?;
+    if input.location_id.is_some() {
+        crate::inventory::location_for(st, ctx, input.location_id).await?;
+    }
     Ok(input)
 }
 
@@ -741,6 +763,8 @@ pub struct ReceiveIn {
     pub date: Option<String>,
     /// Empty: everything still outstanding.
     pub lines: Vec<ReceivedLine>,
+    /// Where the goods go (default: the order's location, else the receiver's default location).
+    pub location_id: Option<Uuid>,
 }
 
 /// Books goods in: tracked catalogue items get a stock receipt at the order price in AED.
@@ -782,6 +806,7 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
         }
     }
     e.finish()?;
+    let location = crate::inventory::location_for(st, ctx, req.location_id.or(po.doc.input.location_id)).await?;
     let fx = po.doc.input.fx();
     let catalogue = items::load_items(st, ctx).await?;
     let mut movements = Vec::new();
@@ -798,6 +823,7 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
             unit_cost: Some((line.unit_price * fx).round_dp(4)),
             expense_id: None,
             reason: Some(po.number.clone()),
+            location_id: Some(location),
         };
         movements.push(items::record_movement(st, ctx, item, m).await?);
     }
@@ -973,7 +999,7 @@ async fn suppliers(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
     // Orders are newer and carry emails: they win.
     for p in load_all(&st, &ctx).await?.into_iter().rev() {
         let s = p.doc.input.supplier;
-        by_key.insert(s.trn.clone().unwrap_or_else(|| s.name.to_lowercase()), s);
+        by_key.insert(s.key(), s);
     }
     let mut list: Vec<Supplier> = by_key.into_values().collect();
     list.sort_by_key(|s| s.name.to_lowercase());

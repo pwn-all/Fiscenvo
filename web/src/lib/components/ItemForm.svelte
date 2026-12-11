@@ -1,12 +1,16 @@
 <script lang="ts">
 	// Create or edit a catalogue item. The server repeats every check.
-	import { post, put } from '#lib/api.ts';
+	import { onMount } from 'svelte';
+	import { get, post, put } from '#lib/api.ts';
 	import { app, errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isDecimal, length } from '#lib/validators.ts';
 	import { CURRENCIES, ITEM_TYPES, TAX_CATEGORIES, UNIT_CODES } from '#lib/types.ts';
 	import { emptyItem, hsDigits, type Item, type ItemData } from '#lib/items.ts';
+	import type { Supplier } from '#lib/purchasing.ts';
+	import type { Locations } from '#lib/inventory.ts';
 	import Field from './Field.svelte';
+	import Icon from './Icon.svelte';
 
 	let {
 		cid,
@@ -32,6 +36,9 @@
 			cost: s.cost,
 			track_stock: s.track_stock,
 			reorder_level: s.reorder_level,
+			reorder_quantity: s.reorder_quantity,
+			reorder: s.reorder ?? [],
+			supplier: s.supplier,
 			archived: s.archived
 		};
 	};
@@ -39,6 +46,30 @@
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
+	let locs = $state<Locations | null>(null);
+	let suppliers = $state<Supplier[]>([]);
+	// svelte-ignore state_referenced_locally
+	let supplierName = $state(d.supplier?.name ?? '');
+	// svelte-ignore state_referenced_locally
+	let supplierEmail = $state(d.supplier?.email ?? '');
+
+	onMount(() => {
+		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => (locs = l), () => {});
+		get<Supplier[]>(`/api/companies/${cid}/purchase-orders/suppliers`).then((x) => (suppliers = x), () => {});
+	});
+	const many = $derived((locs?.locations.length ?? 0) > 1);
+
+	/** The preferred supplier: a known one keeps its TRN, country and address. */
+	function preferred(): Supplier | null {
+		const name = supplierName.trim();
+		if (!name) return null;
+		const known = suppliers.find((x) => x.name.toLowerCase() === name.toLowerCase()) ?? (d.supplier?.name === name ? d.supplier : null);
+		return { ...(known ?? { country: 'AE' }), name, email: supplierEmail.trim() || known?.email || null };
+	}
+	function supplierPicked() {
+		const known = suppliers.find((x) => x.name.toLowerCase() === supplierName.trim().toLowerCase());
+		if (known?.email && !supplierEmail.trim()) supplierEmail = known.email;
+	}
 
 	const dec = (v: string | undefined) => (!v?.trim() ? null : isDecimal(v, 4) ? null : 'invalid_decimal');
 	const opt = (v?: string) => (v && v.trim() ? v.trim() : undefined);
@@ -51,6 +82,8 @@
 			price: dec(d.price),
 			cost: dec(d.cost),
 			reorder_level: dec(d.reorder_level),
+			reorder_quantity: dec(d.reorder_quantity),
+			...Object.fromEntries((d.reorder ?? []).flatMap((r, i) => [[`reorder.${i}.level`, dec(r.level) ?? (r.level?.trim() ? null : 'required')], [`reorder.${i}.quantity`, dec(r.quantity)]])),
 			hs_code: hs && !/^\d{4,12}$/.test(hs) ? 'invalid' : null
 		});
 	}
@@ -69,7 +102,10 @@
 			hs_code: goods ? hsDigits(d.hs_code) || undefined : undefined,
 			cost: opt(d.cost),
 			track_stock: goods && d.track_stock,
-			reorder_level: goods && d.track_stock ? opt(d.reorder_level) : undefined
+			reorder_level: goods && d.track_stock ? opt(d.reorder_level) : undefined,
+			reorder_quantity: goods && d.track_stock ? opt(d.reorder_quantity) : undefined,
+			reorder: goods && d.track_stock ? (d.reorder ?? []).filter((r) => r.location_id).map((r) => ({ ...r, level: r.level.trim(), quantity: opt(r.quantity) })) : [],
+			supplier: preferred()
 		};
 		busy = true;
 		error = '';
@@ -114,9 +150,42 @@
 			{#if errors.track_stock}<span class="err" role="alert">{tc('v', errors.track_stock)}</span>{/if}
 			{#if d.track_stock}
 				<div class="grid c2">
-					<Field id="it-reorder" label={t('items.reorder_level')} bind:value={d.reorder_level} optional inputmode="decimal" dir="ltr" error={errors.reorder_level} />
+					<Field id="it-reorder" label={t('items.reorder_level')} bind:value={d.reorder_level} optional inputmode="decimal" dir="ltr" error={errors.reorder_level} hint={d.reorder?.length ? t('stk.overall_replaced') : undefined} />
+					<Field id="it-reorder-qty" label={t('stk.reorder_quantity')} bind:value={d.reorder_quantity} optional inputmode="decimal" dir="ltr" hint={t('stk.reorder_quantity_hint')} error={errors.reorder_quantity} />
 				</div>
+				{#if many}
+					<div class="stack tight">
+						<span class="small muted">{t('stk.reorder_by_location')}</span>
+						{#each d.reorder ?? [] as r, i (i)}
+							<div class="row rule">
+								<div class="grow">
+									<Field id="it-rl-{i}" label={t('stk.location')} bind:value={r.location_id} options={locs!.locations.map((l) => ({ value: l.id, label: l.name || t('stk.main') }))} error={errors[`reorder.${i}.location_id`]} />
+								</div>
+								<div class="num-in"><Field id="it-rv-{i}" label={t('stk.reorder_point')} bind:value={r.level} inputmode="decimal" dir="ltr" error={errors[`reorder.${i}.level`]} /></div>
+								<div class="num-in"><Field id="it-rq-{i}" label={t('stk.reorder_quantity')} bind:value={r.quantity} optional inputmode="decimal" dir="ltr" error={errors[`reorder.${i}.quantity`]} /></div>
+								<button type="button" class="btn ghost sm" aria-label={t('stk.remove_line')} onclick={() => d.reorder!.splice(i, 1)}><Icon name="trash" size={16} /></button>
+							</div>
+						{/each}
+						<div>
+							<button type="button" class="btn sm" onclick={() => (d.reorder = [...(d.reorder ?? []), { location_id: locs!.locations.find((l) => !d.reorder?.some((x) => x.location_id === l.id))?.id ?? '', level: '' }])}>
+								<Icon name="plus" size={16} />{t('stk.add_rule')}
+							</button>
+						</div>
+					</div>
+				{/if}
 			{/if}
+		</fieldset>
+		<fieldset class="stack tight">
+			<legend class="small muted">{t('stk.supplier')}</legend>
+			<div class="grid c2">
+				<div class="field">
+					<label for="it-sup">{t('stk.supplier_name')} <span class="opt">({t('common.optional')})</span></label>
+					<input id="it-sup" list="it-suppliers" autocomplete="off" maxlength="200" bind:value={supplierName} onchange={supplierPicked} aria-invalid={!!errors['supplier.name']} />
+					<datalist id="it-suppliers">{#each suppliers as x (x.trn ?? x.name)}<option value={x.name}></option>{/each}</datalist>
+				</div>
+				<Field id="it-sup-email" label={t('stk.supplier_email')} type="email" bind:value={supplierEmail} optional dir="ltr" error={errors['supplier.email']} />
+			</div>
+			<span class="hint">{t('stk.supplier_hint')}</span>
 		</fieldset>
 	{/if}
 
@@ -134,6 +203,18 @@
 <style>
 	.grid.tight {
 		gap: var(--s1);
+	}
+	.rule {
+		align-items: flex-end;
+		gap: var(--s1);
+	}
+	.num-in {
+		width: 8rem;
+	}
+	fieldset {
+		border: 0;
+		padding: 0;
+		margin: 0;
 	}
 	.stack.tiny {
 		gap: 2px;

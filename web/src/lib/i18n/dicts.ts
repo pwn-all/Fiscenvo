@@ -5,6 +5,7 @@ import { ar as coreAr } from './ar.ts';
 // Each feature keeps its strings in its own file.
 import * as ledger from './modules/ledger.ts';
 import * as items from './modules/items.ts';
+import * as inventory from './modules/inventory.ts';
 import * as sales from './modules/sales.ts';
 import * as bank from './modules/bank.ts';
 import * as payroll from './modules/payroll.ts';
@@ -39,6 +40,7 @@ export const en = {
 	...coreEn,
 	...ledger.en,
 	...items.en,
+	...inventory.en,
 	...sales.en,
 	...bank.en,
 	...payroll.en,
@@ -78,6 +80,7 @@ export const ar: Record<Key, string> = {
 	...coreAr,
 	...ledger.ar,
 	...items.ar,
+	...inventory.ar,
 	...sales.ar,
 	...bank.ar,
 	...payroll.ar,
