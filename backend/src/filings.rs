@@ -536,7 +536,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if let Some(tax) = q.as_ref().and_then(|(q, _)| q.tax) {
         r.tax = tax;
         r.zero_rate_band = zero();
-        r.foreign_tax_credit = r.foreign_tax_credit.min(tax);
+        // Limited by this tax (Art. 47(2)), not by the tax at the normal rates it replaces.
+        r.foreign_tax_credit = round2(input.foreign_tax_credit.max(Decimal::ZERO).min(tax));
         r.payable = r.tax - r.foreign_tax_credit;
     }
     let figures_on = if r.basis == corporate_tax::Basis::Cash {
@@ -1467,7 +1468,8 @@ async fn put_classification(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, start)): Path<(Uuid, String)>,
-    Input(req): Input<ClassifyIn>,
+    // Plain JSON: `Input` drops the nulls that take a choice back.
+    Json(req): Json<ClassifyIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let (_, p) = resolve(&st, &ctx, "ct", &start).await?;
@@ -1503,8 +1505,14 @@ async fn put_classification(
     }
     e.finish()?;
     if let Some(lines) = req.tp_manual {
-        f.data.tp_manual =
-            lines.into_iter().map(|l| transfer_pricing::Manual { amount: round2(l.amount), ..l }).collect();
+        f.data.tp_manual = lines
+            .into_iter()
+            .map(|l| transfer_pricing::Manual {
+                amount: round2(l.amount),
+                description: l.description.trim().into(),
+                ..l
+            })
+            .collect();
     }
     save(&st, &ctx, &f).await?;
     ctx.audit(&st.db, "filing.classified", json!({ "kind": "ct", "period_start": start })).await;

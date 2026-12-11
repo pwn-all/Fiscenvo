@@ -218,6 +218,9 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
         (Some("5500000.00"), Some("42000000.00"))
     );
     assert_eq!(row(&tp, "interest", false)["disclose"], false, "AED 1m of interest is below the AED 4m per type");
+    // `null` goes back to the default type.
+    let c = acct.ok("PUT", &format!("{ct}/classification"), Some(json!({ "tp": { fee.clone(): null } }))).await;
+    assert!(c["related"].as_array().unwrap().iter().any(|t| t["id"] == fee.as_str() && t["by"] == "default"), "{c}");
 
     // Flagging the director's expense makes the tags and flags agree.
     let mut e = ceo.ok("GET", &format!("{base}/expenses/{director}"), None).await;
@@ -291,6 +294,15 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
         (f["ct"]["qfzp"]["allocation"].as_str(), f["ct"]["tax_due"].as_str()),
         (Some("manual"), Some("9000.00"))
     );
+    // Below the AED 375,000 band the normal tax is nil: the credit is limited by the QFZP's own tax
+    // (CTL Art. 47(2)), not by the tax it replaces.
+    let adj =
+        json!({ "qfzp_non_qualifying_income": "100000", "other_deductions": "800000", "foreign_tax_credit": "5000" });
+    let f = ceo.ok("PUT", &fct, Some(json!({ "adjustments": adj }))).await;
+    assert_eq!(
+        (f["ct"]["tax_due"].as_str(), f["ct"]["foreign_tax_credit"].as_str(), f["ct"]["payable"].as_str()),
+        (Some("9000.00"), Some("5000.00"), Some("4000.00"))
+    );
     ceo.ok("PUT", &fct, Some(json!({ "adjustments": {} }))).await;
     // Another 20,000 to the mainland breaches de minimis (110,000 > 105,500).
     sell(&mut ceo, &fz, &mainland, "2026-06-01", &[("S", "20000")]).await;
@@ -298,6 +310,10 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     assert_eq!(f["ct"]["qfzp"]["de_minimis_met"], false);
     assert_eq!(f["ct"]["qfzp"]["status_lost_until"], "2030-12-31");
     assert!(has_check(&f, "ct_qfzp_de_minimis_breached"));
+    // `null` takes the choice back: the rules decide again.
+    let c = ceo.ok("PUT", &format!("{fct}/classification"), Some(json!({ "qfzp": { local.clone(): null } }))).await;
+    let local_line = c["revenue"].as_array().unwrap().iter().find(|l| l["id"] == local.as_str()).unwrap().clone();
+    assert_eq!(local_line["by"], "none", "{local_line}");
 
     // --- Tax Group -------------------------------------------------------------------------------
     let b = company(&mut ceo, "Falcon Logistics LLC", trn_b).await;
@@ -307,7 +323,7 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     // The 2025 loss of B becomes a group loss; in 2026 A sells 100k to B, which books A's bill.
     spend(&mut ceo, &b, "2025-06-01", "100000", "Consultant", None).await;
     sell(&mut ceo, &a, &to_b, "2026-07-01", &[("S", "100000")]).await;
-    spend(&mut ceo, &b, "2026-07-02", "100000", "Falcon Trading LLC", Some(trn_a)).await;
+    let ic_bill = spend(&mut ceo, &b, "2026-07-02", "100000", "Falcon Trading LLC", Some(trn_a)).await;
     sell(&mut ceo, &b, &b_outside, "2026-07-03", &[("S", "300000")]).await;
     let _ = outside;
 
@@ -368,6 +384,27 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
         let (status, body) = ceo.call("GET", &format!("/api/groups/{gid}/corporate-tax?format={format}"), None).await;
         assert!(status.is_success() && body.as_str().unwrap().starts_with(magic), "{format}");
     }
+
+    // B tags A's bill as entertainment: the group removes the cost with its add-back (CTL Art. 42(1)).
+    let bill = format!("/api/companies/{b}/expenses/{ic_bill}");
+    let mut e = ceo.ok("GET", &bill, None).await;
+    e["deductibility"] = json!("client_entertainment");
+    ceo.ok("PUT", &bill, Some(e)).await;
+    let tagged = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax"), None).await;
+    assert_eq!(tagged["result"]["income_before_losses"], res["income_before_losses"], "{}", tagged["members"]);
+    assert_eq!(tagged["members"][1]["add_backs"], "0.00");
+    // Continuity fails in 2025: B's pre-grouping losses are forfeited for good with the group's
+    // (CTL Art. 39(1), 42(5)); 2026 uses only the group's 2025 loss.
+    ceo.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(json!({ "ct": { "loss_continuity": false } }))).await;
+    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["losses_forfeited"], "50000.00", "{}", r["result"]);
+    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax"), None).await;
+    assert_eq!(
+        (r["result"]["pre_grouping_used"].as_str(), r["result"]["losses_used"].as_str()),
+        (Some("0.00"), Some("100000.00")),
+        "{}",
+        r["result"]
+    );
 
     // Only an owner of every member works with a Tax Group.
     let mut omar = Browser::new(&app);

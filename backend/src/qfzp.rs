@@ -16,7 +16,7 @@
 //! non-qualifying and is reported until the user classifies it.
 use std::collections::{BTreeMap, HashMap};
 
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use time::Date;
 use uuid::Uuid;
@@ -192,12 +192,15 @@ pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>,
     let (q, nq, ex, unc) = (sum(Some("qualifying")), sum(Some("non_qualifying")), sum(Some("excluded")), sum(None));
     let total = q + nq + unc;
     let numerator = nq + unc;
-    let limit = round2((total * Decimal::from(DE_MINIMIS_PERCENT) / Decimal::ONE_HUNDRED).max(Decimal::ZERO))
-        .min(round2(Decimal::from(DE_MINIMIS_AMOUNT)));
+    // Rounded down to the fils: "does not exceed" 5% must not gain the half fils rounding up would add.
+    let five = (total * Decimal::from(DE_MINIMIS_PERCENT) / Decimal::ONE_HUNDRED).max(Decimal::ZERO);
+    let limit =
+        round2(five.round_dp_with_strategy(2, RoundingStrategy::ToZero)).min(round2(Decimal::from(DE_MINIMIS_AMOUNT)));
     let met = numerator <= limit;
     let all = total + ex;
     let taxed = numerator + ex;
-    let share = if all.is_zero() { Decimal::ZERO } else { taxed / all };
+    // Credit notes can make a class negative: the taxed share stays within 0-100%.
+    let share = if all.is_zero() { Decimal::ZERO } else { (taxed / all).clamp(Decimal::ZERO, Decimal::ONE) };
     let ti = taxable_income.max(Decimal::ZERO);
     let taxable_nq = round2(match manual {
         Some(m) => m.max(Decimal::ZERO).min(ti),
@@ -290,6 +293,31 @@ mod tests {
         assert_eq!((r.allocation.as_str(), r.tax), ("manual", Some(d("4500.00"))));
         // A loss leaves nothing to tax.
         assert_eq!(compute(&lines, d("-5000"), None, date!(2026 - 12 - 31)).tax, Some(d("0.00")));
+    }
+
+    #[test]
+    fn negative_classes_and_the_limit_to_the_fils() {
+        let end = date!(2026 - 12 - 31);
+        // Credit notes leave non-qualifying revenue negative: nothing is taxed, never a negative tax.
+        let r = compute(
+            &[line(Some("qualifying"), "1000000"), line(Some("non_qualifying"), "-50000")],
+            d("200000"),
+            None,
+            end,
+        );
+        assert_eq!((r.non_qualifying_share, r.tax), (d("0.00"), Some(d("0.00"))));
+        // Negative qualifying revenue cannot tax more than the whole taxable income.
+        let r =
+            compute(&[line(Some("qualifying"), "-100000"), line(Some("excluded"), "500000")], d("200000"), None, end);
+        assert_eq!((r.taxable_non_qualifying, r.tax), (d("200000.00"), Some(d("18000.00"))));
+        // 5% of 1,000,000.11 is 50,000.0055: 50,000.01 exceeds it.
+        let r = compute(
+            &[line(Some("qualifying"), "950000.10"), line(Some("non_qualifying"), "50000.01")],
+            d("0"),
+            None,
+            end,
+        );
+        assert_eq!((r.de_minimis_limit, r.de_minimis_met), (d("50000.00"), false));
     }
 
     #[test]

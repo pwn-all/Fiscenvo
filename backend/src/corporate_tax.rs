@@ -596,8 +596,8 @@ async fn put_qfzp_rules(
 }
 
 /// Add-backs derived from the expense tags in the P&L, plus the manual ones.
-pub fn add_backs(pl: &ProfitAndLoss, adj: &BTreeMap<String, Decimal>) -> AddBacks {
-    let tag = |k: &str| pl.tax.by_deductibility.get(k).copied().unwrap_or_default();
+pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> AddBacks {
+    let tag = |k: &str| tax.by_deductibility.get(k).copied().unwrap_or_default();
     let manual = |k: &str| adj.get(k).copied().unwrap_or_default();
     AddBacks {
         client_entertainment: tag("client_entertainment"),
@@ -609,7 +609,7 @@ pub fn add_backs(pl: &ProfitAndLoss, adj: &BTreeMap<String, Decimal>) -> AddBack
         foreign_tax: tag("foreign_tax"),
         owner_drawings: tag("owner_drawings"),
         pension_excess: manual("pension_excess"),
-        private_use: pl.tax.private_use,
+        private_use: tax.private_use,
         connected_excess: manual("connected_excess"),
         exempt_income_costs: Decimal::ZERO,
         other: manual("other_addbacks"),
@@ -625,7 +625,7 @@ pub fn basis_figures(pl: &ProfitAndLoss, adj: &BTreeMap<String, Decimal>) -> Bas
     BasisFigures {
         revenue,
         accounting_income: pl.profit_before_tax,
-        add_backs: add_backs(pl, adj),
+        add_backs: add_backs(&pl.tax, adj),
         // Exempt income only counts when it is part of accounting income.
         exempt_income: adj.get("exempt_income").copied().unwrap_or_default().min(pl.other_income.max(Decimal::ZERO)),
         other_deductions: adj.get("other_deductions").copied().unwrap_or_default(),
