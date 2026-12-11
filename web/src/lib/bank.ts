@@ -14,6 +14,8 @@ export type BankAccount = {
 	last_date: string | null;
 	counts: { unmatched: number; total: number };
 	has_mapping: boolean;
+	/** Out of use: hidden from imports, matching and pickers; lines and history kept (docs/BANK.md). */
+	archived: boolean;
 };
 export type LedgerAccount = { code: string; name: string };
 export type BankOverview = { accounts: BankAccount[]; ledger_accounts: LedgerAccount[] };

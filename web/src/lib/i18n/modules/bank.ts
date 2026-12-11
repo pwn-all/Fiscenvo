@@ -163,7 +163,16 @@ export const en = {
 	'err.already_reconciled': 'This line is already reconciled. Undo it first.',
 	'err.reconciled': 'Undo the reconciled lines first.',
 	'err.too_many_accounts': 'Too many bank accounts.',
-	'err.not_money_out': 'Only money paid out becomes an expense.'
+	'err.not_money_out': 'Only money paid out becomes an expense.',
+	'err.lines_kept': 'This account has lines kept for record keeping, so it cannot be deleted. Archive it instead: it leaves imports, matching and pickers, and its lines and history stay.',
+	'err.account_archived': 'This bank account is archived. Unarchive it first.',
+	'bank.archive': 'Archive',
+	'bank.unarchive': 'Unarchive',
+	'bank.archived': 'Archived',
+	'bank.archive_title': 'Archive this bank account?',
+	'bank.archive_body': 'It leaves imports, matching and account pickers. Its lines, postings and history stay, and you can unarchive it at any time.',
+	'bank.account_archived': 'Bank account archived',
+	'bank.account_unarchived': 'Bank account unarchived'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -326,5 +335,14 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.already_reconciled': 'هذه الحركة مطابقة مسبقًا. تراجع عنها أولًا.',
 	'err.reconciled': 'تراجع عن الحركات المطابقة أولًا.',
 	'err.too_many_accounts': 'عدد كبير جدًا من الحسابات البنكية.',
-	'err.not_money_out': 'المبالغ المدفوعة فقط تتحول إلى مصروف.'
+	'err.not_money_out': 'المبالغ المدفوعة فقط تتحول إلى مصروف.',
+	'err.lines_kept': 'يحتوي هذا الحساب على حركات محفوظة بموجب قواعد حفظ السجلات، لذلك لا يمكن حذفه. يمكنك أرشفته بدلًا من ذلك: يخرج من الاستيراد والمطابقة وقوائم الاختيار، وتبقى حركاته وسجل تغييراتها.',
+	'err.account_archived': 'هذا الحساب البنكي مؤرشف. ألغِ أرشفته أولًا.',
+	'bank.archive': 'أرشفة',
+	'bank.unarchive': 'إلغاء الأرشفة',
+	'bank.archived': 'مؤرشف',
+	'bank.archive_title': 'أرشفة هذا الحساب البنكي؟',
+	'bank.archive_body': 'يخرج الحساب من الاستيراد والمطابقة وقوائم اختيار الحسابات. تبقى حركاته وقيوده وسجل تغييراته، ويمكنك إلغاء أرشفته في أي وقت.',
+	'bank.account_archived': 'تمت أرشفة الحساب البنكي',
+	'bank.account_unarchived': 'تم إلغاء أرشفة الحساب البنكي'
 };

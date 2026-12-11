@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, get, post, put } from '#lib/api.ts';
+	import { ApiError, del, get, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -92,7 +92,9 @@
 		const { start, end } = paginate(shown.length, pageNo, size);
 		return shown.slice(start, end);
 	});
-	const unmatchedTotal = $derived((overview?.accounts ?? []).reduce((n, a) => n + a.counts.unmatched, 0));
+	// Archived accounts stay listed (their lines and history) but leave imports, matching and the totals.
+	const active = $derived((overview?.accounts ?? []).filter((a) => !a.archived));
+	const unmatchedTotal = $derived(active.reduce((n, a) => n + a.counts.unmatched, 0));
 
 	// --- Accounts -----------------------------------------------------------------------------
 	function editAccount(a: BankAccount | null) {
@@ -135,6 +137,22 @@
 			accountOpen = false;
 			if (selected === editing.id) selected = '';
 			toast(t('bank.account_deleted'));
+			loadOverview();
+			loadTxs();
+		} catch (err) {
+			// Lines kept for record retention keep the account: archiving is the way out.
+			if (err instanceof ApiError && err.error === 'lines_kept') archiveAccount(true, t('err.lines_kept'));
+			else toastError(err);
+		}
+	}
+
+	async function archiveAccount(archived: boolean, body = t('bank.archive_body')) {
+		if (!editing) return;
+		if (archived && !(await ask({ title: t('bank.archive_title'), body, confirm: t('bank.archive') }))) return;
+		try {
+			await post(`${api}/accounts/${editing.id}/archive`, { archived });
+			accountOpen = false;
+			toast(t(archived ? 'bank.account_archived' : 'bank.account_unarchived'));
 			loadOverview();
 			loadTxs();
 		} catch (err) {
@@ -280,7 +298,7 @@
 			<div class="row">
 				<button class="btn" onclick={openRules}><Icon name="sliders" size={18} />{t('bank.rules')}</button>
 				<button class="btn" onclick={() => editAccount(null)}><Icon name="plus" size={18} />{t('bank.add_account')}</button>
-				{#if overview?.accounts.length}<button class="btn primary" onclick={openImport}><Icon name="upload" size={18} />{t('bank.import')}</button>{/if}
+				{#if active.length}<button class="btn primary" onclick={openImport}><Icon name="upload" size={18} />{t('bank.import')}</button>{/if}
 			</div>
 		{/if}
 	</div>
@@ -304,7 +322,11 @@
 					<button type="button" class="pick" aria-pressed={selected === a.id} onclick={() => filter(selected === a.id ? '' : a.id, status)}>
 						<span class="row between">
 							<span class="strong ellipsis">{a.name}</span>
-							<span class="badge {a.counts.unmatched ? 'warn' : 'ok'}">{a.counts.unmatched ? t('bank.to_reconcile', { n: a.counts.unmatched }) : t('bank.all_done')}</span>
+							{#if a.archived}
+								<span class="badge">{t('bank.archived')}</span>
+							{:else}
+								<span class="badge {a.counts.unmatched ? 'warn' : 'ok'}">{a.counts.unmatched ? t('bank.to_reconcile', { n: a.counts.unmatched }) : t('bank.all_done')}</span>
+							{/if}
 						</span>
 						<span class="small muted ellipsis">{[a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
 						<span class="balance"><Amount value={a.balance} currency={a.currency} /></span>
@@ -395,7 +417,12 @@
 		</div>
 		{#if editing}<p class="small muted">{t('bank.ledger_code', { code: editing.ledger_code })}</p>{/if}
 		<div class="row between">
-			{#if editing && isAdmin()}<button type="button" class="btn danger" onclick={deleteAccount}><Icon name="trash" size={18} />{t('common.delete')}</button>{:else}<span></span>{/if}
+			{#if editing && isAdmin()}
+				<div class="row">
+					<button type="button" class="btn danger" onclick={deleteAccount}><Icon name="trash" size={18} />{t('common.delete')}</button>
+					<button type="button" class="btn ghost" onclick={() => archiveAccount(!editing?.archived)}>{t(editing.archived ? 'bank.unarchive' : 'bank.archive')}</button>
+				</div>
+			{:else}<span></span>{/if}
 			<div class="row">
 				<button type="button" class="btn ghost" onclick={() => (accountOpen = false)}>{t('common.cancel')}</button>
 				<button type="submit" class="btn primary" disabled={busy}>{t('common.save')}</button>
@@ -407,7 +434,7 @@
 <Modal bind:open={importOpen} title={t('bank.import')} wide>
 	{#key importKey}
 		{#if overview}
-			<BankImportWizard {cid} accounts={overview.accounts} accountId={selected} onimported={imported} oncancel={() => (importOpen = false)} />
+			<BankImportWizard {cid} accounts={active} accountId={active.some((a) => a.id === selected) ? selected : ''} onimported={imported} oncancel={() => (importOpen = false)} />
 		{/if}
 	{/key}
 </Modal>

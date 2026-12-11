@@ -308,6 +308,9 @@ pub struct StoredExpense {
     pub attachment_type: Option<String>,
     /// `None` when approved (or approvals are off); "pending" or "rejected" keep it out of the books.
     pub approval: Option<String>,
+    /// Booked at some point (`expenses.ever_booked`, kept by the database): deleting it voids it and the
+    /// trash keeps it (record retention) instead of purging it after 30 days.
+    pub ever_booked: bool,
     /// Who submitted it and the last decision (see `purchasing::Decision`), when approvals apply.
     pub submitted_by: Option<Uuid>,
     pub decision: Option<Value>,
@@ -325,6 +328,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<StoredExpens
         data: open_doc(&ctx.dek, "expenses", id, r.get::<Vec<u8>, _>("data").as_slice())?,
         attachment_type: r.get("attachment_type"),
         approval: r.get("approval"),
+        ever_booked: r.get("ever_booked"),
         submitted_by: r.get("submitted_by"),
         decision: r
             .get::<Option<Vec<u8>>, _>("approval_enc")
@@ -365,7 +369,7 @@ async fn load(
     all: bool,
 ) -> AppResult<Vec<StoredExpense>> {
     let rows = sqlx::query(
-        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND ($4 OR approval IS NULL) \
+        "SELECT id, data, attachment_type, approval, ever_booked, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND ($4 OR approval IS NULL) \
          AND ($2::date IS NULL OR date >= $2) AND ($3::date IS NULL OR date <= $3) ORDER BY date DESC, created_at DESC"
     )
     .bind(ctx.id)
@@ -380,7 +384,7 @@ async fn load(
 /// Expenses waiting for approval or rejected, newest first (the approval queue).
 pub async fn awaiting(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredExpense>> {
     let rows = sqlx::query(
-        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NOT NULL \
+        "SELECT id, data, attachment_type, approval, ever_booked, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NOT NULL \
          ORDER BY date DESC, created_at DESC LIMIT 500"
     )
     .bind(ctx.id)
@@ -412,6 +416,7 @@ fn out(e: &StoredExpense, locked: bool) -> Value {
     o.insert("locked".into(), json!(locked));
     o.insert("imported_cutover".into(), json!(e.imported.map(|d| d.to_string())));
     o.insert("approval".into(), json!(e.approval));
+    o.insert("ever_booked".into(), json!(e.ever_booked || e.approval.is_none())); // also right after an approval
     o.insert("submitted_by".into(), json!(e.submitted_by));
     o.insert("decision".into(), json!(e.decision));
     o.insert("created_at".into(), json!(rfc3339(e.created_at)));
@@ -449,7 +454,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range
 
 pub async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<StoredExpense> {
     let r = sqlx::query(
-        "SELECT id, data, attachment_type, approval, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL"
+        "SELECT id, data, attachment_type, approval, ever_booked, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL"
     )
     .bind(id)
     .bind(ctx.id)
@@ -528,6 +533,7 @@ pub(crate) async fn insert_row(
         id,
         data,
         attachment_type: file.map(|(_, m)| m.to_string()),
+        ever_booked: approval.is_none(),
         approval,
         submitted_by,
         decision: None,

@@ -1236,6 +1236,7 @@ mod tests {
             data,
             attachment_type: None,
             approval: None,
+            ever_booked: true,
             submitted_by: None,
             decision: None,
             imported: None,

@@ -57,6 +57,13 @@ struct AccountData {
     salt: String,
     /// Column mapping of the last CSV import, reused next time.
     csv: Option<CsvMapping>,
+    /// Out of use: hidden from pickers, imports and matching; its lines, postings and history stay. The
+    /// way out for an account that cannot be deleted (`lines_kept`).
+    archived: bool,
+}
+
+fn archived() -> AppError {
+    AppError::conflict("account_archived", "This bank account is archived; unarchive it first")
 }
 
 impl AccountData {
@@ -428,7 +435,7 @@ fn account_json(id: Uuid, a: &AccountData, lines: &[&Tx]) -> Value {
         "balance": balance(a, lines), "statement_balance": statement,
         "last_date": lines.first().map(|t| t.date.to_string()),
         "counts": { "unmatched": unmatched, "total": lines.len() },
-        "has_mapping": a.csv.is_some(),
+        "has_mapping": a.csv.is_some(), "archived": a.archived,
     })
 }
 
@@ -523,7 +530,10 @@ async fn delete_account(
     .fetch_one(&st.db)
     .await?;
     if kept {
-        return Err(AppError::conflict("lines_kept", "This account has lines kept for record retention"));
+        return Err(AppError::conflict(
+            "lines_kept",
+            "This account has lines kept for record retention; archive it instead",
+        ));
     }
     sqlx::query("DELETE FROM bank_accounts WHERE id = $1 AND company_id = $2")
         .bind(id)
@@ -532,6 +542,28 @@ async fn delete_account(
         .await?;
     ctx.audit(&st.db, "bank.account_deleted", json!({ "account_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ArchiveIn {
+    archived: bool,
+}
+
+/// Archives an account, or brings it back (owner or admin).
+async fn archive_account(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<ArchiveIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut a = load_account(&st, &ctx, id).await?;
+    a.archived = req.archived;
+    save_account(&st, &ctx, id, &a).await?;
+    let action = if req.archived { "bank.account_archived" } else { "bank.account_unarchived" };
+    ctx.audit(&st.db, action, json!({ "account_id": id })).await;
+    let lines = load_txs(&st, &ctx, Some(id), None).await?;
+    Ok(Json(account_json(id, &a, &lines.iter().collect::<Vec<_>>())))
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +607,9 @@ struct Prepared {
 }
 
 async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> AppResult<Prepared> {
+    if a.archived {
+        return Err(archived());
+    }
     if req.content.len() > MAX_STATEMENT {
         return Err(AppError::field("content", "too_large"));
     }
@@ -752,6 +787,9 @@ pub(crate) async fn feed_import(
     lines: &[FeedLine],
 ) -> AppResult<(usize, usize, usize)> {
     let a = load_account(st, ctx, id).await?;
+    if a.archived {
+        return Err(archived()); // the feed sync skips it first, keeping its checkpoint
+    }
     let same: Vec<&FeedLine> = lines.iter().filter(|l| l.currency.eq_ignore_ascii_case(&a.currency)).collect();
     let keys: Vec<Vec<u8>> =
         same.iter().map(|l| crypto::sha256(format!("{}|feed|{source}|{}", a.salt, l.id).as_bytes()).to_vec()).collect();
@@ -806,7 +844,12 @@ pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) ->
 
 /// The company's bank accounts (id, name, currency), for mapping feed accounts.
 pub(crate) async fn account_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, String, String)>> {
-    Ok(load_accounts(st, ctx).await?.into_iter().map(|(id, a)| (id, a.name, a.currency)).collect())
+    Ok(load_accounts(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|(_, a)| !a.archived)
+        .map(|(id, a)| (id, a.name, a.currency))
+        .collect())
 }
 
 fn balance(a: &AccountData, lines: &[&Tx]) -> Decimal {
@@ -915,7 +958,13 @@ async fn list_transactions(
     Query(q): Query<AccountQuery>,
 ) -> AppResult<Json<Value>> {
     let status = q.status.filter(|s| ["unmatched", "matched", "categorised", "ignored"].contains(&s.as_str()));
-    let all = load_txs(&st, &ctx, q.account_id, status.as_deref()).await?;
+    let mut all = load_txs(&st, &ctx, q.account_id, status.as_deref()).await?;
+    if q.account_id.is_none() {
+        // An archived account's lines show only when it is asked for.
+        let archived: HashSet<Uuid> =
+            load_accounts(&st, &ctx).await?.into_iter().filter(|(_, a)| a.archived).map(|(id, _)| id).collect();
+        all.retain(|t| !archived.contains(&t.account_id));
+    }
     let limit = q.limit.unwrap_or(1000).min(5000);
     Ok(Json(json!({ "total": all.len(), "items": all.iter().take(limit).map(tx_json).collect::<Vec<_>>() })))
 }
@@ -1261,6 +1310,16 @@ fn require_open(t: &Tx) -> AppResult<()> {
 /// Match and reset of one line run one at a time: a reset during a match would undo documents the
 /// match is still writing, and the match's rollback could then undo those of the next match. Only
 /// database work runs under it, so it ends well within the lease (Stripe is called after release).
+/// Reconciling (or undoing it) posts on the line's date, so not in a filed VAT period, and not on an archived
+/// account. Ignoring a line posts nothing and is not checked.
+async fn reconcilable(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<()> {
+    crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
+    if load_account(st, ctx, t.account_id).await?.archived {
+        return Err(archived());
+    }
+    Ok(())
+}
+
 async fn lock_line(st: &AppState, t: &Tx) -> AppResult<crate::Lease> {
     crate::try_lock(&st.db, &format!("bank-line:{}", t.id))
         .await?
@@ -1279,8 +1338,7 @@ async fn apply_match(
     by: Option<&str>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
-    // Reconciling posts (or unposts) on the line's date; ignoring posts nothing and stays allowed.
-    crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
+    reconcilable(st, ctx, t).await?;
     if links.iter().any(|l| l.kind == "payout") {
         return match links.as_slice() {
             [l] => match_payout(st, ctx, t, a, l.id).await,
@@ -1535,7 +1593,7 @@ async fn match_tx(
 
 async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
-    crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
+    reconcilable(st, ctx, t).await?;
     let lease = lock_line(st, t).await?;
     let done: AppResult<()> = async {
         // The undo is of the links as they are now: a match may have completed since the line was read.
@@ -1616,7 +1674,7 @@ async fn categorise_tx(
     rule: Option<Uuid>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
-    crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
+    reconcilable(st, ctx, t).await?;
     if !matches!(t.data.status(), "unmatched" | "categorised") {
         return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
     }
@@ -1685,7 +1743,7 @@ async fn expense_for_line(
 ) -> AppResult<expenses::StoredExpense> {
     ctx.require(Role::Accountant)?;
     require_open(t)?;
-    crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
+    reconcilable(st, ctx, t).await?;
     if t.data.amount >= Decimal::ZERO {
         return Err(AppError::conflict("not_money_out", "Only money paid out becomes an expense"));
     }
@@ -1846,7 +1904,8 @@ struct BulkIn {
 /// Accepts every unmatched line whose best suggestion is high-confidence and clearly ahead.
 async fn accept_clear(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>) -> AppResult<usize> {
     ctx.require(Role::Accountant)?;
-    let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
+    let accounts: HashMap<Uuid, AccountData> =
+        load_accounts(st, ctx).await?.into_iter().filter(|(_, a)| !a.archived).collect(); // their lines wait
     let mut open = load_txs(st, ctx, account, Some("unmatched")).await?;
     open.reverse(); // oldest first: earlier payments settle earlier invoices
     let mut book = load_book(st, ctx).await?;
@@ -2006,7 +2065,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         return Ok(json!({ "rules": 0, "expenses": 0, "invoices": 0 }));
     }
     open.reverse();
-    let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
+    let accounts: HashMap<Uuid, AccountData> =
+        load_accounts(st, ctx).await?.into_iter().filter(|(_, a)| !a.archived).collect();
     let rules: Vec<(Uuid, RuleData)> = load_rules(st, ctx).await?.into_iter().filter(|(_, r)| r.auto).collect();
     let mut book: Option<Book> = None;
     for t in open.iter_mut() {
@@ -2291,6 +2351,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route(&format!("{p}/accounts"), get(list_accounts).post(create_account))
         .route(&format!("{p}/accounts/{{id}}"), put(update_account).delete(delete_account))
+        .route(&format!("{p}/accounts/{{id}}/archive"), post(archive_account))
         .route(&format!("{p}/accounts/{{id}}/preview"), post(preview))
         .route(&format!("{p}/accounts/{{id}}/import"), post(import))
         .route(&format!("{p}/imports"), get(list_imports))

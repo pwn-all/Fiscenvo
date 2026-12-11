@@ -394,9 +394,10 @@ async fn amendments_keep_before_and_after() {
     assert_eq!(booked["approval"], Value::Null, "the owner books directly");
     let edited = clerk.ok("PUT", &format!("{base}/expenses/{booked_id}"), Some(expense("Electricity, December"))).await;
     assert_eq!(edited["approval"], "pending", "the accountant's edit goes back to the approvers");
+    assert_eq!(edited["ever_booked"], true, "it was in the books: deleting it voids it");
     let pending = clerk.ok("POST", &format!("{base}/expenses"), Some(expense("Water"))).await;
     let pending_id = pending["id"].as_str().unwrap().to_string();
-    assert_eq!(pending["approval"], "pending", "never in the books");
+    assert_eq!((pending["approval"].as_str(), pending["ever_booked"].as_bool()), (Some("pending"), Some(false)));
     for id in [&booked_id, &pending_id] {
         clerk.ok("DELETE", &format!("{base}/expenses/{id}"), None).await;
     }
@@ -435,6 +436,21 @@ async fn amendments_keep_before_and_after() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("lines_kept")), "R3 has a history");
     let lines = ceo.ok("GET", &format!("{bank}/transactions"), None).await;
     assert!(lines["items"].as_array().unwrap().iter().any(|t| t["id"] == line_id.as_str()));
+    // Archiving is the way out: out of imports, matching and the default line list; lines and history kept.
+    let archive = format!("{bank}/accounts/{acc_id}/archive");
+    assert_eq!(clerk.call("POST", &archive, Some(json!({ "archived": true }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(ceo.ok("POST", &archive, Some(json!({ "archived": true }))).await["archived"], true);
+    let listed = |v: &Value| v["items"].as_array().unwrap().iter().any(|t| t["id"] == line_id.as_str());
+    assert!(!listed(&ceo.ok("GET", &format!("{bank}/transactions"), None).await));
+    assert!(listed(&ceo.ok("GET", &format!("{bank}/transactions?account_id={acc_id}"), None).await));
+    let archived = |(status, err): (StatusCode, Value)| (status, err["error"].as_str().map(str::to_string));
+    let want = (StatusCode::CONFLICT, Some("account_archived".to_string()));
+    let six = json!({ "account": "6600" });
+    assert_eq!(archived(ceo.call("POST", &format!("{bank}/transactions/{line_id}/categorise"), Some(six)).await), want);
+    let file = json!({ "content": "x", "filename": "s" });
+    assert_eq!(archived(ceo.call("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(file)).await), want);
+    assert_eq!(ceo.ok("GET", &hist("bank_transactions", &line_id), None).await.as_array().unwrap().len(), 2);
+    assert_eq!(ceo.ok("POST", &archive, Some(json!({ "archived": false }))).await["archived"], false);
 
     // --- Nothing reaches a filed VAT period: payments, bank reconciliation, stock, stamp costs, POS -------
     let today = fiscenvo::filings::today();

@@ -708,6 +708,7 @@ type Expense = ExpenseInput & {
   id: string; created_at: string; updated_at: string; has_attachment: boolean; attachment_type?: string;
   totals: { net_aed: string; vat_aed: string; recoverable_vat_aed: string; total_aed: string };
   locked: boolean;              // inside a filed VAT period: read-only
+  ever_booked: boolean;         // ever in the books: deleting it voids it and the trash keeps it (Trash, record retention)
   imported_cutover: string | null; // brought over from another app (MIGRATION.md): no input VAT, posts only payments after it
 };
 ```
@@ -908,7 +909,7 @@ purge date; restoring it brings it back. Everything else that was booked cannot 
 issued invoices and credit notes (`409`), journals (reverse them), reconciled bank lines (undo the
 reconciliation first; the line and its history stay, also when its import is undone afterwards: a line
 with an amendment history is voided and kept, see [BANK.md](BANK.md); its bank account cannot be deleted
-then, `409 lines_kept`), approved payroll runs. Removing a payment from an
+then, `409 lines_kept`, but can be archived), approved payroll runs. Removing a payment from an
 issued document is an amendment kept in the document's history. UAE law requires records for 5 years
 after the tax period (Federal Decree-Law No. 28 of 2022 on Tax Procedures, Art. 4; Cabinet Decision No.
 74 of 2023, Art. 3), 7 years for Corporate Tax (Federal Decree-Law No. 47 of 2022, Art. 56(1)), 10 for
