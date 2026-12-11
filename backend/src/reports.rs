@@ -390,6 +390,17 @@ pub struct Def {
     pub aggregates: Vec<Agg>,
     pub sort: Option<Sort>,
     pub chart: Option<Chart>,
+    /// The role of whoever last saved it, set by the server (absent on reports saved before it was kept).
+    pub saved_by: Option<Role>,
+}
+
+impl Def {
+    /// The widest view of the books the report shows in a pack: its last saver's, so an accountant's
+    /// edit never makes an admin's pack carry payroll. Payroll reports were always saved by an owner or admin.
+    pub fn saver(&self) -> Role {
+        let payroll = source(&self.source).is_some_and(|s| s.admin);
+        self.saved_by.unwrap_or(if payroll { Role::Admin } else { Role::Accountant })
+    }
 }
 
 /// Checks a definition against its source's allow-list and the member's role.
@@ -756,7 +767,7 @@ fn invoice_rec(s: &invoices::Stored, customers: &HashMap<Uuid, Customer>, today:
         ("net", n(sign * tot.tax_exclusive)),
         ("vat", n(sign * tot.tax_total)),
         ("total", n(sign * tot.tax_inclusive)),
-        ("net_aed", n(sign * round2(tot.tax_exclusive * fx))),
+        ("net_aed", n(sign * (tot.tax_inclusive_aed - tot.tax_total_aed))), // as posted: net + VAT = total
         ("vat_aed", n(sign * tot.tax_total_aed)),
         ("total_aed", n(sign * tot.tax_inclusive_aed)),
         ("balance_aed", n(if s.issued() { sign * round2(tot.due * fx) } else { round2(Decimal::ZERO) })),
@@ -826,19 +837,18 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
             out
         }
         "customers" => {
-            // Issued invoices count, revenue net of VAT and credit notes, open balance.
+            // Issued invoices count, revenue net of VAT and credit notes (as posted), open balance less
+            // open credit notes.
             let mut stats: HashMap<Uuid, (u32, Decimal, Decimal)> = HashMap::new();
             for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
                 let Some(id) = s.doc.input.customer_id else { continue };
                 let (tot, fx) = (s.doc.totals(), s.doc.fx());
+                let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
                 let e = stats.entry(id).or_default();
-                if s.kind == "invoice" {
-                    e.0 += 1;
-                    e.2 += round2(tot.due * fx);
-                }
+                e.0 += u32::from(s.kind == "invoice");
+                e.2 += sign * round2(tot.due * fx);
                 if s.imported.is_none() {
-                    let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-                    e.1 += sign * round2(tot.tax_exclusive * fx);
+                    e.1 += sign * (tot.tax_inclusive_aed - tot.tax_total_aed);
                 }
             }
             crate::customers::load_all(&st.db, ctx)
@@ -1054,10 +1064,15 @@ pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Saved>> 
         .collect()
 }
 
-/// A saved report this member may use: payroll reports exist only for owners and admins.
+/// Payroll reports exist only for owners and admins.
+pub fn allowed(def: &Def, role: Role) -> bool {
+    role >= Role::Admin || source(&def.source).is_none_or(|s| !s.admin)
+}
+
+/// A saved report this member may use.
 async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Saved> {
     let saved = load_all(st, ctx).await?.into_iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
-    if source(&saved.def.source).is_some_and(|s| s.admin) && ctx.role < Role::Admin {
+    if !allowed(&saved.def, ctx.role) {
         return Err(AppError::not_found());
     }
     Ok(saved)
@@ -1065,6 +1080,7 @@ async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Saved> {
 
 fn validate(def: &mut Def, role: Role) -> AppResult<()> {
     normalize(def);
+    def.saved_by = Some(role);
     if def.name.is_empty() || def.name.chars().count() > 100 {
         return Err(AppError::field("name", if def.name.is_empty() { "required" } else { "too_long" }));
     }
@@ -1094,8 +1110,7 @@ async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, def: &Def, new: bool) 
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     let all = load_all(&st, &ctx).await?;
-    let visible = |s: &&Saved| ctx.role >= Role::Admin || source(&s.def.source).is_none_or(|src| !src.admin);
-    Ok(Json(all.iter().filter(visible).map(Saved::to_json).collect()))
+    Ok(Json(all.iter().filter(|s| allowed(&s.def, ctx.role)).map(Saved::to_json).collect()))
 }
 
 /// The allow-list, for the builder.
