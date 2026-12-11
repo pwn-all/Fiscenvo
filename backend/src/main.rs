@@ -27,7 +27,7 @@ async fn main() {
         tracing::warn!("COOKIE_SECURE=false: development mode, never use this in production");
     }
     let listener = tokio::net::TcpListener::bind(bind).await.expect("cannot bind");
-    tracing::info!("Fiscenvo listening on http://{bind}");
+    tracing::info!("{} listening on http://{bind}", fiscenvo::version::product());
     let state = AppState::new(db, cfg);
     if state.mailer.is_none() {
         tracing::warn!("SMTP_URL not set: email (invitations, password reset, reminders) is disabled");

@@ -1606,7 +1606,7 @@ async fn export_json(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Valu
     }
     Ok(json!({
         "form": if f.kind == "vat" { "VAT201" } else { "CT" },
-        "generator": concat!("Fiscenvo ", env!("CARGO_PKG_VERSION")),
+        "generator": crate::version::product(),
         "generated_at": rfc3339(OffsetDateTime::now_utc()),
         "taxpayer": { "legal_name": profile.legal_name, "trn": profile.trn, "ct_trn": profile.ct_trn, "tin": profile.tin },
         "period": { "start": rendered["period_start"], "end": rendered["period_end"], "due": rendered["due_date"] },

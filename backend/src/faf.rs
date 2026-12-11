@@ -148,7 +148,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         date(from),
         date(to),
         date(filings::today()),
-        text(concat!("Fiscenvo ", env!("CARGO_PKG_VERSION")), 100),
+        text(&crate::version::product(), 100),
         FAF_VERSION.into(),
     ]);
     out += "CompInfoEnd\r\n";

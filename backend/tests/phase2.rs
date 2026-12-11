@@ -54,6 +54,15 @@ async fn expenses_filings_email_and_ai() {
     verify_email(&mut ceo, &inbox, &format!("ceo-{run}@falcon.ae")).await;
     let (_, health) = ceo.send(ceo.request("GET", "/api/health", "", false)).await;
     assert_eq!(health["email"], true);
+    // Build identity, public like the version: a test binary is a community build, with its own checksum.
+    let build = &health["build"];
+    assert_eq!(
+        (build["version"].as_str(), build["official"].as_bool()),
+        (Some(env!("CARGO_PKG_VERSION")), Some(false))
+    );
+    assert_eq!(build["product"], fiscenvo::version::product());
+    assert_eq!(build["binary_sha256"].as_str().map(str::len), Some(64));
+    assert!(build["commit"].is_string() && build["built"].is_string());
     let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
         .as_str()
         .unwrap()

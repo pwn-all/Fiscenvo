@@ -1,0 +1,65 @@
+name: Release
+
+# The official build: the accredited product is what this workflow publishes (docs/RELEASES.md).
+# Push a tag v<version from backend/Cargo.toml>, e.g. v0.1.0, on a commit that passed CI.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the release and upload its files
+  id-token: write # keyless signing: Sigstore issues a short-lived certificate for this workflow run
+
+jobs:
+  release:
+    name: Build, checksum, sign, publish
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843).
+      # shortcut: anonymous fetch works for a public repo only; add a token if it becomes private.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Tag matches the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' backend/Cargo.toml | head -n1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in backend/Cargo.toml"
+            exit 1
+          fi
+      # The official flag, commit and date end up in the program (backend/src/version.rs). The release
+      # binary is taken out of this image, so the image and the binary are the same build.
+      - name: Build the image
+        run: |
+          docker build -t "fiscenvo:$GITHUB_REF_NAME" \
+            --build-arg FISCENVO_OFFICIAL_BUILD=1 \
+            --build-arg FISCENVO_COMMIT="$GITHUB_SHA" \
+            --build-arg FISCENVO_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
+      - name: Package
+        run: |
+          mkdir dist
+          id=$(docker create "fiscenvo:$GITHUB_REF_NAME")
+          docker cp "$id:/app/fiscenvo" "dist/fiscenvo-$GITHUB_REF_NAME-linux-x86_64"
+          docker cp "$id:/app/web" web-bundle
+          docker rm "$id"
+          tar -czf "dist/fiscenvo-$GITHUB_REF_NAME-web.tar.gz" -C web-bundle .
+          docker save "fiscenvo:$GITHUB_REF_NAME" | gzip > "dist/fiscenvo-$GITHUB_REF_NAME-image.tar.gz"
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+      - uses: sigstore/cosign-installer@v4
+      # No long-lived key: the signature is bound to this repository, this workflow and this tag, and is
+      # recorded in the public Rekor transparency log.
+      - name: Sign the checksums
+        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      - name: Verify as a user would
+        run: |
+          cosign verify-blob dist/SHA256SUMS --bundle dist/SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Fiscenvo $GITHUB_REF_NAME" --generate-notes

@@ -157,6 +157,31 @@ Details: [OPERATIONS.md](OPERATIONS.md).
 - **Evidence:** `backend/tests/shared_state.rs` (two instances on one database), restore drill records
   kept by the operator.
 
+## FTA Tax Accounting Software checklist
+
+How Fiscenvo answers the self-review checklist of the FTA's Certification Guidelines for Tax Accounting
+Software Providers (Appendix 2), with the section of the Requirements Document for Tax Accounting
+Software (2017) each item comes from.
+
+- **Processing logic restricted to the vendor (3.2.2, "Processing Logic").** The accredited product is
+  the vendor's official signed release and the vendor's hosted service; self-built or modified copies
+  are community builds and say so. Every build reports its version, commit, build date and whether it is
+  official (Settings → Preferences → About, `GET /api/health` → `build`, the FAF `ProductVersion`, PDF
+  metadata, export `generator` fields), and the running program reports its own SHA-256. Official
+  releases are built only by `.github/workflows/release.yml` and their checksums are signed keylessly
+  (Sigstore, workflow identity, public transparency log), so a modified copy cannot pass as one. The
+  hosted service runs only verified release images, with `PLUGINS=verified`. **Evidence:**
+  [RELEASES.md](RELEASES.md), [HOSTING.md](HOSTING.md), `backend/src/version.rs` (unit test),
+  `backend/tests/faf.rs` and `backend/tests/phase2.rs` (ProductVersion and `/api/health`).
+- **User manual for users and auditors (3.2.1).** [manual/en.md](manual/en.md): getting started, roles,
+  sales and purchases, VAT return, Corporate Tax, the FAF, audit trail, period lock, backup and restore,
+  data retention with its legal sources, security, and a section for auditors. `node
+  scripts/manual-pdf.mjs` renders it to PDF (right to left for the Arabic version, which is produced
+  from the English text with DeepL).
+- **Hosting facts the application form asks for** (location of data centres, support centres, backup).
+  [HOSTING.md](HOSTING.md): UAE regions, PostgreSQL with TLS and encrypted storage, backups in a second
+  UAE location, `DATA_RESIDENCY=ae`, monitoring, incidents, support, and a table of answers for the form.
+
 ## Production configuration checklist
 
 | Setting | Value |

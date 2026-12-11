@@ -33,6 +33,7 @@
 	import ReportPacks from '#lib/components/ReportPacks.svelte';
 	import PluginsSettings from '#lib/components/PluginsSettings.svelte';
 
+	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
 	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'plugins' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
 	let tab = $state<Tab>((page.url.searchParams.get('tab') as Tab) || 'company');
@@ -606,6 +607,23 @@
 				{/each}
 			</fieldset>
 		</section>
+		<!-- Which build runs: only the vendor's signed release is the official product (docs/RELEASES.md). -->
+		{#await get<{ build: Build }>('/api/health') then { build }}
+			<section class="card stack" aria-labelledby="about-title">
+				<div class="row between">
+					<h2 id="about-title">{t('about.title')}</h2>
+					<span class="badge {build.official ? 'ok' : 'warn'}">{t(build.official ? 'about.official' : 'about.community')}</span>
+				</div>
+				<p>{t('about.version', { v: build.version })}</p>
+				<p class="muted">{t(build.official ? 'about.official_hint' : 'about.community_hint')}</p>
+				<dl class="kv small">
+					<dt>{t('about.commit')}</dt><dd class:mono={!!build.commit}>{build.commit || t('about.unknown')}</dd>
+					<dt>{t('about.built')}</dt><dd>{build.built ? dateTime(build.built) : t('about.unknown')}</dd>
+					<dt>{t('about.checksum')}</dt><dd class:mono={!!build.binary_sha256}>{build.binary_sha256 ?? t('about.unknown')}</dd>
+				</dl>
+				<a href="https://github.com/pwn-all/Fiscenvo/blob/main/docs/RELEASES.md" target="_blank" rel="noopener noreferrer">{t('about.verify')}</a>
+			</section>
+		{/await}
 	{/if}
 </div>
 
@@ -632,6 +650,15 @@
 		padding-block: 12px;
 		gap: var(--s2);
 		flex-wrap: nowrap;
+	}
+	.kv {
+		margin: 0;
+	}
+	.kv dt {
+		color: var(--muted);
+	}
+	.kv dd {
+		margin: 2px 0 10px;
 	}
 	.ua {
 		overflow: hidden;

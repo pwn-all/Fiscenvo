@@ -110,7 +110,7 @@ async fn export_backup(
         "format": BACKUP_FORMAT, "version": 1,
         "modules": modules,
         "exported_at": rfc3339(OffsetDateTime::now_utc()),
-        "generator": concat!("Fiscenvo ", env!("CARGO_PKG_VERSION")),
+        "generator": crate::version::product(),
         "company": { "profile": profile, "tax_settings": tax.map(|t| json!({
             "vat_period_months": t.vat_months, "vat_first_period_start": t.vat_anchor.to_string(),
             "ct_year_end_month": t.ct_year_end_month, "reminders": t.reminders,

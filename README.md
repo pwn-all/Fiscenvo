@@ -224,6 +224,10 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   file and the books ([details](docs/PAYROLL.md)).
 - **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance
   ([details](docs/FAF.md)).
+- **Official signed releases and a user and auditor manual**: the version, commit and "official" or
+  "community build" show in Settings, `/api/health`, PDFs and the FAF; releases are signed keylessly
+  (Sigstore) and can be verified ([releases](docs/RELEASES.md), [manual](docs/manual/en.md),
+  [hosting in the UAE](docs/HOSTING.md)).
 
 **Payments**
 
