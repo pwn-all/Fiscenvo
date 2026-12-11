@@ -26,6 +26,10 @@ admin ticks when installing it.
   a Ziina payment page.
 - [PayPal payments](plugins/paypal.md) (`ae.fiscenvo.paypal`): PayPal and card payments through a PayPal
   invoice link, for invoices in a currency PayPal takes (not AED).
+- [Mamo Pay payments](plugins/mamo.md) (`ae.fiscenvo.mamo`): card and wallet payments through a Mamo
+  payment link that takes one payment and stays valid until it is paid.
+- [MyFatoorah payments](plugins/myfatoorah.md) (`ae.fiscenvo.myfatoorah`): payments in AED through a
+  MyFatoorah payment link (UAE accounts), valid until the expiry set in the MyFatoorah profile.
 - [Tabby](plugins/tabby.md) (`ae.fiscenvo.tabby`) and [Tamara](plugins/tamara.md) (`ae.fiscenvo.tamara`):
   buy now, pay later in instalments (UAE, AED). Their checkout sessions expire within minutes, so they are
   **on demand**: the invoice carries a lasting Fiscenvo link and each click opens a fresh session for the
@@ -36,6 +40,12 @@ Checkout.com Payment Links are not offered: each merchant's API is on its own su
 (`<prefix>.api.checkout.com`), which a plugin could reach only through a host template that does not exist
 yet, Payment Links must be switched on by Checkout.com for the account, and a link expires after 24 hours
 unless set otherwise.
+
+There is no Nomod or Tap plugin, nor an Adyen online payment-link one (the Adyen plugin above drives card
+terminals), yet. Nomod documents no sandbox or test mode. Tap's invoices and Adyen's payment links need an absolute expiry
+time (Adyen's default is 24 hours), which a plugin cannot compute without the invoice's due date or a clock;
+Adyen's live API is also on a per-company host (`<prefix>-checkout-live.adyenpayments.com`), which needs a
+host template.
 
 Sales channels:
 

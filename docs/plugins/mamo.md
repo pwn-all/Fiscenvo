@@ -1,0 +1,71 @@
+# Mamo Pay payments
+
+Card, Apple Pay and Google Pay payments through **Mamo Pay**. *Pay online* on an issued invoice creates a
+Mamo payment link for the amount due that takes one payment and has no expiry date, so it stays valid until
+it is paid; the link goes on the invoice, its PDF and its share page. Once Mamo reports the payment
+captured, it is recorded on the invoice (method 54, online).
+
+Plugin id `ae.fiscenvo.mamo`, source in [`plugins/mamo`](../../plugins/mamo). Currencies: the ones Mamo
+lists as supported (AED, USD, EUR, GBP, SAR, the other GCC currencies and more; see
+[Mamo's list](https://help.mamopay.com/en/articles/8225989-supported-currencies)). American Express pays
+in AED or USD only.
+
+## Setting up
+
+1. **Mamo business account**, verified.
+2. **Sandbox (to test).** A verified business: Mamo dashboard → *Developer* → *Get sandbox access*; the
+   sandbox dashboard is at `sandbox.dev.business.mamopay.com`. Not yet verified: ask Mamo for sandbox access
+   (live chat or api@mamopay.com).
+3. **API key.** Mamo dashboard → *Developer* → *API Keys*: copy the key. Sandbox and live keys differ.
+4. **Install the plugin.** Fiscenvo: *Settings → Plugins → Add plugin* → upload `mamo.fpk`, tick the
+   permissions below (the sandbox site only if you test with a sandbox key).
+5. **Settings.** On the plugin page: the API key and the environment (`sandbox` or `live`; there is no
+   default, so a live account is never used by accident).
+6. **Use it.** On an issued invoice: *Pay online* → *Mamo Pay payments*. In the sandbox, pay with the
+   card 4242 4242 4242 4242, CVV 123, expiry 01/28 (3-D Secure password `Checkout1!`).
+
+## Permissions
+
+| Permission | Required | Why |
+| --- | --- | --- |
+| `payments.provider` | yes | Creates the payment link for an invoice's amount due and reports when it is paid |
+| `secrets.store` | yes | Keeps the API key; only this plugin can read it |
+| `net:business.mamopay.com` | yes | Mamo's live API, and the live payment pages your customers open (Fiscenvo only accepts a payment link on a site the plugin was granted) |
+| `net:sandbox.dev.business.mamopay.com` | no | Mamo's sandbox API and payment pages, for testing |
+
+## How a payment is recorded
+
+- *Pay online* creates a link (`POST /links`): the title "Invoice ‹number›" (cut to Mamo's 50 characters),
+  the amount due as a decimal number in major units (AED 1,050.50 → `1050.5`; Mamo's minimum is 2.00),
+  the invoice's currency, `capacity: 1` (one payment), the invoice number as `external_id` and the
+  customer's email when the invoice has one. No expiry date is sent, so the link is payable until it is
+  paid. Everything else keeps Mamo's defaults: card and wallets, no customer fee, no tips, no pay-later
+  options, a receipt emailed to the customer.
+- Whenever a member opens the invoice, the invoice list or the dashboard (at most once a minute per
+  invoice), Fiscenvo asks the plugin, which reads the link back (`GET /links/{id}`). A payment on it in
+  state `captured` is paid: Fiscenvo records it once per link, at the payment's amount, in the invoice's
+  currency, never above the amount due, dated by the payment's creation date. Other states
+  (`processing`, `failed`, `voided`…) record nothing. A refund leaves a payment `captured`, so it does not
+  undo the recorded payment; record the refund in Fiscenvo.
+
+**No webhook.** Mamo signs its webhooks, but polling is needed anyway (a webhook can be missed), and a
+webhook would only record a payment sooner while nobody is signed in, at the price of three more
+permissions (`webhooks.receive`, `jobs.background` and the critical `payments.record`).
+
+## Limitations
+
+- **Not tested against Mamo** (no account): the tests use the request and response examples of Mamo's API
+  reference.
+- Mamo warns that its payment page address "is not guaranteed to remain static". Its examples use
+  `business.mamopay.com/pay/…` (live) and `sandbox.dev.business.mamopay.com/pay/…` (sandbox), the hosts
+  this plugin asks for. If Mamo moves the pages, Fiscenvo refuses the link ("returned no valid link") and
+  the manifest needs the new site.
+- Mamo gives a payment's time without a time zone; the plugin takes its date as the UAE date, as Mamo
+  documents for the same timestamp in its redirect.
+- The link has no expiry date: Fiscenvo does not pass the invoice's due date to payment plugins.
+- If creating a link times out after Mamo made it, that link stays unused at Mamo (it carries the invoice
+  number). Mamo's `Idempotency-Key` answers a repeat with `409` instead of the first link, so it would not
+  help here and is not sent.
+- A link that Fiscenvo replaces (new link, or the amount due changed) is not deleted at Mamo; Fiscenvo
+  keeps checking it for a day. Delete it in the Mamo dashboard if needed.
+- No refunds through the plugin.

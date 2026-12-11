@@ -248,6 +248,9 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   Ziina payment page (cards, Apple Pay, Google Pay) or a PayPal invoice link for invoices in USD, EUR, GBP and
   other PayPal currencies ([PayTabs](docs/plugins/paytabs.md), [Ziina](docs/plugins/ziina.md),
   [PayPal](docs/plugins/paypal.md)).
+- **Mamo Pay and MyFatoorah payment links**: payment plugins for *Pay online* on an invoice; the link stays
+  valid for days and the payment is recorded once the provider reports it paid
+  ([Mamo Pay](docs/plugins/mamo.md), [MyFatoorah](docs/plugins/myfatoorah.md)).
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install

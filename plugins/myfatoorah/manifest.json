@@ -1,0 +1,23 @@
+{
+  "id": "ae.fiscenvo.myfatoorah",
+  "name": "MyFatoorah payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Online payments through MyFatoorah (UAE accounts): Pay online on an invoice creates a MyFatoorah payment link for the amount due, valid until the expiry set in your MyFatoorah profile, and the payment is recorded on the invoice once MyFatoorah reports it paid.",
+    "ar": "المدفوعات الإلكترونية عبر MyFatoorah (حسابات الإمارات): زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى MyFatoorah بالمبلغ المستحق يبقى صالحًا حتى تاريخ الانتهاء المحدد في ملفك لدى MyFatoorah، وتُسجَّل الدفعة في الفاتورة عندما تؤكد MyFatoorah أنها مدفوعة."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates a MyFatoorah payment link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your MyFatoorah API token, which only this plugin can read" },
+    { "id": "net:api-ae.myfatoorah.com", "required": true, "reason": "MyFatoorah's UAE API: creates the payment link and checks whether it is paid" },
+    { "id": "net:ae.myfatoorah.com", "required": true, "reason": "MyFatoorah's UAE payment page, the link your customers open (the plugin never calls it)" },
+    { "id": "net:apitest.myfatoorah.com", "required": false, "reason": "MyFatoorah's test API, only to test with a test token" },
+    { "id": "net:demo.myfatoorah.com", "required": false, "reason": "MyFatoorah's test payment page, only to test with a test token" }
+  ],
+  "settings": [
+    { "key": "api_token", "type": "secret", "label": { "en": "API token", "ar": "رمز API" } },
+    { "key": "environment", "type": "select", "options": ["test", "live"], "label": { "en": "Environment", "ar": "البيئة" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED"] } }
+}
