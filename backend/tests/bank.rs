@@ -466,8 +466,20 @@ async fn bank_bill_settlement_allocations() {
     let cloud = expense(json!({ "date": "2026-12-01", "supplier_name": "Cloud Inc", "supplier_country": "US", "description": "Hosting",
                                 "category": "other", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "reverse_charge" }))
     .await;
+    let cash_credit = expense(json!({ "date": "2026-12-01", "supplier_name": "Gulf Supplies", "description": "Refunded in cash", "category": "other",
+                                      "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard", "credit_note": true,
+                                      "payment_method": "cash" }))
+    .await;
+    let pending_credit = expense(json!({ "date": "2026-12-01", "supplier_name": "Gulf Supplies", "description": "Awaiting approval", "category": "other",
+                                         "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard", "credit_note": true }))
+    .await;
     sqlx::query("UPDATE expenses SET imported_cutover = '2026-11-30' WHERE id = $1::uuid")
         .bind(&bill)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE expenses SET approval = 'pending' WHERE id = $1::uuid")
+        .bind(&pending_credit)
         .execute(&db)
         .await
         .unwrap();
@@ -495,6 +507,20 @@ async fn bank_bill_settlement_allocations() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("duplicate")),
         "{err}"
     );
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null);
+
+    // A credit refunded in cash, or not booked yet (pending approval), leaves the bank's AED 1,050
+    // in the books: it cannot explain why only AED 945 left the bank.
+    for other in [&cash_credit, &pending_credit] {
+        let (status, err) = ceo
+            .call("POST", &act("P3", "match"), Some(json!({ "links": [link(&bill, Some("1050")), link(other, None)] })))
+            .await;
+        assert_eq!(
+            (status, err["fields"]["links"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount")),
+            "{err}"
+        );
+    }
     assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null);
 
     // A supplier credit of AED 105 nets against the bill: AED 945 leaves the bank.
@@ -535,4 +561,85 @@ async fn bank_bill_settlement_allocations() {
     let (status, _) = ceo.call("POST", &format!("{base}/trash/expense/{bill}/restore"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null, "the old payment does not come back");
+}
+
+/// A bank match retires the invoice's Stripe link, but switches it off at Stripe only after the line is
+/// released: up to 20 slow Stripe calls must not outlast the line's ten-minute lease while it writes.
+#[tokio::test]
+async fn bank_match_calls_stripe_outside_the_line_lock() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    // Fake Stripe: one answer for every call; a link deactivation notes whether the line is locked.
+    let key = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let locked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let (k, l, pool) = (key.clone(), locked.clone(), db.clone());
+    let stripe = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let (k, l, pool) = (k.clone(), l.clone(), pool.clone());
+        async move {
+            if uri.path().starts_with("/v1/payment_links/") {
+                let key = k.lock().unwrap().clone();
+                let held: bool =
+                    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM job_leases WHERE key = $1 AND until > now())")
+                        .bind(key)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                l.lock().unwrap().push(held);
+            }
+            axum::Json(json!({ "id": "plink_1", "url": "https://buy.stripe.com/test_1", "data": [] }))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = test_config(url);
+    cfg.stripe_api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, stripe).await.unwrap() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("stripe-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, bank) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/bank"));
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let inv = issue(&mut ceo, &base, &customer).await;
+    let inv_path = format!("{base}/invoices/{}", inv["id"].as_str().unwrap());
+    let settings = json!({ "provider": "stripe", "secret_key": "rk_test_123" });
+    ceo.ok("PUT", &format!("{base}/payment-settings"), Some(settings)).await;
+    assert_eq!(ceo.ok("POST", &format!("{inv_path}/payment-link"), None).await["online_payment"]["active"], true);
+    let acc = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current" }))).await;
+    let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n07/12/2026;TRANSFER FROM CLIENT;C1;;1,050.00\n";
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{}/import", acc["id"].as_str().unwrap()),
+        Some(json!({ "content": statement, "filename": "statement" })),
+    )
+    .await;
+    let line = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions"), None).await)["C1"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    *key.lock().unwrap() = format!("bank-line:{line}");
+    let links = json!({ "links": [{ "kind": "invoice", "id": inv["id"] }] });
+    assert_eq!(ceo.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(links)).await["status"], "matched");
+    assert_eq!(ceo.ok("GET", &inv_path, None).await["online_payment"]["active"], false);
+    assert_eq!(*locked.lock().unwrap(), [false], "switched off once, with the line released");
 }

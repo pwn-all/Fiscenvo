@@ -902,18 +902,21 @@ async fn add_payment(
 
 /// Records a manual payment (used by the API and the AI agent).
 pub async fn record_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: PaymentIn) -> AppResult<Stored> {
-    record_payment_replacing(st, ctx, id, req, None).await
+    let (s, stale) = record_payment_replacing(st, ctx, id, req, None).await?;
+    crate::payments::switch_off(st, ctx, stale).await;
+    Ok(s)
 }
 
 /// Records a payment, in the same write taking out `replacing` (a payment it supersedes, such as one an
-/// interrupted bank match left with another amount): both happen or neither does.
+/// interrupted bank match left with another amount): both happen or neither does. Returns the Stripe
+/// link it retired, for the caller to switch off ([`crate::payments::switch_off`]) outside any lock.
 pub async fn record_payment_replacing(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
     req: PaymentIn,
     replacing: Option<Uuid>,
-) -> AppResult<Stored> {
+) -> AppResult<(Stored, Option<String>)> {
     ctx.require(Role::Accountant)?;
     let mut s = load(st, ctx, id).await?;
     let before = s.doc.payments.len();
@@ -954,7 +957,6 @@ pub async fn record_payment_replacing(
     });
     let stale = crate::payments::retire_stale_link(&mut s);
     save(st, ctx, &mut s).await?;
-    crate::payments::switch_off(st, ctx, stale).await;
     let action = if s.kind == "credit_note" { "invoice.refund_recorded" } else { "invoice.payment_recorded" };
     ctx.audit(&st.db, action, json!({ "invoice_id": id, "payment_id": pid })).await;
     if let Some(old) = replaced {
@@ -965,7 +967,7 @@ pub async fn record_payment_replacing(
         crate::webhooks::emit(st, ctx.id, "payment.deleted", data).await;
     }
     emit_payment(st, ctx, &s, pid).await;
-    Ok(s)
+    Ok((s, stale))
 }
 
 /// Webhook events for a payment recorded on `s`: `payment.recorded`, and for an invoice whether it is

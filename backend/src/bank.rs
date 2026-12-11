@@ -986,6 +986,16 @@ fn to_supplier(d: &ExpenseData) -> Decimal {
     d.net_amount + if d.treatment == "standard" { d.vat_amount } else { Decimal::ZERO }
 }
 
+/// Whether the ledger books the expense's payment on the bank (`ledger::expense_postings`): not while it
+/// waits for approval or was rejected, nor when it was paid in cash.
+fn books_on_bank(e: &expenses::StoredExpense) -> bool {
+    e.approval.is_none()
+        && ledger::expense_postings(e, ledger::Basis::Cash)
+            .iter()
+            .flat_map(|p| &p.lines)
+            .any(|l| l.account == acct::BANK)
+}
+
 #[derive(Serialize, Clone, Debug)]
 struct Candidate {
     kind: &'static str,
@@ -1143,7 +1153,8 @@ fn require_open(t: &Tx) -> AppResult<()> {
 }
 
 /// Match and reset of one line run one at a time: a reset during a match would undo documents the
-/// match is still writing, and the match's rollback could then undo those of the next match.
+/// match is still writing, and the match's rollback could then undo those of the next match. Only
+/// database work runs under it, so it ends well within the lease (Stripe is called after release).
 async fn lock_line(st: &AppState, t: &Tx) -> AppResult<crate::Lease> {
     crate::try_lock(&st.db, &format!("bank-line:{}", t.id))
         .await?
@@ -1163,8 +1174,12 @@ async fn apply_match(
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     let lease = lock_line(st, t).await?;
-    let done = match_locked(st, ctx, t, a, links, by).await;
+    let mut retired = Vec::new();
+    let done = match_locked(st, ctx, t, a, links, by, &mut retired).await;
     lease.release().await;
+    for link in retired {
+        crate::payments::switch_off(st, ctx, Some(link)).await;
+    }
     done
 }
 
@@ -1175,6 +1190,7 @@ async fn match_locked(
     a: &AccountData,
     links: Vec<LinkIn>,
     by: Option<&str>,
+    retired: &mut Vec<String>,
 ) -> AppResult<()> {
     require_open(t)?;
     if links.is_empty() || links.len() > 20 {
@@ -1246,7 +1262,7 @@ async fn match_locked(
                     return Err(AppError::field("links", "bill_amount_mismatch"));
                 }
                 settling += owed;
-            } else if e.data.currency == a.currency {
+            } else if e.data.currency == a.currency && books_on_bank(&e) {
                 let gross = round2(to_supplier(&e.data));
                 ordinary += if e.data.credit_note { -gross } else { gross };
             }
@@ -1260,8 +1276,8 @@ async fn match_locked(
             });
         }
         // Settling a bill pays it out of this line: the line must be fully accounted for, by the bills
-        // and the other expenses (less supplier credits) it is matched with, or part of the withdrawal
-        // would vanish from the books.
+        // and the other expenses (less supplier credits) it is matched with that book on the bank, or
+        // part of the withdrawal would vanish from the books.
         if !settling.is_zero() && settling + ordinary != paid {
             return Err(AppError::field("links", "allocations_must_equal_amount"));
         }
@@ -1270,7 +1286,7 @@ async fn match_locked(
     t.data.links = out;
     t.data.by = by.map(str::to_string);
     save_tx(st, ctx, t, "unmatched").await?;
-    if let Err(e) = record_links(st, ctx, t, &stale).await {
+    if let Err(e) = record_links(st, ctx, t, &stale, retired).await {
         // Released only once its payments are gone, so the line can never be matched a second time
         // while the first payment still sits on the invoice.
         match undo_links(st, ctx, t.id, &t.data.links).await {
@@ -1289,8 +1305,14 @@ async fn match_locked(
 }
 
 /// The document changes of a claimed match: payments on invoices (their ids saved on the line at the
-/// end) and paid dates on the imported bills it settles.
-async fn record_links(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, stale: &[Option<Uuid>]) -> AppResult<()> {
+/// end) and paid dates on the imported bills it settles. Collects the Stripe links the payments retired.
+async fn record_links(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    stale: &[Option<Uuid>],
+    retired: &mut Vec<String>,
+) -> AppResult<()> {
     let date = t.date.to_string();
     let reference = payment_reference(t);
     for (l, old) in t.data.links.iter_mut().zip(stale) {
@@ -1300,7 +1322,8 @@ async fn record_links(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, stale: &[Opti
         // A leftover payment with another amount is replaced in the same invoice write, never deleted first.
         let payment =
             PaymentIn { date: date.clone(), amount: l.amount, method: "30".into(), reference: Some(reference.clone()) };
-        let saved = invoices::record_payment_replacing(st, ctx, l.id, payment, *old).await?;
+        let (saved, link) = invoices::record_payment_replacing(st, ctx, l.id, payment, *old).await?;
+        retired.extend(link);
         l.payment_id = saved.doc.payments.last().map(|p| p.id);
     }
     for l in t.data.links.iter().filter(|l| l.settled) {
