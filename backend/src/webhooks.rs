@@ -272,14 +272,26 @@ async fn deliver_one(
             // Only the target that answered, for a claim still current: the URL may have changed meanwhile
             // (then this counts as an ordinary failure and the new URL gets the retry).
             if status == Some(410) && e.get::<Option<Uuid>, _>("token_id").is_some() {
-                // The claim is locked first, so a worker that took the delivery over meanwhile wins.
+                // Endpoint first, then the claim: the same order as any delete of the endpoint (which cascades
+                // to its deliveries), so two of these or an API delete cannot deadlock. A worker that took the
+                // delivery over meanwhile wins.
                 let mut tx = st.db.begin().await?;
-                let current: Option<i32> = sqlx::query_scalar(
-                    "SELECT attempts FROM webhook_deliveries WHERE id = $1 AND state = 'delivering' FOR UPDATE",
-                )
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
+                let target: Option<i32> =
+                    sqlx::query_scalar("SELECT 1 FROM webhook_endpoints WHERE id = $1 AND url = $2 FOR UPDATE")
+                        .bind(endpoint)
+                        .bind(&url)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                let current: Option<i32> =
+                    match target {
+                        Some(_) => sqlx::query_scalar(
+                            "SELECT attempts FROM webhook_deliveries WHERE id = $1 AND state = 'delivering' FOR UPDATE",
+                        )
+                        .bind(id)
+                        .fetch_optional(&mut *tx)
+                        .await?,
+                        None => None,
+                    };
                 let deleted = if current == Some(attempts) {
                     sqlx::query("DELETE FROM webhook_endpoints WHERE id = $1 AND url = $2")
                         .bind(endpoint)

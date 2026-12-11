@@ -24,7 +24,7 @@ use crate::validate::{Errors, Input};
 use crate::{AppState, rfc3339};
 
 /// Stored on the invoice document (encrypted with it).
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct OnlinePayment {
     pub provider: String,
@@ -40,7 +40,7 @@ pub struct OnlinePayment {
     pub retired: Vec<RetiredLink>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct RetiredLink {
     pub link_id: String,
@@ -380,6 +380,7 @@ async fn remove_link(
 /// earlier link could not be checked, so the amount due is never taken from an inconclusive check. An
 /// active Stripe link that cannot be read fails it either way, also after recording what the others found.
 pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bool) -> AppResult<usize> {
+    let before = (s.doc.online_payment.clone(), s.doc.payments.len());
     let Some(link) = s.doc.online_payment.as_mut() else { return Ok(0) };
     link.fill_providers();
     let link = link.clone();
@@ -527,8 +528,8 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         added.push(id);
     }
     if let Some(l) = s.doc.online_payment.as_mut() {
-        // A failed read of the active link is not a check: the next open asks again at once.
-        if failed.is_none() {
+        // A failed or inconclusive read is not a check: the next open asks again at once.
+        if failed.is_none() && !inconclusive {
             l.last_checked_at = Some(rfc3339(OffsetDateTime::now_utc()));
         }
         // Forgotten only after a read that started once its payment window had closed.
@@ -539,7 +540,11 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     }
     // The amount due changed (or the link was paid): switch off a link that no longer matches it.
     let stale = retire_stale_link(s);
-    invoices::save(st, ctx, s).await?;
+    // Nothing found and nothing to note (e.g. the provider could not be read): no write, so opening the
+    // invoice during an outage does not keep bumping its revision under other writers.
+    if stale.is_some() || (s.doc.online_payment.clone(), s.doc.payments.len()) != before {
+        invoices::save(st, ctx, s).await?;
+    }
     switch_off(st, ctx, stale).await;
     if !added.is_empty() {
         ctx.audit(&st.db, "payments.online_recorded", json!({ "invoice_id": s.id, "count": added.len() })).await;
