@@ -108,10 +108,10 @@ type CallDetail = CallRow & { phone: string; goal: string; language: "en" | "ar"
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/calls/info` | – | `CallInfo` |
 | GET | `/api/companies/:cid/calls?customer_id=` | – | `CallRow[]`, newest first (200) |
-| POST | `/api/companies/:cid/calls` | `{customer_id, goal, phone?, language?: "en" \| "ar", voicemail?, record?}` | `201 {id}`: dialling. `phone` defaults to the customer's. `422 phone: invalid_phone \| required`, `goal: required`; `409 calls_not_configured \| realtime_unsupported \| ai_not_configured \| quiet_hours \| do_not_call \| attempt_limit`; `502 telephony_failed` |
+| POST | `/api/companies/:cid/calls` | `{customer_id, goal, phone?, language?: "en" \| "ar", voicemail?, record?}` | `201 {id}`: dialling. `phone` defaults to the customer's. `422 phone: invalid_phone \| required`, `goal: required`; `409 calls_not_configured \| realtime_unsupported \| ai_not_configured \| quiet_hours \| do_not_contact \| dncr \| call_rejected \| opted_out \| do_not_call \| attempt_limit`; `502 telephony_failed \| telephony_unavailable` |
 | POST | `/api/companies/:cid/calls/test` | `{customer_id, goal, language?}` | `201 {id, stream, token}`: a browser test call. Open a WebSocket to `stream` and speak the Media Streams protocol below |
 | GET | `/api/companies/:cid/calls/:id` | – | `CallDetail` |
-| POST | `/api/companies/:cid/calls/:id/hangup` | – | `204` (asks Twilio to end the call) |
+| POST | `/api/companies/:cid/calls/:id/hangup` | – | `204` (Twilio ended the call); `502 telephony_failed \| telephony_unavailable` when it did not |
 | GET | `/api/companies/:cid/do-not-call` | – | `{id, phone, reason: "manual" \| "customer_request"}[]` |
 | POST | `/api/companies/:cid/do-not-call` | `{phone}` | `204`. `422 phone: invalid_phone` |
 | DELETE | `/api/companies/:cid/do-not-call/:id` | – | `204`. Owner/admin |
@@ -122,7 +122,7 @@ Provider endpoints (no session; see [CALLS.md](CALLS.md#call-token-security)):
 | ------ | ---- | ----- |
 | GET (WebSocket) | `/api/calls/stream/:call` | Twilio Media Streams JSON: `connected`, `start` (with `customParameters.t` = the call token), `media` (base64 8 kHz µ-law, 20 ms), `stop`. The server sends `media`, `clear`, and to browser test calls also `{event: "transcript", who, text}` and `{event: "tool", name}`. One stream per call |
 | POST | `/api/calls/status/:call` | Twilio status callback, form-encoded, `X-Twilio-Signature` required (`403` otherwise) |
-| POST | `/api/calls/amd/:call` | Twilio asynchronous answering machine detection callback, signed the same way |
+| POST | `/api/calls/amd/:call` | Twilio asynchronous answering machine detection callback (with `?k=` when a voicemail is waiting: its key), signed the same way |
 
 Audit actions: `call.placed`, `call.ended` (ids, provider, status and outcome only),
 `call.do_not_call_added`, `call.do_not_call_removed`. Webhook event: `call.ended`
@@ -459,11 +459,11 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 | POST | `/outreach/campaigns/:id/status` | `{status: "active" \| "paused" \| "ended"}` | `Campaign`. Owner/admin; starting needs the assistant (`409 agent_disabled`) and adds the `overdue_days` filter's customers |
 | GET | `/outreach/targets/:id` | – | `Target` fields with `campaign_id`, `contact: Contact`, `messages: Message[]` (oldest first) |
 | GET | `/outreach/approvals` | – | Drafts waiting, `Message & {customer_name, campaign_id, campaign_name}` (up to 200) |
-| POST | `/outreach/messages/:id/approve` | `{subject?, body?}` (emails) | `{ok, target, status}`: `sent`, or `approved` until the sending or calling hours open. Accountant+; `409 already_decided \| campaign_inactive \| busy` |
+| POST | `/outreach/messages/:id/approve` | `{subject?, body?}` (emails) | `{ok, target, status}`: `sent`, or `approved` until the sending or calling hours open. Accountant+; `409 already_decided \| campaign_inactive \| agent_disabled \| busy \| draft_outdated` (an earlier step's draft, or the address or open invoices changed since drafting: a new draft follows) |
 | POST | `/outreach/messages/:id/skip` | – | `{ok, target}`; the customer moves to the next step. Accountant+ |
 | GET | `/outreach/contacts/:customer` | – | `Contact` |
-| PUT | `/outreach/contacts/:customer` | `Contact` | `Contact`. Owner/admin |
-| POST | `/outreach/run` | – | `{replies, calls, steps}`: reads the mailbox now and runs due steps. Owner/admin; `409 busy` |
+| PUT | `/outreach/contacts/:customer` | `Partial<Contact>` | `Contact` (as stored). Owner/admin; only the flags sent change |
+| POST | `/outreach/run` | – | `{replies, calls, steps}`: reads the mailbox now and runs due steps (none while the assistant or AI is off). Owner/admin; `409 busy` |
 
 ## Errors
 
@@ -867,7 +867,7 @@ Issued invoices minus issued credit notes, by issue date.
 `GET /api/health` → `{ ok, version, email: boolean, residency }`. `email` is `true` when SMTP is configured;
 the UI shows "Forgot password?" only then. `GET /api/me` also returns `features: { email: boolean }`.
 
-`residency` = `{ mode: "off" | "ae", services: { anthropic, openai, xai, google, stripe, gleif: boolean } }`:
+`residency` = `{ mode: "off" | "ae", services: { anthropic, openai, xai, google, qwen, deepseek, stripe, gleif: boolean } }`:
 in `ae` mode a service is `true` only when its host is in `RESIDENCY_ALLOWED_HOSTS`; the UI disables the
 others. Saving a provider that is not allowed (AI, voice, Stripe, an ASP or filing endpoint) fails with
 `422` and the field error `residency_blocked`; calling one fails with `403 residency_blocked`.
@@ -934,7 +934,7 @@ type Expense = ExpenseInput & {
 | POST | `/api/companies/:cid/expenses/extract` | `{file: dataUrl}` | `{suggestion: Partial<ExpenseInput>, confidence: "high"\|"medium"\|"low", notes?: string}` |
 
 `extract` sends the image/PDF to the company's AI provider and returns a **suggestion only** (nothing is
-saved). PDFs are supported with Anthropic and Google; OpenAI/xAI accept images only (`422 fields.file = unsupported_for_provider`).
+saved). PDFs are supported with Anthropic, OpenAI and Google; xAI, Qwen and DeepSeek accept images only (DeepSeek reads them with `deepseek-flash`, whatever model is set) (`422 fields.file = unsupported_for_provider`).
 `409 ai_not_configured` when AI is off.
 
 Writes whose date falls inside a **filed** VAT period are refused with `409 period_locked`. This applies to
@@ -1039,10 +1039,13 @@ While AI is off every AI feature answers `403 ai_disabled`, a provider (or cloud
 chosen, and no token can reach the company ([INTEGRATIONS.md](INTEGRATIONS.md#ai-is-switched-on-per-company)).
 
 `GET/PUT /api/companies/:cid/ai` (PUT admin+):
-`{ provider: "none" | "anthropic" | "openai" | "xai" | "google", model: string, api_key?: string, has_api_key: boolean, consent: boolean, catalog, voice }`,
+`{ provider: "none" | "anthropic" | "openai" | "xai" | "google" | "qwen" | "deepseek", model: string, api_key?: string, has_api_key: boolean, consent: boolean, catalog, voice }`,
 plus the switch fields above.
 Default models are the economy tier of `catalog`: `anthropic` → `claude-haiku-5-5`, `openai` → `gpt-6-luna`,
-`xai` → `grok-4.3`, `google` → `gemini-3.5-flash-lite` (any other id can be set). Google is called through
+`xai` → `grok-4.3`, `google` → `gemini-3.5-flash-lite`, `qwen` → `qwen3.8-flash`, `deepseek` → `deepseek-flash` (any other id can be set).
+Qwen and DeepSeek are called through OpenAI-compatible chat completions at `AI_QWEN_URL` / `AI_DEEPSEEK_URL`.
+Check where a provider processes data before consenting: DeepSeek's privacy policy places processing in the
+People's Republic of China, and Qwen Cloud keys belong to the region they were created in. Google is called through
 `generateContent` (`x-goog-api-key`), which keeps no conversation state on Google's side.
 `consent: true` is required to enable a provider: it acknowledges that the documents being analysed
 (a receipt, or a period's figures and document list) are sent, decrypted, to that provider. Every

@@ -60,6 +60,10 @@ const OUTCOMES: &[&str] = &[
 const GREETING_AFTER: Duration = Duration::from_millis(2500);
 /// A call with nobody speaking for this long is ended.
 const SILENCE_LIMIT: Duration = Duration::from_secs(40);
+/// A phone call stays silent until answering-machine detection says a person answered; Twilio reports
+/// within 30 s (its default timeout, then `unknown`). Without any report by then, the call goes on.
+const AMD_WAIT: Duration = Duration::from_secs(32);
+const VOICEMAIL_AAD: &[u8] = b"calls-voicemail";
 
 pub const ROTATED: &[Rotated] = &[
     Rotated {
@@ -305,8 +309,9 @@ fn uae_now() -> OffsetDateTime {
     OffsetDateTime::now_utc().to_offset(time::UtcOffset::from_hms(4, 0, 0).expect("offset"))
 }
 
-/// The UAE rules for a real call: calling hours, the do-not-call list, attempts per number.
-async fn check_rules(st: &AppState, ctx: &CompanyCtx, phone: &str) -> AppResult<()> {
+/// The UAE rules for a real call: calling hours, the customer's contact restrictions (docs/OUTREACH.md),
+/// the do-not-call list, attempts per number. Run under the number's lock (`open_call_row`).
+async fn check_rules(st: &AppState, ctx: &CompanyCtx, customer: Uuid, phone: &str) -> AppResult<()> {
     let (start, end) = st.cfg.calls.hours;
     let hour = uae_now().hour();
     if hour < start || hour >= end {
@@ -314,6 +319,28 @@ async fn check_rules(st: &AppState, ctx: &CompanyCtx, phone: &str) -> AppResult<
             "quiet_hours",
             format!("Calls are allowed between {start}:00 and {end}:00 UAE time"),
         ));
+    }
+    let flags = sqlx::query(
+        "SELECT do_not_contact, dncr, call_rejected, email_opt_out FROM outreach_contacts \
+         WHERE company_id = $1 AND customer_id = $2",
+    )
+    .bind(ctx.id)
+    .bind(customer)
+    .fetch_optional(&st.db)
+    .await?;
+    if let Some(f) = flags {
+        // Every channel stops on do-not-contact and an opt-out; calls also on the DNCR and a refusal.
+        let stop = [
+            ("do_not_contact", "This customer is on the do-not-contact list"),
+            ("dncr", "This customer's number is on the national Do Not Call Registry"),
+            ("call_rejected", "This customer declined calls"),
+            ("email_opt_out", "This customer opted out of contact"),
+        ]
+        .into_iter()
+        .find(|(k, _)| f.get::<bool, _>(*k));
+        if let Some((code, message)) = stop {
+            return Err(AppError::conflict(if code == "email_opt_out" { "opted_out" } else { code }, message));
+        }
     }
     if do_not_call_list(st, ctx).await?.iter().any(|(_, d)| d.phone == phone) {
         return Err(AppError::conflict("do_not_call", "This number is on the do-not-call list"));
@@ -386,16 +413,25 @@ fn realtime(s: &AiSettings) -> AppResult<(&'static str, &'static str)> {
     }
 }
 
-/// Creates the call row and its call token. Returns the call id and the token (`<id>.<secret>`).
+/// Creates the call row and its call token. Returns the call id and the token (`<id>.<secret>`). A phone
+/// call checks the rules under a per-number lock held until the row is in, so two requests for one
+/// number cannot both pass the attempt limit.
 async fn open_call_row(
     st: &AppState,
     ctx: &CompanyCtx,
     provider: &str,
     req: &CallRequest,
-    voicemail: Option<String>,
+    voicemail: Option<Vec<u8>>,
 ) -> AppResult<(Uuid, String)> {
     let customer = customers::load(&st.db, ctx, req.customer_id).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    if provider != "browser" {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("call:{}:{}", ctx.id, req.phone))
+            .execute(&mut *tx)
+            .await?;
+        check_rules(st, ctx, req.customer_id, &req.phone).await?;
+    }
     let (token_id, secret) = integrations::insert_token_tx(
         &mut tx,
         &ctx.auth,
@@ -459,12 +495,14 @@ pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> App
     if req.goal.trim().is_empty() {
         return Err(AppError::field("goal", "required"));
     }
-    check_rules(st, &ctx, &phone).await?;
     st.guard.hit(&format!("calls:{}", ctx.id), 60, 3600).await?;
+    // The voicemail is sealed with its own key, which only the AMD callback URL carries: the callback
+    // has no company key, and the text (name, invoice, balance) is not kept in clear meanwhile.
     let voicemail = req.context["voicemail"].as_str().map(|v| v.chars().take(400).collect::<String>());
-    let voicemail_set = voicemail.is_some();
+    let vm_key = voicemail.as_ref().map(|_| crypto::random_key());
+    let sealed = voicemail.zip(vm_key.as_ref()).map(|(v, k)| crypto::encrypt(k, VOICEMAIL_AAD, v.as_bytes()));
     let req = CallRequest { phone: phone.clone(), ..req };
-    let (id, token) = open_call_row(st, &ctx, "twilio", &req, voicemail).await?;
+    let (id, token) = open_call_row(st, &ctx, "twilio", &req, sealed).await?;
     let base = st.cfg.public_url.trim_end_matches('/');
     let stream =
         format!("{}/api/calls/stream/{id}", base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1));
@@ -472,7 +510,10 @@ pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> App
         "<Response><Connect><Stream url=\"{stream}\"><Parameter name=\"t\" value=\"{token}\"/></Stream></Connect></Response>"
     );
     let status_cb = format!("{base}/api/calls/status/{id}");
-    let amd_cb = format!("{base}/api/calls/amd/{id}");
+    let amd_cb = match &vm_key {
+        Some(k) => format!("{base}/api/calls/amd/{id}?k={}", crypto::b64u(k.as_slice())),
+        None => format!("{base}/api/calls/amd/{id}"),
+    };
     let max = st.cfg.calls.max_seconds.to_string();
     let form: Vec<(&str, &str)> = vec![
         ("To", &phone),
@@ -485,7 +526,7 @@ pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> App
         ("StatusCallbackEvent", "answered"),
         ("StatusCallbackEvent", "completed"),
         // With a voicemail to leave, wait for the greeting to end (the beep); otherwise hang up early.
-        ("MachineDetection", if voicemail_set { "DetectMessageEnd" } else { "Enable" }),
+        ("MachineDetection", if vm_key.is_some() { "DetectMessageEnd" } else { "Enable" }),
         ("AsyncAmd", "true"),
         ("AsyncAmdStatusCallback", &amd_cb),
         ("TimeLimit", &max),
@@ -530,19 +571,47 @@ pub async fn outcome(st: &AppState, ctx: &CompanyCtx, call_id: Uuid) -> AppResul
     Ok(Some((r.get::<Option<String>, _>("outcome").unwrap_or_else(|| "other".into()), summary)))
 }
 
-/// A call that ends before any media flowed (no answer, busy, failed): status only, token deleted.
+/// A call that ends before any media flowed (no answer, busy, failed): status only, token deleted, and
+/// `call.ended` recorded once, by whichever request makes the transition.
 async fn end_without_stream(st: &AppState, id: Uuid, status: &str) -> AppResult<()> {
-    let token: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE calls SET status = $2, outcome = COALESCE(outcome, $2), ended_at = COALESCE(ended_at, now()), \
-         voicemail = NULL WHERE id = $1 AND started_at IS NULL RETURNING token_id",
+    let Some(r) = sqlx::query(
+        "UPDATE calls SET status = $2, outcome = COALESCE(outcome, $2), ended_at = now(), voicemail = NULL \
+         WHERE id = $1 AND started_at IS NULL AND ended_at IS NULL RETURNING company_id, token_id, outcome",
     )
     .bind(id)
     .bind(status)
     .fetch_optional(&st.db)
     .await?
-    .flatten();
-    if let Some(t) = token {
+    else {
+        return Ok(());
+    };
+    if let Some(t) = r.get::<Option<Uuid>, _>("token_id") {
         sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND kind = 'call'").bind(t).execute(&st.db).await?;
+    }
+    let (company, outcome): (Uuid, String) = (r.get("company_id"), r.get("outcome"));
+    let event = json!({ "object": "call", "id": id, "status": status, "outcome": outcome });
+    crate::webhooks::emit(st, company, "call.ended", event).await;
+    let details = json!({ "call_id": id, "outcome": outcome, "status": status });
+    crate::audit(&st.db, Some(company), None, "call.ended", details, "").await;
+    Ok(())
+}
+
+/// Calls still open after two hours (a lost callback or a crashed stream) end as failed, with
+/// `call.ended` like any other end.
+pub async fn expire_stale(st: &AppState) -> AppResult<()> {
+    let rows = sqlx::query(
+        "UPDATE calls SET status = 'failed', outcome = COALESCE(outcome, 'failed'), ended_at = now(), \
+         voicemail = NULL, token_id = NULL WHERE ended_at IS NULL AND created_at < now() - interval '2 hours' \
+         RETURNING id, company_id, outcome",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    for r in rows {
+        let (id, company, outcome): (Uuid, Uuid, String) = (r.get("id"), r.get("company_id"), r.get("outcome"));
+        let event = json!({ "object": "call", "id": id, "status": "failed", "outcome": outcome });
+        crate::webhooks::emit(st, company, "call.ended", event).await;
+        let details = json!({ "call_id": id, "outcome": outcome, "status": "failed" });
+        crate::audit(&st.db, Some(company), None, "call.ended", details, "").await;
     }
     Ok(())
 }
@@ -640,29 +709,50 @@ async fn status_hook(
     StatusCode::NO_CONTENT
 }
 
-/// Answering-machine detection: leave the prepared voicemail, or hang up.
+#[derive(Deserialize)]
+struct AmdQ {
+    /// The voicemail key (base64url), when there is a voicemail to leave.
+    k: Option<String>,
+}
+
+/// Answering-machine detection: a person lets the assistant speak (`converse` waits for this); for a
+/// machine, leave the prepared voicemail, or hang up.
 async fn amd_hook(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
+    Query(q): Query<AmdQ>,
     headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> StatusCode {
-    let Some(tw) = verified(&st, &headers, &format!("/api/calls/amd/{id}"), &params) else {
+    let path = match &q.k {
+        Some(k) => format!("/api/calls/amd/{id}?k={k}"),
+        None => format!("/api/calls/amd/{id}"),
+    };
+    let Some(tw) = verified(&st, &headers, &path, &params) else {
         return StatusCode::FORBIDDEN;
     };
     let answered = params.get("AnsweredBy").map(String::as_str).unwrap_or_default();
-    if !answered.starts_with("machine") && answered != "fax" {
-        return StatusCode::NO_CONTENT;
-    }
-    let Ok(Some(row)) = sqlx::query("SELECT provider_ref, voicemail FROM calls WHERE id = $1 AND ended_at IS NULL")
-        .bind(id)
-        .fetch_optional(&st.db)
-        .await
+    let Ok(Some(row)) = sqlx::query(
+        "UPDATE calls SET answered_by = $2 WHERE id = $1 AND ended_at IS NULL RETURNING provider_ref, voicemail",
+    )
+    .bind(id)
+    .bind(answered)
+    .fetch_optional(&st.db)
+    .await
     else {
         return StatusCode::NO_CONTENT;
     };
+    if !answered.starts_with("machine") && answered != "fax" {
+        return StatusCode::NO_CONTENT;
+    }
     let sid: Option<String> = row.get("provider_ref");
-    let twiml = match row.get::<Option<String>, _>("voicemail") {
+    let key = q.k.as_deref().and_then(crypto::b64u_decode).and_then(|k| <[u8; 32]>::try_from(k).ok());
+    let text = row
+        .get::<Option<Vec<u8>>, _>("voicemail")
+        .zip(key)
+        .and_then(|(sealed, k)| crypto::decrypt(&k, VOICEMAIL_AAD, &sealed).ok())
+        .and_then(|t| String::from_utf8(t.to_vec()).ok());
+    let twiml = match text {
         Some(text) if answered.starts_with("machine_end") => {
             format!("<Response><Say>{}</Say><Hangup/></Response>", xml_escape(&text))
         }
@@ -679,10 +769,11 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-async fn hang_up(st: &AppState, sid: &str) {
+async fn hang_up(st: &AppState, sid: &str) -> AppResult<()> {
     if let Some(tw) = st.cfg.calls.twilio.clone() {
-        let _ = twilio(st, &tw, &format!("Calls/{sid}.json"), &[("Status", "completed")]).await;
+        twilio(st, &tw, &format!("Calls/{sid}.json"), &[("Status", "completed")]).await?;
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -966,13 +1057,18 @@ async fn call_tool(
                 "As discussed on the phone, you can pay {number} securely here:\n{url}\n\n\
                  كما تحدثنا هاتفيًا، يمكنكم دفع {number} بأمان عبر الرابط أعلاه."
             );
-            let mailer = crate::smtp::mailer(st, ctx).await?.or_else(|| st.mailer.clone());
-            let sent =
-                crate::mail::send_later_with(mailer, vec![to.clone()], format!("Payment link for {number}"), body);
-            if !sent {
+            let Some(mailer) = crate::smtp::mailer(st, ctx).await?.or_else(|| st.mailer.clone()) else {
                 return Ok(json!({ "error": "email is not set up; read the bank details on the invoice instead" }));
+            };
+            // Awaited: the model tells the person the link was sent only once the mail server took it.
+            let subject = format!("Payment link for {number}");
+            match tokio::time::timeout(Duration::from_secs(20), mailer.send(&to, &subject, body)).await {
+                Ok(Ok(())) => Ok(json!({ "sent_to": mask_email(&to) })),
+                failed => {
+                    tracing::warn!("call {}: payment link email failed: {failed:?}", live.id);
+                    Ok(json!({ "error": "the email could not be sent; read the bank details on the invoice instead" }))
+                }
             }
-            Ok(json!({ "sent_to": mask_email(&to) }))
         }
         "mark_do_not_call" => {
             if !data.phone.is_empty() {
@@ -1040,8 +1136,9 @@ async fn run_stream(st: AppState, id: Uuid, mut socket: WebSocket) -> AppResult<
     if !live.browser
         && !matches!(result, Ok(true))
         && let Some(sid) = &live.provider_ref
+        && let Err(e) = hang_up(&st, sid).await
     {
-        hang_up(&st, sid).await;
+        tracing::warn!("call {id}: hanging up failed: {e:?}");
     }
     finish(&st, &ctx, &settings, &data, &live, if result.is_ok() { "completed" } else { "failed" }).await?;
     result.map(|_| ())
@@ -1099,6 +1196,9 @@ async fn converse(
     let deadline = started + Duration::from_secs(st.cfg.calls.max_seconds);
     let mut last_activity = started;
     let (mut ready, mut heard, mut greeted, mut responding) = (!gemini, false, false, false);
+    // A phone call: nothing reaches the model, and it does not greet, until a person is known to have
+    // answered, so it never talks to an answering machine (`amd_hook` leaves the voicemail instead).
+    let mut answered = live.browser;
     let (mut said_in, mut said_out) = (String::new(), String::new());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut line_ended = false;
@@ -1109,7 +1209,7 @@ async fn converse(
                 let Message::Text(t) = msg else { continue };
                 let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
                 match v["event"].as_str() {
-                    Some("media") if ready => {
+                    Some("media") if ready && answered => {
                         let payload = v["media"]["payload"].as_str().unwrap_or_default();
                         let out = if gemini {
                             let ulaw = B64.decode(payload).unwrap_or_default();
@@ -1218,7 +1318,16 @@ async fn converse(
             _ = tick.tick() => {
                 let now = tokio::time::Instant::now();
                 if now >= deadline { break; }
-                if ready && !heard && !greeted && now - started >= GREETING_AFTER {
+                if !answered {
+                    let by: Option<String> = sqlx::query_scalar("SELECT answered_by FROM calls WHERE id = $1")
+                        .bind(live.id)
+                        .fetch_one(&st.db)
+                        .await
+                        .unwrap_or_default();
+                    answered = matches!(by.as_deref(), Some("human" | "unknown")) || now - started >= AMD_WAIT;
+                    if answered { last_activity = now; }
+                }
+                if ready && answered && !heard && !greeted && now - started >= GREETING_AFTER {
                     // Nobody spoke first: the assistant opens the call.
                     greeted = true;
                     let open = if gemini {
@@ -1327,11 +1436,12 @@ async fn finish(
         .await;
     }
     sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND kind = 'call'").bind(live.token).execute(&st.db).await?;
-    ctx.audit(&st.db, "call.ended", json!({ "call_id": live.id, "outcome": outcome, "status": status })).await;
     if !live.browser {
         let event = json!({ "object": "call", "id": live.id, "status": status, "outcome": outcome });
         crate::webhooks::emit(st, ctx.id, "call.ended", event).await;
     }
+    // Last: the audit entry marks the end of the wrap-up.
+    ctx.audit(&st.db, "call.ended", json!({ "call_id": live.id, "outcome": outcome, "status": status })).await;
     Ok(())
 }
 
@@ -1511,7 +1621,7 @@ async fn hangup(
             .await?
             .ok_or_else(AppError::not_found)?;
     if let Some(sid) = sid {
-        hang_up(&st, &sid).await;
+        hang_up(&st, &sid).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

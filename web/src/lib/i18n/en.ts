@@ -857,6 +857,8 @@ export const en = {
 	'aiprov.openai': 'ChatGPT (OpenAI)',
 	'aiprov.xai': 'Grok (xAI)',
 	'aiprov.google': 'Gemini (Google)',
+	'aiprov.qwen': 'Qwen (Alibaba Cloud)',
+	'aiprov.deepseek': 'DeepSeek',
 	'ai.key_hint_google': 'Create a key in Google AI Studio: aistudio.google.com/apikey',
 	'ai.model': 'Model',
 	'ai.model_hint': "The economy model ({model}) is recommended for receipts and chat.",

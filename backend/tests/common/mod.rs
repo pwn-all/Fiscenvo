@@ -42,6 +42,8 @@ pub fn test_config(url: String) -> Config {
         ai_anthropic_url: "http://127.0.0.1:9".into(),
         ai_openai_url: "http://127.0.0.1:9".into(),
         ai_xai_url: "http://127.0.0.1:9".into(),
+        ai_qwen_url: "http://127.0.0.1:9".into(),
+        ai_deepseek_url: "http://127.0.0.1:9".into(),
         ai_google_url: "http://127.0.0.1:9".into(),
         stripe_api_url: "http://127.0.0.1:9".into(),
         residency_ae: false,

@@ -474,14 +474,16 @@ export type CtProfile = {
 	history: { start: string; end: string; revenue: string }[];
 };
 
-export const AI_PROVIDERS = ['none', 'anthropic', 'openai', 'xai', 'google'] as const;
+export const AI_PROVIDERS = ['none', 'anthropic', 'openai', 'xai', 'google', 'qwen', 'deepseek'] as const;
 export type AiProvider = (typeof AI_PROVIDERS)[number];
 // Economy defaults: the cheapest model of each provider (users can knowingly pick a stronger one).
 export const AI_DEFAULT_MODELS: Record<Exclude<AiProvider, 'none'>, string> = {
 	anthropic: 'claude-haiku-5-5',
 	openai: 'gpt-6-luna',
 	xai: 'grok-4.3',
-	google: 'gemini-3.5-flash-lite'
+	google: 'gemini-3.5-flash-lite',
+	qwen: 'qwen3.8-flash',
+	deepseek: 'deepseek-flash'
 };
 export type AiTier = 'economy' | 'balanced' | 'best';
 export type AiModel = { id: string; tier: AiTier; input_per_mtok: number | null; output_per_mtok: number | null };

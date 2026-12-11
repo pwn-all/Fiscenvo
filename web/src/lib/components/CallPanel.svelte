@@ -99,10 +99,11 @@
 			}
 		);
 		try {
+			await call.openMic();
 			const r = await post<{ id: string; stream: string; token: string }>(`${base}/test`, { customer_id: customer.id, goal, language });
 			live = { id: r.id, provider: 'browser', status: 'in_progress', lines: [], tools: [], connecting: true };
 			browserCall = call;
-			await call.start(r.stream, r.token);
+			call.start(r.stream, r.token);
 		} catch (e) {
 			call.hangUp();
 			if (e instanceof DOMException && e.name === 'NotAllowedError') toast(t('call.mic_denied'), 'err');

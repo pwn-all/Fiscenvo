@@ -299,7 +299,7 @@ the assistant is on.**
   switch, and while it is off no AI feature, AI connector or API token can reach the company
   (`403 ai_disabled`, or 404 for a token). Switching it off revokes every token's grant for the company
   and rotates the company key. Details in [INTEGRATIONS.md](INTEGRATIONS.md#ai-is-switched-on-per-company).
-- **AI assistant** (Claude, ChatGPT, Grok or Gemini) then needs a provider chosen by an admin with explicit
+- **AI assistant** (Claude, ChatGPT, Grok, Gemini, Qwen or DeepSeek) then needs a provider chosen by an admin with explicit
   consent, because decrypted content leaves the server:
   - a receipt image or PDF when reading an expense;
   - the figures plus an anonymised document list when reviewing a return (no counterparty names or

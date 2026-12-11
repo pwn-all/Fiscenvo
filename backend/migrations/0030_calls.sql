@@ -11,7 +11,9 @@ CREATE TABLE calls (
     provider_ref    TEXT,                            -- the provider's call id
     status          TEXT NOT NULL DEFAULT 'queued',  -- queued, ringing, in_progress, completed, busy, no_answer, failed, canceled
     token_id        UUID,                            -- the call token; deleted when the call ends
-    voicemail       TEXT,                            -- set only when asked to leave one; cleared at the end
+    voicemail       BYTEA,                           -- sealed with a per-call key carried only by the provider's
+                                                     -- AMD callback URL; set only when asked to leave one, cleared at the end
+    answered_by     TEXT,                            -- the provider's answering-machine verdict (human, machine_…, fax, unknown)
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     started_at      TIMESTAMPTZ,
     ended_at        TIMESTAMPTZ,

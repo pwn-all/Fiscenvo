@@ -1188,7 +1188,7 @@ async fn run(
             }
         }
     } else {
-        // xAI: chat completions with tools.
+        // xAI, Qwen and DeepSeek: chat completions with tools.
         let tool_defs: Vec<Value> = tools
             .iter()
             .map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": (t.schema)() } }))

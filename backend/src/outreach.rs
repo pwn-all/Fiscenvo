@@ -58,6 +58,8 @@ const LOCAL: UtcOffset = match UtcOffset::from_hms(4, 0, 0) {
     Err(_) => UtcOffset::UTC,
 };
 const IMAP_AAD: &str = "companies-imap";
+/// Bytes read of one message from the mailbox.
+const FETCH_MAX: usize = 2 * 1024 * 1024;
 /// Phrases that mean "stop writing to me" (English and Arabic).
 const OPT_OUT: [&str; 10] = [
     "unsubscribe",
@@ -448,11 +450,20 @@ async fn mailbox_put(
     e.finish()?;
     crate::smtp::check_smtp_host(&st.cfg, &host, port).await.map_err(|code| AppError::field("host", code))?;
     let settings = MailboxSettings { host, port, username, password, folder };
+    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE companies SET imap_enc = $2 WHERE id = $1")
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, IMAP_AAD, ctx.id, &settings))
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    // Another account or folder: the remembered UID belongs to the old one.
+    let same = |c: &MailboxSettings| {
+        (&c.host, &c.username, &c.folder) == (&settings.host, &settings.username, &settings.folder)
+    };
+    if !current.as_ref().is_some_and(same) {
+        sqlx::query("DELETE FROM outreach_mailbox_state WHERE company_id = $1").bind(ctx.id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     ctx.audit(&st.db, "outreach.mailbox_updated", json!({ "host": settings.host })).await;
     Ok(Json(mailbox_json(Some(&settings))))
 }
@@ -574,7 +585,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Imap<S> {
             let literal = match line.rfind('{').filter(|_| line.ends_with('}')) {
                 Some(at) => {
                     let n: usize = line[at + 1..line.len() - 1].parse().map_err(|_| "protocol")?;
-                    if n > 25 * 1024 * 1024 {
+                    if n > FETCH_MAX {
                         return Err("too_large");
                     }
                     let mut data = vec![0u8; n];
@@ -625,7 +636,9 @@ async fn imap_session<S: AsyncRead + AsyncWrite + Unpin>(
         uids.sort_unstable();
         uids.truncate(limit);
         for uid in uids {
-            let r = c.command(&format!("UID FETCH {uid} (UID BODY.PEEK[])"), "protocol").await?;
+            // The first 2 MiB only (headers and the text part come first): a large attachment can
+            // neither stall the cursor nor take the memory.
+            let r = c.command(&format!("UID FETCH {uid} (UID BODY.PEEK[]<0.{FETCH_MAX}>)"), "protocol").await?;
             if let Some(raw) = r.into_iter().find_map(|u| u.literal) {
                 messages.push((uid, raw));
             }
@@ -763,6 +776,8 @@ pub struct MessageData {
     pub detail: Option<Value>,
     pub call_id: Option<Uuid>,
     pub error: Option<String>,
+    /// A collection email: the open invoices it was written for (numbers and amounts due).
+    pub basis: Option<String>,
 }
 
 struct Campaign {
@@ -1188,16 +1203,43 @@ struct ApproveIn {
     body: Option<String>,
 }
 
-async fn load_message(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Uuid, String, String, MessageData)> {
-    let r =
-        sqlx::query("SELECT target_id, channel, status, data FROM outreach_messages WHERE id = $1 AND company_id = $2")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_optional(&st.db)
-            .await?
-            .ok_or_else(AppError::not_found)?;
-    let d: MessageData = open_doc(&ctx.dek, "outreach_messages", id, &r.get::<Vec<u8>, _>("data"))?;
-    Ok((r.get("target_id"), r.get("channel"), r.get("status"), d))
+struct Loaded {
+    target: Uuid,
+    channel: String,
+    status: String,
+    step: Option<i32>,
+    data: MessageData,
+}
+
+async fn load_message(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Loaded> {
+    let r = sqlx::query(
+        "SELECT target_id, channel, status, step, data FROM outreach_messages WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let data = open_doc(&ctx.dek, "outreach_messages", id, &r.get::<Vec<u8>, _>("data"))?;
+    Ok(Loaded {
+        target: r.get("target_id"),
+        channel: r.get("channel"),
+        status: r.get("status"),
+        step: r.get("step"),
+        data,
+    })
+}
+
+/// Campaigns send only while the autonomous assistant and AI are on.
+async fn assistant_on(st: &AppState, company: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar("SELECT agent_enabled AND ai_enabled FROM companies WHERE id = $1")
+        .bind(company)
+        .fetch_one(&st.db)
+        .await?)
+}
+
+fn draft_outdated() -> AppError {
+    AppError::conflict("draft_outdated", "This draft is out of date; a new one will be prepared")
 }
 
 /// A person approves a draft (optionally edited). It goes out now, or when the sending or calling
@@ -1210,24 +1252,41 @@ async fn approve(
 ) -> AppResult<Json<Value>> {
     session_only(&ctx)?;
     ctx.require(Role::Accountant)?;
-    let (target_id, channel, status, mut d) = load_message(&st, &ctx, id).await?;
+    let Loaded { target: target_id, channel, status, step, data: mut d } = load_message(&st, &ctx, id).await?;
     if status != "draft" {
         return Err(AppError::conflict("already_decided", "This draft was already approved or skipped"));
     }
-    let mut e = Errors::default();
-    if let Some(s) = req.subject.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        e.text("subject", &s, 1, 200);
-        d.subject = Some(s);
+    // Emails only: a call goes out with the brief the reviewer saw.
+    if channel == "email" {
+        let mut e = Errors::default();
+        if let Some(s) = req.subject.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            e.text("subject", &s, 1, 200);
+            d.subject = Some(s);
+        }
+        if let Some(b) = req.body.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()) {
+            e.text("body", &b, 1, 20_000);
+            d.body = ensure_footer(b);
+        }
+        e.finish()?;
     }
-    if let Some(b) = req.body.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()) {
-        e.text("body", &b, 1, 20_000);
-        d.body = ensure_footer(b);
-    }
-    e.finish()?;
     let t = load_target(&st, &ctx, target_id).await?;
     let c = load_campaign(&st, &ctx, t.campaign).await?;
     if c.status != "active" {
         return Err(AppError::conflict("campaign_inactive", "Resume the campaign first"));
+    }
+    if !assistant_on(&st, ctx.id).await? {
+        return Err(AppError::conflict(
+            "agent_disabled",
+            "Switch the autonomous assistant on first (Settings → Email)",
+        ));
+    }
+    // A draft of an earlier step (the customer has moved on) never goes out.
+    if step != Some(t.step) {
+        sqlx::query("UPDATE outreach_messages SET status = 'skipped' WHERE id = $1 AND status = 'draft'")
+            .bind(id)
+            .execute(&st.db)
+            .await?;
+        return Err(draft_outdated());
     }
     let Some(_lease) = crate::try_lock(&st.db, &format!("outreach-target:{target_id}")).await? else {
         return Err(AppError::conflict("busy", "This customer is being contacted right now, try again in a moment"));
@@ -1255,6 +1314,9 @@ async fn approve(
     }
     let status: String =
         sqlx::query_scalar("SELECT status FROM outreach_messages WHERE id = $1").bind(id).fetch_one(&st.db).await?;
+    if status == "skipped" {
+        return Err(draft_outdated()); // the customer's address or balance changed meanwhile
+    }
     Ok(Json(json!({ "ok": true, "target": target_id, "status": status })))
 }
 
@@ -1266,7 +1328,7 @@ async fn skip(
 ) -> AppResult<Json<Value>> {
     session_only(&ctx)?;
     ctx.require(Role::Accountant)?;
-    let (target_id, _, _, _) = load_message(&st, &ctx, id).await?;
+    let Loaded { target: target_id, step, .. } = load_message(&st, &ctx, id).await?;
     let skipped = sqlx::query(
         "UPDATE outreach_messages SET status = 'skipped', decided_by = $2, decided_at = now() WHERE id = $1 AND status = 'draft'",
     )
@@ -1279,7 +1341,10 @@ async fn skip(
     }
     let t = load_target(&st, &ctx, target_id).await?;
     let c = load_campaign(&st, &ctx, t.campaign).await?;
-    advance(&st, &c, &t, OffsetDateTime::now_utc(), false).await?;
+    // Skipping an out-of-date draft does not skip the step the customer is on now.
+    if step == Some(t.step) {
+        advance(&st.db, &c, &t, OffsetDateTime::now_utc(), false).await?;
+    }
     Ok(Json(json!({ "ok": true, "target": target_id })))
 }
 
@@ -1324,11 +1389,26 @@ async fn contact(st: &AppState, company: Uuid, customer: Uuid) -> AppResult<Cont
     .unwrap_or_default())
 }
 
-async fn save_contact(st: &AppState, company: Uuid, customer: Uuid, c: &Contact) -> AppResult<()> {
+/// A change to some contact flags; the others keep their stored value (a stale form cannot undo a
+/// newer opt-out).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ContactPatch {
+    do_not_contact: Option<bool>,
+    dncr: Option<bool>,
+    call_consent: Option<bool>,
+    email_opt_out: Option<bool>,
+    call_rejected: Option<bool>,
+}
+
+async fn save_contact(st: &AppState, company: Uuid, customer: Uuid, c: &ContactPatch) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO outreach_contacts (company_id, customer_id, do_not_contact, dncr, call_consent, email_opt_out, call_rejected) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (company_id, customer_id) DO UPDATE SET \
-         do_not_contact = $3, dncr = $4, call_consent = $5, email_opt_out = $6, call_rejected = $7, updated_at = now()",
+         VALUES ($1, $2, COALESCE($3, false), COALESCE($4, false), COALESCE($5, false), COALESCE($6, false), COALESCE($7, false)) \
+         ON CONFLICT (company_id, customer_id) DO UPDATE SET \
+         do_not_contact = COALESCE($3, outreach_contacts.do_not_contact), dncr = COALESCE($4, outreach_contacts.dncr), \
+         call_consent = COALESCE($5, outreach_contacts.call_consent), email_opt_out = COALESCE($6, outreach_contacts.email_opt_out), \
+         call_rejected = COALESCE($7, outreach_contacts.call_rejected), updated_at = now()",
     )
     .bind(company)
     .bind(customer)
@@ -1356,14 +1436,14 @@ async fn put_contact(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, customer)): Path<(Uuid, Uuid)>,
-    Input(req): Input<Contact>,
+    Input(req): Input<ContactPatch>,
 ) -> AppResult<Json<Value>> {
     session_only(&ctx)?;
     ctx.require(Role::Admin)?;
     customers::load(&st.db, &ctx, customer).await?;
     save_contact(&st, ctx.id, customer, &req).await?;
     ctx.audit(&st.db, "outreach.contact_updated", json!({ "customer": customer })).await;
-    Ok(Json(contact_json(&req)))
+    Ok(Json(contact_json(&contact(&st, ctx.id, customer).await?)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1502,6 +1582,12 @@ pub async fn run_company(
         0
     });
     let calls = collect_calls(st, ctx).await?;
+    // Replies are still read with the assistant off; nothing is drafted or sent.
+    if !assistant_on(st, ctx.id).await? {
+        return Ok(json!({ "replies": replies, "calls": calls, "steps": 0 }));
+    }
+    // The clock moves on during the round (drafting takes time): sending hours are checked against it.
+    let started = std::time::Instant::now();
     // Constant column names only (no input reaches this SQL).
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM outreach_targets t JOIN outreach_campaigns c ON c.id = t.campaign_id \
@@ -1519,6 +1605,10 @@ pub async fn run_company(
         // A person approving this customer's draft right now goes first.
         let Some(_lease) = crate::try_lock(&st.db, &format!("outreach-target:{}", t.id)).await? else { continue };
         let c = load_campaign(st, ctx, t.campaign).await?;
+        if c.status != "active" {
+            continue; // paused or ended since the round started
+        }
+        let now = now + started.elapsed();
         match step(st, ctx, &c, &t, now).await {
             Ok(()) => done += 1,
             Err(e) => failed(st, ctx, &c, &t, &e, now).await?,
@@ -1561,12 +1651,13 @@ struct Pending {
 /// Runs the target's current step: an approved message goes out; otherwise the step is drafted and
 /// sent (auto) or queued for approval.
 async fn step(st: &AppState, ctx: &CompanyCtx, c: &Campaign, t: &Target, now: OffsetDateTime) -> AppResult<()> {
+    let started = std::time::Instant::now();
     let Some(s) = c.data.steps.get(t.step as usize) else {
         return finish(st, t, None, "done").await;
     };
     let waiting = sqlx::query(
         "SELECT id, channel, status, data FROM outreach_messages WHERE target_id = $1 AND step = $2 \
-         AND direction = 'out' AND status IN ('approved', 'sending') ORDER BY created_at DESC LIMIT 1",
+         AND direction = 'out' AND status IN ('draft', 'approved', 'sending') ORDER BY created_at DESC LIMIT 1",
     )
     .bind(t.id)
     .bind(t.step)
@@ -1574,12 +1665,20 @@ async fn step(st: &AppState, ctx: &CompanyCtx, c: &Campaign, t: &Target, now: Of
     .await?;
     if let Some(r) = waiting {
         let id: Uuid = r.get("id");
+        let status: String = r.get("status");
+        if status == "draft" {
+            // Already waiting for a person (a resumed campaign must not draft the step twice).
+            sqlx::query("UPDATE outreach_targets SET next_at = NULL, updated_at = now() WHERE id = $1")
+                .bind(t.id)
+                .execute(&st.db)
+                .await?;
+            return Ok(());
+        }
         let mut data: MessageData = open_doc(&ctx.dek, "outreach_messages", id, &r.get::<Vec<u8>, _>("data"))?;
-        if r.get::<String, _>("status") == "sending" {
+        if status == "sending" {
             // Interrupted while going out (a crash): it may have been sent, so it is never repeated.
             data.error = Some("unconfirmed".into());
-            update_message(st, ctx, id, "sent", None, &data).await?;
-            return advance(st, c, t, now, true).await;
+            return settle(st, ctx, c, t, id, "sent", None, &data, now, true).await;
         }
         return dispatch(st, ctx, c, t, Pending { id, channel: r.get("channel"), data }, now).await;
     }
@@ -1597,7 +1696,13 @@ async fn step(st: &AppState, ctx: &CompanyCtx, c: &Campaign, t: &Target, now: Of
         MessageData { to, body: call_brief(&c.data), ..Default::default() }
     } else {
         let (subject, body) = draft(st, ctx, &c.data, &customer, &facts).await?;
-        MessageData { to, subject: Some(subject), body: ensure_footer(body), ..Default::default() }
+        MessageData {
+            to,
+            subject: Some(subject),
+            body: ensure_footer(body),
+            basis: Some(basis(&facts)),
+            ..Default::default()
+        }
     };
     let id = Uuid::now_v7();
     if c.data.mode == "approve" {
@@ -1610,7 +1715,14 @@ async fn step(st: &AppState, ctx: &CompanyCtx, c: &Campaign, t: &Target, now: Of
         return Ok(());
     }
     insert_message(st, ctx, id, t.id, "out", &s.channel, "approved", None, Some(t.step), &d).await?;
+    let now = now + started.elapsed();
     dispatch(st, ctx, c, t, Pending { id, channel: s.channel.clone(), data: d }, now).await
+}
+
+/// What a collection email was written for: its open invoices, by number and amount due.
+fn basis(facts: &Value) -> String {
+    let open = facts["open_invoices"].as_array().into_iter().flatten();
+    open.map(|i| format!("{}={}", i["number"], i["amount_due"])).collect::<Vec<_>>().join(",")
 }
 
 /// The guardrails for a touch now. When they say no, the target is rescheduled (outside the hours),
@@ -1643,7 +1755,7 @@ async fn allowed(
             if matches!(reason, "do_not_contact" | "opted_out" | "campaign_ended" | "max_touches") {
                 finish(st, t, (reason == "opted_out").then_some("opt_out"), "done").await?;
             } else {
-                advance(st, c, t, now, false).await?;
+                advance(&st.db, c, t, now, false).await?;
             }
             sqlx::query("UPDATE outreach_targets SET last_error = $2 WHERE id = $1")
                 .bind(t.id)
@@ -1665,6 +1777,58 @@ async fn dispatch(
     p: Pending,
     now: OffsetDateTime,
 ) -> AppResult<()> {
+    // Checked at the moment of sending: the campaign may have been paused, or the assistant switched
+    // off, while the round was drafting. The message waits.
+    let live: Option<bool> = sqlx::query_scalar(
+        "SELECT c.status = 'active' AND co.agent_enabled AND co.ai_enabled FROM outreach_campaigns c \
+         JOIN companies co ON co.id = c.company_id WHERE c.id = $1",
+    )
+    .bind(c.id)
+    .fetch_optional(&st.db)
+    .await?;
+    if live != Some(true) {
+        return Ok(());
+    }
+    // A draft is written for one address and one balance; a person may approve it days later.
+    let customer = match customers::load(&st.db, ctx, t.customer).await {
+        Ok(x) => Some(x),
+        Err(AppError::Api { code: "not_found", .. }) => None,
+        Err(e) => return Err(e),
+    };
+    let facts = match &customer {
+        Some(cu) if c.data.goal == "collect_overdue" => Some(facts(st, ctx, &c.data, cu).await?),
+        _ => None,
+    };
+    let stale = match (&customer, &facts) {
+        (None, _) => Some("customer_deleted"),
+        (Some(cu), _) if address(cu, &p.channel) != p.data.to => Some("recipient_changed"),
+        (_, Some(f)) if f["open_invoices"].as_array().is_none_or(|a| a.is_empty()) => Some("paid"),
+        (_, Some(f)) if p.data.basis.as_ref().is_some_and(|b| *b != basis(f)) => Some("balance_changed"),
+        _ => None,
+    };
+    if let Some(reason) = stale {
+        let mut d = p.data;
+        d.error = Some(reason.into());
+        update_message(st, ctx, p.id, "skipped", None, &d).await?;
+        match reason {
+            "paid" => finish(st, t, Some("paid"), "done").await?,
+            "customer_deleted" => finish(st, t, None, "done").await?,
+            // Drafted again with the new address or amounts at the next round.
+            _ => {
+                sqlx::query("UPDATE outreach_targets SET next_at = $2, updated_at = now() WHERE id = $1")
+                    .bind(t.id)
+                    .bind(now)
+                    .execute(&st.db)
+                    .await?;
+            }
+        }
+        sqlx::query("UPDATE outreach_targets SET last_error = $2 WHERE id = $1")
+            .bind(t.id)
+            .bind(reason)
+            .execute(&st.db)
+            .await?;
+        return Ok(());
+    }
     if !allowed(st, ctx, c, t, &p.channel, p.data.to.as_deref(), now).await? {
         return Ok(());
     }
@@ -1675,7 +1839,10 @@ async fn dispatch(
     if claimed.rows_affected() == 0 {
         return Ok(());
     }
-    if p.channel == "call" { place(st, ctx, c, t, p, now).await } else { deliver(st, ctx, c, t, p, now).await }
+    match (p.channel.as_str(), customer) {
+        ("call", Some(customer)) => place(st, ctx, c, t, p, &customer, facts, now).await,
+        _ => deliver(st, ctx, c, t, p, now).await,
+    }
 }
 
 /// A failed step: retried with a back-off; after five attempts the target stops and admins hear of it.
@@ -1746,6 +1913,19 @@ async fn update_message(
     d: &MessageData,
 ) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    set_message(&mut tx, ctx, id, status, message_id, d).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn set_message(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    status: &str,
+    message_id: Option<&str>,
+    d: &MessageData,
+) -> AppResult<()> {
     sqlx::query(
         "UPDATE outreach_messages SET status = $2, message_id = COALESCE($3, message_id), data = $4 WHERE id = $1",
     )
@@ -1753,15 +1933,42 @@ async fn update_message(
     .bind(status)
     .bind(message_id)
     .bind(seal_doc(&ctx.dek, "outreach_messages", id, d))
-    .execute(&mut *tx)
+    .execute(tx)
     .await?;
+    Ok(())
+}
+
+/// A message's final status and the target's next step, in one transaction: a crash between the two
+/// would leave the step due and send it again.
+#[allow(clippy::too_many_arguments)]
+async fn settle(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    c: &Campaign,
+    t: &Target,
+    id: Uuid,
+    status: &str,
+    message_id: Option<&str>,
+    d: &MessageData,
+    now: OffsetDateTime,
+    touched: bool,
+) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    set_message(&mut tx, ctx, id, status, message_id, d).await?;
+    advance(&mut *tx, c, t, now, touched).await?;
     tx.commit().await?;
     Ok(())
 }
 
 /// Moves to the next step after a touch (or a skipped one). Past the last step the target waits for a
 /// reply if it was contacted, else it is done.
-async fn advance(st: &AppState, c: &Campaign, t: &Target, now: OffsetDateTime, touched: bool) -> AppResult<()> {
+async fn advance<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    c: &Campaign,
+    t: &Target,
+    now: OffsetDateTime,
+    touched: bool,
+) -> AppResult<()> {
     let next = t.step + 1;
     let at = c.data.steps.get(next as usize).map(|s| now + time::Duration::days(i64::from(s.delay_days)));
     let contacted = touched || t.state == "contacted" || t.touches > 0;
@@ -1779,7 +1986,7 @@ async fn advance(st: &AppState, c: &Campaign, t: &Target, now: OffsetDateTime, t
     .bind(i32::from(touched))
     .bind(at)
     .bind(state)
-    .execute(&st.db)
+    .execute(db)
     .await?;
     Ok(())
 }
@@ -1860,8 +2067,7 @@ async fn deliver(
         }
     };
     d.error = None;
-    update_message(st, ctx, p.id, "sent", Some(&message_id), &d).await?;
-    advance(st, c, t, now, true).await?;
+    settle(st, ctx, c, t, p.id, "sent", Some(&message_id), &d, now, true).await?;
     let note = crm::NoteIn {
         customer_id: Some(t.customer),
         deal_id: t.deal,
@@ -1875,22 +2081,29 @@ async fn deliver(
 
 /// Places a claimed call through the calls module. If calls are not available the step is recorded
 /// as failed (with the reason) and the sequence goes on.
+#[allow(clippy::too_many_arguments)]
 async fn place(
     st: &AppState,
     ctx: &CompanyCtx,
     c: &Campaign,
     t: &Target,
     p: Pending,
+    customer: &customers::Customer,
+    facts: Option<Value>,
     now: OffsetDateTime,
 ) -> AppResult<()> {
-    let customer = customers::load(&st.db, ctx, t.customer).await?;
-    let facts = facts(st, ctx, &c.data, &customer).await?;
+    let facts = match facts {
+        Some(f) => f,
+        None => self::facts(st, ctx, &c.data, customer).await?,
+    };
     let company = ctx.profile(&st.db).await?.display_name().to_string();
     let req = calls::CallRequest {
         customer_id: t.customer,
         phone: p.data.to.clone().unwrap_or_default(),
-        goal: goal_text(&c.data),
-        context: json!({ "facts": facts, "disclosure": disclosure_call(&company), "tone": c.data.tone }),
+        // The brief the reviewer approved, not the campaign's goal as edited since.
+        goal: p.data.body.strip_prefix(CALL_BRIEF).unwrap_or(&p.data.body).to_string(),
+        // Campaign calls are recorded, and the opening says so (docs/OUTREACH.md "Compliance").
+        context: json!({ "facts": facts, "disclosure": disclosure_call(&company), "tone": c.data.tone, "record": true }),
         language: c.data.language.clone(),
         campaign_target: Some(t.id),
     };
@@ -1898,14 +2111,12 @@ async fn place(
     match calls::place_call(st, ctx.clone(), req).await {
         Ok(call) => {
             d.call_id = Some(call);
-            update_message(st, ctx, p.id, "placed", None, &d).await?;
-            advance(st, c, t, now, true).await?;
+            settle(st, ctx, c, t, p.id, "placed", None, &d, now, true).await?;
             ctx.audit(&st.db, "outreach.sent", json!({ "campaign": c.id, "target": t.id, "channel": "call" })).await;
         }
         Err(e) => {
             d.error = Some(error_code(&e));
-            update_message(st, ctx, p.id, "failed", None, &d).await?;
-            advance(st, c, t, now, false).await?;
+            settle(st, ctx, c, t, p.id, "failed", None, &d, now, false).await?;
             sqlx::query("UPDATE outreach_targets SET last_error = $2 WHERE id = $1")
                 .bind(t.id)
                 .bind(error_code(&e))
@@ -1933,17 +2144,33 @@ async fn collect_calls(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
         d.outcome = Some(outcome.clone());
         d.detail = Some(json!({ "summary": summary }));
         update_message(st, ctx, id, "completed", None, &d).await?;
+        n += 1;
+        // Nobody reached (no answer, busy, voicemail, …): the sequence goes on as scheduled.
+        let Some(mapped) = call_outcome(&outcome) else { continue };
         let t = load_target(st, ctx, r.get("target_id")).await?;
         let c = load_campaign(st, ctx, t.campaign).await?;
-        if outcome == "not_interested" {
-            let mut contact = contact(st, ctx.id, t.customer).await?;
-            contact.call_rejected = true; // TDRA: no further call after a refusal
-            save_contact(st, ctx.id, t.customer, &contact).await?;
+        if matches!(mapped, "not_interested" | "opt_out") {
+            // TDRA: no further call after a refusal.
+            let no_calls = ContactPatch { call_rejected: Some(true), ..Default::default() };
+            save_contact(st, ctx.id, t.customer, &no_calls).await?;
         }
-        apply_outcome(st, ctx, &c, &t, &outcome, &json!({ "summary": summary }), "call").await?;
-        n += 1;
+        apply_outcome(st, ctx, &c, &t, mapped, &json!({ "summary": summary }), "call").await?;
     }
     Ok(n)
+}
+
+/// A call's outcome (calls module) in campaign terms; `None` when nobody was reached.
+fn call_outcome(o: &str) -> Option<&'static str> {
+    Some(match o {
+        "promise_to_pay" => "promised",
+        "paid" => "paid",
+        "dispute" | "callback" => "escalate_to_human",
+        "wrong_person" => "wrong_contact",
+        "not_interested" => "not_interested",
+        "opt_out" => "opt_out",
+        "reached" | "other" => "other",
+        _ => return None, // voicemail, no_answer, busy, canceled, failed, no_conversation, completed
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1968,8 +2195,10 @@ fn goal_text(c: &CampaignData) -> String {
     }
 }
 
+const CALL_BRIEF: &str = "Call: ";
+
 fn call_brief(c: &CampaignData) -> String {
-    format!("Call: {}", goal_text(c))
+    format!("{CALL_BRIEF}{}", goal_text(c))
 }
 
 /// Facts the assistant may use, and nothing else: the customer, their open invoices (with payment
@@ -2060,18 +2289,17 @@ pub async fn draft(
     Ok((subject, body))
 }
 
-const FOOTER_MARK: &str = "This message was prepared with an AI assistant";
+const FOOTER: &str = "This message was prepared with an AI assistant and reviewed under our policies. \
+Reply \"unsubscribe\" and we will not email you again.\n\
+أُعدّت هذه الرسالة بمساعدة الذكاء الاصطناعي. للتوقف عن تلقي هذه الرسائل، ردّ بكلمة \"إلغاء الاشتراك\".";
 
 /// Every outreach email says it was prepared with AI and how to stop the emails (in English and
-/// Arabic), whatever the model or a person wrote above it.
+/// Arabic), whatever the model or a person wrote above it: the whole footer, word for word.
 pub fn ensure_footer(body: String) -> String {
-    if body.contains(FOOTER_MARK) {
+    if body.contains(FOOTER) {
         return body;
     }
-    format!(
-        "{body}\n\n—\n{FOOTER_MARK} and reviewed under our policies. Reply \"unsubscribe\" and we will not email you again.\n\
-         أُعدّت هذه الرسالة بمساعدة الذكاء الاصطناعي. للتوقف عن تلقي هذه الرسائل، ردّ بكلمة \"إلغاء الاشتراك\"."
-    )
+    format!("{body}\n\n—\n{FOOTER}")
 }
 
 fn disclosure_call(company: &str) -> String {
@@ -2273,10 +2501,8 @@ pub async fn handle_reply(st: &AppState, ctx: &CompanyCtx, raw: &[u8]) -> AppRes
     }
     if let Some(o) = outcome {
         if o == "opt_out" {
-            let mut contact = contact(st, ctx.id, t.customer).await?;
-            contact.email_opt_out = true;
-            contact.do_not_contact = true;
-            save_contact(st, ctx.id, t.customer, &contact).await?;
+            let stop = ContactPatch { email_opt_out: Some(true), do_not_contact: Some(true), ..Default::default() };
+            save_contact(st, ctx.id, t.customer, &stop).await?;
         }
         apply_outcome(st, ctx, &c, &t, &o, &detail, "email").await?;
     }
@@ -2357,7 +2583,9 @@ async fn apply_outcome(
         }
         "opt_out" => ("done", None),
         _ => {
-            task(format!("Read {name}'s reply"), None).await;
+            let title =
+                if channel == "call" { format!("Review the call with {name}") } else { format!("Read {name}'s reply") };
+            task(title, None).await;
             ("replied", None)
         }
     };
@@ -2463,6 +2691,19 @@ mod tests {
         let footed = ensure_footer("Hello".into());
         assert!(footed.contains("unsubscribe") && footed.contains("الذكاء الاصطناعي"));
         assert_eq!(ensure_footer(footed.clone()), footed, "the footer is added once");
+        // A reviewer who keeps the disclosure but deletes the opt-out line gets the whole footer back.
+        let cut = "Hello\n\nThis message was prepared with an AI assistant.".to_string();
+        assert!(ensure_footer(cut).ends_with(FOOTER));
+    }
+
+    #[test]
+    fn phone_outcomes_read_in_campaign_terms() {
+        assert_eq!(call_outcome("promise_to_pay"), Some("promised"));
+        assert_eq!(call_outcome("wrong_person"), Some("wrong_contact"));
+        assert_eq!(call_outcome("dispute"), Some("escalate_to_human"));
+        for nobody in ["no_answer", "busy", "voicemail", "canceled", "failed", "no_conversation", "completed"] {
+            assert_eq!(call_outcome(nobody), None, "{nobody}: the sequence goes on");
+        }
     }
 
     #[test]

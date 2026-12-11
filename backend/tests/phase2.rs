@@ -40,6 +40,8 @@ async fn expenses_filings_email_and_ai() {
     cfg.smtp_url = Some(smtp);
     cfg.ai_anthropic_url = ai_url.clone();
     cfg.ai_openai_url = ai_url.clone();
+    cfg.ai_qwen_url = ai_url.clone();
+    cfg.ai_deepseek_url = ai_url.clone();
     let state = AppState::new(db.clone(), cfg);
     let app = app(state.clone());
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
@@ -261,6 +263,41 @@ async fn expenses_filings_email_and_ai() {
         let file = &seen.last().unwrap().1["input"][0]["content"];
         assert!(file.to_string().contains("input_file") && file.to_string().contains("data:application/pdf;base64,"));
     }
+    // Qwen: chat completions with a strict schema; images only.
+    let qwen = ceo
+        .ok("PUT", &format!("{base}/ai"), Some(json!({ "provider": "qwen", "api_key": "sk-ws-qwen", "consent": true })))
+        .await;
+    assert_eq!(qwen["model"], "qwen3.8-flash", "economy model by default");
+    let ext = ceo.ok("POST", &format!("{base}/expenses/extract"), Some(json!({ "file": png }))).await;
+    assert_eq!(ext["suggestion"]["net_amount"], "1000.00");
+    {
+        let seen = ai_seen.lock().unwrap();
+        let (headers, body) = seen.last().unwrap();
+        assert_eq!(headers["authorization"], "Bearer sk-ws-qwen");
+        assert_eq!(
+            (body["model"].as_str(), body["response_format"]["json_schema"]["strict"].as_bool()),
+            (Some("qwen3.8-flash"), Some(true))
+        );
+        assert!(body["messages"][1]["content"].to_string().contains("data:image/png;base64,"));
+    }
+    let (status, err) = ceo.call("POST", &format!("{base}/expenses/extract"), Some(json!({ "file": pdf }))).await;
+    assert_eq!((status.as_u16(), err["fields"]["file"].as_str()), (422, Some("unsupported_for_provider")), "{err}");
+    // DeepSeek: a receipt image goes to the model that reads images, whatever model is set.
+    ceo.ok(
+        "PUT",
+        &format!("{base}/ai"),
+        Some(json!({ "provider": "deepseek", "model": "deepseek-v4-pro", "api_key": "sk-deepseek", "consent": true })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{base}/expenses/extract"), Some(json!({ "file": png }))).await;
+    {
+        let seen = ai_seen.lock().unwrap();
+        let (headers, body) = seen.last().unwrap();
+        assert_eq!(
+            (headers["authorization"].to_str().unwrap(), body["model"].as_str()),
+            ("Bearer sk-deepseek", Some("deepseek-flash"))
+        );
+    }
 
     // --- Export, file, period lock -----------------------------------------------------------------------
     let (status, csv) = ceo.call("GET", &format!("{fpath}/export?format=csv"), None).await;
@@ -356,7 +393,7 @@ async fn expenses_filings_email_and_ai() {
     // --- Key rotation re-encrypts expenses, attachments, filings and AI settings ---------------------------
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
     assert_eq!(ceo.ok("GET", &fpath, None).await["status"], "filed");
-    assert_eq!(ceo.ok("GET", &format!("{base}/ai"), None).await["provider"], "openai");
+    assert_eq!(ceo.ok("GET", &format!("{base}/ai"), None).await["provider"], "deepseek");
     let (status, _) =
         ceo.call("GET", &format!("{base}/expenses/{}/attachment", no_trn["id"].as_str().unwrap()), None).await;
     assert_eq!(status, StatusCode::OK);

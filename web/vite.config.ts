@@ -12,6 +12,7 @@ export default defineConfig({
 	// Fonts stay files: the CSP allows font-src 'self' only, not data: URIs.
 	build: { assetsInlineLimit: (file) => (file.endsWith('.woff2') ? false : undefined) },
 	server: {
-		proxy: { '/api': 'http://127.0.0.1:8080' }
+		// ws: the call media stream (/api/calls/stream) is a WebSocket.
+		proxy: { '/api': { target: 'http://127.0.0.1:8080', ws: true } }
 	}
 });

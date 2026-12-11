@@ -179,6 +179,12 @@ fn plain(text: &str) -> String {
     format!("Content-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n", text.replace('\n', "\r\n"))
 }
 
+/// The drafts of one campaign waiting in Approvals.
+async fn drafts(b: &mut Browser, out: &str, campaign: &str) -> Vec<Value> {
+    let all = b.ok("GET", &format!("{out}/approvals"), None).await;
+    all.as_array().unwrap().iter().filter(|m| m["campaign_id"] == campaign).cloned().collect()
+}
+
 async fn raw_contains(db: &sqlx::PgPool, sql: &'static str, cid: Uuid, needle: &str) -> bool {
     let rows: Vec<Vec<u8>> = sqlx::query_scalar(sql).bind(cid).fetch_all(db).await.unwrap();
     assert!(!rows.is_empty(), "{sql}");
@@ -604,6 +610,142 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
     ] {
         assert!(!raw_contains(&db, sql, company, needle).await, "{sql} holds {needle} in clear");
     }
+
+    // --- Another mailbox folder starts from its first message (already seen replies count once) -----------
+    let cursor = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM outreach_mailbox_state WHERE company_id = $1")
+            .bind(company)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(cursor().await, 1);
+    ceo.ok("PUT", &format!("{out}/mailbox"), Some(mailbox.clone())).await;
+    assert_eq!(cursor().await, 1, "the same account and folder keep their place");
+    let mut archive = mailbox.clone();
+    archive["folder"] = json!("Archive");
+    ceo.ok("PUT", &format!("{out}/mailbox"), Some(archive)).await;
+    assert_eq!(cursor().await, 0);
+    ceo.ok("PUT", &format!("{out}/mailbox"), Some(mailbox.clone())).await;
+    assert_eq!(ceo.ok("POST", &format!("{out}/run"), None).await["replies"], 0, "read again, handled once");
+
+    // --- Stale drafts, pauses and the assistant switch --------------------------------------------------
+    let mut fresh = std::collections::HashMap::new();
+    for (i, name) in ["Lagoon Labs", "Mangrove Media"].iter().enumerate() {
+        let slug = name.split(' ').next().unwrap().to_lowercase();
+        let c = ceo
+            .ok(
+                "POST",
+                &format!("{base}/customers"),
+                Some(json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"),
+                             "trn": format!("1007654329{i:03}03"), "email": format!("{slug}@{slug}.ae"),
+                             "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+            )
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let d = ceo
+            .ok(
+                "POST",
+                &format!("{base}/invoices"),
+                Some(
+                    json!({ "kind": "invoice", "customer_id": c, "issue_date": (today - Duration::days(60)).to_string(),
+                             "due_date": (today - Duration::days(30)).to_string(), "currency": "AED",
+                             "payment_means": "30", "transaction_flags": "00000000",
+                             "lines": [{ "description": "Design", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                         "unit_price": "500", "tax_category": "S" }] }),
+                ),
+            )
+            .await;
+        ceo.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await;
+        fresh.insert(slug, c);
+    }
+    let e = ceo
+        .ok(
+            "POST",
+            &format!("{out}/campaigns"),
+            Some(json!({ "name": "Checks", "goal": "collect_overdue", "mode": "approve", "max_touches": 5,
+                         "send_from": 0, "send_until": 24,
+                         "steps": [{ "channel": "email", "delay_days": 0 }, { "channel": "email", "delay_days": 3 }] })),
+        )
+        .await;
+    let e_id = e["id"].as_str().unwrap().to_string();
+    ceo.ok(
+        "POST",
+        &format!("{out}/campaigns/{e_id}/targets"),
+        Some(json!({ "customer_ids": [fresh["lagoon"], fresh["mangrove"]] })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{out}/campaigns/{e_id}/status"), Some(json!({ "status": "active" }))).await;
+    outreach::run_company(&state, &ctx, at(12, 10), true).await.unwrap();
+    assert_eq!(drafts(&mut ceo, &out, &e_id).await.len(), 2);
+    // Paused and resumed: still one draft per customer (two could both be approved and sent).
+    for s in ["paused", "active"] {
+        ceo.ok("POST", &format!("{out}/campaigns/{e_id}/status"), Some(json!({ "status": s }))).await;
+    }
+    outreach::run_company(&state, &ctx, at(12, 11), true).await.unwrap();
+    let queue = drafts(&mut ceo, &out, &e_id).await;
+    assert_eq!(queue.len(), 2, "{queue:?}");
+    let lagoon_draft = queue.iter().find(|m| m["customer_name"] == "Lagoon Labs").unwrap().clone();
+    let mangrove_draft = queue.iter().find(|m| m["customer_name"] == "Mangrove Media").unwrap().clone();
+    // The address changed after drafting: nothing goes to the old one; the next round drafts for the new.
+    let lagoon_path = format!("{base}/customers/{}", fresh["lagoon"]);
+    let mut lagoon = ceo.ok("GET", &lagoon_path, None).await;
+    lagoon["email"] = json!("accounts@lagoon.ae");
+    ceo.ok("PUT", &lagoon_path, Some(lagoon)).await;
+    let (status, err) = acct.call("POST", &approve(&lagoon_draft["id"]), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("draft_outdated")));
+    assert!(!sent(&inbox).iter().any(|(_, raw, _)| raw.contains("lagoon@lagoon.ae")));
+    outreach::run_company(&state, &ctx, at(12, 12), true).await.unwrap();
+    let again = drafts(&mut ceo, &out, &e_id).await.into_iter().find(|m| m["customer_name"] == "Lagoon Labs").unwrap();
+    assert_eq!(again["to"], "accounts@lagoon.ae");
+    assert_eq!(acct.ok("POST", &approve(&again["id"]), Some(json!({}))).await["status"], "sent");
+    let to_lagoon = || sent(&inbox).iter().filter(|(_, raw, _)| raw.contains("accounts@lagoon.ae")).count();
+    assert_eq!(to_lagoon(), 1);
+    // A draft of an earlier step (the customer has moved on) is refused.
+    let old = Uuid::parse_str(lagoon_draft["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE outreach_messages SET status = 'draft' WHERE id = $1").bind(old).execute(&db).await.unwrap();
+    let (status, err) = acct.call("POST", &approve(&lagoon_draft["id"]), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("draft_outdated")));
+    assert_eq!(to_lagoon(), 1);
+
+    // The assistant off: approvals wait, and a round reads replies but drafts and sends nothing.
+    let lagoon_target = Uuid::parse_str(again["target_id"].as_str().unwrap()).unwrap();
+    let due_now = async || {
+        sqlx::query("UPDATE outreach_targets SET next_at = now() - interval '1 minute' WHERE id = $1")
+            .bind(lagoon_target)
+            .execute(&db)
+            .await
+            .unwrap();
+    };
+    due_now().await;
+    ceo.ok("PUT", &agent, Some(json!({ "enabled": false }))).await;
+    let (status, err) = acct.call("POST", &approve(&mangrove_draft["id"]), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("agent_disabled")));
+    let before = sent(&inbox).len();
+    assert_eq!(ceo.ok("POST", &format!("{out}/run"), None).await["steps"], 0);
+    assert_eq!((sent(&inbox).len(), drafts(&mut ceo, &out, &e_id).await.len()), (before, 1));
+    ceo.ok("PUT", &agent, Some(json!({ "enabled": true, "consent": true }))).await;
+    let ctx = outreach::agent_ctx(&state, company).await.unwrap();
+    assert_eq!(acct.ok("POST", &approve(&mangrove_draft["id"]), Some(json!({}))).await["status"], "sent");
+
+    // A crash mid-send (`sending`): it is never sent again, and the customer moves on.
+    outreach::run_company(&state, &ctx, at(13, 10), true).await.unwrap();
+    let step2 = drafts(&mut ceo, &out, &e_id).await.into_iter().find(|m| m["customer_name"] == "Lagoon Labs").unwrap();
+    let step2_id = Uuid::parse_str(step2["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE outreach_messages SET status = 'sending' WHERE id = $1")
+        .bind(step2_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    due_now().await;
+    outreach::run_company(&state, &ctx, at(13, 11), true).await.unwrap();
+    assert_eq!(to_lagoon(), 1);
+    let convo = ceo.ok("GET", &format!("{out}/targets/{lagoon_target}"), None).await;
+    let m = convo["messages"].as_array().unwrap().iter().find(|m| m["id"] == step2["id"]).unwrap().clone();
+    assert_eq!((m["status"].as_str(), m["error"].as_str()), (Some("sent"), Some("unconfirmed")));
+    assert_eq!((convo["touches"].as_i64(), convo["state"].as_str()), (Some(2), Some("contacted")));
 
     // --- Switching off revokes the grant and rotates the key; the data stays readable -------------------
     let version = async || -> i32 {

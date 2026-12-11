@@ -110,9 +110,9 @@
 
 	async function saveContact(k: keyof Contact, v: boolean) {
 		if (!convo) return;
-		const next = { ...convo.contact, [k]: v };
 		try {
-			convo.contact = await put<Contact>(`${base}/contacts/${convo.customer_id}`, next);
+			// Only the flag that changed: the server keeps the others (an opt-out that arrived meanwhile stays).
+			convo.contact = await put<Contact>(`${base}/contacts/${convo.customer_id}`, { [k]: v });
 			toast(t('out.contact_saved'));
 		} catch (e) {
 			toastError(e);

@@ -18,27 +18,35 @@ the customer, so you can try a goal before anyone's phone rings.
 
 1. A member (owner, admin or accountant) opens a customer → **Calls**, writes the goal and presses
    **Call now**. A deal has a **Call the customer** link that opens the same form with the deal as goal.
-2. The server checks the rules (number in E.164, calling hours, do-not-call list, attempts), creates a
-   **call token** (below) and asks Twilio to dial the number. The TwiML is sent inline with the request:
+2. The server checks the rules (number in E.164, calling hours, the customer's contact restrictions,
+   do-not-call list, attempts), creates a **call token** (below) and asks Twilio to dial the number. The
+   rules are checked and the call recorded under a lock per number, so two requests at once (a campaign
+   call and a manual one, say) cannot both pass the attempt limit. The TwiML is sent inline with the request:
    `<Connect><Stream url="wss://PUBLIC_URL/api/calls/stream/{call}"><Parameter name="t" value="{token}"/>`.
-3. When the person answers, Twilio opens a Media Streams WebSocket to that URL (8 kHz µ-law audio in
+3. When the call is answered, Twilio opens a Media Streams WebSocket to that URL (8 kHz µ-law audio in
    20 ms frames). Whichever server instance receives it opens the company with the token and connects
-   to the realtime model.
+   to the realtime model. Until answering machine detection reports a person (or `unknown`), nothing
+   reaches the model and it does not speak; without any report within 32 seconds the call goes on.
 4. The assistant introduces itself as an AI calling on behalf of the company, says why it calls and that
-   the call is transcribed (and recorded, when chosen), and pursues the goal. If nobody speaks first it
-   greets after 2.5 seconds.
+   the call is transcribed (and recorded, when chosen), and pursues the goal. If nobody has spoken when
+   a person is detected (at least 2.5 seconds into the call), it greets.
 5. The call ends when either side hangs up, after the time limit (`CALL_MAX_MINUTES`, also sent to
    Twilio as `TimeLimit`), or after 40 seconds of silence.
 6. Afterwards: the transcript and an AI summary are sealed with the company key, the outcome is stored,
    a "call" note is added to the CRM timeline, the call token is deleted, the audit log records
-   `call.ended` (no content) and the `call.ended` webhook fires.
+   `call.ended` (no content) and the `call.ended` webhook fires. A call that ends before anyone answers
+   (busy, no answer, failed, cancelled) records `call.ended` and fires the webhook too, once.
 
 **Live status:** ringing, in progress and the end are shown on the customer page; Twilio's status
-callbacks (signed, see below) keep the record up to date. *Hang up* ends a call at any time.
+callbacks (signed, see below) keep the record up to date. *Hang up* ends a call at any time; if
+Twilio refuses or does not answer, the app says so (`502 telephony_failed` / `telephony_unavailable`)
+and the call goes on, so try again.
 
-**Answering machines:** Twilio's asynchronous answering machine detection runs on every call. When a
-machine answers, the call hangs up, or, if you wrote a voicemail message, Twilio waits for the beep and
-reads it (`<Say>`), then hangs up. The outcome is `voicemail`.
+**Answering machines:** Twilio's asynchronous answering machine detection runs on every call, and the
+assistant stays silent until it reports a person. When a machine answers, the call hangs up, or, if you
+wrote a voicemail message, Twilio waits for the beep and reads it (`<Say>`), then hangs up. The outcome
+is `voicemail`. The message is sealed with a key of its own that only the detection callback URL given
+to Twilio carries (the callback arrives with no company key), and it is deleted when the call ends.
 
 **Barge-in:** when the person speaks over the assistant, the queued audio is cleared on the phone line
 (Media Streams `clear`) and the model's response is cancelled (OpenAI `response.cancel`; Gemini Live
@@ -169,7 +177,7 @@ The UAE regulates telemarketing by **Cabinet Resolution No. 56 of 2024 on regula
 | Rule | In Fiscenvo |
 | --- | --- |
 | Marketing calls only between **9:00 and 18:00** | `CALL_HOURS` (default `9-18`, UAE time); calls outside are refused with `409 quiet_hours`. |
-| Do not call numbers on the national **Do Not Call Registry (DNCR)** | Not automated: check the DNCR through your telecom provider. The company's own **do-not-call list** blocks numbers (`409 do_not_call`); people who say no are added by the assistant. |
+| Do not call numbers on the national **Do Not Call Registry (DNCR)** | Not checked against the registry: check the DNCR through your telecom provider and set the customer's **DNCR** flag in the CRM (`409 dncr`). The company's own **do-not-call list** blocks numbers (`409 do_not_call`); people who say no are added by the assistant. The customer's other contact restrictions ([OUTREACH.md](OUTREACH.md#compliance-uae)) stop every call, manual ones included: do not contact (`409 do_not_contact`), declined calls (`409 call_rejected`) and an opt-out (`409 opted_out`). |
 | Stop when the person refuses; no repeated calls | The assistant ends after the first clear "no" and blocks the number. |
 | An unanswered number at most **once a day and twice a week** | One call per number per UAE day and two per 7 days (`409 attempt_limit`). Browser test calls do not count. |
 | Calls from numbers registered locally in the company's name, with prior approval | The operator's Twilio number is the caller ID: use a UAE number licensed for the purpose and obtain the approvals before calling. |
@@ -191,8 +199,9 @@ Sources: TDRA telemarketing guidance (tdra.gov.ae); Cabinet Resolutions No. 56 a
 (8 February 2024).
 
 **What is stored:** the number, goal and context, the transcript and the summary are sealed with the
-company key (`calls`, `do_not_call`, covered by key rotation). Plain columns hold status, times, outcome
-and the provider's call id only. Audio is not stored by Fiscenvo; when recording is chosen, Twilio keeps
+company key (`calls`, `do_not_call`, covered by key rotation). A voicemail message waiting for its call
+is sealed with a per-call key (above). Plain columns hold status, times, outcome, the answering machine
+verdict and the provider's call id only. Audio is not stored by Fiscenvo; when recording is chosen, Twilio keeps
 the recording in the operator's account under Twilio's retention settings.
 
 ## Costs

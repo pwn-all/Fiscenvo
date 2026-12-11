@@ -267,13 +267,17 @@ fn field(form: &Value, key: &str) -> Vec<String> {
     form.as_array().unwrap().iter().filter(|p| p[0] == key).map(|p| p[1].as_str().unwrap().to_string()).collect()
 }
 
+/// Waits for the call's wrap-up to finish: ended, and `call.ended` audited (its last step).
 async fn wait_ended(db: &sqlx::PgPool, id: Uuid) {
     for _ in 0..100 {
-        let ended: Option<bool> = sqlx::query_scalar("SELECT ended_at IS NOT NULL FROM calls WHERE id = $1")
-            .bind(id)
-            .fetch_optional(db)
-            .await
-            .unwrap();
+        let ended: Option<bool> = sqlx::query_scalar(
+            "SELECT ended_at IS NOT NULL AND EXISTS (SELECT 1 FROM audit_log WHERE action = 'call.ended' \
+             AND details->>'call_id' = $1::text) FROM calls WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .unwrap();
         if ended == Some(true) {
             return;
         }
@@ -300,6 +304,13 @@ async fn callback(app: &Router, path: &str, params: &[(&str, &str)], token: Opti
         req = req.header("x-twilio-signature", twilio_signature(t, &format!("https://books.test{path}"), &map));
     }
     app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap().status()
+}
+
+/// Twilio's answering-machine verdict for a placed call (`form`: what was sent to Twilio), signed.
+async fn amd(app: &Router, form: &Value, answered_by: &str) -> StatusCode {
+    let url = &field(form, "AsyncAmdStatusCallback")[0];
+    let path = url.strip_prefix("https://books.test").unwrap();
+    callback(app, path, &[("CallSid", "CA0001"), ("AnsweredBy", answered_by)], Some("twilio-auth-token")).await
 }
 
 async fn member(app: &Router, owner: &mut Browser, base: &str, inbox: &Inbox, role: &str) -> Browser {
@@ -434,7 +445,8 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
     let got = phone_line(s.addr, &path, &format!("{}.AAAA", token.split('.').next().unwrap()), false).await;
     assert!(got.iter().all(|v| v["event"] != "media"), "{got:?}");
 
-    // The conversation: the caller asks, the model reads the account, records a promise, logs the outcome.
+    // The conversation: a person answers, asks, the model reads the account, records a promise, logs the outcome.
+    assert_eq!(amd(&s.app, f, "human").await, StatusCode::NO_CONTENT);
     let got = phone_line(s.addr, &path, &token, false).await;
     assert!(got.iter().any(|v| v["event"] == "media" && v["streamSid"] == "MZ0001" && v["media"]["payload"] != END));
     wait_ended(&s.db, id).await;
@@ -501,8 +513,6 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
             .await
             .unwrap();
     assert!(event.contains("promise_to_pay") && !event.contains("501234567"), "{event}");
-    // Its delivery would outlive this test's fake receiver (other tests deliver everything due).
-    s.ceo.ok("DELETE", &format!("{base}/webhooks/{hook}"), None).await;
     // The stream of an ended call cannot be reopened.
     let got = phone_line(s.addr, &path, &token, false).await;
     assert!(got.is_empty(), "{got:?}");
@@ -566,17 +576,36 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
     let d = s.ceo.ok("GET", &format!("{base}/calls/{second}"), None).await;
     assert_eq!((d["status"].as_str(), d["outcome"].as_str()), (Some("no_answer"), Some("no_answer")));
     assert!(!token_exists(&s.db, &token2).await);
+    // An unanswered call ends once: a repeated callback records nothing more.
+    assert_eq!(callback(&s.app, &status_path, &params, Some("twilio-auth-token")).await, StatusCode::NO_CONTENT);
+    let ended: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE action = 'call.ended' AND details->>'call_id' = $1 \
+         UNION ALL SELECT type FROM webhook_events WHERE type = 'call.ended' AND data->>'id' = $1",
+    )
+    .bind(&second)
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(ended, ["call.ended", "call.ended"], "one audit entry and one webhook event");
+    // Its delivery would outlive this test's fake receiver (other tests deliver everything due).
+    s.ceo.ok("DELETE", &format!("{base}/webhooks/{hook}"), None).await;
 
     // Answering machine: the prepared voicemail is left after the beep.
     let vm = json!({ "customer_id": customer, "goal": goal, "phone": "+971 50 333 4444",
                      "voicemail": "Please call Falcon Trading back about invoice INV-00001." });
     let third = s.ceo.ok("POST", &format!("{base}/calls"), Some(vm)).await["id"].as_str().unwrap().to_string();
-    take(&s.fakes.twilio);
-    let amd = [("CallSid", "CA0001"), ("AnsweredBy", "machine_end_beep")];
-    assert_eq!(callback(&s.app, &format!("/api/calls/amd/{third}"), &amd, None).await, StatusCode::FORBIDDEN);
+    let placed = take(&s.fakes.twilio).pop().unwrap();
+    assert_eq!(field(&placed["form"], "MachineDetection"), vec!["DetectMessageEnd"]);
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT voicemail FROM calls WHERE id = $1::uuid")
+        .bind(&third)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&stored).contains("INV-00001"), "the voicemail is sealed");
+    let machine = [("CallSid", "CA0001"), ("AnsweredBy", "machine_end_beep")];
+    assert_eq!(callback(&s.app, &format!("/api/calls/amd/{third}"), &machine, None).await, StatusCode::FORBIDDEN);
     assert!(take(&s.fakes.twilio).is_empty());
-    let amd_path = format!("/api/calls/amd/{third}");
-    assert_eq!(callback(&s.app, &amd_path, &amd, Some("twilio-auth-token")).await, StatusCode::NO_CONTENT);
+    assert_eq!(amd(&s.app, &placed["form"], "machine_end_beep").await, StatusCode::NO_CONTENT);
     let update = take(&s.fakes.twilio).pop().unwrap();
     assert_eq!(update["update"], "CA0001.json");
     let say = &field(&update["form"], "Twiml")[0];
@@ -611,7 +640,9 @@ async fn barge_in_quiet_hours_and_the_time_limit() {
     let goal = json!({ "customer_id": s.customer, "goal": "[barge-in] Say hello" });
     let id: Uuid =
         s.ceo.ok("POST", &format!("{}/calls", s.base), Some(goal)).await["id"].as_str().unwrap().parse().unwrap();
-    let (path, token) = stream_of(&field(&take(&s.fakes.twilio)[0]["form"], "Twiml")[0]);
+    let placed = take(&s.fakes.twilio).pop().unwrap();
+    assert_eq!(amd(&s.app, &placed["form"], "human").await, StatusCode::NO_CONTENT);
+    let (path, token) = stream_of(&field(&placed["form"], "Twiml")[0]);
     let got = phone_line(s.addr, &path, &token, false).await;
     let first_clear = got.iter().position(|v| v["event"] == "clear").expect("audio cleared");
     assert!(got[..first_clear].iter().any(|v| v["event"] == "media"), "{got:?}");
@@ -636,6 +667,58 @@ async fn barge_in_quiet_hours_and_the_time_limit() {
     assert_eq!((d["status"].as_str(), d["outcome"].as_str()), (Some("completed"), Some("no_conversation")));
     assert!(!token_exists(&s.db, &token).await);
     assert!(take(&s.fakes.twilio).iter().any(|v| field(&v["form"], "Status") == ["completed"]), "hung up");
+    let model = take(&s.fakes.model);
+    assert!(
+        !model.iter().any(|v| v["type"] == "input_audio_buffer.append" || v["type"] == "response.create"),
+        "before answering-machine detection says a person answered, the model hears and says nothing: {model:?}"
+    );
+}
+
+#[tokio::test]
+async fn contact_restrictions_and_one_attempt_at_a_time() {
+    let Some(s) = setup(|_| {}).await else { return };
+    let (base, customer) = (s.base.clone(), s.customer.clone());
+    let company: Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let customer_id: Uuid = customer.parse().unwrap();
+    let call = |phone: &str| json!({ "customer_id": customer, "goal": "Say hello", "phone": phone });
+
+    // The customer's contact restrictions stop every call, a manual one included.
+    let flags = [
+        ("do_not_contact", "do_not_contact"),
+        ("dncr", "dncr"),
+        ("call_rejected", "call_rejected"),
+        ("email_opt_out", "opted_out"),
+    ];
+    for (flag, code) in flags {
+        sqlx::query(
+            "INSERT INTO outreach_contacts (company_id, customer_id, do_not_contact, dncr, call_rejected, email_opt_out) \
+             VALUES ($1, $2, $3 = 'do_not_contact', $3 = 'dncr', $3 = 'call_rejected', $3 = 'email_opt_out') \
+             ON CONFLICT (company_id, customer_id) DO UPDATE SET do_not_contact = EXCLUDED.do_not_contact, \
+             dncr = EXCLUDED.dncr, call_rejected = EXCLUDED.call_rejected, email_opt_out = EXCLUDED.email_opt_out",
+        )
+        .bind(company)
+        .bind(customer_id)
+        .bind(flag)
+        .execute(&s.db)
+        .await
+        .unwrap();
+        let (status, err) = s.ceo.clone().call("POST", &format!("{base}/calls"), Some(call("+971 50 777 0000"))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some(code)), "{flag}");
+    }
+    assert!(take(&s.fakes.twilio).is_empty(), "nothing was dialled");
+    sqlx::query("DELETE FROM outreach_contacts WHERE company_id = $1").bind(company).execute(&s.db).await.unwrap();
+
+    // Two requests for one number at once: the attempt limit (one a day) lets exactly one through.
+    let (mut a, mut b) = (s.ceo.clone(), s.ceo.clone());
+    let path = format!("{base}/calls");
+    let (one, two) = tokio::join!(
+        a.call("POST", &path, Some(call("+971 50 888 0000"))),
+        b.call("POST", &path, Some(call("00971508880000")))
+    );
+    let mut codes = [one.0.as_u16(), two.0.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [201, 409], "{one:?} {two:?}");
+    assert_eq!(take(&s.fakes.twilio).len(), 1, "one call dialled");
 }
 
 #[tokio::test]

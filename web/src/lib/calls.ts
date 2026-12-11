@@ -93,9 +93,13 @@ export class BrowserCall {
 		this.ctx = new AudioContext();
 	}
 
-	async start(stream: string, token: string) {
+	/** The microphone first: a refusal then leaves no call waiting on the server. */
+	async openMic() {
 		this.mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
 		await this.ctx.resume();
+	}
+
+	start(stream: string, token: string) {
 		const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${stream}`;
 		const ws = (this.ws = new WebSocket(url));
 		const send = (v: object) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(v));

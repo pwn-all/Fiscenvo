@@ -859,6 +859,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'aiprov.openai': 'ChatGPT (OpenAI)',
 	'aiprov.xai': 'Grok (xAI)',
 	'aiprov.google': 'Gemini (Google)',
+	'aiprov.qwen': 'Qwen (Alibaba Cloud)',
+	'aiprov.deepseek': 'DeepSeek',
 	'ai.key_hint_google': 'أنشئ مفتاحًا في Google AI Studio: aistudio.google.com/apikey',
 	'ai.model': 'النموذج',
 	'ai.model_hint': "يُنصح بالنموذج الاقتصادي ({model}) لقراءة الإيصالات والمحادثة.",

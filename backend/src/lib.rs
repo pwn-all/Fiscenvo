@@ -199,6 +199,8 @@ async fn health(axum::extract::State(st): axum::extract::State<AppState>) -> Jso
             "anthropic": c.url_allowed(&c.ai_anthropic_url),
             "openai": c.url_allowed(&c.ai_openai_url),
             "xai": c.url_allowed(&c.ai_xai_url),
+            "qwen": c.url_allowed(&c.ai_qwen_url),
+            "deepseek": c.url_allowed(&c.ai_deepseek_url),
             "google": c.url_allowed(&c.ai_google_url),
             "stripe": c.url_allowed(&c.stripe_api_url),
             "gleif": c.url_allowed(config::GLEIF_API),
@@ -273,12 +275,9 @@ async fn housekeeping_round(st: &AppState) {
         sqlx::query("DELETE FROM messenger_updates WHERE seen_at < now() - interval '2 days'").execute(&st.db).await;
     // Call tokens of calls whose stream never arrived (the call ends without them otherwise).
     let _ = sqlx::query("DELETE FROM api_tokens WHERE kind = 'call' AND expires_at < now()").execute(&st.db).await;
-    let _ = sqlx::query(
-        "UPDATE calls SET status = 'failed', outcome = COALESCE(outcome, 'failed'), ended_at = now(), \
-         voicemail = NULL, token_id = NULL WHERE ended_at IS NULL AND created_at < now() - interval '2 hours'",
-    )
-    .execute(&st.db)
-    .await;
+    if let Err(e) = calls::expire_stale(st).await {
+        tracing::warn!("stale call cleanup failed: {e:?}");
+    }
     let _ = sqlx::query("DELETE FROM email_verifications WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM webauthn_challenges WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM oauth_codes WHERE expires_at < now() - interval '1 day'").execute(&st.db).await;

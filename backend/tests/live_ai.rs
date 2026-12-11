@@ -4,7 +4,7 @@
 //! ```sh
 //! LIVE_PROVIDER=anthropic LIVE_KEY=… DATABASE_URL_TEST=… cargo test --test live_ai -- --ignored --nocapture
 //! ```
-//! `LIVE_PROVIDER` is anthropic, openai, google or xai; `LIVE_MODEL` picks another model. The key is
+//! `LIVE_PROVIDER` is anthropic, openai, google, xai, qwen or deepseek; `LIVE_MODEL` picks another model. The key is
 //! read from the environment only.
 mod common;
 
@@ -106,6 +106,9 @@ async fn live_agent() {
     cfg.ai_anthropic_url = "https://api.anthropic.com".into();
     cfg.ai_openai_url = "https://api.openai.com".into();
     cfg.ai_xai_url = "https://api.x.ai".into();
+    cfg.ai_qwen_url =
+        std::env::var("LIVE_QWEN_URL").unwrap_or_else(|_| "https://maas.qwencloudapi.com/compatible-mode".into());
+    cfg.ai_deepseek_url = "https://api.deepseek.com".into();
     cfg.ai_google_url = "https://generativelanguage.googleapis.com".into();
     let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
@@ -291,6 +294,9 @@ async fn live_agent_workflows() {
     cfg.ai_anthropic_url = "https://api.anthropic.com".into();
     cfg.ai_openai_url = "https://api.openai.com".into();
     cfg.ai_xai_url = "https://api.x.ai".into();
+    cfg.ai_qwen_url =
+        std::env::var("LIVE_QWEN_URL").unwrap_or_else(|_| "https://maas.qwencloudapi.com/compatible-mode".into());
+    cfg.ai_deepseek_url = "https://api.deepseek.com".into();
     cfg.ai_google_url = "https://generativelanguage.googleapis.com".into();
     let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
@@ -465,6 +471,9 @@ async fn live_agent_payments() {
     cfg.ai_anthropic_url = "https://api.anthropic.com".into();
     cfg.ai_openai_url = "https://api.openai.com".into();
     cfg.ai_xai_url = "https://api.x.ai".into();
+    cfg.ai_qwen_url =
+        std::env::var("LIVE_QWEN_URL").unwrap_or_else(|_| "https://maas.qwencloudapi.com/compatible-mode".into());
+    cfg.ai_deepseek_url = "https://api.deepseek.com".into();
     cfg.ai_google_url = "https://generativelanguage.googleapis.com".into();
     let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
@@ -658,6 +667,9 @@ async fn live_setup(prefix: &str) -> Option<(axum::Router, sqlx::PgPool, Browser
     cfg.ai_anthropic_url = "https://api.anthropic.com".into();
     cfg.ai_openai_url = "https://api.openai.com".into();
     cfg.ai_xai_url = "https://api.x.ai".into();
+    cfg.ai_qwen_url =
+        std::env::var("LIVE_QWEN_URL").unwrap_or_else(|_| "https://maas.qwencloudapi.com/compatible-mode".into());
+    cfg.ai_deepseek_url = "https://api.deepseek.com".into();
     cfg.ai_google_url = "https://generativelanguage.googleapis.com".into();
     let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());

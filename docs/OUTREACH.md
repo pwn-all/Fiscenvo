@@ -33,6 +33,11 @@ Each customer in a campaign (a _target_) moves through
 
 An automatic reply (out of office) changes nothing. Drafts written before a reply are skipped.
 
+A call's outcome is read the same way: `promise_to_pay` → `promised`, `wrong_person` → `wrong_contact`,
+`dispute` or `callback` → `escalate_to_human`, `paid`, `not_interested` and `opt_out` as they are,
+`reached` without more → `replied` (a task to review the call). When nobody was reached (no answer,
+busy, voicemail, failed) the sequence goes on as scheduled.
+
 **Drafting.** The model gets only facts: the customer's name, their open invoices (number, dates,
 amount due, overdue or not, and an online payment link when Stripe is set up — in a collection
 campaign it is created for the invoice if needed), their last invoice date and today's date. Internal notes never reach it. It must
@@ -57,7 +62,15 @@ company's SMTP settings wins).
 **Scheduler.** A worker wakes every minute and takes one lease per company (`job_leases`, so one
 instance works on a company at a time) and one per customer (an approval in progress goes first). An
 approved message is claimed (`approved → sending`) before it goes out and is never sent twice: a crash
-mid-send marks it sent, unconfirmed. A transient failure puts it back and retries after 15, 30, 45 and
+mid-send marks it sent, unconfirmed; the sent status and the move to the next step are one transaction.
+Right before sending, the campaign must still be active and the assistant and AI on (otherwise the
+message waits), and the draft must still fit: a changed email address or phone number, or a collection
+email whose open invoices changed since drafting, skips the draft and the next round drafts it again
+(`recipient_changed`, `balance_changed`); nothing left to pay ends the customer as `paid`, a deleted
+customer ends it. Sending hours are checked at that moment, not when the round started. A step whose
+draft waits in Approvals is never drafted twice (pausing and resuming included), and a draft of an
+earlier step cannot be approved (`409 draft_outdated`). With the assistant off, **Check replies now**
+still reads the mailbox but drafts and sends nothing, and approvals are refused (`409 agent_disabled`). A transient failure puts it back and retries after 15, 30, 45 and
 60 minutes; after the fifth failure the customer stops and owners and admins get an email
 (`outreach.failed`).
 
@@ -75,9 +88,9 @@ Cabinet Resolution No. 56 of 2024 (penalties: No. 57 of 2024, fines up to AED 15
 | ---- | ----------- |
 | Calls only between 9:00 and 18:00 | Calls wait for the window (UAE time); fixed, not configurable |
 | No calls to numbers on the national Do Not Call Registry (DNCR) | The contact's `dncr` flag stops every call to them |
-| Stop after a refusal | A call with `not_interested` sets `call_rejected`: no more calls |
+| Stop after a refusal | A call with `not_interested` or `opt_out` sets `call_rejected`: no more calls |
 | An unanswered number: at most once a day and twice a week | Counted from the placed calls of the last 7 days |
-| Record the call and say so at the start; say who is calling | Passed to the calls module as the opening the call must use (AI assistant, company name, recording, a good time?) |
+| Record the call and say so at the start; say who is calling | Campaign calls ask the calls module to record (`record`), with the opening the call must use (AI assistant, company name, recording, a good time?); the call goes out with the brief the reviewer approved |
 | Prior approval of the licensing authority; local numbers from licensed operators | The operator's and the company's responsibility when setting up calls |
 
 Also, for every channel:
@@ -90,7 +103,8 @@ Also, for every channel:
   settings changes and escalations.
 
 Contact flags are per customer (`PUT /outreach/contacts/:customer`): `do_not_contact`, `dncr`,
-`call_consent`, `email_opt_out`, `call_rejected`. Checking numbers against the DNCR itself is not
+`call_consent`, `email_opt_out`, `call_rejected`. Only the flags sent change, so an edit cannot undo an
+opt-out that arrived meanwhile. Checking numbers against the DNCR itself is not
 automated: set the flag from the registry.
 
 Sources (secondary summaries of the resolutions; the official texts are published by the UAE Ministry
@@ -139,8 +153,11 @@ Settings → Email server → **Mailbox for replies** (owners and admins, signed
 port, login, password (write-only, kept only for the same host and login), folder. TLS on port 993
 only, with the certificate checked against the host name (Mozilla roots); the host must resolve to a
 public address (`ALLOW_PRIVATE_SMTP` lifts this for development) and is subject to data residency.
-Messages are read with `BODY.PEEK[]`, so they stay unread for people; the last UID per folder is
-remembered (and restarts when the folder's `UIDVALIDITY` changes).
+Messages are read with `BODY.PEEK[]` (the first 2 MiB: headers and text come first, so a large
+attachment cannot hold the reading up), so they stay unread for people; the last UID is remembered
+(and restarts when the folder's `UIDVALIDITY` changes, or the account or folder is changed — replies
+already handled are recognised by their Message-ID and count once). Saving the settings is pinned to
+the current company key (`409 key_rotated` during a rotation).
 
 ## Setup
 

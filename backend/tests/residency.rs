@@ -76,6 +76,8 @@ async fn residency_keeps_company_data_in_country() {
     ae.ai_anthropic_url = local.clone();
     ae.ai_openai_url = abroad.clone();
     ae.ai_xai_url = "https://api.x.ai".into();
+    ae.ai_qwen_url = "https://maas.qwencloudapi.com/compatible-mode".into();
+    ae.ai_deepseek_url = "https://api.deepseek.com".into();
     ae.ai_google_url = "https://generativelanguage.googleapis.com".into();
     ae.stripe_api_url = abroad.clone();
     let ae = app(AppState::new(db.clone(), ae));
@@ -131,7 +133,7 @@ async fn residency_keeps_company_data_in_country() {
     assert_eq!(health["mode"], "ae");
     assert_eq!(
         health["services"],
-        json!({ "anthropic": true, "openai": false, "xai": false, "google": false, "stripe": false, "gleif": false })
+        json!({ "anthropic": true, "openai": false, "xai": false, "google": false, "qwen": false, "deepseek": false, "stripe": false, "gleif": false })
     );
 
     // Calls to hosts abroad are refused before any byte leaves.

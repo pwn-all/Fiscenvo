@@ -86,7 +86,7 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   net amount, VAT, category and VAT treatment, with 5% and net + VAT = total checks.
   - Open-source OCR (Tesseract.js) runs in the browser, plus Chrome's built-in AI when it is available.
   - Nothing is uploaded and no API key is needed; it works offline after the first use.
-  - Cloud AI (Claude, ChatGPT, Grok or Gemini) is optional.
+  - Cloud AI (Claude, ChatGPT, Grok, Gemini, Qwen or DeepSeek) is optional.
 - **Purchase orders** emailed to suppliers, partial receipts into stock, and one-click billing into a
   purchase. Supplier e-invoices are matched to open orders ([details](docs/PURCHASING.md)).
 - **Expense approvals** (optional): accountants' expenses, and admins' above a threshold, wait for an admin
@@ -110,13 +110,13 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   deadlines.
 - An **automatic EmaraTax submission bridge** for FTA-approved integrators. There is no public FTA API, so the
   default is a guided manual filing ([why](docs/TAX-FILING.md)).
-- An optional **AI assistant (Claude, ChatGPT, Grok or Gemini)** with your own API key and explicit consent: it reads
+- An optional **AI assistant (Claude, ChatGPT, Grok, Gemini, Qwen or DeepSeek)** with your own API key and explicit consent: it reads
   receipts and reviews returns before approval.
 - A **chat agent** (the button at the bottom of every page) that answers questions about your data and does
   routine work: drafts invoices, adds customers and expenses, records payments and creates payment links.
   It never issues, deletes or files anything; that stays a human click. Chats are private to each user,
   encrypted, and deleted 90 days after the last message.
-- **Economy models by default** (Claude Haiku, GPT Luna, Grok 4.3, Gemini Flash-Lite) so the AI bill stays small; stronger models
+- **Economy models by default** (Claude Haiku, GPT Luna, Grok 4.3, Gemini Flash-Lite, Qwen Flash, DeepSeek Flash) so the AI bill stays small; stronger models
   are one click away in Settings, with their price per million tokens and a cost warning.
 
 **Sales**
@@ -313,7 +313,7 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 | `ALLOW_PRIVATE_SMTP` | `false` | Allow company SMTP servers on private networks (on-premises mail servers). |
 | `ALLOW_INSECURE_SMTP` | `false` | Allow plaintext company SMTP to loopback addresses (development and tests only). |
 | `MAIL_FROM` | `Fiscenvo <no-reply@localhost>` | Sender address. |
-| `AI_ANTHROPIC_URL` / `AI_OPENAI_URL` / `AI_XAI_URL` / `AI_GOOGLE_URL` | official APIs | Override only for an API gateway; API keys are configured per company in the app. |
+| `AI_ANTHROPIC_URL` / `AI_OPENAI_URL` / `AI_XAI_URL` / `AI_GOOGLE_URL` / `AI_QWEN_URL` / `AI_DEEPSEEK_URL` | official APIs | Override only for an API gateway, or for Qwen set the region where the key was created (`https://<region>.maas.qwencloudapi.com/compatible-mode`); API keys are configured per company in the app. |
 | `STRIPE_API_URL` | `https://api.stripe.com` | Override only for testing; the Stripe key is configured per company in the app. |
 | `DATA_RESIDENCY` | `off` | `ae`: company data is only sent to the hosts in `RESIDENCY_ALLOWED_HOSTS`; other providers are blocked and switched off in the app. |
 | `RESIDENCY_ALLOWED_HOSTS` | – | Comma-separated in-country host names, e.g. an AI gateway, your ASP and your SMTP server. |
@@ -460,7 +460,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 
 - [x] Expenses and input VAT → complete VAT 201 prefill with review workflow; Corporate Tax pack
 - [x] SMTP email: invitations, password reset, deadline reminders, review requests
-- [x] AI assistant (Claude / ChatGPT / Grok / Gemini): receipt reading and pre-filing review
+- [x] AI assistant (Claude / ChatGPT / Grok / Gemini / Qwen / DeepSeek): receipt reading and pre-filing review
 - [x] Document inbox, 30-day trash, import from Zoho Books / QuickBooks / Xero CSV, backups
 - [x] Online payments (Stripe payment links), chat agent with 90-day history, economy AI models by default
 - [x] Inbound e-invoices (accounts payable) with a sealed provider inbox

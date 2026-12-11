@@ -1,4 +1,4 @@
-//! Optional AI assistant: Claude (Anthropic Messages API), ChatGPT (OpenAI), Grok (xAI) or Gemini
+//! Optional AI assistant: Claude (Anthropic Messages API), ChatGPT (OpenAI), Grok (xAI), Qwen, DeepSeek or Gemini
 //! (Google `generateContent`, which keeps nothing server-side, unlike the stored-by-default Interactions API).
 //!
 //! Used for two narrow tasks with JSON-schema-constrained output:
@@ -24,7 +24,7 @@ use crate::error::{AppError, AppResult};
 use crate::validate::{Errors, Input};
 use crate::{AppState, rfc3339};
 
-pub const PROVIDERS: [&str; 5] = ["none", "anthropic", "openai", "xai", "google"];
+pub const PROVIDERS: [&str; 7] = ["none", "anthropic", "openai", "xai", "google", "qwen", "deepseek"];
 
 /// A selectable model with its price tier. Defaults are the cheapest tier so a company does not burn
 /// its balance by accident; stronger models are an explicit choice in Settings → AI assistant.
@@ -36,7 +36,7 @@ pub struct ModelInfo {
 }
 
 // shortcut: model ids and prices change often; any other id can still be typed in settings.
-pub const CATALOG: [(&str, &[ModelInfo]); 4] = [
+pub const CATALOG: [(&str, &[ModelInfo]); 6] = [
     (
         "anthropic",
         &[
@@ -67,6 +67,23 @@ pub const CATALOG: [(&str, &[ModelInfo]); 4] = [
             ModelInfo { id: "gemini-3.5-flash-lite", tier: "economy", price: Some((0.30, 2.50)) },
             ModelInfo { id: "gemini-4-hydrogen", tier: "balanced", price: Some((1.50, 7.50)) },
             ModelInfo { id: "gemini-4-carbon", tier: "best", price: Some((4.0, 20.0)) },
+        ],
+    ),
+    (
+        // Qwen Cloud (Alibaba Cloud Model Studio), OpenAI-compatible mode; verified 11 Dec 2026.
+        "qwen",
+        &[
+            ModelInfo { id: "qwen3.8-flash", tier: "economy", price: None },
+            ModelInfo { id: "qwen3.8-max", tier: "balanced", price: None },
+            ModelInfo { id: "qwen4-max", tier: "best", price: None },
+        ],
+    ),
+    (
+        // DeepSeek API, OpenAI-compatible; verified 11 Dec 2026. Only deepseek-flash reads images.
+        "deepseek",
+        &[
+            ModelInfo { id: "deepseek-flash", tier: "economy", price: None },
+            ModelInfo { id: "deepseek-v4-pro", tier: "best", price: None },
         ],
     ),
 ];
@@ -140,6 +157,8 @@ fn provider_url<'a>(cfg: &'a crate::config::Config, provider: &str) -> &'a str {
         "anthropic" => &cfg.ai_anthropic_url,
         "openai" => &cfg.ai_openai_url,
         "xai" => &cfg.ai_xai_url,
+        "qwen" => &cfg.ai_qwen_url,
+        "deepseek" => &cfg.ai_deepseek_url,
         _ => &cfg.ai_google_url,
     }
 }
@@ -516,9 +535,9 @@ pub async fn anthropic_post(st: &AppState, s: &AiSettings, mut body: Value, effo
     Ok(v)
 }
 
-/// `POST /v1/chat/completions` (OpenAI or xAI).
+/// `POST /v1/chat/completions` (OpenAI, xAI, Qwen or DeepSeek).
 pub async fn openai_post(st: &AppState, s: &AiSettings, mut body: Value) -> AppResult<Value> {
-    let base = if s.provider == "openai" { &st.cfg.ai_openai_url } else { &st.cfg.ai_xai_url };
+    let base = provider_url(&st.cfg, &s.provider);
     body["model"] = json!(s.model());
     let res = st
         .outbound(Method::POST, &format!("{base}/v1/chat/completions"))?
@@ -663,6 +682,14 @@ pub async fn json_call(
         return Err(AppError::conflict("ai_not_configured", "Enable an AI provider in Settings → AI assistant"));
     }
     st.guard.hit(&format!("ai:{}", ctx.id), 60, 3600).await?;
+    // shortcut: DeepSeek's other models ignore images without an error; revisit when they read them.
+    let vision;
+    let s = if s.provider == "deepseek" && parts.iter().any(|p| matches!(p, Part::Image { .. })) {
+        vision = AiSettings { model: Some("deepseek-flash".into()), ..s.clone() };
+        &vision
+    } else {
+        s
+    };
     let model = s.model();
     let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
 
@@ -746,7 +773,7 @@ pub async fn json_call(
             .map(str::to_string)
             .ok_or_else(|| ai_error("The model returned no content"))?
     } else {
-        // xAI: the Chat Completions shape.
+        // xAI, Qwen and DeepSeek: the Chat Completions shape.
         let mut content: Vec<Value> = Vec::new();
         for p in &parts {
             match p {

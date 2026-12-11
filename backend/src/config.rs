@@ -44,6 +44,9 @@ pub struct Config {
     pub ai_anthropic_url: String,
     pub ai_openai_url: String,
     pub ai_xai_url: String,
+    /// Qwen Cloud OpenAI-compatible base (the region of the key, e.g. `https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode`).
+    pub ai_qwen_url: String,
+    pub ai_deepseek_url: String,
     pub ai_google_url: String,
     /// Stripe API base URL (override for tests).
     pub stripe_api_url: String,
@@ -119,6 +122,8 @@ impl Config {
             ai_anthropic_url: var("AI_ANTHROPIC_URL", "https://api.anthropic.com"),
             ai_openai_url: var("AI_OPENAI_URL", "https://api.openai.com"),
             ai_xai_url: var("AI_XAI_URL", "https://api.x.ai"),
+            ai_qwen_url: var("AI_QWEN_URL", "https://maas.qwencloudapi.com/compatible-mode"),
+            ai_deepseek_url: var("AI_DEEPSEEK_URL", "https://api.deepseek.com"),
             ai_google_url: var("AI_GOOGLE_URL", "https://generativelanguage.googleapis.com"),
             stripe_api_url: var("STRIPE_API_URL", "https://api.stripe.com"),
             residency_ae,
@@ -181,6 +186,8 @@ impl Config {
             ("AI_ANTHROPIC_URL", &self.ai_anthropic_url),
             ("AI_OPENAI_URL", &self.ai_openai_url),
             ("AI_XAI_URL", &self.ai_xai_url),
+            ("AI_QWEN_URL", &self.ai_qwen_url),
+            ("AI_DEEPSEEK_URL", &self.ai_deepseek_url),
             ("AI_GOOGLE_URL", &self.ai_google_url),
             ("STRIPE_API_URL", &self.stripe_api_url),
         ] {
@@ -263,6 +270,8 @@ mod tests {
             ai_anthropic_url: "https://api.anthropic.com".into(),
             ai_openai_url: "https://api.openai.com".into(),
             ai_xai_url: "https://api.x.ai".into(),
+            ai_qwen_url: "https://maas.qwencloudapi.com/compatible-mode".into(),
+            ai_deepseek_url: "https://api.deepseek.com".into(),
             ai_google_url: "https://generativelanguage.googleapis.com".into(),
             stripe_api_url: "https://api.stripe.com".into(),
             residency_ae: false,
