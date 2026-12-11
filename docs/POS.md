@@ -120,7 +120,8 @@ The limit applies to the **combined discount of each line**. Line and order disc
   net that is left, and with it the VAT that is left; a partial refund moves its net by a few fils at most,
   toward less, so that what is left still carries the VAT that is left (here 0.09, then 0.12). The fils go on
   the category's line with the largest net, stated as its net unit price. The till asks for the amount first
-  (`preview: true` in `RefundIn`, nothing is kept) and pays back exactly that, by hand or on a terminal.
+  (`preview: true` in `RefundIn`) and pays back exactly that, by hand or on a terminal. A preview has no side
+  effects: it ignores `client_id`, never replays or issues an interrupted refund, and keeps nothing.
 
 ## Register sessions
 
@@ -221,12 +222,17 @@ recorded manually. A card terminal, a business buyer, refunds and closing need t
   server (`POST /pos/sessions/:id/void`, the register's next number only, listed in the Z report), so the
   sales numbered after it still go through. The register cannot close while sales wait in any tab: closing
   checks the device's queue and marks the register closing in the same transaction, and no tab queues a
-  sale while that mark stands (it lapses after two minutes, for a tab that closed mid-way).
+  sale while that mark stands (it lapses after two minutes, for a tab that closed mid-way). Once the server
+  has closed the register the mark becomes permanent (it survives the shredding of the session's records), so
+  a tab still open on it, or opened later, queues and prints nothing more for it.
 - **A sale interrupted after it took its number** (the server restarted, the connection broke) keeps its
   number, its card approvals and its draft together; sent again under its `client_id` it is issued under that
   number. A refund carries a `client_id` the same way. The till keeps these ids (and a terminal operation's)
   after any answer that does not say the request was refused (a network error, a 5xx, a gateway's error), so
-  its retry replays the same sale or refund; only a 4xx with the server's error code starts a new one. One never sent again is dropped at closing and its number is reused (the last one) or listed as
+  its retry replays the same sale or refund; only a 4xx with the server's error code starts a new one. A
+  refund whose recording got no sure answer is sent again exactly as it was (same `client_id`, same terminal
+  approval) before anything else, also after the refund window is reopened: a new preview would count
+  against the quantities the first one may already have taken. One never sent again is dropped at closing and its number is reused (the last one) or listed as
   void. A sale that fails to issue gives its number and approvals back at once.
 - **Encryption at rest and the threat model.** Everything the till keeps for offline work is AES-256-GCM
   ciphertext, each record bound to its name, under a key made for the register session in WebCrypto as

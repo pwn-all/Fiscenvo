@@ -2066,10 +2066,13 @@ async fn refund(
         return Err(AppError::forbidden());
     }
     let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
-    // The same refund sent again (an answer lost, a restart before it was issued) finds its credit note.
-    let cn = req.client_id.map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
-    if let Some(done) = replay(&st, &ctx, &session, cn, None).await?.filter(|_| !req.preview) {
-        return Ok(Json(done).into_response());
+    // The same refund sent again (an answer lost, a restart before it was issued) finds its credit note. A
+    // preview has no side effects: it never replays (which may issue an interrupted refund) and keeps nothing.
+    let cn = req.client_id.filter(|_| !req.preview).map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
+    if !req.preview {
+        if let Some(done) = replay(&st, &ctx, &session, cn, None).await? {
+            return Ok(Json(done).into_response());
+        }
     }
     let orig = invoices::load(&st, &ctx, id).await?;
     if !orig.issued() || orig.kind != "invoice" {

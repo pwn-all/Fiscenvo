@@ -495,6 +495,8 @@
 	let refundReason = $state('');
 	let refundError = $state('');
 	let refundId = $state<string | null>(null); // the till's id for this refund, the same on every retry
+	// The last refund recording sent and not answered for sure: sent again as it was (kept across the dialog).
+	let sent = $state<{ sale: string; body: Record<string, unknown> } | null>(null);
 	const recent = $derived((session?.documents ?? []).filter((d) => d.kind === 'invoice').slice(0, 8));
 	const refundLines = $derived(
 		sale ? back.map((qty, i) => ({ line: i, quantity: qty.trim() })).filter((l) => Number(l.quantity) > 0) : []
@@ -540,26 +542,29 @@
 		busy = true;
 		refundError = '';
 		try {
-			// Back to the card on the terminal that took it, when its plugin refunds; otherwise by hand.
-			const paid = sale!.tenders.find((x) => x.terminal)?.terminal;
-			const term = paid && terminals.find((x) => x.install === paid.install && x.id === paid.terminal && x.refunds);
-			let back: { operation: string } | undefined;
-			if (refundMethod === 'card' && term) {
-				// Sent again after a failed recording, the same refund answers as approved: it is paid back once.
-				const { total } = await askTotal(refundKey); // the server's amount, never the estimate
-				const op = operation(total, sale!.document.id);
-				const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, amount: total }));
-				if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
-				attempt = { id: tx.operation, amount: total, about: sale!.document.id }; // until it is recorded
-				back = { operation: tx.operation };
+			const saleId = sale!.document.id;
+			// A recording whose answer was lost is sent again exactly as it was (its id, its terminal approval): the
+			// server replays it. A new preview would count against the quantities it may already have taken.
+			let body = sent?.sale === saleId ? sent.body : null;
+			if (!body) {
+				// Back to the card on the terminal that took it, when its plugin refunds; otherwise by hand.
+				const paid = sale!.tenders.find((x) => x.terminal)?.terminal;
+				const term = paid && terminals.find((x) => x.install === paid.install && x.id === paid.terminal && x.refunds);
+				let back: { operation: string } | undefined;
+				if (refundMethod === 'card' && term) {
+					// Sent again after a failed recording, the same refund answers as approved: it is paid back once.
+					const { total } = await askTotal(refundKey); // the server's amount, never the estimate
+					const op = operation(total, sale!.document.id);
+					const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, amount: total }));
+					if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
+					attempt = { id: tx.operation, amount: total, about: sale!.document.id }; // until it is recorded
+					back = { operation: tx.operation };
+				}
+				body = { lines: refundLines, method: refundMethod, terminal: back, reason: refundReason.trim() || undefined, client_id: (refundId ??= crypto.randomUUID()) };
+				sent = { sale: saleId, body };
 			}
-			const r = await post<Receipt>(`${base}/sales/${sale!.document.id}/refund`, {
-				lines: refundLines,
-				method: refundMethod,
-				terminal: back,
-				reason: refundReason.trim() || undefined,
-				client_id: (refundId ??= crypto.randomUUID())
-			});
+			const r = await post<Receipt>(`${base}/sales/${saleId}/refund`, body);
+			sent = null;
 			attempt = null;
 			refundId = null;
 			refundOpen = false;
@@ -569,7 +574,7 @@
 			refresh();
 		} catch (e) {
 			refundError = describe(e);
-			if (refused(e)) refundId = null; // nothing was recorded under it
+			if (refused(e)) [refundId, sent] = [null, null]; // nothing was recorded under it
 		} finally {
 			busy = false;
 		}
@@ -629,6 +634,7 @@
 			overrideReason = '';
 			pos = { ...pos!, session: null };
 			countedForeign = {};
+			await till?.markClosed(); // a tab still open on this session queues nothing more
 			await till?.shred(); // nothing waits any more: the session's records and key go
 			till = null;
 			localStorage.removeItem(lastSession(cid));

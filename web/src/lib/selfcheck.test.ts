@@ -746,6 +746,19 @@ test('offline numbers: taken with their sale in one write, by one tab, never rep
 	assert.equal((await tabA.enqueue(1, sale('a'))).seq, 1, 'a new session counts from the server again');
 });
 
+test('offline: a register closed in one tab takes no sale from a stale tab, then or later', async () => {
+	const store = memoryStore();
+	const [tabA, tabB] = [await Till.open(store, 's4'), await Till.open(store, 's4')];
+	const sale = (seq: number) => Promise.resolve({ entry: { seq, body: {}, receipt: {} }, number: `N${seq}` });
+	assert.equal(await tabA.beginClose(), true);
+	await tabA.markClosed();
+	await tabA.shred();
+	await assert.rejects(tabB.enqueue(1, sale), /closing/, 'the stale tab still holds its key');
+	await assert.rejects((await Till.open(store, 's4')).enqueue(1, sale), /closing/, 'nor a tab opened afterwards');
+	assert.equal(await store.get('meta', 'closing:s4'), 'closed', 'kept for good, not a lapsing time');
+	assert.deepEqual(await tabB.pending(), []);
+});
+
 test('offline keys: two tabs opening a session at once share one key and one device id', async () => {
 	const store = memoryStore();
 	const keys = await Promise.all([sessionKey(store, 's3'), sessionKey(store, 's3')]);

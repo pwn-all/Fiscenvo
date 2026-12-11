@@ -29,7 +29,8 @@ export type Store = {
 const STORES = ['meta', 'cache', 'queue', 'log'];
 /** A register closing in another tab blocks new offline sales; a mark older than this was left by a closed tab. */
 const CLOSING_MS = 120_000;
-const closingNow = (mark: unknown) => typeof mark === 'number' && Date.now() - mark < CLOSING_MS;
+/** The mark of a register closing (a time) or closed (`'closed'`, kept for good: a stale tab queues nothing). */
+const closingNow = (mark: unknown) => mark === 'closed' || (typeof mark === 'number' && Date.now() - mark < CLOSING_MS);
 
 /**
  * The browser's IndexedDB (database `fiscenvo-pos`). Every call is one transaction and settles only when the
@@ -245,6 +246,11 @@ export class Till {
 		return this.store.closing(`closing:${this.session}`, this.label('queue', ''));
 	}
 
+	/** The register is closed on the server: no tab, however stale, queues a sale for it again. */
+	async markClosed() {
+		await this.store.put('meta', `closing:${this.session}`, 'closed');
+	}
+
 	/** The close did not happen: offline sales may be queued again. */
 	async endClose() {
 		await this.store.del('meta', `closing:${this.session}`);
@@ -318,6 +324,7 @@ export class Till {
 		for (const s of ['cache', 'queue', 'log']) {
 			for (const k of await this.store.keys(s)) if (k.includes(`:${this.session}:`)) await this.store.del(s, k);
 		}
-		for (const k of ['key', 'seq', 'closing']) await this.store.del('meta', `${k}:${this.session}`);
+		// The closed mark stays (a few bytes per session): a tab opened before the close must still be refused.
+		for (const k of ['key', 'seq']) await this.store.del('meta', `${k}:${this.session}`);
 	}
 }

@@ -859,7 +859,29 @@ async fn refunds_add_up_to_the_sale_they_return() {
         ceo.ok("GET", &format!("{pos}/sales/{sid}"), None).await["refunds"].as_array().unwrap().is_empty(),
         "nothing kept"
     );
-    let first = ceo.ok("POST", &format!("{pos}/sales/{sid}/refund"), Some(one(false))).await;
+    let mut first = one(false);
+    first["client_id"] = json!("00000000-0000-4000-8000-0000000000b1");
+    let recorded = ceo.ok("POST", &format!("{pos}/sales/{sid}/refund"), Some(first.clone())).await;
+    // A restart left that refund's credit note before it was issued: a preview naming it changes nothing.
+    let cn = recorded["document"]["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE invoices SET status = 'draft', number = NULL WHERE id = $1::uuid")
+        .bind(&cn)
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut peek = first.clone();
+    peek["preview"] = json!(true);
+    let (status, _) = ceo.call("POST", &format!("{pos}/sales/{sid}/refund"), Some(peek)).await;
+    assert!(status.is_success() || status == StatusCode::UNPROCESSABLE_ENTITY, "{status}");
+    let state: String =
+        sqlx::query_scalar("SELECT status FROM invoices WHERE id = $1::uuid").bind(&cn).fetch_one(&db).await.unwrap();
+    assert_eq!(state, "draft", "a preview never issues a refund");
+    // The recording sent again (its answer lost) replays it.
+    let first = ceo.ok("POST", &format!("{pos}/sales/{sid}/refund"), Some(first)).await;
+    assert_eq!(
+        (first["document"]["id"].as_str(), first["document"]["status"].as_str()),
+        (Some(cn.as_str()), Some("issued"))
+    );
     let second = ceo.ok("POST", &format!("{pos}/sales/{sid}/refund"), Some(one(false))).await;
     let t = |r: &Value, k: &str| r["document"]["totals"][k].as_str().unwrap().to_string();
     assert_eq!((t(&first, "tax_inclusive"), t(&second, "tax_inclusive")), ("0.09".into(), "0.12".into()));
