@@ -545,7 +545,8 @@ async fn faf_matches_the_fta_test_cases() {
     let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();
     let expected = include_str!("fixtures/fta/faf-expected.csv")
         .replace("{FAFCreationDate}", &format!("{:02}-{:02}-{}", today.day(), u8::from(today.month()), today.year()))
-        .replace("{ProductVersion}", concat!("Fiscenvo ", env!("CARGO_PKG_VERSION")));
+        // The build identity (feat/fta3): "Fiscenvo <version> (community build)" unless an official release.
+        .replace("{ProductVersion}", &fiscenvo::version::product());
     let content = faf["content"].as_str().unwrap();
     let diff = differences(&expected, content);
     assert!(diff.is_empty(), "the FAF differs from the expected file:\n{}\n\n{content}", diff.join("\n"));
