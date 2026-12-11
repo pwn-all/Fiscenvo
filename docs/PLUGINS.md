@@ -19,8 +19,8 @@ admin ticks when installing it.
 - [Telr payments](plugins/telr.md) (`ae.fiscenvo.telr`): card payments through a Telr payment link that
   stays valid until it is paid.
 
-Tabby and Tamara (buy now, pay later) are not offered: a Tabby session expires after 20 minutes and a Tamara
-checkout after 30 (at most a day, if Tamara enables it), too short for the link printed on an invoice.
+Providers whose checkout sessions last only minutes cannot back the link printed on an invoice; they are not
+built as published plugins.
 
 Sales channels:
 
