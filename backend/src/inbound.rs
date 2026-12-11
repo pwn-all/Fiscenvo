@@ -76,6 +76,8 @@ pub struct Parsed {
     pub kind: String,
     pub type_code: Option<String>,
     pub number: String,
+    /// The earlier invoice it refers to (IBG-03): what a credit note corrects or a debit note adds to.
+    pub preceding: Option<String>,
     pub issue_date: String,
     pub due_date: Option<String>,
     pub currency: String,
@@ -237,6 +239,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
         kind: kind.into(),
         type_code: text(el(root, CBC, type_tag)),
         number,
+        preceding: text(at(root, "cac:BillingReference/cac:InvoiceDocumentReference/cbc:ID")),
         issue_date,
         due_date: text(at(root, "cbc:DueDate")).or_else(|| text(at(root, "cac:PaymentMeans/cbc:PaymentDueDate"))),
         currency,
@@ -545,6 +548,9 @@ async fn convert(
             p.number
         )),
         credit_note: p.kind == "credit_note",
+        // PINT AE has no debit-note type: an invoice that refers to an earlier one is the supplier's debit note.
+        debit_note: p.kind == "invoice" && p.preceding.is_some(),
+        original_document: p.preceding.clone().map(|n| n.chars().take(100).collect()),
         ..Default::default()
     };
     if !data.claims_vat() {
@@ -933,6 +939,14 @@ mod tests {
         );
         assert!(p.checks.is_empty(), "{:?}", p.checks);
         assert_eq!((suggest_treatment(&p), suggest_category(&p)), ("standard", "software"));
+        assert_eq!(p.preceding, None);
+        // An invoice that names an earlier one (IBG-03) is the supplier's debit note.
+        let debit = SAMPLE.replacen(
+            "<cbc:DocumentCurrencyCode>",
+            "<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>SUP-000</cbc:ID></cac:InvoiceDocumentReference></cac:BillingReference><cbc:DocumentCurrencyCode>",
+            1,
+        );
+        assert_eq!(parse_ubl(&debit).unwrap().preceding.as_deref(), Some("SUP-000"));
     }
 
     #[test]

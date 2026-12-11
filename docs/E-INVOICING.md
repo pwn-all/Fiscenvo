@@ -51,8 +51,9 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Standard tax invoice | `kind=invoice`, lines in `S` | `InvoiceTypeCode 380`, 5% only (ibr-190-ae) |
 | Zero-rated, exempt, out-of-scope lines | `Z`, `E` (+ exemption code `DL8.46.1`–`.4`), `O` | VAT breakdown per category |
 | Invoice that is entirely exempt or out of scope | automatic, printed as *Invoice* / *Credit Note* (no VAT, so not a tax invoice or tax credit note) | `480` (or `81` for credit notes) |
-| Domestic reverse charge | `AE` + goods type (`DL8.48.x`, BTAE-09) + GTIN | buyer TRN required, line VAT 0 |
+| Domestic reverse charge | `AE` + goods type (`DL8.48.x`, BTAE-09) + GTIN; the document states that the recipient accounts for the VAT (see below) | buyer TRN required, line VAT 0, the statement as IBT-185 |
 | Tax credit note | from an issued invoice, with reason `DL8.61.1.A`–`E` or `VD` | `CreditNote` document, `381`/`81`, `BillingReference` |
+| Debit note | from an issued invoice, with reason `DL8.61.1.B`, `C` or `E` (see below) | `Invoice` document, `380`/`480`, `BillingReference` |
 | Foreign currency | currency + exchange rate (≤ 6 decimals) | `TaxCurrencyCode AED`, `TaxExchangeRate`, VAT total in AED, BTAE-20 total in AED |
 | Exports to buyers not on Peppol | transaction flag 8 | predefined endpoint `9900000099`, delivery address |
 | Deemed supply | transaction flag 2 | predefined endpoint `9900000097` |
@@ -99,6 +100,53 @@ invoice must be an issued invoice of the same customer (`422 credit_note.origina
 otherwise); a credit-note reference on an ordinary invoice is ignored. A simplified tax invoice is due on the date of supply (Art. 59(13)(a)),
 not within the 14 days of a full one.
 
+## Reverse charge statement
+
+A tax invoice for a supply on which the recipient accounts for the tax must carry "a statement that
+the Recipient is required to account for Tax, and a reference to the relevant provision of the
+Decree-Law" (Executive Regulation, Cabinet Decision 52/2017 as amended, Art. 59(1)(l); checked against
+the Ministry of Finance's consolidated text of October 2026 on 11 December 2026). Every invoice and
+credit note with reverse-charge (`AE`) lines prints, in English and Arabic, on the PDF and on screen:
+
+> Reverse charge: the recipient is required to account for the VAT on this supply (Article 48(8) of
+> Federal Decree-Law No. 8 of 2017).
+
+The clause comes from the line's goods type (BTAE-09): `DL8.48.3.x` (oil, gas and hydrocarbons) is
+Art. 48(3), `DL8.48.8.x` (gold and diamonds, electronic devices, metal scrap, named by Cabinet decision
+under Art. 48(8)) is Art. 48(8); a document with both prints both. PINT AE has no document-level note
+for it, but each line has IBT-185, "a textual statement of the reason ... why no VAT is being charged"
+(`Item/ClassifiedTaxCategory/TaxExemptionReason`): the XML puts the English statement there on every
+reverse-charge line, which the official Schematron accepts.
+
+## Debit notes
+
+When the tax on an issued invoice goes up (the price rises, the tax treatment changes, or too little tax
+was charged: Art. 61(1)(b), (c) and (e) of Federal Decree-Law 8/2017), the supplier issues **a new tax
+invoice for the additional amount** and pays the extra tax in the period in which the increase was
+identified (Art. 62(1)). The law has no "tax debit note" (only the tax credit note of Art. 62(2) and
+Executive Regulation Art. 60), and PINT AE 1.0.5 has none either: its code lists allow `380`/`480` for
+invoices and `381`/`81` for credit notes only (Schematron rule `ibr-cl-01`; UN/CEFACT `383` is
+rejected). The FTA's Requirements Document for Tax Accounting Software still asks for "credit/debit
+notes", so Fiscenvo's debit note is exactly that additional tax invoice:
+
+- **Invoice → Debit note** starts a draft from an issued invoice with its customer, currency, rate and
+  lines; the user keeps only the increase and gives the reason (and an explanation);
+- it is an invoice (`kind: "invoice"`, the invoice number series, `380`, or `480` when nothing is
+  taxed) that references the original in `BillingReference` (IBG-03, allowed on invoices), and an
+  e-invoice exactly when the original was;
+- it prints as **Tax Invoice · Debit Note** / فاتورة ضريبية · إشعار مدين (the words "Tax Invoice" stay,
+  Executive Regulation Art. 59(1)(a)), with the original invoice and the reason, *Simplified Tax
+  Invoice · Debit Note* for a consumer and *Debit Note* / إشعار مدين when it carries no VAT;
+- its tax date is its own issue date (`supply_date` is dropped), so it lands in the return of the
+  period it is issued in, in the same boxes as any sale; it is a receivable of its own in the ledger
+  (`AR`) and a positive line in the FAF supply listing;
+- it can only reference an issued invoice of the same customer (`422
+  debit_note.original_invoice_id: invalid`).
+
+A **supplier debit note** is recorded as a purchase marked *Debit note* (the document picker of the
+purchase form), with the supplier invoice it raises; it counts like any purchase. A received PINT AE
+invoice that references an earlier invoice is recognised as one when it is converted.
+
 ## Validation
 
 Every draft is validated on save. Before a number is assigned, `pint_ae::check` re-validates the
@@ -111,6 +159,7 @@ Run the official artefacts against generated samples of every scenario:
 ```bash
 ./scripts/validate-pint-ae.sh
 # ok    credit-note.xml
+# ok    debit-note.xml
 # ok    export-invoice.xml
 # ok    foreign-currency-invoice.xml
 # ok    out-of-scope-invoice.xml
@@ -183,6 +232,10 @@ Native adapters for specific ASPs are welcome as contributions: implement them i
 
 ## Records
 
-Issued documents are never edited or deleted. Corrections are made by credit note, as Article 6 of
-MD 243/2025 requires. Retention is at least 5 years after the tax period (7 years for real estate).
+Issued documents are never edited or deleted. Corrections are made by credit note (or, for an
+increase, by debit note), as Article 6 of
+MD 243/2025 requires. Retention follows the Tax Procedures Law (Executive Regulation Art. 71(1); at
+least 5 years after the tax period), and records related to real estate are kept 15 years after the end
+of the tax period they relate to (Art. 71(2), checked against the Ministry of Finance's consolidated
+text of October 2026).
 Plan your backups accordingly.

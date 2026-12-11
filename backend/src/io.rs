@@ -780,7 +780,7 @@ async fn import_backup(
             }
         }
     }
-    // Applied credit and the invoice a credit note corrects point at the backup's ids. A credit applied with
+    // Applied credit and the invoice a credit or debit note refers to point at the backup's ids. A credit applied with
     // a document that is not restored now (a duplicate kept as it was, or a row that failed) is dropped: the
     // other half of the pair would be missing, so the credit stays open to apply again.
     let remap = |id: Uuid| doc_ids.get(&id).copied().unwrap_or(id);
@@ -790,7 +790,7 @@ async fn import_backup(
         for p in &mut doc.payments {
             p.applied_with = p.applied_with.map(remap);
         }
-        if let Some(c) = doc.input.credit_note.as_mut() {
+        for c in [doc.input.credit_note.as_mut(), doc.input.debit_note.as_mut()].into_iter().flatten() {
             c.original_invoice_id = c.original_invoice_id.map(remap);
         }
     }

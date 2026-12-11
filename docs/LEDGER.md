@@ -76,6 +76,9 @@ the disposal date are not depreciated) and books the gain (4100) or loss (7900).
 - A **supplier credit note** expense posts the entries of the same purchase with debits and credits
   swapped; its totals are negative, so it lowers costs, input VAT (VAT 201 box 9) and Corporate Tax
   figures. It cannot be a capital purchase.
+- **Debit notes** are additional invoices (VAT Decree-Law Art. 62(1)): a sales debit note posts like
+  any invoice on its own date (receivables, sales, output VAT) and a **supplier debit note** like any
+  purchase. Both keep a reference to the invoice they raise ([E-INVOICING.md](E-INVOICING.md#debit-notes)).
 
 ## Journals
 

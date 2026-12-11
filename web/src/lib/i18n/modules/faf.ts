@@ -23,7 +23,23 @@ export const en = {
 	'faf.warn.payroll_not_included': 'Payroll entries are left out because only admins can see payroll.',
 	'faf.warn.drafts_in_period': 'There are draft invoices in this period. They are not in the file.',
 	'faf.warn.expenses_pending_approval': 'Some expenses in this period are awaiting approval. They are not in the file.',
-	'faf.warn.company_trn_missing': 'The company has no TRN yet.'
+	'faf.warn.company_trn_missing': 'The company has no TRN yet.',
+	'faf.file': 'File format',
+	'faf.file_hint': 'Every row read back against the FTA layout',
+	'faf.invalid': 'The file does not follow the FTA format. Do not send it before the values below are fixed.',
+	'faf.line': 'Line {n}',
+	'faf.more_problems': '{n} more',
+	'faf.err.too_long': 'too long for the FTA format',
+	'faf.err.invalid': 'not in the FTA format',
+	'faf.err.missing': 'missing',
+	'faf.err.field_count': 'wrong number of fields',
+	'faf.err.total_mismatch': 'does not match the rows',
+	'faf.agent_section': 'Tax agency and tax agent',
+	'faf.agent_hint': 'Only if an FTA-registered tax agency or agent files for the company. They are printed at the head of the FTA Audit File.',
+	'faf.tax_agency_name': 'Tax agency name',
+	'faf.tan': 'Tax agency number (TAN)',
+	'faf.tax_agent_name': 'Tax agent name',
+	'faf.taan': 'Tax agent approval number (TAAN)'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -50,5 +66,21 @@ export const ar: Record<keyof typeof en, string> = {
 	'faf.warn.payroll_not_included': 'قيود الرواتب غير مضمنة لأن الرواتب متاحة للمسؤولين فقط.',
 	'faf.warn.drafts_in_period': 'توجد فواتير مسودة في هذه الفترة، وهي غير مضمنة في الملف.',
 	'faf.warn.expenses_pending_approval': 'بعض المصروفات في هذه الفترة بانتظار الاعتماد، وهي غير مضمنة في الملف.',
-	'faf.warn.company_trn_missing': 'لا يوجد رقم تسجيل ضريبي للشركة بعد.'
+	'faf.warn.company_trn_missing': 'لا يوجد رقم تسجيل ضريبي للشركة بعد.',
+	'faf.file': 'صيغة الملف',
+	'faf.file_hint': 'تمت مطابقة كل سطر مع تنسيق الهيئة',
+	'faf.invalid': 'الملف لا يتبع صيغة الهيئة. لا ترسله قبل تصحيح القيم أدناه.',
+	'faf.line': 'السطر {n}',
+	'faf.more_problems': '{n} أخرى',
+	'faf.err.too_long': 'أطول مما تسمح به صيغة الهيئة',
+	'faf.err.invalid': 'ليس بصيغة الهيئة',
+	'faf.err.missing': 'مفقود',
+	'faf.err.field_count': 'عدد الحقول غير صحيح',
+	'faf.err.total_mismatch': 'لا يطابق مجموع الأسطر',
+	'faf.agent_section': 'الوكالة الضريبية والوكيل الضريبي',
+	'faf.agent_hint': 'فقط إذا كانت وكالة ضريبية أو وكيل ضريبي مسجل لدى الهيئة يتولى الإقرارات عن الشركة. تظهر بياناتهما في رأس ملف التدقيق.',
+	'faf.tax_agency_name': 'اسم الوكالة الضريبية',
+	'faf.tan': 'رقم الوكالة الضريبية (TAN)',
+	'faf.tax_agent_name': 'اسم الوكيل الضريبي',
+	'faf.taan': 'رقم اعتماد الوكيل الضريبي (TAAN)'
 };

@@ -365,7 +365,8 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     if let Some(po) = i.purchase_order.as_deref() {
         facts.push((bi("PO", "أمر الشراء"), po.to_string()));
     }
-    if let Some(cn) = &i.credit_note {
+    let reference = if d.kind == "credit_note" { &i.credit_note } else { &i.debit_note };
+    if let Some(cn) = reference {
         if let Some(n) = cn.original_number.as_deref() {
             let date = cn.original_issue_date.as_deref().map(day).unwrap_or_default();
             facts.push((bi("Original invoice", "الفاتورة الأصلية"), format!("{n} {date}").trim().to_string()));
@@ -514,6 +515,12 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     let nw = sx - M - 24.0;
     let mut notes: Vec<(String, f32, bool, Rgb)> = Vec::new();
     let mut add = |text: String, size: f32, bold: bool, color: Rgb| notes.push((text, size, bold, color));
+    // Executive Regulation Art. 59(1)(l): the recipient accounts for the tax on reverse-charge lines.
+    let tax_document = d.kind == "invoice" || d.kind == "credit_note";
+    for (en, ar) in crate::pint_ae::reverse_charge_statements(&i.lines).into_iter().filter(|_| tax_document) {
+        add(en.to_string(), 8.5, true, INK);
+        add(ar.to_string(), 8.5, true, INK);
+    }
     // An order is paid by us: our bank details would only confuse the supplier.
     if let Some(bank) = s.bank.as_ref().filter(|b| b.iban.is_some() && !po) {
         add(bi("Bank details", "البيانات البنكية"), 7.5, true, MUTED);
@@ -543,7 +550,12 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
                 l.pages.push(Vec::new());
                 ny = M + 10.0;
             }
-            l.text(M, ny, *size, *bold, *color, &line);
+            // Arabic lines (the first letter decides) sit on the right of the column.
+            if line.chars().find(|c| c.is_alphabetic()).is_some_and(|c| ('\u{0600}'..='\u{06FF}').contains(&c)) {
+                l.right(M + nw, ny, *size, *bold, *color, &line);
+            } else {
+                l.text(M, ny, *size, *bold, *color, &line);
+            }
             ny += size * 1.4;
         }
     }
@@ -589,6 +601,12 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
         // Only a VAT document is a tax credit note (Executive Regulation Art. 60): 81, like 480, has no VAT.
         ("credit_note", Some("81")) => ("Credit Note", "إشعار دائن"),
         ("credit_note", _) => ("Tax Credit Note", "إشعار دائن ضريبي"),
+        // A debit note is an additional tax invoice (Decree-Law Art. 62(1)), so it keeps the invoice's words.
+        ("invoice", Some("480")) if d.input.debit_note.is_some() => ("Debit Note", "إشعار مدين"),
+        ("invoice", _) if d.input.debit_note.is_some() && d.simplified => {
+            ("Simplified Tax Invoice · Debit Note", "فاتورة ضريبية مبسطة · إشعار مدين")
+        }
+        ("invoice", _) if d.input.debit_note.is_some() => ("Tax Invoice · Debit Note", "فاتورة ضريبية · إشعار مدين"),
         (_, Some("480")) => ("Invoice", "فاتورة"),
         // Executive Regulation Art. 59(2)(a) wants the words "Tax Invoice" on it, which this title keeps;
         // allowed for a recipient who is not a Registrant (Art. 59(5)(a)) and never for an e-invoice (59(16)).
@@ -989,10 +1007,18 @@ mod tests {
             (credit("381"), credit("81")),
             (("Tax Credit Note", "إشعار دائن ضريبي"), ("Credit Note", "إشعار دائن"))
         );
+        let mut debit = doc.clone();
+        debit.input.debit_note = Some(crate::invoices::CreditNoteRef::default());
+        assert_eq!(title(&debit).0, "Tax Invoice · Debit Note");
+        assert_eq!(title(&Doc { simplified: true, ..debit.clone() }).0, "Simplified Tax Invoice · Debit Note");
+        assert_eq!(title(&Doc { type_code: Some("480".into()), ..debit.clone() }).0, "Debit Note");
         // The seller column never runs under the title.
         let sh = Shaper::new();
-        for t in [("Simplified Tax Invoice", "فاتورة ضريبية مبسطة"), ("Tax Credit Note", "إشعار دائن ضريبي")]
-        {
+        for t in [
+            ("Simplified Tax Invoice", "فاتورة ضريبية مبسطة"),
+            ("Tax Credit Note", "إشعار دائن ضريبي"),
+            ("Simplified Tax Invoice · Debit Note", "فاتورة ضريبية مبسطة · إشعار مدين"),
+        ] {
             assert!(M + seller_width(&sh, t) < W - M - sh.width(t.0, 20.0, true), "{t:?}");
         }
         let pdf = render(&doc).unwrap();

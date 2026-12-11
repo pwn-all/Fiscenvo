@@ -67,6 +67,8 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 - Partial payments, receivables, overdue tracking, a 12-month revenue chart.
 - Credit notes applied to an open invoice or refunded to the customer; supplier credit notes reverse
   the purchase.
+- Debit notes on sales and purchases: the additional tax invoice the VAT law asks for when the tax on
+  an invoice goes up, referencing the original ([details](docs/E-INVOICING.md#debit-notes)).
 - A VAT 201 helper for output-tax boxes for any period.
 - A print-ready **bilingual A4 tax invoice** ("Tax Invoice / فاتورة ضريبية") with your logo.
 
@@ -222,7 +224,8 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   filing status, receivables, approvals and drafts on one page.
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS
   file and the books ([details](docs/PAYROLL.md)).
-- **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance
+- **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance, read
+  back against the FTA format with every problem shown, with the tax agent and customs permit numbers
   ([details](docs/FAF.md)).
 
 **Payments**

@@ -200,7 +200,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "create_expense",
-        description: "Record a purchase/expense. treatment: standard (UAE supplier charged 5%), zero, exempt, out_of_scope, reverse_charge (imported services), import_goods. Set paid_at/payment_method when the user says how and when it was paid; service_start/service_end for a cost covering a period (rent, subscriptions); deductibility for Corporate Tax (client entertainment, fines, donations…); project_id (from list_projects) to charge it to a project; credit_note for a supplier credit note.",
+        description: "Record a purchase/expense. treatment: standard (UAE supplier charged 5%), zero, exempt, out_of_scope, reverse_charge (imported services), import_goods. Set paid_at/payment_method when the user says how and when it was paid; service_start/service_end for a cost covering a period (rent, subscriptions); deductibility for Corporate Tax (client entertainment, fines, donations…); project_id (from list_projects) to charge it to a project; credit_note for a supplier credit note, debit_note for a supplier debit note.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -223,6 +223,9 @@ pub const TOOLS: &[Tool] = &[
                     "connected_person": { "type": "boolean", "description": "paid to the owner, a director or their relatives" },
                     "project_id": { "type": "string", "description": "id from list_projects" },
                     "credit_note": { "type": "boolean", "description": "a supplier credit note: enter amounts as printed" },
+                    "debit_note": { "type": "boolean", "description": "a supplier debit note (an extra invoice raising an earlier one)" },
+                    "original_document": { "type": "string", "description": "the supplier invoice a credit or debit note adjusts" },
+                    "permit_no": { "type": "string", "description": "customs declaration number, for import_goods" },
                     "notes": { "type": "string" }
                 }),
                 &["date", "supplier_name", "description", "net_amount"],

@@ -87,7 +87,8 @@ archive_timeout = 60
   replacement for database backups. It leaves out live connector secrets (bank feed connections and
   migration source credentials): after a restore, connect those again.
 - The audit log is never purged by the application. Keep it in backups for at least as long as tax
-  records (5 years for VAT, 7 years for Corporate Tax).
+  records (5 years for VAT, 15 years for VAT records related to real estate, Executive Regulation
+  Art. 71(2); 7 years for Corporate Tax).
 
 ## Recovery objectives
 

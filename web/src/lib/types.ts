@@ -36,6 +36,8 @@ export const RC_GOODS_TYPES = [
 ] as const;
 export const CREDIT_REASONS = ['DL8.61.1.A', 'DL8.61.1.B', 'DL8.61.1.C', 'DL8.61.1.D', 'DL8.61.1.E', 'VD'] as const;
 export type CreditReason = (typeof CREDIT_REASONS)[number];
+/** Art. 61(1) cases that raise the tax on a supply: a debit note (an additional tax invoice, Art. 62(1)). */
+export const DEBIT_REASONS = ['DL8.61.1.B', 'DL8.61.1.C', 'DL8.61.1.E'] as const;
 export const PAYMENT_MEANS = ['30', '42', '10', '48', '54', '55', '49'] as const;
 export type PaymentMeans = (typeof PAYMENT_MEANS)[number];
 export const CURRENCIES = ['AED', 'USD', 'EUR', 'GBP', 'SAR', 'INR', 'CNY', 'OMR', 'QAR', 'KWD', 'BHD'];
@@ -110,6 +112,11 @@ export type CompanyProfile = {
 	bank?: { bank_name?: string; account_name?: string; iban?: string; swift?: string };
 	invoice_footer?: string;
 	brand_color?: string;
+	/** Tax agency (TAN) and tax agent (TAAN) filing for the company: the head of the FTA Audit File. */
+	tax_agency_name?: string;
+	tan?: string;
+	tax_agent_name?: string;
+	taan?: string;
 };
 
 export type Company = {
@@ -202,6 +209,8 @@ export type InvoiceInput = {
 	period_end?: string;
 	payment_means: PaymentMeans;
 	credit_note?: CreditNoteInfo;
+	/** Makes an invoice a debit note: an additional tax invoice for the invoice it references. */
+	debit_note?: CreditNoteInfo;
 	lines: Line[];
 	notes?: string;
 	terms?: string;
@@ -244,6 +253,7 @@ export type InvoiceSummary = {
 	total_aed: string;
 	einvoice_status: EinvoiceStatus;
 	overdue: boolean;
+	debit_note?: boolean;
 };
 
 export type Member = {
@@ -340,6 +350,12 @@ export type ExpenseInput = {
 	connected_person?: boolean;
 	/** A supplier credit note: amounts as printed, counted negative. */
 	credit_note?: boolean;
+	/** A supplier debit note: an extra invoice raising an earlier one. */
+	debit_note?: boolean;
+	/** The supplier invoice a credit or debit note adjusts. */
+	original_document?: string;
+	/** Customs declaration number of imported goods (FAF PermitNo). */
+	permit_no?: string;
 	/** Project the cost belongs to (profitability, re-billing). */
 	project_id?: string | null;
 };

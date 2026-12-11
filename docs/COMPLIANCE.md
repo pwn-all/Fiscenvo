@@ -157,6 +157,32 @@ Details: [OPERATIONS.md](OPERATIONS.md).
 - **Evidence:** `backend/tests/shared_state.rs` (two instances on one database), restore drill records
   kept by the operator.
 
+## FTA Tax Accounting Software checklist
+
+How Fiscenvo answers the self-review checklist of the FTA's Certification Guidelines for Tax Accounting
+Software Providers (Appendix 2), with the section of the Requirements Document for Tax Accounting
+Software (2017) each item comes from.
+
+- **FAF identical to the FTA's desired output (Appendix 2 "Test Data", Appendix 6 cases 6, 8, 9).** The
+  FTA's test data and sample FAF are not public; `backend/tests/fta_faf.rs` books the closest
+  equivalent (every UAE data element of test case 1) through the API and compares the generated file
+  with `backend/tests/fixtures/fta/faf-expected.csv` field by field. **Evidence:** [FAF.md](FAF.md)
+  "FTA test data".
+- **Notify users when the FAF is not generated correctly (3.2.2, "Output Controls").** Every FAF is read
+  back against Appendix 5 (markers, field counts, data types, footer totals) and reconciled with the
+  VAT return and the trial balance; problems are listed by line and field in red, and the export's
+  audit entry records `ok: false`. **Evidence:** `backend/src/faf.rs` (`verify`, unit test),
+  `backend/tests/fta_faf.rs`.
+- **Tax invoices and credit/debit notes (3.1, Appendix 6 cases 12, 13).** Tax credit notes, and debit
+  notes as the additional tax invoice of VAT Decree-Law Art. 62(1) (PINT AE has no debit-note type),
+  on sales and purchases; reverse-charge documents state that the recipient accounts for the VAT
+  (Executive Regulation Art. 59(1)(l)). **Evidence:** [E-INVOICING.md](E-INVOICING.md#debit-notes),
+  `backend/tests/fta_faf.rs`, `scripts/validate-pint-ae.sh` (`debit-note.xml`,
+  `reverse-charge-invoice.xml`).
+- **FAF key data elements (Appendix 1; Appendix 6 case 6).** Tax agency and agent (TAN, TAAN) in the
+  company profile and the customs permit number on imported goods are recorded and printed in the
+  FAF. **Evidence:** [FAF.md](FAF.md), `backend/tests/fta_faf.rs`.
+
 ## Production configuration checklist
 
 | Setting | Value |

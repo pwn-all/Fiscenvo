@@ -73,7 +73,8 @@ recipients, subject, origin (`manual`, `recurring`, `reminder`), result and atta
 `GET /api/companies/:cid/{invoices|quotes}/:id/pdf` returns `application/pdf` (`Content-Disposition:
 attachment; filename="INV-00004.pdf"`), any member. Draft invoices render with a DRAFT label. The PDF
 is rendered on the server from the decrypted document while serving the request (`backend/src/pdf.rs`,
-A4, English and Arabic labels like the printed view) and is never stored. The font is IBM Plex Sans
+A4, English and Arabic labels like the printed view) and is never stored. A debit note prints as
+*Tax Invoice · Debit Note* with the invoice it raises ([E-INVOICING.md](E-INVOICING.md#debit-notes)). The font is IBM Plex Sans
 Arabic (Latin and Arabic glyphs, SIL OFL 1.1), embedded in the binary from `backend/assets/fonts/`.
 
 ## Recurring invoices

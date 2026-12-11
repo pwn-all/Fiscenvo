@@ -50,6 +50,9 @@ into an expense with the original XML attached.
 - **Credit notes.** A supplier credit note converts into an expense marked `credit_note`: the
   amounts stay as printed and every total counts negative, so costs, input VAT and Corporate Tax
   figures fall (see docs/LEDGER.md).
+- **Debit notes.** PINT AE has no debit-note type: a supplier invoice that references an earlier
+  invoice (`BillingReference`) converts into an expense marked `debit_note`, with that invoice in
+  `original_document`; a credit note's reference is kept there too.
 
 ## The sealed company inbox
 

@@ -91,9 +91,26 @@
 			</div>
 		</div>
 	</div>
+	<details class="agent" open={!!(profile.tax_agency_name || profile.tax_agent_name)}>
+		<summary>{t('faf.agent_section')}</summary>
+		<div class="stack tight">
+			<p class="small muted">{t('faf.agent_hint')}</p>
+			<div class="grid c2">
+				<Field id="co-tax_agency_name" label={t('faf.tax_agency_name')} bind:value={profile.tax_agency_name} optional error={errors.tax_agency_name} />
+				<Field id="co-tan" label={t('faf.tan')} bind:value={profile.tan} optional maxlength={20} dir="ltr" error={errors.tan} />
+				<Field id="co-tax_agent_name" label={t('faf.tax_agent_name')} bind:value={profile.tax_agent_name} optional error={errors.tax_agent_name} />
+				<Field id="co-taan" label={t('faf.taan')} bind:value={profile.taan} optional maxlength={20} dir="ltr" error={errors.taan} />
+			</div>
+		</div>
+	</details>
 </div>
 
 <style>
+	.agent summary {
+		cursor: pointer;
+		font-weight: 600;
+		padding-block: var(--s1);
+	}
 	.lei {
 		display: flex;
 		gap: var(--s1);

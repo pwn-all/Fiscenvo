@@ -297,6 +297,10 @@ type CompanyProfile = {
   bank?: { bank_name?: string; account_name?: string; iban?: string; swift?: string }; // iban: ISO 13616 mod-97
   invoice_footer?: string;
   brand_color?: string;            // #rrggbb
+  tax_agency_name?: string;        // the tax agency filing for the company, with its TAN (letters/digits, ≤ 20)
+  tan?: string;                    // each name requires its number and the other way round (422 …: required)
+  tax_agent_name?: string;         // the tax agent, with the TAAN; both pairs head the FAF (FAF.md)
+  taan?: string;
 };
 
 type Company = { id: string; role: Role; key_version: number; created_at: string; profile: CompanyProfile };
@@ -385,6 +389,9 @@ type Invoice = {
   credit_note?: { original_invoice_id?: string; original_number?: string; original_issue_date?: string;
                   reason_code: "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E" | "VD";
                   reason?: string };
+  debit_note?: { original_invoice_id?: string; original_number: string; original_issue_date: string;
+                 reason_code: "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.E"; reason?: string };
+                                  // only on kind "invoice": a debit note (see below); supply_date is dropped
   lines: Line[];
   notes?: string; terms?: string;
   payments: Payment[];
@@ -400,12 +407,19 @@ type Invoice = {
 
 type InvoiceSummary = Pick<Invoice, "id" | "kind" | "status" | "payment_status" | "number" |
   "issue_date" | "due_date" | "currency" | "customer_id"> & { customer_name: string; total: string; due: string;
-  total_aed: string; einvoice_status: string; overdue: boolean };
+  total_aed: string; einvoice_status: string; overdue: boolean; debit_note: boolean };
 ```
 
 Credit-note reasons (Art. 61(1) of the VAT Decree-Law): `A` supply cancelled, `B` tax treatment
 changed, `C` consideration altered, `D` goods or services returned, `E` tax charged in error,
 `VD` volume discount (no original invoice needed).
+
+A **debit note** raises an issued invoice. PINT AE has no debit-note document (its code list allows
+only 380 and 480 for invoices), and the VAT Decree-Law asks for an additional tax invoice when the tax
+goes up (Art. 62(1)), so a debit note is an invoice (`kind: "invoice"`, invoice numbering, 380/480)
+with `debit_note` naming the original (`BillingReference`). Its reasons are the Art. 61(1) cases that
+raise the tax: `B`, `C` or `E`. Its VAT falls in the period of its own date, so `supply_date` is ignored.
+See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
@@ -414,8 +428,9 @@ changed, `C` consideration altered, `D` goods or services returned, `E` tax char
 | GET | `/api/companies/:cid/invoices/:id` | – | `Invoice` |
 | PUT | `/api/companies/:cid/invoices/:id` | `InvoiceInput` | `Invoice` (drafts only) |
 | DELETE | `/api/companies/:cid/invoices/:id` | – | `204` (drafts only) |
-| POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice, which must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`; ignored on an invoice) |
+| POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice, which must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`; ignored on an invoice). A debit note's `original_invoice_id` must be an issued invoice of the same customer too (`422 debit_note.original_invoice_id: invalid`); nothing is applied |
 | POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice; the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason) |
+| POST | `/api/companies/:cid/invoices/:id/debit-note` | – | `201 Invoice` (draft debit note from an issued invoice: its customer, currency, rate and lines, reason `DL8.61.1.C`; cut the lines down to the increase, then issue it). `409 conflict` unless the source is an issued invoice |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
 | POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today |
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents) |
@@ -426,7 +441,7 @@ changed, `C` consideration altered, `D` goods or services returned, `E` tax char
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
 currency, exchange_rate?, transaction_flags, purchase_order?, buyer_reference?, period_start?,
-period_end?, payment_means, credit_note?, lines, notes?, terms?`.
+period_end?, payment_means, credit_note?, debit_note?, lines, notes?, terms?`.
 
 ### Totals algorithm (the client mirrors it for live previews; the server is authoritative)
 
@@ -645,6 +660,9 @@ type ExpenseInput = {
   recoverable_percent: string;  // 0..100, default 100. Suggest 0 for entertainment and vehicles (blocked input tax)
   notes?: string;
   credit_note?: boolean;        // a supplier credit note: amounts as printed, every total counts negative
+  debit_note?: boolean;         // a supplier debit note (an extra invoice raising an earlier one); not with credit_note
+  original_document?: string;   // the supplier invoice a credit or debit note adjusts (≤ 100); dropped otherwise
+  permit_no?: string;           // customs declaration (import permit) number, ≤ 20, import_goods only: FAF PermitNo
 };
 type Expense = ExpenseInput & {
   id: string; created_at: string; updated_at: string; has_attachment: boolean; attachment_type?: string;

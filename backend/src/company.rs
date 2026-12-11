@@ -266,6 +266,12 @@ pub struct CompanyProfile {
     pub bank: Option<Bank>,
     pub invoice_footer: Option<String>,
     pub brand_color: Option<String>,
+    /// The tax agency (TAN) and tax agent (TAAN) that file for the company, when one does; they head the
+    /// FTA Audit File (Requirements Document for Tax Accounting Software, Appendix 5, table 1).
+    pub tax_agency_name: Option<String>,
+    pub tan: Option<String>,
+    pub tax_agent_name: Option<String>,
+    pub taan: Option<String>,
 }
 
 impl Default for CompanyProfile {
@@ -296,6 +302,10 @@ impl Default for CompanyProfile {
             bank: None,
             invoice_footer: None,
             brand_color: None,
+            tax_agency_name: None,
+            tan: None,
+            tax_agent_name: None,
+            taan: None,
         }
     }
 }
@@ -344,11 +354,22 @@ impl CompanyProfile {
     }
 
     pub fn normalize(&mut self) {
-        for id in [&mut self.trn, &mut self.tin, &mut self.ct_trn, &mut self.lei, &mut self.duns] {
+        for id in [
+            &mut self.trn,
+            &mut self.tin,
+            &mut self.ct_trn,
+            &mut self.lei,
+            &mut self.duns,
+            &mut self.tan,
+            &mut self.taan,
+        ] {
             compact(id);
         }
         if self.tin.is_none() {
             self.tin = self.trn.as_ref().filter(|t| t.len() >= 10).map(|t| t[..10].to_string());
+        }
+        for name in [&mut self.tax_agency_name, &mut self.tax_agent_name] {
+            *name = name.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         }
         self.legal_id_type = self.legal_id_type.to_ascii_uppercase();
         self.passport_country = self.passport_country.take().map(|c| c.to_ascii_uppercase());
@@ -411,6 +432,19 @@ impl CompanyProfile {
         }
         e.opt_text(&format!("{p}invoice_footer"), &self.invoice_footer, 1000);
         e.opt(&format!("{p}brand_color"), &self.brand_color, v::is_hex_color, "invalid");
+        e.opt_text(&format!("{p}tax_agency_name"), &self.tax_agency_name, 100);
+        e.opt_text(&format!("{p}tax_agent_name"), &self.tax_agent_name, 100);
+        // FTA approval numbers, String[20] in the FAF.
+        let number = |s: &str| s.len() <= 20 && s.bytes().all(|b| b.is_ascii_alphanumeric());
+        e.opt(&format!("{p}tan"), &self.tan, number, "invalid");
+        e.opt(&format!("{p}taan"), &self.taan, number, "invalid");
+        // A name goes with its approval number.
+        if self.tax_agent_name.is_some() != self.taan.is_some() {
+            e.add(format!("{p}{}", if self.taan.is_none() { "taan" } else { "tax_agent_name" }), "required");
+        }
+        if self.tax_agency_name.is_some() != self.tan.is_some() {
+            e.add(format!("{p}{}", if self.tan.is_none() { "tan" } else { "tax_agency_name" }), "required");
+        }
     }
 }
 

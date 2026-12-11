@@ -33,7 +33,7 @@
 					<td>{date(i.due_date)}</td>
 					<td class="num">{money(i.total, i.currency)}</td>
 					<td class="num">{money(i.due, i.currency)}</td>
-					<td><StatusBadges status={i.status} payment={i.payment_status} overdue={i.overdue} einvoice={i.einvoice_status} kind={i.kind} /></td>
+					<td><StatusBadges status={i.status} payment={i.payment_status} overdue={i.overdue} einvoice={i.einvoice_status} kind={i.kind} debitNote={i.debit_note} /></td>
 				</tr>
 			{/each}
 		</tbody>
@@ -51,7 +51,7 @@
 					</div>
 					<div class="row between small muted">
 						<span class="mono">{i.number ?? t('inv.draft_number')} · {date(i.issue_date)}</span>
-						<StatusBadges status={i.status} payment={i.payment_status} overdue={i.overdue} einvoice={i.einvoice_status} kind={i.kind} />
+						<StatusBadges status={i.status} payment={i.payment_status} overdue={i.overdue} einvoice={i.einvoice_status} kind={i.kind} debitNote={i.debit_note} />
 					</div>
 				</div>
 				<Icon name="chevron" size={18} />

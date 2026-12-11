@@ -41,6 +41,37 @@ pub fn type_code(kind: &str, lines: &[Line]) -> &'static str {
     }
 }
 
+/// The statement a tax invoice must carry when the recipient accounts for the tax (Executive Regulation,
+/// Cabinet Decision 52/2017, Art. 59(1)(l)): "a statement that the Recipient is required to account for Tax,
+/// and a reference to the relevant provision of the Decree-Law". The provision is the clause of Decree-Law
+/// Art. 48 the goods type (BTAE-09) comes from: `DL8.48.3.x` oil, gas and hydrocarbons (Art. 48(3)),
+/// `DL8.48.8.x` goods a Cabinet decision names under Art. 48(8). English and Arabic.
+pub fn reverse_charge_statement(rc_goods_type: Option<&str>) -> (&'static str, &'static str) {
+    if rc_goods_type.is_some_and(|c| c.starts_with("DL8.48.3.")) {
+        (
+            "Reverse charge: the recipient is required to account for the VAT on this supply (Article 48(3) of Federal Decree-Law No. 8 of 2017).",
+            "احتساب عكسي: يلتزم المستلم باحتساب الضريبة على هذا التوريد (البند 3 من المادة 48 من المرسوم بقانون اتحادي رقم 8 لسنة 2017).",
+        )
+    } else {
+        (
+            "Reverse charge: the recipient is required to account for the VAT on this supply (Article 48(8) of Federal Decree-Law No. 8 of 2017).",
+            "احتساب عكسي: يلتزم المستلم باحتساب الضريبة على هذا التوريد (البند 8 من المادة 48 من المرسوم بقانون اتحادي رقم 8 لسنة 2017).",
+        )
+    }
+}
+
+/// The statements a document needs: one per clause among its reverse-charge (`AE`) lines.
+pub fn reverse_charge_statements(lines: &[Line]) -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<_> = lines
+        .iter()
+        .filter(|l| l.tax_category == "AE")
+        .map(|l| reverse_charge_statement(l.rc_goods_type.as_deref()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// A sale to a consumer (B2C): an individual buyer without a TRN, TIN or Peppol endpoint, and not a
 /// deemed supply. E-invoicing covers B2B and B2G only (MD 243/2025, docs/E-INVOICING.md), so the
 /// document skips the PINT AE buyer rules and is never sent to the ASP. It is still a numbered tax
@@ -292,7 +323,7 @@ fn buyer_party(x: &mut Xml, doc: &InvoiceDoc, b: &CustomerData) {
     x.close("cac:AccountingCustomerParty");
 }
 
-fn tax_category(x: &mut Xml, tag: &str, category: &str, exemption: Option<&str>) {
+fn tax_category(x: &mut Xml, tag: &str, category: &str, exemption: Option<&str>, reason: Option<&str>) {
     x.open(tag);
     x.leaf("cbc:ID", category);
     if let Some(rate) = calc::display_rate(category) {
@@ -301,6 +332,7 @@ fn tax_category(x: &mut Xml, tag: &str, category: &str, exemption: Option<&str>)
     if let Some(code) = exemption {
         x.leaf("cbc:TaxExemptionReasonCode", code);
     }
+    x.leaf_opt("cbc:TaxExemptionReason", reason);
     x.open("cac:TaxScheme");
     x.leaf("cbc:ID", "VAT");
     x.close("cac:TaxScheme");
@@ -343,7 +375,9 @@ fn line(x: &mut Xml, credit: bool, i: usize, l: &Line, t: &calc::LineTotals, cur
         x.leaf_attr("cbc:ItemClassificationCode", &[("listID", "HS")], hs);
     }
     x.close("cac:CommodityClassification");
-    tax_category(x, "cac:ClassifiedTaxCategory", &l.tax_category, l.exemption_code.as_deref());
+    // IBT-185, "why no VAT is being charged": on a reverse-charge line, the Art. 59(1)(l) statement.
+    let reason = (l.tax_category == "AE").then(|| reverse_charge_statement(l.rc_goods_type.as_deref()).0);
+    tax_category(x, "cac:ClassifiedTaxCategory", &l.tax_category, l.exemption_code.as_deref(), reason);
     x.close("cac:Item");
     x.open("cac:Price");
     x.amount("cbc:PriceAmount", cur, l.unit_price.normalize());
@@ -373,7 +407,7 @@ fn tax_totals(x: &mut Xml, totals: &Totals, cur: &str) {
         x.open("cac:TaxSubtotal");
         x.amount("cbc:TaxableAmount", cur, b.taxable);
         x.amount("cbc:TaxAmount", cur, b.tax);
-        tax_category(x, "cac:TaxCategory", &b.category, None);
+        tax_category(x, "cac:TaxCategory", &b.category, None, None);
         x.close("cac:TaxSubtotal");
     }
     x.close("cac:TaxTotal");
@@ -456,7 +490,9 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
         x.leaf("cbc:ID", po);
         x.close("cac:OrderReference");
     }
-    if let Some(cn) = input.credit_note.as_ref().filter(|_| credit) {
+    // Preceding invoice reference (IBG-03): the invoice a credit note corrects or a debit note adds to.
+    let preceding = if credit { input.credit_note.as_ref() } else { input.debit_note.as_ref() };
+    if let Some(cn) = preceding {
         if let Some(n) = &cn.original_number {
             x.open("cac:BillingReference");
             x.open("cac:InvoiceDocumentReference");
@@ -667,6 +703,16 @@ pub mod tests {
         });
         credit.type_code = Some("381".into());
 
+        let mut debit =
+            base("invoice", "AED", vec![l("Installation service (extra hours)", "S", None, "2", "250", None, "S")]);
+        debit.input.debit_note = Some(CreditNoteRef {
+            original_number: Some("INV-00001".into()),
+            original_issue_date: Some("2027-01-15".into()),
+            reason_code: "DL8.61.1.C".into(),
+            ..Default::default()
+        });
+        debit.type_code = Some(type_code("invoice", &debit.input.lines).into());
+
         let mut reverse = base(
             "invoice",
             "AED",
@@ -703,6 +749,7 @@ pub mod tests {
             ("standard-invoice", standard),
             ("foreign-currency-invoice", usd),
             ("credit-note", credit),
+            ("debit-note", debit),
             ("reverse-charge-invoice", reverse),
             ("out-of-scope-invoice", exempt_only),
             ("export-invoice", export),
@@ -729,6 +776,14 @@ pub mod tests {
         let cn = &all.iter().find(|(n, _)| *n == "credit-note").unwrap().1;
         assert!(cn.starts_with("<?xml") && cn.contains("<CreditNote ") && cn.contains("DL8.61.1.D"));
         assert!(!cn.contains("TaxPointDate"));
+        // A debit note is a tax invoice (380) that names the invoice it adds to.
+        let dn = &all.iter().find(|(n, _)| *n == "debit-note").unwrap().1;
+        assert!(dn.contains("<Invoice ") && dn.contains("<cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>"));
+        assert!(dn.contains(
+            "<cac:InvoiceDocumentReference><cbc:ID>INV-00001</cbc:ID><cbc:IssueDate>2027-01-15</cbc:IssueDate>"
+        ));
+        let rc = &all.iter().find(|(n, _)| *n == "reverse-charge-invoice").unwrap().1;
+        assert!(rc.contains("<cbc:TaxExemptionReason>Reverse charge: the recipient is required to account for the VAT on this supply (Article 48(8) of Federal Decree-Law No. 8 of 2017).</cbc:TaxExemptionReason>"));
         let export = &all.iter().find(|(n, _)| *n == "export-invoice").unwrap().1;
         assert!(export.contains(">9900000099</cbc:EndpointID>"));
     }
@@ -742,6 +797,20 @@ pub mod tests {
                 std::fs::write(format!("{dir}/{name}.xml"), xml).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn reverse_charge_statement_names_the_clause() {
+        let rc =
+            |code: &str| Line { rc_goods_type: Some(code.into()), ..l("x", "G", Some("851713"), "1", "1", None, "AE") };
+        let s = l("x", "S", None, "1", "1", None, "S");
+        assert!(reverse_charge_statements(std::slice::from_ref(&s)).is_empty());
+        let one = reverse_charge_statements(&[rc("DL8.48.8.2"), rc("DL8.48.8.1"), s.clone()]);
+        assert_eq!(one.len(), 1, "one statement per clause");
+        assert!(one[0].0.contains("Article 48(8)") && one[0].1.contains("البند 8 من المادة 48"));
+        let both = reverse_charge_statements(&[rc("DL8.48.3.1"), rc("DL8.48.8.3")]);
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().any(|(en, _)| en.contains("Article 48(3)")));
     }
 
     #[test]
