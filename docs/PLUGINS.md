@@ -18,6 +18,17 @@ admin ticks when installing it.
   International's N-Genius Online hosted payment page.
 - [Telr payments](plugins/telr.md) (`ae.fiscenvo.telr`): card payments through a Telr payment link that
   stays valid until it is paid.
+- [PayTabs payments](plugins/paytabs.md) (`ae.fiscenvo.paytabs`): card payments through a PayTabs (UAE)
+  invoice link that stays valid until it is paid or cancelled.
+- [Ziina payments](plugins/ziina.md) (`ae.fiscenvo.ziina`): card, Apple Pay and Google Pay payments through
+  a Ziina payment page.
+- [PayPal payments](plugins/paypal.md) (`ae.fiscenvo.paypal`): PayPal and card payments through a PayPal
+  invoice link, for invoices in a currency PayPal takes (not AED).
+
+Checkout.com Payment Links are not offered: each merchant's API is on its own subdomain
+(`<prefix>.api.checkout.com`), which a plugin could reach only through a host template that does not exist
+yet, Payment Links must be switched on by Checkout.com for the account, and a link expires after 24 hours
+unless set otherwise.
 
 Tabby and Tamara (buy now, pay later) are not offered: a Tabby session expires after 20 minutes and a Tamara
 checkout after 30 (at most a day, if Tamara enables it), too short for the link printed on an invoice.
