@@ -269,11 +269,24 @@ async fn deliver_one(
         Err(err) => {
             let status: Option<i32> = err.strip_prefix("HTTP ").and_then(|c| c.parse().ok());
             // REST hook convention (Zapier): 410 Gone means the receiver dropped the subscription.
+            // Only the target that answered, for a claim still current: the URL may have changed meanwhile
+            // (then this counts as an ordinary failure and the new URL gets the retry).
             if status == Some(410) && e.get::<Option<Uuid>, _>("token_id").is_some() {
-                sqlx::query("DELETE FROM webhook_endpoints WHERE id = $1").bind(endpoint).execute(&st.db).await?;
-                let details = json!({ "endpoint_id": endpoint, "reason": "gone" });
-                crate::audit(&st.db, Some(company), None, "webhook.deleted", details, "").await;
-                return Ok(());
+                let deleted = sqlx::query(
+                    "DELETE FROM webhook_endpoints WHERE id = $1 AND url = $2 AND EXISTS \
+                     (SELECT 1 FROM webhook_deliveries WHERE id = $3 AND state = 'delivering' AND attempts = $4)",
+                )
+                .bind(endpoint)
+                .bind(&url)
+                .bind(id)
+                .bind(attempts)
+                .execute(&st.db)
+                .await?;
+                if deleted.rows_affected() > 0 {
+                    let details = json!({ "endpoint_id": endpoint, "reason": "gone" });
+                    crate::audit(&st.db, Some(company), None, "webhook.deleted", details, "").await;
+                    return Ok(());
+                }
             }
             let gap = BACKOFF_SECS.get((attempts - 1).max(0) as usize).copied();
             let done = sqlx::query(

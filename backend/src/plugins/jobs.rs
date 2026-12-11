@@ -358,13 +358,14 @@ pub async fn receive(
 // Running jobs
 // ---------------------------------------------------------------------------
 
-/// Runs due jobs (of one company, or all); returns how many ran. Safe on every instance at once.
+/// Runs due jobs (of one company, or all; at most 20 claimed a round); returns how many ran, not those
+/// deferred behind a busy install. Safe on every instance at once.
 pub async fn run_due(st: &AppState, company: Option<Uuid>) -> AppResult<usize> {
     if st.cfg.plugins.key.is_none() {
         return Ok(0);
     }
     let mut ran = 0;
-    while ran < 20 {
+    for _ in 0..20 {
         let Some(r) = sqlx::query(
             "UPDATE plugin_jobs j SET state = 'running', lease_until = now() + interval '2 minutes', attempts = j.attempts + 1 \
              WHERE j.id = (SELECT id FROM plugin_jobs WHERE ($1::uuid IS NULL OR company_id = $1) \
@@ -378,17 +379,19 @@ pub async fn run_due(st: &AppState, company: Option<Uuid>) -> AppResult<usize> {
         else {
             break;
         };
-        run_one(st, &r).await?;
-        ran += 1;
+        if run_one(st, &r).await? {
+            ran += 1;
+        }
     }
     Ok(ran)
 }
 
-async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<()> {
+/// Runs a claimed job; `false` when it was deferred because another run of its install is going on.
+async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<bool> {
     let (id, install, company): (Uuid, Uuid, Uuid) = (r.get("id"), r.get("install_id"), r.get("company_id"));
     let (kind, name, attempts): (String, String, i32) = (r.get("kind"), r.get("name"), r.get("attempts"));
     let Ok(i) = super::load(st, company, install).await else {
-        return finish(st, id, attempts, Err("uninstalled".into())).await;
+        return finish(st, id, attempts, Err("uninstalled".into())).await.map(|_| true);
     };
     let (export, perm) = match kind.as_str() {
         "event" => ("on_event", "events.receive"),
@@ -419,21 +422,24 @@ async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<()> {
         .bind(id)
         .execute(&st.db)
         .await?;
-        return Ok(());
+        return Ok(false);
     };
-    let outcome: Result<(), String> = if !i.runnable(st) || !i.has(perm) {
-        Err("not_permitted".into())
+    let ctx = if !i.runnable(st) || !i.has(perm) {
+        Err("not_permitted")
     } else {
-        match plugin_ctx(st, install).await {
-            Err(_) => Err("no_background_grant".into()),
-            Ok(ctx) => match runtime::call(st, &ctx, &i, export, &input, runtime::Trigger::Background).await {
-                Ok(_) => Ok(()),
-                Err(AppError::Api { code, .. }) => Err(code.to_string()),
-                Err(e) => Err(format!("{e:?}").chars().take(200).collect()),
-            },
-        }
+        plugin_ctx(st, install).await.map_err(|_| "no_background_grant")
     };
-    lease.release().await;
+    let outcome: Result<(), String> = match ctx {
+        Err(e) => {
+            lease.release().await;
+            Err(e.into())
+        }
+        Ok(ctx) => match runtime::call(st, &ctx, &i, export, &input, runtime::Trigger::Background, Some(lease)).await {
+            Ok(_) => Ok(()),
+            Err(AppError::Api { code, .. }) => Err(code.to_string()),
+            Err(e) => Err(format!("{e:?}").chars().take(200).collect()),
+        },
+    };
     let details = json!({ "install_id": install, "plugin": i.plugin_id, "job": kind, "name": name,
                           "outcome": outcome.as_ref().err().map_or("ok", String::as_str) });
     audit(&st.db, Some(company), None, "plugin.job", details, "").await;
@@ -446,10 +452,10 @@ async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<()> {
                 .execute(&st.db)
                 .await?;
             let mut conn = st.db.acquire().await?;
-            return schedule(&mut conn, install, company, &s.id, s.every_minutes).await;
+            return schedule(&mut conn, install, company, &s.id, s.every_minutes).await.map(|_| true);
         }
     }
-    finish(st, id, attempts, outcome).await
+    finish(st, id, attempts, outcome).await.map(|_| true)
 }
 
 async fn finish(st: &AppState, id: Uuid, attempts: i32, outcome: Result<(), String>) -> AppResult<()> {

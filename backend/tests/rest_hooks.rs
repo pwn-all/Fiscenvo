@@ -205,6 +205,44 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
         .await
         .unwrap();
     assert_eq!(left, 0, "410 unsubscribes");
+    // A 410 from the URL a subscription had before an admin changed it leaves the new target alone.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_url = format!("http://{}/moved", listener.local_addr().unwrap());
+    let (db2, from, to) = (db.clone(), old_url.clone(), hook.clone());
+    let moved = Router::new().route(
+        "/moved",
+        post(move || {
+            let (db, from, to) = (db2.clone(), from.clone(), to.clone());
+            async move {
+                sqlx::query("UPDATE webhook_endpoints SET url = $2 WHERE url = $1")
+                    .bind(from)
+                    .bind(to)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                StatusCode::GONE
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, moved).await.unwrap() });
+    let target = json!({ "target_url": old_url, "event": "customer.created" });
+    let (_, sub5) = bearer(&app, &gone, "POST", &hooks, Some(target)).await;
+    ceo.ok("POST", &format!("{base}/customers"), Some(customer.clone())).await;
+    webhooks::deliver_due(&state).await.unwrap();
+    let (url_now, state_now, deleted): (Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT (SELECT url FROM webhook_endpoints WHERE id = $1::uuid), \
+                (SELECT state FROM webhook_deliveries WHERE endpoint_id = $1::uuid), \
+                (SELECT count(*) FROM audit_log WHERE action = 'webhook.deleted' AND details->>'endpoint_id' = $1)",
+    )
+    .bind(sub5["id"].as_str().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (url_now.as_deref(), state_now.as_deref(), deleted),
+        (Some(hook.as_str()), Some("pending"), 0),
+        "kept, retried at its new URL"
+    );
 
     // --- Sessions: owners and admins only -----------------------------------------------------------------
     let invite = ceo

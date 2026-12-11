@@ -118,6 +118,9 @@ pub struct Payment {
     pub reference: Option<String>,
     /// Recorded automatically from an online payment (Stripe).
     pub online: bool,
+    /// The online provider that reported it (`stripe` or `plugin:<install id>`): with `reference` the
+    /// receipt's identity. None on manual payments and on online ones recorded before it was kept.
+    pub provider: Option<String>,
     /// Credit applied between an invoice and a credit note: the other document's id. The same entry
     /// (same id) sits on both documents and no money moves. On a credit note, entries without it are
     /// refunds paid back to the customer.
@@ -992,6 +995,7 @@ pub async fn record_payment_replacing(
         method: req.method,
         reference: req.reference,
         online: false,
+        provider: None,
         applied_with: None,
     });
     let stale = crate::payments::retire_stale_link(&mut s);
@@ -1085,6 +1089,7 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         method: "97".into(), // UNTDID 4461: clearing between partners
         reference: with.number.clone(),
         online: false,
+        provider: None,
         applied_with: Some(with.id),
     };
     let (for_inv, for_cn) = (entry(&cn), entry(&inv));

@@ -582,10 +582,11 @@ async fn install(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
             }
             _ => e.into(),
         })?;
-    } else {
-        sqlx::query(
+    } else if let Some(old) = &existing {
+        // Over the install as checked above only: two updates at once could both pass `check_update`.
+        let done = sqlx::query(
             "UPDATE plugin_installs SET version = $2, package_hash = $3, granted = $4, pending = $5, events = $6, \
-             updated_at = now() WHERE id = $1",
+             updated_at = now() WHERE id = $1 AND package_hash = $7 AND granted = $8 AND pending = $9",
         )
         .bind(id)
         .bind(&m.version)
@@ -593,8 +594,14 @@ async fn install(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
         .bind(&granted)
         .bind(&pending)
         .bind(&m.events)
+        .bind(&old.hash)
+        .bind(&old.granted)
+        .bind(&old.pending)
         .execute(&mut *tx)
         .await?;
+        if done.rows_affected() == 0 {
+            return Err(AppError::conflict("conflict", "The plugin was changed meanwhile, try again"));
+        }
     }
     let rotated = jobs::sync_background(&mut tx, &st, &ctx, id, m, &granted).await?;
     if let Some(old) = &existing {
@@ -890,8 +897,8 @@ async fn run_action(
             "The plugin is already running (a sync or a background job): try again shortly",
         )
     })?;
-    let out = runtime::call(&st, &ctx, &i, "action", &input, Trigger::Member { confirmed: req.confirm }).await;
-    lease.release().await;
+    let trigger = Trigger::Member { confirmed: req.confirm };
+    let out = runtime::call(&st, &ctx, &i, "action", &input, trigger, Some(lease)).await;
     let outcome = match &out {
         Ok(o) if o.confirm.is_some() => "confirmation_required",
         Ok(_) => "ok",
@@ -914,7 +921,8 @@ async fn widgets(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<
     let mut out = Vec::new();
     for i in runnable(&st, ctx.id).await?.into_iter().filter(|i| i.has("ui.extend")) {
         for w in &i.manifest.widgets {
-            let data = match runtime::call(&st, &ctx, &i, "widget", &json!({ "widget": w.id }), Trigger::View).await {
+            let input = json!({ "widget": w.id });
+            let data = match runtime::call(&st, &ctx, &i, "widget", &input, Trigger::View, None).await {
                 Ok(o) if o.confirm.is_none() => runtime::widget_output(&o.value),
                 Ok(_) => Value::Null,
                 Err(e) => {
@@ -987,7 +995,7 @@ pub async fn payment_create(
     let buyer = inv.doc.customer.as_ref().map(|c| json!({ "name": c.data.legal_name(), "email": c.data.email }));
     let input = json!({ "invoice_id": inv.id, "number": inv.number, "amount": due.to_string(), "currency": currency,
                         "description": format!("Invoice {}", inv.number.clone().unwrap_or_default()), "buyer": buyer });
-    let out = runtime::call(st, ctx, &i, "payment_create", &input, Trigger::Member { confirmed: false }).await?;
+    let out = runtime::call(st, ctx, &i, "payment_create", &input, Trigger::Member { confirmed: false }, None).await?;
     let (reference, url) =
         (out.value["reference"].as_str().unwrap_or_default(), out.value["url"].as_str().unwrap_or_default());
     let host_ok = reqwest::Url::parse(url)
@@ -1013,8 +1021,9 @@ pub async fn payment_status(
 ) -> AppResult<Option<(String, rust_decimal::Decimal, String)>> {
     let i = provider(st, ctx, install, "payments.provider").await?;
     // Read-only: the payment it reports is recorded by `payments::sync_one`, after its checks.
-    let out = runtime::call(st, ctx, &i, "payment_status", &json!({ "reference": reference }), Trigger::View).await?;
-    Ok(runtime::paid(&out.value, currency))
+    let input = json!({ "reference": reference });
+    let out = runtime::call(st, ctx, &i, "payment_status", &input, Trigger::View, None).await?;
+    runtime::paid(&out.value, currency)
 }
 
 /// Checks that an install can be the company's filing integrator (Settings → Tax).
@@ -1027,14 +1036,14 @@ pub async fn filing_provider(st: &AppState, ctx: &CompanyCtx, install: &str) -> 
 pub async fn filing_submit(st: &AppState, ctx: &CompanyCtx, install: &str, body: &Value) -> AppResult<Value> {
     let i = provider(st, ctx, install, "tax.file").await?;
     // The admin confirmed the submission, not other critical changes the plugin might try meanwhile.
-    let out = runtime::call(st, ctx, &i, "filing_submit", body, Trigger::Member { confirmed: false }).await?;
+    let out = runtime::call(st, ctx, &i, "filing_submit", body, Trigger::Member { confirmed: false }, None).await?;
     filing_answer(&out.value)
 }
 
 /// `filing_status` of a submitted return: the same answer as `filing_submit`.
 pub async fn filing_status(st: &AppState, ctx: &CompanyCtx, install: &str, id: &str) -> AppResult<Value> {
     let i = provider(st, ctx, install, "tax.file").await?;
-    let out = runtime::call(st, ctx, &i, "filing_status", &json!({ "id": id }), Trigger::View).await?;
+    let out = runtime::call(st, ctx, &i, "filing_status", &json!({ "id": id }), Trigger::View, None).await?;
     filing_answer(&out.value)
 }
 
@@ -1087,6 +1096,7 @@ pub async fn run_ai_tool(st: &AppState, ctx: &CompanyCtx, tool: &AiTool, input: 
                 "ai_tool",
                 &json!({ "tool": tool.tool, "input": input }),
                 Trigger::Member { confirmed: false },
+                None,
             )
             .await
         }
