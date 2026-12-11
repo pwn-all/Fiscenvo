@@ -833,6 +833,9 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     s.doc.seller = Some(seller);
     s.doc.customer = Some(customer);
     pint_ae::check(&s.doc)?;
+    // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
+    // status change commit together, so numbering has no gaps.
+    let mut tx = ctx.begin(&st.db).await?;
     // Stock leaves the chosen location, else the issuer's default one (a POS register passes its own).
     if s.doc.input.lines.iter().any(|l| l.item_id.is_some()) {
         s.doc.input.location_id = Some(crate::inventory::location_for(st, ctx, s.doc.input.location_id).await?);
@@ -841,7 +844,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         if let Some(d) = v::parse_date(&s.doc.input.issue_date) {
             crate::excise::ensure_open(st, ctx, d, &ids).await?;
         }
-        crate::excise::check_stamps(st, ctx, s.id, crate::excise::Pending::Invoice(&s)).await?;
+        crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
     }
 
     let seller = s.doc.seller.as_ref().unwrap();
@@ -858,9 +861,6 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     };
     s.doc.uuid = Some(Uuid::new_v4());
     s.doc.issued_at = Some(rfc3339(OffsetDateTime::now_utc()));
-
-    // The counter update and the status change commit together, so numbering has no gaps.
-    let mut tx = ctx.begin(&st.db).await?;
     let number = match given {
         Some(n) => n,
         None => {

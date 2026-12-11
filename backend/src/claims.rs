@@ -667,16 +667,22 @@ async fn submit(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     let mut c = editable(&st, &ctx, id).await?;
-    if c.receipts.is_empty() {
-        return Err(AppError::field("receipts", "required"));
-    }
     let from = std::mem::replace(&mut c.status, "submitted".into());
     c.doc.submitted_at = Some(now());
     let mut tx = ctx.begin(&st.db).await?;
+    lock_editable(&mut tx, &ctx, id).await?;
+    // Counted under the claim's lock: a receipt deleted meanwhile is not counted.
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM expense_claim_receipts WHERE claim_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if receipts == 0 {
+        return Err(AppError::field("receipts", "required"));
+    }
     save(&mut tx, &ctx, &c, &from).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "claim.submitted", json!({ "claim_id": id, "receipts": c.receipts.len() })).await;
-    notify_submitted(&st, &ctx, &c).await;
+    ctx.audit(&st.db, "claim.submitted", json!({ "claim_id": id, "receipts": receipts })).await;
+    notify_submitted(&st, &ctx, &load_one(&st, &ctx, id).await?).await;
     reply(&st, &ctx, id).await
 }
 
@@ -888,18 +894,18 @@ async fn put_payroll(
     if c.status != "approved" {
         return Err(AppError::conflict("not_payable", "Only an approved claim that is not reimbursed yet can be paid"));
     }
+    let mut tx = ctx.begin(&st.db).await?;
     if let Some(old) = c.payroll_run_id {
-        crate::payroll::ensure_draft_run(&st, &ctx, old, None).await?;
+        crate::payroll::ensure_draft_run(&mut tx, &ctx, old, None).await?;
     }
     match req.run_id {
         Some(run) => {
             let employee = req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?;
-            crate::payroll::ensure_draft_run(&st, &ctx, run, Some(employee)).await?;
+            crate::payroll::ensure_draft_run(&mut tx, &ctx, run, Some(employee)).await?;
             (c.payroll_run_id, c.doc.employee_id) = (Some(run), Some(employee));
         }
         None => (c.payroll_run_id, c.doc.employee_id) = (None, None),
     }
-    let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &c, "approved").await?;
     tx.commit().await?;
     ctx.audit(&st.db, "claim.payroll_set", json!({ "claim_id": id, "run_id": c.payroll_run_id })).await;

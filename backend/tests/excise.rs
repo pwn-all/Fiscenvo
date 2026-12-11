@@ -438,3 +438,98 @@ async fn excise_from_import_to_filed_return() {
     let content = ceo.ok("GET", &faf, None).await["content"].as_str().unwrap().to_string();
     assert!(content.contains(",06-10-2026,14-11-2026,Duty suspended"), "tax payment date of the release");
 }
+
+/// Two tills selling the last stamped units, a release by transfer at the same moment and two people
+/// recording the same stamp range: coverage is checked and used up one document at a time.
+#[tokio::test]
+async fn stamp_coverage_is_used_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@stamps.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Tobacco LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let stock = format!("{base}/stock");
+    let settings = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                           "activities": ["importer", "warehouse_keeper"] });
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await;
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let zone = ceo
+        .ok("POST", &format!("{stock}/locations"), Some(json!({ "name": "Bonded", "designated_zone": "DZ-0002" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cigs = item(
+        &mut ceo,
+        &base,
+        "Falcon Gold 20s",
+        "FG20",
+        json!({ "category": "cigarettes", "retail_price": "24", "content": "20", "stamps": true }),
+    )
+    .await;
+    movement(
+        &mut ceo,
+        &base,
+        &cigs,
+        json!({ "kind": "receipt", "date": "2026-11-02", "quantity": "10", "unit_cost": "6", "excise": "import", "location_id": zone }),
+    )
+    .await;
+
+    // The same range twice at once: recorded once.
+    let stamps = format!("{base}/excise/stamps");
+    let range = json!({ "item_id": cigs, "first": "AE000000001", "last": "AE000000005", "date": "2026-11-03" });
+    let mut tab = ceo.clone();
+    let (a, b) =
+        tokio::join!(ceo.call("POST", &stamps, Some(range.clone())), tab.call("POST", &stamps, Some(range.clone())));
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::UNPROCESSABLE_ENTITY], "{a:?} {b:?}");
+    assert_eq!(ceo.ok("GET", &stamps, None).await["ranges"].as_array().unwrap().len(), 1);
+
+    // 5 stamps: a sale of 3 from the zone and a release of 3 by transfer, at once. Each alone fits.
+    let oasis = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis LLC", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                          "address": { "street": "Main St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": oasis["id"], "issue_date": "2026-11-10", "currency": "AED",
+                          "payment_means": "30", "transaction_flags": "00000000", "location_id": zone,
+                          "lines": [{ "description": "Goods", "item_type": "G", "hs_code": "240220", "quantity": "3", "unit_code": "H87",
+                                      "unit_price": "30", "tax_category": "S", "item_id": cigs }] })),
+        )
+        .await;
+    let tr = ceo
+        .ok("POST", &format!("{stock}/transfers"),
+            Some(json!({ "from_location_id": zone, "to_location_id": main, "lines": [{ "item_id": cigs, "quantity": "3" }] })))
+        .await;
+    let issue = format!("{base}/invoices/{}/issue", sale["id"].as_str().unwrap());
+    let send = format!("{stock}/transfers/{}/send", tr["id"].as_str().unwrap());
+    let (a, b) =
+        tokio::join!(ceo.call("POST", &issue, None), tab.call("POST", &send, Some(json!({ "date": "2026-11-10" }))));
+    let refused: Vec<&Value> = [&a, &b].into_iter().filter(|r| !r.0.is_success()).map(|r| &r.1).collect();
+    assert_eq!(refused.len(), 1, "{a:?} {b:?}");
+    assert_eq!(refused[0]["error"], "stamps_missing", "{a:?} {b:?}");
+}

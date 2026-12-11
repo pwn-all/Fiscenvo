@@ -595,21 +595,43 @@ pub(crate) async fn apply_portal_answers(st: &AppState, ctx: &CompanyCtx) -> App
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
+    let mut applied = 0;
     for r in &rows {
-        let mut q = load_quote(st, ctx, r.get("quote_id")).await?;
+        let mut tx = ctx.begin(&st.db).await?;
+        let claimed = sqlx::query("UPDATE portal_answers SET applied_at = now() WHERE id = $1 AND applied_at IS NULL")
+            .bind(r.get::<Uuid, _>("id"))
+            .execute(&mut *tx)
+            .await?;
+        if claimed.rows_affected() == 0 {
+            continue; // applied by a concurrent run
+        }
+        // Read under the row lock and only the decision time written: a conversion meanwhile keeps its
+        // status and invoice.
+        let row = sqlx::query(
+            "SELECT id, number, status, invoice_id, data, created_at, updated_at FROM quotes \
+             WHERE id = $1 AND company_id = $2 FOR UPDATE",
+        )
+        .bind(r.get::<Uuid, _>("quote_id"))
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut q = decode_quote(ctx, &row)?;
         let at = Some(rfc3339(r.get("created_at")));
         if r.get::<String, _>("decision") == "accepted" {
             q.doc.accepted_at = at;
         } else {
             q.doc.declined_at = at;
         }
-        save_quote(st, ctx, &q).await?;
-        sqlx::query("UPDATE portal_answers SET applied_at = now() WHERE id = $1")
-            .bind(r.get::<Uuid, _>("id"))
-            .execute(&st.db)
+        sqlx::query("UPDATE quotes SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+            .bind(q.id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "quotes", q.id, &q.doc))
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        applied += 1;
     }
-    Ok(rows.len())
+    Ok(applied)
 }
 
 /// Renders off the async workers: shaping a long document takes a while.

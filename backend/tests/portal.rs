@@ -312,6 +312,29 @@ async fn customer_portal() {
     let q = page.unwrap()["quotes"].as_array().unwrap().iter().find(|q| q["id"] == q_accept.as_str()).cloned().unwrap();
     assert_eq!(q["status"], "accepted");
     assert_eq!(ceo.ok("POST", &format!("{base}/automation/run"), None).await["portal"]["answers"], 0, "applied once");
+    // An answer applied while a member converts the quote: the conversion and its invoice stay.
+    let q_race = sent_quote(&mut ceo, &base, doc(&oasis, today(), month, "1")).await;
+    assert_eq!(answer(&app, &l, &q_race, "accepted").await, StatusCode::OK);
+    let mut converting = db.begin().await.unwrap();
+    sqlx::query("UPDATE quotes SET status = 'converted', invoice_id = $2::uuid WHERE id = $1::uuid")
+        .bind(&q_race)
+        .bind(draft["id"].as_str().unwrap())
+        .execute(&mut *converting)
+        .await
+        .unwrap();
+    let mut tab = ceo.clone();
+    let path = format!("{base}/automation/run");
+    let running = tokio::spawn(async move { tab.call("POST", &path, None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    converting.commit().await.unwrap();
+    let (status, ran) = running.await.unwrap();
+    assert_eq!((status, ran["portal"]["answers"].as_i64()), (StatusCode::OK, Some(1)), "{ran}");
+    let q = ceo.ok("GET", &format!("{base}/quotes/{q_race}"), None).await;
+    assert_eq!(
+        (q["status"].as_str(), q["invoice_id"].as_str(), q["accepted_at"].is_string()),
+        (Some("converted"), draft["id"].as_str(), true),
+        "{q}"
+    );
 
     // --- A payment refreshes the page within the member's request -------------------------------------
     ceo.ok(

@@ -433,14 +433,21 @@ async fn save_run_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: &Run,
     Ok(())
 }
 
-/// A draft run an expense claim can be paid with, and (when given) an employee on it.
+/// A draft run an expense claim can be paid with, and (when given) an employee on it. The run stays locked
+/// until the caller's transaction ends: an approval waits for it, or is seen here once committed.
 pub(crate) async fn ensure_draft_run(
-    st: &AppState,
+    conn: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
     employee: Option<Uuid>,
 ) -> AppResult<()> {
-    let run = load_run(st, ctx, id).await.map_err(|_| AppError::field("run_id", "not_found"))?;
+    let r = sqlx::query("SELECT id, month, status, data FROM payroll_runs WHERE id = $1 AND company_id = $2 FOR SHARE")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| AppError::field("run_id", "not_found"))?;
+    let run = decode_run(ctx, &r)?;
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft payroll run can take or give back a claim"));
     }

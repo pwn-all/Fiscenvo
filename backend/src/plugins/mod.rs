@@ -1057,20 +1057,21 @@ fn runtime_failed(message: &str) -> AppError {
     AppError::new(StatusCode::BAD_GATEWAY, "plugin_failed", message)
 }
 
-/// `payment_status` of one provider reference: `(reference, amount, date, authorized)` once it is paid
-/// or authorised (waiting for [`payment_capture`]).
+/// `payment_status` of one provider reference: the status reported (`pending` while it can still be paid),
+/// and `(reference, amount, date, authorized)` once it is paid or authorised (waiting for [`payment_capture`]).
 pub async fn payment_status(
     st: &AppState,
     ctx: &CompanyCtx,
     install: &str,
     reference: &str,
     currency: &str,
-) -> AppResult<Option<(String, rust_decimal::Decimal, String, bool)>> {
+) -> AppResult<(String, Option<(String, rust_decimal::Decimal, String, bool)>)> {
     let i = provider(st, ctx, install, "payments.provider").await?;
     // Read-only: the payment it reports is recorded by `payments::sync_one`, after its checks.
     let input = json!({ "reference": reference });
     let out = runtime::call(st, ctx, &i, "payment_status", &input, Trigger::View, None).await?;
-    runtime::paid(&out.value, currency)
+    let status = out.value["status"].as_str().unwrap_or_default().to_string();
+    Ok((status, runtime::paid(&out.value, currency)?))
 }
 
 /// `payment_capture` of an authorised payment, asked by `payments::sync_one` only once it passed the

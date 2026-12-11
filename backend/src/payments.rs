@@ -467,6 +467,8 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     let mut inconclusive = false;
     // The active Stripe link's error, returned once what the other links reported is saved.
     let mut failed = None;
+    // The active on-demand session ended at the provider (rejected, expired…): never offered again.
+    let mut closed = false;
     let stripe_key = if links.iter().any(|(p, _)| !p.starts_with("plugin:")) {
         require_stripe(&load_settings(st, ctx).await?).ok().map(str::to_string)
     } else {
@@ -478,14 +480,20 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     for (provider, link_id) in links {
         if let Some(install) = provider.strip_prefix("plugin:") {
             match crate::plugins::payment_status(st, ctx, install, &link_id, &s.doc.input.currency).await {
-                Ok(paid) => found.extend(paid.map(|(reference, amount, date, authorized)| Receipt {
-                    provider: provider.clone(),
-                    link: link_id.clone(),
-                    reference,
-                    amount,
-                    date,
-                    authorized,
-                })),
+                Ok((status, paid)) => {
+                    closed |= link.on_demand
+                        && status != "pending"
+                        && paid.is_none()
+                        && (&provider, &link_id) == (&link.provider, &link.link_id);
+                    found.extend(paid.map(|(reference, amount, date, authorized)| Receipt {
+                        provider: provider.clone(),
+                        link: link_id.clone(),
+                        reference,
+                        amount,
+                        date,
+                        authorized,
+                    }))
+                }
                 Err(e) => {
                     tracing::warn!("payments: plugin link {link_id} of invoice {} not checked: {e:?}", s.id);
                     // A plugin switched off or uninstalled is the admin's choice and must not block the
@@ -613,6 +621,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         // A failed or inconclusive read is not a check: the next open asks again at once.
         if failed.is_none() && !inconclusive {
             l.last_checked_at = Some(rfc3339(OffsetDateTime::now_utc()));
+        }
+        if closed {
+            l.end_session();
         }
         // Forgotten only after a read that started once its payment window had closed.
         l.retired.retain(|r| {
