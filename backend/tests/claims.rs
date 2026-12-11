@@ -1,0 +1,328 @@
+//! Employee expense claims end to end: a viewer and an accountant submit receipts, see only their own
+//! claims, an admin rejects and approves; approval books the receipts (input VAT only with a valid tax
+//! invoice) against 2210, and the claims are reimbursed by a matched bank payment and with a payroll
+//! run outside the WPS file. `DATABASE_URL_TEST=postgres://… cargo test --test claims`.
+mod common;
+
+use axum::http::StatusCode;
+use base64::Engine;
+use common::{Browser, fake_smtp, test_config, verify_email, wait_mail};
+use fiscenvo::{AppState, app};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+fn num(v: &Value) -> Decimal {
+    v.as_str().map(|s| s.parse().unwrap()).unwrap_or_default()
+}
+
+fn amount(lines: &Value, code: &str) -> Decimal {
+    lines.as_array().unwrap().iter().find(|l| l["code"] == code).map(|l| num(&l["amount"])).unwrap_or_default()
+}
+
+fn id(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_string()
+}
+
+fn receipt(merchant: &str, amount: &str, vat: &str, trn: Option<&str>, doc: &str, category: &str) -> Value {
+    json!({ "date": "2026-11-10", "supplier_name": merchant, "supplier_trn": trn, "amount": amount, "vat_amount": vat,
+            "vat_document": doc, "category": category, "notes": format!("{merchant} for the Abu Dhabi visit") })
+}
+
+#[tokio::test]
+async fn expense_claims_end_to_end() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let ceo_email = format!("ceo-{run}@claims.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &ceo_email, pw).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    let mut members = Vec::new();
+    for (name, role) in [("Lina", "viewer"), ("Omar", "accountant"), ("Sara", "admin")] {
+        let email = format!("{}-{run}@claims.ae", name.to_lowercase());
+        let invite =
+            ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+        let mut b = Browser::new(&app);
+        b.register(name, &email, pw).await;
+        verify_email(&mut b, &inbox, &email).await;
+        b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+        members.push(b);
+    }
+    let [mut lina, mut omar, mut sara] = members.try_into().ok().unwrap();
+    let claims = format!("{base}/claims");
+
+    // --- A viewer fills a claim from receipt photos -----------------------------------------------
+    let c1 = lina.call("POST", &claims, Some(json!({ "title": "Abu Dhabi client visit" }))).await;
+    assert_eq!(c1.0, StatusCode::CREATED, "{}", c1.1);
+    let c1 = c1.1;
+    assert_eq!((c1["number"].as_str(), c1["status"].as_str()), (Some("EC-00001"), Some("draft")));
+    let c1_id = id(&c1);
+    let png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nnot really a picture")
+    );
+    let trn = Some("100111222333003");
+    let mut with_file = receipt("Office Mart", "105", "5", trn, "simplified", "office");
+    with_file["file"] = json!(png);
+    let (status, err) = lina
+        .call("POST", &format!("{claims}/{c1_id}/receipts"), Some(json!({ "amount": "10", "vat_amount": "20" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    lina.ok("POST", &format!("{claims}/{c1_id}/receipts"), Some(with_file)).await;
+    // Blocked input tax (entertainment), no tax invoice (a taxi slip), and a simplified invoice over AED 10,000.
+    lina.ok(
+        "POST",
+        &format!("{claims}/{c1_id}/receipts"),
+        Some(receipt("Emirates Palace", "210", "10", trn, "full", "entertainment")),
+    )
+    .await;
+    lina.ok(
+        "POST",
+        &format!("{claims}/{c1_id}/receipts"),
+        Some(receipt("Taxi", "52.50", "2.50", None, "none", "travel")),
+    )
+    .await;
+    let c1 = lina
+        .ok(
+            "POST",
+            &format!("{claims}/{c1_id}/receipts"),
+            Some(receipt("Hotel", "12600", "600", trn, "simplified", "other")),
+        )
+        .await;
+    let recoverable: Vec<bool> =
+        c1["receipts"].as_array().unwrap().iter().map(|r| r["vat_recoverable"].as_bool().unwrap()).collect();
+    assert_eq!(recoverable, [true, false, false, false]);
+    assert_eq!(c1["total_aed"], "12967.50");
+    let first_receipt = id(&c1["receipts"][0]);
+    let (status, _) = lina.call("GET", &format!("{claims}/{c1_id}/receipts/{first_receipt}/file"), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // --- Each claimant sees only their own claims ------------------------------------------------------
+    let c2 = omar.ok("POST", &claims, Some(json!({ "title": "Printer ink" }))).await;
+    let c2_id = id(&c2);
+    omar.ok("POST", &format!("{claims}/{c2_id}/receipts"), Some(receipt("Jumbo", "315", "15", trn, "full", "office")))
+        .await;
+    let mine = omar.ok("GET", &claims, None).await;
+    assert_eq!(mine.as_array().unwrap().len(), 1, "an accountant sees only their own claims");
+    assert_eq!(omar.call("GET", &format!("{claims}/{c1_id}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        omar.call("GET", &format!("{claims}/{c1_id}/receipts/{first_receipt}/file"), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        omar.call("POST", &format!("{claims}/{c1_id}/receipts"), Some(receipt("X", "1", "0", None, "none", "other")))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(lina.ok("GET", &claims, None).await.as_array().unwrap().len(), 1);
+    assert_eq!(sara.ok("GET", &claims, None).await.as_array().unwrap().len(), 2, "approvers see every claim");
+    assert_eq!(
+        sara.call("PUT", &format!("{claims}/{c1_id}"), Some(json!({ "title": "x" }))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // Nothing is booked before approval.
+    assert!(ceo.ok("GET", &format!("{base}/expenses"), None).await.as_array().unwrap().is_empty());
+
+    // --- Submit, reject with a reason, resubmit -----------------------------------------------------
+    let empty = lina.ok("POST", &claims, Some(json!({}))).await;
+    let (status, err) = lina.call("POST", &format!("{claims}/{}/submit", id(&empty)), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(lina.call("DELETE", &format!("{claims}/{}", id(&empty)), None).await.0, StatusCode::NO_CONTENT);
+    let c1 = lina.ok("POST", &format!("{claims}/{c1_id}/submit"), None).await;
+    assert_eq!(c1["status"], "submitted");
+    wait_mail(&inbox, "EC-00001 for AED 12,967.50").await;
+    assert_eq!(
+        lina.call("POST", &format!("{claims}/{c1_id}/receipts"), Some(receipt("X", "1", "0", None, "none", "other")))
+            .await
+            .0,
+        StatusCode::CONFLICT,
+        "a submitted claim is locked"
+    );
+    assert_eq!(lina.call("POST", &format!("{claims}/{c1_id}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(omar.call("POST", &format!("{claims}/{c1_id}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    let count = sara.ok("GET", &format!("{claims}/count"), None).await;
+    assert_eq!(count["to_decide"], 1);
+    let (status, _) = sara.call("POST", &format!("{claims}/{c1_id}/reject"), Some(json!({ "comment": " " }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "rejecting needs a reason");
+    let c1 =
+        sara.ok("POST", &format!("{claims}/{c1_id}/reject"), Some(json!({ "comment": "Add the hotel folio" }))).await;
+    assert_eq!(
+        (c1["status"].as_str(), c1["decision"]["comment"].as_str()),
+        (Some("rejected"), Some("Add the hotel folio"))
+    );
+    wait_mail(&inbox, "Add the hotel folio").await;
+    assert_eq!(lina.ok("GET", &format!("{claims}/count"), None).await["rejected"], 1);
+    lina.ok("PUT", &format!("{claims}/{c1_id}"), Some(json!({ "title": "Abu Dhabi client visit (with folio)" }))).await;
+    lina.ok("POST", &format!("{claims}/{c1_id}/submit"), None).await;
+
+    // An admin never decides on their own claim; the owner does.
+    let c3 = sara.ok("POST", &claims, Some(json!({ "title": "Parking" }))).await;
+    let c3_id = id(&c3);
+    sara.ok(
+        "POST",
+        &format!("{claims}/{c3_id}/receipts"),
+        Some(receipt("RTA parking", "20", "0", None, "none", "travel")),
+    )
+    .await;
+    sara.ok("POST", &format!("{claims}/{c3_id}/submit"), None).await;
+    let (status, err) = sara.call("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_claim")));
+
+    // --- Approval books the receipts: input VAT only on the valid tax invoice ---------------------
+    let c1 = sara.ok("POST", &format!("{claims}/{c1_id}/approve"), Some(json!({ "comment": "OK" }))).await;
+    assert_eq!((c1["status"].as_str(), c1["total_aed"].as_str()), (Some("approved"), Some("12967.50")));
+    wait_mail(&inbox, "approved your expense claim EC-00001").await;
+    let booked = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    let booked = booked.as_array().unwrap();
+    assert_eq!(booked.len(), 4);
+    assert!(booked.iter().all(|e| e["payment_method"] == "employee" && e["approval"].is_null()));
+    let office = booked.iter().find(|e| e["supplier_name"] == "Office Mart").unwrap();
+    assert_eq!(
+        (office["has_attachment"].as_bool(), office["totals"]["recoverable_vat_aed"].as_str()),
+        (Some(true), Some("5.00"))
+    );
+    let (status, _) = lina.call("GET", &format!("{claims}/{c1_id}/receipts/{first_receipt}/file"), None).await;
+    assert_eq!(status, StatusCode::OK, "the photo moved to the expense and is still reachable from the claim");
+    let vat = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    let box9 = vat["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "9").unwrap().clone();
+    assert_eq!((box9["amount"].as_str(), box9["vat"].as_str()), (Some("100.00"), Some("5.00")), "{box9}");
+    let l = format!("{base}/ledger/reports");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-11-30"), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::new(1296750, 2), "owed to Lina");
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-11-01&to=2026-11-30"), None).await;
+    assert_eq!(num(&pl["operating_expenses"]), Decimal::new(1296250, 2), "everything but the recoverable VAT: {pl}");
+    let cash = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-11-01&to=2026-12-31&basis=cash"), None).await;
+    assert_eq!(num(&cash["operating_expenses"]), Decimal::ZERO, "cash basis: a cost once reimbursed");
+
+    // --- Reimbursed by a bank payment matched in reconciliation ----------------------------------------
+    let bank = format!("{base}/bank");
+    let acct = ceo
+        .ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current", "opening_balance": "50000" })))
+        .await;
+    let csv = "Date;Description;Reference;Debit;Credit\n\
+               05/12/2026;TRANSFER LINA EC-00001;T1;12,967.50;\n\
+               06/12/2026;TRANSFER LINA;T2;100.00;\n";
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{}/import", id(&acct)),
+        Some(json!({ "content": csv, "filename": "dec" })),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={}", id(&acct)), None).await;
+    let line = |r: &str| id(lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == r).unwrap());
+    let s = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", line("T1")), None).await;
+    assert_eq!((s[0]["kind"].as_str(), s[0]["id"].as_str()), (Some("claim"), Some(c1_id.as_str())), "{s}");
+    let claim_link = json!({ "links": [{ "kind": "claim", "id": c1_id }] });
+    let (status, err) =
+        omar.call("POST", &format!("{bank}/transactions/{}/match", line("T2")), Some(claim_link.clone())).await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount"))
+    );
+    let mixed = json!({ "links": [{ "kind": "claim", "id": c1_id }, { "kind": "expense", "id": office["id"] }] });
+    let (status, err) = omar.call("POST", &format!("{bank}/transactions/{}/match", line("T1")), Some(mixed)).await;
+    assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("claims_only")));
+    omar.ok("POST", &format!("{bank}/transactions/{}/match", line("T1")), Some(claim_link.clone())).await;
+    let c1 = lina.ok("GET", &format!("{claims}/{c1_id}"), None).await;
+    assert_eq!((c1["status"].as_str(), c1["reimbursement"]["via"].as_str()), (Some("reimbursed"), Some("bank")));
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-12-31"), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::ZERO, "nothing owed any more");
+    let cash = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-12-01&to=2026-12-31&basis=cash"), None).await;
+    assert_eq!(num(&cash["operating_expenses"]), Decimal::new(1296250, 2), "cash basis: costs on the day reimbursed");
+    // Undoing the match owes it again; matching again settles it.
+    omar.ok("POST", &format!("{bank}/transactions/{}/reset", line("T1")), None).await;
+    assert_eq!(lina.ok("GET", &format!("{claims}/{c1_id}"), None).await["status"], "approved");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-12-31"), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::new(1296750, 2));
+    omar.ok("POST", &format!("{bank}/transactions/{}/match", line("T1")), Some(claim_link)).await;
+    assert_eq!(lina.ok("GET", &format!("{claims}/{c1_id}"), None).await["status"], "reimbursed");
+
+    // --- Reimbursed with a payroll run, outside the WPS file -------------------------------------------
+    omar.ok("POST", &format!("{claims}/{c2_id}/submit"), None).await;
+    ceo.ok("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({}))).await;
+    let c2 = ceo.ok("POST", &format!("{claims}/{c2_id}/approve"), Some(json!({}))).await;
+    assert_eq!(c2["total_aed"], "315.00");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/payroll/settings"),
+        Some(json!({ "employer_id": "1234567", "routing_code": "803320101" })),
+    )
+    .await;
+    let employee = ceo
+        .ok(
+            "POST",
+            &format!("{base}/employees"),
+            Some(json!({ "name": "Omar Saleh", "person_id": "12345678", "nationality": "EG", "joining_date": "2025-01-01",
+                         "routing_code": "803320101", "iban": "AE070331234567890123456", "basic": "6000", "housing": "0",
+                         "transport": "0", "other_allowances": "0" })),
+        )
+        .await;
+    let run_ = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let rid = id(&run_);
+    let to_run = json!({ "run_id": rid, "employee_id": employee["id"] });
+    assert_eq!(
+        omar.call("PUT", &format!("{claims}/{c2_id}/payroll"), Some(to_run.clone())).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _) = ceo
+        .call("PUT", &format!("{claims}/{c2_id}/payroll"), Some(json!({ "run_id": rid, "employee_id": c1_id })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "the employee must be on the run");
+    ceo.ok("PUT", &format!("{claims}/{c2_id}/payroll"), Some(to_run)).await;
+    let r = ceo.ok("GET", &format!("{base}/payroll/runs/{rid}"), None).await;
+    assert_eq!(
+        (r["totals"]["reimbursements"].as_str(), r["totals"]["net"].as_str()),
+        (Some("315.00"), Some("6000.00"))
+    );
+    // A claim in a run is not for the bank any more.
+    let s = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", line("T2")), None).await;
+    assert!(!s.as_array().unwrap().iter().any(|c| c["id"] == c2_id.as_str()));
+    ceo.ok("POST", &format!("{base}/payroll/runs/{rid}/approve"), None).await;
+    let sif = ceo.ok("GET", &format!("{base}/payroll/runs/{rid}/sif"), None).await;
+    let sif = sif["content"].as_str().unwrap();
+    assert!(sif.contains(",6000.00,0.00,") && sif.contains(",1,6000.00,AED,"), "WPS pays salaries only: {sif}");
+    let paid = ceo.ok("POST", &format!("{base}/payroll/runs/{rid}/paid"), Some(json!({ "date": "2026-12-28" }))).await;
+    assert_eq!(paid["reimbursements"][0]["status"], "reimbursed");
+    let c2 = omar.ok("GET", &format!("{claims}/{c2_id}"), None).await;
+    assert_eq!((c2["status"].as_str(), c2["reimbursement"]["date"].as_str()), (Some("reimbursed"), Some("2026-12-28")));
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-12-31"), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::from(20), "only Sara's parking is still owed");
+    // An accountant's books clear the payroll reimbursement too (payroll postings are admin-only).
+    let bs = omar.ok("GET", &format!("{l}/balance-sheet?as_of=2026-12-31"), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::from(20));
+
+    // Deleting a draft run gives its claims back.
+    let jan = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
+    let to_jan = json!({ "run_id": jan["id"], "employee_id": employee["id"] });
+    ceo.ok("PUT", &format!("{claims}/{c3_id}/payroll"), Some(to_jan)).await;
+    ceo.ok("DELETE", &format!("{base}/payroll/runs/{}", id(&jan)), None).await;
+    let c3 = sara.ok("GET", &format!("{claims}/{c3_id}"), None).await;
+    assert_eq!((c3["status"].as_str(), c3["payroll_run_id"].is_null()), (Some("approved"), true));
+}

@@ -93,6 +93,10 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   purchase. Supplier e-invoices are matched to open orders ([details](docs/PURCHASING.md)).
 - **Expense approvals** (optional): accountants' expenses, and admins' above a threshold, wait for an admin
   or the owner. Until approved they stay out of the VAT return, the books and Corporate Tax.
+- **Employee expense claims**: staff photograph out-of-pocket receipts on their phone and submit a claim;
+  an admin or the owner approves or rejects it. Input VAT is recovered only with a valid tax invoice, and
+  the claim is reimbursed by a matched bank payment or with the payroll, outside the WPS file
+  ([details](docs/EXPENSE-CLAIMS.md)).
 - A **document inbox**: upload photos (straight from the phone camera) or PDFs of receipts and supplier
   invoices. Photos are read on the device, or by your AI provider. You review them and save them as
   expenses, with the original attached.
@@ -426,6 +430,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/pdf.rs                          bilingual PDF documents
   src/expenses.rs                     purchases, input VAT, receipt attachments, approvals
   src/purchasing.rs                   purchase orders and receipts into stock
+  src/claims.rs                       employee expense claims: receipts, approval, reimbursement
   src/inbound.rs                      incoming supplier e-invoices, sealed provider inbox
   src/documents.rs                    document inbox (photos/PDF → expenses)
   src/items.rs                        catalogue, stock, moving-average cost
@@ -496,7 +501,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Double-entry ledger, accruals and prepayments, fixed assets, bank statement import and reconciliation
 - [x] Payroll with WPS files and gratuity; Corporate Tax computation on the accrual or cash basis
 - [x] Passkeys (WebAuthn PRF) and email verification; MCP server, OAuth and API tokens; voice control
-- [x] Purchase orders with receipts into stock; expense approvals
+- [x] Purchase orders with receipts into stock; expense approvals; employee expense claims
 - [x] Projects, time tracking and timesheets with invoicing of unbilled work and profitability
 - [x] Multiple instances (shared rate limits and replay protection), security alerts, JSON logs,
       dependency and code scanning

@@ -498,3 +498,13 @@ test('panel translations: real keys, the same placeholders, official labels left
 		}
 	}
 });
+
+import { fromScan } from './claims.ts';
+
+test('expense claim: a scanned receipt becomes the total paid and a guessed tax document', () => {
+	const r = fromScan({ supplier_name: 'Carrefour', supplier_trn: '100111222333003', net_amount: '100.00', vat_amount: '5.00', description: 'Printer paper', category: 'office' });
+	assert.deepEqual(r, { supplier_name: 'Carrefour', supplier_trn: '100111222333003', category: 'office', amount: '105.00', vat_amount: '5.00', notes: 'Printer paper', vat_document: 'simplified' });
+	assert.equal(fromScan({ net_amount: '42.50', vat_amount: '0.00' }).vat_document, 'none', 'no VAT, no tax invoice');
+	assert.equal(fromScan({ supplier_name: 'Taxi', net_amount: '50' }).amount, '50.00');
+	assert.equal(fromScan({}).amount, undefined);
+});

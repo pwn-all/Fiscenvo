@@ -334,7 +334,7 @@ export type ExpenseInput = {
 	capitalize?: boolean;
 	useful_life_months?: number;
 	paid_at?: string;
-	payment_method?: 'bank_transfer' | 'card' | 'credit_card' | 'cheque' | 'cash';
+	payment_method?: 'bank_transfer' | 'card' | 'credit_card' | 'cheque' | 'cash' | 'employee';
 	deductibility?: string;
 	private_percent?: string;
 	connected_person?: boolean;

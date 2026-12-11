@@ -61,7 +61,7 @@ fn now() -> String {
 }
 
 /// `1234567.8` → `1,234,567.80`, as in customer emails.
-fn grouped(d: Decimal) -> String {
+pub(crate) fn grouped(d: Decimal) -> String {
     let s = format!("{:.2}", round2(d).abs());
     let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
     let mut out = String::new();

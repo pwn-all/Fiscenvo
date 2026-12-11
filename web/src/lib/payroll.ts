@@ -44,7 +44,9 @@ export type Run = {
 	month: string;
 	status: RunStatus;
 	lines: RunLine[];
-	totals: { employees: number; gross: string; deductions: string; net: string };
+	totals: { employees: number; gross: string; deductions: string; net: string; reimbursements?: string };
+	/** Expense claims paid with the run, outside the WPS file. */
+	reimbursements?: import('./claims.ts').RunReimbursement[];
 	approved_by?: string;
 	approved_at?: string;
 	paid_on?: string;

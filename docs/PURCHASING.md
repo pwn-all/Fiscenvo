@@ -75,6 +75,8 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
   first.
 - **Emails:** approvers get an email when an expense is submitted. The submitter gets one when it is
   approved or rejected, with the reason.
+- **Employee expense claims** use the same approvers (admins and the owner, never on their own claim
+  except the owner) but always need a decision: see [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md).
 - **AI:** the in-app agent and MCP clients can list the queue (`list_expense_approvals`) but never approve
   or reject. That stays a human decision in the app.
 - **Storage:** the state (`expenses.approval`) and the submitter (`expenses.submitted_by`) are plaintext,

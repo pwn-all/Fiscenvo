@@ -14,7 +14,7 @@ use crate::company::{CompanyCtx, Role};
 use crate::error::AppResult;
 use crate::ledger::{Basis, Posting};
 use crate::{
-    AppState, agent, bank, bankfeeds, budgets, consolidation, contracts, corporate_tax, crm, faf, inbound,
+    AppState, agent, bank, bankfeeds, budgets, claims, consolidation, contracts, corporate_tax, crm, faf, inbound,
     integrations, items, ledger, migrate, packs, passkeys, payroll, projects, purchasing, reports, sales, smtp, voice,
 };
 
@@ -67,6 +67,7 @@ const TOOLSETS: &[&[Tool]] = &[
     budgets::TOOLS,
     projects::TOOLS,
     purchasing::TOOLS,
+    claims::TOOLS,
     crm::TOOLS,
     contracts::TOOLS,
 ];
@@ -125,6 +126,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = purchasing::call(st, ctx, name, input).await {
+        return r;
+    }
+    if let Some(r) = claims::call(st, ctx, name, input).await {
         return r;
     }
     if let Some(r) = budgets::call(st, ctx, name, input).await {
@@ -212,6 +216,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     corporate_tax::ROTATED,
     projects::ROTATED,
     purchasing::ROTATED,
+    claims::ROTATED,
     budgets::ROTATED,
     reports::ROTATED,
     packs::ROTATED,
@@ -257,6 +262,7 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     let mut all: Vec<_> = items::postings(st, ctx).await?.into_iter().map(|p| (None, p)).collect();
     all.extend(bank::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     all.extend(payroll::postings(st, ctx).await?);
+    all.extend(claims::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     Ok(all)
 }
 
@@ -307,6 +313,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(corporate_tax::routes())
         .merge(projects::routes())
         .merge(purchasing::routes())
+        .merge(claims::routes())
         .merge(budgets::routes())
         .merge(reports::routes())
         .merge(packs::routes())

@@ -21,7 +21,7 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
   and talk to the e-invoicing provider. An attacker who controls the running server process can
   observe data of users who log in during that time.
 - **Metadata is plaintext:** user emails and display names, row counts, timestamps, invoice numbers,
-  draft/issued status, membership roles, expense dates, document file types and sizes, trash timestamps,
+  draft/issued status, membership roles, expense dates, expense claim numbers, statuses and claimants, document file types and sizes, trash timestamps,
   the tax calendar (VAT period length, period start, financial year end), filing statuses, and the next
   send day and delivery history (status, period, recipient count) of management packs. Reminders
   need the calendar while nobody is logged in. Everything a customer, line item, amount, address,

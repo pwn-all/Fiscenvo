@@ -7,7 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
 	import type { Expense, ExpenseInput } from '#lib/types.ts';
-	import type { AiBankSuggestion, BankAccount, BankSuggestion, BankTx, LedgerAccount } from '#lib/bank.ts';
+	import type { AiBankSuggestion, BankAccount, BankLink, BankSuggestion, BankTx, LedgerAccount } from '#lib/bank.ts';
 	import ExpenseForm from './ExpenseForm.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -77,6 +77,7 @@
 		}
 	}
 
+	const icon = (kind: BankLink['kind']) => (kind === 'invoice' ? 'file' : kind === 'claim' ? 'wallet' : 'receipt');
 	const accept = (s: BankSuggestion) =>
 		act(() => post<BankTx>(`${base}/match`, { links: [{ kind: s.kind, id: s.id }] }), t('bank.matched'));
 
@@ -163,8 +164,8 @@
 			{#if tx.status === 'matched'}
 				<span class="label">{t('bank.matched_to')}</span>
 				{#each tx.links as l (l.id)}
-					<a class="row" href={l.kind === 'invoice' ? `/c/${cid}/invoices/${l.id}` : `/c/${cid}/expenses?open=${l.id}`}>
-						<Icon name={l.kind === 'invoice' ? 'file' : 'receipt'} size={16} />{tc('bank.kind', l.kind)} {l.label}
+					<a class="row" href={l.kind === 'invoice' ? `/c/${cid}/invoices/${l.id}` : `/c/${cid}/${l.kind === 'claim' ? 'claims' : 'expenses'}?open=${l.id}`}>
+						<Icon name={icon(l.kind)} size={16} />{tc('bank.kind', l.kind)} {l.label}
 					</a>
 				{/each}
 			{:else if tx.status === 'categorised'}
@@ -201,7 +202,7 @@
 				<ul class="list sugg">
 					{#each suggestions as s, i (s.id)}
 						<li class="row">
-							<Icon name={s.kind === 'invoice' ? 'file' : 'receipt'} size={18} />
+							<Icon name={icon(s.kind)} size={18} />
 							<span class="grow stack tight">
 								<span class="strong">{s.label}</span>
 								<span class="small muted">{s.detail} · {s.reasons.map((r) => tc('bank.reason', r)).join(', ')}</span>

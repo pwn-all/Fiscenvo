@@ -21,6 +21,8 @@
 	let logo = $state<string | null>(null);
 	// Expenses this member can approve, plus their own rejected ones (shown on the Approvals entry).
 	let approvalCount = $state(0);
+	// Expense claims this member can decide, plus their own rejected ones.
+	let claimCount = $state(0);
 	let sheet: HTMLDialogElement;
 	let companyMenu: HTMLElement;
 	let accountMenu: HTMLElement;
@@ -60,6 +62,10 @@
 	}
 
 	function refreshApprovals(id: string) {
+		get<{ to_decide: number; rejected: number }>(`/api/companies/${id}/claims/count`).then(
+			(c) => (claimCount = c.to_decide + c.rejected),
+			() => {}
+		);
 		if (app.company?.role === 'viewer') return void (approvalCount = 0);
 		get<{ pending: number; rejected: number }>(`/api/companies/${id}/expense-approvals/count`).then(
 			(c) => (approvalCount = c.pending + c.rejected),
@@ -91,6 +97,7 @@
 				documents,
 				link('/purchases', t('nav.incoming'), 'inbox'),
 				link('/purchase-orders', t('nav.purchase_orders'), 'cart'),
+				{ ...link('/claims', t('nav.claims'), 'wallet'), badge: claimCount },
 				{ ...link('/approvals', t('nav.approvals'), 'approve'), badge: approvalCount }
 			]
 		},

@@ -25,6 +25,7 @@ Each module documents its own endpoints and behaviour:
 | FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`) |
 | Incoming e-invoices | [INBOUND.md](INBOUND.md) |
 | Purchase orders and expense approvals | [PURCHASING.md](PURCHASING.md) |
+| Employee expense claims (`/claims`, receipts, approval, reimbursement by bank match or payroll) | [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#api) |
 | Passkeys and email verification | [PASSKEYS.md](PASSKEYS.md) |
 | API tokens, OAuth 2.1, MCP | [INTEGRATIONS.md](INTEGRATIONS.md) |
 | Zapier and Make apps, REST hooks (`POST /hooks`, `DELETE /hooks/:id`) | [ZAPIER-MAKE.md](ZAPIER-MAKE.md) |
@@ -243,6 +244,7 @@ re-grant by one of their admins.
 | Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | |
 | Edit company profile and e-invoicing settings, invite and revoke accountant/viewer, audit log | ✓ | ✓ | | |
 | Invite and revoke admins, rotate keys, new recovery key | ✓ | | | |
+| Submit own expense claims (seeing only their own); approve others' claims: admin and owner ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)) | ✓ | ✓ | ✓ | ✓ |
 
 ## Companies
 
@@ -644,6 +646,7 @@ type ExpenseInput = {
   treatment: ExpenseTreatment;
   recoverable_percent: string;  // 0..100, default 100. Suggest 0 for entertainment and vehicles (blocked input tax)
   notes?: string;
+  payment_method?: "bank_transfer" | "card" | "credit_card" | "cheque" | "cash" | "employee"; // employee: owed to them (2210), see EXPENSE-CLAIMS.md
   credit_note?: boolean;        // a supplier credit note: amounts as printed, every total counts negative
 };
 type Expense = ExpenseInput & {

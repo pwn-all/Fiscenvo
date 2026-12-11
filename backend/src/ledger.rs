@@ -48,6 +48,7 @@ pub mod acct {
     pub const PAYABLES: &str = "2000";
     pub const VAT_OUTPUT: &str = "2100";
     pub const SALARIES_PAYABLE: &str = "2200";
+    pub const EMPLOYEE_CLAIMS: &str = "2210";
     pub const GRATUITY_PROVISION: &str = "2300";
     pub const DEFERRED_REVENUE: &str = "2400";
     pub const ACCRUED_EXPENSES: &str = "2500";
@@ -102,6 +103,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::PAYABLES, "Accounts payable", AccountType::Liability),
     (acct::VAT_OUTPUT, "VAT payable (output)", AccountType::Liability),
     (acct::SALARIES_PAYABLE, "Salaries payable", AccountType::Liability),
+    (acct::EMPLOYEE_CLAIMS, "Employee reimbursements payable", AccountType::Liability),
     (acct::GRATUITY_PROVISION, "End-of-service gratuity provision", AccountType::Liability),
     (acct::DEFERRED_REVENUE, "Deferred revenue and customer advances", AccountType::Liability),
     (acct::ACCRUED_EXPENSES, "Accrued expenses", AccountType::Liability),
@@ -528,6 +530,15 @@ fn imported_invoice_postings(s: &Stored, cutover: Date) -> Vec<Posting> {
         .collect()
 }
 
+/// The account an expense's payment leaves: cash, 2210 owed to the employee who paid it, else the bank.
+fn paid_from(method: Option<&str>) -> &'static str {
+    match method {
+        Some("cash") => acct::CASH,
+        Some("employee") => acct::EMPLOYEE_CLAIMS,
+        _ => acct::BANK,
+    }
+}
+
 /// Cost of an expense in AED: net plus the VAT that cannot be recovered.
 pub fn expense_cost(e: &StoredExpense) -> Decimal {
     let t = e.data.totals();
@@ -558,7 +569,7 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
         let Some(paid) = paid else { return Vec::new() };
         let t = d.totals();
         let to_pay = t.net_aed + t.vat_aed;
-        let money = if d.payment_method.as_deref() == Some("cash") { acct::CASH } else { acct::BANK };
+        let money = paid_from(d.payment_method.as_deref());
         let memo = format!("Paid: {}", d.supplier_name);
         let reference = d.document_number.clone().unwrap_or_default();
         return vec![entry(
@@ -571,12 +582,22 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
         )];
     }
     let (Some(date), Some(paid)) = (v::parse_date(&d.date), d.paid_date()) else { return Vec::new() };
+    // Paid by an employee (an expense claim): owed to them from its date; the cash basis counts it when
+    // the company reimburses them (`paid_at`, set by the reimbursement), not before.
+    let paid = match (d.payment_method.as_deref(), basis) {
+        (Some("employee"), Basis::Accrual) => date,
+        (Some("employee"), Basis::Cash) => match d.paid_at.as_deref().and_then(v::parse_date) {
+            Some(p) => p,
+            None => return Vec::new(),
+        },
+        _ => paid,
+    };
     let t = d.totals();
     let cost = expense_cost(e);
     let account = expense_account(&d.category);
     let reference = d.document_number.clone().unwrap_or_default();
     let memo = format!("{}: {}", d.supplier_name, d.description);
-    let money = if d.payment_method.as_deref() == Some("cash") { acct::CASH } else { acct::BANK };
+    let money = paid_from(d.payment_method.as_deref());
     let reverse_charge = matches!(d.treatment.as_str(), "reverse_charge" | "import_goods");
     // Self-assessed VAT is owed to the FTA, not paid to the supplier.
     let (self_assessed, to_pay) =
@@ -2200,6 +2221,22 @@ mod tests {
         all_balanced(&cash);
         let pl26 = pl_of(&cash, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Cash);
         assert_eq!(pl26.account(acct::RENT), d("120000"));
+    }
+
+    #[test]
+    fn employee_paid_expense_is_owed_to_them_until_reimbursed() {
+        let mut taxi = expense("2026-11-10", "100", "travel", |e| e.payment_method = Some("employee".into()));
+        let acc = expense_postings(&taxi, Basis::Accrual);
+        all_balanced(&acc);
+        assert_eq!((acc.len(), acc[0].date), (1, day("2026-11-10")));
+        assert!(acc[0].lines.iter().any(|l| l.account == acct::EMPLOYEE_CLAIMS && l.credit == d("105")));
+        assert!(expense_postings(&taxi, Basis::Cash).is_empty(), "cash basis: nothing before reimbursement");
+        taxi.data.paid_at = Some("2026-12-05".into());
+        let again = expense_postings(&taxi, Basis::Accrual);
+        assert_eq!(format!("{again:?}"), format!("{acc:?}"), "accrual ignores the reimbursement date");
+        let cash = expense_postings(&taxi, Basis::Cash);
+        assert_eq!(cash[0].date, day("2026-12-05"));
+        assert!(cash[0].lines.iter().any(|l| l.account == acct::EMPLOYEE_CLAIMS && l.credit == d("105")));
     }
 
     #[test]

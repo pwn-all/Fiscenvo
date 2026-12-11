@@ -12,7 +12,7 @@ exchange rate. Code: `backend/src/ledger.rs`; UI: **Accounting** (`/c/:cid/accou
 Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Accrued income,
 1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1500 Property and equipment,
 1590 Accumulated depreciation, 2000 Payables, 2100 VAT payable, 2200 Salaries payable,
-2300 Gratuity provision, 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
+2210 Employee reimbursements payable, 2300 Gratuity provision, 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
 2600 Corporate Tax payable, 3000 Share capital, 3100 Retained earnings, 3200 Owner drawings,
 4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 6100–7900 operating
 costs (one per expense category, 7200 Depreciation, 7250 Capital purchases expensed on the cash
@@ -52,6 +52,11 @@ Cash: rent in 2026 = 120,000.
 An expense paid on its date credits the bank (or cash when `payment_method` is `cash`). With a later
 `paid_at` the accrual books go through **2000 Payables**; the cash basis uses `paid_at` only: the
 day a transfer left, a cheque cleared, or a credit card bill was settled.
+
+An expense paid by an employee (`payment_method: "employee"`, the receipts of an approved expense claim)
+credits **2210 Employee reimbursements payable** on its date. The reimbursement (a matched bank line or a
+paid payroll run) debits 2210 and credits the account the money left. On the cash basis the expense counts
+only once reimbursed: its `paid_at` is set to the reimbursement date. See [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#ledger).
 
 Reverse-charge and import VAT is booked as both input (recoverable part, 1300) and output (2100);
 VAT that cannot be recovered is part of the cost, for every treatment.

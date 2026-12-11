@@ -1,0 +1,255 @@
+# Employee expense claims
+
+Staff who pay for something for the company out of their own pocket (a taxi, a client lunch, office
+supplies) claim the money back. They photograph each receipt on their phone, check the fields, and
+submit the claim. An approver approves or rejects it. An approved claim is booked as expenses owed to
+the employee and is then reimbursed by bank transfer or with the next payroll run.
+
+UI: **Purchases → Expense claims** (`/c/:cid/claims`). Code: `backend/src/claims.rs`.
+
+## Who does what
+
+| | Claimant | Approver |
+| - | - | - |
+| Role | Any member, viewers included | Admins and the owner |
+| Sees | Their own claims only | Every claim |
+| Can | Create, fill, submit and delete their drafts; change and resubmit a rejected claim | Approve or reject (a reason is required to reject); pay a claim with a payroll run |
+
+- **Minimum role: viewer.** A claim changes no books until an approver approves it. Staff who only need
+  to claim expenses can therefore get the lowest role.
+  - Limitation: viewers can still read the rest of the company, as before. There is no "claims only"
+    role.
+- **Hidden from other members.** Another member's claim answers `404`, its receipts and photos
+  included.
+  - Accountants still see an approved claim in bank suggestions (number, claimant name, amount), because
+    they reconcile the payment.
+  - Accountants and viewers also see the booked expenses, like any other expense.
+- **Approvers.** The same roles as expense approvals ([PURCHASING.md](PURCHASING.md)): admins and the
+  owner decide, and nobody decides on their own claim except the owner.
+  - The approvals on/off switch and the AED threshold do not apply to claims: a claim always needs a
+    decision, because it asks for money.
+
+## Statuses
+
+draft → submitted → approved → reimbursed, or submitted → rejected → (changed) → submitted.
+
+- Only the claimant changes a claim, and only a draft or a rejected one (`409 not_editable` otherwise).
+- Submitting needs at least one receipt (`422 receipts: required`).
+- A claim holds at most 50 receipts.
+- Numbers are `EC-00001`, per company, and are never reused.
+
+## Receipts
+
+Each receipt has the fields below. A receipt photo or PDF (PNG, JPEG, WebP or PDF, 5 MiB) is kept,
+encrypted, with the receipt.
+
+| Field | Notes |
+| ----- | ----- |
+| Merchant, date | Required |
+| Total paid | VAT included, in the receipt's currency |
+| VAT | As printed on the receipt; 0 if none |
+| Kind of receipt (`vat_document`) | `full`, `simplified` or `none`; see [Input VAT](#input-vat) |
+| Category, project, notes ("what was it for?") | Optional, except the category |
+| Merchant TRN, receipt number, country, currency and exchange rate | Optional. Foreign currency needs the rate the card was charged at |
+
+**Reading the receipt.** The receipt reader of the expense form and the document inbox does this:
+
+- **Scan receipt** reads the photo on the phone: OCR, plus Chrome's built-in model when the phone has
+  it. Nothing is uploaded until the receipt is saved.
+- **Read with cloud AI** sends the file to the company's AI provider. It is only offered when an admin
+  switched AI on (`POST /claims/extract`).
+
+The values read are suggestions, highlighted for the claimant to check. A receipt that shows the
+seller's TRN and VAT is assumed to be a simplified tax invoice.
+
+## Input VAT
+
+An approved receipt becomes an expense. Its VAT is recoverable input tax only when **all** of these hold.
+Otherwise the VAT is part of the cost.
+
+1. The company is VAT registered (company profile).
+2. The receipt is a **tax invoice**. Federal Decree-Law No. 8 of 2017 on VAT, Art. 55(1), makes recovery
+   depend on receiving and keeping the tax invoice. Under the Executive Regulation (Cabinet Decision
+   No. 52 of 2017, as amended by Cabinet Decision No. 100 of 2024) this is either:
+   - a **full tax invoice** (Art. 59(1)), which names the recipient, the company, with its TRN when it is
+     a Registrant. Staff ask for one at the counter. Recoverable at any amount;
+   - a **simplified tax invoice** (Art. 59(2)): the words "Tax Invoice", the supplier's name, address and
+     TRN, the date, a description, and the total and the tax in AED. Under Art. 59(5) a supplier may issue
+     one to a Registrant only when the supply is at most **AED 10,000**. Above that, a simplified invoice
+     does not support recovery.
+     - The app compares the total paid, VAT included, in AED. This is the conservative reading: a supply
+       of exactly AED 10,000 before VAT counts as over the limit.
+3. The seller is in the UAE and the receipt shows its **TRN**. A foreign seller's VAT is never UAE input
+   tax, so the whole amount is booked as the cost, out of scope.
+4. The category is not **entertainment** or **motor vehicles**. These are blocked by Executive Regulation
+   Art. 53(1)(a)–(b), as for every expense. Where an exception applies (for example staff entertainment
+   under a documented policy), an accountant can change the recoverable share on the booked expense.
+
+How each receipt is booked:
+
+| Receipt | Treatment | Recoverable |
+| ------- | --------- | ----------- |
+| UAE seller, VAT shown, rules above met | standard: net = total − VAT | 100% (VAT 201 box 9) |
+| UAE seller, VAT shown, a rule not met | standard | 0%: the VAT is part of the cost |
+| No VAT, or a foreign seller | out of scope: net = total | none |
+
+The claim shows, per receipt, whether its VAT is recoverable before it is submitted.
+
+- The VAT return warns as usual: `expense_missing_trn` cannot happen, because a receipt without a TRN
+  never recovers.
+- Not modelled: partial exemption (input tax apportionment), and the 6-month payment condition of
+  Art. 55. Change the booked expense when they apply.
+
+## Approval and booking
+
+Approving books, in one transaction, every receipt as an approved expense:
+
+- `payment_method: "employee"`, so it is owed to the claimant, not paid by the company;
+- the receipt photo moves to the expense attachment;
+- a description of `EC-00001: <notes or merchant>`, and a note naming the claimant.
+
+The claim's total is frozen at approval: the expenses' totals in AED.
+
+- Approval is refused while a receipt is dated in a filed VAT period (`409 period_locked`), as for any
+  expense. Reject the claim so the claimant can move the receipt to the open period.
+- The approver's comment is optional. Rejecting needs a reason (`422 comment`).
+- Both decisions email the claimant. Submitting emails the approvers.
+- All emails go through the company's mail server or the instance one, in English and Arabic.
+
+### Ledger
+
+New account **2210 Employee reimbursements payable** (liability).
+
+| Event | Accrual basis | Cash basis |
+| ----- | ------------- | ---------- |
+| Claim approved (receipt date) | Dr cost (+ Dr 1300 recoverable VAT), Cr 2210 | — |
+| Reimbursed (payment date) | Dr 2210, Cr the bank account the money left | Dr cost (+ 1300), Cr 2210, and Dr 2210, Cr bank |
+
+- **Cash basis** (Ministerial Decision No. 114 of 2023): a cost counts when the company pays. That is
+  when the employee is reimbursed, not when they paid the merchant. Reimbursing sets the expenses'
+  `paid_at` to the payment date.
+- **Corporate Tax tags** (deductibility, private use) work as for any expense. Entertainment defaults
+  to client entertainment, which is 50% non-deductible; set staff entertainment on the expense where it
+  applies.
+
+## Reimbursement
+
+### By bank transfer
+
+Pay the claim's total, then match the bank line to the claim in **Bank → Reconcile**:
+
+- The reconcile panel suggests approved claims for money going out, scored by amount, the claimant's
+  name and the claim number in the bank text.
+- The match is a link of kind `claim`. It needs:
+  - the line, converted to AED at the account's rate, to equal the total of the claims it pays
+    (`422 links: allocations_must_equal_amount`);
+  - only claims, never claims mixed with invoices or expenses (`422 links: claims_only`).
+- The claim must be approved, not reimbursed yet, and not in a payroll run
+  (`422 links: claim_not_payable`).
+- One transfer can pay several claims.
+- Undoing the match makes the claims owed again (approved).
+- The expenses of a claim are never suggested on their own: the claim is what the bank pays.
+
+### With a payroll run
+
+An approver picks a **draft** payroll run and the employee on it, in the claim's **Reimburse** box:
+`PUT /claims/:id/payroll`.
+
+- **Outside the WPS file.** Under the Wage Protection System the salary information file (SIF) carries
+  wages. A reimbursement is not wages, so the SIF and the run's net pay leave it out
+  ([PAYROLL.md](PAYROLL.md)).
+  - The run page lists the claims under "Expense claims paid with this run", with their total.
+  - Transfer them separately, with the salary batch.
+- **Marking the run paid** marks its claims reimbursed in the same transaction. The payment date is
+  the run's, and the account is the payroll payment account (default 1010 Bank).
+- **Taking a claim out of a run** works while the run is a draft. Deleting a draft run, or replacing it
+  with an import, gives its claims back as approved.
+- The employee is chosen by hand. The claimant's member account and the payroll employee record are
+  not linked; the form pre-selects the employee with the same name.
+
+## API
+
+All under `/api/companies/:cid/claims`. A claim not visible to the member answers `404`.
+
+| Method | Path | Role | Body / result |
+| ------ | ---- | ---- | ------------- |
+| GET | `/claims` | any | `Claim[]`, newest first (own claims; every claim for approvers) |
+| GET | `/claims/count` | any | `{ to_decide, rejected }` for the navigation badge |
+| POST | `/claims` | any | `{ title? }` → `201 Claim` (draft) |
+| GET / PUT / DELETE | `/claims/:id` | any / claimant | `PUT { title }`; `DELETE` a draft or rejected claim → `204` |
+| POST | `/claims/:id/receipts` | claimant | `ReceiptInput & { file?: dataUrl }` → `201 Claim` |
+| PUT / DELETE | `/claims/:id/receipts/:rid` | claimant | `ReceiptInput & { file? }` (without `file` the photo stays) → `Claim` |
+| GET | `/claims/:id/receipts/:rid/file` | any | The receipt photo or PDF (after approval, the expense's attachment) |
+| POST | `/claims/extract` | any | `{ file }` → the expense reader's `{ suggestion, confidence, notes }` (AI on) |
+| POST | `/claims/:id/submit` | claimant | draft or rejected → submitted |
+| POST | `/claims/:id/approve` | admin | `{ comment? }`; books the expenses |
+| POST | `/claims/:id/reject` | admin | `{ comment }` (required) |
+| PUT | `/claims/:id/payroll` | admin | `{ run_id, employee_id }`, or `{ run_id: null }` to take it out |
+
+```ts
+type ReceiptInput = {
+  date: string; supplier_name: string; supplier_trn?: string; supplier_country: string; // default "AE"
+  document_number?: string; category: ExpenseCategory; currency: string; exchange_rate?: string;
+  amount: string;        // total paid, VAT included, > 0
+  vat_amount: string;    // 0..amount
+  vat_document: "full" | "simplified" | "none";
+  project_id?: string; notes?: string;
+};
+type Claim = {
+  id: string; number: string; title: string; status: "draft" | "submitted" | "rejected" | "approved" | "reimbursed";
+  claimant: string | null; claimant_name: string | null; mine: boolean; can_decide: boolean; total_aed: string;
+  receipts: (ReceiptInput & { id: string; has_file: boolean; file_type?: string; expense_id?: string;
+                               total_aed: string; vat_recoverable: boolean })[];
+  submitted_at?: string; decision?: { status: string; by: string; by_name: string; at: string; comment?: string };
+  payroll_run_id?: string; employee_id?: string;
+  reimbursement?: { via: "bank" | "payroll"; date: string; account: string; source_id: string };
+};
+```
+
+**Errors:**
+
+| Code | Meaning |
+| ---- | ------- |
+| `409 not_editable` | The claim is no longer a draft or rejected |
+| `409 not_submitted` | The claim is not waiting for a decision |
+| `409 own_claim` | An admin tried to decide on their own claim |
+| `409 not_payable` | The claim is not approved, or already reimbursed |
+| `409 not_draft` | The payroll run is no longer a draft |
+| `409 claim_changed` | Someone else changed the claim at the same moment |
+| `409 period_locked` | A receipt is dated in a filed VAT period |
+| `422 employee_id: not_in_run` | The employee is not on the run |
+
+**Related endpoints:**
+
+- `GET /payroll/runs/:id` returns `reimbursements: [{ claim_id, number, claimant_name, employee_id,
+  amount, status }]` and `totals.reimbursements`.
+- Bank `POST /transactions/:id/match` accepts `{ kind: "claim", id }` links.
+
+**API tokens:**
+
+- `submit` and `approve` need the `full` scope, like every critical verb.
+- Reading needs `read`. Other writes need `write`.
+
+**Assistant and MCP:** `list_expense_claims` (read; an optional `status` filter) lists what the member
+may see. Deciding stays a human action in the app.
+
+## Storage and security
+
+- **Encrypted** with the company key and re-encrypted on key rotation:
+  - claims (`expense_claims.data`: title, decision, frozen total, payroll employee, reimbursement);
+  - receipts (`expense_claim_receipts.data`);
+  - receipt photos (`expense_claim_receipts.file_enc`, until approval moves them to the expense).
+- **Plaintext metadata:** the claim number, status, claimant, payroll run link and timestamps.
+- **Audit log** (identifiers only): `claim.created`, `claim.submitted`, `claim.approved`,
+  `claim.rejected`, `claim.deleted`, `claim.payroll_set`, `claim.reimbursed`, plus `expense.created` per
+  booked receipt.
+- **Migration:** `0055_expense_claims.sql` adds the two tables and `companies.claim_seq`. It is safe on
+  existing data.
+
+## Not included
+
+- Mileage and per-diem allowances.
+- Advances to employees.
+- Part reimbursements.
+- Approval chains with more than one level.
+- An email when a claim is reimbursed: the claimant sees the status in the app.

@@ -411,6 +411,12 @@ async fn load_run(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Run> {
 /// a draft, a second approval) is a conflict, never a silent success.
 async fn save_run(st: &AppState, ctx: &CompanyCtx, run: &Run, from: &str) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    save_run_in(&mut tx, ctx, run, from).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn save_run_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: &Run, from: &str) -> AppResult<()> {
     let done = sqlx::query(
         "UPDATE payroll_runs SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2 AND status = $5",
     )
@@ -419,13 +425,39 @@ async fn save_run(st: &AppState, ctx: &CompanyCtx, run: &Run, from: &str) -> App
     .bind(&run.status)
     .bind(seal_doc(&ctx.dek, "payroll_runs", run.id, &run.data))
     .bind(from)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
     if done.rows_affected() == 0 {
         return Err(AppError::conflict("run_changed", "This payroll run was changed or replaced meanwhile; reload it"));
     }
-    tx.commit().await?;
     Ok(())
+}
+
+/// A draft run an expense claim can be paid with, and (when given) an employee on it.
+pub(crate) async fn ensure_draft_run(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    employee: Option<Uuid>,
+) -> AppResult<()> {
+    let run = load_run(st, ctx, id).await.map_err(|_| AppError::field("run_id", "not_found"))?;
+    if run.status != "draft" {
+        return Err(AppError::conflict("not_draft", "Only a draft payroll run can take or give back a claim"));
+    }
+    if employee.is_some_and(|e| !run.data.lines.iter().any(|l| l.employee_id == e)) {
+        return Err(AppError::field("employee_id", "not_in_run"));
+    }
+    Ok(())
+}
+
+/// The run with the expense claims it reimburses (paid with it, outside the WPS file).
+async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value> {
+    let mut j = run.to_json();
+    let claims = crate::claims::for_run(st, ctx, run.id).await?;
+    let total: Decimal = claims.iter().filter_map(|c| c["amount"].as_str()?.parse::<Decimal>().ok()).sum();
+    j["reimbursements"] = json!(claims);
+    j["totals"]["reimbursements"] = json!(round2(total));
+    Ok(j)
 }
 
 async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<PayrollSettings> {
@@ -845,7 +877,7 @@ struct MonthIn {
 
 async fn post_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<MonthIn>) -> AppResult<Response> {
     let run = create_run(&st, &ctx, &req.month).await?;
-    Ok((StatusCode::CREATED, Json(run.to_json())).into_response())
+    Ok((StatusCode::CREATED, Json(run_json(&st, &ctx, &run).await?)).into_response())
 }
 
 async fn read_run(
@@ -854,7 +886,7 @@ async fn read_run(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    Ok(Json(load_run(&st, &ctx, id).await?.to_json()))
+    Ok(Json(run_json(&st, &ctx, &load_run(&st, &ctx, id).await?).await?))
 }
 
 #[derive(Deserialize)]
@@ -905,7 +937,7 @@ async fn update_run(
     e.finish()?;
     save_run(&st, &ctx, &run, "draft").await?;
     ctx.audit(&st.db, "payroll.run_updated", json!({ "run_id": id })).await;
-    Ok(Json(run.to_json()))
+    Ok(Json(run_json(&st, &ctx, &run).await?))
 }
 
 async fn delete_run(
@@ -932,7 +964,8 @@ async fn post_approve(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(approve_run(&st, &ctx, id).await?.to_json()))
+    let run = approve_run(&st, &ctx, id).await?;
+    Ok(Json(run_json(&st, &ctx, &run).await?))
 }
 
 #[derive(Deserialize)]
@@ -955,9 +988,14 @@ async fn post_paid(
     run.status = "paid".into();
     run.data.paid_on = Some(date.to_string());
     run.data.paid_by = Some(ctx.auth.name.clone());
-    save_run(&st, &ctx, &run, "approved").await?;
-    ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "date": date })).await;
-    Ok(Json(run.to_json()))
+    let account = load_settings(&st, &ctx).await?.payment_account.unwrap_or_else(|| acct::BANK.into());
+    // The expense claims paid with the run are reimbursed in the same transaction.
+    let mut tx = ctx.begin(&st.db).await?;
+    save_run_in(&mut tx, &ctx, &run, "approved").await?;
+    let claims = crate::claims::settle_run(&mut tx, &ctx, id, date, &account).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "date": date, "claims": claims })).await;
+    Ok(Json(run_json(&st, &ctx, &run).await?))
 }
 
 async fn get_sif(
