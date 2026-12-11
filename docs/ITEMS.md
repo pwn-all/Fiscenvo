@@ -119,7 +119,7 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 | ----- | ----- | ------ |
 | Opening stock | 1200 Inventory | 3100 Retained earnings |
 | Receipt (owed to the supplier until billed) | 1200 Inventory | 2000 Payables |
-| Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis) | 2000 Payables | the expense's account (5000 for cost of sales) |
+| Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis, but never before the receipt) | 2000 Payables | the expense's account (5000 for cost of sales) |
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Credit note return (reasons A, D) | 1200 Inventory | 5000 Cost of sales |
@@ -132,7 +132,11 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 Every posting balances and takes its side of 1200 from the sign of the change; the 1200 balance equals
 the stock valuation (unit-tested). A receipt's own posting never changes when it is billed later, so a
 receipt in one period and its bill in the next leave no negative cost of sales behind: the goods are
-owed in between. A pending, rejected or deleted purchase leaves the receipt owed.
+owed in between. A pending, rejected or deleted purchase leaves the receipt owed. Goods paid for before
+they arrive are reclassified on arrival: a purchase booked in a filed VAT period is settled in the
+receipt's open period, and the filed period never changes. Linking a receipt to a purchase is refused
+(`409 period_locked`) when that settlement would still fall in a filed period (a receipt dated before
+a purchase in a filed period).
 
 ## Locations
 

@@ -701,11 +701,7 @@ fn billed_receipts(
         if amount <= Decimal::ZERO {
             continue;
         }
-        for basis in [Basis::Accrual, Basis::Cash] {
-            let Some(date) = ledger::expense_postings(e, basis).iter().find(|p| p.source == "expense").map(|p| p.date)
-            else {
-                continue;
-            };
+        for (basis, date) in clearing_dates(e, a.date) {
             let account = ledger::expense_account(&e.data.category);
             out.push((
                 Some(basis),
@@ -721,6 +717,19 @@ fn billed_receipts(
         }
     }
     out
+}
+
+/// When a billed receipt's debt is cleared, per basis: on the purchase's posting date (its date, or the
+/// payment date on the cash basis), but never before the receipt. Goods paid for in an earlier period are
+/// thus reclassified when they arrive, in the receipt's open period, and a filed period never changes.
+fn clearing_dates(e: &StoredExpense, receipt: Date) -> Vec<(Basis, Date)> {
+    [Basis::Accrual, Basis::Cash]
+        .into_iter()
+        .filter_map(|b| {
+            let posted = ledger::expense_postings(e, b).into_iter().find(|p| p.source == "expense")?;
+            Some((b, posted.date.max(receipt)))
+        })
+        .collect()
 }
 
 /// Inventory postings for the ledger (see `registry::module_postings`).
@@ -797,15 +806,12 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, mut m
     }
     m.location_id = Some(inventory::location_for(st, ctx, m.location_id).await?);
     if let Some(eid) = m.expense_id {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL)",
-        )
-        .bind(eid)
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?;
-        if !exists {
-            return Err(AppError::field("expense_id", "invalid"));
+        let bill = expenses::load_one(st, ctx, eid).await.map_err(|_| AppError::field("expense_id", "invalid"))?;
+        // The link adds the clearing entry; it must not land in a filed period either.
+        if let Some(d) = v::parse_date(&m.date) {
+            for (_, when) in clearing_dates(&bill, d) {
+                crate::filings::ensure_unlocked(&st.db, ctx.id, when).await?;
+            }
         }
     }
     let mut tx = ctx.begin(&st.db).await?;
