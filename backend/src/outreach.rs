@@ -2113,7 +2113,9 @@ async fn place(
         goal: p.data.body.strip_prefix(CALL_BRIEF).unwrap_or(&p.data.body).to_string(),
         // Campaign calls are recorded, and the opening says so (docs/OUTREACH.md "Compliance").
         context: json!({ "facts": facts, "disclosure": disclosure_call(&company), "tone": c.data.tone, "record": true }),
-        language: c.data.language.clone(),
+        // "auto" starts in English; the model switches when the customer speaks another language.
+        language: if c.data.language == "ar" { "ar".into() } else { "en".into() },
+        ui_language: "en".into(),
         campaign_target: Some(t.id),
     };
     let mut d = p.data;

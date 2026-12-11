@@ -5,7 +5,7 @@
 	import { page } from '$app/state';
 	import { get, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
-	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
+	import { i18n, intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { BrowserCall, type CallDetail, type CallInfo, type CallRow, type Said } from '#lib/calls.ts';
 	import type { Customer } from '#lib/types.ts';
@@ -21,7 +21,8 @@
 	let errors = $state<Record<string, string>>({});
 	let goal = $state(page.url.searchParams.get('goal') ?? '');
 	let phone = $state(untrack(() => customer.phone ?? ''));
-	let language = $state<'en' | 'ar'>(i18n.locale);
+	let language = $state<string>(i18n.locale);
+	let original = $state(false);
 	let voicemail = $state('');
 	let record = $state(false);
 	let busy = $state(false);
@@ -69,7 +70,7 @@
 		busy = true;
 		errors = {};
 		try {
-			const body = { customer_id: customer.id, goal, phone, language, voicemail: voicemail.trim() || undefined, record };
+			const body = { customer_id: customer.id, goal, phone, language, ui_language: i18n.locale, voicemail: voicemail.trim() || undefined, record };
 			const { id } = await post<{ id: string }>(base, body);
 			live = { id, provider: 'twilio', status: 'ringing', lines: [], tools: [], connecting: false };
 			toast(t('call.placed', { phone }));
@@ -102,7 +103,7 @@
 			await call.openMic();
 			// The page was left while the microphone prompt was open: release the mic, create nothing.
 			if (destroyed) return call.hangUp();
-			const r = await post<{ id: string; stream: string; token: string }>(`${base}/test`, { customer_id: customer.id, goal, language });
+			const r = await post<{ id: string; stream: string; token: string }>(`${base}/test`, { customer_id: customer.id, goal, language, ui_language: i18n.locale });
 			if (destroyed) return call.hangUp();
 			live = { id: r.id, provider: 'browser', status: 'in_progress', lines: [], tools: [], connecting: true };
 			browserCall = call;
@@ -141,6 +142,19 @@
 		browserCall?.hangUp();
 	});
 
+	// Language names in the app language; the app language and English first, then by name.
+	const languageOpts = $derived.by(() => {
+		const names = new Intl.DisplayNames([intlLocale()], { type: 'language' });
+		const first = [i18n.locale, 'en', 'ar'];
+		return (info?.languages ?? [])
+			.map((c) => ({ value: c, label: names.of(c) ?? c, rank: first.includes(c) ? first.indexOf(c) : first.length }))
+			.sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label, intlLocale()))
+			.map(({ value, label }) => ({ value, label }));
+	});
+	$effect(() => {
+		// Start in the app language when the model speaks it, otherwise English.
+		if (info && !info.languages.includes(language)) language = info.languages.includes(i18n.locale) ? i18n.locale : 'en';
+	});
 	const duration = (s: number | null) => (s == null ? '' : t('call.duration', { min: Math.floor(s / 60), sec: s % 60 }));
 	const ready = $derived(!!info?.realtime && !!goal.trim() && !live && !busy);
 </script>
@@ -167,15 +181,7 @@
 					{#if info.phone}
 						<Field id="call-phone" label={t('call.phone')} type="tel" bind:value={phone} dir="ltr" inputmode="tel" autocomplete="tel" hint={t('call.phone_hint')} error={errors.phone} />
 					{/if}
-					<Field
-						id="call-lang"
-						label={t('call.language')}
-						bind:value={language}
-						options={[
-							{ value: 'en', label: t('call.lang_en') },
-							{ value: 'ar', label: t('call.lang_ar') }
-						]}
-					/>
+					<Field id="call-lang" label={t('call.language')} bind:value={language} options={languageOpts} hint={t('call.language_hint')} error={errors.language} />
 				</div>
 				{#if info.phone}
 					<Field id="call-vm" label={t('call.voicemail')} type="textarea" rows={2} bind:value={voicemail} optional maxlength={400} hint={t('call.voicemail_hint')} />
@@ -247,9 +253,15 @@
 								{#if !open.transcript.length}
 									<p class="small muted">{t('call.no_transcript')}</p>
 								{:else}
+									{#if open.translation}
+										<div class="row between">
+											<span class="small muted">{original ? t('call.original_note') : t('call.translated_note')}</span>
+											<button type="button" class="btn ghost sm" onclick={() => (original = !original)}>{original ? t('call.show_translation') : t('call.show_original')}</button>
+										</div>
+									{/if}
 									<ol class="lines">
 										{#each open.transcript as l, i (i)}
-											<li class:me={l.who === 'customer'}><span class="small muted">{t(`call.who_${l.who}`)}</span><p dir="auto">{l.text}</p></li>
+											<li class:me={l.who === 'customer'}><span class="small muted">{t(`call.who_${l.who}`)}</span><p dir="auto">{open.translation && !original ? open.translation[i] : l.text}</p></li>
 										{/each}
 									</ol>
 								{/if}

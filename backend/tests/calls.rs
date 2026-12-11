@@ -283,7 +283,8 @@ fn field(form: &Value, key: &str) -> Vec<String> {
 
 /// Waits for the call's wrap-up to finish: ended, and `call.ended` audited (its last step).
 async fn wait_ended(db: &sqlx::PgPool, id: Uuid) {
-    for _ in 0..100 {
+    // Up to a minute: after a live call the summary and its translation come from a real model.
+    for _ in 0..600 {
         let ended: Option<bool> = sqlx::query_scalar(
             "SELECT ended_at IS NOT NULL AND EXISTS (SELECT 1 FROM audit_log WHERE action = 'call.ended' \
              AND details->>'call_id' = $1::text) FROM calls WHERE id = $1",
@@ -769,6 +770,7 @@ async fn a_browser_test_call_with_gemini_live() {
         .await;
     let info = s.ceo.ok("GET", &format!("{base}/calls/info"), None).await;
     assert_eq!((info["phone"].as_bool(), info["realtime"].as_bool()), (Some(false), Some(true)));
+    assert!(info["languages"].as_array().unwrap().len() > 70, "Gemini 3.8 Live holds calls in ~80 languages");
     let (status, err) = s
         .ceo
         .call("POST", &format!("{base}/calls"), Some(json!({ "customer_id": s.customer, "goal": "Say hello" })))
@@ -833,15 +835,17 @@ async fn a_browser_test_call_with_grok_voice() {
     s.ceo
         .ok("PUT", &format!("{base}/ai"), Some(json!({ "provider": "xai", "api_key": "xai-key", "consent": true })))
         .await;
-    assert_eq!(s.ceo.ok("GET", &format!("{base}/calls/info"), None).await["realtime"], true);
-    let test = s
-        .ceo
-        .ok(
-            "POST",
-            &format!("{base}/calls/test"),
-            Some(json!({ "customer_id": s.customer, "goal": "Ask about the balance" })),
-        )
-        .await;
+    let info = s.ceo.ok("GET", &format!("{base}/calls/info"), None).await;
+    assert_eq!(info["realtime"], true);
+    // Grok Voice's documented languages: Russian yes, Tamil no.
+    let langs = info["languages"].as_array().unwrap();
+    assert!(langs.contains(&json!("ru")) && !langs.contains(&json!("ta")), "{langs:?}");
+    let tamil = json!({ "customer_id": s.customer, "goal": "Ask about the balance", "language": "ta" });
+    let (status, err) = s.ceo.call("POST", &format!("{base}/calls/test"), Some(tamil)).await;
+    assert_eq!((status, err["fields"]["language"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("unsupported")));
+    let russian =
+        json!({ "customer_id": s.customer, "goal": "Ask about the balance", "language": "ru", "ui_language": "ru" });
+    let test = s.ceo.ok("POST", &format!("{base}/calls/test"), Some(russian)).await;
     let (id, token) =
         (test["id"].as_str().unwrap().parse::<Uuid>().unwrap(), test["token"].as_str().unwrap().to_string());
     let got = phone_line(s.addr, test["stream"].as_str().unwrap(), &token, true).await;
@@ -852,6 +856,10 @@ async fn a_browser_test_call_with_grok_voice() {
 
     let model = take(&s.fakes.model);
     let session = &model[0]["session"];
+    assert!(
+        session["instructions"].as_str().unwrap().contains("Start in Russian"),
+        "the chosen language opens the call"
+    );
     assert_eq!(
         (session["voice"].as_str(), session["turn_detection"]["type"].as_str()),
         (Some("eve"), Some("server_vad"))
@@ -877,7 +885,12 @@ async fn a_browser_test_call_with_grok_voice() {
 /// AED 1,050 in any way a voice model may write it.
 fn says_amount(t: &str) -> bool {
     let t = t.to_lowercase();
-    t.contains("1,050") || t.contains("1050") || t.contains("thousand") || t.contains("ألف")
+    t.contains("1,050")
+        || t.contains("1050")
+        || t.contains("1 050")
+        || t.contains("thousand")
+        || t.contains("ألف")
+        || t.contains("тысяч")
 }
 
 /// A simulated phone call against the real OpenAI Realtime, Grok Voice and Gemini Live models. The customer's
@@ -915,7 +928,9 @@ async fn live_simulated_call() {
                          "voice": { "input": "google", "output": "google" } })),
         )
         .await;
-    let question = "Hello, this is Oasis Retail. How much do we owe you right now, and which invoice is it?";
+    // The customer asks for Russian: the assistant switches and answers in Russian.
+    let question =
+        "Hello, this is Oasis Retail. Do you speak Russian? How much do we owe you right now, and which invoice is it?";
     let spoken =
         s.ceo.ok("POST", &format!("{base}/voice/speak"), Some(json!({ "text": question, "language": "en" }))).await;
     // A data URL ("data:audio/wav;base64,…"): decode the part after the comma.
@@ -948,9 +963,8 @@ async fn live_simulated_call() {
             .ok(
                 "POST",
                 &format!("{base}/calls/test"),
-                Some(
-                    json!({ "customer_id": s.customer, "goal": "Answer the customer's questions about their account" }),
-                ),
+                Some(json!({ "customer_id": s.customer, "goal": "Answer the customer's questions about their account",
+                             "ui_language": "ru" })),
             )
             .await;
         let id: Uuid = test["id"].as_str().unwrap().parse().unwrap();
@@ -1015,7 +1029,23 @@ async fn live_simulated_call() {
         let lines = d["transcript"].as_array().cloned().unwrap_or_default();
         let answered =
             lines.iter().any(|l| l["who"] == "assistant" && says_amount(l["text"].as_str().unwrap_or_default()));
-        let ok = tools.iter().any(|t| t == "get_account") && heard > 8000 && answered;
+        // The caller's app is in Russian: a Russian summary and a Russian line for every line said.
+        let cyrillic = |t: &str| t.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+        let translated = d["translation"]
+            .as_array()
+            .is_some_and(|t| t.len() == lines.len() && t.iter().all(|x| cyrillic(x.as_str().unwrap_or_default())));
+        println!("  [{provider}] summary: {} | translation: {}", d["summary"], d["translation"]);
+        let switched = lines.iter().any(|l| {
+            l["who"] == "assistant"
+                && cyrillic(l["text"].as_str().unwrap_or_default())
+                && says_amount(l["text"].as_str().unwrap_or_default())
+        });
+        let ok = tools.iter().any(|t| t == "get_account")
+            && heard > 8000
+            && answered
+            && switched
+            && cyrillic(d["summary"].as_str().unwrap_or_default())
+            && translated;
         println!(
             "[{}] {provider}: tools {tools:?}, {:.1} s of audio heard, first audio {:?} after the question started (question lasts {:?}), outcome {}, summary: {}",
             if ok { "PASS" } else { "FAIL" },

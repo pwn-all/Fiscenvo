@@ -45,6 +45,125 @@ const OPENAI_REALTIME: &str = "gpt-realtime-2.1-mini";
 const GEMINI_LIVE: &str = "models/gemini-3.8-live";
 /// Grok Voice 3.0: the OpenAI Realtime event schema at `wss://api.x.ai/v1/realtime` (checked 11 Dec 2026).
 const XAI_REALTIME: &str = "grok-voice-3.0";
+
+/// Languages a call can be held in (ISO 639 code, English name), per realtime model as each provider
+/// documents them (checked 11 Dec 2026): OpenAI lists the Whisper languages under 50% word error rate,
+/// Gemini 3.8 Live its base and additional languages, xAI the Grok Voice table. All three detect and switch
+/// language mid-call on their own.
+const LANGUAGE_NAMES: &[(&str, &str)] = &[
+    ("af", "Afrikaans"),
+    ("am", "Amharic"),
+    ("ar", "Arabic (Gulf)"),
+    ("az", "Azerbaijani"),
+    ("be", "Belarusian"),
+    ("bg", "Bulgarian"),
+    ("bn", "Bengali"),
+    ("bs", "Bosnian"),
+    ("ca", "Catalan"),
+    ("ceb", "Cebuano"),
+    ("cs", "Czech"),
+    ("cy", "Welsh"),
+    ("da", "Danish"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("et", "Estonian"),
+    ("eu", "Basque"),
+    ("fa", "Persian"),
+    ("fi", "Finnish"),
+    ("fil", "Filipino"),
+    ("fr", "French"),
+    ("gl", "Galician"),
+    ("gu", "Gujarati"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("hr", "Croatian"),
+    ("ht", "Haitian Creole"),
+    ("hu", "Hungarian"),
+    ("hy", "Armenian"),
+    ("id", "Indonesian"),
+    ("is", "Icelandic"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("jv", "Javanese"),
+    ("ka", "Georgian"),
+    ("kk", "Kazakh"),
+    ("kn", "Kannada"),
+    ("ko", "Korean"),
+    ("kok", "Konkani"),
+    ("la", "Latin"),
+    ("lb", "Luxembourgish"),
+    ("lo", "Lao"),
+    ("lt", "Lithuanian"),
+    ("lv", "Latvian"),
+    ("mai", "Maithili"),
+    ("mg", "Malagasy"),
+    ("mi", "Maori"),
+    ("mk", "Macedonian"),
+    ("ml", "Malayalam"),
+    ("mn", "Mongolian"),
+    ("mr", "Marathi"),
+    ("ms", "Malay"),
+    ("my", "Burmese"),
+    ("nb", "Norwegian Bokmål"),
+    ("ne", "Nepali"),
+    ("nl", "Dutch"),
+    ("nn", "Norwegian Nynorsk"),
+    ("no", "Norwegian"),
+    ("or", "Odia"),
+    ("pa", "Punjabi"),
+    ("pl", "Polish"),
+    ("ps", "Pashto"),
+    ("pt", "Portuguese"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("sd", "Sindhi"),
+    ("si", "Sinhala"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("sq", "Albanian"),
+    ("sr", "Serbian"),
+    ("sv", "Swedish"),
+    ("sw", "Swahili"),
+    ("ta", "Tamil"),
+    ("te", "Telugu"),
+    ("th", "Thai"),
+    ("tl", "Tagalog"),
+    ("tr", "Turkish"),
+    ("uk", "Ukrainian"),
+    ("ur", "Urdu"),
+    ("vi", "Vietnamese"),
+    ("zh", "Chinese (Mandarin)"),
+];
+
+fn languages(engine: &str) -> &'static [&'static str] {
+    match engine {
+        "openai" => &[
+            "af", "ar", "az", "be", "bg", "bs", "ca", "cs", "cy", "da", "de", "el", "en", "es", "et", "fa", "fi", "fr",
+            "gl", "he", "hi", "hr", "hu", "hy", "id", "is", "it", "ja", "kk", "kn", "ko", "lt", "lv", "mi", "mk", "mr",
+            "ms", "ne", "nl", "no", "pl", "pt", "ro", "ru", "sk", "sl", "sr", "sv", "sw", "ta", "th", "tl", "tr", "uk",
+            "ur", "vi", "zh",
+        ],
+        "google" => &[
+            "af", "am", "ar", "az", "be", "bg", "bn", "ca", "ceb", "cs", "da", "de", "el", "en", "es", "et", "eu",
+            "fa", "fi", "fil", "fr", "gl", "gu", "he", "hi", "hr", "ht", "hu", "hy", "id", "is", "it", "ja", "jv",
+            "ka", "kn", "ko", "kok", "la", "lb", "lo", "lt", "lv", "mai", "mg", "mk", "ml", "mn", "mr", "ms", "my",
+            "nb", "ne", "nl", "nn", "or", "pa", "pl", "ps", "pt", "ro", "ru", "sd", "si", "sk", "sl", "sq", "sr", "sv",
+            "sw", "ta", "te", "th", "tr", "uk", "ur", "vi", "zh",
+        ],
+        "xai" => &["ar", "bn", "de", "en", "es", "fr", "hi", "id", "it", "ja", "ko", "pt", "ru", "tr", "vi", "zh"],
+        _ => &[],
+    }
+}
+
+/// The English name of a language code ("Russian"), for the model's instructions.
+fn language_name(code: &str) -> &'static str {
+    LANGUAGE_NAMES.iter().find(|(c, _)| *c == code).map_or("English", |(_, n)| *n)
+}
+
+/// The panel languages a summary can be written in.
+const PANEL_LANGUAGES: [&str; 6] = ["en", "ar", "ru", "zh", "hi", "es"];
 /// What a call can end with (the model reports it with `log_outcome`).
 const OUTCOMES: &[&str] = &[
     "reached",
@@ -261,6 +380,8 @@ pub struct CallData {
     pub goal: String,
     pub context: Value,
     pub language: String,
+    /// The app language of the person who placed the call: the summary and the transcript translation.
+    pub ui_language: String,
     pub customer_name: String,
     /// The provider records the audio (announced at the start of the call).
     pub record: bool,
@@ -278,6 +399,8 @@ pub struct Said {
 pub struct Summary {
     pub summary: String,
     pub next_step: Option<String>,
+    /// Each transcript line in the caller's app language, when the call was held in another one.
+    pub translation: Option<Vec<String>>,
     /// The date of a promise to pay the assistant recorded (YYYY-MM-DD).
     pub promised_date: Option<String>,
 }
@@ -296,6 +419,8 @@ pub struct CallRequest {
     pub goal: String,
     pub context: serde_json::Value,
     pub language: String,
+    /// The app language of whoever placed the call (summaries and translations).
+    pub ui_language: String,
     pub campaign_target: Option<Uuid>,
 }
 
@@ -434,6 +559,11 @@ async fn open_call_row(
     voicemail: Option<Vec<u8>>,
 ) -> AppResult<(Uuid, String)> {
     let customer = customers::load(&st.db, ctx, req.customer_id).await?;
+    let (engine, _) = realtime(&ai::load(st, ctx).await?)?;
+    let language = if req.language.is_empty() { "en" } else { req.language.as_str() };
+    if !languages(engine).contains(&language) {
+        return Err(AppError::field("language", "unsupported"));
+    }
     let mut tx = ctx.begin(&st.db).await?;
     if provider != "browser" {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -466,7 +596,12 @@ async fn open_call_row(
         phone: req.phone.clone(),
         goal: req.goal.trim().chars().take(1000).collect(),
         context: req.context.clone(),
-        language: if req.language == "ar" { "ar".into() } else { "en".into() },
+        language: language.into(),
+        ui_language: if PANEL_LANGUAGES.contains(&req.ui_language.as_str()) {
+            req.ui_language.clone()
+        } else {
+            "en".into()
+        },
         customer_name: customer.data.name.clone(),
         record: req.context["record"] == true && provider != "browser",
     };
@@ -898,13 +1033,14 @@ fn redact(s: &str, key: &str) -> String {
 
 /// The model's instructions for this call.
 fn instructions(company: &str, data: &CallData) -> String {
-    let language = if data.language == "ar" { "Arabic (Gulf)" } else { "English" };
+    let language = language_name(&data.language);
     format!(
         "You are an AI assistant making a phone call to {customer} on behalf of {company}.\n\
          Goal of this call: {goal}\n\n\
          Rules:\n\
          - Start by saying you are an AI assistant calling on behalf of {company}, the purpose of the call, and that the call is {kept} for the company's records. Introduce yourself once only, not again after a tool call.\n\
-         - Speak {language}. Short sentences, one question at a time, polite and calm.\n\
+         - Start in {language}. If the person asks whether you speak another language, asks for one or speaks one, switch at once without asking, and keep using that language for the rest of the call (also after using a tool, and even if they go on in the first language) until they ask to change back.\n\
+         - Short sentences, one question at a time, polite and calm.\n\
          - Stay on the goal. Use the tools for every fact about invoices, amounts and dates; never guess or invent.\n\
          - Never ask for or accept card numbers, passwords or one-time codes. For a payment, offer to email a secure payment link (send_payment_link) or to repeat the bank details on the invoice.\n\
          - If the person says they do not want calls, apologise, call mark_do_not_call and end politely. Stop after the first clear no.\n\
@@ -1224,6 +1360,7 @@ async fn converse(
     // answered, so it never talks to an answering machine (`amd_hook` leaves the voicemail instead).
     let mut answered = live.browser;
     let (mut said_in, mut said_out) = (String::new(), String::new());
+    let mut heard_item: Option<String> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut line_ended = false;
     // A function call is announced twice (arguments done, output item done); it runs once.
@@ -1332,12 +1469,18 @@ async fn converse(
                             }
                         }
                         "response.output_audio_transcript.done" => {
+                            flush(live, socket, "customer", &mut said_in).await;
                             let mut t = e["transcript"].as_str().unwrap_or_default().to_string();
                             flush(live, socket, "assistant", &mut t).await;
                         }
+                        // xAI sends the line again as it grows: keep the latest text per item, write it once.
                         "conversation.item.input_audio_transcription.completed" => {
-                            let mut t = e["transcript"].as_str().unwrap_or_default().to_string();
-                            flush(live, socket, "customer", &mut t).await;
+                            let item = e["item_id"].as_str().unwrap_or_default();
+                            if heard_item.as_deref() != Some(item) {
+                                flush(live, socket, "customer", &mut said_in).await;
+                                heard_item = Some(item.to_string());
+                            }
+                            said_in = e["transcript"].as_str().unwrap_or_default().to_string();
                         }
                         "error" => tracing::warn!("realtime model error on call {}: {}", live.id, e["error"]["message"]),
                         _ => {}
@@ -1422,18 +1565,33 @@ async fn finish(
     let text: String = live.transcript.iter().map(|l| format!("{}: {}\n", l.who, l.text)).collect();
     let (mut outcome, mut summary) = (live.outcome.clone(), Summary::default());
     if !text.is_empty() {
-        let schema = json!({ "type": "object", "additionalProperties": false, "required": ["outcome", "summary", "next_step"],
+        let ui = if data.ui_language.is_empty() { "en" } else { data.ui_language.as_str() };
+        let schema = json!({ "type": "object", "additionalProperties": false,
+            "required": ["outcome", "summary", "next_step", "translation"],
             "properties": { "outcome": { "type": "string", "enum": OUTCOMES }, "summary": { "type": "string" },
-                            "next_step": ai::nullable("What should happen next, if anything") } });
+                            "next_step": ai::nullable("What should happen next, if anything"),
+                            "translation": { "anyOf": [{ "type": "array", "items": { "type": "string" } }, { "type": "null" }],
+                                             "description": "Every transcript line translated, in order; null when all of it is already in the target language" } } });
         let system = format!(
             "Summarise this phone call between an AI assistant of the company and {}. Goal: {}. \
-             Two or three plain sentences: what was said and agreed. Facts only from the transcript.",
-            data.customer_name, data.goal
+             Two or three plain sentences: what was said and agreed. Facts only from the transcript. \
+             Write the summary and next step in {lang}. If any transcript line is not in {lang}, also return \
+             `translation`: each of the {n} lines translated into {lang}, one string per line, in order, without \
+             the speaker label; otherwise null.",
+            data.customer_name,
+            data.goal,
+            lang = language_name(ui),
+            n = live.transcript.len(),
         );
         match ai::json_call(st, ctx, s, "call_summary", &system, vec![Part::Text(text.clone())], schema).await {
             Ok(v) => {
                 summary.summary = v["summary"].as_str().unwrap_or_default().to_string();
                 summary.next_step = v["next_step"].as_str().map(str::to_string);
+                // A translation that does not line up with the transcript would put words in the wrong mouth.
+                summary.translation = v["translation"]
+                    .as_array()
+                    .filter(|t| t.len() == live.transcript.len())
+                    .map(|t| t.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect());
                 if outcome.is_none() {
                     outcome = v["outcome"].as_str().map(str::to_string);
                 }
@@ -1498,6 +1656,9 @@ pub struct CallIn {
     goal: String,
     #[serde(default)]
     language: Option<String>,
+    /// The app language of the person placing the call ("en", "ar", "ru", "zh", "hi" or "es").
+    #[serde(default)]
+    ui_language: Option<String>,
     /// Leave this message when a machine answers (otherwise hang up).
     #[serde(default)]
     voicemail: Option<String>,
@@ -1548,6 +1709,7 @@ async fn place(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Ca
         goal: req.goal,
         context,
         language: req.language.unwrap_or_else(|| "en".into()),
+        ui_language: req.ui_language.unwrap_or_else(|| "en".into()),
         campaign_target: None,
     };
     let id = place_call(&st, ctx, call).await?;
@@ -1560,6 +1722,9 @@ pub struct TestIn {
     goal: String,
     #[serde(default)]
     language: Option<String>,
+    /// The app language of the person placing the call ("en", "ar", "ru", "zh", "hi" or "es").
+    #[serde(default)]
+    ui_language: Option<String>,
 }
 
 /// A test call in the browser: the member plays the customer with their microphone. Same bridge,
@@ -1580,6 +1745,7 @@ async fn test_call(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inpu
         goal: req.goal,
         context: context_for(&st, &ctx, req.customer_id).await?,
         language: req.language.unwrap_or_else(|| "en".into()),
+        ui_language: req.ui_language.unwrap_or_else(|| "en".into()),
         campaign_target: None,
     };
     let (id, token) = open_call_row(&st, &ctx, "browser", &call, None).await?;
@@ -1645,8 +1811,8 @@ async fn detail(
         "outcome": r.get::<Option<String>, _>("outcome"), "created_at": rfc3339(r.get("created_at")),
         "ended_at": r.get::<Option<OffsetDateTime>, _>("ended_at").map(rfc3339), "duration": r.get::<Option<i32>, _>("duration"),
         "phone": data.phone, "goal": data.goal, "language": data.language, "customer_name": data.customer_name,
-        "transcript": transcript, "summary": summary.summary, "next_step": summary.next_step,
-        "promised_date": summary.promised_date,
+        "transcript": transcript, "translation": summary.translation, "ui_language": data.ui_language,
+        "summary": summary.summary, "next_step": summary.next_step, "promised_date": summary.promised_date,
     })))
 }
 
@@ -1713,10 +1879,12 @@ async fn dnc_remove(
 /// What the app shows before offering calls.
 async fn info(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let ai = ai::load(&st, &ctx).await.ok();
-    let realtime_ok = ai.as_ref().is_some_and(|s| realtime(s).is_ok());
+    let engine = ai.as_ref().and_then(|s| realtime(s).ok()).map(|(e, _)| e);
+    let realtime_ok = engine.is_some();
     let (start, end) = st.cfg.calls.hours;
     Ok(Json(json!({
         "ai": ctx.ai_enabled, "phone": st.cfg.calls.twilio.is_some(), "realtime": realtime_ok,
+        "languages": engine.map_or(&[][..], languages),
         "hours": { "start": start, "end": end }, "max_minutes": st.cfg.calls.max_seconds / 60,
     })))
 }

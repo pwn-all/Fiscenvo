@@ -1,7 +1,8 @@
 // AI phone calls (docs/CALLS.md): types, and the audio side of a test call in the browser. A test call
 // speaks the same Media Streams protocol as a phone line: 20 ms frames of 8 kHz G.711 µ-law, base64.
 
-export type CallInfo = { ai: boolean; phone: boolean; realtime: boolean; hours: { start: number; end: number }; max_minutes: number };
+/** `languages`: ISO 639 codes the company's realtime model can hold a call in. */
+export type CallInfo = { ai: boolean; phone: boolean; realtime: boolean; languages: string[]; hours: { start: number; end: number }; max_minutes: number };
 export type CallStatus = 'queued' | 'ringing' | 'in_progress' | 'completed' | 'busy' | 'no_answer' | 'failed' | 'canceled';
 export type CallRow = {
 	id: string;
@@ -21,6 +22,9 @@ export type CallDetail = CallRow & {
 	language: string;
 	customer_name: string;
 	transcript: Said[];
+	/** Each line in the caller's app language, when the call was held in another one. */
+	translation: string[] | null;
+	ui_language: string;
 	summary: string;
 	next_step: string | null;
 };
