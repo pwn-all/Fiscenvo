@@ -1196,7 +1196,7 @@ async fn apply_match(
             .into_iter()
             .flat_map(|x| x.data.links.into_iter().map(|l| l.id))
             .collect();
-        let (paid, mut settling) = (-t.data.amount, Decimal::ZERO);
+        let (paid, mut settling, mut ordinary) = (-t.data.amount, Decimal::ZERO, Decimal::ZERO);
         for l in &links {
             if l.kind != "expense" {
                 return Err(AppError::field("links", "money_out_matches_expenses"));
@@ -1215,6 +1215,8 @@ async fn apply_match(
                     return Err(AppError::field("links", "bill_amount_mismatch"));
                 }
                 settling += owed;
+            } else if e.data.currency == a.currency {
+                ordinary += round2(e.data.net_amount + e.data.vat_amount);
             }
             out.push(Link {
                 kind: "expense".into(),
@@ -1225,7 +1227,9 @@ async fn apply_match(
                 settled: settle,
             });
         }
-        if settling > paid {
+        // Settling a bill pays it out of this line: the line must be fully accounted for, by the bills
+        // and the other expenses it is matched with, or part of the withdrawal would vanish from the books.
+        if settling > paid || (!settling.is_zero() && settling + ordinary != paid) {
             return Err(AppError::field("links", "allocations_must_equal_amount"));
         }
     }
@@ -1269,9 +1273,8 @@ async fn record_links(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, stale: &[Opti
     for l in t.data.links.iter().filter(|l| l.settled) {
         expenses::set_paid(st, ctx, l.id, Some((date.clone(), "bank_transfer".into()))).await?;
     }
-    if !stale.is_empty() {
-        save_tx(st, ctx, t, "matched").await?;
-    }
+    // Always: the version check finds a reset or rematch that ran while the documents were written.
+    save_tx(st, ctx, t, "matched").await?;
     Ok(())
 }
 
@@ -1296,10 +1299,12 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         // No id: the match was interrupted before saving it, and its payment (if any) names the line.
         let pid = match l.payment_id {
             Some(pid) => Some(pid),
-            None => invoices::load(st, ctx, l.id)
-                .await
-                .ok()
-                .and_then(|inv| inv.doc.payments.iter().find(|p| recorded_by(p, line)).map(|p| p.id)),
+            // Only a missing invoice means no payment; any other error keeps the line matched.
+            None => match invoices::load(st, ctx, l.id).await {
+                Ok(inv) => inv.doc.payments.iter().find(|p| recorded_by(p, line)).map(|p| p.id),
+                Err(AppError::Api { code: "not_found", .. }) => None,
+                Err(e) => return Err(e),
+            },
         };
         let Some(pid) = pid else { continue };
         // The invoice may be written meanwhile (a payment page, automation): each try reloads it.

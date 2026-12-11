@@ -128,9 +128,10 @@
 
 	async function show(c: CallRow) {
 		if (open?.id === c.id) return (open = null);
-		original = false;
 		try {
 			open = await get<CallDetail>(`${base}/${c.id}`);
+			// Translated for whoever placed the call: another member reading in another language starts on the original.
+			original = !!open.translation && open.ui_language !== i18n.locale;
 		} catch (e) {
 			toastError(e);
 		}
@@ -256,7 +257,7 @@
 								{:else}
 									{#if open.translation}
 										<div class="row between">
-											<span class="small muted">{original ? t('call.original_note') : t('call.translated_note')}</span>
+											<span class="small muted">{original ? t('call.original_note') : t('call.translated_note', { language: new Intl.DisplayNames([intlLocale()], { type: 'language' }).of(open.ui_language) ?? open.ui_language })}</span>
 											<button type="button" class="btn ghost sm" onclick={() => (original = !original)}>{original ? t('call.show_translation') : t('call.show_original')}</button>
 										</div>
 									{/if}

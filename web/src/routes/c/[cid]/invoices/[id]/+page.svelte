@@ -199,7 +199,13 @@
 
 	const fieldLabel = (path: string) => path.replace(/^lines\.(\d+)\./, (_, n) => `${t('ed.line_n', { n: Number(n) + 1 })} · `);
 	const einvClass: Record<string, string> = { not_sent: '', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
-	const canSubmit = $derived(!!inv && inv.status === 'issued' && !inv.imported_cutover && ['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status));
+	// A "submitted" without a provider reference never reached the provider (older versions): send it again.
+	const canSubmit = $derived(
+		!!inv &&
+			inv.status === 'issued' &&
+			!inv.imported_cutover &&
+			(['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status) || (inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()))
+	);
 	const title = $derived(inv?.number ?? (inv?.kind === 'credit_note' ? t('ed.new_credit') : t('inv.draft_number')));
 </script>
 

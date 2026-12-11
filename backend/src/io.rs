@@ -441,7 +441,8 @@ async fn import_expenses(
     let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
     let rules = purchasing::settings(&st, &ctx).await?;
     let mut seen: HashSet<(String, String, String)> =
-        expenses::load_range(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
+        // Pending and rejected expenses count too: importing a file twice before approval adds nothing.
+        expenses::load_range_all(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
     let mut report = Report::default();
     let mut valid = Vec::new();
     for (i, row) in req.rows.into_iter().enumerate() {
@@ -603,7 +604,8 @@ async fn import_backup(
 
     // Expenses.
     let mut seen: HashSet<(String, String, String)> =
-        expenses::load_range(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
+        // Pending and rejected expenses count too: importing a file twice before approval adds nothing.
+        expenses::load_range_all(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
     let mut new_expenses = Vec::new();
     for (i, row) in raw_expenses.into_iter().enumerate() {
         if row["imported_cutover"].is_string() {

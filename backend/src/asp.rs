@@ -108,7 +108,7 @@ async fn read_state(res: reqwest::Response, fallback_ref: Option<&str>) -> AppRe
     let code = res.status();
     let body: Value = res.json().await.unwrap_or_default();
     let message = body["message"].as_str().map(str::to_string);
-    let asp_ref = body["id"].as_str().or(fallback_ref).map(str::to_string);
+    let asp_ref = body["id"].as_str().or(fallback_ref).map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
     if !code.is_client_error() && (!code.is_success() || !body.is_object() || asp_ref.is_none()) {
         return Err(asp_error(
             message.unwrap_or_else(|| format!("Provider returned an unusable response (HTTP {code})")),

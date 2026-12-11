@@ -272,8 +272,12 @@ async fn with_switch(st: &AppState, ctx: &CompanyCtx, s: &AiSettings) -> AppResu
     if let (Some(o), Value::Object(sw)) = (out.as_object_mut(), switch_json(st, ctx.id).await?) {
         o.extend(sw);
     }
+    // A refusal of an earlier key (a request still running when it was replaced) is not this key's.
+    let current = key_fingerprint(s.api_key.as_deref());
     out["key_alert"] = match key_event(&st.db, ctx.id).await? {
-        Some((action, at)) if action != "ai.key_ok" && action != "ai.key_replaced" => {
+        Some((action, at, key))
+            if action != "ai.key_ok" && action != "ai.key_replaced" && key.as_deref().is_none_or(|k| k == current) =>
+        {
             json!({ "kind": action.trim_start_matches("ai."), "at": rfc3339(at) })
         }
         _ => Value::Null,
@@ -283,15 +287,26 @@ async fn with_switch(st: &AppState, ctx: &CompanyCtx, s: &AiSettings) -> AppResu
 
 /// The latest event about the company's AI key: refused (`ai.key_rejected`, `ai.no_credit`), checked
 /// (`ai.key_ok`) or replaced (`ai.key_replaced`). A refusal stands until one of the latter two.
-async fn key_event(db: &sqlx::PgPool, company: uuid::Uuid) -> AppResult<Option<(String, time::OffsetDateTime)>> {
+/// The latest event about the company's AI key: `(action, when, key fingerprint)`.
+async fn key_event(
+    db: &sqlx::PgPool,
+    company: uuid::Uuid,
+) -> AppResult<Option<(String, time::OffsetDateTime, Option<String>)>> {
     // The literal list matches the partial index `audit_ai_key_idx`.
     Ok(sqlx::query_as(
-        "SELECT action, created_at FROM audit_log WHERE company_id = $1 \
+        "SELECT action, created_at, details->>'key' FROM audit_log WHERE company_id = $1 \
          AND action IN ('ai.key_rejected', 'ai.no_credit', 'ai.key_ok', 'ai.key_replaced') ORDER BY id DESC LIMIT 1",
     )
     .bind(company)
     .fetch_optional(db)
     .await?)
+}
+
+/// A short fingerprint of a key (12 hex digits of SHA-256): tells keys apart in the audit log without
+/// revealing anything about them.
+fn key_fingerprint(key: Option<&str>) -> String {
+    use sha2::Digest;
+    crate::crypto::hex(&sha2::Sha256::digest(key.unwrap_or_default().as_bytes())[..6])
 }
 
 /// What a provider's refusal means for the company: `"no_credit"`, `"key_rejected"` or `None` (anything else,
@@ -344,6 +359,7 @@ async fn refused(
     st: &AppState,
     provider: &str,
     company: Option<uuid::Uuid>,
+    key: Option<&str>,
     status: StatusCode,
     err: &Value,
 ) -> AppError {
@@ -355,15 +371,17 @@ async fn refused(
     };
     let action = if code == "ai_no_credit" { "ai.no_credit" } else { "ai.key_rejected" };
     if let Some(c) = company {
+        let fp = key_fingerprint(key);
         let day_ago = time::OffsetDateTime::now_utc() - time::Duration::days(1);
         match key_event(&st.db, c).await {
-            Ok(Some((last, at))) if last == action && at > day_ago => {}
-            _ => crate::audit(&st.db, Some(c), None, action, json!({ "provider": provider }), "").await,
+            // The key was replaced (or checked) since this request started: the refusal is about the old one.
+            Ok(Some((_, _, Some(last)))) if last != fp => {}
+            Ok(Some((last, at, _))) if last == action && at > day_ago => {}
+            _ => crate::audit(&st.db, Some(c), None, action, json!({ "provider": provider, "key": fp }), "").await,
         }
     }
-    // The provider's own words stay in the server log: they can quote part of the key (OpenAI masks all
-    // but the last characters) and every member sees this error.
-    tracing::info!("{provider} refused ({status}): {message}");
+    // Not the provider's own words: they can quote part of the key, and every member sees this error.
+    tracing::info!(provider, %status, code, "AI provider refused the key");
     AppError::new(StatusCode::FAILED_DEPENDENCY, code, format!("{text} ({provider})"))
 }
 
@@ -580,7 +598,12 @@ pub async fn put_settings(
     )
     .await;
     if key_replaced {
-        ctx.audit(&st.db, "ai.key_replaced", json!({ "provider": current.provider })).await;
+        ctx.audit(
+            &st.db,
+            "ai.key_replaced",
+            json!({ "provider": current.provider, "key": key_fingerprint(current.api_key.as_deref()) }),
+        )
+        .await;
     }
     with_switch(&st, &ctx, &current).await
 }
@@ -634,7 +657,12 @@ pub async fn check_key(
     let out = match ping(&st, &s).await {
         Ok(()) => {
             if stored_key {
-                ctx.audit(&st.db, "ai.key_ok", json!({ "provider": s.provider })).await;
+                ctx.audit(
+                    &st.db,
+                    "ai.key_ok",
+                    json!({ "provider": s.provider, "key": key_fingerprint(s.api_key.as_deref()) }),
+                )
+                .await;
             }
             let balance = if s.provider == "deepseek" { deepseek_balance(&st, &s).await } else { None };
             json!({ "ok": true, "model": s.model(), "balance": balance })
@@ -739,7 +767,7 @@ pub async fn anthropic_post(st: &AppState, s: &AiSettings, mut body: Value, effo
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("Anthropic sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        return Err(refused(st, "anthropic", s.company, status, &v["error"]).await);
+        return Err(refused(st, "anthropic", s.company, s.api_key.as_deref(), status, &v["error"]).await);
     }
     Ok(v)
 }
@@ -759,7 +787,7 @@ pub async fn openai_post(st: &AppState, s: &AiSettings, mut body: Value) -> AppR
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("{} sent invalid JSON: {e}", s.provider)))?;
     if !status.is_success() {
-        return Err(refused(st, &s.provider, s.company, status, &v["error"]).await);
+        return Err(refused(st, &s.provider, s.company, s.api_key.as_deref(), status, &v["error"]).await);
     }
     Ok(v)
 }
@@ -780,7 +808,7 @@ pub async fn openai_responses(st: &AppState, s: &AiSettings, mut body: Value) ->
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("openai sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        return Err(refused(st, "openai", s.company, status, &v["error"]).await);
+        return Err(refused(st, "openai", s.company, s.api_key.as_deref(), status, &v["error"]).await);
     }
     Ok(v)
 }
@@ -805,7 +833,7 @@ pub async fn google_post(
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("Google sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        return Err(refused(st, "google", company, status, &v["error"]).await);
+        return Err(refused(st, "google", company, Some(key), status, &v["error"]).await);
     }
     if let Some(reason) = v["promptFeedback"]["blockReason"].as_str() {
         return Err(ai_error(format!("The model declined this request ({reason})")));

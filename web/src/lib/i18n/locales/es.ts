@@ -79,7 +79,7 @@ export const es: Record<string, string> = {
   "auth.device_note":
     "Este navegador recibe su propia clave de firma. Una cookie de sesión copiada no funcionará en otro dispositivo.",
   "auth.strength_weak": "Débil",
-  "auth.strength_ok": "Aceptable",
+  "auth.strength_ok": "Buena",
   "auth.strength_strong": "Fuerte",
   "auth.recovered":
     "Contraseña restablecida. Se ha restaurado el acceso a su empresa.",
@@ -93,7 +93,7 @@ export const es: Record<string, string> = {
   "err.session_binding_mismatch":
     "Su sesión se cerró porque se utilizó desde otro dispositivo o red.",
   "err.bad_signature":
-    "Este dispositivo no pudo verificar su identidad. Vuelva a iniciar sesión.",
+    "Este dispositivo no pudo demostrar su identidad. Vuelva a iniciar sesión.",
   "err.forbidden": "No tiene permiso para realizar esta acción.",
   "err.no_key_access":
     "Su acceso a los datos cifrados de esta empresa está pendiente de que un administrador lo restaure.",
@@ -140,7 +140,7 @@ export const es: Record<string, string> = {
   "emirate.RAK": "Ras al-Jaima",
   "emirate.FUJ": "Fujairah",
   "legal_form.llc": "Sociedad de responsabilidad limitada (LLC)",
-  "legal_form.sole_establishment": "Empresa unipersonal",
+  "legal_form.sole_establishment": "Establecimiento individual",
   "legal_form.civil_company": "Sociedad civil",
   "legal_form.free_zone_company": "Sociedad de zona franca (FZ-LLC / FZCO)",
   "legal_form.free_zone_establishment": "Establecimiento de zona franca (FZE)",
@@ -340,11 +340,11 @@ export const es: Record<string, string> = {
   "pm.54": "Tarjeta de crédito",
   "pm.55": "Tarjeta de débito",
   "flag.free_zone": "Zona franca",
-  "flag.deemed_supply": "Suministro presunto",
+  "flag.deemed_supply": "Suministro asimilado",
   "flag.margin_scheme": "Régimen de margen de beneficio",
   "flag.summary": "Factura recapitulativa",
   "flag.continuous": "Suministro continuo",
-  "flag.disclosed_agent": "Facturación por agente declarado",
+  "flag.disclosed_agent": "Facturación por agente revelado",
   "flag.ecommerce": "Comercio electrónico",
   "flag.export": "Exportación",
   "line.description": "Descripción",
@@ -386,7 +386,7 @@ export const es: Record<string, string> = {
   "cn.original_date": "Fecha de la factura original",
   "cn.reason_code": "Motivo",
   "cn.reason": "Explicación",
-  "cn.of": "Rectifica la factura {number}",
+  "cn.of": "Abona la factura {number}",
   "cr.DL8.61.1.A": "Suministro cancelado",
   "cr.DL8.61.1.B": "Cambio en el tratamiento fiscal",
   "cr.DL8.61.1.C": "Contraprestación modificada",
@@ -449,7 +449,7 @@ export const es: Record<string, string> = {
   "cust.identifiers": "Datos fiscales y registrales",
   "cust.address": "Dirección",
   "cust.contact": "Contacto",
-  "cust.peppol": "Punto de conexión Peppol",
+  "cust.peppol": "Dirección Peppol",
   "cust.peppol_hint":
     "Por defecto, el TIN. Para exportaciones a compradores fuera de Peppol, use 9900000099.",
   "cust.notes": "Notas internas",
@@ -476,7 +476,8 @@ export const es: Record<string, string> = {
   "rep.box4": "Casilla 4 — Suministros a tipo cero",
   "rep.box5": "Casilla 5 — Suministros exentos",
   "rep.out_of_scope": "Suministros no sujetos",
-  "rep.reverse_charge": "Suministros con inversión del sujeto pasivo nacional",
+  "rep.reverse_charge":
+    "Suministros nacionales con inversión del sujeto pasivo",
   "rep.empty": "No hay documentos emitidos en este periodo.",
   "rep.disclaimer":
     "Solo IVA repercutido. La declaración VAT 201 completa, incluido el IVA soportado de los gastos, está en Impuestos.",
@@ -648,7 +649,7 @@ export const es: Record<string, string> = {
     "Sugerido según el tratamiento. Modifíquelo para que coincida con la factura del proveedor.",
   "exp.recoverable": "IVA recuperable (%)",
   "exp.blocked_hint":
-    "El IVA soportado en atenciones a clientes y en vehículos disponibles para uso privado normalmente no es deducible, por lo que se sugiere 0 %.",
+    "El IVA soportado en entretenimiento y en vehículos de motor disponibles para uso privado normalmente no es deducible, por lo que se sugiere 0 %.",
   "exp.recoverable_preview": "IVA recuperable: {amount}",
   "exp.notes": "Notas",
   "exp.attachment": "Factura fiscal o recibo",
@@ -686,10 +687,10 @@ export const es: Record<string, string> = {
   "treat.import_goods": "Bienes importados (aduanas)",
   "cat.cost_of_sales": "Coste de ventas",
   "cat.rent": "Alquiler",
-  "cat.utilities": "Suministros (agua, luz, etc.)",
+  "cat.utilities": "Servicios públicos (agua, luz, etc.)",
   "cat.salaries": "Salarios",
   "cat.travel": "Viajes",
-  "cat.entertainment": "Atenciones a clientes",
+  "cat.entertainment": "Entretenimiento",
   "cat.vehicles": "Vehículos",
   "cat.professional_fees": "Honorarios profesionales",
   "cat.software": "Software y suscripciones",
@@ -793,7 +794,7 @@ export const es: Record<string, string> = {
     "Gastos al tipo general sin TRN del proveedor (IVA no recuperable)",
   "chk.expense_vat_mismatch": "Gastos cuyo IVA no es el 5 % del importe neto",
   "chk.blocked_input_claimed":
-    "IVA soportado deducido en categorías no deducibles (atenciones a clientes, vehículos)",
+    "IVA soportado deducido en categorías no deducibles (entretenimiento, vehículos)",
   "chk.customer_missing_trn": "Facturas a clientes empresariales sin TRN",
   "chk.einvoice_not_sent":
     "Facturas emitidas aún no enviadas como facturas electrónicas",
@@ -872,9 +873,9 @@ export const es: Record<string, string> = {
   "dl.setup": "Configurar el calendario fiscal",
   "dl.none": "No hay nada pendiente en este momento.",
   "notice.vat_credit_refund_deadline":
-    "Los créditos de IVA excedentes de más de 5 años solo pueden reembolsarse si lo solicita antes del {date} (nueva ley del IVA, art. 74).",
+    "Los créditos de IVA excedentes de más de 5 años solo pueden reembolsarse si lo solicita a más tardar el {date} (nueva ley del IVA, art. 74).",
   "notice.einvoicing_asp_deadline":
-    "Designe un proveedor de servicios de facturación electrónica (ASP) antes del {date} (empresas con menos de 50 M AED).",
+    "Designe un proveedor de servicios de facturación electrónica (ASP) a más tardar el {date} (empresas con menos de 50 M AED).",
   "notice.einvoicing_golive":
     "La facturación electrónica será obligatoria para su empresa a partir del {date}.",
   "fw.fta_prefilled":
@@ -1220,7 +1221,7 @@ export const es: Record<string, string> = {
     "Datos que la contabilidad no puede conocer. Determinan qué normas se aplican; el cálculo en sí procede de su contabilidad.",
   "ctp.entity": "Sujeto pasivo",
   "ctp.entity_juridical": "Empresa (persona jurídica)",
-  "ctp.entity_natural": "Persona física (empresa unipersonal)",
+  "ctp.entity_natural": "Persona física (establecimiento individual)",
   "ctp.basis": "Criterio contable habitual",
   "ctp.basis_hint":
     "Criterio de caja solo con ingresos de hasta 3 millones de AED (Decisión Ministerial 114/2023); en cada declaración se puede volver a elegir.",
@@ -1260,9 +1261,9 @@ export const es: Record<string, string> = {
   "lg.basis.accrual": "Criterio de devengo",
   "lg.basis.cash": "Criterio de caja",
   "lg.basis.accrual_hint":
-    "Los ingresos cuando se devengan y los costes cuando se incurren: los gastos anticipados y las facturas por adelantado se distribuyen a lo largo del periodo que cubren, y las compras de capital se amortizan. Exigido por las NIIF.",
+    "Los ingresos cuando se devengan y los costes cuando se incurren: los gastos anticipados y las facturas por adelantado se distribuyen a lo largo del periodo que cubren, y las compras de activo fijo se deprecian. Exigido por las NIIF.",
   "lg.basis.cash_hint":
-    "Los ingresos cuando se cobran y los costes cuando se pagan, incluidas las compras de capital. Permitido mientras los ingresos medidos con criterio de caja no superen {limit} (Decisión Ministerial n.º 114 de 2023).",
+    "Los ingresos cuando se cobran y los costes cuando se pagan, incluidas las compras de activo fijo. Permitido mientras los ingresos medidos con criterio de caja no superen {limit} (Decisión Ministerial n.º 114 de 2023).",
   "lg.basis.note":
     "Los informes pueden mostrar cualquiera de los dos criterios en todo momento; este es el predeterminado.",
   "lg.account": "Cuenta",
@@ -1320,7 +1321,7 @@ export const es: Record<string, string> = {
   "lg.src.expense_recognition": "Coste incurrido",
   "lg.src.expense_payment": "Gasto pagado",
   "lg.src.fixed_asset": "Activo",
-  "lg.src.depreciation": "Amortización",
+  "lg.src.depreciation": "Depreciación",
   "lg.src.disposal": "Baja",
   "lg.src.journal": "Asiento",
   "lg.src.stock": "Existencias",
@@ -1349,11 +1350,11 @@ export const es: Record<string, string> = {
   "lg.reversed": "Revertido",
   "lg.asset_saved": "Activo guardado",
   "lg.assets.hint":
-    "Equipos, vehículos y mobiliario que se usan durante más de un año. Se amortizan mensualmente de forma lineal.",
+    "Equipos, vehículos y mobiliario que se usan durante más de un año. Se deprecian mensualmente de forma lineal.",
   "lg.assets.new": "Nuevo activo",
   "lg.assets.empty": "Aún no hay activos fijos",
   "lg.assets.empty_sub":
-    "Añada un activo aquí o marque un gasto como compra de capital.",
+    "Añada un activo aquí o marque un gasto como compra de activo fijo.",
   "lg.assets.name": "Activo",
   "lg.assets.acquired": "Adquirido",
   "lg.assets.cost": "Coste",
@@ -1363,7 +1364,7 @@ export const es: Record<string, string> = {
   "lg.assets.life": "Vida útil (meses)",
   "lg.assets.paid_from": "Pagado desde",
   "lg.assets.monthly": "Por mes",
-  "lg.assets.accumulated": "Amortizado",
+  "lg.assets.accumulated": "Depreciado",
   "lg.assets.nbv": "Valor contable",
   "lg.assets.from_expense": "Desde gasto",
   "lg.assets.expense_note":
@@ -1372,7 +1373,7 @@ export const es: Record<string, string> = {
   "lg.assets.disposed": "Fecha de baja",
   "lg.assets.disposed_on": "Dado de baja el {date}",
   "lg.assets.proceeds": "Importe de la venta",
-  "lg.assets.schedule": "Cuadro de amortización",
+  "lg.assets.schedule": "Cuadro de depreciación",
   "lg.exp.payment_method": "Pagado con",
   "lg.exp.method_default": "Transferencia bancaria (predeterminado)",
   "lg.exp.paid_later": "Pagado en otra fecha",
@@ -1384,10 +1385,10 @@ export const es: Record<string, string> = {
   "lg.exp.service_end": "Hasta",
   "lg.exp.period_hint":
     "El alquiler, los seguros o las suscripciones pagados por adelantado (o a posteriori) se distribuyen a lo largo del periodo que cubren. Si se pagan en diciembre para el año siguiente, son un coste del año siguiente.",
-  "lg.exp.capitalize": "Compra de capital (activo fijo)",
+  "lg.exp.capitalize": "Compra de activo fijo",
   "lg.exp.useful_life": "Vida útil (meses)",
   "lg.exp.capitalize_hint":
-    "Los equipos, vehículos o mobiliario que se usan durante más de un año se amortizan a lo largo de su vida útil, no se imputan a gasto de una vez (criterio de devengo).",
+    "Los equipos, vehículos o mobiliario que se usan durante más de un año se deprecian a lo largo de su vida útil, no se imputan a gasto de una vez (criterio de devengo).",
   "lg.exp.ct_section": "Impuesto sobre sociedades",
   "lg.exp.deductibility": "Tratamiento fiscal",
   "lg.exp.deduct_default": "Predeterminado: {name}",
@@ -1397,7 +1398,7 @@ export const es: Record<string, string> = {
   "lg.exp.private_hint": "La parte privada no es deducible.",
   "lg.exp.connected": "Pagado a una persona vinculada",
   "lg.exp.connected_hint":
-    "Propietario, administrador o sus familiares: deducible solo hasta el valor de mercado (art. 36).",
+    "Propietario, director o sus familiares: deducible solo hasta el valor de mercado (art. 36).",
   "lg.method.bank_transfer": "Transferencia bancaria",
   "lg.method.card": "Tarjeta de débito",
   "lg.method.credit_card": "Tarjeta de crédito",
@@ -1426,7 +1427,7 @@ export const es: Record<string, string> = {
   "lg.acct.1300": "IVA recuperable (soportado)",
   "lg.acct.1400": "Gastos anticipados",
   "lg.acct.1500": "Inmovilizado material",
-  "lg.acct.1590": "Amortización acumulada",
+  "lg.acct.1590": "Depreciación acumulada",
   "lg.acct.2000": "Cuentas por pagar",
   "lg.acct.2100": "IVA a pagar (repercutido)",
   "lg.acct.2200": "Salarios a pagar",
@@ -1442,19 +1443,19 @@ export const es: Record<string, string> = {
   "lg.acct.5000": "Coste de ventas",
   "lg.acct.5100": "Ajustes de existencias",
   "lg.acct.6100": "Alquiler",
-  "lg.acct.6200": "Suministros (agua, luz, etc.)",
+  "lg.acct.6200": "Servicios públicos (agua, luz, etc.)",
   "lg.acct.6300": "Sueldos y salarios",
   "lg.acct.6310": "Indemnización por fin de servicio",
   "lg.acct.6400": "Viajes",
-  "lg.acct.6500": "Atenciones a clientes",
+  "lg.acct.6500": "Entretenimiento",
   "lg.acct.6600": "Vehículos",
   "lg.acct.6700": "Honorarios profesionales",
   "lg.acct.6800": "Software y suscripciones",
   "lg.acct.6900": "Marketing",
   "lg.acct.7000": "Oficina y suministros",
   "lg.acct.7100": "Comisiones bancarias",
-  "lg.acct.7200": "Amortización",
-  "lg.acct.7250": "Compras de capital imputadas a gasto (criterio de caja)",
+  "lg.acct.7200": "Depreciación",
+  "lg.acct.7250": "Compras de activo fijo imputadas a gasto (criterio de caja)",
   "lg.acct.7300": "Diferencias de cambio",
   "lg.acct.7900": "Otros gastos",
   "lg.acct.8000": "Impuesto sobre sociedades",
@@ -1567,7 +1568,7 @@ export const es: Record<string, string> = {
   "items.view_invoice": "Abrir documento",
   "sq.title": "Cotizaciones",
   "sq.intro":
-    "Estimaciones para clientes. Nunca cuentan como ingresos ni como IVA hasta que las convierta en factura.",
+    "Cotizaciones para clientes. Nunca cuentan como ingresos ni como IVA hasta que las convierta en factura.",
   "sq.new": "Nueva cotización",
   "sq.edit": "Editar cotización",
   "sq.empty": "Aún no hay cotizaciones",
@@ -1605,7 +1606,7 @@ export const es: Record<string, string> = {
   "rec.edit": "Editar programación",
   "rec.empty": "Aún no hay facturas recurrentes",
   "rec.empty_sub":
-    "Facture automáticamente cuotas fijas, alquileres o suscripciones.",
+    "Facture automáticamente igualas, alquileres o suscripciones.",
   "rec.name": "Nombre",
   "rec.name_hint": "Si está vacío: el nombre del cliente.",
   "rec.frequency": "Se repite",
@@ -1941,7 +1942,7 @@ export const es: Record<string, string> = {
   "prl.employee_deleted": "Empleado eliminado",
   "prl.delete_employee_title": "¿Eliminar este empleado?",
   "prl.delete_employee_body":
-    "Solo se pueden eliminar personas sin historial de nómina. Para las bajas, indique en su lugar una fecha de finalización.",
+    "Solo se pueden eliminar personas sin historial de nómina. Para las bajas, indique en su lugar el último día de trabajo.",
   "prl.employees_empty": "Aún no hay empleados",
   "prl.employees_empty_sub":
     "Añada a las personas a las que paga mediante el WPS.",
@@ -1985,7 +1986,7 @@ export const es: Record<string, string> = {
   "prl.f_employer_routing_hint":
     "Código de enrutamiento de 9 dígitos del banco desde el que se pagan los salarios.",
   "prl.f_reference": "Referencia del empleador",
-  "prl.f_payment_account": "Cuenta contable de pago",
+  "prl.f_payment_account": "Cuenta contable desde la que se paga",
   "prl.f_payment_account_hint": "Por defecto, 1010 Banco.",
   "prl.settings_saved": "Configuración de WPS guardada",
   "prlst.draft": "Borrador",
@@ -2514,7 +2515,7 @@ export const es: Record<string, string> = {
   "po.new": "Nueva orden de compra",
   "po.empty": "Aún no hay órdenes de compra",
   "po.empty_sub":
-    "Envíe a los proveedores una orden numerada, controle lo que ha llegado y factúrelo con un solo clic.",
+    "Envíe a los proveedores una orden numerada, controle lo que ha llegado y conviértalo en compra con un solo clic.",
   "po.search": "Buscar por número o proveedor",
   "po.all": "Todos los estados",
   "po.number": "Número",
@@ -2596,12 +2597,12 @@ export const es: Record<string, string> = {
   "po.delete_body":
     "La orden se elimina definitivamente. Su número no se reutiliza.",
   "po.deleted": "Orden de compra eliminada",
-  "po.match": "Factura la orden de compra {number}",
+  "po.match": "Corresponde a la orden de compra {number}",
   "po.match_hint":
     "Mismo proveedor e importe. Al marcarla como facturada se cierra la orden y sus existencias recibidas pasan a esta compra.",
   "apr.title": "Aprobaciones",
   "apr.intro":
-    "Los gastos introducidos por contadores (y los importantes, por administradores) esperan aquí. Hasta que se aprueban, quedan fuera de la declaración de IVA, de la contabilidad y del impuesto sobre sociedades.",
+    "Los gastos introducidos por contadores (y los de importe elevado, por administradores) esperan aquí. Hasta que se aprueban, quedan fuera de la declaración de IVA, de la contabilidad y del impuesto sobre sociedades.",
   "apr.settings": "Reglas de aprobación",
   "apr.enabled": "Exigir aprobación de los gastos",
   "apr.enabled_hint":
@@ -2721,7 +2722,7 @@ export const es: Record<string, string> = {
   "bf.synced": "Sincronizado: {n} movimientos nuevos",
   "bf.accounts": "Cuentas",
   "bf.map_hint":
-    "Elija qué cuenta bancaria de Fiscenvo alimenta cada cuenta del banco. Solo se pueden elegir cuentas en la misma moneda.",
+    "Elija a qué cuenta bancaria de Fiscenvo va cada cuenta del banco. Solo se pueden elegir cuentas en la misma moneda.",
   "bf.not_synced": "No sincronizar",
   "bf.map_to": "En la cuenta",
   "bf.save_mapping": "Guardar",
@@ -3298,7 +3299,7 @@ export const es: Record<string, string> = {
   "crm.ev.deal_stage": "{title} movida a {stage}",
   "crm.ev.invoice_issued": "Factura {title} emitida",
   "crm.ev.credit_note_issued": "Nota de crédito {title} emitida",
-  "crm.ev.payment": "Pago recibido de {title}",
+  "crm.ev.payment": "Pago recibido por {title}",
   "crm.ev.refund": "Reembolso de {title}",
   "crm.ev.quote_created": "Cotización {title} creada",
   "crm.ev.quote_sent": "Cotización {title} enviada",
@@ -3410,7 +3411,7 @@ export const es: Record<string, string> = {
   "call.language": "Idioma",
   "call.language_hint":
     "El asistente empieza en este idioma y cambia si la persona pide otro o responde en él.",
-  "call.translated_note": "Traducido al idioma de su aplicación.",
+  "call.translated_note": "Traducido al {language}.",
   "call.original_note": "Tal como se dijo en la llamada.",
   "call.show_original": "Mostrar original",
   "call.show_translation": "Mostrar traducción",
@@ -3549,8 +3550,7 @@ export const es: Record<string, string> = {
     "Cada correo y cada llamada esperan en Aprobaciones hasta que alguien los apruebe, edite u omita.",
   "out.mode_hint.auto":
     "Los correos y las llamadas se envían solos, dentro de los límites y las normas siguientes.",
-  "out.f_overdue_days":
-    "Añadir clientes con pagos vencidos desde al menos (días)",
+  "out.f_overdue_days": "Añadir clientes con un retraso de al menos (días)",
   "out.f_overdue_days_hint":
     "Al iniciarse la campaña. Déjelo vacío para elegir los clientes usted mismo.",
   "out.rules_note":
@@ -3647,7 +3647,7 @@ export const es: Record<string, string> = {
   "out.c.dncr": "El número figura en el Registro Nacional No Llamar",
   "out.c.call_consent": "Aceptó recibir llamadas",
   "out.c.email_opt_out": "Se dio de baja de los correos",
-  "out.c.call_rejected": "Lo rechazó en una llamada (no más llamadas)",
+  "out.c.call_rejected": "Rechazó durante una llamada (sin más llamadas)",
   "out.contact_saved": "Reglas de contacto guardadas",
   "out.approvals_none": "No hay nada pendiente de aprobación.",
   "out.approve": "Aprobar y enviar",

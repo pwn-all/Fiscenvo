@@ -1,11 +1,23 @@
 import { ar, en, LOCALES, type Key, type Locale } from './dicts';
 export { LOCALES, type Key, type Locale };
-import { ru } from './locales/ru';
-import { zh } from './locales/zh';
-import { hi } from './locales/hi';
-import { es } from './locales/es';
-// Arabic covers every key; the newer languages fall back to English key by key.
-const dicts: Record<Locale, Partial<Record<Key, string>>> = { en, ar, ru, zh, hi, es };
+
+type Dict = Partial<Record<Key, string>>;
+// English and Arabic ship with the app; the other languages are fetched when chosen (each ~200 KB) and
+// fall back to English key by key until they arrive.
+const loaders: Partial<Record<Locale, () => Promise<Dict>>> = {
+	ru: () => import('./locales/ru').then((m) => m.ru as Dict),
+	zh: () => import('./locales/zh').then((m) => m.zh as Dict),
+	hi: () => import('./locales/hi').then((m) => m.hi as Dict),
+	es: () => import('./locales/es').then((m) => m.es as Dict)
+};
+let dicts = $state.raw<Partial<Record<Locale, Dict>>>({ en, ar });
+
+async function load(l: Locale) {
+	const get = loaders[l];
+	if (dicts[l] || !get) return;
+	const dict = await get();
+	dicts = { ...dicts, [l]: dict };
+}
 
 const isLocale = (l: string | null | undefined): l is Locale => LOCALES.includes(l as Locale);
 
@@ -17,8 +29,10 @@ function initial(): Locale {
 }
 
 export const i18n = $state<{ locale: Locale }>({ locale: initial() });
+if (typeof window !== 'undefined') load(i18n.locale).catch(() => {});
 
 export function applyLocale(l: Locale = i18n.locale) {
+	load(l).catch(() => {}); // offline: the strings stay English until the language can be fetched
 	i18n.locale = l;
 	localStorage.setItem('locale', l);
 	document.documentElement.lang = l;
@@ -26,7 +40,7 @@ export function applyLocale(l: Locale = i18n.locale) {
 }
 
 export function t(key: Key, params?: Record<string, string | number>): string {
-	let s = dicts[i18n.locale][key] ?? en[key] ?? key;
+	let s = dicts[i18n.locale]?.[key] ?? en[key] ?? key;
 	if (params) for (const [k, v] of Object.entries(params)) s = s.replaceAll(`{${k}}`, String(v));
 	return s;
 }

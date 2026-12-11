@@ -387,7 +387,9 @@ fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<(Date, Dec
     let mut out = Vec::new();
     for (i, p) in s.doc.payments.iter().enumerate() {
         let mut aed = round2(p.amount * fx);
-        if i + 1 == n && settled {
+        // The last receipt of a settled invoice absorbs exchange rounding (cents per payment), never an
+        // overpayment: money received twice stays in the bank, the extra as a credit on the customer.
+        if i + 1 == n && settled && (gross_aed - sum - aed).abs() <= Decimal::new(n as i64, 2) {
             aed = gross_aed - sum;
         }
         sum += aed;
@@ -969,9 +971,11 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
     if basis == Basis::Cash {
         // No gratuity provision is built on the cash basis, so paying it out (booked against the
-        // provision) is the cost itself, on the day it is paid.
-        for l in out.iter_mut().flat_map(|p| p.lines.iter_mut()) {
-            if l.account == acct::GRATUITY_PROVISION && l.debit > Decimal::ZERO {
+        // provision, money leaving a cash or bank account, codes 10xx) is the cost itself, on the day it
+        // is paid. A journal that only moves the provision between liabilities stays as it is.
+        let pays = |p: &Posting| p.lines.iter().any(|l| l.account.starts_with("10") && l.credit > Decimal::ZERO);
+        for p in out.iter_mut().filter(|p| pays(p)) {
+            for l in p.lines.iter_mut().filter(|l| l.account == acct::GRATUITY_PROVISION && l.debit > Decimal::ZERO) {
                 l.account = acct::GRATUITY.into();
             }
         }
@@ -2186,6 +2190,18 @@ mod tests {
     }
 
     #[test]
+    fn money_received_twice_stays_in_the_bank() {
+        // Two AED 1,050 receipts (old and new payment link both paid) on an AED 1,050 invoice.
+        let inv = invoice("invoice", "2026-11-01", "1000", None, &[("2026-11-10", "1050"), ("2026-11-11", "1050")]);
+        let ps = invoice_postings(&inv, Basis::Accrual);
+        all_balanced(&ps);
+        let tb = trial_balance(&ps, &chart0(), day("2026-11-30"), Basis::Accrual);
+        let row = |code: &str| tb.rows.iter().find(|r| r.code == code).map(|r| r.debit - r.credit).unwrap_or_default();
+        assert_eq!(row(acct::BANK), d("2100"), "both receipts reached the bank");
+        assert_eq!(row(acct::RECEIVABLES), d("-1050"), "the extra is owed back to the customer");
+    }
+
+    #[test]
     fn credit_note_reverses_and_payments_clear_receivables() {
         let inv = invoice("invoice", "2026-11-01", "1000", None, &[("2026-11-10", "1050")]);
         let cn = invoice("credit_note", "2026-11-20", "200", None, &[]);
@@ -2333,6 +2349,22 @@ mod tests {
             pl_of(&acc, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual).account(acct::GRATUITY),
             Decimal::ZERO,
             "accrual uses the provision"
+        );
+        // Moving the provision to salaries payable pays nothing: no cost on the cash basis.
+        src.journals.push(Journal {
+            id: Uuid::now_v7(),
+            data: JournalData {
+                date: "2026-10-31".into(),
+                memo: "Gratuity due to the leaver".into(),
+                lines: vec![line(acct::GRATUITY_PROVISION, "1000", "0"), line(acct::SALARIES_PAYABLE, "0", "1000")],
+                ..Default::default()
+            },
+            created_at: time::OffsetDateTime::now_utc(),
+        });
+        let cash = derive(&src, Basis::Cash);
+        assert_eq!(
+            pl_of(&cash, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Cash).account(acct::GRATUITY),
+            d("5000")
         );
     }
 

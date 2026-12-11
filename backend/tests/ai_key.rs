@@ -152,6 +152,27 @@ async fn key_check_refusals_and_alerts() {
     assert_eq!(alerts().await, ["ai.no_credit", "ai.key_rejected"]);
     assert_eq!(ceo.ok("GET", &ai, None).await["key_alert"]["kind"], "key_rejected");
 
+    // A refusal of the earlier key (a request still running when it was replaced) is not the new key's.
+    ceo.ok(
+        "PUT",
+        &ai,
+        Some(json!({ "provider": "deepseek", "model": "deepseek-flash", "api_key": "sk-good-3", "consent": true })),
+    )
+    .await;
+    let old_key = {
+        use sha2::Digest;
+        fiscenvo::crypto::hex(&sha2::Sha256::digest(b"sk-dead-2")[..6])
+    };
+    sqlx::query(
+        "INSERT INTO audit_log (company_id, action, details, ip) VALUES ($1::uuid, 'ai.key_rejected', $2::jsonb, '')",
+    )
+    .bind(&cid)
+    .bind(json!({ "provider": "deepseek", "key": old_key }).to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(ceo.ok("GET", &ai, None).await["key_alert"], Value::Null);
+
     // A good stored key that passes the check clears the alert.
     ceo.ok(
         "PUT",

@@ -420,7 +420,8 @@ fn vat_figures(
             .filter(|s| {
                 // "Submitted" without a provider reference never reached the provider (an unreadable reply).
                 let sent = s.doc.einvoice.status == "accepted"
-                    || (s.doc.einvoice.status == "submitted" && s.doc.einvoice.asp_ref.is_some());
+                    || (s.doc.einvoice.status == "submitted"
+                        && s.doc.einvoice.asp_ref.as_deref().is_some_and(|r| !r.trim().is_empty()));
                 tax_date(s).is_some_and(|d| d >= mandate) && !sent
             })
             .map(|s| s.id.to_string())
@@ -1453,7 +1454,17 @@ async fn submit(
         }
         f.data.filing = Some(filing.clone());
         match save(&st, &ctx, &f).await {
-            Err(AppError::Api { code: "filing_changed", .. }) if attempt < 3 => f = load(&st, &ctx, &kind, p).await?,
+            Err(AppError::Api { code: "filing_changed", .. }) if attempt < 3 => {
+                f = load(&st, &ctx, &kind, p).await?;
+                // Someone moved the return on meanwhile (marked it filed, reopened it): this answer no
+                // longer belongs to it, so it is reported instead of overwriting the newer state.
+                if f.status != "approved" {
+                    return Err(AppError::conflict(
+                        "filing_changed",
+                        format!("The return changed while the integrator answered ({outcome}); reload it"),
+                    ));
+                }
+            }
             done => {
                 done?;
                 break;

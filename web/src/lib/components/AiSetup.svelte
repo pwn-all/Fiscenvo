@@ -65,6 +65,7 @@
 		ai.provider = p;
 		if (p !== 'none') ai.model = economyFor(p);
 		syncModelSel();
+		aiKey = ''; // a key typed for one provider is never sent to another
 		checked = null;
 		saveAnyway = false;
 		errs = {};
@@ -140,7 +141,7 @@
 		}
 		if (Object.keys(errs).length) return;
 		// A new key is checked first; a failed check needs a second, deliberate press.
-		if (aiKey.trim() && !saveAnyway) {
+		if (ai.provider !== 'none' && aiKey.trim() && !saveAnyway) {
 			const c = await checkKey();
 			if (!c) return;
 			if (!c.ok) {

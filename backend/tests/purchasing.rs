@@ -250,8 +250,11 @@ async fn purchase_orders_and_approvals() {
             row
         })
         .collect();
-    let imported = acc.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": rows }))).await;
+    let imported = acc.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": rows.clone() }))).await;
     assert_eq!(imported["created"]["expenses"], 2);
+    // The same file again before anyone approved it: pending expenses count as already there.
+    let again = acc.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": rows }))).await;
+    assert_eq!(again["created"]["expenses"], 0, "{again}");
     assert_eq!(box9(&ceo.ok("GET", &vat, None).await), before, "imported expenses wait for approval");
     let by_number =
         |list: &Value, n: &str| list.as_array().unwrap().iter().find(|e| e["document_number"] == n).cloned();

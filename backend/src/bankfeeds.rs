@@ -115,6 +115,9 @@ struct FeedData {
     resume: BTreeMap<String, Resume>,
     /// The last sync: counts and balances per account.
     last: Option<Value>,
+    /// The account a sync cut short by its time budget had not finished: the next one starts there, so a
+    /// slow first account cannot keep the others waiting forever.
+    next_account: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -608,8 +611,14 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
     let today = invoices::today();
     let mut results = Vec::new();
     let mut imported_total = 0;
-    for (ext, app) in f.data.mapping.clone() {
+    let mut order: Vec<(String, Uuid)> = f.data.mapping.clone().into_iter().collect();
+    if let Some(i) = f.data.next_account.as_ref().and_then(|n| order.iter().position(|(e, _)| e == n)) {
+        order.rotate_left(i);
+    }
+    let mut unfinished: Option<String> = None;
+    for (ext, app) in order {
         if started.elapsed() > SYNC_BUDGET {
+            unfinished.get_or_insert_with(|| ext.clone());
             results.push(
                 json!({ "account": ext, "bank_account_id": app, "imported": 0, "duplicates": 0, "incomplete": true }),
             );
@@ -680,9 +689,13 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
         }
         let balance =
             if started.elapsed() > SYNC_BUDGET { Value::Null } else { balance_check(st, ctx, &mut f, &ext, app).await };
+        if incomplete {
+            unfinished.get_or_insert_with(|| ext.clone());
+        }
         results.push(json!({ "account": ext, "bank_account_id": app, "imported": imported, "duplicates": duplicates,
                              "skipped": skipped, "invalid": bad, "balance": balance, "incomplete": incomplete }));
     }
+    f.data.next_account = unfinished;
     let at = time::OffsetDateTime::now_utc();
     f.status = "connected".into();
     f.last_error = None;

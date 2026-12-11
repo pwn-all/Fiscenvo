@@ -356,7 +356,8 @@ async fn bank_match_is_exact_and_once() {
         .unwrap();
     let acc = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current" }))).await;
     let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n05/12/2026;GULF SUPPLIES;P1;100.00;\n\
-                     06/12/2026;GULF SUPPLIES;P2;1,050.00;\n07/12/2026;TRANSFER FROM CLIENT;C1;;1,050.00\n";
+                     06/12/2026;GULF SUPPLIES;P2;1,050.00;\n07/12/2026;TRANSFER FROM CLIENT;C1;;1,050.00\n\
+                     08/12/2026;GULF SUPPLIES;P3;1,500.00;\n";
     ceo.ok(
         "POST",
         &format!("{bank}/accounts/{}/import", acc["id"].as_str().unwrap()),
@@ -379,6 +380,13 @@ async fn bank_match_is_exact_and_once() {
     assert_eq!(
         (status, err["fields"]["links"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount"))
+    );
+    // Paying the bill out of a larger withdrawal would leave AED 450 of it unaccounted for.
+    let (status, err) = ceo.call("POST", &matching("P3"), Some(to_bill(Some("1050")))).await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount")),
+        "{err}"
     );
     let bill_path = format!("{base}/expenses/{bill_id}");
     assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null, "nothing was paid");

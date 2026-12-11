@@ -1105,7 +1105,9 @@ pub async fn submit(
     }
     // Without a provider reference nothing can be refreshed, so the document may be sent again (same
     // Idempotency-Key); older versions could record "submitted" without one.
-    if s.doc.einvoice.asp_ref.is_some() && ["submitted", "accepted"].contains(&s.doc.einvoice.status.as_str()) {
+    if s.doc.einvoice.asp_ref.as_deref().is_some_and(|r| !r.trim().is_empty())
+        && ["submitted", "accepted"].contains(&s.doc.einvoice.status.as_str())
+    {
         return Err(AppError::conflict("conflict", "Already submitted"));
     }
     let settings = load_asp(&st, &ctx).await?;
