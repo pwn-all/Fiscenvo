@@ -954,6 +954,30 @@ async fn the_hello_example_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_run_of_a_plugin_at_a_time() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let (base, cid): (String, Uuid) = (w.base.clone(), w.cid.parse().unwrap());
+    let id = w.install(&probe("1.0.0", &["jobs.background"]), PROBE, &TRUSTED, &["ui.extend", "jobs.background"]).await;
+    w.script(&id, json!([])).await;
+    let due = "UPDATE plugin_jobs SET run_at = now() WHERE install_id = $1::uuid AND state = 'pending'";
+    sqlx::query(due).bind(&id).execute(&w.db).await.unwrap();
+    // Another run (a sync, a background job) holds the install's lease.
+    let busy = fiscenvo::try_lock(&w.db, &format!("plugin-run:{id}")).await.unwrap().unwrap();
+    let (status, err) = w.owner.call("POST", &format!("{base}/plugins/{id}/actions/run"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("plugin_busy")));
+    fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap();
+    let job = "SELECT state, attempts, run_at > now() FROM plugin_jobs WHERE install_id = $1::uuid ORDER BY created_at";
+    let jobs: Vec<(String, i32, bool)> = sqlx::query_as(job).bind(&id).fetch_all(&w.db).await.unwrap();
+    assert_eq!(jobs, [("pending".to_string(), 0, true)], "the job waits its turn without using an attempt");
+    busy.release().await;
+    w.owner.ok("POST", &format!("{base}/plugins/{id}/actions/run"), Some(json!({}))).await;
+    sqlx::query(due).bind(&id).execute(&w.db).await.unwrap();
+    fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap();
+    let jobs: Vec<(String, i32, bool)> = sqlx::query_as(job).bind(&id).fetch_all(&w.db).await.unwrap();
+    assert_eq!(jobs[0], ("done".to_string(), 1, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_filing_integrator_plugin_submits_and_reports() {
     let Some(mut w) = world(|_| {}).await else { return };
     let base = w.base.clone();

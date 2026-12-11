@@ -54,7 +54,8 @@ test company.
 - **No signature check.** Make's custom webhooks do not give the raw body, so Fiscenvo's
   `Fiscenvo-Signature` cannot be verified here. The trigger uses a delivery only as a pointer and reads
   the record from the API with your token, so a forged call cannot inject data; it can only replay a
-  real record. Keep the webhook address private, and in scenarios that move money filter on the record
-  (for example `payment_status` = `paid`).
+  real record. It reads only an invoice, customer or expense with a UUID id for one of the four events,
+  and ignores any other call (including Fiscenvo's `webhook.test`). Keep the webhook address private,
+  and in scenarios that move money filter on the record (for example `payment_status` = `paid`).
 - **Search reads the whole customer list.** Names are encrypted on the server, which therefore cannot
   search them; fine for a business's customer book.

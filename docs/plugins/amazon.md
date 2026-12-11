@@ -63,9 +63,10 @@ bill.
 
 **Once and only once.** The plugin keeps a map of Amazon order ids in its storage. Every step (draft,
 issue, each credit note or task) is saved before the next, so a run stopped anywhere continues where it was, on the same
-page of results; a second run at the same time (the button during a background run) merges its map with
-the stored one and re-checks it before creating a draft. The next search starts at the
-`lastUpdatedBefore` Amazon returned (or the latest update seen), so nothing falls between two runs.
+page of results. Runs never overlap: Fiscenvo runs one at a time per install (the button answers "already
+running" during a background run, which waits its turn), and the plugin still re-reads its map before
+each change. The next search starts at the `lastUpdatedBefore` Amazon returned (or the latest update
+seen), so nothing falls between two runs.
 
 **Rate limits.** `searchOrders` allows a burst of 20 requests and then about one every three minutes. A
 run reads at most 5 pages of 100 orders; an answer `429` ends the run and the next one continues from the

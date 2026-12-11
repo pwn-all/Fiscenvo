@@ -1,7 +1,7 @@
 {
   "id": "ae.fiscenvo.amazon",
   "name": "Amazon.ae",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
     "en": "Books each shipped Amazon.ae order once as a draft invoice, with the 5% UAE VAT worked out from VAT-inclusive prices. Orders cancelled after booking become draft credit notes. Can also issue the invoices.",

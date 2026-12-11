@@ -838,6 +838,12 @@ struct ActionIn {
     confirm: bool,
 }
 
+/// One run (an action or a background job) of an install at a time: a plugin's storage has no
+/// compare-and-set, so two runs at once could both book the same order.
+pub(crate) async fn run_lock(st: &AppState, install: Uuid) -> AppResult<Option<crate::Lease>> {
+    crate::try_lock(&st.db, &format!("plugin-run:{install}")).await
+}
+
 fn confirmation_required(summary: String) -> Response {
     (
         StatusCode::CONFLICT,
@@ -866,7 +872,14 @@ async fn run_action(
         return Ok(confirmation_required(format!("{}: {}", i.manifest.name, a.label.en)));
     }
     let input = json!({ "action": a.id, "context": a.context, "record_id": req.record_id, "role": ctx.role.as_str() });
+    let lease = run_lock(&st, i.id).await?.ok_or_else(|| {
+        AppError::conflict(
+            "plugin_busy",
+            "The plugin is already running (a sync or a background job): try again shortly",
+        )
+    })?;
     let out = runtime::call(&st, &ctx, &i, "action", &input, Trigger::Member { confirmed: req.confirm }).await;
+    lease.release().await;
     let outcome = match &out {
         Ok(o) if o.confirm.is_some() => "confirmation_required",
         Ok(_) => "ok",

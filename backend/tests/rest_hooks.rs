@@ -17,13 +17,15 @@ type Seen = Arc<Mutex<Vec<(HeaderMap, String)>>>;
 async fn receiver() -> (String, Seen) {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let s = seen.clone();
-    let router = Router::new().route(
-        "/hook",
-        post(move |headers: HeaderMap, body: String| {
-            let s = s.clone();
-            async move { s.lock().unwrap().push((headers, body)) }
-        }),
-    );
+    let router = Router::new()
+        .route(
+            "/hook",
+            post(move |headers: HeaderMap, body: String| {
+                let s = s.clone();
+                async move { s.lock().unwrap().push((headers, body)) }
+            }),
+        )
+        .route("/gone", post(|| async { StatusCode::GONE }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/hook", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -158,13 +160,21 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
 
     // --- Expiry silences it; revoking the token deletes it ------------------------------------------------
     let (_, sub2) = bearer(&app, &make_t, "POST", &hooks, Some(sub.clone())).await;
-    sqlx::query("UPDATE api_tokens SET expires_at = now() - interval '1 second' WHERE id = $1::uuid")
-        .bind(make["id"].as_str().unwrap())
-        .execute(&db)
-        .await
-        .unwrap();
     ceo.ok("POST", &format!("{base}/customers"), Some(customer.clone())).await;
-    assert_eq!(deliveries().await, before, "an expired token's subscription gets nothing");
+    assert_eq!(deliveries().await, before + 1, "queued while the token works");
+    // Like an OAuth grant whose refresh tokens are gone: over, though its absolute end is months away.
+    sqlx::query(
+        "UPDATE api_tokens SET expires_at = now() - interval '1 second', refresh_until = now() + interval '300 days' \
+         WHERE id = $1::uuid",
+    )
+    .bind(make["id"].as_str().unwrap())
+    .execute(&db)
+    .await
+    .unwrap();
+    ceo.ok("POST", &format!("{base}/customers"), Some(customer.clone())).await;
+    assert_eq!(deliveries().await, before + 1, "an expired token's subscription gets nothing");
+    webhooks::deliver_due(&state).await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1, "not even what was queued before it expired");
     let (_, sub3) = bearer(&app, &zap_t, "POST", &hooks, Some(sub.clone())).await;
     assert_eq!(
         ceo.call("DELETE", &format!("{base}/tokens/{}", zap["id"].as_str().unwrap()), None).await.0,
@@ -182,6 +192,19 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
     assert_eq!(deliveries().await, before);
     webhooks::deliver_due(&state).await.unwrap();
     assert_eq!(seen.lock().unwrap().len(), 1, "nothing else reached the target");
+
+    // --- 410 Gone: the receiver dropped the subscription, so it is deleted -------------------------------
+    let gone = t(&mint(&mut ceo, &base, "Gone", "full").await);
+    let target = json!({ "target_url": hook.replace("/hook", "/gone"), "event": "customer.created" });
+    let (_, sub4) = bearer(&app, &gone, "POST", &hooks, Some(target)).await;
+    ceo.ok("POST", &format!("{base}/customers"), Some(customer.clone())).await;
+    webhooks::deliver_due(&state).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_endpoints WHERE id = $1::uuid")
+        .bind(sub4["id"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "410 unsubscribes");
 
     // --- Sessions: owners and admins only -----------------------------------------------------------------
     let invite = ceo
@@ -220,6 +243,7 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
         ("https://127.0.0.1/x", "private_address"),
         ("https://169.254.169.254/latest/meta-data", "private_address"),
         ("https://[::1]/x", "private_address"),
+        ("https://[64:ff9b::a9fe:a9fe]/x", "private_address"),
         ("https://localhost/x", "private_address"),
     ] {
         let (status, err) =

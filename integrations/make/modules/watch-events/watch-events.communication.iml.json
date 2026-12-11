@@ -1,5 +1,6 @@
 {
-  "url": "/{{payload.data.object}}s/{{payload.data.id}}",
+  "condition": "{{switch(payload.type, 'invoice.issued', payload.data.object == 'invoice', 'invoice.paid', payload.data.object == 'invoice', 'customer.created', payload.data.object == 'customer', 'expense.created', payload.data.object == 'expense', false) && length(payload.data.id) == 36 && replace(lower(payload.data.id), '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/', '') == ''}}",
+  "url": "/{{switch(payload.data.object, 'invoice', 'invoices', 'customer', 'customers', 'expense', 'expenses')}}/{{encodeURL(payload.data.id)}}",
   "method": "GET",
   "response": {
     "output": "{{body}}"

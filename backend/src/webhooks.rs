@@ -63,6 +63,11 @@ const BACKOFF_SECS: &[i64] = &[60, 300, 1800, 7200, 18_000, 36_000, 43_200, 43_2
 /// Consecutive failed attempts that pause an endpoint.
 const PAUSE_AFTER: i32 = 20;
 const MAX_ENDPOINTS: i64 = 20;
+/// SQL: endpoint `e` is no REST hook, or its token still works: unexpired access or an unused, unexpired
+/// refresh token (an OAuth grant). Revoking a token deletes its hooks; an expired one leaves them silent.
+const TOKEN_LIVE: &str = "(e.token_id IS NULL OR EXISTS (SELECT 1 FROM api_tokens t WHERE t.id = e.token_id AND t.active \
+     AND COALESCE(GREATEST(t.expires_at, (SELECT max(r.expires_at) FROM oauth_refresh_tokens r \
+                                          WHERE r.token_id = t.id AND r.used_at IS NULL)), 'infinity') > now()))";
 
 /// Operator settings (env). Without `WEBHOOK_KEY` webhooks are off.
 #[derive(Clone, Default)]
@@ -131,22 +136,21 @@ pub async fn emit(st: &AppState, company: Uuid, kind: &str, data: Value) {
     if st.cfg.webhooks.key.is_none() {
         return;
     }
-    let res = sqlx::query(
-        // A token's subscriptions go quiet once it expires (revoking it deletes them).
-        "WITH targets AS (SELECT e.id FROM webhook_endpoints e LEFT JOIN api_tokens t ON t.id = e.token_id \
-                          WHERE e.company_id = $2 AND e.active AND $3 = ANY(e.events) AND (e.token_id IS NULL \
-                                OR (t.active AND COALESCE(t.refresh_until, t.expires_at, 'infinity') > now()))), \
+    let sql = format!(
+        "WITH targets AS (SELECT e.id FROM webhook_endpoints e \
+                          WHERE e.company_id = $2 AND e.active AND $3 = ANY(e.events) AND {TOKEN_LIVE}), \
               event AS (INSERT INTO webhook_events (id, company_id, type, data) \
                         SELECT $1, $2, $3, $4::jsonb WHERE EXISTS (SELECT 1 FROM targets) RETURNING id) \
          INSERT INTO webhook_deliveries (id, endpoint_id, event_id) \
-         SELECT gen_random_uuid(), t.id, e.id FROM targets t, event e",
-    )
-    .bind(Uuid::now_v7())
-    .bind(company)
-    .bind(kind)
-    .bind(data.to_string())
-    .execute(&st.db)
-    .await;
+         SELECT gen_random_uuid(), t.id, e.id FROM targets t, event e"
+    );
+    let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(Uuid::now_v7())
+        .bind(company)
+        .bind(kind)
+        .bind(data.to_string())
+        .execute(&st.db)
+        .await;
     if let Err(e) = res {
         tracing::warn!("webhook event {kind} not recorded: {e}");
     }
@@ -171,19 +175,17 @@ pub async fn deliver_due(st: &AppState) -> AppResult<usize> {
     let mut sent = 0;
     // One row at a time, claimed right before its send: a lease never runs out while a row waits behind
     // slow endpoints in a batch, so another instance does not send it too.
+    let claim = format!(
+        "UPDATE webhook_deliveries d SET state = 'delivering', lease_until = now() + interval '2 minutes', \
+                attempts = d.attempts + 1 \
+         WHERE d.id = (SELECT d2.id FROM webhook_deliveries d2 JOIN webhook_endpoints e ON e.id = d2.endpoint_id \
+                       WHERE e.active AND {TOKEN_LIVE} AND ((d2.state = 'pending' AND d2.next_attempt_at <= now()) \
+                             OR (d2.state = 'delivering' AND d2.lease_until < now())) \
+                       ORDER BY d2.next_attempt_at, d2.created_at LIMIT 1 FOR UPDATE OF d2 SKIP LOCKED) \
+         RETURNING d.id, d.endpoint_id, d.event_id, d.attempts"
+    );
     while sent < 20 {
-        let Some(r) = sqlx::query(
-            "UPDATE webhook_deliveries d SET state = 'delivering', lease_until = now() + interval '2 minutes', \
-                    attempts = d.attempts + 1 \
-             WHERE d.id = (SELECT d2.id FROM webhook_deliveries d2 JOIN webhook_endpoints e ON e.id = d2.endpoint_id \
-                           WHERE e.active AND ((d2.state = 'pending' AND d2.next_attempt_at <= now()) \
-                                 OR (d2.state = 'delivering' AND d2.lease_until < now())) \
-                           ORDER BY d2.next_attempt_at, d2.created_at LIMIT 1 FOR UPDATE OF d2 SKIP LOCKED) \
-             RETURNING d.id, d.endpoint_id, d.event_id, d.attempts",
-        )
-        .fetch_optional(&st.db)
-        .await?
-        else {
+        let Some(r) = sqlx::query(sqlx::AssertSqlSafe(claim.as_str())).fetch_optional(&st.db).await? else {
             break;
         };
         deliver_one(st, &key, r.get("id"), r.get("endpoint_id"), r.get("event_id"), r.get("attempts")).await?;
@@ -200,7 +202,7 @@ async fn deliver_one(
     event: Uuid,
     attempts: i32,
 ) -> AppResult<()> {
-    let e = sqlx::query("SELECT company_id, url, wrapped_secret FROM webhook_endpoints WHERE id = $1")
+    let e = sqlx::query("SELECT company_id, url, wrapped_secret, token_id FROM webhook_endpoints WHERE id = $1")
         .bind(endpoint)
         .fetch_one(&st.db)
         .await?;
@@ -266,6 +268,13 @@ async fn deliver_one(
         }
         Err(err) => {
             let status: Option<i32> = err.strip_prefix("HTTP ").and_then(|c| c.parse().ok());
+            // REST hook convention (Zapier): 410 Gone means the receiver dropped the subscription.
+            if status == Some(410) && e.get::<Option<Uuid>, _>("token_id").is_some() {
+                sqlx::query("DELETE FROM webhook_endpoints WHERE id = $1").bind(endpoint).execute(&st.db).await?;
+                let details = json!({ "endpoint_id": endpoint, "reason": "gone" });
+                crate::audit(&st.db, Some(company), None, "webhook.deleted", details, "").await;
+                return Ok(());
+            }
             let gap = BACKOFF_SECS.get((attempts - 1).max(0) as usize).copied();
             let done = sqlx::query(
                 "UPDATE webhook_deliveries SET state = $2, last_status = $3, last_error = $4, duration_ms = $5, \
@@ -603,10 +612,12 @@ async fn test(
     .await?;
     tx.commit().await?;
     deliver_one(&st, &key, delivery, id, event, 1).await?;
+    // Gone when a REST hook answered 410 and was removed.
     let r = sqlx::query("SELECT state, last_status, last_error, duration_ms FROM webhook_deliveries WHERE id = $1")
         .bind(delivery)
-        .fetch_one(&st.db)
-        .await?;
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
     Ok(Json(json!({
         "ok": r.get::<String, _>("state") == "delivered", "status": r.get::<Option<i32>, _>("last_status"),
         "error": r.get::<Option<String>, _>("last_error"), "duration_ms": r.get::<Option<i32>, _>("duration_ms"),
