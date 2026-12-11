@@ -1,0 +1,7 @@
+<meta http-equiv="Content-type" content="text/html;charset=utf-8" />
+<table border="1">
+<tr><th>ID</th><th>Deal name</th><th>Stage</th><th>Amount</th><th>Currency</th><th>Company</th><th>Contact</th><th>Responsible person</th><th>Created</th><th>Close date</th></tr>
+<tr><td>41</td><td>Oasis POS rollout</td><td>Preparing documents</td><td style="mso-number-format:'0.00'">120000.00</td><td>AED</td><td>Oasis Retail LLC</td><td>Layla Haddad</td><td>Sara Khan</td><td>01.06.2025 10:00:00</td><td>31.01.2027</td></tr>
+<tr><td>42</td><td>Marine fleet tracking</td><td>Deal won</td><td>45000.50</td><td>USD</td><td>Gulf Marine FZE</td><td></td><td>Ghost User</td><td>01.07.2025 10:00:00</td><td>15.10.2026</td></tr>
+<tr><td>43</td><td>Website refresh</td><td>Deal lost</td><td>8000.00</td><td>AED</td><td></td><td>Omar Saleh</td><td>Sara Khan</td><td>01.08.2025 10:00:00</td><td>30.09.2026</td></tr>
+</table>

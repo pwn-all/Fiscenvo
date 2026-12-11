@@ -1,0 +1,3 @@
+"Id","WhoId","WhatId","Subject","ActivityDate","Status","Priority","OwnerId","Description","IsDeleted","AccountId","IsClosed","TaskSubtype","CompletedDateTime"
+"00T5g00000EEEE1AAA","0035g00000BBBB1AAA","0065g00000CCCC1AAA","Send revised quote","2027-01-10","Not Started","High","0055g00000DDDD1AAA","Include the loyalty module","false","0015g00000AAAA1AAA","false","Task",""
+"00T5g00000EEEE2AAA","","0015g00000AAAA2AAA","Intro call","2025-04-02","Completed","Normal","0055g00000DDDD2AAA","Discussed fleet size","false","0015g00000AAAA2AAA","true","Call","2025-04-02T08:00:00.000Z"

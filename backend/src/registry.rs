@@ -230,6 +230,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     smtp::ROTATED,
     migrate::ROTATED,
     crm::ROTATED,
+    crate::crm_import::ROTATED,
     contracts::ROTATED,
     crate::calls::ROTATED,
     crate::outreach::ROTATED,
@@ -343,6 +344,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::practice::routes())
         .merge(migrate::routes())
         .merge(crm::routes())
+        .merge(crate::crm_import::routes())
         .merge(contracts::routes())
         .merge(crate::calls::routes())
         .merge(crate::plugins::routes())

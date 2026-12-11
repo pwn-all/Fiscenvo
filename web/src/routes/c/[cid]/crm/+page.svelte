@@ -10,6 +10,7 @@
 	import DealForm from '#lib/components/DealForm.svelte';
 	import TaskForm from '#lib/components/TaskForm.svelte';
 	import ContractForm from '#lib/components/ContractForm.svelte';
+	import CrmImport from '#lib/components/CrmImport.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -40,6 +41,9 @@
 	let stagesOpen = $state(false);
 	let draft = $state<CrmSettings | null>(null);
 	let stageErrors = $state<Record<string, string>>({});
+	// Back from Salesforce (/crm/import/callback) with the connection to resume.
+	const resumeImport = page.url.searchParams.get('import');
+	let importOpen = $state(!!resumeImport);
 
 	let dragging = $state<string | null>(null);
 	let over = $state<string | null>(null);
@@ -240,6 +244,7 @@
 		</div>
 		<div class="row">
 			<a class="btn" href="/c/{cid}/crm/campaigns"><Icon name="send" size={18} />{t('out.open')}</a>
+			{#if canWrite()}<button class="btn" onclick={() => (importOpen = true)}><Icon name="upload" size={18} />{t('crmi.open')}</button>{/if}
 			{#if isAdmin() && settings}<button class="btn" onclick={editStages}><Icon name="sliders" size={18} />{t('crm.stages')}</button>{/if}
 			{#if canWrite()}
 				{#if tab === 'tasks'}
@@ -444,6 +449,8 @@
 		</section>
 	{/if}
 </div>
+
+<CrmImport {cid} bind:open={importOpen} resume={resumeImport} onimported={() => (load(cid), (tasks = null), tab === 'tasks' && loadTasks())} />
 
 <Modal bind:open={dealOpen} title={editingDeal ? editingDeal.title : t('crm.new_deal')} wide>
 	{#if dealOpen && settings}

@@ -1,0 +1,2 @@
+"Id","WhoId","WhatId","Subject","Location","IsAllDayEvent","ActivityDateTime","ActivityDate","DurationInMinutes","Description","AccountId","OwnerId","StartDateTime","EndDateTime"
+"00U5g00000FFFF1AAA","0035g00000BBBB1AAA","0065g00000CCCC1AAA","Demo at Oasis HQ","Khalifa St","false","2025-06-15T07:00:00.000Z","2025-06-15","60","Showed the POS","0015g00000AAAA1AAA","0055g00000DDDD1AAA","2025-06-15T07:00:00.000Z","2025-06-15T08:00:00.000Z"

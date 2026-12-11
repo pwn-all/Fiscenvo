@@ -85,6 +85,8 @@ pub struct DealData {
     pub invoice_ids: Vec<Uuid>,
     pub closed_at: Option<String>,
     pub history: Vec<StageChange>,
+    /// Where an imported deal came from ("salesforce:deal:006…"), for traceability (docs/CRM-IMPORT.md).
+    pub source: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -97,6 +99,8 @@ pub struct NoteData {
     pub text: String,
     pub author_id: Option<Uuid>,
     pub author: String,
+    /// Where an imported note came from ("hubspot:note:123").
+    pub source: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -106,6 +110,8 @@ pub struct TaskData {
     pub notes: Option<String>,
     pub customer_id: Option<Uuid>,
     pub deal_id: Option<Uuid>,
+    /// Where an imported task came from ("pipedrive:task:activity:42").
+    pub source: Option<String>,
 }
 
 struct Deal {
@@ -416,7 +422,7 @@ async fn customer_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uu
 fn note_json(n: &Note) -> Value {
     json!({ "id": n.id, "customer_id": n.data.customer_id, "deal_id": n.data.deal_id, "kind": n.data.kind,
             "text": n.data.text, "author_id": n.data.author_id, "author": n.data.author,
-            "created_at": rfc3339(n.created_at) })
+            "source": n.data.source, "created_at": rfc3339(n.created_at) })
 }
 
 fn task_json(t: &Task, names: &HashMap<Uuid, String>, today: Date) -> Value {
@@ -424,7 +430,8 @@ fn task_json(t: &Task, names: &HashMap<Uuid, String>, today: Date) -> Value {
             "deal_id": t.data.deal_id, "assignee_id": t.assignee_id,
             "assignee_name": t.assignee_id.and_then(|u| names.get(&u).cloned()),
             "due_date": t.due_date.map(|d| d.to_string()), "done": t.done,
-            "overdue": !t.done && t.due_date.is_some_and(|d| d < today), "created_at": rfc3339(t.created_at) })
+            "overdue": !t.done && t.due_date.is_some_and(|d| d < today), "source": t.data.source,
+            "created_at": rfc3339(t.created_at) })
 }
 
 // ---------------------------------------------------------------------------
@@ -718,6 +725,7 @@ pub async fn insert_note(st: &AppState, ctx: &CompanyCtx, req: NoteIn) -> AppRes
         text: req.text.trim().to_string(),
         author_id: Some(ctx.auth.user_id),
         author: ctx.auth.name.clone(),
+        source: None,
     };
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
@@ -834,7 +842,11 @@ async fn check_task(st: &AppState, ctx: &CompanyCtx, req: &TaskIn) -> AppResult<
         e.add("deal_id", "invalid");
     }
     e.finish()?;
-    Ok((TaskData { title, notes, customer_id: req.customer_id, deal_id: req.deal_id }, due_date, assignee))
+    Ok((
+        TaskData { title, notes, customer_id: req.customer_id, deal_id: req.deal_id, source: None },
+        due_date,
+        assignee,
+    ))
 }
 
 pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppResult<Value> {
@@ -912,7 +924,8 @@ async fn update_task(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let old = load_tasks(&st, &ctx).await?.into_iter().find(|t| t.id == id).ok_or_else(AppError::not_found)?;
-    let (data, due, assignee) = check_task(&st, &ctx, &req).await?;
+    let (mut data, due, assignee) = check_task(&st, &ctx, &req).await?;
+    data.source = old.data.source; // an edit keeps where an imported task came from
     let done = req.done.unwrap_or(old.done);
     let mut tx = ctx.begin(&st.db).await?;
     // A new due date or assignee gets a fresh reminder.

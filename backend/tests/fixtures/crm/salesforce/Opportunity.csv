@@ -1,0 +1,5 @@
+"Id","IsDeleted","AccountId","Name","Description","StageName","Amount","Probability","CloseDate","Type","IsClosed","IsWon","ForecastCategoryName","CurrencyIsoCode","OwnerId","ContactId","CreatedDate"
+"0065g00000CCCC1AAA","false","0015g00000AAAA1AAA","Oasis POS rollout","40 stores, phase 1","Proposal/Price Quote","120000","75","2027-01-31","New Customer","false","false","Pipeline","AED","0055g00000DDDD1AAA","","2025-06-01T10:00:00.000Z"
+"0065g00000CCCC2AAA","false","0015g00000AAAA2AAA","Marine fleet tracking","","Closed Won","45000.50","100","2026-10-15","","true","true","Closed","USD","0055g00000DDDD2AAA","","2025-07-01T10:00:00.000Z"
+"0065g00000CCCC3AAA","false","","Website refresh","","Closed Lost","8000","0","2026-09-30","","true","false","Omitted","AED","0055g00000DDDD1AAA","0035g00000BBBB2AAA","2025-08-01T10:00:00.000Z"
+"0065g00000CCCC4AAA","false","0015g00000AAAA1AAA","Oasis loyalty app","","Id. Decision Makers","30000","60","2027-03-31","","false","false","Pipeline","AED","0055g00000DDDD1AAA","","2025-09-01T10:00:00.000Z"

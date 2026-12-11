@@ -834,3 +834,68 @@ test('portal answers carry the quote version; a changed quote asks for a reload'
 		globalThis.fetch = realFetch;
 	}
 });
+
+import { API_SOURCES, CRM_SOURCES, FIELDS, FILE_KINDS, PRESETS, crmFile, currencyCode, decode, detectKind, readFile, readHtmlTable, toBundle, truthy, type CrmFile, type CrmSource } from './crmimport.ts';
+
+const crmFixtures = new URL('../../../backend/tests/fixtures/crm/', import.meta.url);
+
+async function crmFiles(source: CrmSource, names: string[]): Promise<CrmFile[]> {
+	const out: CrmFile[] = [];
+	for (const n of names) {
+		const b = readFileSync(new URL(n, crmFixtures));
+		for (const t of await readFile(n, b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer, source)) out.push(crmFile(source, t.name, t.csv));
+	}
+	return out;
+}
+
+// The bundles are the backend's fixtures too (backend/tests/crm_import.rs imports them).
+test('CRM presets turn the synthetic exports of every app into the expected bundle', async () => {
+	const folder = (s: string) => readdirSync(new URL(`${s}/`, crmFixtures)).sort().map((n) => `${s}/${n}`);
+	const cases: [CrmSource, string[]][] = [
+		['salesforce', ['salesforce-export.zip']],
+		['salesforce', folder('salesforce')],
+		...CRM_SOURCES.filter((s) => s !== 'salesforce' && s !== 'other').map((s): [CrmSource, string[]] => [s, folder(s)])
+	];
+	for (const [source, names] of cases) {
+		const files = await crmFiles(source, names);
+		assert.deepEqual(files.filter((f) => f.kind === 'skip').map((f) => f.name), [], `${source}: every file recognised`);
+		const expected = JSON.parse(readFileSync(new URL(`${source}.json`, crmFixtures), 'utf8'));
+		assert.deepEqual(JSON.parse(JSON.stringify(toBundle(files, PRESETS[source].date))), expected, source);
+	}
+	// The ZIP brings only the objects the preset knows (not AccountHistory.csv), and Latin-1 reads as Latin-1.
+	const zip = await crmFiles('salesforce', ['salesforce-export.zip']);
+	assert.equal(zip.length, 8);
+	assert.ok(toBundle(zip, 'YMD').accounts.some((a) => a.name === 'Café Nour LLC'));
+});
+
+test('CRM files: kinds by columns, encodings, HTML tables, currencies and yes/no', () => {
+	assert.equal(detectKind('other', 'export.csv', ['Deal Name', 'Stage', 'Amount', 'Close Date']).kind, 'deals');
+	assert.equal(detectKind('other', 'export.csv', ['First Name', 'Last Name', 'Email', 'Company']).kind, 'contacts');
+	assert.equal(detectKind('other', 'export.csv', ['Subject', 'Due Date', 'Status']).kind, 'tasks');
+	assert.equal(detectKind('other', 'export.csv', ['Colour', 'Size']).kind, 'skip');
+	assert.equal(detectKind('salesforce', 'OpportunityStage.csv', []).kind, 'stages', 'the stage file is not taken for deals');
+	assert.deepEqual(detectKind('zoho', 'Calls_001.csv', []), { kind: 'tasks', activity: 'call' });
+	assert.equal(decode(new Uint8Array([0x43, 0x61, 0x66, 0xe9]), 'windows-1252'), 'Café');
+	assert.equal(decode(new Uint8Array([0xc8, 0xec, 0xff]), 'windows-1251'), 'Имя');
+	assert.equal(decode(new TextEncoder().encode('Café'), 'windows-1252'), 'Café', 'UTF-8 stays UTF-8');
+	const html = readHtmlTable('<table><tr><th>ID</th><th>Deal name</th></tr><tr><td>1</td><td>A &amp; B<br>phase 2</td></tr><tr><td></td><td></td></tr></table>');
+	assert.deepEqual(html.headers, ['ID', 'Deal name']);
+	assert.deepEqual(html.rows.map((r) => r.cells), [['1', 'A & B\nphase 2']]);
+	assert.equal(currencyCode('US Dollar'), 'USD');
+	assert.equal(currencyCode('UAE Dirham'), 'AED');
+	assert.equal(currencyCode('eur'), 'EUR');
+	for (const yes of ['true', 'Completed', 'Done', 'Y', 'Выполнено']) assert.ok(truthy(yes), yes);
+	for (const no of ['false', 'Not started', 'To do', 'Open', '']) assert.ok(!truthy(no), no);
+	// A HubSpot association list links to its first record; an unmapped column stays out of the row.
+	const f = crmFile('hubspot', 'deals.csv', parseCsv('Deal Name,Associated Company IDs,Colour\nX,"11;12",red\n'));
+	assert.deepEqual(toBundle([f], 'YMD').deals, [{ title: 'X', account: '11' }]);
+});
+
+test('CRM import strings: every app, kind, field and activity has its words', () => {
+	const keys: Record<string, string> = en;
+	for (const s of CRM_SOURCES) assert.ok(keys[`crmi.where.${s}`], `crmi.where.${s}`);
+	for (const s of Object.keys(API_SOURCES)) assert.ok(keys[`crmi.api.${s}`], `crmi.api.${s}`);
+	for (const k of [...FILE_KINDS, 'skip']) assert.ok(keys[`crmi.kind.${k}`], `crmi.kind.${k}`);
+	for (const f of new Set(Object.values(FIELDS).flat())) assert.ok(keys[`crmi.f.${f}`], `crmi.f.${f}`);
+	for (const a of ['note', 'call', 'meeting', 'email', 'task']) assert.ok(keys[`crmi.act.${a}`], `crmi.act.${a}`);
+});

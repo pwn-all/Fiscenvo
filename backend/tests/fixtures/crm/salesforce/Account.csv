@@ -1,0 +1,4 @@
+"Id","IsDeleted","MasterRecordId","Name","Type","ParentId","BillingStreet","BillingCity","BillingState","BillingPostalCode","BillingCountry","Phone","Website","Industry","OwnerId","CreatedDate","TRN__c"
+"0015g00000AAAA1AAA","false","","Oasis Retail LLC","Customer","","Khalifa St, Tower 2","Dubai","Dubai","","United Arab Emirates","+971 4 123 4567","oasis.example","Retail","0055g00000DDDD1AAA","2025-03-01T09:00:00.000Z","100765432100003"
+"0015g00000AAAA2AAA","false","","Gulf Marine FZE","Customer","","Hamriyah Free Zone","Sharjah","","","UAE","06 555 0101","","Marine","0055g00000DDDD1AAA","2025-04-01T09:00:00.000Z",""
+"0015g00000AAAA3AAA","false","","Café Nour LLC","Prospect","","","Abu Dhabi","","","United Arab Emirates","","","","0055g00000DDDD2AAA","2025-05-01T09:00:00.000Z",""

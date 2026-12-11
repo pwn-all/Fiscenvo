@@ -230,6 +230,10 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - A **CRM** with a customer timeline (notes, calls, meetings and every quote, invoice and payment), deals
   on a pipeline with your own stages (Kanban, also right-to-left), and tasks with reminders
   ([details](docs/CRM.md)).
+- **Move your CRM in** from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24 or
+  Kommo: export files with ready presets, or a direct connection with a token (Salesforce through your own
+  app); companies, people, deals, notes and tasks keep their links, stages and owners are matched, and a
+  second run brings only what is new ([details](docs/CRM-IMPORT.md)).
 - **Contracts** on customers and suppliers, encrypted, with terms read by AI on request, linked to
   invoices and expenses, and expiry and notice reminders.
 - **"What was this payment for?"** in one click: a bank response pack with the invoice, the contract,
@@ -540,6 +544,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/outreach.rs, calls.rs           AI campaigns (email, replies); AI phone calls and the audio bridge
   src/plugins/, bin/fiscenvo-plugin.rs  plugin packages, consent, sandbox and jobs; the packaging tool
   src/migrate.rs                      moving from Zoho Books, QuickBooks Online, Xero and Tally
+  src/crm_import/                     importing a CRM: export files and API connections
   src/bankfeeds.rs, webhooks.rs       bank bridge client; signed outbound webhooks
   src/messengers.rs, practice.rs      Telegram and WhatsApp; the accountant's practice view
   src/faf.rs, payroll/import.rs       FTA Audit File (VAT and Excise); payroll register import

@@ -1,0 +1,99 @@
+{
+ "accounts": [
+  {
+   "id": "31000001",
+   "name": "Oasis Retail LLC",
+   "phone": "+971 4 123 4567",
+   "website": "oasis.example",
+   "street": "Khalifa St, Tower 2",
+   "city": "Dubai",
+   "region": "Dubai",
+   "country": "AE"
+  },
+  {
+   "id": "31000002",
+   "name": "Gulf Marine FZE",
+   "phone": "06 555 0101",
+   "street": "Hamriyah Free Zone",
+   "city": "Sharjah",
+   "country": "AE"
+  }
+ ],
+ "contacts": [
+  {
+   "id": "32000001",
+   "first_name": "Layla",
+   "last_name": "Haddad",
+   "title": "CFO",
+   "email": "layla@oasis.example",
+   "phone": "050 123 4567",
+   "account_name": "Oasis Retail LLC"
+  },
+  {
+   "id": "32000002",
+   "first_name": "Omar",
+   "last_name": "Saleh",
+   "email": "omar@saleh.example",
+   "phone": "+971501112233"
+  }
+ ],
+ "deals": [
+  {
+   "id": "33000001",
+   "title": "Oasis POS rollout",
+   "account_name": "Oasis Retail LLC",
+   "amount": "120000.00",
+   "currency": "AED",
+   "stage": "Negotiation",
+   "close_date": "2027-01-31",
+   "owner": "sara@falcon.example",
+   "created": "2025-06-01"
+  },
+  {
+   "id": "33000002",
+   "title": "Marine fleet tracking",
+   "account_name": "Gulf Marine FZE",
+   "amount": "45000.50",
+   "currency": "USD",
+   "stage": "Won",
+   "close_date": "2026-10-15",
+   "owner": "ghost@falcon.example",
+   "created": "2025-07-01"
+  },
+  {
+   "id": "33000003",
+   "title": "Website refresh",
+   "amount": "8000.00",
+   "currency": "AED",
+   "stage": "Lost",
+   "close_date": "2026-09-30",
+   "owner": "sara@falcon.example",
+   "created": "2025-08-01"
+  }
+ ],
+ "notes": [],
+ "tasks": [
+  {
+   "id": "34000001",
+   "kind": "Follow up",
+   "subject": "Send revised quote",
+   "body": "Include the loyalty module",
+   "date": "2027-01-10",
+   "done": false,
+   "owner": "sara@falcon.example",
+   "parent_name": "Oasis POS rollout"
+  },
+  {
+   "id": "34000002",
+   "kind": "Call",
+   "subject": "Intro call",
+   "body": "Discussed fleet size",
+   "date": "2025-04-02",
+   "done": true,
+   "owner": "ghost@falcon.example",
+   "parent_name": "Gulf Marine FZE"
+  }
+ ],
+ "users": [],
+ "stages": []
+}

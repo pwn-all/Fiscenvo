@@ -1,0 +1,4 @@
+Record ID,Deal Name,Deal Stage,Pipeline,Amount,Currency,Close Date,Deal owner,Create Date,Associated Company,Associated Company IDs,Associated Contact IDs
+9001,Oasis POS rollout,Contract sent,Sales Pipeline,120000,AED,2027-01-31 00:00,Sara Khan,2025-06-01 10:00,Oasis Retail LLC,5001,7001
+9002,Marine fleet tracking,Closed won,Sales Pipeline,45000.50,USD,2026-10-15 00:00,Ghost User,2025-07-01 10:00,Gulf Marine FZE,5002,
+9003,Website refresh,Closed lost,Sales Pipeline,8000,AED,2026-09-30 00:00,Sara Khan,2025-08-01 10:00,,,7002

@@ -1,0 +1,3 @@
+Record ID,Due date,Task title,Notes,Priority,Task Status,Task type,Assignted to,Associated Deal IDs,Associated Company IDs
+3001,2027-01-10 09:00,Send revised quote,Include the loyalty module,High,Not started,To-do,Sara Khan,9001,5001
+3002,2025-04-02 08:00,Intro call,Discussed fleet size,None,Completed,Call,Ghost User,,5002
