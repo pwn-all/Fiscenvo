@@ -380,9 +380,13 @@ pub struct TerminalOp {
     pub currency: String,
     /// A refund: the sale paid back.
     pub sale_id: Option<Uuid>,
+    /// A refund of an approval no sale recorded: that sale operation (no credit note follows).
+    pub approval: Option<Uuid>,
+    /// When the till started it (RFC 3339).
+    pub at: Option<String>,
     /// The plugin's latest answer; none until it answered.
     pub tx: Option<TerminalTx>,
-    /// The receipt or credit note this approval paid.
+    /// The receipt or credit note this approval paid (a refund of an unrecorded approval: itself).
     pub used_by: Option<Uuid>,
 }
 
@@ -393,6 +397,10 @@ impl TerminalOp {
     /// Approved and not yet in a document: money taken (or paid back) that a document still has to record.
     fn open(&self) -> bool {
         self.used_by.is_none() && ["pending", "approved"].contains(&self.status())
+    }
+    /// Approved and in no document: a card charged (or paid back) that the books do not show yet.
+    fn unrecorded(&self) -> bool {
+        self.used_by.is_none() && self.status() == "approved"
     }
 }
 
@@ -486,6 +494,9 @@ pub struct Report {
     pub conflicts: u32,
     /// Receipt numbers of the series given up.
     pub voided: Vec<String>,
+    /// Terminal approvals no document recorded: the till offers to use or refund them, and closing waits for
+    /// them unless an admin closes anyway (then the Z report keeps them).
+    pub unused_approvals: Vec<TerminalOp>,
     /// The AED drawer, as before currencies.
     pub float: Decimal,
     pub cash_in: Decimal,
@@ -636,6 +647,7 @@ pub fn report(data: &SessionData, docs: &[SessionDoc]) -> Report {
         difference: data.counted.map(|_| total_difference),
         drawers,
         voided: data.voided.iter().map(|n| receipt_number(&data.series, *n)).collect(),
+        unused_approvals: data.terminal_ops.iter().filter(|o| o.unrecorded()).cloned().collect(),
         ..r
     }
 }
@@ -1055,6 +1067,8 @@ struct CloseIn {
     /// Cash counted in each other currency the drawer took.
     counted_foreign: Vec<Counted>,
     note: Option<String>,
+    /// An admin closing while terminal approvals are unrecorded says why (audited; the Z report lists them).
+    override_reason: Option<String>,
 }
 
 /// Closes the drawer with the counted cash. The figures are frozen in the session (its Z report); the
@@ -1072,6 +1086,7 @@ async fn close(
         e.decimal(&format!("counted_foreign.{i}.amount"), c.amount, Decimal::ZERO, Decimal::from(MAX), 2);
     }
     e.opt_text("note", &req.note, 500);
+    e.opt_text("override_reason", &req.override_reason, 500);
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut s = lock_session(&mut tx, &ctx, id).await?;
@@ -1106,6 +1121,25 @@ async fn close(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    // A card charged or paid back that no document records is used or paid back first; only an admin closes
+    // anyway, with a reason (audited with the operations; the Z report lists them).
+    let unrecorded: Vec<Uuid> = s.data.terminal_ops.iter().filter(|o| o.unrecorded()).map(|o| o.id).collect();
+    let overridden = match (&unrecorded[..], req.override_reason.as_deref().map(str::trim)) {
+        ([], _) => None,
+        (_, Some(why)) if !why.is_empty() => {
+            ctx.require(Role::Admin)?;
+            Some(why.to_string())
+        }
+        _ => {
+            return Err(AppError::conflict(
+                "unused_approvals",
+                format!(
+                    "{} approved card payments are not recorded: use them in a sale or refund them",
+                    unrecorded.len()
+                ),
+            ));
+        }
+    };
     let docs = session_docs(&mut tx, &ctx, id).await?;
     s.data.counted = Some(round2(req.counted));
     s.data.counted_foreign =
@@ -1121,6 +1155,10 @@ async fn close(
     save_session(&mut tx, &ctx, &s, true).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "pos.session_closed", json!({ "session_id": id, "number": s.number })).await;
+    if let Some(reason) = overridden {
+        let audit = json!({ "session_id": id, "operations": unrecorded, "reason": reason });
+        ctx.audit(&st.db, "pos.closed_with_unused_approvals", audit).await;
+    }
     let row = sqlx::query(session_sql!("WHERE s.id = $1 AND s.company_id = $2"))
         .bind(id)
         .bind(ctx.id)
@@ -1250,6 +1288,17 @@ async fn report_pdf(
     if let Some(d) = r.difference {
         rows.push(heading(pdf::bi("Over / short posted (AED)", "الزيادة أو العجز المقيد (درهم)")));
         rows.push(row(pdf::bi("7350 Cash over and short", "7350 زيادة وعجز النقدية"), String::new(), d));
+    }
+    if !r.unused_approvals.is_empty() {
+        rows.push(heading(pdf::bi("Card approvals not recorded", "موافقات بطاقة غير مسجلة")));
+        for o in &r.unused_approvals {
+            let tx = o.tx.clone().unwrap_or_default();
+            let what =
+                if o.kind == "sale" { pdf::bi("Charged", "مخصوم") } else { pdf::bi("Paid back", "مسترد") };
+            let label = [Some(what), o.at.clone(), tx.reference.or(tx.card), Some(o.terminal.clone())];
+            let label = label.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            rows.push(vec![label, o.currency.clone(), round2(tx.amount.unwrap_or(o.amount)).to_string()]);
+        }
     }
     if r.offline > 0 || !r.voided.is_empty() {
         rows.push(heading(pdf::bi("Register", "الصندوق")));
@@ -1402,6 +1451,11 @@ fn next_number(data: &SessionData, device: Option<&str>, want: Option<u32>) -> A
     }
 }
 
+/// A refund of the unrecorded approval `id` is under way (or approved): it pays nothing else meanwhile.
+fn being_refunded(ops: &[TerminalOp], id: Uuid) -> bool {
+    ops.iter().any(|o| o.approval == Some(id) && o.open())
+}
+
 fn not_approved(message: &str) -> AppError {
     AppError::conflict("terminal_not_approved", message.to_string())
 }
@@ -1429,6 +1483,11 @@ fn use_ops(
         if op.used_by.is_some() {
             return Err(AppError::conflict("terminal_used", "This terminal payment already paid a document"));
         }
+        let op_id = op.id;
+        if being_refunded(&data.terminal_ops, op_id) {
+            return Err(AppError::conflict("terminal_refund_open", "This card payment is being refunded"));
+        }
+        let op = data.terminal_ops.iter_mut().find(|x| x.id == op_id).expect("found above");
         // A partial approval is for less than was asked, never more.
         let approved = tx.amount.unwrap_or(op.amount);
         if op.currency != currency || tx.currency.as_deref().is_some_and(|c| c != currency) || approved > op.amount {
@@ -2052,6 +2111,8 @@ struct TerminalIn {
     currency: Option<String>,
     /// A refund: the sale whose card is paid back.
     sale_id: Option<Uuid>,
+    /// A refund of a terminal approval no sale recorded (instead of `sale_id`): paid back in full.
+    approval: Option<Uuid>,
 }
 
 /// An operation as the till sees it: the plugin's latest answer and the operation id.
@@ -2083,7 +2144,7 @@ async fn start_op(
     let mut tx = ctx.begin(&st.db).await?;
     let mut data = lock_data(&mut tx, ctx, session).await?;
     if let Some(op) = data.terminal_ops.iter().find(|o| o.id == want.id) {
-        let same = TerminalOp { tx: op.tx.clone(), used_by: op.used_by, ..want } == *op;
+        let same = TerminalOp { tx: op.tx.clone(), used_by: op.used_by, at: op.at.clone(), ..want } == *op;
         return if same {
             Ok(op.clone())
         } else {
@@ -2093,6 +2154,7 @@ async fn start_op(
     if let Some(op) = admit(&data)? {
         return Ok(op);
     }
+    let want = TerminalOp { at: Some(rfc3339(OffsetDateTime::now_utc())), ..want };
     data.terminal_ops.push(want.clone());
     store_data(&mut tx, ctx, session, &data).await?;
     tx.commit().await?;
@@ -2113,18 +2175,22 @@ async fn run_op(st: &AppState, ctx: &CompanyCtx, session: Uuid, op: TerminalOp) 
             terminal::sale(st, ctx, &op.install, &op.terminal, op.amount, &op.currency, &reference).await?
         }
         (None, _) => {
-            let (paid, _) = paid_on_terminal(st, ctx, op.sale_id.unwrap_or_default()).await?;
-            terminal::refund(
-                st,
-                ctx,
-                &op.install,
-                &op.terminal,
-                &paid.transaction_id,
-                op.amount,
-                &op.currency,
-                &reference,
-            )
-            .await?
+            // The payment paid back: the sale's terminal tender, or an approval no sale recorded.
+            let paid = match op.approval {
+                Some(a) => {
+                    let blob: Vec<u8> =
+                        sqlx::query_scalar("SELECT data FROM pos_sessions WHERE id = $1 AND company_id = $2")
+                            .bind(session)
+                            .bind(ctx.id)
+                            .fetch_one(&st.db)
+                            .await?;
+                    let data: SessionData = open_doc(&ctx.dek, "pos_sessions", session, &blob)?;
+                    let approval = data.terminal_ops.into_iter().find(|o| o.id == a).and_then(|o| o.tx);
+                    approval.ok_or_else(AppError::not_found)?.transaction_id
+                }
+                None => paid_on_terminal(st, ctx, op.sale_id.unwrap_or_default()).await?.0.transaction_id,
+            };
+            terminal::refund(st, ctx, &op.install, &op.terminal, &paid, op.amount, &op.currency, &reference).await?
         }
     };
     keep_answer(st, ctx, session, op.id, answer).await
@@ -2145,7 +2211,14 @@ async fn keep_answer(
         return Ok(kept.clone());
     }
     kept.tx = Some(answer);
-    let kept = kept.clone();
+    // An unrecorded approval paid back in full: both are settled, no document follows (nothing was sold).
+    if let Some(paid) = kept.approval.filter(|_| kept.status() == "approved") {
+        kept.used_by = Some(id);
+        if let Some(a) = data.terminal_ops.iter_mut().find(|o| o.id == paid) {
+            a.used_by = Some(id);
+        }
+    }
+    let kept = data.terminal_ops.iter().find(|o| o.id == id).cloned().expect("found above");
     store_data(&mut tx, ctx, session, &data).await?;
     tx.commit().await?;
     Ok(kept)
@@ -2232,6 +2305,41 @@ async fn paid_on_terminal(st: &AppState, ctx: &CompanyCtx, sale: Uuid) -> AppRes
     Ok((r, amount - back))
 }
 
+/// Pays back in full, to its card, a terminal approval of this session that no sale recorded (the till was
+/// reloaded, or the customer left): no document follows, nothing was sold. Any member who sells may do it,
+/// the money never was the company's. Asking again answers the same refund.
+async fn pay_back(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    session: &Session,
+    id: Uuid,
+    approval: Uuid,
+) -> AppResult<TerminalOp> {
+    let refused = || AppError::conflict("not_refundable", "Only a card approval of this session no sale recorded");
+    let op = session.data.terminal_ops.iter().find(|o| o.id == approval && o.kind == "sale").ok_or_else(refused)?;
+    let want = TerminalOp {
+        id,
+        kind: "refund".into(),
+        install: op.install.clone(),
+        terminal: op.terminal.clone(),
+        amount: op.tx.as_ref().and_then(|t| t.amount).unwrap_or(op.amount),
+        currency: op.currency.clone(),
+        approval: Some(approval),
+        ..Default::default()
+    };
+    let op = start_op(st, ctx, session.id, want, |data| {
+        if let Some(open) = data.terminal_ops.iter().find(|o| o.approval == Some(approval) && o.open()) {
+            return Ok(Some(open.clone()));
+        }
+        match data.terminal_ops.iter().find(|o| o.id == approval) {
+            Some(a) if a.unrecorded() => Ok(None),
+            _ => Err(refused()),
+        }
+    })
+    .await?;
+    run_op(st, ctx, session.id, op).await
+}
+
 /// Pays `amount` back to the card a POS sale was paid with on a terminal; the refund itself is then recorded
 /// with `POST /pos/sales/:id/refund` naming the operation. One card refund of a sale at a time: until it is
 /// recorded, asking again for the same amount answers that refund rather than paying back twice.
@@ -2241,12 +2349,15 @@ async fn terminal_refund(
     Input(req): Input<TerminalIn>,
 ) -> AppResult<Json<Value>> {
     can_sell(&ctx)?;
+    let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
+    let id = req.operation.ok_or_else(|| AppError::field("operation", "required"))?;
+    if let Some(approval) = req.approval {
+        return Ok(op_json(&pay_back(&st, &ctx, &session, id, approval).await?));
+    }
     if !can_refund(&ctx, &load_settings(&st, &ctx).await?) {
         return Err(AppError::forbidden());
     }
-    let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
     amount_ok(req.amount)?;
-    let id = req.operation.ok_or_else(|| AppError::field("operation", "required"))?;
     let sale = req.sale_id.ok_or_else(|| AppError::field("sale_id", "required"))?;
     let orig = invoices::load(&st, &ctx, sale).await?;
     let (paid, left) = paid_on_terminal(&st, &ctx, sale).await?;

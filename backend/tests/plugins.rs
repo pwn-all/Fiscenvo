@@ -1928,12 +1928,84 @@ async fn the_till_records_a_terminal_card_only_once_approved() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "paid back in full already");
 
-    // --- An approval of a closed session pays nothing in the next one ----------------------------------
+    // --- An approval no sale recorded (the till reloaded) is shown, paid back, and holds the closing ---------
+    answer(json!({ "status": "approved", "transaction_id": "T-12", "amount": "20.00", "currency": "AED",
+                   "reference": "PSP-12" }));
+    let d = "0192f000-0000-7000-8000-00000000000d";
+    cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(d, "20.00"))).await;
+    let unused = |state: &Value| -> Vec<String> {
+        let list = state["session"]["report"]["unused_approvals"].as_array().cloned().unwrap_or_default();
+        list.iter()
+            .map(|o| format!("{} {}", o["id"].as_str().unwrap(), o["tx"]["reference"].as_str().unwrap_or("")))
+            .collect()
+    };
+    assert_eq!(unused(&cashier.ok("GET", &pos, None).await), vec![format!("{d} PSP-12")], "shown on the till");
+    let (status, body) = cashier
+        .call(
+            "POST",
+            &format!("{pos}/sessions/{}/close", session["id"].as_str().unwrap()),
+            Some(json!({ "counted": "5" })),
+        )
+        .await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("unused_approvals")));
+    // Paid back to its card in full, under the till's operation id; asked again, the same refund answers.
+    answer(json!({ "status": "approved", "transaction_id": "R-12", "amount": "20.00", "currency": "AED" }));
+    let r2 = "0192f000-0000-7000-8000-0000000000e2";
+    let back = json!({ "operation": r2, "approval": d });
+    let tx = cashier.ok("POST", &format!("{pos}/terminal/refund"), Some(back.clone())).await;
+    assert_eq!((tx["status"].as_str(), tx["operation"].as_str()), (Some("approved"), Some(r2)));
+    let sent = calls(&w).last().cloned().unwrap();
+    assert_eq!(
+        (
+            sent["op"].as_str(),
+            sent["body"]["input"]["transaction_id"].as_str(),
+            sent["body"]["input"]["amount"].as_str()
+        ),
+        (Some("refund"), Some("T-12"), Some("20.00"))
+    );
+    let before = calls(&w).len();
+    assert_eq!(cashier.ok("POST", &format!("{pos}/terminal/refund"), Some(back)).await["operation"], r2);
+    assert_eq!(calls(&w).len(), before, "never paid back twice");
+    assert!(unused(&cashier.ok("GET", &pos, None).await).is_empty());
+    let (status, body) = cashier
+        .call(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(sale(one.clone(), json!([card(d, "20.00"), { "method": "cash", "amount": "85" }]))),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("terminal_used")),
+        "paid back: it pays nothing"
+    );
+
+    // --- Closing waits for an unrecorded approval; only an admin closes anyway, with a reason -------------
     answer(json!({ "status": "approved", "transaction_id": "T-11", "amount": "105.00", "currency": "AED" }));
     let c = "0192f000-0000-7000-8000-00000000000c";
     cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(c, "105.00"))).await;
     let sid = session["id"].as_str().unwrap();
-    cashier.ok("POST", &format!("{pos}/sessions/{sid}/close"), Some(json!({ "counted": "5" }))).await;
+    let close = |reason: Option<&str>| json!({ "counted": "5", "override_reason": reason });
+    let (status, body) = cashier.call("POST", &format!("{pos}/sessions/{sid}/close"), Some(close(None))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("unused_approvals")));
+    let (status, _) =
+        cashier.call("POST", &format!("{pos}/sessions/{sid}/close"), Some(close(Some("Customer left")))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a cashier cannot close anyway");
+    let closed =
+        w.owner.ok("POST", &format!("{base}/pos/sessions/{sid}/close"), Some(close(Some("Customer left")))).await;
+    let listed = closed["report"]["unused_approvals"].as_array().unwrap();
+    assert_eq!((listed.len(), listed[0]["id"].as_str()), (1, Some(c)), "the Z report keeps it");
+    let (status, pdf) = w.owner.call("GET", &format!("{base}/pos/sessions/{sid}/report"), None).await;
+    assert!(status.is_success() && pdf.as_str().unwrap().starts_with("%PDF"));
+    let audited: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE company_id = $1::uuid AND action = 'pos.closed_with_unused_approvals'",
+    )
+    .bind(&w.cid)
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert_eq!((audited["operations"].clone(), audited["reason"].as_str()), (json!([c]), Some("Customer left")));
+    // An approval of a closed session pays nothing in the next one.
     cashier.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-1" }))).await;
     let (status, body) =
         cashier.call("POST", &format!("{pos}/sales"), Some(sale(one, json!([card(c, "105.00")])))).await;

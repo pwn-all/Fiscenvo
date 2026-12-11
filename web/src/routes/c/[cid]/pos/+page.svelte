@@ -13,7 +13,7 @@
 		AED, byCode, cardDue, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
 		sameAmount, shelfPrice, tenderState, tenders, toLine, valueIn, zNumber,
 		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
-		type Tender, type Terminal, type TerminalTx
+		type Tender, type Terminal, type TerminalOp, type TerminalTx
 	} from '#lib/pos.ts';
 	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued } from '#lib/offline.ts';
 	import { kickDrawer, loadPrinter, printReceipt as printDirect } from '#lib/printer.ts';
@@ -70,6 +70,7 @@
 			const [p, list] = await Promise.all([get<PosState>(`/api/companies/${id}/pos`), get<PosItem[]>(`/api/companies/${id}/pos/items`)]);
 			[pos, items, offline] = [p, list, false];
 			await keep(p, list);
+			unusedOpen = (p.session?.report.unused_approvals.length ?? 0) > 0; // money taken that no sale shows
 			terminals = await get<Terminal[]>(`/api/companies/${id}/pos/terminals`).catch(() => []);
 			terminalChoice ||= terminals[0] ? `${terminals[0].install}|${terminals[0].id}` : '';
 			sync();
@@ -315,6 +316,36 @@
 	// The till's id for the sale in the payment window, the same on every retry (`client_id`): a sale whose
 	// answer was lost, or that went to the offline queue, is never recorded twice.
 	let saleId = $state<string | null>(null);
+
+	// Card payments a terminal approved that no sale recorded (the till reloaded, the sale failed): shown on load
+	// and at closing, to use for the sale on the till or pay back to the card.
+	let unusedOpen = $state(false);
+	const unused = $derived(session?.report.unused_approvals ?? []);
+	const opAmount = (o: TerminalOp) => o.tx?.amount || o.amount;
+	const opTerminal = (o: TerminalOp) => terminals.find((x) => x.install === o.install && x.id === o.terminal);
+	const fits = (o: TerminalOp) =>
+		o.kind === 'sale' && cart.length > 0 && o.currency === cur && !approved.some((a) => a.terminal?.operation === o.id) &&
+		Number(sumAmounts([...approved.map((a) => a.amount), opAmount(o)])) <= Number(totals.tax_inclusive);
+	function useApproval(o: TerminalOp) {
+		approved.push({ method: 'card', amount: opAmount(o), terminal: { operation: o.id } });
+		unusedOpen = false;
+		startPay();
+		card = sumAmounts(approved.map((a) => a.amount));
+	}
+	async function payBack(o: TerminalOp) {
+		busy = true;
+		try {
+			const op = operation(opAmount(o), o.id);
+			const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, approval: o.id }));
+			if (tx.status === 'approved') toast(t('pos.unused_paid_back'));
+			else toast(tx.message || t(`pos.terminal.${tx.status}`), 'err');
+			await refresh();
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
 	let receipt = $state<Receipt | null>(null);
 	let receiptOpen = $state(false);
 	let receiptEl = $state<HTMLElement>();
@@ -552,6 +583,8 @@
 	let closeErrors = $state<Record<string, string>>({});
 	let closed = $state<Session | null>(null);
 	let countedForeign = $state<Record<string, string>>({});
+	let overrideReason = $state('');
+	const isAdmin = $derived(app.company?.role === 'owner' || app.company?.role === 'admin');
 	let printerOpen = $state(false);
 	// Expected cash can be negative (refunds above takings): negate the string, never prefix a second minus.
 	const negate = (v: string) => (v.startsWith('-') ? v.slice(1) : `-${v}`);
@@ -562,7 +595,9 @@
 		closeErrors = {};
 		try {
 			const counted_foreign = Object.entries(countedForeign).filter(([, v]) => v?.trim()).map(([currency, amount]) => ({ currency, amount: amount.trim() }));
-			closed = await post<Session>(`${base}/sessions/${session!.id}/close`, { counted: counted.trim(), counted_foreign, note: closeNote.trim() || undefined });
+			const override_reason = unused.length ? overrideReason.trim() || undefined : undefined;
+			closed = await post<Session>(`${base}/sessions/${session!.id}/close`, { counted: counted.trim(), counted_foreign, note: closeNote.trim() || undefined, override_reason });
+			overrideReason = '';
 			pos = { ...pos!, session: null };
 			countedForeign = {};
 			await till?.shred(); // nothing waits any more: the session's records and key go
@@ -602,6 +637,9 @@
 			<button class="badge {syncFailed ? 'danger' : offline ? 'warn' : 'info'} sync" onclick={showLog} aria-live="polite">
 				<Icon name={offline ? 'offline' : 'refresh'} size={14} />{offline ? t('pos.offline') : t('pos.online')}{queued ? ` · ${t('pos.queued_n', { n: queued })}` : ''}
 			</button>
+		{/if}
+		{#if unused.length}
+			<button class="badge danger sync" onclick={() => (unusedOpen = true)}><Icon name="alert" size={14} />{t('pos.unused_n', { n: unused.length })}</button>
 		{/if}
 		{#if session}
 			{#if pos?.can_refund}<button class="btn sm" onclick={startRefund} aria-label={t('pos.refund')}><Icon name="refresh" size={16} /><span class="hide-sm">{t('pos.refund')}</span></button>{/if}
@@ -909,6 +947,41 @@
 	</form>
 </Modal>
 
+<Modal bind:open={unusedOpen} title={t('pos.unused_title')}>
+	<div class="stack">
+		<p class="small muted">{t('pos.unused_hint')}</p>
+		<ul class="list">
+			{#each unused as o (o.id)}
+				{@const term = opTerminal(o)}
+				<li class="list-item stack tight">
+					<div class="row between">
+						<span class="strong num">{o.kind === 'refund' ? '−' : ''}{money(opAmount(o), o.currency)}</span>
+						<span class="small muted">{o.at ? new Date(o.at).toLocaleString() : ''}</span>
+					</div>
+					<span class="small muted">{term?.name ?? o.terminal}{o.tx?.reference ? ` · ${o.tx.reference}` : ''}{o.tx?.card ? ` · ${o.tx.card}` : ''}</span>
+					{#if o.kind === 'sale'}
+						<div class="row">
+							<button class="btn sm primary" disabled={busy || !fits(o)} onclick={() => useApproval(o)}>{t('pos.unused_use')}</button>
+							<button class="btn sm" disabled={busy || terminalBusy || !term?.refunds} onclick={() => payBack(o)}>{t('pos.unused_refund')}</button>
+						</div>
+						{#if term && !term.refunds}<span class="hint">{t('pos.unused_no_refund')}</span>{/if}
+					{:else}
+						<span class="hint">{t('pos.unused_refund_kind')}</span>
+					{/if}
+				</li>
+			{:else}
+				<li class="list-item small muted">{t('pos.unused_none')}</li>
+			{/each}
+		</ul>
+		{#if terminalBusy}
+			<div class="alert row between" role="status" aria-live="polite">
+				<span>{t(`pos.terminal.${terminalTx?.status ?? 'pending'}`)}</span>
+				<button type="button" class="btn sm" onclick={cancelTerminal}>{t('common.cancel')}</button>
+			</div>
+		{/if}
+	</div>
+</Modal>
+
 <Modal bind:open={closeOpen} title={t('pos.close_title')}>
 	{#if session}
 		{@const r = session.report}
@@ -922,6 +995,13 @@
 				<dt class="strong">{t('pos.expected')}</dt><dd class="num strong">{money(r.expected_cash)}</dd>
 			</dl>
 			{#if queued}<div class="alert warn" role="alert">{t('pos.close_queued', { n: queued })}</div>{/if}
+			{#if unused.length}
+				<div class="alert danger stack tight" role="alert">
+					<span>{t('pos.close_unused', { n: unused.length })}</span>
+					<span><button type="button" class="btn sm" onclick={() => (unusedOpen = true)}>{t('pos.unused_show')}</button></span>
+				</div>
+				{#if isAdmin}<Field id="close-override" label={t('pos.close_override')} bind:value={overrideReason} maxlength={500} />{/if}
+			{/if}
 			{#each r.drawers.filter((d) => d.currency !== 'AED') as d (d.currency)}
 				<Field id="close-{d.currency}" label={t('pos.counted_in', { currency: d.currency, expected: money(d.expected, d.currency) })} bind:value={countedForeign[d.currency]} inputmode="decimal" dir="ltr" placeholder="0.00" error={closeErrors[`counted_foreign.${d.currency}`]} />
 			{/each}
@@ -932,7 +1012,7 @@
 			<Field id="close-note" label={t('pos.reason')} bind:value={closeNote} optional maxlength={500} />
 			<div class="row between">
 				<button type="button" class="btn" onclick={() => report(session!)}><Icon name="download" size={16} />{t('pos.x_report')}</button>
-				<button class="btn primary" type="submit" disabled={busy || !counted.trim() || queued > 0 || offline}>{t('pos.close')}</button>
+				<button class="btn primary" type="submit" disabled={busy || !counted.trim() || queued > 0 || offline || (unused.length > 0 && !(isAdmin && overrideReason.trim()))}>{t('pos.close')}</button>
 			</div>
 		</form>
 	{/if}

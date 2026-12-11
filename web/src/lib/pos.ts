@@ -46,6 +46,20 @@ export type TerminalTx = {
 	card?: string | null;
 	message?: string | null;
 };
+/** A card charge (`sale`) or refund the server started on a terminal, with the plugin's answer to the server. */
+export type TerminalOp = {
+	id: string;
+	kind: 'sale' | 'refund';
+	install: string;
+	terminal: string;
+	amount: string;
+	currency: string;
+	sale_id: string | null;
+	approval: string | null;
+	at: string | null;
+	tx: Omit<TerminalTx, 'operation'> | null;
+	used_by: string | null;
+};
 /** `currency`: cash in another (configured) currency on an AED sale; `terminal`: a card paid on a terminal. */
 export type Tender = { method: TenderMethod; amount: string; currency?: string; terminal?: TerminalRef };
 /** A currency the till takes: AED per unit, the Central Bank's rate published on `date`. */
@@ -87,6 +101,8 @@ export type Report = {
 	offline: number;
 	conflicts: number;
 	voided: string[];
+	/** Terminal approvals no document recorded: used for a sale or paid back, or listed by the Z report. */
+	unused_approvals: TerminalOp[];
 	float: string;
 	cash_in: string;
 	cash_out: string;
