@@ -18,9 +18,18 @@ admin ticks when installing it.
   International's N-Genius Online hosted payment page.
 - [Telr payments](plugins/telr.md) (`ae.fiscenvo.telr`): card payments through a Telr payment link that
   stays valid until it is paid.
+- [Mamo Pay payments](plugins/mamo.md) (`ae.fiscenvo.mamo`): card and wallet payments through a Mamo
+  payment link that takes one payment and stays valid until it is paid.
+- [MyFatoorah payments](plugins/myfatoorah.md) (`ae.fiscenvo.myfatoorah`): payments in AED through a
+  MyFatoorah payment link (UAE accounts), valid until the expiry set in the MyFatoorah profile.
 
 Tabby and Tamara (buy now, pay later) are not offered: a Tabby session expires after 20 minutes and a Tamara
 checkout after 30 (at most a day, if Tamara enables it), too short for the link printed on an invoice.
+
+There is no Nomod, Tap or Adyen plugin yet. Nomod documents no sandbox or test mode. Tap's invoices and Adyen's payment links need an absolute expiry
+time (Adyen's default is 24 hours), which a plugin cannot compute without the invoice's due date or a clock;
+Adyen's live API is also on a per-company host (`<prefix>-checkout-live.adyenpayments.com`), which needs a
+host template.
 
 Sales channels:
 
