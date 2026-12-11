@@ -78,6 +78,8 @@ pub struct PosSettings {
     pub walk_in_customer_id: Option<Uuid>,
     /// Other currencies the till takes, at the rate the admin enters: the Central Bank's for the day.
     pub currencies: Vec<PosCurrency>,
+    /// Rates replaced since (the last 100): a sale sent later from an offline till takes its own day's rate.
+    pub earlier_rates: Vec<PosCurrency>,
     /// The shop's registers. Once there are any, a session opens on one of them and sells from its location.
     pub registers: Vec<PosRegister>,
 }
@@ -105,8 +107,23 @@ pub struct PosCurrency {
 }
 
 impl PosSettings {
-    fn rate(&self, code: &str) -> Option<Decimal> {
-        self.currencies.iter().find(|c| c.code == code).map(|c| c.rate)
+    /// The rate of a configured currency for a supply on `day` (Decree-Law Art. 69: the date of supply): the
+    /// latest one entered as published on or before that day, so an offline sale sent later keeps its own
+    /// day's rate; refused once it is older than the day before (`409 rate_outdated`).
+    fn rate_on(&self, code: &str, day: time::Date) -> AppResult<Decimal> {
+        if !self.currencies.iter().any(|c| c.code == code) {
+            return Err(AppError::field("currency", "invalid"));
+        }
+        let entered = self.earlier_rates.iter().chain(&self.currencies).filter(|c| c.code == code);
+        let on_day =
+            entered.filter_map(|c| crate::validate::parse_date(&c.date).filter(|d| *d <= day).map(|d| (d, c.rate)));
+        match on_day.max_by_key(|(d, _)| *d) {
+            Some((published, rate)) if published >= day - time::Duration::days(1) => Ok(rate),
+            _ => Err(AppError::conflict(
+                "rate_outdated",
+                format!("Enter the Central Bank's {code} rate of the day of the sale"),
+            )),
+        }
     }
 }
 
@@ -118,6 +135,7 @@ impl Default for PosSettings {
             cashier_refunds: false,
             walk_in_customer_id: None,
             currencies: Vec::new(),
+            earlier_rates: Vec::new(),
             registers: Vec::new(),
         }
     }
@@ -590,14 +608,18 @@ pub fn report(data: &SessionData, docs: &[SessionDoc]) -> Report {
             row.taxable += sign * round2(b.taxable * fx);
             row.tax += sign * round2(b.tax * fx);
         }
+        for p in d.sale.tenders.iter().filter(|p| p.method != "cash") {
+            take(&mut tenders, &p.method, currency, p.amount, refund);
+        }
+        // The drawer of the sale's currency keeps its cash less the change given against foreign cash, even
+        // when a card paid the whole sale; a sale without cash opens no drawer.
         let foreign: Decimal = d.sale.foreign.iter().map(|f| f.value).sum();
-        let own = drawer(&mut drawers, currency, fx);
-        for p in &d.sale.tenders {
-            let amount = if p.method == "cash" && !refund { p.amount - foreign } else { p.amount };
-            take(&mut tenders, &p.method, currency, amount, refund);
-            if p.method == "cash" {
-                if refund { drawers[own].cash_refunds += amount } else { drawers[own].cash_sales += amount }
-            }
+        let cash: Decimal = d.sale.tenders.iter().filter(|p| p.method == "cash").map(|p| p.amount).sum();
+        if !cash.is_zero() || !foreign.is_zero() {
+            let amount = if refund { cash } else { cash - foreign };
+            take(&mut tenders, "cash", currency, amount, refund);
+            let own = drawer(&mut drawers, currency, fx);
+            if refund { drawers[own].cash_refunds += amount } else { drawers[own].cash_sales += amount }
         }
         for f in &d.sale.foreign {
             take(&mut tenders, "cash", &f.currency, f.amount, false);
@@ -905,6 +927,10 @@ async fn put_settings(
     }
     e.finish()?;
     let mut s = load_settings(&st, &ctx).await?;
+    let replaced: Vec<PosCurrency> = s.currencies.iter().filter(|c| !currencies.contains(c)).cloned().collect();
+    s.earlier_rates.extend(replaced);
+    let over = s.earlier_rates.len().saturating_sub(100);
+    s.earlier_rates.drain(..over);
     s.currencies = currencies;
     s.registers = registers;
     s.prefix = req.prefix;
@@ -1633,19 +1659,7 @@ fn sale_rate(settings: &PosSettings, currency: &str, day: time::Date) -> AppResu
     if currency == "AED" {
         return Ok(None);
     }
-    let c = settings
-        .currencies
-        .iter()
-        .find(|c| c.code == currency)
-        .ok_or_else(|| AppError::field("currency", "invalid"))?;
-    let published = crate::validate::parse_date(&c.date).ok_or_else(|| AppError::field("currency", "invalid"))?;
-    if published < day - time::Duration::days(1) {
-        return Err(AppError::conflict(
-            "rate_outdated",
-            format!("Update the {currency} rate to the Central Bank's rate of the day"),
-        ));
-    }
-    Ok(Some(c.rate))
+    settings.rate_on(currency, day).map(Some)
 }
 
 /// A catalogue price in the sale's currency: as is in its own currency, converted from AED at the sale's rate
@@ -1767,7 +1781,15 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
     let total = calc::compute(&input.lines, &[], rate.unwrap_or(Decimal::ONE)).tax_inclusive;
-    let Settled { mut tenders, change, foreign } = settle(total, &req.payments, &currency, |c| settings.rate(c))?;
+    // Foreign cash at the rate of the sale's day too, never a stale one (an unknown currency: `settle` refuses).
+    let mut cash_rates = HashMap::new();
+    for c in req.payments.iter().filter_map(|t| t.currency.as_deref()).filter(|c| *c != currency) {
+        if settings.currencies.iter().any(|x| x.code == c) {
+            cash_rates.insert(c.to_string(), settings.rate_on(c, day)?);
+        }
+    }
+    let Settled { mut tenders, change, foreign } =
+        settle(total, &req.payments, &currency, |c| cash_rates.get(c).copied())?;
     if req.offline.is_some() && tenders.iter().any(|t| t.terminal.is_some()) {
         return Err(AppError::field("payments", "invalid")); // a terminal needs the network
     }
@@ -2648,6 +2670,19 @@ mod tests {
         one_by_one("0.3333", 3); // 1.00 + 0.05 VAT, though each unit rounds to 0.33
         one_by_one("1.10", 2);
         one_by_one("19.99", 7);
+        // Two lines of AED 0.50 returned one at a time (review finding: 0.53 + 0.53 for a sale of 1.05).
+        let half =
+            Line { quantity: Decimal::ONE, unit_price: d("0.50"), tax_category: "S".into(), ..Default::default() };
+        let sale = calc::compute(&[half.clone(), half.clone()], &[], Decimal::ONE);
+        let mut first = vec![half.clone()];
+        allocate_rounding(&mut first, |_| (d("1.00"), d("0.05")), |_| false);
+        let first = calc::compute(&first, &[], Decimal::ONE);
+        let mut second = vec![half];
+        let rest = (d("1.00") - first.breakdown[0].taxable, d("0.05") - first.breakdown[0].tax);
+        allocate_rounding(&mut second, |_| rest, |_| true);
+        let second = calc::compute(&second, &[], Decimal::ONE);
+        assert_eq!(first.tax_inclusive + second.tax_inclusive, sale.tax_inclusive);
+        assert_eq!(first.tax_total + second.tax_total, sale.tax_total);
         // A refund that needs no allocation is left alone.
         let mut lines =
             vec![Line { quantity: Decimal::ONE, unit_price: d("20"), tax_category: "S".into(), ..Default::default() }];
@@ -2800,5 +2835,64 @@ mod tests {
         // Not counted: no difference at all.
         let r = report(&SessionData { float: d("100"), ..Default::default() }, &[]);
         assert_eq!((r.expected_cash, r.difference), (d("100.00"), None));
+    }
+
+    #[test]
+    fn change_against_foreign_cash_leaves_the_aed_drawer_and_cards_open_no_drawer() {
+        // AED 100 paid by card in full, and USD 20 (AED 73.45) handed over: all of it is change, in dirhams.
+        let mut exchanged = sale("invoice", vec![line("1", "95.2381", None, "S")], vec![t("card", "100.00")]);
+        exchanged.sale.foreign =
+            vec![ForeignCash { currency: "USD".into(), amount: d("20.00"), rate: d("3.6725"), value: d("73.45") }];
+        // A USD sale paid by card only: no dollar passes through the drawer.
+        let mut by_card = sale("invoice", vec![line("1", "10", None, "S")], vec![t("card", "10.50")]);
+        by_card.doc.input.currency = "USD".into();
+        by_card.doc.input.exchange_rate = Some(d("3.6725"));
+        let data = SessionData {
+            float: d("100"),
+            counted: Some(d("26.55")),
+            counted_foreign: vec![Counted { currency: "USD".into(), amount: d("20") }],
+            ..Default::default()
+        };
+        let r = report(&data, &[exchanged, by_card]);
+        let drawer = |c: &str| r.drawers.iter().find(|x| x.currency == c).cloned();
+        assert_eq!(drawer("AED").map(|x| (x.cash_sales, x.expected)), Some((d("-73.45"), d("26.55"))));
+        assert_eq!(drawer("USD").map(|x| x.expected), Some(d("20.00")), "the dollars handed over, not the card sale");
+        assert_eq!(r.difference, Some(d("0.00")), "no false shortage");
+        let r = report(&SessionData { float: d("0"), ..Default::default() }, &[sale("invoice", vec![], vec![])]);
+        assert_eq!(r.drawers.len(), 1);
+        let mut usd_card = sale("invoice", vec![line("1", "10", None, "S")], vec![t("card", "10.50")]);
+        usd_card.doc.input.currency = "USD".into();
+        usd_card.doc.input.exchange_rate = Some(d("3.6725"));
+        let r = report(&SessionData::default(), &[usd_card]);
+        assert_eq!(
+            r.drawers.iter().map(|x| x.currency.as_str()).collect::<Vec<_>>(),
+            vec!["AED"],
+            "nothing to count in USD"
+        );
+    }
+
+    #[test]
+    fn a_sale_takes_the_rate_of_its_own_day() {
+        let day = |s: &str| crate::validate::parse_date(s).unwrap();
+        let usd = |rate: &str, date: &str| PosCurrency { code: "USD".into(), rate: d(rate), date: date.into() };
+        let settings = PosSettings {
+            currencies: vec![usd("3.6730", "2026-12-12")],
+            earlier_rates: vec![usd("3.6720", "2026-12-10"), usd("3.6725", "2026-12-11")],
+            ..Default::default()
+        };
+        assert_eq!(settings.rate_on("USD", day("2026-12-12")).unwrap(), d("3.6730"));
+        assert_eq!(settings.rate_on("USD", day("2026-12-11")).unwrap(), d("3.6725"), "an offline sale of yesterday");
+        assert_eq!(
+            settings.rate_on("USD", day("2026-12-13")).unwrap(),
+            d("3.6730"),
+            "yesterday's until today's is out"
+        );
+        let code = |r: AppResult<Decimal>| match r {
+            Err(AppError::Api { code, .. }) => code,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code(settings.rate_on("USD", day("2026-12-14"))), "rate_outdated");
+        assert_eq!(code(settings.rate_on("USD", day("2026-12-09"))), "rate_outdated", "no rate entered for that day");
+        assert!(settings.rate_on("EUR", day("2026-12-12")).is_err());
     }
 }

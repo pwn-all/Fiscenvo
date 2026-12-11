@@ -163,8 +163,10 @@ The admin lists the currencies the till takes in the settings, each with its rat
 day it was published. UAE law fixes the rate: amounts in another currency are converted to AED at the
 **Central Bank of the UAE's rate on the date of supply** (Decree-Law Art. 69), the rate as published, with
 its decimals (FTA public clarification VATP004; the previous day's rate until the day's is out). The app
-cannot fetch it, so the admin enters it every day; a sale in a currency is refused once its rate is older
-than yesterday (`409 rate_outdated`).
+cannot fetch it, so the admin enters it every day; a sale in a currency, or foreign cash on an AED sale, is
+refused once the rate is older than the day before the sale (`409 rate_outdated`). The rates replaced are
+kept (the last 100), so a sale is priced at the rate of **its own day**: an offline sale sent the next day
+takes the rate entered for the day it was made, not the one entered since.
 
 - **A sale in another currency** is an invoice in that currency at that rate, as the engine already allows
   (`currency`, `exchange_rate`). AED catalogue prices are converted to 4 decimals (`40 / 3.6725 = 10.8918`);
@@ -175,7 +177,10 @@ than yesterday (`409 rate_outdated`).
 - **Foreign cash on an AED sale**: the customer pays (part of) an AED receipt in, say, dollars. The cash is
   valued at the configured rate to the fils (`USD 50 × 3.6725 = AED 183.63`), change is given in AED, the
   payment on the invoice is the AED amount (its reference notes `USD 50.00 at 3.6725`), and the dollars go to
-  the drawer's USD compartment. Only cash; a card is charged in the receipt's currency.
+  the drawer's USD compartment. Only cash; a card is charged in the receipt's currency. The change always
+  leaves the AED compartment, also when a card paid the whole sale and the dollars were only exchanged.
+- A drawer compartment exists for a currency only once cash in it passed through the drawer: a sale in
+  dollars paid by card only leaves nothing to count in dollars at closing.
 - The Z report shows sales per receipt currency and takings per tender and currency; VAT totals are in AED.
   The books hold foreign cash at the AED value of the day it was taken; a later exchange difference when it
   is banked is not computed (see Limits).
