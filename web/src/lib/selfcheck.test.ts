@@ -9,8 +9,9 @@ import { addMonths, licenceNotice } from './notices.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
-import { byCode, cartTotals, compound, lineGross, quickCash, shelfPrice, tenderState, tenders } from './pos.ts';
-import type { Item } from './items.ts';
+import { byCode, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
+import { Till, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
+import type { PosItem } from './pos.ts';
 import { readFileSync } from 'node:fs';
 import { en } from './i18n/dicts.ts';
 import { ru } from './i18n/locales/ru.ts';
@@ -507,9 +508,8 @@ test('point of sale: compounded discounts, shelf prices and the cart as the invo
 	assert.equal(compound('', ''), '');
 	assert.equal(compound('', '100'), '100.00');
 	assert.equal(compound('1.234', ''), '', 'at most 2 decimals');
-	const item = (id: string, price: string, tax_category: 'S' | 'Z', extra: Partial<Item> = {}): Item => ({
-		id, name: id, item_type: 'G', unit_code: 'H87', price, currency: 'AED', tax_category, track_stock: false, archived: false,
-		created_at: '', updated_at: '', stock: null, ...extra
+	const item = (id: string, price: string, tax_category: 'S' | 'Z', extra: Partial<PosItem> = {}): PosItem => ({
+		id, name: id, item_type: 'G', unit_code: 'H87', price, currency: 'AED', tax_category, on_hand: null, ...extra
 	});
 	const beans = item('beans', '40', 'S', { barcode: '6291234567890', sku: 'BN-1' });
 	const water = item('water', '9.5238', 'S');
@@ -532,4 +532,114 @@ test('point of sale: tenders, change and banknotes', () => {
 	assert.deepEqual(tenders('', '0'), []);
 	assert.deepEqual(quickCash('110.80'), ['115.00', '120.00', '150.00', '200.00']);
 	assert.deepEqual(quickCash('0.00'), []);
+});
+
+import { concat, DOTS, drawerKick, feedCut, INIT, raster, rasterHeader, toBits } from './escpos.ts';
+
+const hexOf = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join(' ');
+
+test('ESC/POS: init, feed and cut, drawer kick on both pins, paper widths', () => {
+	assert.equal(hexOf(INIT), '1b 40');
+	assert.equal(hexOf(feedCut()), '1b 64 04 1d 56 01');
+	assert.equal(hexOf(drawerKick(2)), '1b 70 00 19 fa'); // 25 × 2 ms on, 250 × 2 ms off
+	assert.equal(hexOf(drawerKick(5)), '1b 70 01 19 fa');
+	assert.deepEqual([DOTS[58], DOTS[80]], [384, 576]);
+	assert.equal(hexOf(concat(INIT, Uint8Array.of(1), new Uint8Array())), '1b 40 01');
+});
+
+test('ESC/POS: GS v 0 header, rows packed MSB first, tall images in bands', () => {
+	assert.equal(hexOf(rasterHeader(72, 255)), '1d 76 30 00 48 00 ff 00'); // 576 dots = 72 bytes
+	assert.equal(hexOf(rasterHeader(300, 1000)), '1d 76 30 00 2c 01 e8 03');
+	// A 10-dot row takes 2 bytes; dots 0, 7, 8 and 9 printed.
+	const row = Uint8Array.from({ length: 10 }, (_, x) => ([0, 7, 8, 9].includes(x) ? 0 : 255));
+	const bits = toBits({ width: 10, height: 1, data: row });
+	assert.equal(hexOf(bits.data), '81 c0');
+	assert.equal(hexOf(raster(bits)), '1d 76 30 00 02 00 01 00 81 c0');
+	// 600 rows of 16 dots: blocks of 255, 255 and 90 rows, the data unchanged and in order.
+	const tall = { width: 16, height: 600, data: Uint8Array.from({ length: 1200 }, (_, i) => i % 251) };
+	const out = raster(tall);
+	assert.equal(out.length, 3 * 8 + 1200);
+	assert.equal(hexOf(out.subarray(0, 8)), '1d 76 30 00 02 00 ff 00');
+	assert.equal(hexOf(out.subarray(8 + 510, 8 + 510 + 8)), '1d 76 30 00 02 00 ff 00');
+	assert.equal(hexOf(out.subarray(2 * (8 + 510), 2 * (8 + 510) + 8)), '1d 76 30 00 02 00 5a 00');
+	assert.deepEqual([...out.subarray(8, 8 + 510), ...out.subarray(526, 1036), ...out.subarray(1044)], [...tall.data]);
+});
+
+test('ESC/POS: threshold and Floyd–Steinberg on tiny images', () => {
+	// RGBA: black, grey 127, grey 128, transparent black (paper) → printed, printed, blank, blank.
+	const rgba = Uint8Array.of(0, 0, 0, 255, 127, 127, 127, 255, 128, 128, 128, 255, 0, 0, 0, 0);
+	assert.equal(hexOf(toBits({ width: 4, height: 1, data: rgba }).data), 'c0');
+	// Mid grey: blank by threshold, about half the dots by dithering; black and white stay exact.
+	const grey = (v: number) => ({ width: 8, height: 8, data: new Uint8Array(64).fill(v) });
+	const dots = (b: Uint8Array) => [...b].reduce((n, x) => n + x.toString(2).replaceAll('0', '').length, 0);
+	assert.equal(dots(toBits(grey(128)).data), 0);
+	const half = dots(toBits(grey(128), true).data);
+	assert.ok(half >= 28 && half <= 36, `dithered dots: ${half}`);
+	assert.equal(dots(toBits(grey(0), true).data), 64);
+	assert.equal(dots(toBits(grey(255), true).data), 0);
+	assert.ok(dots(toBits(grey(64), true).data) > dots(toBits(grey(192), true).data), 'darker grey, more dots');
+});
+
+test('point of sale: other currencies at the Central Bank rate, foreign cash, offline receipts', () => {
+	assert.equal(divRound4('40', '3.6725'), '10.8918'); // 10.891763… as the server rounds it
+	assert.equal(divRound4('1', '3'), '0.3333');
+	assert.equal(valueIn('50', '3.6725'), '183.63'); // 183.625 → 183.63
+	assert.equal(priceIn({ price: '40', currency: 'AED' }, { code: 'USD', rate: '3.6725' }), '10.8918');
+	assert.equal(priceIn({ price: '12', currency: 'USD' }, { code: 'USD', rate: '3.6725' }), '12');
+	assert.equal(priceIn({ price: '12', currency: 'EUR' }, { code: 'AED' }), '');
+	const item = { id: 'd', name: 'Dates', item_type: 'G' as const, unit_code: 'H87', price: '40', currency: 'AED', tax_category: 'S' as const, on_hand: null };
+	const usd = cartTotals([{ item, quantity: '1', discount: '' }], '', { code: 'USD', rate: '3.6725' });
+	assert.deepEqual([usd.tax_inclusive, usd.tax_total_aed], ['11.43', '1.98']); // VAT in AED for the tax invoice
+	assert.deepEqual(tenderState('110.80', '', '', { amount: '50', rate: '3.6725' }), { left: '0.00', change: '72.83', error: null });
+	assert.deepEqual(tenders('', '', { currency: 'USD', amount: '50' }), [{ method: 'cash', amount: '50', currency: 'USD' }]);
+	assert.equal(receiptNumber('POS-12-', 7), 'POS-12-0007');
+	const r = offlineReceipt({
+		number: 'POS-12-0007', soldAt: '2026-12-11T20:30:00Z', seller: { legal_name: 'Falcon' } as never,
+		lines: [{ description: 'Dates', item_type: 'G', quantity: '2', unit_code: 'H87', unit_price: '40', tax_category: 'S' }],
+		sale: { code: 'AED' }, given: [{ method: 'cash', amount: '50', currency: 'USD' }], rates: [{ code: 'USD', rate: '3.6725', date: '2026-12-11' }]
+	});
+	assert.equal(r.document.totals.tax_inclusive, '84.00');
+	assert.equal(r.document.issue_date, '2026-12-12', 'the sale day in the UAE');
+	assert.deepEqual([r.tenders, r.change, r.foreign[0]!.value], [[{ method: 'cash', amount: '84.00' }], '99.63', '183.63']);
+});
+
+test('offline queue: sealed at rest, sent in order, stops on the network or a refusal', async () => {
+	const store = memoryStore();
+	const key = await sessionKey(store, 's1');
+	const sealed = await seal(key, 'a', { x: 1 });
+	assert.deepEqual(await unseal(key, 'a', sealed), { x: 1 });
+	await assert.rejects(unseal(key, 'b', sealed), 'bound to its label');
+	const bytes = new Uint8Array(sealed.data.slice(0));
+	bytes[0] = bytes[0]! ^ 1;
+	await assert.rejects(unseal(key, 'a', { iv: sealed.iv, data: bytes.buffer }), 'tampering is detected');
+	assert.equal(await sessionKey(store, 's1'), key, 'one key per session');
+	const till = await Till.open(store, 's1');
+	await till.cache('items', [{ id: 'd' }]);
+	assert.deepEqual(await till.cache('items'), [{ id: 'd' }]);
+	assert.equal(JSON.stringify([...(await store.keys('cache'))]).includes('"d"'), false);
+	await till.enqueue({ seq: 11, body: { n: 11 }, receipt: {} }, 'POS-1-0011');
+	await till.enqueue({ seq: 9, body: { n: 9 }, receipt: {} }, 'POS-1-0009');
+	await till.enqueue({ seq: 10, body: { n: 10 }, receipt: {} }, 'POS-1-0010');
+	assert.deepEqual((await till.pending()).map((q) => q.seq), [9, 10, 11]);
+	const sent: number[] = [];
+	const net = new Error('network');
+	const numberOf = (q: Queued) => `POS-1-00${q.seq}`;
+	let r = await till.sync<{ n: number }, unknown>(
+		async (b) => {
+			if (b.n === 10) throw net;
+			sent.push(b.n);
+			return { number: `POS-1-000${b.n}`, conflicts: b.n === 9 ? ['price'] : [] };
+		},
+		numberOf, (e) => e === net, () => 'refused'
+	);
+	assert.deepEqual([r, sent], [{ sent: 1, failed: false }, [9]]);
+	r = await till.sync<{ n: number }, unknown>(async () => { throw new Error('closed'); }, numberOf, (e) => e === net, () => 'refused');
+	assert.deepEqual(r, { sent: 0, failed: true });
+	assert.deepEqual((await till.pending()).map((q) => q.seq), [10, 11], 'a refusal keeps the rest for the manager');
+	await till.drop(10, 'POS-1-0010', 'dropped');
+	const log = await till.history();
+	assert.ok(log.some((l) => l.status === 'synced' && l.message === 'price'));
+	assert.ok(log.some((l) => l.status === 'failed' && l.message === 'refused'));
+	await till.shred();
+	assert.deepEqual([await store.keys('queue'), await store.get('meta', 'key:s1')], [[], undefined]);
 });

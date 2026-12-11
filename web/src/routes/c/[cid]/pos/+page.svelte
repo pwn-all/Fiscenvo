@@ -9,13 +9,17 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num } from '#lib/format.ts';
 	import { computeTotals, sumAmounts } from '#lib/calc.ts';
-	import type { Item } from '#lib/items.ts';
-	import type { Customer, InvoiceSummary } from '#lib/types.ts';
 	import {
-		byCode, cartTotals, compound, lineGross, percentOk, quickCash, reportFile, shelfPrice, tenderState, tenders, zNumber,
-		type CartLine, type PosState, type Receipt, type Session
+		AED, byCode, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile, shelfPrice,
+		tenderState, tenders, toLine, valueIn, zNumber,
+		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
+		type Terminal, type TerminalRef, type TerminalTx
 	} from '#lib/pos.ts';
+	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued } from '#lib/offline.ts';
+	import { kickDrawer, loadPrinter, printReceipt as printDirect } from '#lib/printer.ts';
+	import type { CompanyProfile } from '#lib/types.ts';
 	import Modal from '#lib/components/Modal.svelte';
+	import PrinterSettings from '#lib/components/PrinterSettings.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import PosReceipt, { printReceipt } from '#lib/components/PosReceipt.svelte';
@@ -24,26 +28,113 @@
 	const cid = $derived(page.params.cid!);
 	const base = $derived(`/api/companies/${cid}/pos`);
 	let pos = $state<PosState | null>(null);
-	let items = $state<Item[]>([]);
+	let items = $state<PosItem[]>([]);
 	let error = $state('');
 	const session = $derived(pos?.session ?? null);
 	const canSell = $derived(!!app.company && app.company.role !== 'viewer');
 
+	// --- Offline: the till's own copy of what it needs, and the queue (offline.ts) ----------------------
+	const store = typeof indexedDB === 'undefined' ? memoryStore() : idbStore();
+	let device = $state('');
+	let till = $state<Till | null>(null);
+	let queued = $state(0);
+	let offline = $state(false); // the last request found no network
+	let syncing = $state(false);
+	let logOpen = $state(false);
+	let log = $state<LogEntry[]>([]);
+	let syncFailed = $state(false);
+	const isNetwork = (e: unknown) => e instanceof ApiError && e.status === 0;
+	type SaleBody = { lines: { item_id: string; quantity: string; discount_percent?: string; unit_price?: string }[]; [k: string]: unknown };
+	const lastSession = (id: string) => `pos-session:${id}`;
+
+	/** Keeps the session's records on the device: what an offline till sells from. */
+	async function keep(p: PosState, list: PosItem[]) {
+		if (!p.session) return;
+		till = await Till.open(store, p.session.id);
+		localStorage.setItem(lastSession(cid), p.session.id);
+		// Only what the app shell needs to open offline; the rest stays in the encrypted copy.
+		const c = app.company;
+		if (c) localStorage.setItem(`pos-shell:${cid}`, JSON.stringify({ id: c.id, role: c.role, key_version: c.key_version, created_at: c.created_at,
+			profile: { legal_name: c.profile.legal_name, trade_name: c.profile.trade_name } }));
+		// The seller for offline receipts: the full profile, never the app shell's name-only one.
+		const kept = await till.cache<{ profile?: CompanyProfile }>('state').catch(() => undefined);
+		const profile = app.company?.profile?.address ? app.company.profile : kept?.profile;
+		await till.cache('state', { pos: p, items: list, profile });
+		queued = (await till.pending()).length;
+	}
+
 	async function load(id: string) {
 		error = '';
+		device = await deviceId(store).catch(() => crypto.randomUUID());
 		try {
-			const [p, list] = await Promise.all([get<PosState>(`/api/companies/${id}/pos`), get<Item[]>(`/api/companies/${id}/items`)]);
-			pos = p;
-			items = list.filter((i) => i.currency === 'AED'); // the till sells in dirhams
+			const [p, list] = await Promise.all([get<PosState>(`/api/companies/${id}/pos`), get<PosItem[]>(`/api/companies/${id}/pos/items`)]);
+			[pos, items, offline] = [p, list, false];
+			await keep(p, list);
+			terminals = await get<Terminal[]>(`/api/companies/${id}/pos/terminals`).catch(() => []);
+			terminalChoice ||= terminals[0] ? `${terminals[0].install}|${terminals[0].id}` : '';
+			sync();
 		} catch (e) {
-			error = errorText(e);
+			const last = localStorage.getItem(lastSession(id));
+			if (!isNetwork(e) || !last) return void (error = errorText(e));
+			// No network: sell from the copy kept with the open session.
+			till = await Till.open(store, last);
+			const kept = await till.cache<{ pos: PosState; items: PosItem[]; profile?: CompanyProfile }>('state');
+			if (!kept) return void (error = errorText(e));
+			[pos, items, offline] = [kept.pos, kept.items, true];
+			queued = (await till.pending()).length;
 		}
 	}
 	$effect(() => {
 		const id = cid;
 		untrack(() => load(id));
 	});
-	const refresh = () => get<PosState>(base).then((p) => (pos = p), () => {});
+	const refresh = () =>
+		get<PosState>(base).then(
+			async (p) => {
+				[pos, offline] = [p, false];
+				await keep(p, items);
+			},
+			(e) => void (offline = isNetwork(e))
+		);
+
+	/** Sends waiting offline sales in order; online sales wait until they are through. */
+	async function sync() {
+		if (!till || syncing || !queued) return;
+		syncing = true;
+		try {
+			const r = await till.sync<SaleBody, Receipt>(
+				(body) => post<Receipt>(`${base}/sales`, body).then((x) => ({ number: x.document.number ?? '', conflicts: x.conflicts })),
+				(q) => q.receipt.document.number ?? '',
+				isNetwork,
+				describe
+			);
+			queued = (await till.pending()).length;
+			syncFailed = r.failed;
+			offline = !r.failed && queued > 0;
+			if (r.sent) refresh();
+			if (r.failed) toast(t('pos.sync_failed'), 'err');
+		} finally {
+			syncing = false;
+		}
+	}
+	$effect(() => {
+		const retry = () => sync();
+		addEventListener('online', retry);
+		const timer = setInterval(retry, 30_000);
+		return () => (removeEventListener('online', retry), clearInterval(timer));
+	});
+	async function showLog() {
+		log = till ? await till.history() : [];
+		logOpen = true;
+	}
+	async function dropFirst() {
+		const first = (await till?.pending<SaleBody, Receipt>())?.[0];
+		if (!first || !till) return;
+		await till.drop(first.seq, first.receipt.document.number ?? '', t('pos.sync_dropped'));
+		queued = (await till.pending()).length;
+		syncFailed = false;
+		showLog();
+	}
 
 	/** The first field error of a 422 in words, else the error itself. */
 	function describe(e: unknown): string {
@@ -62,8 +153,9 @@
 		busy = true;
 		openErrors = {};
 		try {
-			const s = await post<Session>(`${base}/sessions`, { float: float.trim() || '0', register: register.trim() || undefined });
+			const s = await post<Session>(`${base}/sessions`, { float: float.trim() || '0', register: register.trim() || undefined, device });
 			pos = { ...pos!, session: s };
+			await keep(pos, items);
 			searchEl?.focus();
 		} catch (err) {
 			openErrors = fieldErrors(err);
@@ -84,7 +176,10 @@
 			(i) => (!category || i.category === category) && `${i.name} ${i.sku ?? ''} ${i.barcode ?? ''}`.toLowerCase().includes(q.trim().toLowerCase())
 		)
 	);
-	const shelf = $derived(new Map(items.map((i) => [i.id, shelfPrice(i)])));
+	// The sale's currency: AED, or one the admin set up with the day's Central Bank rate.
+	let saleCur = $state<SaleCurrency>(AED);
+	const currencies = $derived(pos?.settings.currencies ?? []);
+	const shelf = $derived(new Map(items.map((i) => [i.id, priceIn(i, saleCur) ? shelfPrice(i, saleCur) : ''])));
 
 	function scan(code: string) {
 		scanOpen = false;
@@ -110,16 +205,17 @@
 	// --- Cart ------------------------------------------------------------------------------------------
 	let cart = $state<CartLine[]>([]);
 	let orderDiscount = $state('');
-	let customer = $state<Customer | null>(null);
+	let customer = $state<PosCustomer | null>(null);
 	let cartOpen = $state(false); // phones: the cart is a sheet
-	const totals = $derived(cartTotals(cart, orderDiscount));
+	const totals = $derived(cartTotals(cart, orderDiscount, saleCur));
+	const cur = $derived(saleCur.code);
 	const limit = $derived(pos?.max_discount ?? '0');
 	const overLimit = $derived(cart.some((c) => Number(compound(c.discount, orderDiscount) || 0) > Number(limit)));
 	const badInput = $derived(cart.some((c) => !(Number(c.quantity) > 0) || !percentOk(c.discount)) || !percentOk(orderDiscount));
-	const consumer = (c: Customer) => c.kind === 'individual' && !c.trn && !c.tin && !c.peppol_endpoint;
 
 	const round4 = (n: number) => String(Math.round(n * 10000) / 10000);
-	function add(item: Item) {
+	function add(item: PosItem) {
+		if (!shelf.get(item.id)) return void toast(t('pos.not_in_currency', { currency: saleCur.code }), 'err');
 		const at = cart.findIndex((c) => c.item.id === item.id && !c.discount);
 		if (at >= 0) cart[at]!.quantity = round4(Number(cart[at]!.quantity) + 1);
 		else cart.push({ item, quantity: '1', discount: '' });
@@ -138,15 +234,22 @@
 
 	// --- Customer --------------------------------------------------------------------------------------
 	let customersOpen = $state(false);
-	let customers = $state<Customer[] | null>(null);
+	let matching = $state<PosCustomer[]>([]);
 	let cq = $state('');
-	const matching = $derived((customers ?? []).filter((c) => `${c.name} ${c.legal_name ?? ''} ${c.trn ?? ''}`.toLowerCase().includes(cq.trim().toLowerCase())).slice(0, 50));
-	async function chooseCustomer() {
+	// Search only (2+ characters), answered by the server with names and TRNs.
+	$effect(() => {
+		const q = cq.trim();
+		if (q.length < 2) return void (matching = []);
+		const timer = setTimeout(() => {
+			get<PosCustomer[]>(`${base}/customers?q=${encodeURIComponent(q)}`).then((list) => (matching = list), toastError);
+		}, 250);
+		return () => clearTimeout(timer);
+	});
+	function chooseCustomer() {
 		customersOpen = true;
 		cq = '';
-		if (!customers) customers = await get<Customer[]>(`/api/companies/${cid}/customers`).catch((e) => (toastError(e), []));
 	}
-	function pick(c: Customer | null) {
+	function pick(c: PosCustomer | null) {
 		// The walk-in customer is the default; choosing it explicitly is the same.
 		customer = c && c.id !== pos?.settings.walk_in_customer_id ? c : null;
 		customersOpen = false;
@@ -157,7 +260,40 @@
 	let card = $state('');
 	let cash = $state('');
 	let payError = $state('');
-	const pay = $derived(tenderState(totals.tax_inclusive, card, cash));
+	// Card terminals from terminal plugins; '' records the card by hand.
+	let terminals = $state<Terminal[]>([]);
+	let terminalChoice = $state('');
+	let terminalTx = $state<TerminalTx | null>(null);
+	let terminalBusy = $state(false);
+	let approved = $state<ReturnType<typeof tenders>[number] | null>(null);
+	const chosen = $derived(terminals.find((x) => `${x.install}|${x.id}` === terminalChoice));
+
+	/** Runs one terminal transaction to its end: polls every 2 seconds; `stop` asks the terminal to cancel. */
+	async function onTerminal(start: () => Promise<TerminalTx>, term: Terminal): Promise<TerminalTx> {
+		terminalBusy = true;
+		try {
+			let tx = (terminalTx = await start());
+			while (tx.status === 'pending') {
+				await new Promise((r) => setTimeout(r, 5000));
+				tx = terminalTx = await post<TerminalTx>(`${base}/terminal/status`, { install: term.install, terminal: term.id, transaction_id: tx.transaction_id });
+			}
+			return tx;
+		} finally {
+			terminalBusy = false;
+		}
+	}
+	async function cancelTerminal() {
+		if (!terminalTx || !chosen) return;
+		terminalTx = await post<TerminalTx>(`${base}/terminal/cancel`, { install: chosen.install, terminal: chosen.id, transaction_id: terminalTx.transaction_id }).catch(
+			(e) => (toastError(e), terminalTx)
+		);
+	}
+	const terminalRef = (term: Terminal, tx: TerminalTx): TerminalRef => ({ install: term.install, terminal: term.id, transaction_id: tx.transaction_id });
+	let fxCode = $state('');
+	let fxAmount = $state('');
+	const fxRate = $derived(currencies.find((c) => c.code === fxCode)?.rate ?? '');
+	const foreign = $derived(cur === 'AED' && fxCode && fxRate ? { currency: fxCode, amount: fxAmount, rate: fxRate } : undefined);
+	const pay = $derived(tenderState(totals.tax_inclusive, card, cash, foreign));
 	let receipt = $state<Receipt | null>(null);
 	let receiptOpen = $state(false);
 	let receiptEl = $state<HTMLElement>();
@@ -165,33 +301,107 @@
 	function startPay() {
 		card = '';
 		cash = '';
+		fxAmount = '';
+		fxCode = cur === 'AED' ? (currencies[0]?.code ?? '') : '';
 		payError = '';
 		payOpen = true;
 	}
+	// Without the network the till sells to walk-in customers for cash or a manually recorded card.
+	const queueable = $derived(!customer && !chosen);
+
 	async function complete() {
 		busy = true;
 		payError = '';
+		terminalTx = null;
+		let given = tenders(card, cash, foreign);
+		// A card on a terminal: paid there first; the sale is recorded only once the terminal approves.
+		const term = chosen;
+		if (term && given.some((g) => g.method === 'card')) {
+			try {
+				// The sale needs the network once the card is paid: waiting offline sales go first.
+				if (queued) await sync();
+				if (queued) throw new ApiError(0, 'network', t('pos.needs_network'));
+				// A card already approved for this sale (its recording failed) is never charged again.
+				if (!approved || approved.amount !== card.trim()) {
+					const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/sale`, { install: term.install, terminal: term.id, amount: card.trim(), currency: cur }), term);
+					if (tx.status !== 'approved') {
+						busy = false;
+						return void (payError = tx.message || t(`pos.terminal.${tx.status}`));
+					}
+					approved = { method: 'card', amount: tx.amount || card.trim(), terminal: terminalRef(term, tx) };
+				}
+				given = given.map((g) => (g.method === 'card' ? approved! : g));
+			} catch (e) {
+				busy = false;
+				return void (payError = isNetwork(e) ? t('pos.needs_network') : describe(e));
+			}
+		}
+		const body: SaleBody = {
+			customer_id: customer?.id,
+			lines: cart.map((c) => ({ item_id: c.item.id, quantity: c.quantity, discount_percent: compound(c.discount, orderDiscount) || undefined })),
+			payments: given,
+			currency: cur,
+			device
+		};
 		try {
-			const r = await post<Receipt>(`${base}/sales`, {
-				customer_id: customer?.id,
-				lines: cart.map((c) => ({ item_id: c.item.id, quantity: c.quantity, discount_percent: compound(c.discount, orderDiscount) || undefined })),
-				payments: tenders(card, cash)
-			});
-			payOpen = false;
-			cartOpen = false;
-			clearCart();
-			show(r);
-			toast(t('pos.sold', { number: r.document.number ?? '' }));
-			refresh();
+			// Waiting offline sales go first: the register's numbers stay in order.
+			if (queued) await sync();
+			if (queued) {
+				if (!queueable) throw new ApiError(0, 'network', t('pos.needs_network'));
+				return void (await queueSale(body, given));
+			}
+			done(await post<Receipt>(`${base}/sales`, body), given);
+			offline = false;
 		} catch (e) {
-			payError = describe(e);
+			if (isNetwork(e) && queueable && !queued) {
+				offline = true;
+				await queueSale(body, given).catch((x) => (payError = describe(x)));
+			} else payError = describe(e);
 		} finally {
 			busy = false;
 		}
 	}
-	function show(r: Receipt) {
+
+	/** An offline sale: the register's next number, the receipt now, the books when it is sent. */
+	async function queueSale(body: SaleBody, given: ReturnType<typeof tenders>) {
+		if (!till || !session) throw new ApiError(0, 'network', t('pos.needs_network'));
+		const seq = session.next_receipt + queued;
+		const soldAt = new Date().toISOString();
+		const lines = cart.map((c) => toLine(c, orderDiscount, saleCur));
+		body.lines = body.lines.map((l, i) => ({ ...l, unit_price: lines[i]!.unit_price }));
+		body.offline = { seq, sold_at: soldAt };
+		// The seller as kept in the encrypted copy (the app shell offline knows only the name).
+		const profile = (await till.cache<{ profile?: CompanyProfile }>('state'))?.profile ?? app.company?.profile;
+		const r = offlineReceipt({ number: receiptNumber(session.series, seq), soldAt, seller: profile!, lines, sale: saleCur, given, rates: currencies });
+		await till.enqueue({ seq, body, receipt: r } satisfies Queued<SaleBody, Receipt>, r.document.number ?? '');
+		queued++;
+		for (const c of cart) {
+			const item = items.find((i) => i.id === c.item.id);
+			if (item?.on_hand != null) item.on_hand = String(Number(item.on_hand) - Number(c.quantity));
+		}
+		done(r, given);
+	}
+
+	function done(r: Receipt, given: ReturnType<typeof tenders>) {
+		approved = null;
+		payOpen = false;
+		cartOpen = false;
+		clearCart();
+		show(r, true);
+		if (given.some((g) => g.method === 'cash')) kickDrawer(cid);
+		toast(t(r.offline ? 'pos.queued' : 'pos.sold', { number: r.document.number ?? '' }));
+		if (!r.offline) refresh();
+	}
+
+	function show(r: Receipt, sale = false) {
 		receipt = r;
 		receiptOpen = true;
+		if (sale && loadPrinter(cid).autoPrint) setTimeout(print, 50);
+	}
+	/** Straight to a connected thermal printer, else the print dialog. */
+	async function print() {
+		if (receipt && (await printDirect(cid, receipt))) return;
+		if (receiptEl) printReceipt(receiptEl);
 	}
 
 	// --- Refunds ---------------------------------------------------------------------------------------
@@ -220,14 +430,7 @@
 	async function findSale(id?: string) {
 		refundError = '';
 		try {
-			let target = id;
-			if (!target) {
-				const want = refundNo.trim().toLowerCase();
-				const list = await get<InvoiceSummary[]>(`/api/companies/${cid}/invoices?kind=invoice`);
-				target = list.find((s) => s.number?.toLowerCase() === want)?.id;
-			}
-			if (!target) return void (refundError = t('pos.no_receipt'));
-			sale = await get<Receipt>(`${base}/sales/${target}`);
+			sale = await get<Receipt>(id ? `${base}/sales/${id}` : `${base}/sales?number=${encodeURIComponent(refundNo.trim())}`);
 			back = sale.document.lines.map(() => '');
 		} catch (e) {
 			refundError = e instanceof ApiError && e.status === 404 ? t('pos.no_receipt') : errorText(e);
@@ -238,13 +441,24 @@
 		busy = true;
 		refundError = '';
 		try {
+			// Back to the card on the terminal that took it, when its plugin refunds; otherwise by hand.
+			const paid = sale!.tenders.find((x) => x.terminal)?.terminal;
+			const term = paid && terminals.find((x) => x.install === paid.install && x.id === paid.terminal && x.refunds);
+			let back: TerminalRef | undefined;
+			if (refundMethod === 'card' && term) {
+				const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { sale_id: sale!.document.id, amount: refundTotal }), term);
+				if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
+				back = terminalRef(term, tx);
+			}
 			const r = await post<Receipt>(`${base}/sales/${sale!.document.id}/refund`, {
 				lines: refundLines,
 				method: refundMethod,
+				terminal: back,
 				reason: refundReason.trim() || undefined
 			});
 			refundOpen = false;
-			show(r);
+			show(r, true);
+			if (refundMethod === 'cash') kickDrawer(cid);
 			toast(t('pos.refunded', { number: r.document.number ?? '' }));
 			refresh();
 		} catch (e) {
@@ -283,6 +497,8 @@
 	let closeNote = $state('');
 	let closeErrors = $state<Record<string, string>>({});
 	let closed = $state<Session | null>(null);
+	let countedForeign = $state<Record<string, string>>({});
+	let printerOpen = $state(false);
 	// Expected cash can be negative (refunds above takings): negate the string, never prefix a second minus.
 	const negate = (v: string) => (v.startsWith('-') ? v.slice(1) : `-${v}`);
 	const diff = $derived(session && counted.trim() ? sumAmounts([counted, negate(session.report.expected_cash)]) : null);
@@ -291,8 +507,13 @@
 		busy = true;
 		closeErrors = {};
 		try {
-			closed = await post<Session>(`${base}/sessions/${session!.id}/close`, { counted: counted.trim(), note: closeNote.trim() || undefined });
+			const counted_foreign = Object.entries(countedForeign).filter(([, v]) => v?.trim()).map(([currency, amount]) => ({ currency, amount: amount.trim() }));
+			closed = await post<Session>(`${base}/sessions/${session!.id}/close`, { counted: counted.trim(), counted_foreign, note: closeNote.trim() || undefined });
 			pos = { ...pos!, session: null };
+			countedForeign = {};
+			await till?.shred(); // nothing waits any more: the session's records and key go
+			till = null;
+			localStorage.removeItem(lastSession(cid));
 			closeOpen = false;
 			counted = closeNote = '';
 			toast(t('pos.closed'));
@@ -323,11 +544,17 @@
 			<span class="strong">{t('pos.title')}</span>
 			{#if session}<span class="muted small">{zNumber(session.number)}{session.register ? ` · ${session.register}` : ''} · {session.cashier}</span>{/if}
 		</div>
+		{#if session && (offline || queued || syncFailed)}
+			<button class="badge {syncFailed ? 'danger' : offline ? 'warn' : 'info'} sync" onclick={showLog} aria-live="polite">
+				<Icon name={offline ? 'offline' : 'refresh'} size={14} />{offline ? t('pos.offline') : t('pos.online')}{queued ? ` · ${t('pos.queued_n', { n: queued })}` : ''}
+			</button>
+		{/if}
 		{#if session}
 			{#if pos?.can_refund}<button class="btn sm" onclick={startRefund} aria-label={t('pos.refund')}><Icon name="refresh" size={16} /><span class="hide-sm">{t('pos.refund')}</span></button>{/if}
 			<button class="btn sm" onclick={() => (cashOpen = true)} aria-label={t('pos.cash_move')}><Icon name="wallet" size={16} /><span class="hide-sm">{t('pos.cash_move')}</span></button>
 			<button class="btn sm" onclick={() => ((closeOpen = true), (closed = null))} aria-label={t('pos.close')}><Icon name="lock" size={16} /><span class="hide-sm">{t('pos.close')}</span></button>
 		{/if}
+		<button class="btn ghost sm icon" onclick={() => (printerOpen = true)} title={t('pos.printer')} aria-label={t('pos.printer')}><Icon name="printer" size={18} /></button>
 		<a class="btn ghost sm icon" href="/c/{cid}/pos/sessions" title={t('pos.sessions')} aria-label={t('pos.sessions')}><Icon name="sliders" size={18} /></a>
 	</header>
 
@@ -371,6 +598,13 @@
 					/>
 					<button class="btn icon" onclick={() => (scanOpen = true)} title={t('pos.scan')} aria-label={t('pos.scan')}><Icon name="camera" /></button>
 				</div>
+				{#if currencies.length}
+					<div class="tabs cats" role="tablist" aria-label={t('pos.currency')}>
+						{#each [AED, ...currencies.map((c) => ({ code: c.code, rate: c.rate }))] as c (c.code)}
+							<button role="tab" aria-selected={cur === c.code} disabled={cart.length > 0 && cur !== c.code} onclick={() => (saleCur = c)}>{c.code}</button>
+						{/each}
+					</div>
+				{/if}
 				{#if categories.length}
 					<div class="tabs cats" role="tablist" aria-label={t('items.category')}>
 						<button role="tab" aria-selected={!category} onclick={() => (category = '')}>{t('pos.all')}</button>
@@ -386,11 +620,11 @@
 				{:else}
 					<div class="tiles">
 						{#each shown as i (i.id)}
-							<button class="tile" onclick={() => add(i)}>
+							<button class="tile" onclick={() => add(i)} disabled={!shelf.get(i.id)}>
 								<span class="tname">{i.name}</span>
 								<span class="row between">
-									<span class="strong">{money(shelf.get(i.id))}</span>
-									{#if i.stock}<span class="badge {i.stock.low ? 'warn' : ''}">{num(i.stock.on_hand)}</span>{/if}
+									<span class="strong">{shelf.get(i.id) ? money(shelf.get(i.id), cur) : '—'}</span>
+									{#if i.on_hand !== null}<span class="badge {Number(i.on_hand) <= 0 ? 'warn' : ''}">{num(i.on_hand)}</span>{/if}
 								</span>
 							</button>
 						{/each}
@@ -402,7 +636,7 @@
 				<div class="row between cust">
 					<div class="stack tiny grow">
 						<span class="strong ellipsis">{customer ? customer.name : t('pos.walk_in')}</span>
-						<span class="small muted">{customer && !consumer(customer) ? t('pos.b2b_note') : t('pos.b2c_note')}</span>
+						<span class="small muted">{customer && !customer.consumer ? t('pos.b2b_note') : t('pos.b2c_note')}</span>
 					</div>
 					<button class="btn sm" onclick={chooseCustomer}><Icon name="users" size={16} />{t('pos.change_customer')}</button>
 					<button class="btn sm icon only-sm" onclick={() => (cartOpen = false)} aria-label={t('common.close')}><Icon name="x" size={16} /></button>
@@ -416,13 +650,13 @@
 						<div class="line">
 							<div class="row between">
 								<span class="strong grow ellipsis">{c.item.name}</span>
-								<span class="strong num">{money(lineGross(totals, i))}</span>
+								<span class="strong num">{money(lineGross(totals, i), cur)}</span>
 							</div>
 							<div class="row">
 								<button class="btn sm icon" onclick={() => step(i, -1)} aria-label={t('pos.less')}>−</button>
 								<input class="qty" bind:value={c.quantity} inputmode="decimal" dir="ltr" aria-label={t('pos.qty')} aria-invalid={!(Number(c.quantity) > 0)} />
 								<button class="btn sm icon" onclick={() => step(i, 1)} aria-label={t('pos.more')}>+</button>
-								<span class="small muted grow">× {money(shelf.get(c.item.id))}</span>
+								<span class="small muted grow">× {money(shelf.get(c.item.id), cur)}</span>
 								{#if Number(limit) > 0}
 									<input class="disc" bind:value={c.discount} inputmode="decimal" dir="ltr" placeholder="%" aria-label={t('pos.line_discount')} aria-invalid={!percentOk(c.discount)} title={t('pos.discount_max', { n: limit })} />
 								{/if}
@@ -440,26 +674,52 @@
 						</label>
 					{/if}
 					{#if overLimit}<p class="err" role="alert">{t('pos.discount_over', { n: limit })}</p>{/if}
-					<div class="row between small muted"><span>{t('pos.subtotal')}</span><span class="num">{money(totals.tax_exclusive)}</span></div>
+					<div class="row between small muted"><span>{t('pos.subtotal')}</span><span class="num">{money(totals.tax_exclusive, cur)}</span></div>
 					{#each totals.breakdown as b (b.category)}
-						<div class="row between small muted"><span>{t('pos.vat_line', { rate: b.rate !== null ? `${b.rate}%` : tc('tax', b.category) })}</span><span class="num">{money(b.tax)}</span></div>
+						<div class="row between small muted"><span>{t('pos.vat_line', { rate: b.rate !== null ? `${b.rate}%` : tc('tax', b.category) })}</span><span class="num">{money(b.tax, cur)}</span></div>
 					{/each}
-					<div class="row between total"><span>{t('pos.total')}</span><span class="num">{money(totals.tax_inclusive)}</span></div>
+					{#if cur !== 'AED'}<div class="row between small muted"><span>{t('pos.vat_aed', { rate: saleCur.rate ?? '' })}</span><span class="num">{money(totals.tax_total_aed)}</span></div>{/if}
+					<div class="row between total"><span>{t('pos.total')}</span><span class="num">{money(totals.tax_inclusive, cur)}</span></div>
 					<div class="row">
 						{#if cart.length}<button class="btn" onclick={clearCart}>{t('pos.clear')}</button>{/if}
 						<button class="btn primary big grow" disabled={!cart.length || overLimit || badInput} onclick={startPay}>
-							{t('pos.pay', { amount: money(totals.tax_inclusive) })}
+							{t('pos.pay', { amount: money(totals.tax_inclusive, cur) })}
 						</button>
 					</div>
 				</div>
 			</aside>
 
 			<button class="cartbar only-sm" onclick={() => (cartOpen = true)} hidden={cartOpen}>
-				<Icon name="cart" /><span class="grow">{t('pos.cart')} · {t('pos.items_n', { n: cart.length })}</span><span class="strong">{money(totals.tax_inclusive)}</span>
+				<Icon name="cart" /><span class="grow">{t('pos.cart')} · {t('pos.items_n', { n: cart.length })}</span><span class="strong">{money(totals.tax_inclusive, cur)}</span>
 			</button>
 		</div>
 	{/if}
 </div>
+
+<Modal bind:open={logOpen} title={t('pos.sync_log')}>
+	<div class="stack">
+		<p class="small muted">{t('pos.sync_hint')}</p>
+		<div class="row">
+			<button class="btn" onclick={() => sync().then(showLog)} disabled={syncing || !queued}><Icon name="refresh" size={16} />{t('pos.sync_now')}</button>
+			{#if syncFailed && app.company?.role !== 'cashier'}<button class="btn danger" onclick={dropFirst}>{t('pos.sync_drop')}</button>{/if}
+		</div>
+		<ul class="list">
+			{#each log as l (l.at + l.number)}
+				<li class="list-item small">
+					<span class="badge {l.status === 'failed' ? 'danger' : l.status === 'synced' ? 'ok' : 'warn'}">{tc('pos.sync', l.status)}</span>
+					<span class="grow stack tiny"><span class="mono">{l.number}</span>{#if l.message}<span class="muted">{l.message}</span>{/if}</span>
+					<span class="muted">{new Date(l.at).toLocaleTimeString()}</span>
+				</li>
+			{:else}
+				<li class="list-item small muted">{t('pos.sync_empty')}</li>
+			{/each}
+		</ul>
+	</div>
+</Modal>
+
+<Modal bind:open={printerOpen} title={t('pos.printer')}>
+	{#if printerOpen}<PrinterSettings {cid} />{/if}
+</Modal>
 
 <Modal bind:open={scanOpen} title={t('pos.scan')}>
 	{#if scanOpen}<BarcodeScanner onscan={scan} />{/if}
@@ -468,13 +728,14 @@
 <Modal bind:open={customersOpen} title={t('pos.choose_customer')}>
 	<div class="stack">
 		<input type="search" bind:value={cq} placeholder={t('pos.customer_search')} aria-label={t('pos.customer_search')} />
+		<p class="hint">{t('pos.customer_search_hint')}</p>
 		<ul class="list picks">
 			<li><button class="pick" onclick={() => pick(null)}><span class="grow strong">{t('pos.walk_in')}</span><span class="badge">{t('pos.b2c_note')}</span></button></li>
 			{#each matching.filter((c) => c.id !== pos?.settings.walk_in_customer_id) as c (c.id)}
 				<li>
 					<button class="pick" onclick={() => pick(c)}>
 						<span class="grow stack tiny"><span class="strong">{c.name}</span>{#if c.trn}<span class="small muted mono">{c.trn}</span>{/if}</span>
-						<span class="badge {consumer(c) ? '' : 'info'}">{consumer(c) ? t('pos.b2c_note') : t('pos.b2b_note')}</span>
+						<span class="badge {c.consumer ? '' : 'info'}">{c.consumer ? t('pos.b2c_note') : t('pos.b2b_note')}</span>
 					</button>
 				</li>
 			{/each}
@@ -484,24 +745,42 @@
 
 <Modal bind:open={payOpen} title={t('pos.pay_title')}>
 	<div class="stack loose">
-		<div class="due"><span class="muted">{t('pos.due')}</span><span class="amount">{money(totals.tax_inclusive)}</span></div>
+		<div class="due"><span class="muted">{t('pos.due')}</span><span class="amount">{money(totals.tax_inclusive, cur)}</span></div>
 		<div class="grid c2">
 			<Field id="pay-cash" label={t('pos.cash_received')} bind:value={cash} inputmode="decimal" dir="ltr" placeholder="0.00" />
 			<Field id="pay-card" label={t('pos.card_amount')} bind:value={card} inputmode="decimal" dir="ltr" placeholder="0.00" />
 		</div>
+		{#if terminals.length}
+			<Field id="pay-terminal" label={t('pos.terminal_choice')} bind:value={terminalChoice}
+				options={[...terminals.map((x) => ({ value: `${x.install}|${x.id}`, label: x.name })), { value: '', label: t('pos.manual_card') }]} />
+		{/if}
+		{#if terminalBusy || terminalTx}
+			<div class="alert {terminalTx?.status === 'approved' ? 'ok' : terminalTx?.status === 'pending' || !terminalTx ? '' : 'danger'} row between" role="status" aria-live="polite">
+				<span>{t(`pos.terminal.${terminalTx?.status ?? 'pending'}`)}{terminalTx?.card ? ` · ${terminalTx.card}` : ''}</span>
+				{#if terminalBusy}<button type="button" class="btn sm" onclick={cancelTerminal}>{t('common.cancel')}</button>{/if}
+			</div>
+		{/if}
+		{#if approved}<p class="hint">{t('pos.card_approved')}</p>{/if}
+		{#if cur === 'AED' && currencies.length}
+			<div class="grid c2">
+				<Field id="pay-fx" label={t('pos.foreign_cash')} bind:value={fxCode} options={currencies.map((c) => ({ value: c.code, label: `${c.code} · ${c.rate}` }))} />
+				<Field id="pay-fx-amount" label={t('pos.amount_in', { currency: fxCode })} bind:value={fxAmount} inputmode="decimal" dir="ltr" placeholder="0.00"
+					hint={fxAmount.trim() && fxRate ? `= ${money(valueIn(fxAmount, fxRate))}` : undefined} />
+			</div>
+		{/if}
 		<div class="row">
 			<button class="btn sm" onclick={() => ((cash = sumAmounts([totals.tax_inclusive, `-${card || '0'}`])), undefined)}>{t('pos.exact_cash')}</button>
 			{#each quickCash(totals.tax_inclusive) as note (note)}
-				<button class="btn sm" onclick={() => (cash = note)}>{money(note)}</button>
+				<button class="btn sm" onclick={() => (cash = note)}>{money(note, cur)}</button>
 			{/each}
 			<button class="btn sm" onclick={() => ((card = totals.tax_inclusive), (cash = ''))}>{t('pos.all_card')}</button>
 		</div>
 		{#if pay.error === 'card_over'}
 			<p class="err" role="alert">{t('pos.card_over')}</p>
 		{:else if Number(pay.left) > 0}
-			<div class="row between"><span>{t('pos.left')}</span><span class="strong num">{money(pay.left)}</span></div>
+			<div class="row between"><span>{t('pos.left')}</span><span class="strong num">{money(pay.left, cur)}</span></div>
 		{:else if Number(pay.change) > 0}
-			<div class="row between change"><span>{t('pos.change')}</span><span class="num">{money(pay.change)}</span></div>
+			<div class="row between change"><span>{t('pos.change')}</span><span class="num">{money(pay.change, cur)}</span></div>
 		{/if}
 		{#if payError}<div class="alert danger" role="alert">{payError}</div>{/if}
 		<button class="btn primary block big" disabled={busy || !!pay.error || Number(pay.left) > 0} onclick={complete}>{t('pos.complete')}</button>
@@ -513,7 +792,7 @@
 		<div class="stack">
 			<div class="paper"><PosReceipt {receipt} bind:el={receiptEl} /></div>
 			<div class="row end">
-				<button class="btn" onclick={() => receiptEl && printReceipt(receiptEl)}><Icon name="printer" size={18} />{t('pos.print')}</button>
+				<button class="btn" onclick={print}><Icon name="printer" size={18} />{t('pos.print')}</button>
 				<button class="btn primary" onclick={() => ((receiptOpen = false), searchEl?.focus())}>{t('pos.new_sale')}</button>
 			</div>
 		</div>
@@ -579,11 +858,15 @@
 			<dl class="facts">
 				<dt>{t('pos.sales_n')}</dt><dd class="num">{r.sales} · {money(r.gross_sales)}</dd>
 				<dt>{t('pos.refunds_n')}</dt><dd class="num">{r.refunds} · {money(r.refunded)}</dd>
-				{#each r.tenders as tn (tn.method)}<dt>{tc('pos.tender', tn.method)}</dt><dd class="num">{money(sumAmounts([tn.sales, `-${tn.refunds}`]))}</dd>{/each}
+				{#each r.tenders as tn (tn.method + tn.currency)}<dt>{tc('pos.tender', tn.method)}</dt><dd class="num">{money(sumAmounts([tn.sales, `-${tn.refunds}`]), tn.currency)}</dd>{/each}
 				<dt>{t('pos.float_short')}</dt><dd class="num">{money(r.float)}</dd>
 				<dt>{t('pos.cash_in')} / {t('pos.cash_out')}</dt><dd class="num">{money(r.cash_in)} / {money(r.cash_out)}</dd>
 				<dt class="strong">{t('pos.expected')}</dt><dd class="num strong">{money(r.expected_cash)}</dd>
 			</dl>
+			{#if queued}<div class="alert warn" role="alert">{t('pos.close_queued', { n: queued })}</div>{/if}
+			{#each r.drawers.filter((d) => d.currency !== 'AED') as d (d.currency)}
+				<Field id="close-{d.currency}" label={t('pos.counted_in', { currency: d.currency, expected: money(d.expected, d.currency) })} bind:value={countedForeign[d.currency]} inputmode="decimal" dir="ltr" placeholder="0.00" error={closeErrors[`counted_foreign.${d.currency}`]} />
+			{/each}
 			<Field id="close-counted" label={t('pos.counted')} bind:value={counted} inputmode="decimal" dir="ltr" placeholder="0.00" hint={t('pos.close_hint')} error={closeErrors.counted} />
 			{#if diff !== null}
 				<div class="row between"><span>{t('pos.difference')}</span><span class="strong num">{money(diff)} {signed(diff)}</span></div>
@@ -591,7 +874,7 @@
 			<Field id="close-note" label={t('pos.reason')} bind:value={closeNote} optional maxlength={500} />
 			<div class="row between">
 				<button type="button" class="btn" onclick={() => report(session!)}><Icon name="download" size={16} />{t('pos.x_report')}</button>
-				<button class="btn primary" type="submit" disabled={busy || !counted.trim()}>{t('pos.close')}</button>
+				<button class="btn primary" type="submit" disabled={busy || !counted.trim() || queued > 0 || offline}>{t('pos.close')}</button>
 			</div>
 		</form>
 	{/if}
@@ -832,6 +1115,12 @@
 	}
 	.facts dd {
 		margin: 0;
+	}
+	.sync {
+		border: 0;
+		cursor: pointer;
+		font: inherit;
+		font-size: 0.78rem;
 	}
 	@media (max-width: 899px) {
 		.till {

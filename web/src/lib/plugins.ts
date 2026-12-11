@@ -46,7 +46,7 @@ export type Install = {
 	pending: string[];
 	settings: SettingField[];
 	actions: { id: string; context: string; label: Label }[];
-	provides: { payment?: { currencies: string[] }; filing?: object };
+	provides: { payment?: { currencies: string[] }; filing?: object; terminal?: { currencies: string[]; refunds: boolean } };
 	webhooks: { name: string; url: string }[];
 	installed_by: string | null;
 	installed_at: string;

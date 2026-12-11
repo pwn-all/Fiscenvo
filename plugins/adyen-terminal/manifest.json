@@ -1,0 +1,23 @@
+{
+  "id": "ae.fiscenvo.adyen-terminal",
+  "name": "Adyen card terminals",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Card payments on Adyen payment terminals at the till, through Adyen's cloud Terminal API: the till sends the amount to the terminal you choose, follows the payment until the card is approved, declined or cancelled, and refunds approved payments to the card that paid.",
+    "ar": "مدفوعات البطاقات على أجهزة الدفع من Adyen في نقطة البيع عبر واجهة Terminal API السحابية من Adyen: ترسل نقطة البيع المبلغ إلى الجهاز الذي تختاره، وتتابع الدفعة حتى تُقبل البطاقة أو تُرفض أو تُلغى، وتسترد الدفعات المقبولة إلى البطاقة التي دفعت."
+  },
+  "permissions": [
+    { "id": "pos.terminal", "required": true, "reason": "Sends card payments, cancellations and refunds from the till to your Adyen terminals and tells the till how each one ended" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your Adyen API key, which only this plugin can read" },
+    { "id": "net:device-api-live.adyen.com", "required": true, "reason": "Adyen's live Cloud Device API (UAE terminals are in Adyen's EU region): payments, refunds, cancellations and status checks" },
+    { "id": "net:device-api-test.adyen.com", "required": false, "reason": "Adyen's test Cloud Device API, only to test with a test account and a test terminal" }
+  ],
+  "settings": [
+    { "key": "api_key", "type": "secret", "label": { "en": "API key (Cloud Device API role)", "ar": "مفتاح API (دور Cloud Device API)" } },
+    { "key": "merchant_account", "type": "string", "label": { "en": "Merchant account", "ar": "حساب التاجر" } },
+    { "key": "environment", "type": "select", "options": ["test", "live"], "label": { "en": "Environment", "ar": "البيئة" } },
+    { "key": "terminals", "type": "string", "label": { "en": "Terminals: POIID=name, separated by commas", "ar": "الأجهزة: POIID=الاسم، مفصولة بفواصل" } }
+  ],
+  "provides": { "terminal": { "currencies": ["AED", "USD", "EUR"], "refunds": true } }
+}

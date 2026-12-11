@@ -1,7 +1,7 @@
 // Mirrors docs/API.md. Keep in sync with the backend contract.
 import type { Party, QfzpResult, QfzpRule, TpSchedule } from './ct.ts';
 
-export type Role = 'owner' | 'admin' | 'accountant' | 'cashier' | 'viewer';
+export type Role = 'owner' | 'admin' | 'accountant' | 'viewer' | 'cashier';
 export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
 export type LegalIdType = 'TL' | 'EID' | 'PAS' | 'CD';
 export type TaxCategory = 'S' | 'Z' | 'E' | 'O' | 'AE';

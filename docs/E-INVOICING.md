@@ -58,7 +58,7 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Deemed supply | transaction flag 2 | predefined endpoint `9900000097` |
 | Free trade zone | transaction flag 1 | beneficiary id (BTAE-01) = buyer TRN |
 | Summary / continuous supply / e-commerce | flags 4, 5, 7 | invoicing period required for summary invoices |
-| Goods vs services | item type `G`/`S`/`B` (BTAE-13) | HS code required for goods |
+| Goods vs services | item type `G`/`S`/`B` (BTAE-13) | HS code required for goods (checked on issue; not on a consumer's simplified invoice) |
 | Line discounts | `discount_percent` | line `AllowanceCharge` reason 95 |
 | Seller not VAT registered | `vat_registered=false` | TIN as `PartyTaxScheme` (IBT-032), `480` documents |
 | Sale to a consumer (B2C) | customer kind `individual` without TRN, TIN or Peppol endpoint | not an e-invoice: a simplified tax invoice, see below |
@@ -84,7 +84,8 @@ buyer and gets an e-invoice as before; a business or government buyer without a 
 Invoices and credit notes to a consumer (not deemed supplies):
 
 - skip the PINT AE buyer rules (endpoint, legal ID, legal name, free zone beneficiary, IBAN for credit
-  transfers) and the seller's Peppol endpoint (TIN). The VAT rules stay: the seller's TRN on a VAT
+  transfers), the seller's Peppol endpoint (TIN) and the HS code of goods lines (ibr-184/186-ae; Art. 59(2)
+  asks only for a description). The VAT rules stay: the seller's TRN on a VAT
   document, VAT registration for taxed lines, and never the reverse charge (it needs the buyer's TRN;
   Art. 59(5) excludes simplified invoices for it);
 - are numbered in the same series as other invoices (sales at the [point of sale](POS.md) in the POS series)

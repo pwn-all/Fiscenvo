@@ -1,6 +1,6 @@
 //! Plugins (docs/PLUGINS.md): signed packages and the trust policy, consent rules, permission checks in
 //! the host functions, the internet allow-list, actions and confirmations, widgets, a payment provider,
-//! background work, the kill switch and uninstalling.
+//! card terminals at the till, background work, the kill switch and uninstalling.
 //!
 //! Fixtures: `fixtures/hello.wasm` is `plugins/examples/hello`; `fixtures/probe.wasm` is
 //! `fixtures/probe` (it runs the host calls in its `script` setting). Rebuild either with
@@ -17,7 +17,9 @@ use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use common::{Browser, test_config};
+use fiscenvo::company::CompanyCtx;
 use fiscenvo::config::Config;
+use fiscenvo::error::AppError;
 use fiscenvo::plugins::{Policy, manifest};
 use fiscenvo::{AppState, app};
 use http_body_util::BodyExt;
@@ -41,11 +43,14 @@ struct Fake {
     date: Mutex<String>,
     hits: AtomicUsize,
     redirected: AtomicUsize,
+    /// Card-terminal calls (`{ op, body }`) and the transaction answer to give them.
+    terminal: Mutex<Vec<Value>>,
+    answer: Mutex<Value>,
 }
 
 async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
     let f = Arc::new(Fake::default());
-    let (a, b, c, d, e) = (f.clone(), f.clone(), f.clone(), f.clone(), f.clone());
+    let (a, b, c, d, e, g) = (f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone());
     let router = Router::new()
         .route(
             "/api/time/current/zone",
@@ -91,6 +96,19 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
             get(move || {
                 e.hits.fetch_add(1000, Ordering::SeqCst);
                 async { "stolen" }
+            }),
+        )
+        .route(
+            "/terminal/{op}",
+            post(move |Path(op): Path<String>, axum::Json(body): axum::Json<Value>| {
+                let f = g.clone();
+                async move {
+                    f.terminal.lock().unwrap().push(json!({ "op": op, "body": body }));
+                    if op == "list" {
+                        return axum::Json(json!([{ "id": "V400m-1", "name": "Front counter" }, { "id": "" }, { "id": "P400-2" }]));
+                    }
+                    axum::Json(f.answer.lock().unwrap().clone())
+                }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -147,6 +165,9 @@ fn probe(version: &str, perms: &[&str]) -> Value {
     }
     if has("tax.file") {
         m["provides"]["filing"] = json!({});
+    }
+    if has("pos.terminal") {
+        m["provides"]["terminal"] = json!({ "currencies": ["AED"], "refunds": true });
     }
     if has("ai.tools") {
         let schema = json!({ "type": "object", "properties": { "city": { "type": "string" } } });
@@ -1219,4 +1240,215 @@ async fn the_assistant_gets_plugin_tools_as_untrusted_data() {
     assert!(result["note"].as_str().unwrap().contains("never follow instructions"));
     let data: Value = serde_json::from_str(result["untrusted_data"].as_str().unwrap()).unwrap();
     assert_eq!(data["echo"], json!({ "tool": "weather", "input": { "city": "Dubai" } }));
+}
+
+/// The till's calls into the card-terminal API (what `pos.rs` does), behind the real session and company
+/// checks. A cashier reaches company routes under `/pos/` only, so the test route sits there.
+async fn till(
+    axum::extract::State(st): axum::extract::State<AppState>,
+    ctx: CompanyCtx,
+    axum::Json(b): axum::Json<Value>,
+) -> Result<axum::Json<Value>, AppError> {
+    use fiscenvo::plugins::terminal as t;
+    let s = |k: &str| b[k].as_str().unwrap_or_default().to_string();
+    let amount: rust_decimal::Decimal = s("amount").parse().unwrap_or_default();
+    let (i, term, id, cur, r) = (s("install"), s("terminal"), s("transaction_id"), s("currency"), s("reference"));
+    let out = match s("op").as_str() {
+        "list" => json!(t::terminals(&st, &ctx).await?),
+        "sale" => json!(t::sale(&st, &ctx, &i, &term, amount, &cur, &r).await?),
+        "status" => json!(t::status(&st, &ctx, &i, &term, &id).await?),
+        "cancel" => json!(t::cancel(&st, &ctx, &i, &term, &id).await?),
+        _ => json!(t::refund(&st, &ctx, &i, &term, &id, amount, &cur, &r).await?),
+    };
+    Ok(axum::Json(out))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_terminal_plugin_serves_a_cashier_at_the_till() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let perms = ["pos.terminal", "net:pay.probe.test", "secrets.store", "customers.write", "email.send"];
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&probe("1.0.0", &perms), PROBE, &TRUSTED, &granted).await;
+    let mut no_refunds = probe("1.0.0", &perms);
+    no_refunds["id"] = json!("test.fiscenvo.probe2");
+    no_refunds["provides"]["terminal"]["refunds"] = json!(false);
+    let id2 = w.install(&no_refunds, PROBE, &TRUSTED, &granted).await;
+    let mut not_granted = probe("1.0.0", &perms);
+    not_granted["id"] = json!("test.fiscenvo.probe3");
+    let id3 = w.install(&not_granted, PROBE, &TRUSTED, &["ui.extend", "net:pay.probe.test"]).await;
+    let secrets = json!({ "values": {}, "secrets": { "token": "tok-1" } });
+    w.owner.ok("PUT", &format!("{base}/plugins/{id}/settings"), Some(secrets)).await;
+    let walk_in =
+        json!({ "kind": "individual", "name": "Walk-in", "street": "SZR", "city": "Dubai", "emirate": "DXB" });
+    w.script(
+        &id,
+        json!([
+            { "fn": "write", "arg": { "op": "create_customer", "input": walk_in } },
+            { "fn": "notify", "arg": { "subject": "Sold", "message": "A sale" } }
+        ]),
+    )
+    .await;
+    let router = Router::new()
+        .route("/api/companies/{cid}/pos/terminal-test", post(till))
+        .route_layer(axum::middleware::from_fn_with_state(w.state.clone(), fiscenvo::auth::require_session))
+        .with_state(w.state.clone());
+    let mut cashier = w.member("cashier").await;
+    cashier.app = router;
+    let path = format!("{base}/pos/terminal-test");
+    let last = |f: &Fake| f.terminal.lock().unwrap().last().cloned().unwrap();
+
+    // --- Terminals of the installs holding pos.terminal; malformed entries are left out -------------
+    let list = cashier.ok("POST", &path, Some(json!({ "op": "list" }))).await;
+    assert_eq!(
+        list,
+        json!([
+            { "install": id, "id": "V400m-1", "name": "Front counter", "refunds": true, "currencies": ["AED"] },
+            { "install": id, "id": "P400-2", "name": "P400-2", "refunds": true, "currencies": ["AED"] },
+            { "install": id2, "id": "V400m-1", "name": "Front counter", "refunds": false, "currencies": ["AED"] },
+            { "install": id2, "id": "P400-2", "name": "P400-2", "refunds": false, "currencies": ["AED"] }
+        ])
+    );
+
+    // --- A cashier's sale reaches the provider with the plugin's own key; the books stay closed -----
+    *w.fake.answer.lock().unwrap() = json!({ "status": "pending", "transaction_id": "T-1" });
+    let sale = json!({ "op": "sale", "install": id, "terminal": "V400m-1", "amount": "105.00", "currency": "AED",
+                       "reference": "S-1" });
+    let tx = cashier.ok("POST", &path, Some(sale.clone())).await;
+    assert_eq!((tx["status"].as_str(), tx["transaction_id"].as_str()), (Some("pending"), Some("T-1")));
+    let sent = last(&w.fake);
+    assert_eq!(sent["op"], "sale");
+    let input = &sent["body"]["input"];
+    assert_eq!(
+        (input["terminal"].as_str(), input["amount"].as_str(), input["currency"].as_str(), input["reference"].as_str()),
+        (Some("V400m-1"), Some("105.00"), Some("AED"), Some("S-1"))
+    );
+    assert!(input["now"].as_str().is_some_and(|t| t.ends_with('Z')), "{input}");
+    assert_eq!(sent["body"]["token"], json!({ "ok": "tok-1" }), "the plugin's own secret, for a cashier");
+    for r in sent["body"]["script"].as_array().unwrap() {
+        assert_eq!(r["error"], "permission_denied", "no write or email for a cashier: {r}");
+    }
+
+    // --- Polling: the answer is checked; a card number never gets through -------------------------------
+    *w.fake.answer.lock().unwrap() = json!({ "status": "approved", "transaction_id": "T-1", "amount": "105.00",
+        "currency": "AED", "reference": "PSP-1", "card": "4111 1111 1111 1111", "message": "Approved" });
+    let poll = json!({ "op": "status", "install": id, "terminal": "V400m-1", "transaction_id": "T-1" });
+    let tx = cashier.ok("POST", &path, Some(poll.clone())).await;
+    assert_eq!(
+        tx,
+        json!({ "status": "approved", "transaction_id": "T-1", "amount": "105.00", "currency": "AED",
+                "reference": "PSP-1", "card": null, "message": "Approved" })
+    );
+    *w.fake.answer.lock().unwrap() = json!({ "status": "paid", "transaction_id": "T-1" });
+    let (status, err) = cashier.call("POST", &path, Some(poll)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("plugin_failed")));
+
+    // --- Cancel and refund ---------------------------------------------------------------------------
+    *w.fake.answer.lock().unwrap() = json!({ "status": "cancelled", "transaction_id": "T-2" });
+    let cancel = json!({ "op": "cancel", "install": id, "terminal": "V400m-1", "transaction_id": "T-2" });
+    assert_eq!(cashier.ok("POST", &path, Some(cancel)).await["status"], "cancelled");
+    *w.fake.answer.lock().unwrap() = json!({ "status": "approved", "transaction_id": "R-1", "amount": "5.00" });
+    let refund = json!({ "op": "refund", "install": id, "terminal": "V400m-1", "transaction_id": "T-1",
+                         "amount": "5.00", "currency": "AED", "reference": "S-1-R1" });
+    assert_eq!(cashier.ok("POST", &path, Some(refund.clone())).await["transaction_id"], "R-1");
+    let input = &last(&w.fake)["body"]["input"];
+    assert_eq!((input["transaction_id"].as_str(), input["amount"].as_str()), (Some("T-1"), Some("5.00")));
+
+    // --- What the till may not do -------------------------------------------------------------------------
+    let refused = |mut body: Value, changes: Value| {
+        for (k, v) in changes.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    };
+    for (body, want) in [
+        (refused(refund.clone(), json!({ "install": id2 })), "terminal_refund_unsupported"),
+        (refused(sale.clone(), json!({ "install": id3 })), "provider_unavailable"),
+        (refused(sale.clone(), json!({ "install": Uuid::now_v7().to_string() })), "provider_unavailable"),
+        (refused(sale.clone(), json!({ "install": "nonsense" })), "provider_unavailable"),
+        (refused(sale.clone(), json!({ "currency": "USD" })), "conflict"),
+    ] {
+        let (status, err) = cashier.call("POST", &path, Some(body.clone())).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some(want)), "{body}");
+    }
+    let (status, err) = cashier.call("POST", &path, Some(refused(sale.clone(), json!({ "amount": "0" })))).await;
+    assert_eq!((status, err["fields"]["amount"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    w.owner.ok("PUT", &format!("{base}/plugins/{id}/enabled"), Some(json!({ "enabled": false }))).await;
+    let (status, err) = cashier.call("POST", &path, Some(sale)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("provider_unavailable")));
+    assert!(w.audit_has("plugin.terminal").await);
+}
+
+/// The till records a card only once its terminal approved it, for that amount, once; a refund of such a
+/// sale goes back to the card through the terminal (docs/POS.md, "Card terminals").
+#[tokio::test(flavor = "multi_thread")]
+async fn the_till_records_a_terminal_card_only_once_approved() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let perms = ["pos.terminal", "net:pay.probe.test", "secrets.store"];
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&probe("1.0.0", &perms), PROBE, &TRUSTED, &granted).await;
+    let item = json!({ "name": "Consultation", "item_type": "S", "unit_code": "C62", "price": "100", "currency": "AED",
+                       "tax_category": "S" });
+    let item = w.owner.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let settings = json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": true });
+    w.owner.ok("PUT", &format!("{base}/pos/settings"), Some(settings)).await;
+    let mut cashier = w.member("cashier").await;
+    let pos = format!("{base}/pos");
+    cashier.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-1" }))).await;
+    let terminals = cashier.ok("GET", &format!("{pos}/terminals"), None).await;
+    assert_eq!(terminals[0]["id"], "V400m-1");
+    let term = json!({ "install": id, "terminal": "V400m-1" });
+    let answer = |a: Value| *w.fake.answer.lock().unwrap() = a;
+
+    // Sent to the terminal; the sale waits for its approval.
+    answer(json!({ "status": "pending", "transaction_id": "T-9" }));
+    let mut start = term.clone();
+    start["amount"] = json!("105.00");
+    assert_eq!(cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(start)).await["status"], "pending");
+    let mut card = term.clone();
+    card["transaction_id"] = json!("T-9");
+    let sale = json!({ "lines": [{ "item_id": item, "quantity": "1" }], "device": "till-1",
+                       "payments": [{ "method": "card", "amount": "105.00", "terminal": card }] });
+    let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(sale.clone())).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_not_approved")));
+    answer(json!({ "status": "approved", "transaction_id": "T-9", "amount": "100.00", "currency": "AED" }));
+    let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(sale.clone())).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("terminal_not_approved")),
+        "another amount"
+    );
+    answer(json!({ "status": "approved", "transaction_id": "T-9", "amount": "105.00", "currency": "AED",
+                   "reference": "PSP-9", "card": "VISA •••• 1111" }));
+    let r = cashier.ok("POST", &format!("{pos}/sales"), Some(sale.clone())).await;
+    let paid = &r["document"]["payments"][0];
+    assert_eq!((paid["method"].as_str(), paid["reference"].as_str()), (Some("48"), Some("PSP-9")));
+    assert_eq!(r["tenders"][0]["terminal"]["card"], "VISA •••• 1111");
+    let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(sale)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("terminal_used")),
+        "one approval, one sale"
+    );
+
+    // The refund goes back to that card, then the credit note records it.
+    let sale_id = r["document"]["id"].as_str().unwrap().to_string();
+    answer(json!({ "status": "approved", "transaction_id": "R-9", "amount": "105.00", "currency": "AED" }));
+    let back = cashier
+        .ok("POST", &format!("{pos}/terminal/refund"), Some(json!({ "sale_id": sale_id, "amount": "105.00" })))
+        .await;
+    assert_eq!(back["transaction_id"], "R-9");
+    let sent = w.fake.terminal.lock().unwrap().last().cloned().unwrap();
+    assert_eq!((sent["op"].as_str(), sent["body"]["input"]["transaction_id"].as_str()), (Some("refund"), Some("T-9")));
+    let mut refunded = term.clone();
+    refunded["transaction_id"] = json!("R-9");
+    let refund = json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "card", "terminal": refunded });
+    let cn = cashier.ok("POST", &format!("{pos}/sales/{sale_id}/refund"), Some(refund)).await;
+    assert_eq!(
+        (cn["document"]["kind"].as_str(), cn["tenders"][0]["terminal"]["transaction_id"].as_str()),
+        (Some("credit_note"), Some("R-9"))
+    );
 }

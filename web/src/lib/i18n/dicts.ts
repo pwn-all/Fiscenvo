@@ -35,6 +35,7 @@ import * as reports from './modules/reports.ts';
 import * as ctgroups from './modules/ctgroups.ts';
 import * as plugins from './modules/plugins.ts';
 import * as pos from './modules/pos.ts';
+import * as printer from './modules/printer.ts';
 
 export const en = {
 	...coreEn,
@@ -70,6 +71,7 @@ export const en = {
 	...ctgroups.en,
 	...plugins.en,
 	...pos.en,
+	...printer.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -110,4 +112,5 @@ export const ar: Record<Key, string> = {
 	...ctgroups.ar,
 	...plugins.ar,
 	...pos.ar,
+	...printer.ar,
 };

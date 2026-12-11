@@ -449,9 +449,19 @@ None of these gives the server a way to read company data on its own:
   - Browser speech recognition, used when no key is set, may send audio to the browser vendor. It can be
     switched off per device.
   - The microphone permission is limited to the app's own origin.
-- **Point of sale** ([POS.md](POS.md)). The cashier role reads like a viewer and changes nothing but sales,
-  refunds (when an admin allows them) and its own register session; discounts are capped server-side.
-  Prices always come from the catalogue. Barcode frames from the camera are read in the browser and never
+- **Point of sale** ([POS.md](POS.md)). Roles are ordered `cashier < viewer < accountant < admin < owner`.
+  The cashier role sees no books: the company context refuses it every company route except the app shell
+  and the till's (`pos::cashier_route`), and there it reaches only its own sessions and receipts, a catalogue
+  without cost and a name/TRN customer search. It can hold no API token or AI connector, receives no
+  management pack and gets no practice-view figures. Discounts are capped server-side and prices always come
+  from the catalogue. Note that every member, a cashier included, holds the company key: the role is enforced
+  by the server, not by cryptography.
+  Offline sales wait on the till device encrypted (AES-256-GCM under a non-extractable WebCrypto key per register
+  session, shredded at closing; the threat model is in [POS.md](POS.md#offline-sales)); the server re-checks every
+  one, and a session takes sales only from the device that opened it. A card is recorded only after the server
+  itself asked the terminal plugin (which only an owner can grant `pos.terminal`) that it was approved.
+  `Permissions-Policy` allows the camera (barcodes) and WebUSB/Web Serial (receipt printers) for the app's own
+  origin only. Barcode frames from the camera are read in the browser and never
   uploaded; the camera permission is limited to the app's own origin.
 - **Payroll.** Salary data is visible only to owners and admins, in the API, tools and UI.
 - **Projects and time** ([PROJECTS.md](PROJECTS.md)). Project details and time entries are encrypted like

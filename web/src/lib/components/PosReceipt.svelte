@@ -59,7 +59,9 @@
 	const address = (a?: { building?: string; street: string; additional?: string; city: string; emirate?: string }) =>
 		a ? [a.building, a.street, a.additional, a.city, a.emirate ? bi(`emirate.${a.emirate}` as Key).en : ''].filter(Boolean).join(', ') : '';
 	const rate = (c: string) => (c === 'S' ? '5%' : c === 'Z' ? '0%' : bi(`tax.${c}` as Key).en);
-	const cashGiven = (amount: string) => sumAmounts([amount, receipt.change]);
+	const foreign = $derived(receipt.foreign ?? []);
+	// Cash handed over in the sale's currency: what reached the document plus the change, less foreign cash.
+	const cashGiven = (amount: string) => sumAmounts([amount, receipt.change, ...foreign.map((f) => `-${f.value}`)]);
 </script>
 
 {#snippet L(key: Key)}{bi(key).en} / <span class="rc-ar" lang="ar">{bi(key).ar}</span>{/snippet}
@@ -79,7 +81,7 @@
 	<p class="rc-c rc-big">{title.en}</p>
 	<p class="rc-c rc-big rc-ar" lang="ar">{title.ar}</p>
 	<div class="rc-row"><span>{@render L('p.number')}</span><span class="rc-mono">{d.number}</span></div>
-	<div class="rc-row"><span>{@render L('p.date')}</span><span>{when(d.issued_at) || day(d.issue_date)}</span></div>
+	<div class="rc-row"><span>{@render L('p.date')}</span><span>{when(receipt.sold_at ?? d.issued_at) || day(d.issue_date)}</span></div>
 	{#if credit && d.credit_note}
 		<div class="rc-row"><span>{@render L('p.original_invoice')}</span><span class="rc-mono">{d.credit_note.original_number} · {day(d.credit_note.original_issue_date)}</span></div>
 		<p class="rc-muted">{@render L('p.reason')}: {@render L(`cr.${d.credit_note.reason_code}` as Key)}</p>
@@ -104,14 +106,25 @@
 	{#each d.totals.breakdown as b (b.category)}
 		<div class="rc-row"><span>{@render L('p.vat')} {rate(b.category)}</span><span>{amt(b.tax)}</span></div>
 	{/each}
-	<div class="rc-row rc-total"><span>{@render L('p.total')} AED</span><span>{amt(d.totals.tax_inclusive)}</span></div>
+	<div class="rc-row rc-total"><span>{@render L('p.total')} {d.currency}</span><span>{amt(d.totals.tax_inclusive)}</span></div>
+	{#if d.currency !== 'AED'}
+		<!-- Another currency: the VAT in AED and the rate (Executive Regulation Art. 59(1); Decree-Law Art. 69). -->
+		<div class="rc-row"><span>{@render L('p.vat_aed')}</span><span>{amt(d.totals.tax_total_aed)}</span></div>
+		<div class="rc-row"><span>{@render L('p.rate')}</span><span>{d.exchange_rate}</span></div>
+	{/if}
 	<hr />
 	{#if credit}<p class="rc-b">{@render L('p.refund_paid')}</p>{/if}
 	{#each receipt.tenders as p, i (i)}
-		<div class="rc-row">
-			<span>{@render L(p.method === 'cash' ? 'p.cash' : 'p.card')}</span>
-			<span>{amt(p.method === 'cash' && !credit ? cashGiven(p.amount) : p.amount)}</span>
-		</div>
+		{@const own = p.method === 'cash' && !credit ? cashGiven(p.amount) : p.amount}
+		{#if Number(own) > 0}
+			<div class="rc-row">
+				<span>{@render L(p.method === 'cash' ? 'p.cash' : 'p.card')}{p.terminal?.card ? ` ${p.terminal.card}` : ''}</span>
+				<span>{amt(own)}</span>
+			</div>
+		{/if}
+	{/each}
+	{#each foreign as f (f.currency)}
+		<div class="rc-row"><span>{@render L('p.cash')} {f.currency} {amt(f.amount)} × {f.rate}</span><span>{amt(f.value)}</span></div>
 	{/each}
 	{#if Number(receipt.change) > 0}<div class="rc-row"><span>{@render L('p.change')}</span><span>{amt(receipt.change)}</span></div>{/if}
 	{#if seller.invoice_footer}<hr /><p class="rc-c rc-muted">{seller.invoice_footer}</p>{/if}

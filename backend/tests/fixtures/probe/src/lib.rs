@@ -1,6 +1,6 @@
 //! Test plugin: every extension point, and an action that runs the host calls in its `script` setting
-//! (a JSON array of `{ "fn": "read", "arg": {…} }`) and returns their answers. Widgets, background work
-//! and `payment_status` run the script too.
+//! (a JSON array of `{ "fn": "read", "arg": {…} }`) and returns their answers. Widgets, background work,
+//! `payment_status` and the card-terminal exports run the script too.
 
 use extism_pdk::*;
 use serde_json::{Value, json};
@@ -118,4 +118,42 @@ pub fn filing_submit(Json(input): Json<Value>) -> FnResult<Json<Value>> {
 #[plugin_fn]
 pub fn filing_status(Json(_input): Json<Value>) -> FnResult<Json<Value>> {
     Ok(Json(json!({ "status": "filed", "reference": "FTA-123" })))
+}
+
+/// A card terminal at the fake provider (`net:pay.probe.test`): the host's input goes there with what
+/// the `token` secret and the script's host calls answered, and the provider's answer comes back as is.
+fn terminal(op: &str, input: Value) -> FnResult<Json<Value>> {
+    let token = host("secret", &json!({ "key": "token" }));
+    let body = json!({ "input": input, "token": token, "script": run_script() });
+    let res = host(
+        "http",
+        &json!({ "method": "POST", "url": format!("https://pay.probe.test/terminal/{op}"), "body": body.to_string(),
+                 "headers": { "content-type": "application/json" } }),
+    );
+    Ok(Json(res["ok"]["body"].as_str().and_then(|b| serde_json::from_str(b).ok()).unwrap_or(json!({ "http": res }))))
+}
+
+#[plugin_fn]
+pub fn terminal_list(Json(input): Json<Value>) -> FnResult<Json<Value>> {
+    terminal("list", input)
+}
+
+#[plugin_fn]
+pub fn terminal_sale(Json(input): Json<Value>) -> FnResult<Json<Value>> {
+    terminal("sale", input)
+}
+
+#[plugin_fn]
+pub fn terminal_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
+    terminal("status", input)
+}
+
+#[plugin_fn]
+pub fn terminal_cancel(Json(input): Json<Value>) -> FnResult<Json<Value>> {
+    terminal("cancel", input)
+}
+
+#[plugin_fn]
+pub fn terminal_refund(Json(input): Json<Value>) -> FnResult<Json<Value>> {
+    terminal("refund", input)
 }

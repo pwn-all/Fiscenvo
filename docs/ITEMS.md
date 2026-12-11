@@ -11,7 +11,7 @@ Code: `backend/src/items.rs`, migration `0006_items.sql`, UI `web/src/routes/c/[
 
 | Table | Plaintext | Encrypted (`data`, company key, AAD `table:id`) |
 | ----- | --------- | ----------------------------------------------- |
-| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, HS code, cost, stock flags, archived, category, barcode |
+| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, exemption reason, HS code, cost, stock flags, archived, category, barcode |
 | `stock_movements` | id, company, item id, timestamp | kind, date, quantity, unit cost, linked expense, reason |
 
 Both columns are re-encrypted on key rotation (`items::ROTATED`). Items are archived, never
@@ -45,6 +45,7 @@ type ItemData = {
   price: string;                // per unit, excluding VAT, ≥ 0, ≤ 4 decimals
   currency: string;             // ISO 4217, default AED
   tax_category: 'S' | 'Z' | 'E' | 'O' | 'AE';
+  exemption_code?: string;      // required for E: DL8.46.1–.4 (Decree-Law Art. 46), copied to invoice lines
   hs_code?: string;             // 4–12 digits (dots and spaces are stripped)
   cost?: string;                // AED per unit: default for receipts, average before the first receipt
   track_stock: boolean;         // goods only

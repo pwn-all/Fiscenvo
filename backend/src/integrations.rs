@@ -154,6 +154,7 @@ async fn grant_targets(st: &AppState, auth: &Auth, ids: &[Uuid]) -> AppResult<Ve
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let ctx = CompanyCtx::load(st, auth.clone(), id).await?;
+        ctx.require(Role::Viewer)?; // a cashier's access is the till in the app, never a token
         if !ctx.ai_enabled {
             return Err(AppError::field("company_ids", "ai_disabled"));
         }

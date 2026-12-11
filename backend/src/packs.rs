@@ -479,7 +479,8 @@ async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<V
     let mut to: Vec<(String, Role)> = members
         .iter()
         .filter(|(_, _, key)| *key)
-        .map(|(e, r, _)| (e.clone(), Role::parse(r).unwrap_or(Role::Viewer).min(Role::Admin)))
+        // A cashier sees no books, so receives no pack (nor does its address as an outside recipient).
+        .filter_map(|(e, r, _)| Role::parse(r).filter(|r| *r >= Role::Viewer).map(|r| (e.clone(), r.min(Role::Admin))))
         .collect();
     for e in &p.emails {
         if !members.iter().any(|(x, ..)| x == e) {

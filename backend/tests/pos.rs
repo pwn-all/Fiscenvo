@@ -84,6 +84,43 @@ async fn till_sells_refunds_and_closes_through_the_books() {
         till.call("PUT", &format!("{pos}/settings"), Some(json!({ "prefix": "T-" }))).await.0,
         StatusCode::FORBIDDEN
     );
+    // A cashier sees no books: every company route but the till's (and the app shell's) is closed.
+    for path in [
+        "/dashboard",
+        "/invoices",
+        "/customers",
+        "/items",
+        "/stock",
+        "/ledger/accounts",
+        "/ledger/journals",
+        "/reports/vat",
+        "/custom-reports",
+        "/payroll/runs",
+        "/employees",
+        "/expenses",
+        "/documents",
+        "/bank/accounts",
+        "/members",
+        "/tokens",
+        "/chats",
+        "/audit",
+        "/einvoicing",
+        "/sales/settings",
+    ] {
+        let (status, _) = till.call("GET", &format!("{base}{path}"), None).await;
+        assert!([StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&status), "cashier reached {path}: {status}");
+    }
+    let (status, _) = till.call("POST", &format!("{base}/chats"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no assistant either");
+    let (status, _) = till.call("POST", &format!("{base}/tokens"), Some(json!({ "name": "x", "scope": "read" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no API token");
+    let shell = till.ok("GET", &base, None).await;
+    assert_eq!(shell["role"], "cashier", "the app shell still knows the company");
+    // The till's catalogue: prices, barcodes, categories and what is on hand; never cost.
+    let shelf = till.ok("GET", &format!("{pos}/items"), None).await;
+    let beans_row = shelf.as_array().unwrap().iter().find(|i| i["id"] == beans.as_str()).unwrap().clone();
+    assert_eq!((beans_row["on_hand"].as_str(), beans_row["barcode"].as_str()), (Some("10"), Some("6291234567890")));
+    assert!(beans_row.get("cost").is_none() && beans_row.get("stock").is_none(), "{beans_row}");
 
     let session =
         till.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "200", "register": "Till 1" }))).await;
@@ -123,7 +160,7 @@ async fn till_sells_refunds_and_closes_through_the_books() {
     let d1 = &r1["document"];
     assert_eq!(
         (d1["number"].as_str(), d1["status"].as_str(), d1["b2c"].as_bool()),
-        (Some("POS-00001"), Some("issued"), Some(true))
+        (Some("POS-1-0001"), Some("issued"), Some(true))
     );
     assert_eq!(
         (d1["totals"]["tax_total"].as_str(), d1["totals"]["tax_inclusive"].as_str()),
@@ -146,7 +183,7 @@ async fn till_sells_refunds_and_closes_through_the_books() {
             )),
         )
         .await;
-    assert_eq!(r2["document"]["number"], "POS-00002");
+    assert_eq!(r2["document"]["number"], "POS-1-0002");
     assert_eq!(r2["change"], "7.00");
     let tenders: Vec<(&str, &str)> = r2["tenders"]
         .as_array()
@@ -195,7 +232,7 @@ async fn till_sells_refunds_and_closes_through_the_books() {
             Some(json!({ "customer_id": firm, "lines": one(&mug, "1"), "payments": [{ "method": "card", "amount": "21" }] })),
         )
         .await;
-    assert_eq!((r3["document"]["number"].as_str(), r3["document"]["b2c"].as_bool()), (Some("POS-00003"), Some(false)));
+    assert_eq!((r3["document"]["number"].as_str(), r3["document"]["b2c"].as_bool()), (Some("POS-1-0003"), Some(false)));
     assert_eq!(r3["document"]["payment_means"], "48");
     let list = ceo.ok("GET", &format!("{base}/invoices"), None).await;
     assert_eq!(list.as_array().unwrap().len(), 3, "failed attempts left no drafts behind");
@@ -213,7 +250,7 @@ async fn till_sells_refunds_and_closes_through_the_books() {
         (cn["kind"].as_str(), cn["number"].as_str(), cn["b2c"].as_bool()),
         (Some("credit_note"), Some("CN-00001"), Some(true))
     );
-    assert_eq!(cn["credit_note"]["original_number"], "POS-00001");
+    assert_eq!(cn["credit_note"]["original_number"], "POS-1-0001");
     assert_eq!(
         (cn["credit_note"]["reason_code"].as_str(), cn["totals"]["tax_inclusive"].as_str()),
         (Some("DL8.61.1.D"), Some("39.90"))
@@ -225,7 +262,15 @@ async fn till_sells_refunds_and_closes_through_the_books() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")),
         "one bag left"
     );
-    let receipt = till.ok("GET", &format!("{pos}/sales/{sale1}"), None).await;
+    let receipt = till.ok("GET", &format!("{pos}/sales?number=pos-1-0001"), None).await;
+    assert_eq!(receipt["document"]["id"], sale1.as_str(), "found by its number, for a refund");
+    // A buyer is picked by search, with nothing but a name and a TRN.
+    let found = till.ok("GET", &format!("{pos}/customers?q=omar"), None).await;
+    assert_eq!(
+        found,
+        json!([{ "id": firm, "name": "Omar (sole trader)", "trn": "100765432100003", "consumer": false }])
+    );
+    assert_eq!(till.ok("GET", &format!("{pos}/customers?q=o"), None).await, json!([]), "search only");
     assert_eq!(
         (receipt["returned"][0].as_str(), receipt["refunds"][0]["number"].as_str()),
         (Some("1"), Some("CN-00001"))
@@ -239,6 +284,10 @@ async fn till_sells_refunds_and_closes_through_the_books() {
     let owner_session = ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0" }))).await;
     assert_eq!(owner_session["number"], 2);
     let other = owner_session["id"].as_str().unwrap();
+    assert_eq!(till.ok("GET", &format!("{pos}/sessions"), None).await.as_array().unwrap().len(), 1, "its own only");
+    assert_eq!(ceo.ok("GET", &format!("{pos}/sessions"), None).await.as_array().unwrap().len(), 2);
+    assert_eq!(till.call("GET", &format!("{pos}/sessions/{other}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(till.call("GET", &format!("{pos}/sessions/{other}/report"), None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(
         till.call("POST", &format!("{pos}/sessions/{other}/close"), Some(json!({ "counted": "0" }))).await.0,
         StatusCode::FORBIDDEN
@@ -316,4 +365,211 @@ async fn till_sells_refunds_and_closes_through_the_books() {
     assert_eq!(issued["number"], "INV-00001", "the office series is untouched by the till");
     let (status, body) = ceo.call("POST", &format!("{pos}/sales/{office}/refund"), Some(refund(0, "1"))).await;
     assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("not_refundable")));
+}
+
+/// Currencies at the till, goods without HS codes for consumers, exempt items, and offline sales sent later
+/// in the register's own series.
+#[tokio::test]
+async fn currencies_offline_sales_and_simplified_invoice_rules() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pos2-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Dates LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, pos) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/pos"));
+
+    // --- Goods without an HS code; an exempt item needs its reason ------------------------------------
+    let dates = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Dates box", "item_type": "G", "unit_code": "H87",
+            "price": "40", "currency": "AED", "tax_category": "S", "track_stock": true })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let opening = json!({ "kind": "opening", "date": "2026-01-01", "quantity": "10", "unit_cost": "20" });
+    ceo.ok("POST", &format!("{base}/items/{dates}/movements"), Some(opening)).await;
+    let ticket = json!({ "name": "Bus ticket", "item_type": "S", "unit_code": "C62", "price": "10", "currency": "AED",
+                         "tax_category": "E" });
+    let (status, body) = ceo.call("POST", &format!("{base}/items"), Some(ticket.clone())).await;
+    assert_eq!(
+        (status, body["fields"]["exemption_code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let mut ticket = ticket;
+    ticket["exemption_code"] = json!("DL8.46.4");
+    let ticket = ceo.ok("POST", &format!("{base}/items"), Some(ticket)).await["id"].as_str().unwrap().to_string();
+
+    let session = ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "100", "device": "dev-A" }))).await;
+    let sid = session["id"].as_str().unwrap().to_string();
+    assert_eq!((session["series"].as_str(), session["next_receipt"].as_u64()), (Some("POS-1-"), Some(1)));
+    let cash = |amount: &str| json!([{ "method": "cash", "amount": amount }]);
+    let sale = |lines: Value, payments: Value| json!({ "lines": lines, "payments": payments, "device": "dev-A" });
+
+    // A consumer: no HS code needed, the exempt line carries its reason. 40 + 2 VAT + 10 exempt = 52.
+    let r = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(sale(
+                json!([{ "item_id": dates, "quantity": "1" },
+                                                              { "item_id": ticket, "quantity": "1" }]),
+                cash("52"),
+            )),
+        )
+        .await;
+    let d = &r["document"];
+    assert_eq!(
+        (d["number"].as_str(), d["b2c"].as_bool(), d["totals"]["tax_inclusive"].as_str()),
+        (Some("POS-1-0001"), Some(true), Some("52.00"))
+    );
+    assert_eq!(d["lines"][1]["exemption_code"], "DL8.46.4");
+    // A business buyer: an e-invoice, so PINT AE's HS code is required, and the number goes back.
+    let firm = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Omar", "trn": "100765432100003",
+            "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut b2b = sale(json!([{ "item_id": dates, "quantity": "1" }]), cash("42"));
+    b2b["customer_id"] = json!(firm);
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(b2b)).await;
+    assert_eq!(
+        (status, body["fields"]["lines.0.hs_code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let (status, body) = ceo
+        .call(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(json!({ "lines": [{ "item_id": dates, "quantity": "1" }],
+        "payments": [{ "method": "cash", "amount": "42" }], "device": "dev-B" })),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("other_device")),
+        "one device per register"
+    );
+
+    // --- Currencies: the day's rate; a stale one is refused ------------------------------------------
+    let today = fiscenvo::invoices::today().to_string();
+    let settings = json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": false,
+        "currencies": [{ "code": "usd", "rate": "3.6725", "date": today }, { "code": "EUR", "rate": "4.0", "date": "2020-01-01" }] });
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings)).await;
+    let mut eur = sale(json!([{ "item_id": dates, "quantity": "1" }]), cash("20"));
+    eur["currency"] = json!("EUR");
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(eur)).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("rate_outdated")));
+    // A USD receipt: AED 40 → USD 10.8918; 10.89 + 0.54 VAT = 11.43, VAT AED 1.98 (0.54 × 3.6725).
+    let mut usd = sale(json!([{ "item_id": dates, "quantity": "1" }]), cash("20"));
+    usd["currency"] = json!("USD");
+    let r = ceo.ok("POST", &format!("{pos}/sales"), Some(usd)).await;
+    let d = &r["document"];
+    assert_eq!(
+        (d["number"].as_str(), d["currency"].as_str(), d["exchange_rate"].as_str()),
+        (Some("POS-1-0002"), Some("USD"), Some("3.6725"))
+    );
+    assert_eq!(
+        (d["totals"]["tax_inclusive"].as_str(), d["totals"]["tax_total_aed"].as_str()),
+        (Some("11.43"), Some("1.98"))
+    );
+    assert_eq!(r["change"], "8.57");
+    // Dollars for an AED receipt: USD 20 = AED 73.45, AED 31.45 back.
+    let r = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(sale(
+                json!([{ "item_id": dates, "quantity": "1" }]),
+                json!([{ "method": "cash", "amount": "20", "currency": "USD" }]),
+            )),
+        )
+        .await;
+    assert_eq!(
+        (r["document"]["currency"].as_str(), r["change"].as_str(), r["foreign"][0]["value"].as_str()),
+        (Some("AED"), Some("31.45"), Some("73.45"))
+    );
+
+    // --- Offline: the till's own numbers, in order, at the prices it charged ---------------------------
+    let sold_at = fiscenvo::rfc3339(time::OffsetDateTime::now_utc() - time::Duration::seconds(60));
+    let offline = |seq: u32, device: &str| {
+        json!({ "lines": [{ "item_id": dates, "quantity": "1", "unit_price": "40" }, { "item_id": dates, "quantity": "1", "unit_price": "38" }],
+                "payments": [{ "method": "cash", "amount": "100" }], "device": device, "offline": { "seq": seq, "sold_at": sold_at } })
+    };
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(offline(5, "dev-A"))).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("out_of_order")),
+        "the register's next is 4"
+    );
+    let r = ceo.ok("POST", &format!("{pos}/sales"), Some(offline(4, "dev-A"))).await;
+    assert_eq!(
+        (r["document"]["number"].as_str(), r["offline"].as_bool(), r["sold_at"].as_str()),
+        (Some("POS-1-0004"), Some(true), Some(sold_at.as_str()))
+    );
+    assert_eq!(
+        (r["document"]["totals"]["tax_inclusive"].as_str(), r["conflicts"].as_array().unwrap().len()),
+        (Some("81.90"), 1),
+        "sold at 38 while the catalogue says 40"
+    );
+    let again = ceo.ok("POST", &format!("{pos}/sales"), Some(offline(4, "dev-A"))).await;
+    assert_eq!(again["document"]["id"], r["document"]["id"], "a retried sync answers with the same receipt");
+    let mut b2b_offline = offline(5, "dev-A");
+    b2b_offline["customer_id"] = json!(firm);
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(b2b_offline)).await;
+    assert_eq!(
+        (status, body["fields"]["customer_id"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+        "a business buyer needs the network"
+    );
+
+    // --- Closing counts every currency ------------------------------------------------------------------
+    // AED: 100 + 52 + (42 − 73.45) + 81.90 = 202.45; USD: 11.43 + 20 = 31.43.
+    let (status, body) =
+        ceo.call("POST", &format!("{pos}/sessions/{sid}/close"), Some(json!({ "counted": "202.45" }))).await;
+    assert_eq!(
+        (status, body["fields"]["counted_foreign.USD"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let closed = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sessions/{sid}/close"),
+            Some(json!({ "counted": "202.45", "counted_foreign": [{ "currency": "USD", "amount": "31.43" }] })),
+        )
+        .await;
+    let z = &closed["report"];
+    assert_eq!(
+        (z["difference"].as_str(), z["offline"].as_u64(), z["conflicts"].as_u64()),
+        (Some("0.00"), Some(1), Some(1))
+    );
+    let usd_sales =
+        z["by_currency"].as_array().unwrap().iter().find(|c| c["currency"] == "USD").unwrap()["gross_sales"].clone();
+    assert_eq!(usd_sales, "11.43");
+    let (status, pdf) = ceo.call("GET", &format!("{pos}/sessions/{sid}/report"), None).await;
+    assert!(status.is_success() && pdf.as_str().unwrap().starts_with("%PDF"));
+    // Stock: 10 − 1 − 1 − 1 − 2 = 5.
+    let item = ceo.ok("GET", &format!("{base}/items/{dates}"), None).await;
+    assert_eq!(item["stock"]["on_hand"], "5");
 }

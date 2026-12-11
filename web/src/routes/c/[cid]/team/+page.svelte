@@ -57,7 +57,7 @@
 		app.company = await get<Company>(`/api/companies/${cid}`);
 	}
 
-	const inviteRoles = $derived<Role[]>(isOwner() ? ['admin', 'accountant', 'cashier', 'viewer'] : ['accountant', 'cashier', 'viewer']);
+	const inviteRoles = $derived<Role[]>(isOwner() ? ['admin', 'accountant', 'viewer', 'cashier'] : ['accountant', 'viewer', 'cashier']);
 	const me = $derived(app.me?.user.id);
 	const owners = $derived(members?.filter((m) => m.role === 'owner').length ?? 0);
 	const canRevoke = (m: Member) =>

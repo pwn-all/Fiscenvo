@@ -6,7 +6,8 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime, money } from '#lib/format.ts';
-	import { reportFile, zNumber, type PosState, type SessionSummary } from '#lib/pos.ts';
+	import { reportFile, zNumber, type PosCurrency, type PosState, type SessionSummary } from '#lib/pos.ts';
+	import { today } from '#lib/format.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
@@ -17,6 +18,7 @@
 	let prefix = $state('');
 	let maxDiscount = $state('');
 	let refunds = $state(false);
+	let currencies = $state<PosCurrency[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 
@@ -26,6 +28,7 @@
 			[sessions, pos] = await Promise.all([get<SessionSummary[]>(`/api/companies/${id}/pos/sessions`), get<PosState>(`/api/companies/${id}/pos`)]);
 			({ prefix, cashier_refunds: refunds } = pos.settings);
 			maxDiscount = pos.settings.cashier_max_discount;
+			currencies = (pos.settings.currencies ?? []).map((c) => ({ ...c }));
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -43,7 +46,8 @@
 			pos = await put<PosState>(`/api/companies/${cid}/pos/settings`, {
 				prefix: prefix.trim(),
 				cashier_max_discount: maxDiscount.trim() || '0',
-				cashier_refunds: refunds
+				cashier_refunds: refunds,
+				currencies: currencies.map((c) => ({ code: c.code.trim().toUpperCase(), rate: c.rate.trim(), date: c.date }))
 			});
 			toast(t('pos.settings_saved'));
 		} catch (err) {
@@ -119,6 +123,19 @@
 						<input type="checkbox" bind:checked={refunds} />
 						<span class="stack tiny"><span>{t('pos.cashier_refunds')}</span><span class="hint">{t('pos.cashier_refunds_hint')}</span></span>
 					</label>
+					<div class="stack tight">
+						<span class="label">{t('pos.currencies')}</span>
+						<span class="hint">{t('pos.currencies_hint')}</span>
+						{#each currencies as c, i (i)}
+							<div class="row fx">
+								<input class="code" bind:value={c.code} maxlength={3} dir="ltr" aria-label={t('pos.currency')} aria-invalid={!!errors[`currencies.${i}.code`]} />
+								<input class="grow" bind:value={c.rate} inputmode="decimal" dir="ltr" placeholder="3.6725" aria-label={t('pos.rate')} aria-invalid={!!errors[`currencies.${i}.rate`]} />
+								<input type="date" bind:value={c.date} aria-label={t('pos.rate_date')} aria-invalid={!!errors[`currencies.${i}.date`]} />
+								<button type="button" class="btn ghost sm icon" onclick={() => currencies.splice(i, 1)} aria-label={t('pos.remove')}><Icon name="trash" size={16} /></button>
+							</div>
+						{/each}
+						<div><button type="button" class="btn sm" onclick={() => currencies.push({ code: '', rate: '', date: today() })}><Icon name="plus" size={16} />{t('pos.add_currency')}</button></div>
+					</div>
 				</fieldset>
 				{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit" disabled={busy}>{t('common.save')}</button></div>{/if}
 			</form>
@@ -142,6 +159,13 @@
 	}
 	.stack.tiny {
 		gap: 2px;
+	}
+	.fx {
+		flex-wrap: nowrap;
+	}
+	.fx .code {
+		width: 76px;
+		text-transform: uppercase;
 	}
 	.end {
 		align-items: flex-end;

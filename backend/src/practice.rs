@@ -87,6 +87,7 @@ fn next_due(periods: &Value) -> Value {
 
 async fn summary(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Value> {
     let ctx = CompanyCtx::load(st, auth, id).await?;
+    ctx.require(Role::Viewer)?; // a cashier sees no figures
     let dash = invoices::dashboard_data(st, &ctx).await?;
     let tax = filings::overview_data(st, &ctx).await?;
     // Expenses waiting for a decision only matter to those who decide (owners and admins).

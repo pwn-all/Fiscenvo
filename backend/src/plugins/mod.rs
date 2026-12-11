@@ -16,6 +16,7 @@
 pub mod jobs;
 pub mod manifest;
 pub mod runtime;
+pub mod terminal;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -952,12 +953,13 @@ async fn providers(
     Ok(Json(out))
 }
 
-/// A runnable install granted `perm` that provides that service (payment or filing).
+/// A runnable install granted `perm` that provides that service (payment, filing or card terminal).
 async fn provider(st: &AppState, ctx: &CompanyCtx, install: &str, perm: &str) -> AppResult<Install> {
     let id: Uuid = install.parse().map_err(|_| AppError::field("provider", "invalid"))?;
     let i = load(st, ctx.id, id).await.map_err(|_| AppError::field("provider", "invalid"))?;
     let provides = match perm {
         "payments.provider" => i.manifest.provides.payment.is_some(),
+        "pos.terminal" => i.manifest.provides.terminal.is_some(),
         _ => i.manifest.provides.filing.is_some(),
     };
     if !i.runnable(st) || !i.has(perm) || !provides {

@@ -133,9 +133,12 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   **added with AI** from text, a photo, a PDF or a price list ([details](docs/ITEMS.md)).
 - A **point of sale** for shops and counters, full screen on a tablet, phone or desktop: category tiles,
   barcode scanners and the camera, VAT-inclusive prices, discounts within a cashier limit, cash with change,
-  card and split payments, refunds as credit notes, register sessions with cash in/out, the count at
-  closing (over/short to the ledger) and a Z report; each sale is a numbered simplified tax invoice (or a
-  full one to a business) with an 80 mm receipt in English and Arabic, and a **cashier** role
+  card (through a terminal plugin or recorded by hand) and split payments, other currencies at the Central
+  Bank rate and foreign cash with change in dirhams, **offline sales** queued encrypted on the device in the
+  register's own receipt series, refunds as credit notes, register sessions with cash in/out, the count at
+  closing (over/short to the ledger) and a Z report per currency; each sale is a numbered simplified tax
+  invoice (or a full one to a business) with an 80 mm receipt in English and Arabic, printed through the
+  dialog or straight to an ESC/POS printer (with the cash drawer), and a **cashier** role that sees no books
   ([details](docs/POS.md)).
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
@@ -220,6 +223,9 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   consent for critical ones, an internet allow-list and a kill switch ([details](docs/PLUGINS.md)).
 - **Card payments through N-Genius and Telr**: payment plugins for *Pay online* on an invoice; the payment is
   recorded once the provider reports it paid ([N-Genius](docs/plugins/ngenius.md), [Telr](docs/plugins/telr.md)).
+- **Adyen card terminals at the till**: a plugin that sends the amount to an Adyen payment terminal through
+  Adyen's cloud Terminal API, follows the payment until it is approved, declined or cancelled, and refunds
+  approved payments to the card that paid; a cashier can use it ([details](docs/plugins/adyen-terminal.md)).
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install

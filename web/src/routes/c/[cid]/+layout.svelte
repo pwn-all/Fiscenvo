@@ -45,6 +45,13 @@
 			refreshApprovals(id);
 			if (app.me?.companies.find((c) => c.id === id)?.has_logo) logo = await logoUrl(id);
 		} catch (e) {
+			// The till sells offline (docs/POS.md): without the network it opens on the company it last kept.
+			const shell = localStorage.getItem(`pos-shell:${id}`);
+			if (e instanceof ApiError && e.status === 0 && shell && page.url.pathname.startsWith(`/c/${id}/pos`)) {
+				app.company = JSON.parse(shell);
+				status = 'ready';
+				return;
+			}
 			if (e instanceof ApiError && e.error === 'no_key_access') status = 'nokey';
 			else if (e instanceof ApiError && e.status === 401) return;
 			else if (e instanceof ApiError && e.status === 404) {
@@ -76,7 +83,10 @@
 	const invoices = $derived(link('/invoices', t('nav.invoices'), 'file'));
 	const documents = $derived(link('/documents', t('nav.documents'), 'upload'));
 	const customers = $derived(link('/customers', t('nav.customers'), 'users'));
-	const nav = $derived<(NavItem | NavGroup)[]>([
+	// A cashier sees no books: the till and its sessions are all there is (docs/POS.md).
+	const cashier = $derived(app.company?.role === 'cashier');
+	const till = $derived(link('/pos', t('pos.nav'), 'cart'));
+	const nav = $derived<(NavItem | NavGroup)[]>(cashier ? [till] : [
 		home,
 		{
 			key: 'sales',
@@ -104,7 +114,7 @@
 	const settings = $derived(link('/settings', t('nav.settings'), 'sliders'));
 	const team = $derived(link('/team', t('nav.team'), 'shield'));
 	const trash = $derived(link('/trash', t('nav.trash'), 'trash'));
-	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), team, settings, trash]);
+	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), ...(cashier ? [] : [team, settings, trash])]);
 	const active = (item: NavItem) =>
 		item.exact ? page.url.pathname === item.href : page.url.pathname.startsWith(item.href);
 	const openIn = (g: NavGroup) => g.items.find(active);
@@ -119,7 +129,7 @@
 	}
 
 	// Phone tab bar: four destinations plus "More"; More takes over the pill on any other section.
-	const tabs = $derived([{ ...home, label: t('nav.home') }, invoices, documents, customers]);
+	const tabs = $derived(cashier ? [till] : [{ ...home, label: t('nav.home') }, invoices, documents, customers]);
 	const elsewhere = $derived(pages.find((i) => active(i) && !tabs.some((x) => x.href === i.href)));
 
 	const name = $derived(app.company?.profile.trade_name || app.company?.profile.legal_name || app.me?.companies.find((c) => c.id === cid)?.name || '');
@@ -137,6 +147,11 @@
 	$effect(() => {
 		page.url.pathname;
 		if (status === 'ready') untrack(() => refreshApprovals(cid));
+	});
+
+	// A cashier lands on the till, wherever a link or the last visit points.
+	$effect(() => {
+		if (status === 'ready' && cashier && !page.url.pathname.startsWith(`/c/${cid}/pos`)) goto(`/c/${cid}/pos`, { replaceState: true });
 	});
 
 	// Close menus and the sheet whenever navigation happens (only then: not when loading finishes).
@@ -230,9 +245,11 @@
 				</div>
 			</div>
 		{/if}
-		<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>
-		<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>
-		<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>
+		{#if !cashier}
+			<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>
+			<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>
+			<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>
+		{/if}
 		{#if (app.me?.companies.filter((c) => !readOnly(c.role) && c.has_key).length ?? 0) >= 2}
 			<a class="menu-item" href="/c/{cid}/group"><Icon name="chart" />{t('grp.menu')}</a>
 		{/if}
@@ -272,7 +289,7 @@
 		{/if}
 	</main>
 
-	{#if status === 'ready'}{#key cid}<Assistant {cid} />{/key}{/if}
+	{#if status === 'ready' && !cashier}{#key cid}<Assistant {cid} />{/key}{/if}
 
 	<nav class="tabbar no-print" aria-label={t('nav.menu')}>
 		{#each tabs as item (item.href)}

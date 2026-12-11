@@ -62,13 +62,13 @@ pub fn open_doc<T: DeserializeOwned>(dek: &[u8; 32], table: &str, id: Uuid, data
 // Roles and the company context extractor
 // ---------------------------------------------------------------------------
 
-/// Ordered by privilege: `Viewer < Cashier < Accountant < Admin < Owner`. A cashier reads like a viewer
-/// and may only sell (and, when allowed, refund) at the point of sale (docs/POS.md).
+/// Ordered by privilege (declaration order): `Cashier < Viewer < Accountant < Admin < Owner`. A cashier
+/// sees no books: it reaches only the point of sale (`pos::cashier_route`, docs/POS.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    Viewer,
     Cashier,
+    Viewer,
     Accountant,
     Admin,
     Owner,
@@ -80,8 +80,8 @@ impl Role {
     }
     pub fn as_str(self) -> &'static str {
         match self {
-            Role::Viewer => "viewer",
             Role::Cashier => "cashier",
+            Role::Viewer => "viewer",
             Role::Accountant => "accountant",
             Role::Admin => "admin",
             Role::Owner => "owner",
@@ -109,7 +109,12 @@ impl FromRequestParts<AppState> for CompanyCtx {
         let Path(params) =
             Path::<HashMap<String, String>>::from_request_parts(parts, st).await.map_err(|_| AppError::not_found())?;
         let id: Uuid = params.get("cid").and_then(|s| s.parse().ok()).ok_or_else(AppError::not_found)?;
-        Self::load(st, auth, id).await
+        let ctx = Self::load(st, auth, id).await?;
+        // Below viewer (a cashier) every company route is closed except the till's.
+        if ctx.role < Role::Viewer && !crate::pos::cashier_route(&parts.method, parts.uri.path()) {
+            return Err(AppError::forbidden());
+        }
+        Ok(ctx)
     }
 }
 
