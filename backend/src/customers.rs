@@ -179,12 +179,26 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
     Ok(Customer { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) })
 }
 
+/// The customer, with `overpaid`: invoices paid beyond their total and not refunded (a credit on them).
 async fn read(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-) -> AppResult<Json<Customer>> {
-    Ok(Json(load(&st.db, &ctx, id).await?))
+) -> AppResult<Json<serde_json::Value>> {
+    let mut out = serde_json::json!(load(&st.db, &ctx, id).await?);
+    let overpaid: Vec<serde_json::Value> = crate::invoices::load_all(&st, &ctx)
+        .await?
+        .iter()
+        .filter(|s| s.doc.input.customer_id == Some(id))
+        .filter_map(|s| {
+            let amount = crate::payments::overpaid(s);
+            (amount > rust_decimal::Decimal::ZERO).then(|| {
+                serde_json::json!({ "invoice_id": s.id, "number": s.number, "currency": s.doc.input.currency, "amount": amount })
+            })
+        })
+        .collect();
+    out["overpaid"] = serde_json::json!(overpaid);
+    Ok(Json(out))
 }
 
 pub async fn update(

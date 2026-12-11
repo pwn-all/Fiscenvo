@@ -174,7 +174,19 @@ export const en = {
 	'rf.reference': 'Provider’s refund reference',
 	'rf.date': 'Refund date',
 	'rf.note': 'Note (what you checked)',
-	'rf.closed': 'Refund closed'
+	'rf.closed': 'Refund closed',
+
+	// Online payments: overpayments, check failures, specific errors (docs/API.md "Online payments")
+	'ovp.banner': 'Overpaid {amount}: a credit on the customer.',
+	'ovp.refund': 'Refund overpayment',
+	'ovp.explain': 'The payment provider is asked to refund up to {amount} to the original payment. No credit note is needed: the sale and its VAT do not change.',
+	'olp.check_failed': 'The payment link could not be checked: {message}',
+	'cust.overpaid': 'Overpaid {amount} on {number}: a credit on this customer.',
+	'paym.on_demand': 'Invoices carry a lasting Fiscenvo pay link: each time your customer clicks Pay, a fresh Stripe checkout opens for the amount due then, so a declined card never blocks the next attempt.',
+	'paym.links': 'Invoices carry a Stripe Payment Link that takes one payment. Ask the server operator to set PLUGIN_KEY, then save this page again, for a lasting Fiscenvo pay link instead.',
+	'err.currency_unsupported': 'Online payment is not available in this currency.',
+	'err.currency_mismatch': 'The credit note and the invoice are in different currencies.',
+	'err.refund_exceeds': 'More than can still be refunded from this payment.'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -349,5 +361,16 @@ export const ar: Record<keyof typeof en, string> = {
 	'rf.reference': 'مرجع الاسترداد لدى المزوّد',
 	'rf.date': 'تاريخ الاسترداد',
 	'rf.note': 'ملاحظة (ما الذي تحقّقت منه)',
-	'rf.closed': 'أُغلق الاسترداد'
+	'rf.closed': 'أُغلق الاسترداد',
+
+	'ovp.banner': 'مدفوع بزيادة {amount}: رصيد دائن للعميل.',
+	'ovp.refund': 'استرداد المبلغ الزائد',
+	'ovp.explain': 'يُطلب من مزوّد الدفع ردّ ما يصل إلى {amount} إلى الدفعة الأصلية. لا حاجة إلى إشعار دائن: لا يتغير البيع ولا ضريبته.',
+	'olp.check_failed': 'تعذّر التحقق من رابط الدفع: {message}',
+	'cust.overpaid': 'مدفوع بزيادة {amount} على {number}: رصيد دائن لهذا العميل.',
+	'paym.on_demand': 'تحمل الفواتير رابط دفع دائمًا من Fiscenvo: في كل مرة ينقر فيها عميلك على «ادفع» تُفتح صفحة دفع جديدة من Stripe بالمبلغ المستحق حينها، فلا تمنع بطاقةٌ مرفوضة المحاولةَ التالية.',
+	'paym.links': 'تحمل الفواتير رابط دفع من Stripe يقبل دفعة واحدة. اطلب من مشغّل الخادم ضبط PLUGIN_KEY ثم احفظ هذه الصفحة مجددًا للحصول على رابط دفع دائم من Fiscenvo بدلًا منه.',
+	'err.currency_unsupported': 'الدفع الإلكتروني غير متاح بهذه العملة.',
+	'err.currency_mismatch': 'الإشعار الدائن والفاتورة بعملتين مختلفتين.',
+	'err.refund_exceeds': 'المبلغ أكبر مما يمكن ردّه بعد من هذه الدفعة.'
 };

@@ -433,6 +433,7 @@
 							disabled={!isAdmin()}
 						/>
 						<p class="small muted">{t('paym.guidance')}</p>
+						{#if paySet.has_secret_key}<p class="small muted">{paySet.on_demand ? t('paym.on_demand') : t('paym.links')}</p>{/if}
 					{/if}
 					{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
 				</form>

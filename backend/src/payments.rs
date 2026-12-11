@@ -9,6 +9,12 @@
 //! printed on an invoice) gets a stable link of ours instead, `/pay/:install/:invoice/:token`. When the
 //! customer clicks Pay there, the server opens the company with the plugin's background grant, records
 //! what was paid, and asks the plugin for a fresh session for the amount due then.
+//!
+//! Stripe is on demand too where the operator set `PLUGIN_KEY`: an owner or admin saving Stripe makes a
+//! grant like a plugin's (`stripe_grants`), the link is `/pay/:company/:invoice/:token`, and each click
+//! closes the invoice's earlier open Checkout Sessions and opens a fresh one, so a declined card never
+//! blocks the next attempt and two paid sessions never coexist. Without `PLUGIN_KEY` it falls back to a
+//! Payment Link (one completed session).
 
 use std::collections::HashSet;
 
@@ -51,6 +57,8 @@ pub struct OnlinePayment {
     pub token: String,
     pub session_url: String,
     pub session_at: Option<String>,
+    /// Why the last check of its links failed (shown to staff), until one succeeds.
+    pub last_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -106,7 +114,10 @@ fn retired_recently(r: &RetiredLink, at: OffsetDateTime) -> bool {
 pub struct OnlineRefund {
     /// Ours, the provider's `refund_id`: it is asked again with it until it answers, never refunding twice.
     pub id: Uuid,
-    pub credit_note_id: Uuid,
+    /// The credit note it is booked on; none for money paid beyond the invoice's total (an overpayment),
+    /// which is booked on the invoice itself on `date`.
+    pub credit_note_id: Option<Uuid>,
+    pub date: Option<String>,
     /// The payment refunded (on this invoice), its provider and the provider's reference of it.
     pub payment_id: Uuid,
     pub provider: String,
@@ -161,12 +172,26 @@ fn mode(key: &Option<String>) -> Option<&'static str> {
     key.as_deref().map(|k| if k.starts_with("sk_test_") || k.starts_with("rk_test_") { "test" } else { "live" })
 }
 
-fn settings_out(s: &PaymentSettings) -> Value {
-    json!({ "provider": s.provider, "has_secret_key": s.secret_key.is_some(), "mode": mode(&s.secret_key) })
+/// `on_demand`: Stripe links are Fiscenvo's pay page (a grant exists under the current `PLUGIN_KEY`).
+async fn settings_out(st: &AppState, ctx: &CompanyCtx, s: &PaymentSettings) -> AppResult<Value> {
+    Ok(json!({ "provider": s.provider, "has_secret_key": s.secret_key.is_some(), "mode": mode(&s.secret_key),
+               "on_demand": stripe_on_demand(st, ctx).await? }))
+}
+
+/// Whether Stripe links of this company are on demand: a grant exists and `PLUGIN_KEY` is set.
+async fn stripe_on_demand(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    if st.cfg.plugins.key.is_none() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM stripe_grants WHERE company_id = $1)")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?)
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
-    Ok(Json(settings_out(&load_settings(&st, &ctx).await?)))
+    let s = load_settings(&st, &ctx).await?;
+    Ok(Json(settings_out(&st, &ctx, &s).await?))
 }
 
 async fn put_settings(
@@ -193,24 +218,45 @@ async fn put_settings(
         e.add("provider", "residency_blocked");
     }
     e.finish()?;
+    // A new key is tried first with a call the documented restricted-key permissions allow (read prices).
+    if let (Some(k), "stripe") = (&req.secret_key, req.provider.as_str()) {
+        let asked = [("limit", "1".to_string())];
+        if let Err(e) = stripe(&st, k, reqwest::Method::GET, "/v1/prices", &asked, None).await {
+            let message = match e {
+                AppError::Api { message, .. } => message,
+                _ => "Stripe did not accept this key".into(),
+            };
+            return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, "stripe_key_rejected", message));
+        }
+    }
     current.provider = req.provider;
     if req.secret_key.is_some() {
         current.secret_key = req.secret_key;
     }
+    // Stripe on demand needs the pay page to open the company without a member: a grant under PLUGIN_KEY,
+    // made by an owner or admin in a session of their own (an API token leaves it as it is).
+    let wants = current.provider == "stripe" && st.cfg.plugins.key.is_some();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE companies SET payments_enc = $2 WHERE id = $1")
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "companies-payments", ctx.id, &current))
         .execute(&mut *tx)
         .await?;
+    let rotated = if wants && ctx.auth.token.is_some() {
+        false
+    } else {
+        crate::plugins::jobs::sync_stripe_grant(&mut tx, &st, &ctx, wants).await?
+    };
     tx.commit().await?;
+    let ctx = if rotated { CompanyCtx::load(&st, ctx.auth.clone(), ctx.id).await? } else { ctx };
+    let out = settings_out(&st, &ctx, &current).await?;
     ctx.audit(
         &st.db,
         "payments.settings_updated",
-        json!({ "provider": current.provider, "mode": mode(&current.secret_key) }),
+        json!({ "provider": current.provider, "mode": mode(&current.secret_key), "on_demand": out["on_demand"] }),
     )
     .await;
-    Ok(Json(settings_out(&current)))
+    Ok(Json(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -276,7 +322,7 @@ fn minor_units(amount: Decimal, currency: &str) -> AppResult<i64> {
         "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
     ];
     if ZERO_DECIMAL.contains(&currency) {
-        return Err(AppError::conflict("conflict", "Online payment is not available for this currency"));
+        return Err(AppError::conflict("currency_unsupported", "Online payment is not available for this currency"));
     }
     (round2(amount) * Decimal::from(10i64.pow(stripe_scale(currency))))
         .trunc()
@@ -292,10 +338,26 @@ fn require_stripe(s: &PaymentSettings) -> AppResult<&str> {
     }
 }
 
+/// Switches off a Payment Link, or expires an open Checkout Session (an on-demand link's).
 async fn deactivate(st: &AppState, key: &str, link_id: &str) {
-    let path = format!("/v1/payment_links/{link_id}");
-    if let Err(e) = stripe(st, key, reqwest::Method::POST, &path, &[("active", "false".into())], None).await {
-        tracing::warn!("could not deactivate Stripe payment link {link_id}: {e:?}");
+    let done = if link_id.starts_with("cs_") {
+        expire_session(st, key, link_id).await
+    } else {
+        let path = format!("/v1/payment_links/{link_id}");
+        stripe(st, key, reqwest::Method::POST, &path, &[("active", "false".into())], None).await.map(|_| ())
+    };
+    if let Err(e) = done {
+        tracing::warn!("could not switch off Stripe link {link_id}: {e:?}");
+    }
+}
+
+/// Expires a Checkout Session. One that is not open any more (expired, or completed: the sync records it)
+/// or unknown is fine; anything else (Stripe unreachable) is an error, as it may still be payable.
+async fn expire_session(st: &AppState, key: &str, id: &str) -> AppResult<()> {
+    let path = format!("/v1/checkout/sessions/{id}/expire");
+    match stripe(st, key, reqwest::Method::POST, &path, &[], None).await {
+        Ok(_) | Err(AppError::Api { code: "payment_refused" | "payment_not_found", .. }) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -309,6 +371,9 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
     ctx.require(Role::Accountant)?;
     let settings = load_settings(st, ctx).await?;
     let key = if plugin.is_none() { require_stripe(&settings)? } else { "" };
+    if plugin.is_none() {
+        st.outbound(reqwest::Method::GET, &st.cfg.stripe_api_url).map(drop)?; // data residency, also on demand
+    }
     let mut s = invoices::load(st, ctx, id).await?;
     if !s.issued() || s.kind != "invoice" {
         return Err(AppError::conflict("conflict", "Only issued invoices can be paid online"));
@@ -318,7 +383,7 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
     sync_one(st, ctx, &mut s, true).await?;
     let due = s.doc.totals().due;
     if due <= Decimal::ZERO {
-        return Err(AppError::conflict("conflict", "Nothing is due on this invoice"));
+        return Err(AppError::conflict("nothing_due", "Nothing is due on this invoice"));
     }
     // The old link is switched off at Stripe only once the new one is saved (a refused save keeps it).
     let (mut retired, mut old_link) = (Vec::new(), None);
@@ -336,7 +401,8 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
             .provides
             .payment
             .is_some_and(|p| p.on_demand),
-        None => false,
+        // Refused now, not at the customer's click.
+        None => minor_units(due, &s.doc.input.currency).is_ok() && stripe_on_demand(st, ctx).await?,
     };
     let token = if on_demand { crypto::hex(&crypto::random_bytes::<16>()) } else { String::new() };
     let (provider, link_id, url) = match plugin {
@@ -351,6 +417,8 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
                 (format!("plugin:{parsed}"), reference, url)
             }
         }
+        // Fiscenvo's pay page, under the company's id: each click opens a Checkout Session for what is due.
+        None if on_demand => ("stripe".to_string(), String::new(), pay_url(st, ctx.id, id, &token)),
         None => {
             let (link_id, url) = stripe_link(st, key, &s, due).await?;
             ("stripe".to_string(), link_id, url)
@@ -371,7 +439,7 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
         ..Default::default()
     });
     if let Err(e) = invoices::save(st, ctx, &mut s).await {
-        if provider == "stripe" {
+        if provider == "stripe" && !on_demand {
             deactivate(st, key, &link_id).await; // never payable while the invoice does not know it
         }
         return Err(e);
@@ -383,10 +451,45 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
     Ok(s)
 }
 
-/// The stable link of an on-demand provider's payment on an invoice (the web app's pay page). Hex only:
-/// providers allow few characters in the return addresses made from it.
+/// The stable link of an on-demand provider's payment on an invoice (the web app's pay page): `install` is
+/// the plugin's install, or the company for Stripe. Hex only: providers allow few characters in the
+/// return addresses made from it.
 fn pay_url(st: &AppState, install: Uuid, invoice: Uuid, token: &str) -> String {
     format!("{}/pay/{install}/{invoice}/{token}", st.cfg.public_url.trim_end_matches('/'))
+}
+
+/// A Stripe Checkout Session for `due` on the invoice (one payment, the amount computed here), back to
+/// the pay page `back` when done or cancelled. Returns its id and address.
+async fn stripe_session(st: &AppState, key: &str, s: &Stored, due: Decimal, back: &str) -> AppResult<(String, String)> {
+    let cents = minor_units(due, &s.doc.input.currency)?;
+    let seller = s.doc.seller.as_ref().map(|p| p.display_name().to_string()).unwrap_or_default();
+    let number = s.number.clone().unwrap_or_default();
+    let expires = (OffsetDateTime::now_utc() + STRIPE_SESSION).unix_timestamp();
+    let mut form = vec![
+        ("mode", "payment".to_string()),
+        ("line_items[0][price_data][currency]", s.doc.input.currency.to_ascii_lowercase()),
+        ("line_items[0][price_data][unit_amount]", cents.to_string()),
+        (
+            "line_items[0][price_data][product_data][name]",
+            format!("Invoice {number} — {seller}").chars().take(250).collect(),
+        ),
+        ("line_items[0][quantity]", "1".into()),
+        ("client_reference_id", s.id.to_string()),
+        ("metadata[invoice_id]", s.id.to_string()),
+        ("metadata[invoice_number]", number),
+        ("payment_intent_data[metadata][invoice_id]", s.id.to_string()),
+        ("expires_at", expires.to_string()),
+        ("success_url", format!("{back}?result=success")),
+        ("cancel_url", format!("{back}?result=cancel")),
+    ];
+    if let Some(email) = s.doc.customer.as_ref().and_then(|c| c.data.email.clone()).filter(|e| !e.is_empty()) {
+        form.push(("customer_email", email));
+    }
+    let session = stripe(st, key, reqwest::Method::POST, "/v1/checkout/sessions", &form, None).await?;
+    match (session["id"].as_str(), session["url"].as_str()) {
+        (Some(id), Some(url)) => Ok((id.into(), url.into())),
+        _ => Err(stripe_error("Stripe returned no checkout session")),
+    }
 }
 
 /// A Stripe payment link (price and link) for `due` on the invoice.
@@ -507,6 +610,12 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     let mut failed = None;
     // The active on-demand session ended at the provider (rejected, expired…): never offered again.
     let mut closed = false;
+    // What the first failed check said, shown to staff until a check succeeds.
+    let mut problem: Option<String> = None;
+    let said = |e: &AppError| match e {
+        AppError::Api { message, .. } => message.clone(),
+        _ => "The payment provider could not be checked".to_string(),
+    };
     let stripe_key = if links.iter().any(|(p, _)| !p.starts_with("plugin:")) {
         require_stripe(&load_settings(st, ctx).await?).ok().map(str::to_string)
     } else {
@@ -538,6 +647,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
                     // invoice; its links are checked again once it runs.
                     let off = matches!(e, AppError::Validation(_) | AppError::Api { code: "provider_unavailable", .. });
                     inconclusive |= !off;
+                    if !off {
+                        problem.get_or_insert_with(|| said(&e));
+                    }
                     unread.insert((provider, link_id));
                 }
             }
@@ -548,21 +660,41 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             unread.insert((provider, link_id));
             continue;
         };
-        let asked = [("payment_link", link_id.clone()), ("status", "complete".into()), ("limit", "100".into())];
-        match stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked, None).await {
+        // The charge is expanded: a payment is dated when it was paid, not when its session opened.
+        let checked = if link_id.starts_with("cs_") {
+            // An on-demand click's Checkout Session.
+            let path = format!("/v1/checkout/sessions/{link_id}");
+            let asked = [("expand[]", "payment_intent.latest_charge".to_string())];
+            stripe(st, key, reqwest::Method::GET, &path, &asked, None).await.map(|v| vec![v])
+        } else {
+            let asked = [
+                ("payment_link", link_id.clone()),
+                ("status", "complete".into()),
+                ("limit", "100".into()),
+                ("expand[]", "data.payment_intent.latest_charge".into()),
+            ];
+            let list = stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked, None).await;
+            list.map(|v| v["data"].as_array().cloned().unwrap_or_default())
+        };
+        match checked {
             Ok(sessions) => {
-                found.extend(sessions["data"].as_array().into_iter().flatten().filter_map(stripe_paid).map(
-                    |(reference, amount, date)| Receipt {
-                        provider: "stripe".into(),
-                        link: link_id.clone(),
-                        reference,
-                        amount,
-                        date,
-                        authorized: false,
-                    },
-                ))
+                let current = (&provider, &link_id) == (&link.provider, &link.link_id);
+                closed |= link.on_demand
+                    && current
+                    && sessions.iter().any(|x| x["status"] != "open" && x["payment_status"] != "paid");
+                found.extend(sessions.iter().filter_map(stripe_paid).map(|(reference, amount, date)| Receipt {
+                    provider: "stripe".into(),
+                    link: link_id.clone(),
+                    reference,
+                    amount,
+                    date,
+                    authorized: false,
+                }))
             }
-            Err(e) if link.active && (&provider, &link_id) == (&link.provider, &link.link_id) => failed = Some(e),
+            Err(e) if link.active && (&provider, &link_id) == (&link.provider, &link.link_id) => {
+                problem.get_or_insert_with(|| said(&e));
+                failed = Some(e)
+            }
             // A retired link Stripe no longer knows (another account or mode since) is never readable
             // again: stop asking, and leave it to the audit trail for reconciliation.
             Err(AppError::Api { code: "payment_not_found", .. }) => {
@@ -571,6 +703,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             }
             Err(e) => {
                 tracing::warn!("payments: retired link {link_id} of invoice {} not checked: {e:?}", s.id);
+                problem.get_or_insert_with(|| said(&e));
                 inconclusive = true;
                 unread.insert((provider, link_id));
             }
@@ -669,6 +802,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         if closed {
             l.end_session();
         }
+        l.last_error = problem;
         // Forgotten only after a read that started once its payment window had closed.
         l.retired.retain(|r| {
             let key = (r.provider.clone(), r.link_id.clone());
@@ -687,6 +821,11 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         ctx.audit(&st.db, "payments.online_recorded", json!({ "invoice_id": s.id, "count": added.len() })).await;
         for id in &added {
             invoices::emit_payment(st, ctx, s, *id).await;
+        }
+        if overpaid(s) > Decimal::ZERO {
+            // Money Stripe took beyond the total (a link paid after a manual payment): recorded, as it is in
+            // the bank, and left as a credit on the customer to refund (owners and admins are emailed).
+            ctx.audit(&st.db, "payments.overpaid", json!({ "invoice_id": s.id })).await;
         }
     }
     if !gone.is_empty() {
@@ -735,19 +874,39 @@ fn canonical_provider(p: &str) -> String {
     }
 }
 
-/// A paid Checkout Session as (payment reference, amount, date in UAE time).
+/// A paid Checkout Session as (payment reference, amount, date in UAE time). The date is the charge's
+/// (when it was paid) when the payment intent is expanded, else the session's; the amount is kept at the
+/// invoices' two decimals (thousandths currencies end in 0).
 fn stripe_paid(session: &Value) -> Option<(String, Decimal, String)> {
     if session["payment_status"] != "paid" {
         return None;
     }
-    let reference = session["payment_intent"].as_str().or(session["id"].as_str()).unwrap_or_default().to_string();
-    let paid_at = session["created"]
+    let intent = &session["payment_intent"];
+    let reference = intent.as_str().or(intent["id"].as_str()).or(session["id"].as_str()).unwrap_or_default();
+    let paid_at = intent["latest_charge"]["created"]
         .as_i64()
+        .or(session["created"].as_i64())
         .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
         .map(|t| t.to_offset(time::macros::offset!(+4)).date().to_string())
         .unwrap_or_else(|| invoices::today().to_string());
     let scale = stripe_scale(session["currency"].as_str().unwrap_or_default());
-    Some((reference, Decimal::new(session["amount_total"].as_i64().unwrap_or(0), scale), paid_at))
+    Some((reference.to_string(), round2(Decimal::new(session["amount_total"].as_i64().unwrap_or(0), scale)), paid_at))
+}
+
+/// What was paid on an invoice beyond its total and not refunded to the customer yet (a credit on them).
+pub fn overpaid(s: &Stored) -> Decimal {
+    if s.kind != "invoice" {
+        return Decimal::ZERO;
+    }
+    let t = s.doc.totals();
+    let refunded: Decimal = s
+        .doc
+        .online_refunds
+        .iter()
+        .filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
+        .map(|r| r.amount)
+        .sum();
+    round2(((t.paid - t.tax_inclusive).max(Decimal::ZERO) - refunded).max(Decimal::ZERO))
 }
 
 async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -787,9 +946,19 @@ fn corrected(cn: &Stored) -> Option<Uuid> {
     original.filter(|_| cn.issued() && cn.kind == "credit_note")
 }
 
-/// `POST …/invoices/:id/refunds` on an issued credit note: refunds `amount` of an online payment of the
-/// invoice it corrects to where it came from (the card, the wallet), through the provider that took it.
-/// The refund is recorded on the credit note once the provider confirms it.
+/// The invoice whose online payment a refund comes from, and the credit note it is booked on: an issued
+/// credit note refunds the invoice it corrects; an issued invoice refunds what was paid beyond its total.
+fn refund_target(s: &Stored) -> Option<(Uuid, Option<Uuid>)> {
+    if s.issued() && s.kind == "invoice" {
+        return Some((s.id, None));
+    }
+    corrected(s).map(|inv| (inv, Some(s.id)))
+}
+
+/// `POST …/invoices/:id/refunds`: refunds `amount` of an online payment to where it came from (the card,
+/// the wallet), through the provider that took it. On an issued credit note, a payment of the invoice it
+/// corrects (recorded on the credit note once the provider confirms it); on an issued invoice, what was
+/// paid beyond its total (an overpayment: no credit note, no sales or VAT change).
 async fn refund(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -797,26 +966,29 @@ async fn refund(
     Input(req): Input<RefundIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let cn = invoices::load(&st, &ctx, id).await?;
-    let inv = corrected(&cn).ok_or_else(|| {
-        AppError::conflict("conflict", "Only an issued credit note for an invoice can refund its online payment")
+    let doc = invoices::load(&st, &ctx, id).await?;
+    let (inv, cn) = refund_target(&doc).ok_or_else(|| {
+        AppError::conflict("conflict", "Only an issued invoice or a credit note for one can refund an online payment")
     })?;
     // One refund at a time per invoice (and no check of one meanwhile): together they never exceed what
     // each payment took, and a provider is never asked about one refund twice at once.
     let lease = crate::try_lock(&st.db, &format!("refund:{inv}"))
         .await?
         .ok_or_else(|| AppError::conflict("busy", "A refund of this invoice is being made; try again"))?;
-    let done = start_refund(&st, &ctx, &cn, inv, req).await;
+    let done = start_refund(&st, &ctx, cn, inv, req).await;
     lease.release().await;
     done?;
-    credit_note_json(&st, &ctx, id, inv).await
+    refund_json(&st, &ctx, id, inv, cn).await
 }
 
-/// The credit note with its refunds through a provider (kept on the invoice it corrects).
-async fn credit_note_json(st: &AppState, ctx: &CompanyCtx, id: Uuid, inv: Uuid) -> AppResult<Json<Value>> {
+/// The document with its refunds through a provider (kept on the invoice that holds the payments): a
+/// credit note's own, or all of the invoice's.
+async fn refund_json(st: &AppState, ctx: &CompanyCtx, id: Uuid, inv: Uuid, cn: Option<Uuid>) -> AppResult<Json<Value>> {
     let mut out = invoices::load(st, ctx, id).await?.to_json(None);
-    let refunds = invoices::load(st, ctx, inv).await?.doc.online_refunds;
-    out["online_refunds"] = json!(refunds.iter().filter(|r| r.credit_note_id == id).collect::<Vec<_>>());
+    if cn.is_some() {
+        let refunds = invoices::load(st, ctx, inv).await?.doc.online_refunds;
+        out["online_refunds"] = json!(refunds.iter().filter(|r| r.credit_note_id == cn).collect::<Vec<_>>());
+    }
     Ok(Json(out))
 }
 
@@ -843,8 +1015,8 @@ async fn resolve_refund(
     Input(req): Input<ResolveIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let cn = invoices::load(&st, &ctx, id).await?;
-    let inv = corrected(&cn).ok_or_else(AppError::not_found)?;
+    let doc = invoices::load(&st, &ctx, id).await?;
+    let (inv, cn) = refund_target(&doc).ok_or_else(AppError::not_found)?;
     let (note, reference) = (req.note.trim(), req.reference.trim());
     let mut e = Errors::default();
     e.text("note", note, 1, 500);
@@ -860,7 +1032,7 @@ async fn resolve_refund(
     if refunded {
         e.text("reference", reference, 1, 200);
         // As a manual refund: after any import cut-over, and not in the future.
-        if !date.is_some_and(|d| cn.imported.is_none_or(|c| d > c) && d <= invoices::today()) {
+        if !date.is_some_and(|d| doc.imported.is_none_or(|c| d > c) && d <= invoices::today()) {
             e.add("date", "invalid_date");
         }
     }
@@ -875,7 +1047,7 @@ async fn resolve_refund(
     let done = async {
         let stored = invoices::load(&st, &ctx, inv).await?.doc.online_refunds;
         let mut r =
-            stored.into_iter().find(|r| r.id == rid && r.credit_note_id == id).ok_or_else(AppError::not_found)?;
+            stored.into_iter().find(|r| r.id == rid && r.credit_note_id == cn).ok_or_else(AppError::not_found)?;
         if r.status != "pending" {
             return Err(AppError::conflict("not_pending", "This refund is not pending any more"));
         }
@@ -898,18 +1070,28 @@ async fn resolve_refund(
     lease.release().await;
     done?;
     let outcome = if refunded { "refunded" } else { "not_refunded" };
-    let ids = json!({ "credit_note_id": id, "invoice_id": inv, "refund_id": rid, "outcome": outcome });
+    let ids = json!({ "credit_note_id": cn, "invoice_id": inv, "refund_id": rid, "outcome": outcome });
     ctx.audit(&st.db, "payments.refund_resolved", ids).await;
-    credit_note_json(&st, &ctx, id, inv).await
+    refund_json(&st, &ctx, id, inv, cn).await
 }
 
-async fn start_refund(st: &AppState, ctx: &CompanyCtx, cn: &Stored, inv_id: Uuid, req: RefundIn) -> AppResult<()> {
-    let (mut cn, mut inv) = (invoices::load(st, ctx, cn.id).await?, invoices::load(st, ctx, inv_id).await?);
-    let currency = cn.doc.input.currency.clone();
+async fn start_refund(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    cn_id: Option<Uuid>,
+    inv_id: Uuid,
+    req: RefundIn,
+) -> AppResult<()> {
+    let mut inv = invoices::load(st, ctx, inv_id).await?;
+    let mut cn = match cn_id {
+        Some(c) => Some(invoices::load(st, ctx, c).await?),
+        None => None,
+    };
+    let currency = inv.doc.input.currency.clone();
     let id = req.refund_id.unwrap_or_else(Uuid::now_v7);
     if let Some(r) = inv.doc.online_refunds.iter().find(|r| r.id == id) {
         // The same request again: no second refund. A pending one is asked about again.
-        if r.credit_note_id != cn.id {
+        if r.credit_note_id != cn_id {
             return Err(AppError::field("refund_id", "invalid"));
         }
         let mut r = r.clone();
@@ -925,19 +1107,30 @@ async fn start_refund(st: &AppState, ctx: &CompanyCtx, cn: &Stored, inv_id: Uuid
     else {
         return Err(AppError::field("payment_id", "invalid"));
     };
-    if inv.kind != "invoice" || inv.doc.input.currency != currency {
-        return Err(AppError::conflict("conflict", "The credit note and the invoice are in different currencies"));
+    if inv.kind != "invoice" || cn.as_ref().is_some_and(|c| c.doc.input.currency != currency) {
+        return Err(AppError::conflict(
+            "currency_mismatch",
+            "The credit note and the invoice are in different currencies",
+        ));
     }
-    // Never more than the payment took less its other refunds, nor than the credit left on the credit
-    // note less its refunds still waiting for their provider.
+    // Never more than the payment took less its other refunds, nor than the credit left (on the credit
+    // note, or paid beyond the invoice's total) less refunds of it still waiting for their provider.
     let refunds = &inv.doc.online_refunds;
     let taken: Decimal =
         refunds.iter().filter(|r| r.payment_id == receipt.id && r.status != "failed").map(|r| r.amount).sum();
     let held: Decimal =
-        refunds.iter().filter(|r| r.credit_note_id == cn.id && r.status == "pending").map(|r| r.amount).sum();
-    let left = (receipt.amount - taken).min(cn.doc.totals().due - held);
-    if req.amount <= Decimal::ZERO || req.amount.normalize().scale() > 2 || req.amount > left {
+        refunds.iter().filter(|r| r.credit_note_id == cn_id && r.status == "pending").map(|r| r.amount).sum();
+    let credit = cn.as_ref().map_or_else(|| overpaid(&inv), |c| c.doc.totals().due);
+    let left = (receipt.amount - taken).min(credit - held).max(Decimal::ZERO);
+    if req.amount <= Decimal::ZERO || req.amount.normalize().scale() > 2 {
         return Err(AppError::field("amount", "out_of_range"));
+    }
+    if req.amount > left {
+        return Err(AppError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "refund_exceeds",
+            format!("At most {left} {currency} can still be refunded from this payment"),
+        ));
     }
     match provider.strip_prefix("plugin:") {
         Some(install) => {
@@ -956,7 +1149,7 @@ async fn start_refund(st: &AppState, ctx: &CompanyCtx, cn: &Stored, inv_id: Uuid
     }
     let mut r = OnlineRefund {
         id,
-        credit_note_id: cn.id,
+        credit_note_id: cn_id,
         payment_id: receipt.id,
         provider,
         payment_reference: reference,
@@ -968,11 +1161,14 @@ async fn start_refund(st: &AppState, ctx: &CompanyCtx, cn: &Stored, inv_id: Uuid
     inv.doc.online_refunds.push(r.clone());
     // Stored before the provider is asked: no refund the books do not know of. The credit note is written
     // too, so a refund recorded on it by hand meanwhile fails instead of going past its credit.
-    invoices::save_all(st, ctx, &mut [&mut inv, &mut cn]).await?;
-    let ids = json!({ "credit_note_id": cn.id, "invoice_id": inv_id, "payment_id": r.payment_id, "refund_id": id,
+    match cn.as_mut() {
+        Some(c) => invoices::save_all(st, ctx, &mut [&mut inv, c]).await?,
+        None => invoices::save(st, ctx, &mut inv).await?,
+    }
+    let ids = json!({ "credit_note_id": cn_id, "invoice_id": inv_id, "payment_id": r.payment_id, "refund_id": id,
                       "provider": r.provider });
     ctx.audit(&st.db, "payments.refund_started", ids).await;
-    let reason = cn.doc.input.credit_note.as_ref().and_then(|c| c.reason.clone());
+    let reason = cn.as_ref().and_then(|c| c.doc.input.credit_note.as_ref()).and_then(|c| c.reason.clone());
     match ask_refund(st, ctx, &currency, reason.as_deref(), &mut r, false).await {
         Ok(_) => store_refund(st, ctx, inv_id, &r, None).await,
         Err(e) => {
@@ -1107,11 +1303,11 @@ async fn store_refund(
             return Ok(());
         };
         inv.doc.online_refunds[i] = r.clone();
-        let ids = json!({ "credit_note_id": r.credit_note_id, "invoice_id": inv_id, "refund_id": r.id });
-        let saved = if r.status == "refunded" {
+        let mut ids = json!({ "credit_note_id": r.credit_note_id, "invoice_id": inv_id, "refund_id": r.id });
+        let saved = if let (Some(cn_id), "refunded") = (r.credit_note_id, r.status.as_str()) {
             let pid = Uuid::now_v7();
             inv.doc.online_refunds[i].recorded = Some(pid);
-            let mut cn = invoices::load(st, ctx, r.credit_note_id).await?;
+            let mut cn = invoices::load(st, ctx, cn_id).await?;
             cn.doc.payments.push(Payment {
                 id: pid,
                 date: date.clone(),
@@ -1124,19 +1320,26 @@ async fn store_refund(
             });
             invoices::save_all(st, ctx, &mut [&mut inv, &mut cn]).await.map(|_| Some((pid, cn)))
         } else {
+            if r.status == "refunded" {
+                // An overpayment refunded: booked on the invoice itself (ledger: receivables / bank).
+                inv.doc.online_refunds[i].date = Some(date.clone());
+            }
             invoices::save(st, ctx, &mut inv).await.map(|_| None)
         };
         match saved {
             Err(AppError::Api { code: "invoice_changed", .. }) => continue,
             Err(e) => return Err(e),
-            Ok(Some((pid, cn))) => {
-                let mut ids = ids;
-                ids["payment_id"] = json!(pid);
+            Ok(cn) if r.status == "refunded" => {
+                if let Some((pid, _)) = &cn {
+                    ids["payment_id"] = json!(pid);
+                }
                 ctx.audit(&st.db, "payments.refund_recorded", ids).await;
-                invoices::emit_payment(st, ctx, &cn, pid).await;
+                if let Some((pid, cn)) = cn {
+                    invoices::emit_payment(st, ctx, &cn, pid).await;
+                }
             }
-            Ok(None) if r.status == "failed" => ctx.audit(&st.db, "payments.refund_failed", ids).await,
-            Ok(None) => {}
+            Ok(_) if r.status == "failed" => ctx.audit(&st.db, "payments.refund_failed", ids).await,
+            Ok(_) => {}
         }
         return Ok(());
     }
@@ -1185,7 +1388,7 @@ pub async fn sync_refunds(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid) -> AppR
 pub async fn credit_note_refunds(st: &AppState, ctx: &CompanyCtx, cn: &Stored) -> AppResult<(Vec<OnlineRefund>, bool)> {
     let Some(inv) = corrected(cn) else { return Ok((Vec::new(), false)) };
     let (all, changed) = sync_refunds(st, ctx, inv).await?;
-    Ok((all.into_iter().filter(|r| r.credit_note_id == cn.id).collect(), changed))
+    Ok((all.into_iter().filter(|r| r.credit_note_id == Some(cn.id)).collect(), changed))
 }
 
 /// The part of a credit note's credit that refunds waiting for their provider hold: refunding or
@@ -1198,7 +1401,7 @@ pub async fn held_by_refunds(st: &AppState, ctx: &CompanyCtx, cn: &Stored) -> Ap
         Err(AppError::Api { code: "not_found", .. }) => return Ok(Decimal::ZERO),
         Err(e) => return Err(e),
     };
-    Ok(refunds.iter().filter(|r| r.credit_note_id == cn.id && r.status == "pending").map(|r| r.amount).sum())
+    Ok(refunds.iter().filter(|r| r.credit_note_id == Some(cn.id) && r.status == "pending").map(|r| r.amount).sum())
 }
 
 /// After a manual payment the link amount no longer matches what is due: switch it off.
@@ -1209,10 +1412,12 @@ pub fn retire_stale_link(s: &mut Stored) -> Option<String> {
     let due = s.doc.totals().due;
     let link = s.doc.online_payment.as_mut().filter(|o| o.active && o.amount != due)?;
     if link.on_demand {
-        // The link asks for what is due at each click: only the session made for the old amount ends.
+        // The link asks for what is due at each click: only the session made for the old amount ends, and
+        // Stripe's is expired at once (a plugin's has no cancel export yet).
+        let session = link.link_id.clone();
         link.end_session();
         link.amount = due;
-        return None;
+        return (link.provider == "stripe" && session.starts_with("cs_")).then_some(session);
     }
     link.retire();
     // shortcut: a plugin's link is only retired here (no cancel export yet); its provider keeps it
@@ -1221,7 +1426,7 @@ pub fn retire_stale_link(s: &mut Stored) -> Option<String> {
 }
 
 pub async fn switch_off(st: &AppState, ctx: &CompanyCtx, link_id: Option<String>) {
-    let Some(link_id) = link_id else { return };
+    let Some(link_id) = link_id.filter(|l| !l.is_empty()) else { return };
     if let Ok(settings) = load_settings(st, ctx).await {
         if let Ok(key) = require_stripe(&settings) {
             deactivate(st, key, &link_id).await;
@@ -1247,13 +1452,31 @@ fn link_gone() -> AppError {
     AppError::new(StatusCode::NOT_FOUND, "not_found", "This payment link is not valid any more")
 }
 
-/// The company (opened with the provider plugin's background grant), the invoice and the provider's
-/// name behind a pay link. Anything that does not match is the same 404: a guessed address learns nothing.
+/// A Checkout Session stays payable this long (Stripe allows 30 minutes to a day); each click expires the
+/// invoice's earlier open ones anyway.
+const STRIPE_SESSION: time::Duration = time::Duration::hours(1);
+
+/// The company (opened with the provider plugin's background grant, or Stripe's for a link under the
+/// company's id), the invoice and the provider's name behind a pay link. Anything that does not match is
+/// the same 404: a guessed address learns nothing.
 async fn pay_link(st: &AppState, install: Uuid, invoice: Uuid, token: &str) -> AppResult<(CompanyCtx, Stored, String)> {
-    let ctx = crate::plugins::jobs::plugin_ctx(st, install).await.map_err(|_| link_gone())?;
-    let i = crate::plugins::payment_provider(st, &ctx, &install.to_string(), None).await.map_err(|_| link_gone())?;
+    let (ctx, provider, name) = match crate::plugins::jobs::stripe_ctx(st, install).await {
+        Ok(ctx) => {
+            require_stripe(&load_settings(st, &ctx).await?).map_err(|_| link_gone())?;
+            (ctx, "stripe".to_string(), "Stripe".to_string())
+        }
+        Err(_) => {
+            let ctx = crate::plugins::jobs::plugin_ctx(st, install).await.map_err(|_| link_gone())?;
+            let i = crate::plugins::payment_provider(st, &ctx, &install.to_string(), None)
+                .await
+                .map_err(|_| link_gone())?;
+            if !i.manifest.provides.payment.as_ref().is_some_and(|p| p.on_demand) {
+                return Err(link_gone());
+            }
+            (ctx, format!("plugin:{install}"), i.manifest.name)
+        }
+    };
     let s = invoices::load(st, &ctx, invoice).await.map_err(|_| link_gone())?;
-    let provider = format!("plugin:{install}");
     let ok = s.issued()
         && s.kind == "invoice"
         && s.doc.online_payment.as_ref().is_some_and(|o| {
@@ -1263,10 +1486,10 @@ async fn pay_link(st: &AppState, install: Uuid, invoice: Uuid, token: &str) -> A
                 && !o.token.is_empty()
                 && crypto::ct_eq(o.token.as_bytes(), token.as_bytes())
         });
-    if !ok || !i.manifest.provides.payment.as_ref().is_some_and(|p| p.on_demand) {
+    if !ok {
         return Err(link_gone());
     }
-    Ok((ctx, s, i.manifest.name))
+    Ok((ctx, s, name))
 }
 
 /// `GET /api/pay/:install/:invoice/:token`: what the customer is asked to pay. A customer back from
@@ -1339,16 +1562,42 @@ async fn start_session(st: &AppState, install: Uuid, invoice: Uuid, token: &str,
         return Ok(link.session_url);
     }
     st.guard.hit(&format!("pay-session:{invoice}"), PAY_SESSIONS, 3600).await?;
-    let session = crate::plugins::Session { return_url: &link.url, lang };
-    let (reference, url) =
-        crate::plugins::payment_create(st, &ctx, &install.to_string(), &s, due, Some(session)).await.map_err(|e| {
-            tracing::warn!("payments: no session for invoice {invoice}: {e:?}");
-            AppError::new(
-                StatusCode::BAD_GATEWAY,
-                "provider_failed",
-                "The payment provider could not open a payment page. Try again later or pay another way.",
-            )
-        })?;
+    let failed = |e: AppError| {
+        tracing::warn!("payments: no session for invoice {invoice}: {e:?}");
+        AppError::new(
+            StatusCode::BAD_GATEWAY,
+            "provider_failed",
+            "The payment provider could not open a payment page. Try again later or pay another way.",
+        )
+    };
+    let (reference, url, due) = if link.provider == "stripe" {
+        let key = require_stripe(&load_settings(st, &ctx).await?)?.to_string();
+        // The invoice's earlier sessions that may still be open are closed first, then counted again: none
+        // can be paid after this point, so a declined card never blocks the next attempt and two paid
+        // sessions never coexist.
+        let window = OffsetDateTime::now_utc() - STRIPE_SESSION - time::Duration::minutes(5);
+        let open = link.retired.iter().filter(|r| {
+            r.provider == "stripe"
+                && OffsetDateTime::parse(&r.at, &time::format_description::well_known::Rfc3339)
+                    .is_ok_and(|t| t > window)
+        });
+        for id in open.map(|r| r.link_id.as_str()).chain([link.link_id.as_str()]).filter(|i| i.starts_with("cs_")) {
+            expire_session(st, &key, id).await.map_err(failed)?;
+        }
+        sync_one(st, &ctx, &mut s, true).await?;
+        let due = s.doc.totals().due;
+        if due <= Decimal::ZERO {
+            return Err(AppError::conflict("nothing_due", "Nothing is due on this invoice"));
+        }
+        let (reference, url) = stripe_session(st, &key, &s, due, &link.url).await.map_err(failed)?;
+        (reference, url, due)
+    } else {
+        let session = crate::plugins::Session { return_url: &link.url, lang };
+        let (reference, url) = crate::plugins::payment_create(st, &ctx, &install.to_string(), &s, due, Some(session))
+            .await
+            .map_err(failed)?;
+        (reference, url, due)
+    };
     let o = s.doc.online_payment.as_mut().ok_or_else(link_gone)?;
     o.end_session();
     (o.link_id, o.session_url, o.amount) = (reference, url.clone(), due);
@@ -1372,6 +1621,13 @@ mod tests {
         let session = |currency: &str, minor: i64| json!({ "payment_status": "paid", "id": "cs_1", "currency": currency, "amount_total": minor, "created": 1_765_000_000 });
         assert_eq!(stripe_paid(&session("kwd", 1050500)).unwrap().1, Decimal::from_str("1050.5").unwrap());
         assert_eq!(stripe_paid(&session("aed", 105050)).unwrap().1, Decimal::from_str("1050.5").unwrap());
+        assert_eq!(stripe_paid(&session("kwd", 10500)).unwrap().1.to_string(), "10.50", "the invoice's two decimals");
+        // Dated when the charge was made (expanded), not when the session opened.
+        let mut paid = session("aed", 10000);
+        paid["payment_intent"] = json!({ "id": "pi_9", "latest_charge": { "created": 1_765_200_000 } });
+        let (reference, _, date) = stripe_paid(&paid).unwrap();
+        assert_eq!((reference.as_str(), date.as_str()), ("pi_9", "2025-12-08"));
+        assert!(matches!(minor_units(Decimal::ONE, "JPY"), Err(AppError::Api { code: "currency_unsupported", .. })));
         assert_eq!(mode(&Some("rk_test_x".into())), Some("test"));
         assert_eq!(mode(&Some("sk_live_x".into())), Some("live"));
     }

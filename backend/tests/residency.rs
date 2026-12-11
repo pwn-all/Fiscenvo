@@ -38,7 +38,9 @@ async fn fake() -> (u16, Arc<Mutex<Vec<String>>>) {
             post(move || async move {
                 c.lock().unwrap().push("/v1/prices".into());
                 Json(json!({ "id": "price_1" }))
-            }),
+            })
+            // The key check when Stripe settings are saved (before residency is switched on).
+            .get(|| async { Json(json!({ "data": [] })) }),
         )
         .route(
             "/v1/payment_links",

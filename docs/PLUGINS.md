@@ -333,7 +333,8 @@ All exports take and return JSON.
 
 A credit note for an invoice paid online can give the money back to where it came from (the card, the
 wallet): on the credit note, *Record refund* → *Refund to* picks one of the invoice's online payments
-(`POST …/invoices/:credit_note/refunds`, [API.md](API.md#online-payments-stripe)). Stripe payments are
+(`POST …/invoices/:credit_note/refunds`, [API.md](API.md#online-payments-stripe)); an invoice paid beyond its
+total refunds the excess the same way, without a credit note (*Refund overpayment*, `reason` is `null`). Stripe payments are
 refunded with Stripe's Refunds API, a plugin's through its `payment_refund` export, which needs
 `payments.refund` (critical, granted by an owner) besides `payments.provider`; the member's request is the
 confirmation. Fiscenvo checks the amount first (more than zero, two decimals, never more than that payment
@@ -467,6 +468,8 @@ A provider whose checkout sessions expire within minutes declares `"provides": {
 […], "on_demand": true } }` and asks for `jobs.background`. *Pay online* then makes no session: the invoice
 gets a lasting link of Fiscenvo's, `<public url>/pay/<install>/<invoice>/<token>` (a random 128-bit token kept
 in the encrypted invoice), printed on the PDF, sent in emails and shown behind the share page's *Pay* button.
+Stripe works the same way where `PLUGIN_KEY` is set, under the company's id instead of an install
+([API.md](API.md#online-payments-stripe)).
 
 - **The click.** The customer opens the link and presses *Pay*. The server opens the company with the
   plugin's **background grant** (the page has no member session and the server holds no company key of its

@@ -1041,16 +1041,34 @@ type Counts = { accounts_new: number; journal_lines: number; customers_new: numb
 
 ## Online payments (Stripe)
 
-Customers pay an issued invoice by card, Apple Pay or Google Pay through a Stripe-hosted payment link.
-Paid sessions are recorded on the invoice **automatically** whenever a member opens the invoice, the
-invoice list or the dashboard. No webhooks are needed: the Stripe key is encrypted with the company key,
-so it can only be used inside a member's session.
+Customers pay an issued invoice by card, Apple Pay or Google Pay on a Stripe-hosted checkout. Paid sessions
+are recorded on the invoice **automatically** whenever a member opens the invoice, the invoice list or the
+dashboard, or the customer comes back to the pay page. No webhooks are needed: the Stripe key is encrypted
+with the company key.
+
+**On demand (with `PLUGIN_KEY`).** Where the operator set `PLUGIN_KEY` ([OPERATIONS.md](OPERATIONS.md)),
+saving Stripe as the provider (an owner or admin, in their own session) makes a grant like a payment
+plugin's background grant: a token of kind `plugin` with the company key sealed to it, its secret wrapped
+under `PLUGIN_KEY` (`stripe_grants`). The invoice then carries Fiscenvo's lasting pay link,
+`<public url>/pay/<company id>/<invoice>/<token>`, and nothing is made at Stripe until the customer clicks
+*Pay*. Each click opens the company through that grant, first **expires** the invoice's earlier Checkout
+Sessions that may still be open (`POST /v1/checkout/sessions/:id/expire`), then records what was paid,
+and opens a fresh Checkout Session (`mode=payment`, the amount due computed on the server,
+`client_reference_id` and `metadata[invoice_id]` = the invoice, open for an hour, back to the pay page with
+`?result=success|cancel`). A declined card therefore never blocks the next attempt, and two paid sessions
+never coexist. A manual payment that changes the amount due expires the open session at once. Switching
+Stripe off (or the granting member leaving, or a replaced `PLUGIN_KEY`) deletes the grant (the company key
+rotates) and the pay links answer `404`; an owner or admin saving Stripe again makes a new grant.
+**Without `PLUGIN_KEY`** it falls back to a Stripe **Payment Link** limited to one completed session; there,
+a declined card can hold that one session for up to a day (Stripe keeps it open), so create a new link if
+a customer reports the link no longer accepts payments.
 
 `GET/PUT /api/companies/:cid/payment-settings` (PUT admin+):
-`{ provider: "none" | "stripe", secret_key?: string, has_secret_key: boolean, mode: "test" | "live" | null }`.
-Use a **restricted key** with write access to Prices and Payment Links and read access to Checkout Sessions
-(and write access to Refunds to refund card payments from credit notes).
-`mode` is derived from the key prefix (`sk_test_`/`rk_test_` = test).
+`{ provider: "none" | "stripe", secret_key?: string, has_secret_key: boolean, mode: "test" | "live" | null,
+on_demand: boolean }`. A new key is tried first (`GET /v1/prices?limit=1`): Stripe refusing it is
+`422 stripe_key_rejected` with Stripe's own message. Use a **restricted key** with read access to Prices,
+write access to Checkout Sessions (and to Prices and Payment Links without `PLUGIN_KEY`), and write access
+to Refunds to refund card payments. `mode` is derived from the key prefix (`sk_test_`/`rk_test_` = test).
 
 ```ts
 type OnlinePayment = {
@@ -1060,11 +1078,16 @@ type OnlinePayment = {
   // (`<public url>/pay/<install>/<invoice>/<token>`); link_id, session_url, session_at and amount are
   // those of the last session a customer's click opened ("" / null before the first).
   on_demand?: boolean; token?: string; link_id?: string; session_url?: string; session_at?: string | null;
+  last_error?: string | null; // why the last check of its links failed (shown to staff), until one succeeds
 };
 // Invoice gains: online_payment?: OnlinePayment
 //                online_refunds?: OnlineRefund[]  (refunds of its online payments, see below; a credit note's
 //                                                  GET and refunds answers list its own)
-type OnlineRefund = { id: string /* refund_id */; credit_note_id: string; payment_id: string; provider: string;
+//                overpaid: string  (paid beyond the total and not refunded yet: a credit on the customer)
+// Customer (GET) gains: overpaid: { invoice_id, number, currency, amount }[]
+type OnlineRefund = { id: string /* refund_id */; credit_note_id: string | null /* null: an overpayment */;
+  date?: string | null /* an overpayment refunded: booked on the invoice on this date */;
+  payment_id: string; provider: string;
   payment_reference: string; amount: string; status: "pending" | "refunded" | "failed";
   reference: string | null /* the provider's */; message: string | null; created_at: string;
   recorded: string | null /* the refund entry on the credit note */;
@@ -1076,12 +1099,12 @@ type OnlineRefund = { id: string /* refund_id */; credit_note_id: string; paymen
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| POST | `/api/companies/:cid/invoices/:id/payment-link` | `{ provider?: "<plugin install id>" }` (optional; empty or `{}` = Stripe) | `Invoice` with an active `online_payment` for the current amount due (accountant+; issued invoices with `due > 0`; a previous link is first synced, then deactivated, so `409 conflict` when it was already paid). `409 payments_not_configured` when Stripe is not set up; a plugin that is not a runnable payment provider: `422 provider: invalid` or `409 provider_unavailable`. |
+| POST | `/api/companies/:cid/invoices/:id/payment-link` | `{ provider?: "<plugin install id>" }` (optional; empty or `{}` = Stripe) | `Invoice` with an active `online_payment` for the current amount due (accountant+; issued invoices with `due > 0`; a previous link is first synced, then deactivated, so `409 nothing_due` when it was already paid). `409 payments_not_configured` when Stripe is not set up; `409 currency_unsupported` for a currency Stripe counts without decimals (JPY, KRW…); a plugin that is not a runnable payment provider: `422 provider: invalid` or `409 provider_unavailable`. |
 | DELETE | `/api/companies/:cid/invoices/:id/payment-link` | – | `Invoice` (link deactivated) |
 | POST | `/api/companies/:cid/payments/sync` | – | `{ recorded: number }`: checks every invoice with an active link, and pending refunds (the client calls this when it opens the invoice list or the dashboard) |
-| POST | `/api/companies/:cid/invoices/:id/refunds` | `{ payment_id, amount, refund_id? }` on an issued credit note | The credit note (`Invoice` with `online_refunds`): refunds `amount` of the online payment `payment_id` of the invoice it corrects through the provider that took it. Accountant+, API tokens need the `full` scope. `422 payment_id: invalid` (not an online payment of that invoice), `422 amount: out_of_range` (more than that payment took less its other refunds, more than the credit left less pending refunds, or more than two decimals), `422 refund_id: invalid` (another credit note's); `409 conflict` (not an issued credit note for an invoice, or another currency), `409 busy` (another refund of the invoice is being made), `409 refund_unavailable` (the plugin lacks `payments.refund`, or a Stripe payment without a payment intent), `409 payments_not_configured`. `refund_id` (a UUID, new by default) makes it idempotent: the same again refunds nothing more and asks about a pending one. |
+| POST | `/api/companies/:cid/invoices/:id/refunds` | `{ payment_id, amount, refund_id? }` on an issued credit note, or on an overpaid invoice | On a credit note (`Invoice` with its `online_refunds`): refunds `amount` of the online payment `payment_id` of the invoice it corrects through the provider that took it. On an issued invoice: refunds what was paid beyond its total (`overpaid`) to one of its online payments, **without a credit note** (no sales or VAT change; ledger: Dr receivables / Cr bank on the day it is confirmed). Accountant+, API tokens need the `full` scope. `422 payment_id: invalid` (not an online payment of that invoice), `422 amount: out_of_range` (not above zero or more than two decimals), `422 refund_exceeds` (more than that payment took less its other refunds, or than the credit left — on the credit note, or overpaid — less pending refunds; the message names the most that can still be refunded), `422 refund_id: invalid` (another document's); `409 conflict` (not an issued invoice or a credit note for one), `409 currency_mismatch` (the credit note and the invoice in different currencies), `409 busy` (another refund of the invoice is being made), `409 refund_unavailable` (the plugin lacks `payments.refund`, or a Stripe payment without a payment intent), `409 payments_not_configured`. `refund_id` (a UUID, new by default) makes it idempotent: the same again refunds nothing more and asks about a pending one. |
 | POST | `/api/companies/:cid/invoices/:id/refunds/:refund/resolve` | `{ outcome: "refunded" \| "not_refunded", reference?, date?, note }` | The credit note (as above). Closes a refund that stayed `pending` for a day, after checking the provider's dashboard: `refunded` records it like a confirmed refund with the provider's `reference` (1–200 characters) and `date` (from the day it was asked for to today, after any import cut-over); `not_refunded` fails it, freeing the credit it held. `note` (1–500 characters, kept encrypted with the refund) is required. Owner or admin; API tokens need the `full` scope. `409 too_early` (asked for less than a day ago), `409 period_locked` (`date` in a VAT period already filed), `409 not_pending`, `409 busy`, `404` (not this credit note's refund); `422 outcome \| reference \| date \| note`. Either way the refund id is spent: it is never asked about again. Audit `payments.refund_resolved` with the ids and the outcome. |
-| GET | `/api/pay/:install/:invoice/:token` | public | An on-demand provider's pay page: `{ seller, number, currency, total, due, provider }` (`provider`: the plugin's name), after checking (and capturing) what the customer paid. `404 not_found` for any link that is not the invoice's active on-demand link, or when the plugin lost its background grant |
+| GET | `/api/pay/:install/:invoice/:token` | public | An on-demand provider's pay page (`install`: a plugin's install, or the company for Stripe): `{ seller, number, currency, total, due, provider }` (`provider`: the plugin's name, or `Stripe`), after checking (and capturing) what the customer paid. `404 not_found` for any link that is not the invoice's active on-demand link, or when the plugin (or Stripe) lost its grant |
 | POST | `/api/pay/:install/:invoice/:token` | public, `{ lang?: "en" \| "ar" }` | `{ url }`: the provider's payment page for the amount due now (computed here, never taken from the request). `409 nothing_due`; `409 busy` while another click on the same invoice is being handled; `424 payment_error` while an earlier session cannot be checked; `502 provider_failed` |
 
 Creating the link of an on-demand plugin calls nothing at the provider: it needs the plugin's background
@@ -1110,9 +1133,15 @@ link is still synced for 24 hours (a Checkout session opened on it can still be 
 that started after that window succeeds; while such a link cannot be checked, creating a new link fails
 with `424 payment_error`. A replaced link Stripe no longer knows (another account or mode since) is no
 longer checked: it is written to the audit log as `payments.link_unreadable` for manual reconciliation.
-Each Stripe payment is recorded once, by its payment intent id. An active link Stripe cannot read fails the
-sync (and a new link), after what the other links reported was recorded. Stripe counts BHD, JOD, KWD, OMR and TND in
-thousandths and those amounts are converted accordingly; zero-decimal currencies (JPY, KRW…) are refused. A
+Each Stripe payment is recorded once, by its payment intent id, dated (UAE time) when its charge was made
+(the session's creation when Stripe gives no charge). An active link Stripe cannot read fails the
+sync (and a new link), after what the other links reported was recorded; why a check failed is kept as
+`online_payment.last_error` and shown to staff until a check succeeds. Stripe counts BHD, JOD, KWD, OMR and TND in
+thousandths and those amounts are converted accordingly (stored at the invoice's two decimals); zero-decimal
+currencies (JPY, KRW…) are refused (`409 currency_unsupported`). A Stripe payment above what is still due
+(a link paid after a manual payment) is recorded — the money is in the bank — and the excess shows as
+`overpaid` on the invoice and the customer, is audited as `payments.overpaid` and emailed to owners and
+admins; *Refund overpayment* on the invoice gives it back to the card (above). A
 payment plugin's link is synced through its `payment_status` and each payment it reports is recorded once by
 provider and its reference (two providers may use the same reference; a payment without a provider, such
 as a manual one, is the same receipt only with the same reference and amount), never more than is due (a larger one is written to the

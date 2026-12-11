@@ -132,11 +132,36 @@
 		}))
 	]);
 
-	/** The online payments of the invoice a credit note corrects, with what each can still refund. */
-	async function loadReceipts(original: string) {
-		const o = await get<Invoice>(`/api/companies/${cid}/invoices/${original}`);
+	/** An invoice's online payments, with what each can still refund. */
+	function receiptsOf(o: Invoice) {
 		const taken = (p: Payment) => (o.online_refunds ?? []).filter((r) => r.payment_id === p.id && r.status !== 'failed').reduce((a, r) => a + Number(r.amount), 0);
 		return o.payments.filter((p) => p.online && p.provider && p.reference && !p.applied_with).map((p) => ({ p, left: cents(Number(p.amount) - taken(p)) })).filter((r) => r.left > 0);
+	}
+
+	/** The online payments of the invoice a credit note corrects. */
+	async function loadReceipts(original: string) {
+		return receiptsOf(await get<Invoice>(`/api/companies/${cid}/invoices/${original}`));
+	}
+
+	// Paid beyond an invoice's total (a payment link paid after a manual payment): refunded to the original
+	// payment without a credit note. Refunds of it waiting for their provider hold part of it.
+	let overOpen = $state(false);
+	const overLeft = $derived(cents(Number(inv?.overpaid ?? 0) - refunds.filter((r) => !r.credit_note_id && r.status === 'pending').reduce((a, r) => a + Number(r.amount), 0)));
+
+	function openOver() {
+		if (!inv) return;
+		receipts = receiptsOf(inv);
+		refundTo = receipts[0]?.p.id ?? '';
+		pickRefund(refundTo);
+		payError = '';
+		refundId = crypto.randomUUID();
+		overOpen = true;
+	}
+
+	function submitOver(e: SubmitEvent) {
+		e.preventDefault();
+		if (!isDecimal(pay.amount, 2) || Number(pay.amount) <= 0) return (payError = 'invalid_decimal');
+		refundOnline();
 	}
 
 	async function openPay() {
@@ -150,15 +175,16 @@
 	}
 
 	function pickRefund(to: string) {
+		const cap = credit ? creditLeft : overLeft;
 		const r = receipts.find((x) => x.p.id === to);
-		pay.amount = (r ? Math.min(r.left, creditLeft) : creditLeft).toFixed(2);
+		pay.amount = (r ? Math.min(r.left, cap) : cap).toFixed(2);
 	}
 
 	async function refundOnline() {
 		busy = 'pay';
 		try {
 			const res = await post<Invoice>(`${base}/refunds`, { payment_id: refundTo, amount: pay.amount, refund_id: refundId });
-			[inv, refunds, payOpen] = [res, res.online_refunds ?? [], false];
+			[inv, refunds, payOpen, overOpen] = [res, res.online_refunds ?? [], false, false];
 			const status = refunds.find((r) => r.id === refundId)?.status;
 			if (status === 'failed') toast(t('rf.failed'), 'err');
 			else toast(t(status === 'refunded' ? 'cr.refunded' : 'rf.sent'));
@@ -433,7 +459,7 @@
 										{#if canWrite()}<button class="btn sm ghost danger" onclick={deactivateLink} disabled={!!busy}>{t('olp.deactivate')}</button>{/if}
 									</div>
 									{#if link.on_demand}
-										{@const name = providers.find((p) => `plugin:${p.install}` === link.provider)?.name ?? t('plg.pay_provider')}
+										{@const name = link.provider === 'stripe' ? 'Stripe' : (providers.find((p) => `plugin:${p.install}` === link.provider)?.name ?? t('plg.pay_provider'))}
 										<p class="small muted">{t('plg.pay_on_demand', { name })}</p>
 									{:else}
 										<p class="small muted">
@@ -462,7 +488,7 @@
 									<span class="num strong">{money(r.amount, inv.currency)}</span>
 									{#if r.message}<span class="muted">{r.message}</span>{/if}
 								</p>
-								{#if credit && stuck(r)}
+								{#if stuck(r) && (credit || !r.credit_note_id)}
 									<div class="alert warn stack tight small">
 										<span>{t('rf.stuck', { date: dateTime(r.created_at) })}</span>
 										{#if isAdmin()}<button class="btn sm" onclick={() => openClose(r)} disabled={!!busy}>{t('rf.close')}</button>{/if}
@@ -503,6 +529,15 @@
 							<div class="row between strong">
 								<span>{credit ? t('cr.left') : t('tot.due')}</span><span class="num">{money(inv.totals.due, inv.currency)}</span>
 							</div>
+							{#if !credit && inv.online_payment?.last_error}
+								<p class="small err" role="alert">{t('olp.check_failed', { message: inv.online_payment.last_error })}</p>
+							{/if}
+							{#if !credit && Number(inv.overpaid ?? 0) > 0}
+								<div class="alert info stack tight small">
+									<span>{t('ovp.banner', { amount: money(inv.overpaid, inv.currency) })}</span>
+									{#if canWrite() && overLeft > 0}<button class="btn sm" onclick={openOver} disabled={!!busy}>{t('ovp.refund')}</button>{/if}
+								</div>
+							{/if}
 							{#if credit && canWrite() && creditLeft > 0}
 								<p class="small muted">{t('cr.hint')}</p>
 								<div class="row wrap">
@@ -537,6 +572,18 @@
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (payOpen = false)}>{t('common.cancel')}</button>
 			<button type="submit" class="btn primary" disabled={busy === 'pay'}>{refundTo ? t('rf.send') : credit ? t('cr.refund') : t('pay.add')}</button>
+		</div>
+	</form>
+</Modal>
+
+<Modal bind:open={overOpen} title={t('ovp.refund')}>
+	<form class="stack" onsubmit={submitOver} novalidate>
+		<p class="small muted">{t('ovp.explain', { amount: money(String(overLeft), inv?.currency) })}</p>
+		<Picker id="ovp-to" label={t('rf.to')} bind:value={refundTo} options={refundOpts.slice(1)} onchange={pickRefund} />
+		<Field id="ovp-amount" label={t('pay.amount')} bind:value={pay.amount} inputmode="decimal" dir="ltr" error={payError} />
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (overOpen = false)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={busy === 'pay' || !refundTo}>{t('rf.send')}</button>
 		</div>
 	</form>
 </Modal>

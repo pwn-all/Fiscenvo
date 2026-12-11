@@ -46,10 +46,14 @@ export function toast(text: string, kind: Toast['kind'] = 'ok') {
 }
 
 /** Human message for any thrown error, translated by API error code. */
+/** Codes too generic to say what went wrong: the server's own message says more. */
+const GENERIC = ['conflict', 'bad_request', 'payment_error', 'payment_refused', 'stripe_key_rejected'];
+
 export function errorText(e: unknown): string {
 	if (e instanceof ApiError) {
 		const msg = tc('err', e.error);
-		return msg === e.error ? e.message || t('err.unknown') : msg;
+		if (msg === e.error || (GENERIC.includes(e.error) && e.message)) return e.message || t('err.unknown');
+		return msg;
 	}
 	return t('err.unknown');
 }

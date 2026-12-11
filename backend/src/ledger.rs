@@ -429,7 +429,33 @@ fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<(Date, Dec
         .collect()
 }
 
+/// Money paid beyond an invoice's total and refunded to the original payment (docs/API.md "Online
+/// payments"): it leaves the bank and clears the customer's credit; sales and VAT never had it. The same
+/// on either basis; after the cut-over only for an imported invoice.
+fn overpayment_refunds(s: &Stored, after: Option<Date>) -> Vec<Posting> {
+    let reference = s.number.clone().unwrap_or_default();
+    let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
+    let fx = s.doc.fx();
+    s.doc
+        .online_refunds
+        .iter()
+        .filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
+        .filter_map(|r| Some((v::parse_date(r.date.as_deref()?)?, round2(r.amount * fx))))
+        .filter(|(d, _)| after.is_none_or(|c| *d > c))
+        .map(|(d, aed)| {
+            let lines = vec![PostLine::debit(acct::RECEIVABLES, aed), PostLine::credit(acct::BANK, aed)];
+            entry(d, "refund", s.id, &reference, &format!("Overpayment refunded: {who}"), lines)
+        })
+        .collect()
+}
+
 pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
+    let mut out = document_postings(s, basis);
+    out.extend(overpayment_refunds(s, s.imported));
+    out
+}
+
+fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     if let Some(cutover) = s.imported {
         return imported_invoice_postings(s, cutover);
     }
@@ -2397,6 +2423,29 @@ mod tests {
         assert_eq!(revenue(Basis::Accrual, "2026-11-01", "2026-11-30"), d("800"));
         assert_eq!(revenue(Basis::Cash, "2026-11-01", "2026-11-30"), d("1000"));
         assert_eq!(revenue(Basis::Cash, "2026-12-01", "2026-12-31"), d("-200"), "the refund month");
+    }
+
+    #[test]
+    fn a_refunded_overpayment_leaves_the_bank_and_clears_the_credit() {
+        // 1,050 due, paid 100 by hand and 1,050 by card; the extra 100 refunded to the card in December.
+        let mut inv = invoice("invoice", "2026-11-01", "1000", None, &[("2026-11-10", "100"), ("2026-11-12", "1050")]);
+        inv.doc.online_refunds.push(crate::payments::OnlineRefund {
+            amount: d("100"),
+            status: "refunded".into(),
+            date: Some("2026-12-03".into()),
+            ..Default::default()
+        });
+        let ch = chart0();
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let ps = invoice_postings(&inv, basis);
+            all_balanced(&ps);
+            let tb = trial_balance(&ps, &ch, day("2026-12-31"), basis);
+            let bank = tb.rows.iter().find(|r| r.code == acct::BANK).unwrap();
+            assert_eq!(bank.debit - bank.credit, d("1050"), "{basis:?}");
+            assert!(tb.rows.iter().all(|r| r.code != acct::RECEIVABLES), "{basis:?}: no credit left on the customer");
+            let revenue = pl_of(&ps, &ch, day("2026-11-01"), day("2026-12-31"), basis).revenue;
+            assert_eq!(revenue, d("1000"), "{basis:?}: no sales change");
+        }
     }
 
     #[test]

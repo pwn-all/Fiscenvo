@@ -129,6 +129,8 @@ export type Company = {
 };
 
 export type Customer = {
+	/** On GET: invoices paid beyond their total and not refunded (a credit on the customer). */
+	overpaid?: { invoice_id: string; number: string | null; currency: string; amount: string }[];
 	id: string;
 	created_at: string;
 	updated_at: string;
@@ -175,7 +177,9 @@ export type Payment = { id: string; date: string; amount: string; method: string
 /** A refund of an online payment through its provider, kept on the invoice that holds the payment (docs/API.md). */
 export type OnlineRefund = {
 	id: string;
-	credit_note_id: string;
+	/** The credit note it is booked on; null for an overpayment refunded (booked on the invoice on `date`). */
+	credit_note_id: string | null;
+	date?: string | null;
 	payment_id: string;
 	provider: string;
 	payment_reference: string;
@@ -252,6 +256,8 @@ export type Invoice = InvoiceInput & {
 	online_payment?: OnlinePayment;
 	/** Refunds of its online payments through their provider; on a credit note (GET), its own. */
 	online_refunds?: OnlineRefund[];
+	/** Paid beyond the total and not refunded: a credit on the customer. */
+	overpaid?: string;
 	/** Brought over from another app at this cut-over date: never e-invoiced here, not in VAT returns. */
 	imported_cutover?: string | null;
 	created_at: string;
@@ -600,8 +606,11 @@ export type OnlinePayment = {
 	last_checked_at?: string;
 	/** An on-demand provider: `url` is Fiscenvo's lasting pay link; each click opens a session for what is due then. */
 	on_demand?: boolean;
+	/** Why the last check of its links failed, until one succeeds. */
+	last_error?: string | null;
 };
-export type PaymentSettings = { provider: 'none' | 'stripe'; has_secret_key: boolean; mode: 'test' | 'live' | null };
+/** `on_demand`: Stripe links are Fiscenvo's pay page (PLUGIN_KEY set), else Stripe Payment Links. */
+export type PaymentSettings = { provider: 'none' | 'stripe'; has_secret_key: boolean; mode: 'test' | 'live' | null; on_demand?: boolean };
 
 export type ChatAction = { tool: string; ok: boolean; summary: string; link?: string };
 /** A critical action the assistant prepared; the user confirms or cancels it. */

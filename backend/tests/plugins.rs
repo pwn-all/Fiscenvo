@@ -156,7 +156,10 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
                 async { tokio::time::sleep(std::time::Duration::from_secs(3)).await }
             }),
         )
-        .route("/v1/prices", post(|| async { axum::Json(json!({ "id": "price_1" })) }))
+        .route(
+            "/v1/prices",
+            post(|| async { axum::Json(json!({ "id": "price_1" })) }).get(|| async { axum::Json(json!({ "data": [] })) }),
+        )
         .route(
             "/v1/payment_links",
             post(|| async { axum::Json(json!({ "id": "plink_1", "url": "https://buy.stripe.com/test_1" })) }),
@@ -900,7 +903,6 @@ async fn a_payment_is_refunded_through_its_provider() {
     let refunds = format!("{base}/invoices/{cn}/refunds");
     for (body, field) in [
         (json!({ "payment_id": Uuid::now_v7(), "amount": "100" }), "payment_id"),
-        (json!({ "payment_id": receipt, "amount": "1050.01" }), "amount"),
         (json!({ "payment_id": receipt, "amount": "0.001" }), "amount"),
     ] {
         let (status, err) = w.owner.call("POST", &refunds, Some(body)).await;
@@ -910,11 +912,25 @@ async fn a_payment_is_refunded_through_its_provider() {
             "{err}"
         );
     }
-    let (status, _) = w
+    let (status, err) =
+        w.owner.call("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "1050.01" }))).await;
+    assert_eq!(
+        (status, err["error"].as_str(), err["message"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("refund_exceeds"),
+            Some("At most 1050.00 AED can still be refunded from this payment")
+        )
+    );
+    let (status, err) = w
         .owner
         .call("POST", &format!("{base}/invoices/{inv}/refunds"), Some(json!({ "payment_id": receipt, "amount": "1" })))
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "a refund comes from a credit note");
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("refund_exceeds")),
+        "on the invoice itself only what was paid beyond its total"
+    );
     *w.fake.refund.lock().unwrap() = "pending".into();
     let rid = Uuid::now_v7();
     let ask = json!({ "payment_id": receipt, "amount": "400", "refund_id": rid });
@@ -1761,7 +1777,13 @@ async fn two_updates_at_once_cannot_both_apply() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn plugin_payments_are_told_apart_by_provider_and_never_lost() {
-    let Some(mut w) = world(|c| c.stripe_api_url = format!("http://{}", c.plugins.test_hosts[0].1)).await else {
+    // Stripe Payment Links (no PLUGIN_KEY, so not on demand): an active link Stripe cannot read.
+    let Some(mut w) = world(|c| {
+        c.stripe_api_url = format!("http://{}", c.plugins.test_hosts[0].1);
+        c.plugins.key = None;
+    })
+    .await
+    else {
         return;
     };
     let base = w.base.clone();
