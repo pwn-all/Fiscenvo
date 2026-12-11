@@ -513,6 +513,18 @@ async fn delete_account(
     if reconciled > 0 {
         return Err(AppError::conflict("reconciled", "Undo the reconciled lines of this account first"));
     }
+    // Record retention: lines with an amendment history (voided ones included) are kept, so their account is.
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM bank_transactions t WHERE t.account_id = $1 AND (t.voided_at IS NOT NULL \
+         OR EXISTS (SELECT 1 FROM revisions r WHERE r.company_id = $2 AND r.kind = 'bank_transactions' AND r.record_id = t.id)))",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?;
+    if kept {
+        return Err(AppError::conflict("lines_kept", "This account has lines kept for record retention"));
+    }
     sqlx::query("DELETE FROM bank_accounts WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
@@ -1267,6 +1279,8 @@ async fn apply_match(
     by: Option<&str>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
+    // Reconciling posts (or unposts) on the line's date; ignoring posts nothing and stays allowed.
+    crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
     if links.iter().any(|l| l.kind == "payout") {
         return match links.as_slice() {
             [l] => match_payout(st, ctx, t, a, l.id).await,
@@ -1521,6 +1535,7 @@ async fn match_tx(
 
 async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
+    crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
     let lease = lock_line(st, t).await?;
     let done: AppResult<()> = async {
         // The undo is of the links as they are now: a match may have completed since the line was read.
@@ -1601,6 +1616,7 @@ async fn categorise_tx(
     rule: Option<Uuid>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
+    crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
     if !matches!(t.data.status(), "unmatched" | "categorised") {
         return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
     }
@@ -1669,6 +1685,7 @@ async fn expense_for_line(
 ) -> AppResult<expenses::StoredExpense> {
     ctx.require(Role::Accountant)?;
     require_open(t)?;
+    crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
     if t.data.amount >= Decimal::ZERO {
         return Err(AppError::conflict("not_money_out", "Only money paid out becomes an expense"));
     }

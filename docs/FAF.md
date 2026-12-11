@@ -31,7 +31,8 @@ other sources differ from it, Fiscenvo follows the FTA document. See the open po
 - Commas and line breaks inside a value are replaced with spaces, because the FTA document forbids
   the separator inside fields. Strings are cut to the lengths the document gives (`String[n]`).
 - Dates are `DD-MM-YYYY`. A missing date is the FTA default `31-12-9999`.
-- Amounts have two decimals and no thousands separator. Credit notes are negative.
+- Amounts have two decimals and no thousands separator. Credit notes are negative; a zero is always
+  `0.00`, never `-0.00` (a credit note line without VAT).
 - Without a foreign currency, the currency code is `XXX` and the foreign-currency amounts are
   `0.00`, which are the FTA defaults.
 

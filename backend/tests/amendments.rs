@@ -375,24 +375,30 @@ async fn amendments_keep_before_and_after() {
         .unwrap();
     assert_eq!(left, 0);
 
-    // --- A booked expense is voided and kept; one that never reached the books is purged ------------------
+    // --- An expense ever in the books is voided and kept, even after an edit sent it back for approval;
+    // one that never reached the books is purged ------------------------------------------------------------
+    let acc_email = format!("acc-{run}@falcon.ae");
+    let invite =
+        ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": acc_email, "role": "accountant" }))).await;
+    let mut clerk = Browser::new(&app);
+    clerk.register("Omar Accountant", &acc_email, PW).await;
+    clerk.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let rules = json!({ "enabled": true, "threshold_aed": "10000" });
+    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(rules)).await;
     let expense = |description: &str| {
         json!({ "date": "2026-12-03", "supplier_name": "DEWA", "description": description, "category": "utilities",
                 "currency": "AED", "net_amount": "400", "vat_amount": "20", "treatment": "standard" })
     };
     let booked = ceo.ok("POST", &format!("{base}/expenses"), Some(expense("Electricity"))).await;
     let booked_id = booked["id"].as_str().unwrap().to_string();
-    ceo.ok("PUT", &format!("{base}/expenses/{booked_id}"), Some(expense("Electricity, December"))).await;
-    let pending = ceo.ok("POST", &format!("{base}/expenses"), Some(expense("Water"))).await;
+    assert_eq!(booked["approval"], Value::Null, "the owner books directly");
+    let edited = clerk.ok("PUT", &format!("{base}/expenses/{booked_id}"), Some(expense("Electricity, December"))).await;
+    assert_eq!(edited["approval"], "pending", "the accountant's edit goes back to the approvers");
+    let pending = clerk.ok("POST", &format!("{base}/expenses"), Some(expense("Water"))).await;
     let pending_id = pending["id"].as_str().unwrap().to_string();
-    // As if it waited for an approver: never in the books.
-    sqlx::query("UPDATE expenses SET approval = 'pending' WHERE id = $1::uuid")
-        .bind(&pending_id)
-        .execute(&db)
-        .await
-        .unwrap();
+    assert_eq!(pending["approval"], "pending", "never in the books");
     for id in [&booked_id, &pending_id] {
-        ceo.ok("DELETE", &format!("{base}/expenses/{id}"), None).await;
+        clerk.ok("DELETE", &format!("{base}/expenses/{id}"), None).await;
     }
     let listed = ceo.ok("GET", &format!("{base}/expenses"), None).await;
     assert!(!listed.as_array().unwrap().iter().any(|e| e["id"] == booked_id.as_str()), "out of the books");
@@ -416,10 +422,97 @@ async fn amendments_keep_before_and_after() {
         .collect();
     assert!(ids.contains(&booked_id) && !ids.contains(&pending_id), "{ids:?}");
     assert_eq!(ceo.ok("GET", &hist("expenses", &booked_id), None).await.as_array().unwrap().len(), 1, "history kept");
-    // Restoring brings it back to the books.
+    // Restoring brings it back as it was deleted: waiting for approval.
     ceo.ok("POST", &format!("{base}/trash/expense/{booked_id}/restore"), None).await;
     assert_eq!(
         ceo.ok("GET", &format!("{base}/expenses/{booked_id}"), None).await["description"],
         "Electricity, December"
     );
+
+    // --- A bank account whose lines are kept for retention is not deleted with them ---------------------
+    let acc_id = acc["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo.call("DELETE", &format!("{bank}/accounts/{acc_id}"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("lines_kept")), "R3 has a history");
+    let lines = ceo.ok("GET", &format!("{bank}/transactions"), None).await;
+    assert!(lines["items"].as_array().unwrap().iter().any(|t| t["id"] == line_id.as_str()));
+
+    // --- Nothing reaches a filed VAT period: payments, bank reconciliation, stock, stamp costs, POS -------
+    let today = fiscenvo::filings::today();
+    let day = today.to_string();
+    // Before the current period is filed: a payment, a categorised bank line, goods, stamps and a till.
+    let paid = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{inv_id}/payments"),
+            Some(json!({ "date": day, "amount": "100", "method": "30" })),
+        )
+        .await;
+    let pid = paid["payments"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+    let csv = format!(
+        "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+         {d};PARKING;T1;100.00;;800.00\n{d};FUEL;T2;50.00;;750.00\n",
+        d = format!("{:02}/{:02}/{}", today.day(), u8::from(today.month()), today.year())
+    );
+    ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(json!({ "content": csv, "filename": "s2" })))
+        .await;
+    let lines = ceo.ok("GET", &format!("{bank}/transactions"), None).await;
+    let line = |r: &str| {
+        lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == r).expect(r)["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (t1, t2) = (line("T1"), line("T2"));
+    ceo.ok("POST", &format!("{bank}/transactions/{t1}/categorise"), Some(json!({ "account": "6600" }))).await;
+    let paper = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Paper", "item_type": "G", "unit_code": "H87", "price": "10", "hs_code": "480256",
+                         "track_stock": true })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let excise = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                         "activities": ["importer"] });
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(excise)).await;
+    let cigs = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Falcon Gold 20s", "sku": "FG20", "item_type": "G", "unit_code": "H87", "price": "30",
+                         "hs_code": "240220", "track_stock": true,
+                         "excise": { "category": "cigarettes", "retail_price": "24", "content": "20", "stamps": true } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let till = ceo.ok("POST", &format!("{base}/pos/sessions"), Some(json!({ "float": "0" }))).await;
+    let sid = till["id"].as_str().unwrap().to_string();
+    let now = format!("{base}/filings/vat/{}", today.replace_day(1).unwrap());
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{now}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{now}/approve"), None).await;
+    ceo.ok("POST", &format!("{now}/mark-filed"), Some(json!({ "reference": "FTA-VAT-NOW", "filed_at": day }))).await;
+
+    let locked = |(status, err): (StatusCode, Value)| (status, err["error"].as_str().map(str::to_string));
+    let want = (StatusCode::CONFLICT, Some("period_locked".to_string()));
+    let pay = json!({ "date": day, "amount": "10", "method": "30" });
+    assert_eq!(locked(ceo.call("POST", &format!("{base}/invoices/{inv_id}/payments"), Some(pay)).await), want);
+    assert_eq!(locked(ceo.call("DELETE", &format!("{base}/invoices/{inv_id}/payments/{pid}"), None).await), want);
+    let six = json!({ "account": "6600" });
+    assert_eq!(locked(ceo.call("POST", &format!("{bank}/transactions/{t2}/categorise"), Some(six)).await), want);
+    assert_eq!(locked(ceo.call("POST", &format!("{bank}/transactions/{t1}/reset"), None).await), want);
+    ceo.ok("POST", &format!("{bank}/transactions/{t2}/ignore"), Some(json!({ "ignored": true }))).await; // posts nothing
+    let receipt = json!({ "kind": "receipt", "date": day, "quantity": "5", "unit_cost": "2" });
+    assert_eq!(locked(ceo.call("POST", &format!("{base}/items/{paper}/movements"), Some(receipt)).await), want);
+    let stamps = |cost: Option<&str>| json!({ "item_id": cigs, "first": "AE000000001", "last": "AE000000009", "date": day, "cost": cost });
+    assert_eq!(locked(ceo.call("POST", &format!("{base}/excise/stamps"), Some(stamps(Some("5")))).await), want);
+    ceo.ok("POST", &format!("{base}/excise/stamps"), Some(stamps(None))).await; // without a cost nothing is posted
+    let close = json!({ "counted": "0" });
+    assert_eq!(locked(ceo.call("POST", &format!("{base}/pos/sessions/{sid}/close"), Some(close)).await), want);
 }

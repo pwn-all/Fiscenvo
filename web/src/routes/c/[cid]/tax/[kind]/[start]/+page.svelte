@@ -54,7 +54,11 @@
 	function apply(next: Filing) {
 		f = next;
 		const a: Record<string, string> = { ...next.adjustments };
-		for (const b of next.vat?.boxes ?? []) if (VAT_ADJUSTABLE_BOXES.includes(b.box) && b.adjustment !== null) a[b.box] ??= b.adjustment;
+		// Box 7 is entered in its VAT column: the form has no adjustment column there.
+		for (const b of next.vat?.boxes ?? []) {
+			const v = b.box === '7' ? b.vat : b.adjustment;
+			if (VAT_ADJUSTABLE_BOXES.includes(b.box) && v !== null) a[b.box] ??= v;
+		}
 		adj = a;
 		notes = next.notes ?? '';
 		sbr = next.ct?.sbr_elected ?? false;
@@ -198,6 +202,11 @@
 
 <svelte:head><title>{title} · {t('app.name')}</title></svelte:head>
 
+{#snippet adjInput(id: string, column: string)}
+	<input class="adj" aria-label="{column} {id}" inputmode="decimal" dir="ltr" bind:value={adj[id]} aria-invalid={!!adjErrors[id]} />
+	{#if adjErrors[id]}<span class="err block">{tc('v', adjErrors[id])}</span>{/if}
+{/snippet}
+
 <div class="page">
 	<a class="small back" href="/c/{cid}/tax">← {t('nav.tax')}</a>
 
@@ -275,20 +284,18 @@
 												{#if FTA_PREFILLED_BOXES.includes(id)}<span class="hint block">{t('fw.fta_prefilled')}</span>{/if}
 											</td>
 											<td class="num">{show(b?.amount)}</td>
-											<td class="num">{show(b?.vat)}</td>
+											<td class="num">
+												{#if id === '7' && editable}
+													{@render adjInput(id, t('fw.col_vat'))}
+												{:else}
+													{show(b?.vat)}
+												{/if}
+											</td>
 											<td class="num">
 												{#if !b || b.adjustment === null}
 													—
 												{:else if editable && VAT_ADJUSTABLE_BOXES.includes(id)}
-													<input
-														class="adj"
-														aria-label="{t('fw.col_adjustment')} {id}"
-														inputmode="decimal"
-														dir="ltr"
-														bind:value={adj[id]}
-														aria-invalid={!!adjErrors[id]}
-													/>
-													{#if adjErrors[id]}<span class="err block">{tc('v', adjErrors[id])}</span>{/if}
+													{@render adjInput(id, t('fw.col_adjustment'))}
 												{:else}
 													{money(adj[id] ?? b.adjustment)}
 												{/if}

@@ -1088,6 +1088,8 @@ async fn close(
     e.opt_text("note", &req.note, 500);
     e.opt_text("override_reason", &req.override_reason, 500);
     e.finish()?;
+    // Cash over and short posts on the closing day (`over_short`), so not into a filed VAT period.
+    crate::filings::ensure_unlocked(&st.db, ctx.id, crate::filings::today()).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut s = lock_session(&mut tx, &ctx, id).await?;
     // A sale still being issued is dropped (it fails) rather than landing after the count: once the session

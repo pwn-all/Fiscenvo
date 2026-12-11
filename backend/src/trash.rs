@@ -2,8 +2,9 @@
 //! `deleted_at`; the row stays encrypted (and is re-encrypted on key rotation) until it is purged
 //! automatically 30 days later. There is deliberately no manual "delete forever".
 //!
-//! Records that were in the books are never purged: a deleted expense that was booked (not pending or
-//! rejected) is voided, out of the books and returns, and kept with its amendment history (UAE record
+//! Records that were in the books are never purged: a deleted expense that was ever booked (even if a
+//! later edit sent it back for approval; `expenses.ever_booked`) is voided, out of the books and returns,
+//! and kept with its amendment history (UAE record
 //! keeping: 5 years after the tax period for VAT, 7 for Corporate Tax, up to 15 for real estate; see
 //! docs/API.md "Trash"). Issued invoices, journals, reconciled bank lines and approved payroll runs
 //! cannot be deleted at all.
@@ -105,7 +106,7 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         ),
         (
             "expense",
-            "SELECT t.id, t.data, t.deleted_at, u.name, t.approval IS NULL AS kept FROM expenses t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+            "SELECT t.id, t.data, t.deleted_at, u.name, t.ever_booked AS kept FROM expenses t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
         ),
         (
             "document",
@@ -220,10 +221,10 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
     for table in [
         "DELETE FROM customers WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM invoices WHERE deleted_at < now() - interval '30 days' AND status = 'draft' RETURNING id",
-        // Only expenses that never reached the books (pending, rejected); booked ones are kept.
+        // Only expenses that never reached the books; ever-booked ones are kept.
         // shortcut: voided booked records are kept for good; purge them after the retention period only
         // once the company declares which periods apply to it (real estate: 15 years).
-        "DELETE FROM expenses WHERE deleted_at < now() - interval '30 days' AND approval IS NOT NULL RETURNING id",
+        "DELETE FROM expenses WHERE deleted_at < now() - interval '30 days' AND NOT ever_booked RETURNING id",
         "DELETE FROM documents WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM crm_deals WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM crm_notes WHERE deleted_at < now() - interval '30 days' RETURNING id",

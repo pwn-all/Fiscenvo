@@ -105,10 +105,11 @@ line at **posting**:
 | Invoice, credit note | Draft: editable | Issued: immutable | Credit note (or a new invoice) |
 | Journal | – | On save: immutable | Reverse, then a new journal, both dated in an open period |
 | Expense, supplier credit note | Editable until its VAT period is filed (an edit that needs approval goes back to the approvers) | VAT period filed: locked (`409 period_locked`, also for trash and restore) | Supplier credit note, a new expense or a journal dated in an open period |
-| Anything else dated in a filed VAT period | – | Locked where it feeds the return | As above |
+| Anything else dated in a filed VAT period | – | Locked: invoice payments and applied credit (added or removed), bank reconciliation (match, categorise, reset), stock movements, stamp range costs, POS session close (today) | As above |
 
-Deleting a booked expense in an unfiled period voids it: it leaves the books and returns but is kept,
-with its history, and never purged; pending and rejected expenses go to the ordinary 30-day trash
+Deleting an expense that was ever booked (even if an edit sent it back for approval) in an unfiled period
+voids it: it leaves the books and returns but is kept, with its history, and never purged; expenses that
+never left the approval queue go to the ordinary 30-day trash
 ([API.md → Trash](API.md#trash-mandatory-recycle-bin)).
 
 An edit of an unfiled record is not an adjusting posting: the books are derived again from the

@@ -1126,6 +1126,9 @@ pub async fn record_payment_replacing(
     e.text("method", &req.method, 1, 50);
     e.opt_text("reference", &req.reference, 100);
     e.finish()?;
+    if let Some(d) = v::parse_date(&req.date) {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // payments post on their date
+    }
     let pid = Uuid::now_v7();
     s.doc.payments.push(Payment {
         id: pid,
@@ -1221,6 +1224,9 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         e.add("amount", "out_of_range");
     }
     e.finish()?;
+    if let Some(d) = v::parse_date(&date) {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+    }
     let pid = Uuid::now_v7();
     let entry = |with: &Stored| Payment {
         id: pid,
@@ -1266,6 +1272,9 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
             "opening_settlement",
             "This was settled before the move; it is part of the opening balance",
         ));
+    }
+    if let Some(d) = v::parse_date(&payment.date) {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // a filed period keeps its payments
     }
     let removed = payment.applied_with;
     s.doc.payments.retain(|p| p.id != pid);

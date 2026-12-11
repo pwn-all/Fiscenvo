@@ -726,7 +726,12 @@ saved). PDFs are supported with Anthropic, OpenAI and Google; xAI, Qwen and Deep
 `409 ai_not_configured` when AI is off.
 
 Writes whose date falls inside a **filed** VAT period are refused with `409 period_locked`. This applies to
-expenses, and to issuing invoices whose tax date (`supply_date` or `issue_date`) is in such a period.
+expenses, to issuing invoices whose tax date (`supply_date` or `issue_date`) is in such a period, to
+recording or removing an invoice payment or applied credit dated in it, to journals, to stock movements
+(manual and purchase-order receipts), to a digital tax stamp range with a cost, to reconciling a bank line
+dated in it (match, categorise, create an expense, reset; ignoring stays allowed) and to closing a POS
+session while today is in it (cash over and short posts on the closing day). See docs/LEDGER.md,
+"Amendments".
 
 ## Tax settings (compliance calendar)
 
@@ -775,6 +780,8 @@ type AiFinding = { severity: "info" | "warning" | "error"; title: string; detail
 
 type VatBox = { box: "1a"|"1b"|"1c"|"1d"|"1e"|"1f"|"1g"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"10"|"11"|"12"|"13"|"14";
                 amount: string | null; vat: string | null; adjustment: string | null };
+// Box 7 (adjustments to goods imported) has no adjustment column on the VAT 201 form: adjustments["7"] is
+// its VAT, counted once in box 8's VAT; its `adjustment` is null.
 type Filing = {
   kind: "vat" | "ct" | "excise"; period_start: string; period_end: string; due_date: string; status: FilingStatus;
   checklist: ChecklistItem[];       // VAT items: sales_complete, purchases_complete, imports_reverse_charge,
@@ -893,13 +900,15 @@ type TrashItem = { type: "customer" | "invoice" | "expense" | "document" | "deal
                    kept: boolean };
 ```
 
-**Record retention.** Only what never reached the books is purged. Deleting an expense that was booked
-(not pending or rejected approval) **voids** it: it leaves the books, the VAT return, the FAF and the
+**Record retention.** Only what never reached the books is purged. Deleting an expense that was ever
+booked **voids** it, also when a later edit sent it back for approval (`expenses.ever_booked`, set by the
+database whenever the expense is booked and never cleared): it leaves the books, the VAT return, the FAF and the
 Corporate Tax figures at once, but stays in the trash with its amendment history, `kept: true` and no
 purge date; restoring it brings it back. Everything else that was booked cannot be deleted at all:
 issued invoices and credit notes (`409`), journals (reverse them), reconciled bank lines (undo the
 reconciliation first; the line and its history stay, also when its import is undone afterwards: a line
-with an amendment history is voided and kept, see [BANK.md](BANK.md)), approved payroll runs. Removing a payment from an
+with an amendment history is voided and kept, see [BANK.md](BANK.md); its bank account cannot be deleted
+then, `409 lines_kept`), approved payroll runs. Removing a payment from an
 issued document is an amendment kept in the document's history. UAE law requires records for 5 years
 after the tax period (Federal Decree-Law No. 28 of 2022 on Tax Procedures, Art. 4; Cabinet Decision No.
 74 of 2023, Art. 3), 7 years for Corporate Tax (Federal Decree-Law No. 47 of 2022, Art. 56(1)), 10 for

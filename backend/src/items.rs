@@ -700,6 +700,7 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, mut m
         return Err(AppError::field("excise", "invalid")); // excise events are for excise goods
     }
     if let Some(d) = v::parse_date(&m.date) {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // stock postings land on this date
         crate::excise::ensure_open(st, ctx, d, &[item.id]).await?;
     }
     m.location_id = Some(inventory::location_for(st, ctx, m.location_id).await?);
