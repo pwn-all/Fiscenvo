@@ -53,11 +53,11 @@ impl OnlinePayment {
     }
 }
 
-/// Whether a retired link may still receive a payment. A link past that window is still checked once
-/// more by the next sync (whenever it runs) and only then forgotten.
-fn retired_recently(r: &RetiredLink) -> bool {
+/// Whether a retired link could still receive a payment at `at`. A link past that window is still
+/// checked once more by a sync that starts after it closed, and only then forgotten.
+fn retired_recently(r: &RetiredLink, at: OffsetDateTime) -> bool {
     OffsetDateTime::parse(&r.at, &time::format_description::well_known::Rfc3339)
-        .is_ok_and(|t| OffsetDateTime::now_utc() - t < time::Duration::hours(24))
+        .is_ok_and(|t| at - t < time::Duration::hours(24))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -174,7 +174,10 @@ async fn stripe(
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| stripe_error(format!("Stripe sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        return Err(stripe_error(v["error"]["message"].as_str().unwrap_or("Stripe request failed").to_string()));
+        let message = v["error"]["message"].as_str().unwrap_or("Stripe request failed").to_string();
+        // Unknown to this key (another Stripe account or mode since): asking again never helps.
+        let code = if v["error"]["code"] == "resource_missing" { "payment_not_found" } else { "payment_error" };
+        return Err(AppError::new(StatusCode::FAILED_DEPENDENCY, code, message));
     }
     Ok(v)
 }
@@ -319,7 +322,9 @@ async fn remove_link(
 }
 
 /// Records paid Checkout Sessions of the invoice's active link and of links retired in the last day.
-/// Returns how many payments were added. `force = false` checks at most once a minute per invoice.
+/// Returns how many payments were added. `force = false` checks at most once a minute per invoice;
+/// `force = true` (before a new link is offered) also fails, after recording what it found, while an
+/// earlier link could not be checked, so the amount due is never taken from an inconclusive check.
 pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bool) -> AppResult<usize> {
     let Some(link) = s.doc.online_payment.clone() else { return Ok(0) };
     let mut links: Vec<String> = link.retired.iter().map(|r| r.link_id.clone()).collect();
@@ -339,15 +344,19 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     }
     let settings = load_settings(st, ctx).await?;
     let Ok(key) = require_stripe(&settings) else { return Ok(0) };
-    let mut sessions = Vec::new();
-    let mut unread: HashSet<String> = HashSet::new();
+    let (started, mut sessions) = (OffsetDateTime::now_utc(), Vec::new());
+    let (mut unread, mut gone) = (HashSet::new(), HashSet::new());
     for link_id in links {
         let asked = [("payment_link", link_id.clone()), ("status", "complete".into()), ("limit", "100".into())];
         match stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked).await {
             Ok(found) => sessions.extend(found["data"].as_array().cloned().unwrap_or_default()),
-            // A retired link Stripe no longer knows (another account or mode since) must not block the
-            // invoice forever; the active link's errors still count.
             Err(e) if link.active && link_id == link.link_id => return Err(e),
+            // A retired link Stripe no longer knows (another account or mode since) is never readable
+            // again: stop asking, and leave it to the audit trail for reconciliation.
+            Err(AppError::Api { code: "payment_not_found", .. }) => {
+                tracing::warn!("payments: retired link {link_id} of invoice {} is unknown to Stripe", s.id);
+                gone.insert(link_id);
+            }
             Err(e) => {
                 tracing::warn!("payments: retired link {link_id} of invoice {} not checked: {e:?}", s.id);
                 unread.insert(link_id);
@@ -385,8 +394,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     }
     if let Some(l) = s.doc.online_payment.as_mut() {
         l.last_checked_at = Some(rfc3339(OffsetDateTime::now_utc()));
-        // Forgotten only after a sync that could read it once its payment window had closed.
-        l.retired.retain(|r| retired_recently(r) || unread.contains(&r.link_id));
+        // Forgotten only after a read that started once its payment window had closed.
+        l.retired
+            .retain(|r| !gone.contains(&r.link_id) && (retired_recently(r, started) || unread.contains(&r.link_id)));
     }
     // The amount due changed (or the link was paid): switch off a link that no longer matches it.
     let stale = retire_stale_link(s);
@@ -397,6 +407,13 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         for id in &added {
             invoices::emit_payment(st, ctx, s, *id).await;
         }
+    }
+    if !gone.is_empty() {
+        let event = json!({ "invoice_id": s.id, "count": gone.len() });
+        ctx.audit(&st.db, "payments.link_unreadable", event).await;
+    }
+    if force && !unread.is_empty() {
+        return Err(stripe_error("An earlier payment link of this invoice could not be checked; try again shortly"));
     }
     Ok(added.len())
 }
@@ -445,5 +462,13 @@ mod tests {
         assert!(minor_units(Decimal::ONE, "JPY").is_err());
         assert_eq!(mode(&Some("rk_test_x".into())), Some("test"));
         assert_eq!(mode(&Some("sk_live_x".into())), Some("live"));
+    }
+
+    #[test]
+    fn retired_link_window_is_judged_when_the_sync_started() {
+        let started = OffsetDateTime::now_utc();
+        let r = RetiredLink { link_id: "plink_1".into(), at: rfc3339(started - time::Duration::seconds(86_395)) };
+        assert!(retired_recently(&r, started), "read before its window closed: kept for one more read");
+        assert!(!retired_recently(&r, started + time::Duration::seconds(10)));
     }
 }
