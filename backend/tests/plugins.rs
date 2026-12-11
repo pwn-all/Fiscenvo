@@ -32,20 +32,23 @@ const PW: &str = "correct horse battery staple";
 const TRUSTED: [u8; 32] = [21u8; 32];
 const STRANGER: [u8; 32] = [22u8; 32];
 
-/// The fake payment provider and time API behind `pay.probe.test` and `timeapi.io`.
+/// The fake payment provider and time API behind `pay.probe.test` and `timeapi.io`, and a Stripe that
+/// makes links but cannot be read (`stripe_api_url`).
 #[derive(Default)]
 struct Fake {
     links: Mutex<Vec<Value>>,
     paid: AtomicBool,
     /// The date `payment_status` reports (2026-12-05 when empty).
     date: Mutex<String>,
+    /// Fields that replace those of every `payment_status` answer.
+    report: Mutex<Value>,
     hits: AtomicUsize,
     redirected: AtomicUsize,
 }
 
 async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
     let f = Arc::new(Fake::default());
-    let (a, b, c, d, e) = (f.clone(), f.clone(), f.clone(), f.clone(), f.clone());
+    let (a, b, c, d, e, g) = (f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone());
     let router = Router::new()
         .route(
             "/api/time/current/zone",
@@ -74,8 +77,12 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
                     let link = f.links.lock().unwrap().iter().find(|l| l["id"] == id).cloned().unwrap_or_default();
                     let status = if f.paid.load(Ordering::SeqCst) { "paid" } else { "pending" };
                     let date = Some(f.date.lock().unwrap().clone()).filter(|d| !d.is_empty());
-                    axum::Json(json!({ "status": status, "amount": link["amount"], "currency": link["currency"],
-                                       "date": date.as_deref().unwrap_or("2026-12-05"), "reference": format!("PAY-{id}") }))
+                    let mut out = json!({ "status": status, "amount": link["amount"], "currency": link["currency"],
+                                          "date": date.as_deref().unwrap_or("2026-12-05"), "reference": format!("PAY-{id}") });
+                    for (k, v) in f.report.lock().unwrap().as_object().into_iter().flatten() {
+                        out[k] = v.clone();
+                    }
+                    axum::Json(out)
                 }
             }),
         )
@@ -91,6 +98,24 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
             get(move || {
                 e.hits.fetch_add(1000, Ordering::SeqCst);
                 async { "stolen" }
+            }),
+        )
+        .route(
+            "/slow",
+            get(move || {
+                g.hits.fetch_add(1, Ordering::SeqCst);
+                async { tokio::time::sleep(std::time::Duration::from_secs(3)).await }
+            }),
+        )
+        .route("/v1/prices", post(|| async { axum::Json(json!({ "id": "price_1" })) }))
+        .route(
+            "/v1/payment_links",
+            post(|| async { axum::Json(json!({ "id": "plink_1", "url": "https://buy.stripe.com/test_1" })) }),
+        )
+        .route(
+            "/v1/checkout/sessions",
+            get(|| async {
+                (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({ "error": { "message": "Stripe is down" } })))
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1107,16 +1132,158 @@ async fn one_run_of_a_plugin_at_a_time() {
     let busy = fiscenvo::try_lock(&w.db, &format!("plugin-run:{id}")).await.unwrap().unwrap();
     let (status, err) = w.owner.call("POST", &format!("{base}/plugins/{id}/actions/run"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("plugin_busy")));
-    fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap();
+    assert_eq!(fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap(), 0, "deferred, not run");
     let job = "SELECT state, attempts, run_at > now() FROM plugin_jobs WHERE install_id = $1::uuid ORDER BY created_at";
     let jobs: Vec<(String, i32, bool)> = sqlx::query_as(job).bind(&id).fetch_all(&w.db).await.unwrap();
     assert_eq!(jobs, [("pending".to_string(), 0, true)], "the job waits its turn without using an attempt");
     busy.release().await;
     w.owner.ok("POST", &format!("{base}/plugins/{id}/actions/run"), Some(json!({}))).await;
     sqlx::query(due).bind(&id).execute(&w.db).await.unwrap();
-    fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap();
+    assert_eq!(fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap(), 1);
     let jobs: Vec<(String, i32, bool)> = sqlx::query_as(job).bind(&id).fetch_all(&w.db).await.unwrap();
     assert_eq!(jobs[0], ("done".to_string(), 1, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_request_leaves_the_plugin_busy_until_its_module_stops() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let net = ["ui.extend", "net:pay.probe.test"];
+    let id = w.install(&probe("1.0.0", &net[1..]), PROBE, &TRUSTED, &net).await;
+    w.script(&id, json!([{ "fn": "http", "arg": { "url": "https://pay.probe.test/slow" } }])).await;
+    let run = format!("{}/plugins/{id}/actions/run", w.base);
+    let (mut owner, path) = (w.owner.clone(), run.clone());
+    let request = tokio::spawn(async move { owner.call("POST", &path, Some(json!({}))).await });
+    while w.fake.hits.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The member gave up (the handler is dropped); the module is still running.
+    request.abort();
+    let _ = request.await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, err) = w.owner.call("POST", &run, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("plugin_busy")));
+    w.script(&id, json!([])).await;
+    for _ in 0..50 {
+        if w.owner.call("POST", &run, Some(json!({}))).await.0 == StatusCode::OK {
+            return; // free once the module stopped
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    panic!("the install stayed busy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_updates_at_once_cannot_both_apply() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let id = w.install(&probe("1.0.0", &[]), PROBE, &TRUSTED, &["ui.extend"]).await;
+    // Both updates check against 1.0.0 before either writes: the row is held until both wait for it.
+    let mut hold = w.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM plugin_installs WHERE id = $1::uuid FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let update = |version: &str| {
+        let (mut owner, path) = (w.owner.clone(), format!("{}/plugins", w.base));
+        let body = json!({ "package": package(&probe(version, &[]), PROBE, &TRUSTED), "granted": [] });
+        tokio::spawn(async move { owner.call("POST", &path, Some(body)).await.0 })
+    };
+    let (v2, v3) = (update("2.0.0"), update("3.0.0"));
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE plugin_installs SET version%'",
+        )
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+        if waiting == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    hold.commit().await.unwrap();
+    let mut statuses = [v2.await.unwrap(), v3.await.unwrap()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT], "the second saw a changed install");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_payments_are_told_apart_by_provider_and_never_lost() {
+    let Some(mut w) = world(|c| c.stripe_api_url = format!("http://{}", c.plugins.test_hosts[0].1)).await else {
+        return;
+    };
+    let base = w.base.clone();
+    let granted = ["ui.extend", "payments.provider", "net:pay.probe.test"];
+    let a = w.install(&probe("1.0.0", &granted[1..]), PROBE, &TRUSTED, &granted).await;
+    let mut other = probe("1.0.0", &granted[1..]);
+    other["id"] = json!("test.fiscenvo.probe2");
+    let b = w.install(&other, PROBE, &TRUSTED, &granted).await;
+    let customer = w.customer().await;
+    let paid = |v: &Value| v["payments"].as_array().unwrap().len();
+
+    // A `paid` answer without its currency is unchecked, not unpaid: no second link for money taken.
+    let inv = w.invoice(&customer).await;
+    let path = format!("{base}/invoices/{inv}/payment-link");
+    w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
+    w.fake.paid.store(true, Ordering::SeqCst);
+    *w.fake.report.lock().unwrap() = json!({ "currency": null });
+    let (status, err) = w.owner.call("POST", &path, Some(json!({ "provider": a }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("payment_error")), "{err}");
+    let seen = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!((paid(&seen), seen["online_payment"]["url"].as_str()), (0, Some("https://pay.probe.test/l/L-1")));
+
+    // Two providers may both name a receipt PAY-1: each is recorded once, under the reference it gave.
+    w.fake.paid.store(false, Ordering::SeqCst);
+    *w.fake.report.lock().unwrap() = json!({});
+    let inv = w.invoice(&customer).await;
+    let path = format!("{base}/invoices/{inv}/payment-link");
+    w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
+    w.owner.ok("POST", &path, Some(json!({ "provider": b }))).await;
+    *w.fake.report.lock().unwrap() = json!({ "reference": "PAY-1", "amount": "100.00" });
+    w.fake.paid.store(true, Ordering::SeqCst);
+    let seen = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    let receipts = |v: &Value| {
+        v["payments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["reference"].as_str().unwrap().to_string(), p["provider"].as_str().map(str::to_string)))
+            .collect::<Vec<_>>()
+    };
+    let both =
+        vec![("PAY-1".to_string(), Some(format!("plugin:{a}"))), ("PAY-1".to_string(), Some(format!("plugin:{b}")))];
+    assert_eq!(receipts(&seen), both);
+    // Checked again before a new link: nothing twice. A payment without a provider (a manual one, or an
+    // online one recorded before providers were kept) still matches any provider's reference.
+    let manual = json!({ "date": "2026-12-02", "amount": "10", "method": "30", "reference": "PAY-7" });
+    w.owner.ok("POST", &format!("{base}/invoices/{inv}/payments"), Some(manual)).await;
+    *w.fake.report.lock().unwrap() = json!({ "reference": "PAY-1", "amount": "100.00" });
+    let relinked = w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
+    *w.fake.report.lock().unwrap() = json!({ "reference": "PAY-7", "amount": "100.00" });
+    let relinked2 = w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
+    assert_eq!((paid(&relinked), paid(&relinked2), relinked2["totals"]["due"].as_str()), (3, 3, Some("840.00")));
+
+    // A retired plugin link's payment is saved while the active Stripe link cannot be read; a new link
+    // still waits for Stripe.
+    w.owner
+        .ok(
+            "PUT",
+            &format!("{base}/payment-settings"),
+            Some(json!({ "provider": "stripe", "secret_key": "rk_test_123" })),
+        )
+        .await;
+    w.fake.paid.store(false, Ordering::SeqCst);
+    *w.fake.report.lock().unwrap() = json!({});
+    let inv = w.invoice(&customer).await;
+    let path = format!("{base}/invoices/{inv}/payment-link");
+    w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
+    let stripe = w.owner.ok("POST", &path, Some(json!({}))).await;
+    assert_eq!(stripe["online_payment"]["provider"], "stripe");
+    w.fake.paid.store(true, Ordering::SeqCst);
+    let seen = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!((paid(&seen), seen["payment_status"].as_str()), (1, Some("paid")));
+    let (status, _) = w.owner.call("POST", &path, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::FAILED_DEPENDENCY);
 }
 
 #[tokio::test(flavor = "multi_thread")]

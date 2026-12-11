@@ -220,7 +220,8 @@ async fn compiled(st: &AppState, hash: &str) -> AppResult<Arc<CompiledPlugin>> {
     Ok(c)
 }
 
-/// Runs `export` of the plugin with JSON `input` in a fresh instance.
+/// Runs `export` of the plugin with JSON `input` in a fresh instance. `lease` (the install's run lock) is
+/// released only once the module has stopped, even if the caller is dropped before.
 pub async fn call(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -228,6 +229,7 @@ pub async fn call(
     export: &str,
     input: &Value,
     trigger: Trigger,
+    lease: Option<crate::Lease>,
 ) -> AppResult<Outcome> {
     if !install.runnable(st) {
         return Err(AppError::conflict("plugin_disabled", "This plugin is switched off"));
@@ -247,13 +249,20 @@ pub async fn call(
     });
     let (export, input, h) = (export.to_string(), input.to_string(), host.clone());
     let out = tokio::task::spawn_blocking(move || -> AppResult<String> {
-        let mut plugin = Plugin::new_from_compiled(&c).map_err(|e| failed(e.to_string()))?;
-        if !plugin.function_exists(&export) {
-            return Err(AppError::conflict("not_supported", format!("The plugin does not implement {export}")));
+        let rt = h.rt.clone();
+        let ran = (|| {
+            let mut plugin = Plugin::new_from_compiled(&c).map_err(|e| failed(e.to_string()))?;
+            if !plugin.function_exists(&export) {
+                return Err(AppError::conflict("not_supported", format!("The plugin does not implement {export}")));
+            }
+            plugin
+                .call_with_host_context::<&str, String, Arc<Host>>(&export, &input, h)
+                .map_err(|e| failed(format!("{e:#}")))
+        })();
+        if let Some(lease) = lease {
+            rt.block_on(lease.release());
         }
-        plugin
-            .call_with_host_context::<&str, String, Arc<Host>>(&export, &input, h)
-            .map_err(|e| failed(format!("{e:#}")))
+        ran
     })
     .await
     .map_err(|e| AppError::internal(format!("plugin task: {e}")))?;
@@ -654,20 +663,27 @@ pub fn widget_output(v: &Value) -> Value {
     }
 }
 
-/// A payment the provider reports, checked before it is recorded.
-pub fn paid(v: &Value, currency: &str) -> Option<(String, Decimal, String)> {
+/// A payment the provider reports, checked before it is recorded: `None` while it is not paid. A `paid`
+/// answer that cannot be recorded as it is (no or another currency, a bad amount, date or reference) is an
+/// error: the link counts as unchecked, never as unpaid.
+pub fn paid(v: &Value, currency: &str) -> AppResult<Option<(String, Decimal, String)>> {
     if v["status"] != "paid" {
-        return None;
+        return Ok(None);
     }
-    let amount: Decimal = match &v["amount"] {
-        Value::String(s) => s.parse().ok()?,
-        Value::Number(n) => n.to_string().parse().ok()?,
-        _ => return None,
+    let amount: Option<Decimal> = match &v["amount"] {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
     };
-    let date = v["date"].as_str().filter(|d| crate::validate::parse_date(d).is_some())?.to_string();
-    let reference = short(&v["reference"], 100).filter(|r| !r.trim().is_empty())?;
+    let date = v["date"].as_str().filter(|d| crate::validate::parse_date(d).is_some());
+    let reference = short(&v["reference"], 100).filter(|r| !r.trim().is_empty());
     let currency_ok = v["currency"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(currency));
-    (amount > Decimal::ZERO && amount.normalize().scale() <= 2 && currency_ok).then_some((reference, amount, date))
+    match (amount, date, reference) {
+        (Some(a), Some(d), Some(r)) if a > Decimal::ZERO && a.normalize().scale() <= 2 && currency_ok => {
+            Ok(Some((r, a, d.to_string())))
+        }
+        _ => Err(failed("The payment plugin reported a payment without a valid amount, currency, date and reference")),
+    }
 }
 
 #[cfg(test)]
@@ -699,23 +715,16 @@ mod tests {
         );
         assert_eq!(widget_output(&json!(["a", { "k": [1] }])), json!(["a", { "k": "[1]" }]));
         let v = json!({ "status": "paid", "amount": "105.50", "date": "2026-12-02", "reference": "T-1", "currency": "aed" });
-        assert_eq!(paid(&v, "AED").map(|p| p.1.to_string()), Some("105.50".into()));
+        assert_eq!(paid(&v, "AED").unwrap().map(|p| p.1.to_string()), Some("105.50".into()));
         let mut other = v.clone();
         other["currency"] = json!("USD");
-        assert_eq!(paid(&other, "AED"), None);
+        assert!(paid(&other, "AED").is_err());
         other.as_object_mut().unwrap().remove("currency");
-        assert_eq!(paid(&other, "AED"), None, "the currency must be stated");
-        assert_eq!(
-            paid(&json!({ "status": "paid", "amount": "-1", "date": "2026-12-02", "reference": "T" }), "AED"),
-            None
-        );
-        assert_eq!(
-            paid(&json!({ "status": "paid", "amount": "1.001", "date": "2026-12-02", "reference": "T" }), "AED"),
-            None
-        );
-        assert_eq!(
-            paid(&json!({ "status": "pending", "amount": "1", "date": "2026-12-02", "reference": "T" }), "AED"),
-            None
-        );
+        assert!(paid(&other, "AED").is_err(), "the currency must be stated");
+        let paid_as = |amount: &str| json!({ "status": "paid", "amount": amount, "date": "2026-12-02", "reference": "T", "currency": "AED" });
+        assert!(paid(&paid_as("-1"), "AED").is_err());
+        assert!(paid(&paid_as("1.001"), "AED").is_err());
+        let pending = json!({ "status": "pending", "amount": "1", "date": "2026-12-02", "reference": "T" });
+        assert_eq!(paid(&pending, "AED").unwrap(), None, "not paid yet, whatever else it says");
     }
 }

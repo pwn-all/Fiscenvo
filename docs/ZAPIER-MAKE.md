@@ -101,7 +101,8 @@ the webhook is deleted.
 - The subscription is an ordinary webhook endpoint: same thin payload, `Fiscenvo-Signature` with the
   returned `secret`, retries for about 2.7 days, pausing after 20 failures in a row, and the limit of 20
   endpoints per company (shared with Settings). A target that answers `410 Gone` has dropped the
-  subscription: it is deleted.
+  subscription: it is deleted (unless its URL was changed while that delivery was under way: then it
+  counts as an ordinary failure and the retry goes to the new URL).
 - A token deletes only its own subscriptions (`404` for others); a session deletes any endpoint of the
   company.
 - Errors: `409 webhooks_disabled`; `422` with `target_url`: `invalid_url`, `https_required`,

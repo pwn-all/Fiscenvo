@@ -2125,6 +2125,7 @@ mod tests {
                         method: "30".into(),
                         reference: None,
                         online: false,
+                        provider: None,
                         applied_with: None,
                     })
                     .collect(),
