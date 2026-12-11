@@ -89,21 +89,24 @@ pub struct AddBacks {
 
 impl AddBacks {
     pub fn total(&self) -> Decimal {
-        round2(
-            self.client_entertainment / Decimal::TWO
-                + self.fines
-                + self.donations_non_qualifying
-                + self.bribes
-                + self.distributions
-                + self.corporate_tax
-                + self.foreign_tax
-                + self.owner_drawings
-                + self.pension_excess
-                + self.private_use
-                + self.connected_excess
-                + self.exempt_income_costs
-                + self.other,
-        )
+        round2(self.unrounded())
+    }
+
+    /// The total before rounding: linear in every category, so amounts can be taken out before rounding.
+    pub fn unrounded(&self) -> Decimal {
+        self.client_entertainment / Decimal::TWO
+            + self.fines
+            + self.donations_non_qualifying
+            + self.bribes
+            + self.distributions
+            + self.corporate_tax
+            + self.foreign_tax
+            + self.owner_drawings
+            + self.pension_excess
+            + self.private_use
+            + self.connected_excess
+            + self.exempt_income_costs
+            + self.other
     }
 }
 

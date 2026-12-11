@@ -129,7 +129,8 @@ reports in a pack use this period instead of their own (except sources without d
 scheduled day after the day the pack was saved.
 
 **Recipients**: members (current members with key access; someone who left, or whose access awaits an
-admin's re-grant after a password reset, is skipped) and outside addresses, at most 20 in total. Each
+admin's re-grant after a password reset, is skipped) and outside addresses, at most 20 in total. An
+address that belongs to a member counts as that member (their role, or skipped without key access). Each
 recipient gets their own message, so outside recipients never see other addresses. **Formats**: one
 PDF with every table, and/or one workbook with a sheet per table.
 

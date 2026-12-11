@@ -464,20 +464,25 @@ async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, new: bool
 
 /// Member addresses with their role (current members with key access only: not someone who left or
 /// awaits an admin's re-grant after a password reset), then the outside ones, without duplicates.
-/// Outside addresses were set by an owner or admin and get their view.
+/// A listed address that belongs to a member is that member; only outside addresses, set by an owner or
+/// admin, get their view.
 async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<Vec<(String, Role)>> {
-    let members: Vec<(String, String)> = sqlx::query_as(
-        "SELECT lower(u.email), m.role FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND m.user_id = ANY($2) AND m.wrapped_dek IS NOT NULL ORDER BY 1",
+    let members: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT lower(u.email), m.role, m.wrapped_dek IS NOT NULL FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND (m.user_id = ANY($2) OR lower(u.email) = ANY($3)) ORDER BY 1",
     )
     .bind(ctx.id)
     .bind(&p.members)
+    .bind(&p.emails)
     .fetch_all(&st.db)
     .await?;
-    let mut to: Vec<(String, Role)> =
-        members.into_iter().map(|(e, r)| (e, Role::parse(&r).unwrap_or(Role::Viewer).min(Role::Admin))).collect();
+    let mut to: Vec<(String, Role)> = members
+        .iter()
+        .filter(|(_, _, key)| *key)
+        .map(|(e, r, _)| (e.clone(), Role::parse(r).unwrap_or(Role::Viewer).min(Role::Admin)))
+        .collect();
     for e in &p.emails {
-        if !to.iter().any(|(x, _)| x == e) {
+        if !members.iter().any(|(x, ..)| x == e) {
             to.push((e.clone(), Role::Admin));
         }
     }

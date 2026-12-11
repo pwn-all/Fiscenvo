@@ -94,7 +94,9 @@ Invoices and credit notes to a consumer (not deemed supplies):
   title), still with every particular of a full tax invoice.
 
 The status is frozen when the document is issued (`b2c` in the API): editing the customer later does
-not change an issued document, and a credit note takes the status of the invoice it corrects. A simplified tax invoice is due on the date of supply (Art. 59(13)(a)),
+not change an issued document, and a credit note takes the status of the invoice it corrects. That
+invoice must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`
+otherwise); a credit-note reference on an ordinary invoice is ignored. A simplified tax invoice is due on the date of supply (Art. 59(13)(a)),
 not within the 14 days of a full one.
 
 ## Validation

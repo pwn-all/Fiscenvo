@@ -134,6 +134,23 @@ async fn consumer_sales_are_vat_documents_but_not_einvoices() {
     let cn = ceo.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
     assert_eq!((cn["b2c"].as_bool(), cn["type_code"].as_str()), (Some(false), Some("381")));
 
+    // --- Only an issued invoice of the same customer passes its status on -------------------------
+    // The consumer's credit note moved to a business is refused, not issued without the buyer checks.
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{id}/credit-note"), None).await;
+    let cn_id = cn["id"].as_str().unwrap().to_string();
+    let mut moved = cn.clone();
+    moved["customer_id"] = json!(firm);
+    ceo.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(moved)).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    let refused = (status, err["fields"]["credit_note.original_invoice_id"].as_str());
+    assert_eq!(refused, (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "{err}");
+    // An ordinary invoice carrying a credit-note reference is checked as what it is.
+    let mut tagged = draft(&firm);
+    tagged["credit_note"] = json!({ "original_invoice_id": id, "reason_code": "DL8.61.1.C" });
+    let d = ceo.ok("POST", &format!("{base}/invoices"), Some(tagged)).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err["fields"]["customer.tin"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+
     // A summary invoice's credit note keeps the period it covers (ibr-138-ae).
     let mut summary = draft(&sole);
     summary["transaction_flags"] = json!("00010000");

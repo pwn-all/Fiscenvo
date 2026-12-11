@@ -746,9 +746,17 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     // receivables, so it must use the invoice's rate (refused before anything is issued).
     // It is also an e-invoice exactly when that invoice was, whatever the customer is now (documents brought
     // over at cut-over never recorded it).
+    // Only a credit note corrects an invoice: the reference on an ordinary invoice is ignored.
+    let original =
+        s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id).filter(|_| s.kind == "credit_note");
     let mut inherited_b2c = None;
-    if let Some(original) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
-        let o = load(st, ctx, original).await?;
+    if let Some(original) = original {
+        let invalid = || AppError::field("credit_note.original_invoice_id", "invalid");
+        let o = load(st, ctx, original).await.map_err(|_| invalid())?;
+        // Checked first: a draft moved to another buyer must not keep the status of someone else's invoice.
+        if !o.issued() || o.kind != "invoice" || o.doc.input.customer_id != s.doc.input.customer_id {
+            return Err(invalid());
+        }
         if o.doc.input.currency == s.doc.input.currency && o.doc.fx() != s.doc.fx() {
             return Err(AppError::conflict(
                 "exchange_rate_mismatch",
@@ -817,7 +825,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     s.number = Some(number);
     // A credit note first settles what the customer still owes on the invoice it corrects; whatever
     // is left stays as credit to apply elsewhere or refund.
-    if let Some(original) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
+    if let Some(original) = original {
         // The invoice may be written meanwhile (a payment page): each try reloads both documents.
         for _ in 0..3 {
             let auto = ApplyIn { invoice_id: Some(original), amount: None, date: Some(s.doc.input.issue_date.clone()) };

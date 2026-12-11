@@ -202,7 +202,8 @@ pub struct MemberIn {
     pub figures: BasisFigures,
     pub eliminated_income: Decimal,
     pub eliminated_costs: Decimal,
-    /// Add-backs from the tags of those intercompany costs: they go with the costs.
+    /// Add-backs from the tags of those intercompany costs, unrounded ([`AddBacks::unrounded`]): they go
+    /// with the costs.
     pub eliminated_add_backs: Decimal,
     pub foreign_tax_credit: Decimal,
     /// Pre-grouping losses still unused at the start of the period.
@@ -248,17 +249,19 @@ pub fn compute(
             let (exempt, deductions) =
                 (round2(f.exempt_income.max(Decimal::ZERO)), round2(f.other_deductions.max(Decimal::ZERO)));
             let standalone = round2(f.accounting_income) + f.add_backs.total() - exempt - deductions;
+            // Rounded once on what the group keeps: two rounded totals can differ by a cent from it.
+            let kept = round2(f.add_backs.unrounded() - m.eliminated_add_backs);
             MemberOut {
                 revenue: round2(f.revenue),
                 accounting_income: round2(f.accounting_income),
-                add_backs: f.add_backs.total() - round2(m.eliminated_add_backs),
+                add_backs: kept,
                 exempt_income: exempt,
                 other_deductions: deductions,
                 standalone_income: standalone,
                 eliminated_income: round2(m.eliminated_income),
                 eliminated_costs: round2(m.eliminated_costs),
-                contribution: standalone - round2(m.eliminated_income) + round2(m.eliminated_costs)
-                    - round2(m.eliminated_add_backs),
+                contribution: standalone - f.add_backs.total() + kept - round2(m.eliminated_income)
+                    + round2(m.eliminated_costs),
                 pre_grouping_available: round2(m.pre_grouping),
                 pre_grouping_used: round2(Decimal::ZERO),
             }
@@ -465,7 +468,7 @@ async fn report(
                     &books[i].tax_summary(&postings[i], p.start, p.end, |id| ic[i].contains_key(id)),
                     &BTreeMap::new(),
                 )
-                .total(),
+                .unrounded(),
                 foreign_tax_credit: input.foreign_tax_credit,
                 pre_grouping: balances[i],
                 mne_member: m.profile.mne_member,
@@ -651,6 +654,17 @@ mod tests {
         let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true);
         assert_eq!(r.income_before_losses, d("900000.00"));
         assert_eq!((lines[1].add_backs, lines[1].standalone_income), (d("0.00"), d("350000.00")));
+
+        // 100.01 of intercompany and 100.01 of outside entertainment: half of the 100.01 kept is 50.01,
+        // not 100.01 - 50.01.
+        let mut sub = member("300000", "2000000", "0", "100.01", "0");
+        sub.figures.add_backs.client_entertainment = d("200.02");
+        sub.eliminated_add_backs = AddBacks { client_entertainment: d("100.01"), ..Default::default() }.unrounded();
+        let ms = [member("600000", "5000000", "100.01", "0", "0"), sub];
+        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true);
+        assert_eq!((lines[1].add_backs, lines[1].standalone_income), (d("50.01"), d("300100.01")));
+        assert_eq!(lines[1].contribution, d("300150.02"));
+        assert_eq!(r.income_before_losses, d("900050.01"));
     }
 
     /// MD 301/2024 Art. 7 and the FTA's example 36 (CTGTGR1 §10.2.1): pre-grouping losses reach only

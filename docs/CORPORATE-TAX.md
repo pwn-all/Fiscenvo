@@ -174,7 +174,8 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    adjustments of its own CT return for the period (add-backs from expense tags included).
 2. Intra-group transactions are removed using the consolidation eliminations: income and costs of
    invoices and expenses between members, matched by TRN (Art. 42(1)). The add-backs from the tags of
-   a removed expense go with it. When only one side booked a document, its side is still removed and
+   a removed expense go with it: the member keeps the add-backs of its remaining costs, rounded once
+   (50% of entertainment kept, not two rounded totals subtracted). When only one side booked a document, its side is still removed and
    the difference is listed for you to reconcile.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
 4. Losses are pooled at group level and replayed from the group's first period (up to 8 earlier

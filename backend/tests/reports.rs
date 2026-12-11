@@ -500,8 +500,10 @@ async fn management_packs_follow_each_recipients_role() {
             &packs,
             Some(json!({
                 "name": "Board pack", "reports": [wages["id"]], "standard": ["profit_and_loss"], "period": "last_month",
-                "schedule": { "every": "month", "day": 1 }, "formats": ["xlsx"], "emails": [cfo],
-                "members": [who("owner")["user_id"], acct["user_id"], viewer["user_id"]]
+                "schedule": { "every": "month", "day": 1 }, "formats": ["xlsx"],
+                // A member's address is still that member: the viewer by address only, the accountant both ways.
+                "emails": [cfo, viewer["email"], acct["email"]],
+                "members": [who("owner")["user_id"], acct["user_id"]]
             })),
         )
         .await;
@@ -527,7 +529,8 @@ async fn management_packs_follow_each_recipients_role() {
         assert!(!book.contains("Salaries and wages") && !book.contains("Ravi Kumar"), "{address}: {book}");
     }
 
-    // A member whose key access waits for an admin's re-grant (after a password reset) is skipped.
+    // A member whose key access waits for an admin's re-grant (after a password reset) is skipped, also
+    // when listed by address.
     sqlx::query("UPDATE memberships SET wrapped_dek = NULL WHERE user_id = $1::uuid")
         .bind(viewer["user_id"].as_str().unwrap())
         .execute(&db)
