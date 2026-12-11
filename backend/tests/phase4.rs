@@ -23,6 +23,8 @@ struct FakeStripe {
     refund_status: String, // the status of a new refund (`succeeded` when empty)
     refuse: bool,          // the next refund is refused (400)
     lose: bool,            // the next refund is made but its answer is lost (500)
+    unlisted: bool,        // the next refund is not in the list yet (Stripe's list lags behind)
+    keys: std::collections::HashMap<String, Value>, // Idempotency-Key → the refund it made, as Stripe keeps them
 }
 
 async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
@@ -74,17 +76,24 @@ async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
         )
         .route(
             "/v1/refunds",
-            post(|AxState(s): S, axum::Form(form): axum::Form<std::collections::HashMap<String, String>>| async move {
+            post(|AxState(s): S, h: HeaderMap, axum::Form(form): axum::Form<std::collections::HashMap<String, String>>| async move {
                 let mut st = s.lock().unwrap();
-                st.requests.push(("/v1/refunds".into(), String::new(), json!(form).to_string()));
+                let key = h.get("idempotency-key").map(|k| k.to_str().unwrap().to_string()).unwrap_or_default();
+                st.requests.push(("/v1/refunds".into(), key.clone(), json!(form).to_string()));
+                // Stripe answers a repeated key with the first request's result and makes nothing new.
+                if let Some(done) = st.keys.get(&key).filter(|_| !key.is_empty()) {
+                    return (StatusCode::OK, Json(done.clone()));
+                }
                 if std::mem::take(&mut st.refuse) {
                     let error = json!({ "error": { "type": "invalid_request_error", "message": "Refund exceeds the charge" } });
                     return (StatusCode::BAD_REQUEST, Json(error));
                 }
                 let status = Some(st.refund_status.clone()).filter(|s| !s.is_empty()).unwrap_or("succeeded".into());
                 let refund = json!({ "id": format!("re_{}", st.refunds.len() + 1), "status": status, "amount": form["amount"].parse::<i64>().unwrap(),
-                                     "payment_intent": form["payment_intent"], "metadata": { "fiscenvo_refund": form["metadata[fiscenvo_refund]"] } });
+                                     "payment_intent": form["payment_intent"], "metadata": { "fiscenvo_refund": form["metadata[fiscenvo_refund]"] },
+                                     "unlisted": std::mem::take(&mut st.unlisted) });
                 st.refunds.push(refund.clone());
+                st.keys.insert(key, refund.clone());
                 if std::mem::take(&mut st.lose) {
                     return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": { "message": "Lost" } })));
                 }
@@ -92,7 +101,8 @@ async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
             })
             .get(|AxState(s): S, Query(q): Query<std::collections::HashMap<String, String>>| async move {
                 let st = s.lock().unwrap();
-                let data: Vec<&Value> = st.refunds.iter().filter(|r| r["payment_intent"] == q["payment_intent"]).collect();
+                let data: Vec<&Value> =
+                    st.refunds.iter().filter(|r| r["payment_intent"] == q["payment_intent"] && r["unlisted"] != true).collect();
                 Json(json!({ "data": data }))
             }),
         )
@@ -297,6 +307,10 @@ async fn payments_and_agent() {
     let cn = ceo.ok("GET", &format!("{base}/invoices/{cn_id}"), None).await;
     assert_eq!((cn["payments"][1]["reference"].as_str(), cn["totals"]["due"].as_str()), (Some("re_2"), Some("0.00")));
     assert_eq!(stripe.lock().unwrap().refunds.len(), 2, "never refunded twice");
+    let keys: Vec<String> =
+        stripe.lock().unwrap().requests.iter().filter(|r| r.0 == "/v1/refunds").map(|r| r.1.clone()).collect();
+    let first = out["online_refunds"][0]["id"].as_str().unwrap();
+    assert_eq!(keys[0], format!("fiscenvo-refund-{first}"), "every creation carries a key from our refund id");
 
     // A manual partial payment switches the (now wrong-amount) link off at Stripe.
     let inv2 = issue(&mut ceo, &base, &customer).await;
@@ -330,6 +344,27 @@ async fn payments_and_agent() {
         (Some("paid"), Some("pi_3"))
     );
     assert_eq!(stripe.lock().unwrap().links, 3, "no second link was created");
+    // Made at Stripe, its answer lost and not in Stripe's list yet: asked again with the same key, Stripe
+    // answers with that refund instead of making a second one.
+    let receipt3 = inv3["payments"][0]["id"].as_str().unwrap().to_string();
+    let cn3 = ceo.ok("POST", &format!("{base}/invoices/{inv3_id}/credit-note"), None).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{cn3}/issue"), None).await;
+    {
+        let mut st = stripe.lock().unwrap();
+        (st.lose, st.unlisted) = (true, true);
+    }
+    let out = ceo
+        .ok("POST", &format!("{base}/invoices/{cn3}/refunds"), Some(json!({ "payment_id": receipt3, "amount": "100" })))
+        .await;
+    assert_eq!(out["online_refunds"][0]["status"], "pending");
+    let cn = ceo.ok("GET", &format!("{base}/invoices/{cn3}"), None).await;
+    assert_eq!(cn["payments"][0]["amount"], "100.00", "{cn}");
+    let made: Vec<Value> =
+        stripe.lock().unwrap().refunds.iter().filter(|r| r["payment_intent"] == "pi_3").cloned().collect();
+    assert_eq!(made.len(), 1, "never refunded twice: {made:?}");
     // A replaced link paid afterwards (its Checkout session was already open) is still recorded once.
     let inv4_id = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &format!("{base}/invoices/{inv4_id}/payment-link"), None).await;

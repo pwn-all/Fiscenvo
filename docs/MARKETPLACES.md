@@ -75,8 +75,9 @@ VAT return, in the period of supply. So for each calendar month the report touch
   ([E-INVOICING.md](E-INVOICING.md#sales-to-consumers-b2c)). It counts in the VAT return in the period of
   its date;
 - **one credit note** for the month's refunds: a tax credit note (Decree-Law Art. 70, Executive
-  Regulation Art. 60) with the reason *goods returned* (`DL8.61.1.D`, as at the point of sale). It corrects that month's summary, else the latest earlier summary of the same
-  customer. With no summary to correct, the refunds stay in the clearing account and a warning says so.
+  Regulation Art. 60) with the reason *goods returned* (`DL8.61.1.D`, as at the point of sale). It corrects the latest summary the same report makes for that month or an earlier one, else the
+  latest earlier summary of the same customer (in AED). With no summary to correct, the refunds stay in the
+  clearing account and a warning says so.
 
 A month, rather than the whole report, keeps the output tax in the VAT period of the supplies: VAT
 periods always start on the first of a month. Customer money is netted **per order and month** before it
@@ -95,9 +96,10 @@ When every order is already an invoice in Fiscenvo, a summary would book the sam
 happens with the [Amazon.ae plugin](plugins/amazon.md) or with invoices entered by hand. For this, *Each order is
 already an invoice in Fiscenvo* (remembered per marketplace) books **no sales or refunds**:
 
-- the money of each order **pays that order's invoice** (payment method `marketplace`, into 1160), up to
-  what it still owes. The invoice is found by its order number in the invoice's notes, purchase order or
-  buyer reference (the plugin writes it in the notes);
+- the money of each order **pays that order's invoice** (payment method `marketplace`, into 1160). The
+  invoice is found by its order number in the invoice's notes, purchase order or buyer reference (the
+  plugin writes it in the notes). Only invoices in AED are paid, as the report's money is AED. An invoice
+  for several orders gets their money together, in one payment, up to what it still owes;
 - the money of orders without an open invoice here, refunds, and money without an order number stay in
   the clearing account, shown as *order money with no invoice here*.
 

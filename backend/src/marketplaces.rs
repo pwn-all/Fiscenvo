@@ -121,6 +121,9 @@ struct Step {
     order: Option<String>,
     /// Credit note: the earlier summary invoice it corrects (`None`: this settlement's invoice of its month).
     original: Option<Uuid>,
+    /// Credit note: the month of this settlement's own summary it corrects (none on settlements saved before
+    /// it was kept: then its own month).
+    invoice_month: Option<String>,
     id: Option<Uuid>,
     number: Option<String>,
     done: bool,
@@ -492,7 +495,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     let customer_docs: Vec<invoices::Stored> = invoices::load_all(st, ctx)
         .await?
         .into_iter()
-        .filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none())
+        // Settlement money is AED: it pays (and corrects) AED documents only.
+        .filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none() && s.doc.input.currency == "AED")
         .collect();
     let sales: Decimal = sums.months.values().map(|m| m.2).sum();
     let refunds: Decimal = sums.months.values().map(|m| m.3).sum();
@@ -505,10 +509,17 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                 by_token.entry(t).or_insert(s);
             }
         }
-        let mut paid_total = Decimal::ZERO;
+        // Per invoice, so an invoice for several orders gets all their money in one payment, capped at its due.
+        let mut per_invoice: BTreeMap<Uuid, (&invoices::Stored, Vec<&str>, Decimal)> = BTreeMap::new();
         for (order, net) in sums.by_order.iter().filter(|(_, n)| **n > Decimal::ZERO) {
             let Some(inv) = by_token.get(&order.to_uppercase()) else { continue };
-            let paid = (*net).min(inv.doc.totals().due);
+            let e = per_invoice.entry(inv.id).or_insert((inv, Vec::new(), Decimal::ZERO));
+            e.1.push(order);
+            e.2 += *net;
+        }
+        let mut paid_total = Decimal::ZERO;
+        for (inv, orders, money) in per_invoice.into_values() {
+            let paid = money.min(inv.doc.totals().due);
             if paid > Decimal::ZERO {
                 paid_total += paid;
                 steps.push(Step {
@@ -516,7 +527,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                     date: end.clone(),
                     amount: paid,
                     total: paid,
-                    order: Some(order.clone()),
+                    order: Some(orders.join(", ")),
                     id: Some(inv.id),
                     number: inv.number.clone(),
                     ..Default::default()
@@ -530,6 +541,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         }
     } else {
         let customer = profile.customer_id;
+        // The latest month this import makes a summary for: later refunds correct it.
+        let mut planned: Option<String> = None;
         for (month, (from, to, gross_sales, gross_refunds)) in &sums.months {
             let period = format!("{name} sales {from} – {to}");
             if *gross_sales > Decimal::ZERO {
@@ -543,10 +556,12 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                     from: Some(from.to_string()),
                     ..Default::default()
                 });
+                planned = Some(month.clone());
             }
             if *gross_refunds > Decimal::ZERO {
-                // A refund corrects a sale of the month, else the latest earlier summary of these customers.
-                let original = if *gross_sales > Decimal::ZERO {
+                // A refund corrects the latest summary this import makes (of its month or before), else the
+                // latest earlier summary of these customers.
+                let original = if planned.is_some() {
                     None
                 } else {
                     customer_docs
@@ -556,7 +571,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                         .max_by(|a, b| a.doc.input.issue_date.cmp(&b.doc.input.issue_date))
                         .map(|s| s.id)
                 };
-                if *gross_sales > Decimal::ZERO || original.is_some() {
+                if planned.is_some() || original.is_some() {
                     let total = total_of(&summary_line(period, *gross_refunds, registered));
                     steps.push(Step {
                         kind: "credit_note".into(),
@@ -566,6 +581,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                         month: Some(month.clone()),
                         from: Some(from.to_string()),
                         original,
+                        invoice_month: planned.clone().filter(|_| original.is_none()),
                         ..Default::default()
                     });
                 } else {
@@ -751,7 +767,9 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                             None => s
                                 .steps
                                 .iter()
-                                .find(|x| x.kind == "invoice" && x.month == step.month)
+                                .find(|x| {
+                                    x.kind == "invoice" && x.month == step.invoice_month.clone().or(step.month.clone())
+                                })
                                 .and_then(|x| x.id)
                                 .ok_or_else(|| AppError::internal("refund without its invoice"))?,
                         };

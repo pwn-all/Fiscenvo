@@ -167,6 +167,29 @@ async fn marketplace_settlements_end_to_end() {
     assert_eq!(plan["overlaps"][0]["id"], s["id"]);
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), count);
 
+    // A first report whose refunds fall in a later month than its sales: they correct the summary this same
+    // import makes, not nothing.
+    let split = json!({ "marketplace": "other", "supplier_name": "Souk Online FZ LLC", "reference": "SO-APR", "rows": [
+        { "date": "2027-04-05", "order": "O-1", "kind": "sale", "amount": "105.00" },
+        { "date": "2027-05-03", "order": "O-2", "kind": "sale", "amount": "-52.50" }
+    ] });
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(split.clone())).await;
+    assert!(!plan["warnings"].as_array().unwrap().iter().any(|w| w == "refunds_without_invoice"), "{plan}");
+    let months: Vec<(&str, &str)> = plan["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["kind"] != "expense")
+        .map(|x| (x["kind"].as_str().unwrap(), x["month"].as_str().unwrap()))
+        .collect();
+    assert_eq!(months, [("invoice", "2027-04"), ("credit_note", "2027-05")]);
+    let split = ceo.ok("POST", &format!("{mk}/import"), Some(split)).await["settlement"].clone();
+    let may = ceo
+        .ok("GET", &format!("{base}/invoices/{}", docs(&split, "credit_note")[0]["id"].as_str().unwrap()), None)
+        .await;
+    assert_eq!(may["credit_note"]["original_invoice_id"], docs(&split, "invoice")[0]["id"], "{may}");
+    assert_eq!(num(&may["totals"]["tax_inclusive"]), d("52.50"));
+
     // A report without any settlement id (another marketplace) is recognised by its rows, in any order.
     let small = |rows: Value| json!({ "marketplace": "other", "supplier_name": "Souk Online FZ LLC", "rows": rows });
     let rows = json!([
@@ -320,9 +343,54 @@ async fn marketplace_settlements_end_to_end() {
     );
     assert_eq!(docs(&done["settlement"], "expense").len(), 1);
 
+    // An invoice in another currency is never paid with AED proceeds; an invoice for two orders gets both.
+    let usd = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": "2027-02-10", "currency": "USD",
+                         "exchange_rate": "3.6725", "notes": "Amazon.ae order 402-6666666-6666666.",
+                         "lines": [{ "description": "Tea set", "item_type": "G", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": "100", "tax_category": "S" }] })),
+        )
+        .await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", usd["id"].as_str().unwrap()), None).await;
+    let both = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": "2027-02-10",
+                         "notes": "Amazon.ae orders 402-7777777-7777777 and 402-8888888-8888888.",
+                         "lines": [{ "description": "Two mugs", "item_type": "G", "quantity": "2", "unit_code": "C62",
+                                     "unit_price": "100", "tax_category": "S" }] })),
+        )
+        .await;
+    let both_id = both["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{both_id}/issue"), None).await;
+    let mreq = json!({ "marketplace": "amazon", "reference": "13579246803", "rows": [
+        { "date": "2027-02-16", "order": "402-6666666-6666666", "kind": "sale", "amount": "105.00" },
+        { "date": "2027-02-16", "order": "402-7777777-7777777", "kind": "sale", "amount": "105.00" },
+        { "date": "2027-02-17", "order": "402-8888888-8888888", "kind": "sale", "amount": "105.00" }
+    ], "payouts": [{ "date": "2027-02-28", "amount": "315.00" }] });
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(mreq.clone())).await;
+    let payments: Vec<(Decimal, &str)> = plan["payments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (num(&p["amount"]), p["invoice"].as_str().unwrap()))
+        .collect();
+    assert_eq!(payments.len(), 1, "{plan}");
+    assert_eq!(payments[0].0, d("210.00"));
+    assert_eq!(num(&plan["unbooked"]), d("105.00"), "the USD invoice's order stays in 1160");
+    ceo.ok("POST", &format!("{mk}/import"), Some(mreq)).await;
+    let both = ceo.ok("GET", &format!("{base}/invoices/{both_id}"), None).await;
+    assert_eq!((both["payment_status"].as_str(), num(&both["totals"]["due"])), (Some("paid"), Decimal::ZERO), "{both}");
+    let usd = ceo.ok("GET", &format!("{base}/invoices/{}", usd["id"].as_str().unwrap()), None).await;
+    assert!(usd["payments"].as_array().unwrap().is_empty(), "{usd}");
+
     // Every settlement is listed with what the next report of each marketplace starts from.
     let list = ceo.ok("GET", &mk, None).await;
-    assert_eq!(list["settlements"].as_array().unwrap().len(), 4);
+    assert_eq!(list["settlements"].as_array().unwrap().len(), 6);
     assert_eq!(list["amazon_plugin"], true);
     assert_eq!(list["profiles"]["noon"]["supplier_trn"], "100234567800003");
     assert_eq!(list["profiles"]["noon"]["mapping"]["preset"], "noon_statement");

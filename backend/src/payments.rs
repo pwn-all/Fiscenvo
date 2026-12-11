@@ -224,6 +224,7 @@ async fn stripe(
     method: reqwest::Method,
     path: &str,
     form: &[(&str, String)],
+    idempotency: Option<&str>,
 ) -> AppResult<Value> {
     let encoded = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
@@ -237,6 +238,9 @@ async fn stripe(
     let mut req = st.outbound(method, &url)?.bearer_auth(key).timeout(std::time::Duration::from_secs(30));
     if !get {
         req = req.header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(encoded);
+    }
+    if let Some(k) = idempotency {
+        req = req.header("Idempotency-Key", k);
     }
     let res = req.send().await.map_err(|e| stripe_error(format!("Stripe unreachable: {e}")))?;
     let status = res.status();
@@ -287,7 +291,7 @@ fn require_stripe(s: &PaymentSettings) -> AppResult<&str> {
 
 async fn deactivate(st: &AppState, key: &str, link_id: &str) {
     let path = format!("/v1/payment_links/{link_id}");
-    if let Err(e) = stripe(st, key, reqwest::Method::POST, &path, &[("active", "false".into())]).await {
+    if let Err(e) = stripe(st, key, reqwest::Method::POST, &path, &[("active", "false".into())], None).await {
         tracing::warn!("could not deactivate Stripe payment link {link_id}: {e:?}");
     }
 }
@@ -398,6 +402,7 @@ async fn stripe_link(st: &AppState, key: &str, s: &Stored, due: Decimal) -> AppR
             ("unit_amount", cents.to_string()),
             ("product_data[name]", format!("Invoice {number} — {seller}").chars().take(250).collect()),
         ],
+        None,
     )
     .await?;
     let price_id = price["id"].as_str().ok_or_else(|| stripe_error("Stripe returned no price id"))?;
@@ -418,6 +423,7 @@ async fn stripe_link(st: &AppState, key: &str, s: &Stored, due: Decimal) -> AppR
                 format!("Thank you. Payment for invoice {number} was received."),
             ),
         ],
+        None,
     )
     .await?;
     match (link["id"].as_str(), link["url"].as_str()) {
@@ -540,7 +546,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             continue;
         };
         let asked = [("payment_link", link_id.clone()), ("status", "complete".into()), ("limit", "100".into())];
-        match stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked).await {
+        match stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked, None).await {
             Ok(sessions) => {
                 found.extend(sessions["data"].as_array().into_iter().flatten().filter_map(stripe_paid).map(
                     |(reference, amount, date)| Receipt {
@@ -922,9 +928,10 @@ async fn ask_refund(
     Ok(*r != before)
 }
 
-/// A refund at Stripe, tagged with our refund id (`metadata[fiscenvo_refund]`): when its own id is not
-/// known yet (an answer lost on the way), it is looked up by that tag first, so asking again never
-/// refunds twice.
+/// A refund at Stripe, tagged with our refund id (`metadata[fiscenvo_refund]`) and created with an
+/// `Idempotency-Key` derived from it: when its own id is not known yet (an answer lost on the way), it is
+/// looked up by that tag first, and a creation asked again is the same request to Stripe, so asking again
+/// never refunds twice.
 async fn stripe_refund(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -934,10 +941,10 @@ async fn stripe_refund(
     let key = require_stripe(&load_settings(st, ctx).await?)?.to_string();
     let target = if r.payment_reference.starts_with("pi_") { "payment_intent" } else { "charge" };
     let refund = match &r.reference {
-        Some(re) => stripe(st, &key, reqwest::Method::GET, &format!("/v1/refunds/{re}"), &[]).await?,
+        Some(re) => stripe(st, &key, reqwest::Method::GET, &format!("/v1/refunds/{re}"), &[], None).await?,
         None => {
             let asked = [(target, r.payment_reference.clone()), ("limit", "100".into())];
-            let list = stripe(st, &key, reqwest::Method::GET, "/v1/refunds", &asked).await?;
+            let list = stripe(st, &key, reqwest::Method::GET, "/v1/refunds", &asked, None).await?;
             let ours = list["data"]
                 .as_array()
                 .into_iter()
@@ -951,7 +958,10 @@ async fn stripe_refund(
                         ("amount", minor_units(r.amount, currency)?.to_string()),
                         ("metadata[fiscenvo_refund]", r.id.to_string()),
                     ];
-                    match stripe(st, &key, reqwest::Method::POST, "/v1/refunds", &form).await {
+                    // The list can lag behind a creation whose answer was lost: Stripe recognises the retry
+                    // by its key and answers with the refund it made instead of making a second one.
+                    let once = format!("fiscenvo-refund-{}", r.id);
+                    match stripe(st, &key, reqwest::Method::POST, "/v1/refunds", &form, Some(&once)).await {
                         Ok(x) => x,
                         Err(AppError::Api { code: "payment_refused", message, .. }) => {
                             return Ok(("failed".into(), None, Some(message)));

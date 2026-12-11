@@ -1074,8 +1074,9 @@ grant (`409 background_required`). The public pay page is limited to 60 requests
 gets that session again. See [PLUGINS.md](PLUGINS.md#on-demand-payment-providers).
 
 **Refunds to the original payment.** The refund is stored `pending` before the provider is asked (Stripe:
-`POST /v1/refunds` with `metadata[fiscenvo_refund]` = the refund id, looked up by it when Stripe's answer
-was lost; a plugin: `payment_refund`, [PLUGINS.md](PLUGINS.md#refunds-to-the-original-payment)). Once the
+`POST /v1/refunds` with `metadata[fiscenvo_refund]` = the refund id and the `Idempotency-Key`
+`fiscenvo-refund-<refund id>`, looked up by the tag when Stripe's answer was lost, and asked again with the
+same key when Stripe's list does not show it yet; a plugin: `payment_refund`, [PLUGINS.md](PLUGINS.md#refunds-to-the-original-payment)). Once the
 provider confirms it (`refunded`; Stripe `succeeded`) it is recorded on the credit note as a refund (method
 `54`, `online: true`, the provider's refund id as reference, today's UAE date) in the same write; a pending
 one is asked again when the credit note, its invoice or the list is opened (at most once a minute per
