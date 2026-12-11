@@ -24,7 +24,7 @@ use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::expenses::{self, ExpenseData};
-use crate::ledger::{PostLine, Posting, acct};
+use crate::ledger::{Basis, PostLine, Posting, acct};
 use crate::mail;
 use crate::registry::{Access, Rotated, Tool, ToolResult};
 use crate::validate::{self as v, Errors, Input};
@@ -70,7 +70,11 @@ pub struct Receipt {
     pub document_number: Option<String>,
     pub category: String,
     pub currency: String,
+    /// AED per unit as the employee's card was charged: what they are reimbursed.
     pub exchange_rate: Option<Decimal>,
+    /// The rate a tax invoice in another currency states for its VAT in AED: the Central Bank rate on
+    /// the supply date (Decree-Law Art. 69, Executive Regulation Art. 59(1)(k)). The expense is booked at it.
+    pub tax_exchange_rate: Option<Decimal>,
     /// What the employee paid, VAT included.
     pub amount: Decimal,
     pub vat_amount: Decimal,
@@ -92,6 +96,7 @@ impl Default for Receipt {
             category: "other".into(),
             currency: "AED".into(),
             exchange_rate: None,
+            tax_exchange_rate: None,
             amount: Decimal::ZERO,
             vat_amount: Decimal::ZERO,
             vat_document: "none".into(),
@@ -108,7 +113,7 @@ impl Receipt {
         self.supplier_country = self.supplier_country.trim().to_ascii_uppercase();
         self.currency = self.currency.trim().to_ascii_uppercase();
         if self.currency == "AED" {
-            self.exchange_rate = None;
+            (self.exchange_rate, self.tax_exchange_rate) = (None, None);
         }
         self.document_number = self.document_number.take().map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
         self.notes = self.notes.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
@@ -136,6 +141,9 @@ impl Receipt {
             Some(r) => e.decimal("exchange_rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6),
             None => {}
         }
+        if let Some(r) = self.tax_exchange_rate {
+            e.decimal("tax_exchange_rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6);
+        }
         e.decimal("amount", self.amount, Decimal::new(1, 2), Decimal::from(10_000_000), 2);
         e.decimal("vat_amount", self.vat_amount, Decimal::ZERO, self.amount.max(Decimal::ZERO), 2);
         if !VAT_DOCUMENTS.contains(&self.vat_document.as_str()) {
@@ -154,6 +162,9 @@ impl Receipt {
     /// names the company as recipient (Executive Regulation Art. 59(1)), or a simplified one
     /// (Art. 59(2)), which a Registrant may only receive up to AED 10,000 (Art. 59(5)(b); the amount
     /// paid, VAT included, is compared). Both carry the seller's TRN. Only a UAE seller charges UAE VAT.
+    /// A simplified invoice states its total and tax in AED (Art. 59(2), as amended by Cabinet Decision
+    /// No. 100 of 2024), so only an AED one counts; a full one in another currency counts with the rate
+    /// it states for the AED tax (`tax_exchange_rate`).
     /// Entertainment and motor vehicles stay blocked (Executive Regulation Art. 53(1)(a)-(b)) as for
     /// any expense; an accountant can change the booked expense where an exception applies.
     pub fn recoverable(&self, registered: bool) -> bool {
@@ -163,8 +174,8 @@ impl Receipt {
             && self.supplier_trn.is_some()
             && !matches!(self.category.as_str(), "entertainment" | "vehicles")
             && match self.vat_document.as_str() {
-                "full" => true,
-                "simplified" => round2(self.amount * self.fx()) <= Decimal::from(SIMPLIFIED_MAX_AED),
+                "full" => self.currency == "AED" || self.tax_exchange_rate.is_some(),
+                "simplified" => self.currency == "AED" && self.amount <= Decimal::from(SIMPLIFIED_MAX_AED),
                 _ => false,
             }
     }
@@ -186,7 +197,8 @@ impl Receipt {
             description: format!("{number}: {purpose}").chars().take(500).collect(),
             category: self.category.clone(),
             currency: self.currency.clone(),
-            exchange_rate: self.exchange_rate,
+            // The invoice's rate, when it states one: the card's spread is an exchange difference (`fx_aed`).
+            exchange_rate: self.tax_exchange_rate.or(self.exchange_rate),
             net_amount: net,
             vat_amount: vat,
             treatment: if uae_vat { "standard" } else { "out_of_scope" }.into(),
@@ -198,9 +210,9 @@ impl Receipt {
         }
     }
 
-    /// What the company owes for it in AED: the booked expense's total.
+    /// What the company owes for it in AED: the amount at the rate the card was charged.
     pub fn total_aed(&self) -> Decimal {
-        self.expense("", "", false).totals().total_aed
+        round2(self.amount * self.fx())
     }
 }
 
@@ -232,8 +244,11 @@ pub struct ClaimDoc {
     pub title: String,
     pub submitted_at: Option<String>,
     pub decision: Option<Decision>,
-    /// What the company owes the claimant in AED, frozen at approval (the booked expenses' totals).
+    /// What the company owes the claimant in AED, frozen at approval (the receipts at their card rates).
     pub total_aed: Option<Decimal>,
+    /// `total_aed` less the booked expenses' totals: the card rates against the rates booked (and
+    /// rounding), an exchange difference (7300) owed to the claimant too.
+    pub fx_aed: Decimal,
     /// The payroll employee it is paid to with a payroll run.
     pub employee_id: Option<Uuid>,
     pub reimbursement: Option<Reimbursement>,
@@ -757,7 +772,9 @@ async fn approve(
         filings::ensure_unlocked(&st.db, ctx.id, date).await?;
         booked.push((r.id, data, date));
     }
-    c.doc.total_aed = Some(booked.iter().map(|(_, d, _)| d.totals().total_aed).sum());
+    let total: Decimal = c.receipts.iter().map(|r| r.data.total_aed()).sum();
+    c.doc.fx_aed = total - booked.iter().map(|(_, d, _)| d.totals().total_aed).sum::<Decimal>();
+    c.doc.total_aed = Some(total);
     c.doc.decision = Some(decision(&ctx, true, comment.clone()));
     c.status = "approved".into();
     let mut tx = ctx.begin(&st.db).await?;
@@ -1060,27 +1077,79 @@ pub(crate) async fn for_run(st: &AppState, ctx: &CompanyCtx, run: Uuid) -> AppRe
         .collect())
 }
 
-/// Reimbursements clear what the claims' expenses left owed to the employees (2210), on both bases.
-pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
-    let rows =
-        sqlx::query("SELECT id, number, data FROM expense_claims WHERE company_id = $1 AND status = 'reimbursed'")
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?;
+/// An approved claim's total, frozen at approval, is what reimbursement pays out of 2210, so a booked
+/// expense of it keeps its total and employee payment and is never deleted (`new: None`); its payment
+/// date stays the reimbursement's. Anything else on it stays editable. `true`: it is such an expense.
+pub(crate) async fn ensure_owed_kept(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    expense: Uuid,
+    old: &ExpenseData,
+    new: Option<&mut ExpenseData>,
+) -> AppResult<bool> {
+    let booked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM expense_claim_receipts WHERE company_id = $1 AND expense_id = $2)",
+    )
+    .bind(ctx.id)
+    .bind(expense)
+    .fetch_one(&st.db)
+    .await?;
+    let owed = |d: &ExpenseData| (d.totals().total_aed, d.payment_method.clone());
+    match new {
+        _ if !booked => Ok(false),
+        Some(n) if owed(n) == owed(old) => {
+            n.paid_at = old.paid_at.clone(); // a form drops a paid date equal to the expense date
+            Ok(true)
+        }
+        _ => Err(AppError::conflict(
+            "claim_expense",
+            "This expense was booked from an approved expense claim, which fixes what the employee is owed: \
+             its amount, payment and deletion follow the claim. Record a difference with a journal entry.",
+        )),
+    }
+}
+
+/// Reimbursements clear what the claims' expenses left owed to the employees (2210), on both bases;
+/// a claim's exchange difference is owed from its approval (accrual) or paid with it (cash).
+pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
+    let rows = sqlx::query(
+        "SELECT id, number, status, data FROM expense_claims WHERE company_id = $1 AND status IN ('approved', 'reimbursed')",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
     let mut out = Vec::new();
     for r in rows {
         let id: Uuid = r.get("id");
         let doc: ClaimDoc = open_doc(&ctx.dek, "expense_claims", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-        let (Some(p), Some(total)) = (doc.reimbursement, doc.total_aed) else { continue };
-        let Some(date) = v::parse_date(&p.date) else { continue };
-        out.push(Posting {
+        let posting = |date, memo: &str, lines| Posting {
             date,
             source: "expense_claim",
             source_id: Some(id),
             reference: r.get("number"),
-            memo: "Expense claim reimbursed".into(),
-            lines: vec![PostLine::debit(acct::EMPLOYEE_CLAIMS, total), PostLine::credit(&p.account, total)],
-        });
+            memo: memo.into(),
+            lines,
+        };
+        let paid = doc.reimbursement.as_ref().and_then(|p| Some((v::parse_date(&p.date)?, p.account.as_str())));
+        if let (Some((date, account)), Some(total)) = (paid, doc.total_aed) {
+            let lines = vec![PostLine::debit(acct::EMPLOYEE_CLAIMS, total), PostLine::credit(account, total)];
+            out.push((None, posting(date, "Expense claim reimbursed", lines)));
+        }
+        if !doc.fx_aed.is_zero() {
+            let fx = doc.fx_aed.abs();
+            let (debit, credit) = if doc.fx_aed > Decimal::ZERO {
+                (acct::FX_DIFFERENCES, acct::EMPLOYEE_CLAIMS)
+            } else {
+                (acct::EMPLOYEE_CLAIMS, acct::FX_DIFFERENCES)
+            };
+            let lines = || vec![PostLine::debit(debit, fx), PostLine::credit(credit, fx)];
+            let approved = doc.decision.as_ref().and_then(|d| d.at.get(..10)).and_then(v::parse_date);
+            for (basis, date) in [(Basis::Accrual, approved), (Basis::Cash, paid.map(|p| p.0))] {
+                if let Some(date) = date {
+                    out.push((Some(basis), posting(date, "Expense claim: card exchange difference", lines())));
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -1201,13 +1270,26 @@ mod tests {
         assert!(receipt("10000", "476.19", "simplified").recoverable(true));
         assert!(!receipt("10000.01", "476.19", "simplified").recoverable(true));
         assert!(receipt("10500", "500", "full").recoverable(true));
-        let usd = Receipt {
-            currency: "USD".into(),
-            exchange_rate: Some(d("3.6725")),
-            ..receipt("3000", "142.86", "simplified")
-        };
-        assert!(!usd.recoverable(true), "AED 11,017.50 is over the limit");
         assert!(!Receipt { supplier_country: "GB".into(), ..receipt("120", "20", "full") }.recoverable(true));
+        // Art. 59(2): a simplified invoice states its tax in AED; a full one in another currency counts
+        // with the rate it states for the AED tax (Decree-Law Art. 69).
+        let usd = |doc| Receipt { currency: "USD".into(), exchange_rate: Some(d("3.78")), ..receipt("105", "5", doc) };
+        assert!(!usd("simplified").recoverable(true), "a foreign-currency simplified invoice");
+        assert!(!usd("full").recoverable(true), "no AED tax stated");
+        assert!(Receipt { tax_exchange_rate: Some(d("3.6725")), ..usd("full") }.recoverable(true));
+    }
+
+    #[test]
+    fn foreign_vat_at_the_invoice_rate_and_the_card_spread_apart() {
+        let r = Receipt {
+            currency: "USD".into(),
+            exchange_rate: Some(d("3.78")),
+            tax_exchange_rate: Some(d("3.6725")),
+            ..receipt("1050", "50", "full")
+        };
+        let t = r.expense("EC-1", "Omar", true).totals();
+        assert_eq!((t.vat_aed, t.recoverable_vat_aed, t.total_aed), (d("183.63"), d("183.63"), d("3856.13")));
+        assert_eq!(r.total_aed(), d("3969.00"), "reimbursed at the card's rate; 112.87 is the exchange difference");
     }
 
     #[test]

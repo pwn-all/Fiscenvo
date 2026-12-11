@@ -573,6 +573,7 @@ pub async fn update(
     data.normalize();
     let date = data.validate()?;
     let mut e = load_one(&st, &ctx, id).await?;
+    let claimed = crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, Some(&mut data)).await?;
     // A bill brought over at a cut-over can only be paid after it (the opening journal holds the rest).
     if let Some(c) = e.imported
         && data.paid_at.as_deref().and_then(v::parse_date).is_some_and(|p| p <= c)
@@ -583,7 +584,8 @@ pub async fn update(
     filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&e.data.date).unwrap_or(date)).await?;
     filings::ensure_unlocked(&st.db, ctx.id, date).await?;
     // A change that would need approval sends the expense (back) to the approvers; a rejected one is resubmitted.
-    let resubmit = purchasing::approval_needed(&st, &ctx, &data).await?;
+    // Not one booked from an approved claim: out of the books, 2210 would no longer clear.
+    let resubmit = !claimed && purchasing::approval_needed(&st, &ctx, &data).await?;
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
@@ -658,6 +660,7 @@ pub async fn remove(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let e = load_one(&st, &ctx, id).await?;
+    crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
     if let Some(d) = v::parse_date(&e.data.date) {
         filings::ensure_unlocked(&st.db, ctx.id, d).await?;
     }

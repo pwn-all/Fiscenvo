@@ -15,6 +15,8 @@ export type ReceiptInput = {
 	category: string;
 	currency: string;
 	exchange_rate?: string | null;
+	/** The rate a tax invoice in another currency states for its VAT in AED (Central Bank rate). */
+	tax_exchange_rate?: string | null;
 	amount: string;
 	vat_amount: string;
 	vat_document: VatDocument;

@@ -54,7 +54,8 @@ encrypted, with the receipt.
 | VAT | As printed on the receipt; 0 if none |
 | Kind of receipt (`vat_document`) | `full`, `simplified` or `none`; see [Input VAT](#input-vat) |
 | Category, project, notes ("what was it for?") | Optional, except the category |
-| Merchant TRN, receipt number, country, currency and exchange rate | Optional. Foreign currency needs the rate the card was charged at |
+| Merchant TRN, receipt number, country, currency and exchange rate | Optional. Foreign currency needs the rate the card was charged at (`exchange_rate`): the employee is reimbursed at it |
+| Exchange rate on the tax invoice (`tax_exchange_rate`) | For a full tax invoice in another currency only: the rate the invoice states for its VAT in AED |
 
 **Reading the receipt.** The receipt reader of the expense form and the document inbox does this:
 
@@ -77,12 +78,17 @@ Otherwise the VAT is part of the cost.
    No. 52 of 2017, as amended by Cabinet Decision No. 100 of 2024) this is either:
    - a **full tax invoice** (Art. 59(1)), which names the recipient, the company, with its TRN when it is
      a Registrant. Staff ask for one at the counter. Recoverable at any amount;
+     - In another currency, the invoice must state the tax in AED and the rate applied (Art. 59(1)(k)).
+       That rate is the Central Bank rate on the supply date (Decree-Law Art. 69). The claimant enters
+       it as `tax_exchange_rate`; without it the VAT is not recovered;
    - a **simplified tax invoice** (Art. 59(2)): the words "Tax Invoice", the supplier's name, address and
      TRN, the date, a description, and the total and the tax in AED. Under Art. 59(5) a supplier may issue
      one to a Registrant only when the supply is at most **AED 10,000**. Above that, a simplified invoice
      does not support recovery.
      - The app compares the total paid, VAT included, in AED. This is the conservative reading: a supply
        of exactly AED 10,000 before VAT counts as over the limit.
+     - It states the total and the tax **in AED** (Art. 59(2) as amended by Cabinet Decision No. 100 of
+       2024). A simplified receipt in another currency does not support recovery.
 3. The seller is in the UAE and the receipt shows its **TRN**. A foreign seller's VAT is never UAE input
    tax, so the whole amount is booked as the cost, out of scope.
 4. The category is not **entertainment** or **motor vehicles**. These are blocked by Executive Regulation
@@ -112,7 +118,20 @@ Approving books, in one transaction, every receipt as an approved expense:
 - the receipt photo moves to the expense attachment;
 - a description of `EC-00001: <notes or merchant>`, and a note naming the claimant.
 
-The claim's total is frozen at approval: the expenses' totals in AED.
+The claim's total is frozen at approval: the expenses' totals in AED. Reimbursement pays that total out of
+2210, so the booked expenses must keep adding up to it:
+
+- an edit that changes a booked expense's total in AED, or its payment method (`employee`), is refused
+  with `409 claim_expense`;
+- deleting a booked expense is refused with `409 claim_expense`;
+- its paid date always stays the reimbursement's;
+- an edit never sends it back to the expense approvers: the claim's approval stands, and a pending
+  expense would leave the books while 2210 still has to be paid;
+- everything else stays editable: category, VAT split and recoverable share, project, Corporate Tax tags,
+  service period, notes.
+
+A claim that was approved with a wrong amount cannot be reopened. Record the difference with a journal
+entry.
 
 - Approval is refused while a receipt is dated in a filed VAT period (`409 period_locked`), as for any
   expense. Reject the claim so the claimant can move the receipt to the open period.
@@ -129,6 +148,13 @@ New account **2210 Employee reimbursements payable** (liability).
 | Claim approved (receipt date) | Dr cost (+ Dr 1300 recoverable VAT), Cr 2210 | — |
 | Reimbursed (payment date) | Dr 2210, Cr the bank account the money left | Dr cost (+ 1300), Cr 2210, and Dr 2210, Cr bank |
 
+- **Foreign-currency receipts.** The employee is reimbursed at the card's rate. An expense from a full
+  tax invoice in another currency is booked at the rate the invoice states, so its VAT matches the
+  invoice and the return. The difference is an exchange difference owed to the claimant too: Dr
+  **7300 Exchange differences**, Cr 2210, or the other way round when the card's rate was lower.
+  - It is posted on the approval date on the accrual basis, and on the reimbursement date on the cash
+    basis.
+  - It is fixed at approval (`fx_aed`), together with the claim's total; rounding goes there as well.
 - **Cash basis** (Ministerial Decision No. 114 of 2023): a cost counts when the company pays. That is
   when the employee is reimbursed, not when they paid the merchant. Reimbursing sets the expenses'
   `paid_at` to the payment date.
@@ -193,7 +219,7 @@ All under `/api/companies/:cid/claims`. A claim not visible to the member answer
 ```ts
 type ReceiptInput = {
   date: string; supplier_name: string; supplier_trn?: string; supplier_country: string; // default "AE"
-  document_number?: string; category: ExpenseCategory; currency: string; exchange_rate?: string;
+  document_number?: string; category: ExpenseCategory; currency: string; exchange_rate?: string; tax_exchange_rate?: string;
   amount: string;        // total paid, VAT included, > 0
   vat_amount: string;    // 0..amount
   vat_document: "full" | "simplified" | "none";
@@ -220,6 +246,7 @@ type Claim = {
 | `409 not_payable` | The claim is not approved, or already reimbursed |
 | `409 not_draft` | The payroll run is no longer a draft |
 | `409 claim_changed` | Someone else changed the claim at the same moment |
+| `409 claim_expense` | An expense booked from an approved claim: its total, payment and existence follow the claim |
 | `409 period_locked` | A receipt is dated in a filed VAT period |
 | `422 employee_id: not_in_run` | The employee is not on the run |
 

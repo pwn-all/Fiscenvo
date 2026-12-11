@@ -728,6 +728,9 @@ saved). PDFs are supported with Anthropic, OpenAI and Google; xAI, Qwen and Deep
 Writes whose date falls inside a **filed** VAT period are refused with `409 period_locked`. This applies to
 expenses, and to issuing invoices whose tax date (`supply_date` or `issue_date`) is in such a period.
 
+An expense booked from an approved expense claim keeps its AED total and `payment_method: "employee"`, and
+cannot be deleted (`409 claim_expense`, [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#approval-and-booking)).
+
 ## Tax settings (compliance calendar)
 
 Stored **unencrypted** (dates only) so reminders can be scheduled without anyone logged in.

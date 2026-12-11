@@ -468,3 +468,104 @@ async fn employee_role_only_claims() {
     let expense = ceo.ok("GET", &format!("{base}/expenses"), None).await[0]["id"].as_str().unwrap().to_string();
     assert_eq!(eva.call("GET", &format!("{base}/expenses/{expense}"), None).await.0, StatusCode::FORBIDDEN);
 }
+
+/// An approved claim fixes what the employee is owed: its booked expenses keep their amount, payment
+/// and existence, or 2210 would no longer clear when the claim's total is reimbursed.
+#[tokio::test]
+async fn booked_claim_expense_keeps_what_is_owed() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    let ceo_email = format!("ceo-{run}@owed.ae");
+    ceo.register("Aisha", &ceo_email, pw).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let c = ceo.ok("POST", &format!("{base}/claims"), Some(json!({}))).await;
+    let r = receipt("Office Mart", "105", "5", Some("100111222333003"), "simplified", "office");
+    ceo.ok("POST", &format!("{base}/claims/{}/receipts", id(&c)), Some(r)).await;
+    ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({}))).await;
+    let mut e = ceo.ok("GET", &format!("{base}/expenses"), None).await[0].clone();
+    let path = format!("{base}/expenses/{}", id(&e));
+
+    for (field, value) in
+        [("net_amount", json!("200")), ("vat_amount", json!("10")), ("payment_method", json!("bank_transfer"))]
+    {
+        let mut changed = e.clone();
+        changed[field] = value;
+        let (status, err) = ceo.call("PUT", &path, Some(changed)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("claim_expense")), "{field}: {err}");
+    }
+    let (status, err) = ceo.call("DELETE", &path, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("claim_expense")));
+    // Anything that leaves the amount owed alone stays editable: here the category and the VAT split.
+    e["category"] = json!("software");
+    (e["net_amount"], e["vat_amount"], e["recoverable_percent"]) = (json!("105"), json!("0"), json!("0"));
+    (e["treatment"], e["paid_at"]) = (json!("out_of_scope"), json!("2026-12-01"));
+    let saved = ceo.ok("PUT", &path, Some(e)).await;
+    assert!(saved["paid_at"].is_null(), "the reimbursement, not the form, dates the payment: {saved}");
+    let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of=2026-11-30"), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::from(105), "still what the claim reimburses");
+
+    // With approvals on, an accountant's edit does not send it back to the approvers (out of the books).
+    let email = format!("acc-{run}@owed.ae");
+    let invite =
+        ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": "accountant" }))).await;
+    let mut acc = Browser::new(&app);
+    acc.register("Omar", &email, pw).await;
+    verify_email(&mut acc, &inbox, &email).await;
+    acc.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let mut e = acc.ok("GET", &path, None).await;
+    e["category"] = json!("office");
+    assert!(acc.ok("PUT", &path, Some(e)).await["approval"].is_null());
+
+    // A foreign-currency receipt: VAT at the rate the tax invoice states, the card's spread to 7300;
+    // a simplified one in another currency recovers nothing (its tax is not stated in AED).
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    let c = ceo.ok("POST", &format!("{base}/claims"), Some(json!({}))).await;
+    let mut usd = receipt("Gulf Tech", "1050", "50", Some("100111222333003"), "full", "software");
+    (usd["currency"], usd["exchange_rate"], usd["tax_exchange_rate"]) = (json!("USD"), json!("3.78"), json!("3.6725"));
+    ceo.ok("POST", &format!("{base}/claims/{}/receipts", id(&c)), Some(usd.clone())).await;
+    (usd["vat_document"], usd["tax_exchange_rate"]) = (json!("simplified"), Value::Null);
+    let c = ceo.ok("POST", &format!("{base}/claims/{}/receipts", id(&c)), Some(usd)).await;
+    let recoverable: Vec<bool> =
+        c["receipts"].as_array().unwrap().iter().map(|r| r["vat_recoverable"].as_bool().unwrap()).collect();
+    assert_eq!(recoverable, [true, false]);
+    ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    let c = ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({}))).await;
+    assert_eq!(c["total_aed"], "7938.00", "2 × USD 1,050 at the card's 3.78");
+    let vat = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    let box9 = vat["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "9").unwrap().clone();
+    assert_eq!(box9["vat"], "183.63", "USD 50 at 3.6725: {box9}");
+    let pl = ceo.ok("GET", &format!("{base}/ledger/reports/profit-and-loss"), None).await;
+    let fx = pl["lines"].as_array().unwrap().iter().find(|l| l["code"] == "7300").map(|l| num(&l["amount"]));
+    // Card 7,938.00 against booked 3,856.13 (full, at 3.6725) + 3,969.00 (simplified, at the card's rate).
+    assert_eq!(fx, Some(Decimal::new(11287, 2)), "{pl}");
+    let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet"), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::new(804300, 2), "105 + 7,938 owed");
+}

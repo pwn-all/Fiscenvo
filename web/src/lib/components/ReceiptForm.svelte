@@ -46,6 +46,7 @@
 		category: receipt?.category ?? 'travel',
 		currency: receipt?.currency ?? 'AED',
 		exchange_rate: receipt?.exchange_rate ?? '',
+		tax_exchange_rate: receipt?.tax_exchange_rate ?? '',
 		amount: receipt?.amount ?? '',
 		vat_amount: receipt?.vat_amount ?? '',
 		vat_document: receipt?.vat_document ?? 'none',
@@ -143,6 +144,7 @@
 			amount: isDecimal(x.amount, 2) && Number(x.amount) > 0 ? null : 'invalid_decimal',
 			vat_amount: !x.vat_amount.trim() || (isDecimal(x.vat_amount, 2) && Number(x.vat_amount) <= Number(x.amount)) ? null : 'out_of_range',
 			exchange_rate: x.currency !== 'AED' && !(isDecimal(x.exchange_rate, 6) && Number(x.exchange_rate) > 0) ? 'invalid_decimal' : null,
+			tax_exchange_rate: taxRate && x.tax_exchange_rate.trim() && !(isDecimal(x.tax_exchange_rate, 6) && Number(x.tax_exchange_rate) > 0) ? 'invalid_decimal' : null,
 			notes: length(x.notes, 0, 500, false)
 		});
 		if (Object.keys(errors).length) return;
@@ -152,6 +154,7 @@
 			supplier_trn: opt(x.supplier_trn)?.toUpperCase() ?? null,
 			document_number: opt(x.document_number),
 			exchange_rate: x.currency === 'AED' ? null : x.exchange_rate.trim(),
+			tax_exchange_rate: taxRate ? x.tax_exchange_rate.trim() || null : null,
 			vat_amount: x.vat_amount.trim() || '0',
 			vat_document: x.vat_document as ReceiptInput['vat_document'],
 			project_id: x.project_id || null,
@@ -175,6 +178,8 @@
 	const categories = $derived(EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) })));
 	const currencies = CURRENCIES.map((c) => ({ value: c, label: c }));
 	const hl = (k: string) => filled.includes(k);
+	// Only a full tax invoice in another currency states an AED tax at its own rate (Art. 59(1)(k)).
+	const taxRate = $derived(x.currency !== 'AED' && x.vat_document === 'full');
 	const preview = $derived(pending?.type.startsWith('image/') ? pending.dataUrl : receipt?.file_type?.startsWith('image/') ? existingUrl : null);
 </script>
 
@@ -233,6 +238,9 @@
 				<div class:ai={hl('currency')}><Field id="rc-currency" label={t('ecl.r.currency')} bind:value={x.currency} options={currencies} /></div>
 				{#if x.currency !== 'AED'}
 					<Field id="rc-rate" label={t('ecl.r.rate')} bind:value={x.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ecl.r.rate_hint', { cur: x.currency })} error={errors.exchange_rate} />
+					{#if taxRate}
+						<Field id="rc-tax-rate" label={t('ecl.r.tax_rate')} bind:value={x.tax_exchange_rate} optional inputmode="decimal" dir="ltr" hint={t('ecl.r.tax_rate_hint')} error={errors.tax_exchange_rate} />
+					{/if}
 				{/if}
 			</div>
 		</details>
