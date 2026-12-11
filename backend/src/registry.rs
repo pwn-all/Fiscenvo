@@ -222,6 +222,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::calls::ROTATED,
     crate::outreach::ROTATED,
     crate::plugins::ROTATED,
+    crate::revisions::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -322,6 +323,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(contracts::routes())
         .merge(crate::calls::routes())
         .merge(crate::plugins::routes())
+        .merge(crate::revisions::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {

@@ -235,7 +235,8 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 **Data management**
 
 - A **mandatory 30-day trash** for customers, drafts, expenses and documents: restore anytime, purged
-  automatically.
+  automatically. An expense that was already in the books is voided instead and kept with its history,
+  as UAE record keeping requires.
 - **Import/export:** full JSON backup (it holds decrypted data, so it asks for your password; store it safely), CSV exports, and
   import of customers and expenses from **Zoho Books, QuickBooks, Xero** or any spreadsheet, with column
   mapping and a dry run.
@@ -250,7 +251,10 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   TLS required and the password encrypted with the company key.
 - **Passkeys** (Face ID, Touch ID, security keys) that also unlock your encryption keys through the WebAuthn
   PRF extension, plus email verification ([details](docs/PASSKEYS.md)).
-- An audit log of every sensitive action.
+- An audit log of every sensitive action, and a **History** on every accounting record and tax setting:
+  who changed what and when, with the values before and after, encrypted like the record. A filed VAT
+  period is locked; corrections go through credit notes and journal reversals ([details](docs/LEDGER.md#amendments)).
+- Passwords of at least 12 characters; common and sequential ones are refused, and none of the last five can be reused.
 
 **Experience**
 

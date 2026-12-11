@@ -18,6 +18,7 @@
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
 	import CallPanel from '#lib/components/CallPanel.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
+	import History from '#lib/components/History.svelte';
 
 	type Tab = 'timeline' | 'deals' | 'tasks' | 'contracts' | 'calls';
 	const TABS: Tab[] = ['timeline', 'deals', 'tasks', 'contracts', 'calls'];
@@ -328,6 +329,7 @@
 				</section>
 			{/if}
 		{/if}
+		<History {cid} kind="customers" id={customer.id} />
 	{/if}
 </div>
 

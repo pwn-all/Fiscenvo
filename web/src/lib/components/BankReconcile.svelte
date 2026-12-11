@@ -12,6 +12,7 @@
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Amount from './Amount.svelte';
+	import History from './History.svelte';
 
 	let {
 		cid,
@@ -252,6 +253,7 @@
 	{#if incoming && canWrite()}
 		<div><a class="btn sm" href="/c/{cid}/justify?tx={tx.id}"><Icon name="file" size={16} />{t('crm.justify')}</a></div>
 	{/if}
+	{#key tx.id}<History {cid} kind="bank_transactions" id={tx.id} />{/key}
 	<div class="row between foot">
 		<span class="small muted keys">{t('bank.keys')}</span>
 		{#if onnext}<button class="btn sm ghost" onclick={onnext}>{t('bank.next')}<Icon name="chevron" size={16} /></button>{/if}

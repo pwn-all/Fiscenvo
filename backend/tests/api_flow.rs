@@ -338,11 +338,13 @@ async fn full_business_and_security_flow() {
     }
 }
 
-/// Waits until `n` requests are blocked on an `UPDATE invoices` (behind a row lock the test holds).
+/// Waits until `n` requests are blocked writing an invoice (behind a row lock the test holds): on the
+/// `UPDATE`, or on the lock that reads the version the amendment history keeps (revisions::track).
 async fn blocked_updates(db: &sqlx::PgPool, n: i64) {
     for _ in 0..500 {
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE invoices SET %'",
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+             AND (query LIKE 'UPDATE invoices SET %' OR query LIKE 'SELECT data FROM invoices WHERE % FOR NO KEY UPDATE')",
         )
         .fetch_one(db)
         .await

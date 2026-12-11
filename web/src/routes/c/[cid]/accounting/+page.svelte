@@ -10,6 +10,7 @@
 	import Journal from '#lib/components/ledger/Journal.svelte';
 	import Accounts from '#lib/components/ledger/Accounts.svelte';
 	import FixedAssets from '#lib/components/ledger/FixedAssets.svelte';
+	import History from '#lib/components/History.svelte';
 	import Budgets from '#lib/components/ledger/Budgets.svelte';
 	import CustomReports from '#lib/components/CustomReports.svelte';
 
@@ -62,6 +63,7 @@
 		<Journal {cid} {accounts} />
 	{:else if tab === 'accounts' || tab === 'settings'}
 		<Accounts {cid} {accounts} basis={settings.basis} limit={settings.cash_basis_limit} mode={tab === 'accounts' ? 'chart' : 'settings'} onchange={() => load(cid)} />
+		<History {cid} kind="ledger_settings" id={cid} />
 	{:else}
 		<FixedAssets {cid} {accounts} />
 	{/if}

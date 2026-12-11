@@ -1,6 +1,12 @@
 //! Mandatory 30-day trash. Deleting a customer, a draft invoice, an expense or a document only sets
 //! `deleted_at`; the row stays encrypted (and is re-encrypted on key rotation) until it is purged
 //! automatically 30 days later. There is deliberately no manual "delete forever".
+//!
+//! Records that were in the books are never purged: a deleted expense that was booked (not pending or
+//! rejected) is voided, out of the books and returns, and kept with its amendment history (UAE record
+//! keeping: 5 years after the tax period for VAT, 7 for Corporate Tax, up to 15 for real estate; see
+//! docs/API.md "Trash"). Issued invoices, journals, reconciled bank lines and approved payroll runs
+//! cannot be deleted at all.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -99,7 +105,7 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         ),
         (
             "expense",
-            "SELECT t.id, t.data, t.deleted_at, u.name FROM expenses t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+            "SELECT t.id, t.data, t.deleted_at, u.name, t.approval IS NULL AS kept FROM expenses t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
         ),
         (
             "document",
@@ -153,12 +159,14 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
                 _ => open_doc::<DocData>(&ctx.dek, "documents", id, &data)?.filename,
             };
             let deleted_at: OffsetDateTime = r.get("deleted_at");
+            // A voided booked record has no purge date (see the module comment).
+            let kept = r.try_get::<bool, _>("kept").unwrap_or(false);
+            let purge_at = (!kept).then(|| rfc3339(deleted_at + Duration::days(RETENTION_DAYS)));
             out.push((
                 deleted_at,
                 json!({
                     "type": kind, "id": id, "label": label, "deleted_at": rfc3339(deleted_at),
-                    "deleted_by": r.get::<Option<String>, _>("name"),
-                    "purge_at": rfc3339(deleted_at + Duration::days(RETENTION_DAYS)),
+                    "deleted_by": r.get::<Option<String>, _>("name"), "purge_at": purge_at, "kept": kept,
                 }),
             ));
         }
@@ -210,16 +218,21 @@ pub async fn restore(
 pub async fn purge(db: &PgPool) -> AppResult<u64> {
     let mut total = 0;
     for table in [
-        "DELETE FROM customers WHERE deleted_at < now() - interval '30 days'",
-        "DELETE FROM invoices WHERE deleted_at < now() - interval '30 days' AND status = 'draft'",
-        "DELETE FROM expenses WHERE deleted_at < now() - interval '30 days'",
-        "DELETE FROM documents WHERE deleted_at < now() - interval '30 days'",
-        "DELETE FROM crm_deals WHERE deleted_at < now() - interval '30 days'",
-        "DELETE FROM crm_notes WHERE deleted_at < now() - interval '30 days'",
-        "DELETE FROM crm_tasks WHERE deleted_at < now() - interval '30 days'",
-        "DELETE FROM contracts WHERE deleted_at < now() - interval '30 days'",
+        "DELETE FROM customers WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        "DELETE FROM invoices WHERE deleted_at < now() - interval '30 days' AND status = 'draft' RETURNING id",
+        // Only expenses that never reached the books (pending, rejected); booked ones are kept.
+        // shortcut: voided booked records are kept for good; purge them after the retention period only
+        // once the company declares which periods apply to it (real estate: 15 years).
+        "DELETE FROM expenses WHERE deleted_at < now() - interval '30 days' AND approval IS NOT NULL RETURNING id",
+        "DELETE FROM documents WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        "DELETE FROM crm_deals WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        "DELETE FROM crm_notes WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        "DELETE FROM crm_tasks WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        "DELETE FROM contracts WHERE deleted_at < now() - interval '30 days' RETURNING id",
     ] {
-        total += sqlx::query(table).execute(db).await?.rows_affected();
+        let ids: Vec<Uuid> = sqlx::query_scalar(table).fetch_all(db).await?;
+        total += ids.len() as u64;
+        crate::revisions::forget(db, &ids).await?; // their amendment history goes with them
     }
     Ok(total)
 }

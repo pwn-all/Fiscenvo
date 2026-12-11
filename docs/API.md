@@ -203,7 +203,11 @@ bound network (`SESSION_IP_BINDING=strict|subnet|off`). A binding mismatch revok
 | POST | `/api/auth/totp/enable` | `{secret, code, password}` | `204`; a session without a second factor becomes a full one |
 | POST | `/api/auth/totp/disable` | `{code, password}` | `204`, or `422 last_factor` when no passkey is left |
 
-Passwords must be 12–256 characters.
+Passwords must be 12–256 characters and not easy to guess (`422 too_common`: repeated or sequential
+characters, a common word with only digits or symbols around it, or the name part of the account's email).
+A change, reset or recovery may not reuse the current password or one of the four before it
+(`422 new_password: password_reused`). A reset link is spent only when the new password is accepted.
+Design: docs/SECURITY-MODEL.md, "Passwords".
 
 **Mandatory second factor.** Every account needs TOTP or a passkey (docs/SECURITY-MODEL.md,
 "Multi-factor authentication"). A session is *restricted* until one is proven or enrolled: only
@@ -814,13 +818,50 @@ the 30 days always apply. Trashed records disappear from lists, reports and tax 
 ```ts
 type TrashItem = { type: "customer" | "invoice" | "expense" | "document" | "deal" | "note" | "task" | "contract";
                    id: string; label: string;
-                   deleted_at: string; deleted_by: string | null; purge_at: string };
+                   deleted_at: string; deleted_by: string | null;
+                   purge_at: string | null;   // null: a voided booked record, never purged
+                   kept: boolean };
 ```
+
+**Record retention.** Only what never reached the books is purged. Deleting an expense that was booked
+(not pending or rejected approval) **voids** it: it leaves the books, the VAT return, the FAF and the
+Corporate Tax figures at once, but stays in the trash with its amendment history, `kept: true` and no
+purge date; restoring it brings it back. Everything else that was booked cannot be deleted at all:
+issued invoices and credit notes (`409`), journals (reverse them), reconciled bank lines (undo the
+reconciliation first; the line and its history stay), approved payroll runs. Removing a payment from an
+issued document is an amendment kept in the document's history. UAE law requires records for 5 years
+after the tax period (Federal Decree-Law No. 28 of 2022 on Tax Procedures, Art. 4; Cabinet Decision No.
+74 of 2023, Art. 3), 7 years for Corporate Tax (Federal Decree-Law No. 47 of 2022, Art. 56(1)), 10 for
+capital assets (Federal Decree-Law No. 8 of 2017, Art. 60(2)) and 15 for real estate VAT records
+(Cabinet Decision No. 52 of 2017, Art. 71(2)), longer during an audit or a dispute. The app cannot tell
+which applies to a company, so voided records are kept as long as the company's data exists.
 
 | Method | Path | Response |
 | ------ | ---- | -------- |
 | GET | `/api/companies/:cid/trash` | `TrashItem[]` newest first |
 | POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense dated in a filed VAT period) |
+
+A record purged from the trash takes its amendment history with it.
+
+## Amendment history
+
+Every change to a recorded entry or to tax master data keeps who, when, and the previous and the new
+version, sealed with the company key (docs/LEDGER.md, "Amendments"). Read-only, any member.
+
+| Method | Path | Response |
+| ------ | ---- | -------- |
+| GET | `/api/companies/:cid/history/:kind/:id` | `Revision[]` newest first; `404` for an unknown kind |
+
+`kind` is `expenses`, `invoices` (drafts, and payments, applied credit and e-invoice status of issued
+documents), `customers`, `items`, `bank_transactions` (categorisation, matching, ignore, undo),
+`fixed_assets`, or a company-wide one with `id` = company id: `companies` (profile), `tax_settings`,
+`ct_profiles`, `ledger_settings`. Creating a record is not an amendment (the audit log records it).
+
+```ts
+type Revision = { id: string; at: string; user_id: string | null; user: string | null;
+                  via: string | null;   // API token or connector name
+                  changes: { field: string; old: unknown; new: unknown }[] };  // field: dotted path, e.g. "lines.0.quantity"
+```
 
 ## Document inbox (receipts, invoices, PDFs → expenses)
 

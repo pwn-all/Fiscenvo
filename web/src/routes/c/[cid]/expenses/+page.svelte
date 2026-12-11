@@ -11,6 +11,7 @@
 	import ExpenseForm from '#lib/components/ExpenseForm.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import History from '#lib/components/History.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 
@@ -61,7 +62,9 @@
 	}
 
 	async function remove(e: Expense) {
-		if (!(await ask({ title: t('exp.delete_title'), body: t('exp.delete_body'), confirm: t('trash.move'), danger: true }))) return;
+		// A booked expense is voided and kept (record keeping); one that never reached the books goes to the 30-day trash.
+		const body = e.approval ? t('exp.delete_body') : t('exp.void_body');
+		if (!(await ask({ title: t('exp.delete_title'), body, confirm: t('trash.move'), danger: true }))) return;
 		try {
 			await del(`/api/companies/${cid}/expenses/${e.id}`);
 			items = (items ?? []).filter((x) => x.id !== e.id);
@@ -156,6 +159,7 @@
 			oncancel={() => (open = false)}
 			ondelete={editing && canWrite() && !editing.locked ? () => remove(editing!) : undefined}
 		/>
+		{#if editing}<History {cid} kind="expenses" id={editing.id} />{/if}
 	{/key}
 </Modal>
 

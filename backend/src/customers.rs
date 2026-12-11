@@ -197,6 +197,7 @@ pub async fn update(
     data.normalize();
     data.validate()?;
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "customers", id, &data).await?;
     let r = sqlx::query(
         "UPDATE customers SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL \
          RETURNING created_at, updated_at",

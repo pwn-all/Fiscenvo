@@ -544,6 +544,7 @@ pub async fn update(
     let resubmit = purchasing::approval_needed(&st, &ctx, &data).await?;
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: time::OffsetDateTime = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, \
          submitted_by = CASE WHEN $6 THEN $7 ELSE submitted_by END, updated_at = now() \
@@ -597,6 +598,7 @@ pub(crate) async fn set_paid(
         None => (None, None),
     };
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, ctx, "expenses", id, &data).await?;
     sqlx::query("UPDATE expenses SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)

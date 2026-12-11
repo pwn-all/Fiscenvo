@@ -891,8 +891,11 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
-    let s = settings(&st.db, ctx.id).await?;
-    Ok(Json(match s {
+    Ok(Json(settings_json(settings(&st.db, ctx.id).await?)))
+}
+
+fn settings_json(s: Option<Settings>) -> Value {
+    match s {
         Some(s) => json!({
             "configured": true, "vat_period_months": s.vat_months, "vat_first_period_start": s.vat_anchor.to_string(),
             "ct_year_end_month": s.ct_year_end_month, "reminders": s.reminders,
@@ -902,7 +905,7 @@ async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
         None => {
             json!({ "configured": false, "vat_period_months": 3, "vat_first_period_start": null, "ct_year_end_month": 12, "reminders": true })
         }
-    }))
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -973,6 +976,16 @@ async fn put_settings(
         }
     };
     e.finish()?;
+    let new = Settings {
+        vat_months: req.vat_period_months,
+        vat_anchor: anchor.expect("validated"),
+        ct_year_end_month: req.ct_year_end_month,
+        reminders: req.reminders.unwrap_or(true),
+        ct_first: first,
+    };
+    let before = settings(&st.db, ctx.id).await?.map(|s| settings_json(Some(s)));
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::record(&mut tx, &ctx, "tax_settings", ctx.id, before.as_ref(), &settings_json(Some(new))).await?;
     sqlx::query(
         "UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, reminders = $5, \
          ct_first_period_start = $6, ct_first_period_end = $7 WHERE id = $1",
@@ -984,8 +997,9 @@ async fn put_settings(
     .bind(req.reminders.unwrap_or(true))
     .bind(first.map(|f| f.0))
     .bind(first.map(|f| f.1))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "tax.settings_updated", json!({})).await;
     get_settings(State(st), ctx).await
 }

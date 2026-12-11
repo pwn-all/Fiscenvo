@@ -1,0 +1,224 @@
+//! Amendment history. Every change to a recorded entry or to tax-relevant master data keeps who, when,
+//! the previous and the new version, sealed with the company key (FTA Tax Accounting Software checklist:
+//! amendments "capturing the person, date, previous entry and current entry"). The plaintext audit log
+//! keeps identifiers only. Written in the transaction of the change itself, so neither exists without the
+//! other. See docs/LEDGER.md "Amendments".
+
+use std::collections::BTreeMap;
+
+use axum::extract::{Path, State};
+use axum::{Json, Router, routing::get};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sqlx::{PgConnection, Row};
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::registry::Rotated;
+use crate::{AppState, rfc3339};
+
+/// Kinds `track` reads itself: the kind (the record's table), the AAD prefix of its sealed rows and the SQL
+/// that locks and reads the stored version for `$1` = record id, `$2` = company id. Company-wide settings
+/// use the company id as record id.
+const TRACKED: [(&str, &str, &str); 8] = [
+    ("expenses", "expenses", "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    ("invoices", "invoices", "SELECT data FROM invoices WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    ("customers", "customers", "SELECT data FROM customers WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    ("items", "items", "SELECT data FROM items WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    (
+        "bank_transactions",
+        "bank_transactions",
+        "SELECT data FROM bank_transactions WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
+    ("companies", "companies", "SELECT data FROM companies WHERE id = $1 AND id = $2 FOR NO KEY UPDATE"),
+    (
+        "ct_profiles",
+        "ct-profiles",
+        "SELECT data FROM ct_profiles WHERE company_id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
+    (
+        "ledger_settings",
+        "ledger_settings",
+        "SELECT data FROM ledger_settings WHERE company_id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
+];
+
+/// Every kind with a history (the API answers only these): the tracked ones plus those whose callers
+/// pass both versions to `record`.
+pub const KINDS: [&str; 10] = [
+    "expenses",
+    "invoices",
+    "customers",
+    "items",
+    "bank_transactions",
+    "companies",
+    "ct_profiles",
+    "fixed_assets",
+    "ledger_settings",
+    "tax_settings",
+];
+
+pub const ROTATED: &[Rotated] = &[Rotated {
+    column: "revisions.data",
+    aad: "revisions",
+    select: "SELECT id, data FROM revisions WHERE company_id = $1",
+    update: "UPDATE revisions SET data = $2 WHERE id = $1",
+}];
+
+/// Keeps `before` → `after` as a revision of `kind:id` when they differ. `before` is `None` when there was
+/// no stored version yet (settings saved for the first time). Call inside the transaction of the write
+/// (`ctx.begin`), so the revision is sealed with the key the record is.
+pub async fn record<B: Serialize, A: Serialize>(
+    db: &mut PgConnection,
+    ctx: &CompanyCtx,
+    kind: &'static str,
+    id: Uuid,
+    before: Option<&B>,
+    after: &A,
+) -> AppResult<()> {
+    debug_assert!(KINDS.contains(&kind), "unknown revision kind {kind}");
+    let (before, after) = (json!(before), json!(after));
+    if before == after {
+        return Ok(());
+    }
+    let rid = Uuid::now_v7();
+    let via = ctx.auth.token.as_ref().map(|t| t.name.clone());
+    let doc = json!({ "before": before, "after": after, "via": via });
+    sqlx::query(
+        "INSERT INTO revisions (id, company_id, kind, record_id, user_id, data) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(rid)
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(id)
+    .bind(ctx.auth.user_id)
+    .bind(seal_doc(&ctx.dek, "revisions", rid, &doc))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Locks the stored version of `kind:id` and records it with `after` as a revision when they differ. Call
+/// inside the transaction of the write, before the write.
+pub async fn track<A: Serialize>(
+    db: &mut PgConnection,
+    ctx: &CompanyCtx,
+    kind: &'static str,
+    id: Uuid,
+    after: &A,
+) -> AppResult<()> {
+    let &(_, aad, sql) = TRACKED.iter().find(|(k, ..)| *k == kind).expect("tracked kind");
+    let stored: Option<Vec<u8>> = sqlx::query_scalar(sql).bind(id).bind(ctx.id).fetch_optional(&mut *db).await?;
+    let before = stored.map(|d| open_doc::<Value>(&ctx.dek, aad, id, &d)).transpose()?;
+    record(db, ctx, kind, id, before.as_ref(), after).await
+}
+
+/// Revisions go with their record when it is deleted for good (trash purge, an undone bank import).
+pub async fn forget(db: &sqlx::PgPool, ids: &[Uuid]) -> AppResult<()> {
+    if !ids.is_empty() {
+        sqlx::query("DELETE FROM revisions WHERE record_id = ANY($1)").bind(ids).execute(db).await?;
+    }
+    Ok(())
+}
+
+/// Changed fields between two versions as dotted paths (`lines.0.quantity`), with the old and the new
+/// value (`null` where a field is absent).
+pub fn diff(before: &Value, after: &Value) -> Vec<Value> {
+    let (mut old, mut new) = (BTreeMap::new(), BTreeMap::new());
+    flatten(String::new(), before, &mut old);
+    flatten(String::new(), after, &mut new);
+    let mut fields: Vec<&String> = old.keys().chain(new.keys()).collect();
+    fields.sort();
+    fields.dedup();
+    fields
+        .into_iter()
+        .filter_map(|f| {
+            let (o, n) = (old.get(f).unwrap_or(&Value::Null), new.get(f).unwrap_or(&Value::Null));
+            (o != n).then(|| json!({ "field": f, "old": o, "new": n }))
+        })
+        .collect()
+}
+
+fn flatten(path: String, v: &Value, out: &mut BTreeMap<String, Value>) {
+    let join = |k: &str| if path.is_empty() { k.to_string() } else { format!("{path}.{k}") };
+    match v {
+        Value::Object(m) => m.iter().for_each(|(k, v)| flatten(join(k), v, out)),
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, v)| flatten(join(&i.to_string()), v, out)),
+        _ if path.is_empty() => {} // no stored version
+        _ => {
+            out.insert(path, v.clone());
+        }
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/companies/{cid}/history/{kind}/{id}", get(history))
+}
+
+/// The amendments of one record, newest first: who, when, through which API token or connector, and
+/// the changed fields. Readable by every member, like the records themselves.
+async fn history(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, kind, id)): Path<(Uuid, String, Uuid)>,
+) -> AppResult<Json<Vec<Value>>> {
+    if !KINDS.contains(&kind.as_str()) {
+        return Err(AppError::not_found());
+    }
+    // shortcut: one record's whole history in one answer; page it if records get thousands of edits.
+    let rows = sqlx::query(
+        "SELECT r.id, r.created_at, r.user_id, r.data, u.name FROM revisions r LEFT JOIN users u ON u.id = r.user_id \
+         WHERE r.company_id = $1 AND r.kind = $2 AND r.record_id = $3 ORDER BY r.created_at DESC, r.id DESC",
+    )
+    .bind(ctx.id)
+    .bind(&kind)
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let rid: Uuid = r.get("id");
+            let doc: Value = open_doc(&ctx.dek, "revisions", rid, r.get::<Vec<u8>, _>("data").as_slice())?;
+            Ok(json!({
+                "id": rid,
+                "at": rfc3339(r.get("created_at")),
+                "user_id": r.get::<Option<Uuid>, _>("user_id"),
+                "user": r.get::<Option<String>, _>("name"),
+                "via": doc["via"],
+                "changes": diff(&doc["before"], &doc["after"]),
+            }))
+        })
+        .collect::<AppResult<Vec<_>>>()
+        .map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_lists_changed_leaves_only() {
+        let before = json!({ "name": "Falcon", "trn": "100", "lines": [{ "qty": "1" }, { "qty": "2" }], "note": null });
+        let after = json!({ "name": "Falcon", "trn": "200", "lines": [{ "qty": "1" }], "tags": ["a"] });
+        assert_eq!(
+            diff(&before, &after),
+            vec![
+                json!({ "field": "lines.1.qty", "old": "2", "new": null }),
+                json!({ "field": "tags.0", "old": null, "new": "a" }),
+                json!({ "field": "trn", "old": "100", "new": "200" }),
+            ]
+        );
+        // First save: every field is new.
+        assert_eq!(
+            diff(&Value::Null, &json!({ "basis": "cash" })),
+            vec![json!({ "field": "basis", "old": null, "new": "cash" })]
+        );
+        assert!(diff(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn every_tracked_kind_is_listed() {
+        assert!(TRACKED.iter().all(|(k, _, sql)| KINDS.contains(k) && sql.contains(&format!("FROM {k} "))));
+    }
+}

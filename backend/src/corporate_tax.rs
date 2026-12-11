@@ -542,6 +542,7 @@ async fn put_profile(
 async fn store_profile(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResult<()> {
     let enc = seal_doc(&ctx.dek, "ct-profiles", ctx.id, p);
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, ctx, "ct_profiles", ctx.id, p).await?;
     sqlx::query(
         "INSERT INTO ct_profiles (company_id, data) VALUES ($1, $2)          ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
     )

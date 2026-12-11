@@ -15,6 +15,7 @@
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import SendShare from '#lib/components/SendShare.svelte';
+	import History from '#lib/components/History.svelte';
 	import Picker from '#lib/components/Picker.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import type { Provider } from '#lib/plugins.ts';
@@ -405,6 +406,7 @@
 							{/if}
 						</section>
 				{/if}
+				<History {cid} kind="invoices" id={inv.id} />
 			</aside>
 		</div>
 	{/if}

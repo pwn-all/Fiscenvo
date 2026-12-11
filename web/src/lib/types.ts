@@ -511,7 +511,16 @@ export type AiSettings = AiSwitch & {
 // Phase 3: trash, document inbox, import/export ---------------------------------------------------
 
 export type TrashType = 'customer' | 'invoice' | 'expense' | 'document';
-export type TrashItem = { type: TrashType; id: string; label: string; deleted_at: string; deleted_by: string | null; purge_at: string };
+export type TrashItem = {
+	type: TrashType;
+	id: string;
+	label: string;
+	deleted_at: string;
+	deleted_by: string | null;
+	/** null for a voided booked record: kept for the legal retention period, never purged. */
+	purge_at: string | null;
+	kept: boolean;
+};
 
 export type DocumentStatus = 'new' | 'parsed' | 'failed' | 'converted';
 export type DocumentItem = {
