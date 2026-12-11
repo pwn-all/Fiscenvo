@@ -46,6 +46,8 @@
 	}
 
 	const opt = (v?: string) => (v && v.trim() ? v.trim() : undefined);
+	// The server's rule (pint_ae::consumer): an individual without TRN, TIN or Peppol endpoint is a consumer.
+	const consumer = $derived(c.kind === 'individual' && !opt(c.trn) && !opt(c.tin) && !opt(c.peppol_endpoint));
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
@@ -108,6 +110,7 @@
 			{/if}
 			<Field id="cu-peppol" label={t('cust.peppol')} bind:value={c.peppol_endpoint} optional dir="ltr" hint={t('cust.peppol_hint')} error={errors.peppol_endpoint} />
 		</div>
+		{#if consumer}<p class="alert info small" role="status">{t('b2c.customer')}</p>{/if}
 	</fieldset>
 
 	<fieldset class="stack">

@@ -52,6 +52,8 @@ pub struct Doc {
     pub totals: Totals,
     pub pay_url: Option<String>,
     pub uuid: Option<Uuid>,
+    /// Sold to a consumer (B2C, `pint_ae::consumer`): a simplified tax invoice.
+    pub simplified: bool,
 }
 
 impl Doc {
@@ -296,13 +298,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     let accent = s.brand_color.as_deref().and_then(hex).unwrap_or((14, 124, 102));
     let quote = d.kind == "quote";
     let po = d.kind == "purchase_order";
-    let (title_en, title_ar) = match (d.kind.as_str(), d.type_code.as_deref()) {
-        ("quote", _) => ("Quotation", "عرض سعر"),
-        ("purchase_order", _) => ("Purchase Order", "أمر شراء"),
-        ("credit_note", _) => ("Tax Credit Note", "إشعار دائن ضريبي"),
-        (_, Some("480")) => ("Invoice", "فاتورة"),
-        _ => ("Tax Invoice", "فاتورة ضريبية"),
-    };
+    let (title_en, title_ar) = title(d);
     let foreign = i.currency != "AED";
     let content = W - 2.0 * M;
 
@@ -583,6 +579,20 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         page.extend(ops);
     }
     finish(&l, &format!("{title_en} {}", d.number))
+}
+
+/// The document's title in English and Arabic.
+fn title(d: &Doc) -> (&'static str, &'static str) {
+    match (d.kind.as_str(), d.type_code.as_deref()) {
+        ("quote", _) => ("Quotation", "عرض سعر"),
+        ("purchase_order", _) => ("Purchase Order", "أمر شراء"),
+        ("credit_note", _) => ("Tax Credit Note", "إشعار دائن ضريبي"),
+        (_, Some("480")) => ("Invoice", "فاتورة"),
+        // Executive Regulation Art. 59(2)(a) wants the words "Tax Invoice" on it, which this title keeps;
+        // allowed for a recipient who is not a Registrant (Art. 59(5)(a)) and never for an e-invoice (59(16)).
+        _ if d.simplified => ("Simplified Tax Invoice", "فاتورة ضريبية مبسطة"),
+        _ => ("Tax Invoice", "فاتورة ضريبية"),
+    }
 }
 
 /// `1234.5` → `1,234.50`, `12` → `12`; anything that is not a number stays as it is.
@@ -961,7 +971,11 @@ mod tests {
             totals,
             pay_url: Some("https://checkout.stripe.com/c/pay/cs_test_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0".into()),
             uuid: Some(Uuid::nil()),
+            simplified: false,
         };
+        assert_eq!(title(&doc).0, "Tax Invoice");
+        assert_eq!(title(&Doc { simplified: true, ..doc.clone() }).0, "Simplified Tax Invoice");
+        assert_eq!(title(&Doc { simplified: true, type_code: Some("480".into()), ..doc.clone() }).0, "Invoice");
         let pdf = render(&doc).unwrap();
         if let Ok(path) = std::env::var("PDF_SAMPLE") {
             std::fs::write(path, &pdf).unwrap(); // to look at the layout

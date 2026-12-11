@@ -9,7 +9,7 @@ use crate::calc::{self, Totals};
 use crate::company::CompanyProfile;
 use crate::customers::CustomerData;
 use crate::error::{AppError, AppResult};
-use crate::invoices::{InvoiceDoc, Line};
+use crate::invoices::{InvoiceDoc, InvoiceInput, Line};
 use crate::validate::Errors;
 
 pub const CUSTOMIZATION_ID: &str = "urn:peppol:pint:billing-1@ae-1";
@@ -41,6 +41,20 @@ pub fn type_code(kind: &str, lines: &[Line]) -> &'static str {
     }
 }
 
+/// A sale to a consumer (B2C): an individual buyer without a TRN, TIN or Peppol endpoint, and not a
+/// deemed supply. E-invoicing covers B2B and B2G only (MD 243/2025, docs/E-INVOICING.md), so the
+/// document skips the PINT AE buyer rules and is never sent to the ASP. It is still a numbered tax
+/// invoice in the VAT return (Federal Decree-Law 8/2017 Art. 65(1)) and, the recipient not being a
+/// Registrant, a simplified one (Executive Regulation, Cabinet Decision 52/2017, Art. 59(2) and
+/// 59(5)(a); Art. 59(16) rules simplified invoices out only for e-invoices).
+pub fn consumer(input: &InvoiceInput, buyer: &CustomerData) -> bool {
+    buyer.kind == "individual"
+        && buyer.trn.is_none()
+        && buyer.tin.is_none()
+        && buyer.peppol_endpoint.is_none()
+        && input.transaction_flags.as_bytes().get(FLAG_DEEMED) != Some(&b'1')
+}
+
 /// Buyer Peppol endpoint (TIN, or a predefined endpoint for deemed supplies and exports).
 pub fn buyer_endpoint(doc: &InvoiceDoc, buyer: &CustomerData) -> Option<String> {
     buyer.peppol_endpoint.clone().or_else(|| buyer.tin.clone()).or_else(|| {
@@ -62,7 +76,8 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
     let vat_document = code == "380" || code == "381";
     let mut e = Errors::default();
 
-    if seller.tin.is_none() {
+    // The seller's Peppol endpoint (IBT-034) is for e-invoices only.
+    if seller.tin.is_none() && !doc.b2c {
         e.add("company.tin", "required");
     }
     if vat_document && seller.trn.is_none() {
@@ -77,37 +92,41 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
         e.add("transaction_flags", "unsupported"); // margin scheme / disclosed agent need extra parties
     }
 
-    match buyer_endpoint(doc, buyer) {
-        None => e.add("customer.tin", "required"),
-        Some(ep) => {
-            let predefined = ep.starts_with("99");
-            // Buyers on a predefined endpoint must still be identifiable (ibr-135-ae), except exports.
-            if predefined && !flag(doc, FLAG_EXPORT) && buyer.trn.is_none() && buyer.legal_id.is_none() {
-                e.add("customer.trn", "required");
-            }
-            if !ep.starts_with('1') && !ep.starts_with('9') && buyer.legal_id.is_none() {
-                e.add("customer.legal_id", "required"); // ibr-149-ae
-            }
-        }
-    }
-    if buyer.legal_id.is_some() && buyer.legal_id_type.is_none() {
-        e.add("customer.legal_id_type", "required"); // ibr-180-ae
-    }
-    if !vat_document && buyer.legal_id.is_none() {
-        e.add("customer.legal_id", "required"); // ibr-136-ae
-    }
-    if buyer.kind != "individual" && buyer.legal_name.is_none() {
-        e.add("customer.legal_name", "required");
-    }
+    // The reverse charge needs the buyer's TRN on any tax invoice (no simplified one: Art. 59(5)).
     if doc.input.lines.iter().any(|l| l.tax_category == "AE") && buyer.trn.is_none() {
         e.add("customer.trn", "required"); // ibr-103-ae
     }
-    if flag(doc, FLAG_FREE_ZONE) && buyer.trn.is_none() {
-        e.add("customer.trn", "required"); // beneficiary id, ibr-007-ae
-    }
-    let has_iban = seller.bank.as_ref().is_some_and(|b| b.iban.is_some());
-    if doc.input.kind == "invoice" && doc.input.payment_means == "30" && !has_iban {
-        e.add("payment_means", "requires_iban"); // ibr-192-ae
+    // A consumer's document is not an e-invoice: none of the PINT AE buyer and payment rules apply.
+    if !doc.b2c {
+        match buyer_endpoint(doc, buyer) {
+            None => e.add("customer.tin", "required"),
+            Some(ep) => {
+                let predefined = ep.starts_with("99");
+                // Buyers on a predefined endpoint must still be identifiable (ibr-135-ae), except exports.
+                if predefined && !flag(doc, FLAG_EXPORT) && buyer.trn.is_none() && buyer.legal_id.is_none() {
+                    e.add("customer.trn", "required");
+                }
+                if !ep.starts_with('1') && !ep.starts_with('9') && buyer.legal_id.is_none() {
+                    e.add("customer.legal_id", "required"); // ibr-149-ae
+                }
+            }
+        }
+        if buyer.legal_id.is_some() && buyer.legal_id_type.is_none() {
+            e.add("customer.legal_id_type", "required"); // ibr-180-ae
+        }
+        if !vat_document && buyer.legal_id.is_none() {
+            e.add("customer.legal_id", "required"); // ibr-136-ae
+        }
+        if buyer.kind != "individual" && buyer.legal_name.is_none() {
+            e.add("customer.legal_name", "required");
+        }
+        if flag(doc, FLAG_FREE_ZONE) && buyer.trn.is_none() {
+            e.add("customer.trn", "required"); // beneficiary id, ibr-007-ae
+        }
+        let has_iban = seller.bank.as_ref().is_some_and(|b| b.iban.is_some());
+        if doc.input.kind == "invoice" && doc.input.payment_means == "30" && !has_iban {
+            e.add("payment_means", "requires_iban"); // ibr-192-ae
+        }
     }
     e.finish()
 }
@@ -751,5 +770,34 @@ pub mod tests {
         assert!(fields.contains(&"customer.tin=required".into()), "{fields:?}");
         assert!(fields.contains(&"customer.trn=required".into()), "{fields:?}");
         assert!(fields.contains(&"payment_means=requires_iban".into()), "{fields:?}");
+    }
+
+    #[test]
+    fn consumers_get_no_einvoice_rules_but_keep_the_vat_ones() {
+        let mut person = buyer().data;
+        person.kind = "individual".into();
+        let input = InvoiceInput::default();
+        assert!(!consumer(&input, &person), "a TRN makes it a business sale");
+        (person.trn, person.tin, person.legal_id) = (None, None, None);
+        assert!(consumer(&input, &person));
+        assert!(!consumer(&InvoiceInput { transaction_flags: "01000000".into(), ..Default::default() }, &person));
+        assert!(!consumer(&input, &CustomerData { peppol_endpoint: Some("1234567890".into()), ..person.clone() }));
+        assert!(!consumer(&input, &CustomerData { kind: "business".into(), ..person.clone() }));
+
+        let mut doc = InvoiceDoc {
+            input: InvoiceInput { lines: vec![l("x", "S", None, "1", "1", None, "S")], ..Default::default() },
+            seller: Some(CompanyProfile { bank: None, tin: None, ..seller() }),
+            customer: Some(Customer { data: person, ..buyer() }),
+            type_code: Some("380".into()),
+            b2c: true,
+            ..Default::default()
+        };
+        check(&doc).unwrap();
+        // Still a tax invoice: the seller's TRN, and never under the reverse charge.
+        doc.seller.as_mut().unwrap().trn = None;
+        doc.input.lines[0].tax_category = "AE".into();
+        let AppError::Validation(fields) = check(&doc).unwrap_err() else { panic!() };
+        let fields: Vec<String> = fields.into_iter().map(|(f, c)| format!("{f}={c}")).collect();
+        assert_eq!(fields, ["company.trn=required", "customer.trn=required"]);
     }
 }

@@ -24,8 +24,8 @@ checkout after 30 (at most a day, if Tamara enables it), too short for the link 
 
 Sales channels:
 
-- [Shopify](plugins/shopify.md): paid orders of a shop become draft invoices with the 5% VAT split from VAT-inclusive prices, once each; refunds become credit-note tasks; optional issuing.
-- [Amazon.ae](plugins/amazon.md): shipped Amazon.ae orders (SP-API, the seller's private app) become draft invoices the same way; cancellations become credit-note tasks; optional issuing.
+- [Shopify](plugins/shopify.md): paid orders of a shop become draft invoices with the 5% VAT split from VAT-inclusive prices, once each; refunds become draft credit notes; optional issuing. One package for every shop: the shop is named at install.
+- [Amazon.ae](plugins/amazon.md): shipped Amazon.ae orders (SP-API, the seller's private app) become draft invoices the same way; cancellations become draft credit notes; optional issuing.
 
 There is no noon plugin: noon's public API cannot list a seller's orders. It only pushes the number of
 each order the partner ships itself (FBPI, not orders fulfilled by noon) to one webhook with no documented
@@ -51,7 +51,12 @@ anything is shown:
    data together with internet access: "this plugin could send salaries to the listed sites").
 4. **Internet.** Each site the plugin may call is listed as its own checkbox (exact host names, no wildcards,
    no IP addresses, never private networks). In data-residency mode only hosts on `RESIDENCY_ALLOWED_HOSTS`
-   can be ticked.
+   can be ticked. **Host templates:** a manifest may ask for `net:*.<suffix>` only for a suffix on the
+   host's list, where every subdomain belongs to one customer of one platform (today `myshopify.com`;
+   `HOST_TEMPLATES` in `backend/src/plugins/manifest.rs`). The dialog then asks for the exact site (one
+   name in front of the suffix, `your-store.myshopify.com`), shows it, and the grant stores that host
+   only (`net:your-store.myshopify.com`); one host per template. The plugin can call no other
+   subdomain. Changing the site is a new grant, under the same consent rules.
 
 The unverified warning reads:
 
@@ -106,6 +111,7 @@ plugin's id; installs, updates and new permissions are emailed to owners and adm
 | `webhooks.receive` | Automation | high | Receive calls from the internet at its own address |
 | `export.bulk` | Data | high | Read whole lists at once (exports) |
 | `net:<host>` | Internet | high | Send HTTPS requests to that exact site |
+| `net:*.<suffix>` | Internet | high | A host template: send HTTPS requests to the one site under `<suffix>` named at install |
 | `ui.extend` | Interface | low | Add buttons, a settings page and dashboard widgets |
 | `secrets.store` | Secrets | medium | Keep its own API keys (encrypted, only it can read them) |
 
@@ -114,8 +120,8 @@ but no host function uses them yet: granting them gives nothing today.
 
 **Never grantable:** the company key or any member's key, passwords, sessions or tokens, the company's own
 bank, Stripe, SMTP, AI or ASP credentials (the host uses them on the plugin's behalf), the audit log, other
-companies, users and roles, other plugins and the trust list, SQL, files, raw sockets, wildcard or private
-network access, and acting as a member while nobody is signed in.
+companies, users and roles, other plugins and the trust list, SQL, files, raw sockets, wildcard (a host
+template grants one named site) or private network access, and acting as a member while nobody is signed in.
 
 ## How permissions are enforced
 
@@ -131,7 +137,8 @@ network access, and acting as a member while nobody is signed in.
   `409 confirmation_required` and a summary of the change, and the app asks and runs it again. Reading
   (even payroll, a critical permission) never needs a confirmation. A plugin tool called by the AI
   assistant cannot make critical changes at all.
-- **Internet** requests go through the host: HTTPS on port 443 only, the exact host must be granted, data
+- **Internet** requests go through the host: HTTPS on port 443 only, the exact host must be granted (for a
+  host template, the site named at install), data
   residency applies, redirects are handed back to the plugin and never followed, private, loopback and
   metadata addresses are refused when dialling, at most 20 requests per call, 1 MiB out, 2 MiB in and
   15 seconds each. Every request is logged (host and status) to the `security` log target.
@@ -217,7 +224,8 @@ schedule, webhook, tool and widget ids are `snake_case` (40 characters); `type: 
 `options`, a `secret` setting needs `secrets.store`; actions and widgets need `ui.extend`, `events` (names
 from [WEBHOOKS.md](WEBHOOKS.md)) `events.receive`, `schedules` (5 minutes to a week) `jobs.background`,
 `webhooks` `webhooks.receive`, `provides.payment` `payments.provider`, `provides.filing` `tax.file`,
-`ai_tools` (`{ name, description, input_schema }`, an object schema) `ai.tools`.
+`ai_tools` (`{ name, description, input_schema }`, an object schema) `ai.tools`. A `net:` permission is an
+exact host or a host template `net:*.<suffix>` for a suffix on `HOST_TEMPLATES` (`myshopify.com`).
 
 ### Exports
 
@@ -262,7 +270,7 @@ tool's input, as MCP `tools/list` describes it), so validation, roles and the au
 | `customers.read` | `search_customers` |
 | `customers.write` | `create_customer`, `update_customer` |
 | `sales.read` | `list_invoices`, `get_invoice`, `list_quotes`, `list_recurring` |
-| `sales.write` | `create_invoice_draft`, `update_invoice_draft`, `create_quote` |
+| `sales.write` | `create_invoice_draft`, `update_invoice_draft`, `create_credit_note_draft` (`{ invoice, lines?, reason_code?, reason? }`: a draft credit note for an issued invoice, all its lines without `lines`), `create_quote` |
 | `sales.issue` | `issue_invoice` (critical) |
 | `purchases.read` | `list_expenses`, `list_purchase_orders`, `list_inbound_invoices` |
 | `purchases.write` | `create_expense`, `update_expense`, `create_purchase_order` |
@@ -294,7 +302,7 @@ this JSON).
 | --- | --- | --- | --- |
 | GET | `/api/plugins/policy` | signed in | `{ policy: "off" \| "verified" \| "any", background: bool, catalog: [{ id, group, risk, critical }] }` |
 | POST | `/api/companies/:cid/plugins/inspect` | admin | `{ package }` → `{ manifest, verified, publisher, package_hash, permissions: [{ id, required, reason, group, risk, critical }], hosts: [string], combos: [{ code, permissions: [id] }], installed: null \| { id, version, granted }, added: [id], removed: [id] }`; nothing is stored |
-| POST | `/api/companies/:cid/plugins` | admin (owner for critical or unverified) | `{ package, granted: [id], accept_risks?: bool }` → `201 Install` (an update of the installed plugin of that id keeps the grants it still asks for, new ones go to `pending`, `granted` is ignored); `422 granted: required_missing \| invalid \| residency_blocked`, `422 accept_risks: required`, `403 owner_required`, `409 unverified_forbidden \| plugins_off \| revoked \| other_publisher \| background_unavailable` (a background permission without `PLUGIN_KEY`) |
+| POST | `/api/companies/:cid/plugins` | admin (owner for critical or unverified) | `{ package, granted: [id], accept_risks?: bool }` → `201 Install` (a host template is granted as `net:<name>.<suffix>`, one name; an update of the installed plugin of that id keeps the grants it still asks for, new ones go to `pending`, `granted` is ignored); `422 granted: required_missing \| invalid \| residency_blocked`, `422 accept_risks: required`, `403 owner_required`, `409 unverified_forbidden \| plugins_off \| revoked \| other_publisher \| background_unavailable` (a background permission without `PLUGIN_KEY`) |
 | GET | `/api/companies/:cid/plugins` | admin | `[Install]` |
 | GET | `/api/companies/:cid/plugins/:id` | admin | `Install` |
 | PUT | `/api/companies/:cid/plugins/:id/permissions` | admin (owner for critical, or any new grant of an unverified plugin) | `{ granted: [id] }` → `Install`: pending ones in `granted` are accepted (the others stay pending), granted ones left out are revoked; the same `422`/`403` as installing |

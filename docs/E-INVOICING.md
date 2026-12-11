@@ -22,8 +22,8 @@ ASP accreditation under MD 168/2026, penalties under Cabinet Decision 173/2026:
 - AED 5,000 per month for not implementing the system;
 - AED 100 per invoice that is not issued or transmitted, capped at AED 5,000 per month.
 
-B2C supplies are out of scope until the Minister decides otherwise. Transactions within a VAT group
-are excluded for 24 months from 1 Jan 2027.
+B2C supplies are out of scope until the Minister decides otherwise (see [Sales to consumers](#sales-to-consumers-b2c)).
+Transactions within a VAT group are excluded for 24 months from 1 Jan 2027.
 
 ## The 5-corner model and where this app sits
 
@@ -61,17 +61,48 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Goods vs services | item type `G`/`S`/`B` (BTAE-13) | HS code required for goods |
 | Line discounts | `discount_percent` | line `AllowanceCharge` reason 95 |
 | Seller not VAT registered | `vat_registered=false` | TIN as `PartyTaxScheme` (IBT-032), `480` documents |
+| Sale to a consumer (B2C) | customer kind `individual` without TRN, TIN or Peppol endpoint | not an e-invoice: a simplified tax invoice, see below |
 
 **Not yet supported:** margin scheme (`N`), disclosed agent billing (principal ID), self-billing
 (`389`/`261`), document-level allowances and charges, attachments, and the Tax Data Document itself
 (the ASP produces it). The pre-issue check rejects these flags with a clear message, so no invalid
 document is produced.
 
+## Sales to consumers (B2C)
+
+E-invoicing covers business and government buyers only. A VAT-registered supplier still issues a tax
+invoice for every taxable supply (Federal Decree-Law 8/2017, Art. 65(1)); when the recipient is not a
+Registrant it may be a **simplified tax invoice** (Executive Regulation, Cabinet Decision 52/2017 as
+amended, Art. 59(5)(a)), which carries the words "Tax Invoice", the supplier's name, address and TRN,
+the date of issue, a description and the total with the VAT in AED (Art. 59(2)). Art. 59(16) rules
+simplified invoices out only for documents issued as e-invoices. Checked against the Ministry of
+Finance's consolidated text of the Executive Regulation on 11 December 2026.
+
+A customer is a **consumer** when its kind is `individual` and it has no TRN, TIN or Peppol endpoint
+(the customer form says so). An individual with a TRN (a sole trader registered for VAT) is a business
+buyer and gets an e-invoice as before; a business or government buyer without a TIN is still refused.
+Invoices and credit notes to a consumer (not deemed supplies):
+
+- skip the PINT AE buyer rules (endpoint, legal ID, legal name, free zone beneficiary, IBAN for credit
+  transfers) and the seller's Peppol endpoint (TIN). The VAT rules stay: the seller's TRN on a VAT
+  document, VAT registration for taxed lines, and never the reverse charge (it needs the buyer's TRN;
+  Art. 59(5) excludes simplified invoices for it);
+- are numbered in the same series as other invoices and counted in the VAT return;
+- are never sent to the ASP, have no XML (`409 not_einvoice`) and are left out of the return's
+  "not sent as e-invoices" check;
+- print as **Simplified Tax Invoice** / فاتورة ضريبية مبسطة (a credit note keeps its *Tax Credit Note*
+  title), still with every particular of a full tax invoice.
+
+The status is frozen when the document is issued (`b2c` in the API): editing the customer later does
+not change an issued document. A simplified tax invoice is due on the date of supply (Art. 59(13)(a)),
+not within the 14 days of a full one.
+
 ## Validation
 
 Every draft is validated on save. Before a number is assigned, `pint_ae::check` re-validates the
 document against the UAE rules (seller TIN/TRN, buyer identifiers, reverse charge buyer TRN, IBAN for
-credit transfers, and so on) and returns field-level errors that the editor highlights.
+credit transfers, and so on; for a consumer only the VAT rules above) and returns field-level errors
+that the editor highlights.
 
 Run the official artefacts against generated samples of every scenario:
 

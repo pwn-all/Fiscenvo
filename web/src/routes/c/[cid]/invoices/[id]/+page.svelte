@@ -227,6 +227,7 @@
 		!!inv &&
 			inv.status === 'issued' &&
 			!inv.imported_cutover &&
+			!inv.b2c &&
 			(['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status) || (inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()))
 	);
 	const title = $derived(inv?.number ?? (inv?.kind === 'credit_note' ? t('ed.new_credit') : t('inv.draft_number')));
@@ -246,6 +247,7 @@
 				<div class="row">
 					<h1 class="mono">{title}</h1>
 					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} />
+					{#if inv.b2c}<span class="badge info">{t('b2c.badge')}</span>{/if}
 					{#if inv.imported_cutover}<span class="badge info" title={date(inv.imported_cutover)}>{t('mig.imported_badge')}</span>{/if}
 				</div>
 				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}</p>
@@ -258,7 +260,7 @@
 				{:else if inv.status === 'issued'}
 					<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
 					<button class="btn" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
-					<button class="btn" onclick={xml} disabled={!!busy}><Icon name="download" size={18} />{t('view.xml')}</button>
+					{#if !inv.b2c}<button class="btn" onclick={xml} disabled={!!busy}><Icon name="download" size={18} />{t('view.xml')}</button>{/if}
 					{#if canWrite()}
 						{#if inv.kind === 'invoice'}
 							<button class="btn" onclick={creditNote} disabled={!!busy}><Icon name="receipt" size={18} />{t('view.credit_note')}</button>
@@ -291,6 +293,10 @@
 			</div>
 		{/if}
 
+		{#if inv.b2c && inv.status === 'draft'}
+			<p class="alert info no-print" style="margin-bottom: 16px">{t('b2c.draft')}</p>
+		{/if}
+
 		<div class="layout">
 			<InvoiceDocument invoice={inv} seller={app.company.profile} {logo} />
 
@@ -305,10 +311,14 @@
 								</button>
 							{/if}
 						</div>
-						<p class="row small">
-							<span class="badge {einvClass[inv.einvoice.status]}">{tc('einv', inv.einvoice.status)}</span>
-							{#if inv.einvoice.updated_at}<span class="muted">{dateTime(inv.einvoice.updated_at)}</span>{/if}
-						</p>
+						{#if inv.b2c}
+							<p class="small muted">{t('b2c.issued')}</p>
+						{:else}
+							<p class="row small">
+								<span class="badge {einvClass[inv.einvoice.status]}">{tc('einv', inv.einvoice.status)}</span>
+								{#if inv.einvoice.updated_at}<span class="muted">{dateTime(inv.einvoice.updated_at)}</span>{/if}
+							</p>
+						{/if}
 						{#if inv.einvoice.message}<p class="small muted">{inv.einvoice.message}</p>{/if}
 						<dl class="kv small">
 							{#if inv.einvoice.asp_ref}<dt>{t('view.asp_ref')}</dt><dd class="mono">{inv.einvoice.asp_ref}</dd>{/if}

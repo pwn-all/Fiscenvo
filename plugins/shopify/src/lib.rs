@@ -2,7 +2,7 @@
 //!
 //! - every 30 minutes, and on the Sync button, it asks the Admin GraphQL API for orders updated since
 //!   the last one it handled (paid, partially refunded or refunded) and books each once
-//!   (`fiscenvo-sales`: draft invoice, optional issue, a task per refund);
+//!   (`fiscenvo-sales`: draft invoice, optional issue, a draft credit note per refund);
 //! - an optional `orders/paid` webhook, verified with `X-Shopify-Hmac-Sha256`, starts the same sync at
 //!   once (the body itself is not used);
 //! - a dashboard widget shows the drafts made and how the last run went.
@@ -190,7 +190,8 @@ fn parse(n: &Value) -> Result<Order, String> {
             let on = r["createdAt"].as_str().and_then(dubai_date).unwrap_or_default();
             Some(FollowUp {
                 key: format!("r{}", id_of(&r["legacyResourceId"])?),
-                title: format!("Credit note: {label}, refund of AED {} on {on}", aed(amount)),
+                what: format!("{label}, refund of AED {} on {on}", aed(amount)),
+                amount: Some(amount),
             })
         })
         .collect();
@@ -223,12 +224,13 @@ fn secret(key: &str) -> Option<String> {
     fiscenvo::secret(key).ok().flatten().filter(|s| !s.is_empty())
 }
 
-/// A POST to the shop. The host refuses a shop this package was not granted (`net:<shop>`).
+/// A POST to the shop. The host refuses any shop but the one named when the plugin was installed.
 fn post(shop: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Result<fiscenvo::Response, String> {
     fiscenvo::http("POST", &format!("https://{shop}{path}"), headers, Some(body)).map_err(|e| match e.code.as_str() {
-        "permission_denied" => {
-            format!("This package may not call {shop}: its manifest must list net:{shop} (see the setup guide)")
-        }
+        "permission_denied" => format!(
+            "This plugin may not call {shop}: set the shop domain to the shop allowed when it was installed \
+             (its permissions on the plugin's page)"
+        ),
         _ => format!("Shopify: {e}"),
     })
 }
@@ -432,7 +434,8 @@ mod tests {
         assert_eq!(o.lines.len(), 3, "free delivery is left out");
         assert_eq!(o.follow_ups.len(), 1);
         assert_eq!(o.follow_ups[0].key, "r9876");
-        assert_eq!(o.follow_ups[0].title, "Credit note: Shopify order #1001, refund of AED 52.50 on 2026-12-07");
+        assert_eq!(o.follow_ups[0].what, "Shopify order #1001, refund of AED 52.50 on 2026-12-07");
+        assert_eq!(o.follow_ups[0].amount, Some(5250));
 
         // The draft totals what was paid: nets 180 + 20, VAT 10 on them, and 10 out of scope.
         let cfg = Config {

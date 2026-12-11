@@ -422,7 +422,8 @@ fn vat_figures(
                 let sent = s.doc.einvoice.status == "accepted"
                     || (s.doc.einvoice.status == "submitted"
                         && s.doc.einvoice.asp_ref.as_deref().is_some_and(|r| !r.trim().is_empty()));
-                tax_date(s).is_some_and(|d| d >= mandate) && !sent
+                // B2C documents are not e-invoices (pint_ae::consumer).
+                tax_date(s).is_some_and(|d| d >= mandate) && !sent && !s.doc.b2c
             })
             .map(|s| s.id.to_string())
             .collect(),

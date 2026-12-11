@@ -391,6 +391,9 @@ type Invoice = {
   totals: Totals;
   einvoice: { status: "not_sent" | "submitted" | "accepted" | "rejected" | "failed";
               asp_ref?: string; message?: string; updated_at?: string };
+  b2c: boolean;                   // sold to a consumer (an individual without TRN, TIN or Peppol endpoint, not a
+                                  // deemed supply): a simplified tax invoice, never an e-invoice (E-INVOICING.md
+                                  // "Sales to consumers"); frozen on issue, on a draft what issuing would make it
   imported_cutover: string | null; // set only by a move from another app (MIGRATION.md): not e-invoiced, not in VAT
   created_at: string; updated_at: string; issued_at?: string;
 };
@@ -412,13 +415,13 @@ changed, `C` consideration altered, `D` goods or services returned, `E` tax char
 | PUT | `/api/companies/:cid/invoices/:id` | `InvoiceInput` | `Invoice` (drafts only) |
 | DELETE | `/api/companies/:cid/invoices/:id` | – | `204` (drafts only) |
 | POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice |
-| POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice) |
+| POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice; the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason) |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
 | POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today |
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents) |
-| GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only) |
+| GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
-| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP); `409 imported` for documents brought over from another app |
+| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP); `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`) |
 | POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (polls the ASP for status) |
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
@@ -728,6 +731,9 @@ type Invoice = {
   totals: Totals;
   einvoice: { status: "not_sent" | "submitted" | "accepted" | "rejected" | "failed";
               asp_ref?: string; message?: string; updated_at?: string };
+  b2c: boolean;                   // sold to a consumer (an individual without TRN, TIN or Peppol endpoint, not a
+                                  // deemed supply): a simplified tax invoice, never an e-invoice (E-INVOICING.md
+                                  // "Sales to consumers"); frozen on issue, on a draft what issuing would make it
   imported_cutover: string | null; // set only by a move from another app (MIGRATION.md): not e-invoiced, not in VAT
   created_at: string; updated_at: string; issued_at?: string;
 };
@@ -749,13 +755,13 @@ changed, `C` consideration altered, `D` goods or services returned, `E` tax char
 | PUT | `/api/companies/:cid/invoices/:id` | `InvoiceInput` | `Invoice` (drafts only) |
 | DELETE | `/api/companies/:cid/invoices/:id` | – | `204` (drafts only) |
 | POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice |
-| POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice) |
+| POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice; the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason) |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
 | POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today |
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents) |
-| GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only) |
+| GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
-| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP); `409 imported` for documents brought over from another app |
+| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP); `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`) |
 | POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (polls the ASP for status) |
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,

@@ -70,6 +70,7 @@ const OPS: &[(&str, &str)] = &[
     ("update_customer", "customers.write"),
     ("create_invoice_draft", "sales.write"),
     ("update_invoice_draft", "sales.write"),
+    ("create_credit_note_draft", "sales.write"),
     ("create_quote", "sales.write"),
     ("issue_invoice", "sales.issue"),
     ("create_expense", "purchases.write"),

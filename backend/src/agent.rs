@@ -192,16 +192,7 @@ pub const TOOLS: &[Tool] = &[
                     "currency": { "type": "string", "description": "default AED" },
                     "exchange_rate": { "type": "string", "description": "to AED, required if currency is not AED" },
                     "notes": { "type": "string" },
-                    "lines": { "type": "array", "items": obj(json!({
-                        "description": { "type": "string" },
-                        "quantity": { "type": "string" },
-                        "unit_price": { "type": "string" },
-                        "tax_category": { "type": "string", "enum": ["S", "Z", "E", "O"] },
-                        "item_type": { "type": "string", "enum": ["G", "S", "B"], "description": "goods, services, both; goods need hs_code" },
-                        "hs_code": { "type": "string" },
-                        "unit_code": { "type": "string", "description": "C62 unit, HUR hour, DAY, H87 piece" },
-                        "discount_percent": { "type": "string" }
-                    }), &["description", "quantity", "unit_price"]) }
+                    "lines": { "type": "array", "items": line_schema() }
                 }),
                 &["customer_id", "lines"],
             )
@@ -314,6 +305,26 @@ pub const TOOLS: &[Tool] = &[
         schema: || obj(json!({ "invoice": { "type": "string", "description": "draft id" } }), &["invoice"]),
     },
     Tool {
+        name: "create_credit_note_draft",
+        description: "Create a DRAFT credit note for an issued invoice (never issued by you; the user reviews and issues it). \
+                      Without lines it credits the whole invoice; with lines (same fields as create_invoice_draft, amounts \
+                      excl. VAT) only those. reason_code: DL8.61.1.A supply cancelled, B tax treatment changed, C \
+                      consideration altered (default), D goods or services returned, E tax charged in error, VD volume discount.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "invoice": { "type": "string", "description": "id or number of the issued invoice" },
+                    "lines": { "type": "array", "items": line_schema() },
+                    "reason_code": { "type": "string", "enum": invoices::CREDIT_REASONS },
+                    "reason": { "type": "string" }
+                }),
+                &["invoice"],
+            )
+        },
+    },
+    Tool {
         name: "submit_einvoice",
         description: "Send an issued invoice or credit note to the company's e-invoicing provider (ASP) for delivery and FTA reporting.",
         access: Access::Critical,
@@ -413,6 +424,23 @@ fn tax_period_schema() -> Value {
 }
 
 /// An invoice line from model input, with the same defaults as a new draft.
+/// An invoice line as `create_invoice_draft` and `create_credit_note_draft` take it.
+fn line_schema() -> Value {
+    obj(
+        json!({
+            "description": { "type": "string" },
+            "quantity": { "type": "string" },
+            "unit_price": { "type": "string" },
+            "tax_category": { "type": "string", "enum": ["S", "Z", "E", "O"] },
+            "item_type": { "type": "string", "enum": ["G", "S", "B"], "description": "goods, services, both; goods need hs_code" },
+            "hs_code": { "type": "string" },
+            "unit_code": { "type": "string", "description": "C62 unit, HUR hour, DAY, H87 piece" },
+            "discount_percent": { "type": "string" }
+        }),
+        &["description", "quantity", "unit_price"],
+    )
+}
+
 fn draft_line(l: &Value, vat: bool) -> invoices::Line {
     invoices::Line {
         description: s(l, "description").unwrap_or_default(),
@@ -632,6 +660,27 @@ fn number_key(n: &str) -> Option<(String, u64)> {
     (letters && !seq.is_empty() && seq.len() <= 18).then(|| (series, seq.parse().unwrap_or(0)))
 }
 
+/// `create_credit_note_draft`: the tool's answer, the action card's summary and the new draft's id.
+async fn credit_note_tool(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<(Value, String, Uuid)> {
+    stringify_numbers(input);
+    let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await?;
+    let lines = match input["lines"].as_array().filter(|l| !l.is_empty()) {
+        Some(lines) => {
+            let vat = ctx.profile(&st.db).await?.vat_registered;
+            Some(lines.iter().map(|l| draft_line(l, vat)).collect())
+        }
+        None => None,
+    };
+    let (cn, _) =
+        invoices::credit_note_draft(st, ctx, inv.id, lines, s(input, "reason_code"), s(input, "reason")).await?;
+    let t = cn.doc.totals();
+    let currency = &cn.doc.input.currency;
+    let summary = format!("Draft credit note for {}: {currency} {}", inv.number.unwrap_or_default(), t.tax_inclusive);
+    let out = json!({ "created": { "id": cn.id, "status": "draft", "kind": "credit_note", "total": t.tax_inclusive,
+                                   "vat": t.tax_total, "currency": currency } });
+    Ok((out, summary, cn.id))
+}
+
 /// Runs `name` if it is one of the core tools.
 pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
     if !TOOLS.iter().any(|t| t.name == name) {
@@ -826,6 +875,11 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     json!({ "payment_link": url }),
                     action(true, format!("Payment link for {}", saved.number.unwrap_or_default()), Some(format!("{base}/invoices/{}", inv.id))),
                 ))
+            }
+            "create_credit_note_draft" => {
+                // Boxed: inline, its locals would grow the future of every tool call (small test stacks overflow).
+                let (out, summary, id) = Box::pin(credit_note_tool(st, ctx, &mut input)).await?;
+                Ok((out, action(true, summary, Some(format!("{base}/invoices/{id}")))))
             }
             "update_invoice_draft" => {
                 stringify_numbers(&mut input);

@@ -2,8 +2,9 @@
 //!
 //! A paid marketplace order becomes one **draft invoice** through the host's `write` operations
 //! (`create_invoice_draft`, then `issue_invoice` only when the company opted in), exactly once: the
-//! plugin's storage keeps a map of the platform's order ids. Refunds and cancellations cannot become
-//! credit notes (no host operation creates one), so each becomes a task for the user (`create_task`).
+//! plugin's storage keeps a map of the platform's order ids. Each refund or cancellation of an invoiced
+//! order becomes one **draft credit note** (`create_credit_note_draft`); one that cannot (the invoice
+//! is still a draft, the refund cannot be placed on a VAT category) becomes a task (`create_task`).
 //! The accounting is described in docs/plugins/shopify.md and docs/plugins/amazon.md.
 //!
 //! Everything that decides (amounts, VAT, dates, idempotency) is pure and tested natively; the host is
@@ -180,11 +181,14 @@ pub enum Action {
     Review(String),
 }
 
-/// A refund or cancellation of a booked order: one task each (`key` is unique within the order).
+/// A refund or cancellation of a booked order: one credit note each (`key` is unique within the order).
 #[derive(Clone, Debug)]
 pub struct FollowUp {
     pub key: String,
-    pub title: String,
+    /// "Shopify order #1001, refund of AED 52.50 on 2026-12-07": the credit note's reason and line.
+    pub what: String,
+    /// Fils refunded, VAT included; `None` for the whole order (a cancellation).
+    pub amount: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,18 +245,21 @@ impl Config {
     }
 }
 
+/// The VAT category of a line.
+fn category(o: &Order, cfg: &Config, s: &Sale) -> &'static str {
+    if !cfg.vat_registered || s.voucher {
+        "O"
+    } else if !s.taxed && o.export {
+        "Z"
+    } else {
+        // Charged VAT, or a domestic sale without it: its price is deemed to include VAT.
+        "S"
+    }
+}
+
 /// The `lines` of `create_invoice_draft` (amounts excl. VAT, as the assistant tool takes them).
 pub fn draft_lines(o: &Order, cfg: &Config) -> Result<Vec<Value>, String> {
-    let category = |s: &Sale| {
-        if !cfg.vat_registered || s.voucher {
-            "O"
-        } else if !s.taxed && o.export {
-            "Z"
-        } else {
-            // Charged VAT, or a domestic sale without it: its price is deemed to include VAT.
-            "S"
-        }
-    };
+    let category = |s: &Sale| category(o, cfg, s);
     let standard: Vec<i64> = o.lines.iter().filter(|s| category(s) == "S").map(|s| s.paid).collect();
     let mut nets = net_of_vat(&standard).into_iter();
     o.lines
@@ -285,6 +292,35 @@ pub fn draft_lines(o: &Order, cfg: &Config) -> Result<Vec<Value>, String> {
             Ok(line)
         })
         .collect()
+}
+
+/// The one line of a credit note for part of an order: `paid` fils (VAT included) in the VAT category
+/// all its lines share, as goods (their one HS code), services or both. `None` when its lines differ in
+/// category or HS code, or the amount is not part of what was paid: the user places that refund.
+pub fn refund_lines(o: &Order, cfg: &Config, what: &str, paid: i64) -> Option<Vec<Value>> {
+    let first = o.lines.first()?;
+    let cat = category(o, cfg, first);
+    let hs = |s: &Sale| s.hs_code.clone().or_else(|| cfg.hs_code.clone());
+    let goods: Vec<&Sale> = o.lines.iter().filter(|s| s.goods).collect();
+    let one_hs = goods.first().map(|g| hs(g));
+    if paid <= 0 || paid > o.paid || o.lines.iter().any(|s| category(o, cfg, s) != cat) {
+        return None;
+    }
+    if goods.iter().any(|g| Some(hs(g)) != one_hs) || one_hs.as_ref().is_some_and(Option::is_none) {
+        return None;
+    }
+    let net = if cat == "S" { net_of_vat(&[paid])[0] } else { paid };
+    let item_type = match goods.len() {
+        0 => "S",
+        n if n == o.lines.len() => "G",
+        _ => "B",
+    };
+    let mut line = json!({ "description": what.chars().take(980).collect::<String>(), "quantity": "1",
+                           "unit_price": aed(net), "tax_category": cat, "item_type": item_type });
+    if let Some(Some(code)) = one_hs {
+        line["hs_code"] = json!(code);
+    }
+    Some(vec![line])
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +393,7 @@ impl Host for Live {
 pub struct Tally {
     pub booked: u32,
     pub issued: u32,
+    pub credits: u32,
     pub tasks: u32,
     pub writes: u32,
     /// Why the last draft could not be issued (it stays a draft).
@@ -500,24 +537,72 @@ impl Book {
                 Err(err) if err.code == "confirmation_required" => {
                     return Err("Waiting for a confirmation to issue".into());
                 }
-                // Not issuable as it is (B2C buyer without a TIN, a locked period…): it stays a draft.
+                // Not issuable as it is (a business buyer without a TIN, a locked period…): it stays a draft.
                 Err(err) => t.not_issued = Some(format!("{}: {}", o.label, describe("issue_invoice", &err))),
             }
             self.orders.entry(o.id.clone()).or_default().ok = true;
             self.save(host)?;
         }
-        // 3. Refunds and cancellations of a booked order: a task each, once (no credit notes for plugins).
+        // 3. Refunds and cancellations of a booked order: a draft credit note each, once.
         if !e.d.is_empty() {
             for f in o.follow_ups.iter().filter(|f| !e.r.contains(&f.key)) {
-                let notes = format!(
-                    "{} (id {}) was booked as invoice draft {}. A plugin cannot create credit notes: issue one from that \
-                     invoice in Sales (or correct the draft if it was never issued).",
-                    o.label, o.id, e.d
-                );
-                self.task(host, customer, &o.id, &f.key, &f.title, notes, t)?;
+                self.credit(host, cfg, customer, o, &e.d, f, t)?;
             }
         }
         Ok(())
+    }
+
+    /// A draft credit note for one refund or cancellation of the invoice `invoice`: all its lines for the
+    /// whole order, one line for part of it. A task instead when Fiscenvo cannot make one.
+    #[allow(clippy::too_many_arguments)]
+    fn credit(
+        &mut self,
+        host: &mut impl Host,
+        cfg: &Config,
+        customer: &str,
+        o: &Order,
+        invoice: &str,
+        f: &FollowUp,
+        t: &mut Tally,
+    ) -> Result<(), String> {
+        let title = format!("Credit note: {}", f.what);
+        // Federal Decree-Law 8/2017 Art. 61(1): a) the supply cancelled, c) its consideration altered.
+        let reason_code = if f.amount.is_none() { "DL8.61.1.A" } else { "DL8.61.1.C" };
+        let what: String = f.what.chars().take(500).collect();
+        let mut input = json!({ "invoice": invoice, "reason_code": reason_code, "reason": what });
+        if let Some(paid) = f.amount.filter(|a| *a != o.paid) {
+            let Some(lines) = refund_lines(o, cfg, &f.what, paid) else {
+                let notes = format!(
+                    "{} (id {}) is invoice {invoice}. Its lines differ in VAT category or HS code, so the plugin \
+                     cannot tell which ones the refund of AED {} is for: create the credit note from that invoice in Sales.",
+                    o.label,
+                    o.id,
+                    aed(paid)
+                );
+                return self.task(host, customer, &o.id, &f.key, &title, notes, t);
+            };
+            input["lines"] = json!(lines);
+        }
+        t.writes += 1;
+        match host.write("create_credit_note_draft", input) {
+            Ok(_) => {
+                t.credits += 1;
+                self.orders.entry(o.id.clone()).or_default().r.push(f.key.clone());
+                self.save(host)
+            }
+            // The invoice is still a draft (or gone), or the host refused the note: the user sees to it.
+            Err(e) if ["conflict", "not_found", "validation_failed"].contains(&e.code.as_str()) => {
+                let notes = format!(
+                    "{} (id {}) is invoice {invoice}, and no credit note could be made for it ({}). Issue one from \
+                     that invoice in Sales, or correct the invoice if it is still a draft.",
+                    o.label,
+                    o.id,
+                    describe("create_credit_note_draft", &e)
+                );
+                self.task(host, customer, &o.id, &f.key, &title, notes, t)
+            }
+            Err(e) => Err(describe("create_credit_note_draft", &e)),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -560,7 +645,10 @@ impl Book {
 
     /// Ends a run: records how it went (shown by the widget and the Sync button) and saves.
     pub fn finish(&mut self, host: &mut impl Host, t: &Tally, outcome: Result<(), String>) -> String {
-        let mut s = format!("Last run: {} booked, {} issued, {} tasks.", t.booked, t.issued, t.tasks);
+        let mut s = format!(
+            "Last run: {} booked, {} issued, {} credit notes, {} tasks.",
+            t.booked, t.issued, t.credits, t.tasks
+        );
         if let Some(n) = &t.not_issued {
             s.push_str(&format!(" Not issued: {n}."));
         }
@@ -794,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn an_order_is_booked_once_and_each_refund_tasked_once() {
+    fn an_order_is_booked_once_and_each_refund_credited_once() {
         let (mut book, mut host, mut t) = (Book::default(), Fake::default(), Tally::default());
         let mut o = order("1001", vec![sale(10500, 1)]);
         book.post(&mut host, &cfg(), "c-1", &o, &mut t).unwrap();
@@ -811,14 +899,66 @@ mod tests {
         book.post(&mut host, &cfg(), "c-1", &o, &mut t).unwrap();
         assert_eq!(host.writes.len(), 1);
 
-        // A refund: one task, and only once.
-        o.follow_ups.push(FollowUp { key: "r1".into(), title: "Credit note: refund".into() });
+        // A partial refund: one credit note for that amount, and only once.
+        o.follow_ups.push(FollowUp { key: "r1".into(), what: "refund of AED 52.50".into(), amount: Some(5250) });
         book.post(&mut host, &cfg(), "c-1", &o, &mut t).unwrap();
+        book.post(&mut host, &cfg(), "c-1", &o, &mut t).unwrap();
+        assert_eq!(ops(&host), ["create_invoice_draft", "create_credit_note_draft"]);
+        let note = &host.writes[1].1;
+        assert_eq!((note["invoice"].as_str(), note["reason_code"].as_str()), (Some("d-1"), Some("DL8.61.1.C")));
+        assert_eq!(note["lines"][0]["unit_price"], "50.00", "52.50 incl. 5% VAT");
+        assert_eq!(
+            (note["lines"][0]["item_type"].as_str(), note["lines"][0]["hs_code"].as_str()),
+            (Some("G"), Some("61091000"))
+        );
+        assert_eq!(book.orders["1001"].r, ["r1"]);
+        // A cancellation, or a refund of everything: the whole invoice.
+        o.follow_ups.push(FollowUp { key: "r2".into(), what: "refund of AED 105.00".into(), amount: Some(10500) });
+        o.follow_ups.push(FollowUp { key: "cancelled".into(), what: "cancelled".into(), amount: None });
+        book.post(&mut host, &cfg(), "c-1", &o, &mut t).unwrap();
+        assert!(host.writes[2].1.get("lines").is_none() && host.writes[3].1.get("lines").is_none());
+        assert_eq!(host.writes[3].1["reason_code"], "DL8.61.1.A");
+        assert_eq!((t.booked, t.credits, t.tasks, book.booked), (1, 3, 0, 1));
+    }
+
+    #[test]
+    fn refunds_that_cannot_be_credited_become_tasks() {
+        let (mut book, mut t) = (Book::default(), Tally::default());
+        let mut delivery = sale(2100, 1);
+        delivery.goods = false;
+        let mut card = Sale { voucher: true, goods: false, ..sale(1000, 1) };
+        // Goods and delivery share the category: one line of both kinds.
+        let mut o = order("1", vec![sale(10500, 1), delivery.clone()]);
+        let lines = refund_lines(&o, &cfg(), "refund", 2100).unwrap();
+        assert_eq!((lines[0]["item_type"].as_str(), lines[0]["unit_price"].as_str()), (Some("B"), Some("20.00")));
+        assert!(refund_lines(&o, &cfg(), "refund", o.paid + 1).is_none());
+        // A gift card is out of scope: which part was refunded is unknown.
+        o.lines.push(card.clone());
+        o.paid += card.paid;
+        assert!(refund_lines(&o, &cfg(), "refund", 2100).is_none());
+        card.voucher = false;
+        let services = order("2", vec![delivery, card]);
+        assert_eq!(refund_lines(&services, &cfg(), "refund", 500).unwrap()[0]["item_type"], "S");
+
+        o.follow_ups.push(FollowUp { key: "r1".into(), what: "refund of AED 21.00".into(), amount: Some(2100) });
+        let mut host = Fake { total: Some("136.00".into()), ..Default::default() };
         book.post(&mut host, &cfg(), "c-1", &o, &mut t).unwrap();
         assert_eq!(ops(&host), ["create_invoice_draft", "create_task"]);
-        assert!(host.writes[1].1["notes"].as_str().unwrap().contains("d-1"));
-        assert_eq!(book.orders["1001"].r, ["r1"]);
-        assert_eq!((t.booked, t.tasks, book.booked), (1, 1, 1));
+        assert_eq!(host.writes[1].1["title"], "Credit note: refund of AED 21.00");
+        // The invoice is still a draft: the host refuses, a task says so, once.
+        let mut host = Fake { fail: Some(("create_credit_note_draft", "conflict")), ..Default::default() };
+        let mut whole = order("3", vec![sale(10500, 1)]);
+        whole.follow_ups.push(FollowUp { key: "cancelled".into(), what: "cancelled".into(), amount: None });
+        book.post(&mut host, &cfg(), "c-1", &whole, &mut t).unwrap();
+        book.post(&mut host, &cfg(), "c-1", &whole, &mut t).unwrap();
+        assert_eq!(ops(&host), ["create_invoice_draft", "create_task"]);
+        assert!(host.writes[1].1["notes"].as_str().unwrap().contains("create_credit_note_draft: conflict"));
+        // Anything else stops the run and is tried again.
+        let mut host = Fake { fail: Some(("create_credit_note_draft", "permission_denied")), ..Default::default() };
+        let mut other = order("4", vec![sale(10500, 1)]);
+        other.follow_ups = whole.follow_ups.clone();
+        assert!(book.post(&mut host, &cfg(), "c-1", &other, &mut t).is_err());
+        assert!(book.orders["4"].r.is_empty());
     }
 
     #[test]
@@ -826,7 +966,7 @@ mod tests {
         let (mut book, mut host, mut t) = (Book::default(), Fake::default(), Tally::default());
         let mut skip = order("1", vec![sale(10500, 1)]);
         skip.action = Action::Skip;
-        skip.follow_ups.push(FollowUp { key: "r1".into(), title: "refund".into() });
+        skip.follow_ups.push(FollowUp { key: "r1".into(), what: "refund".into(), amount: Some(100) });
         book.post(&mut host, &cfg(), "c-1", &skip, &mut t).unwrap();
         assert!(book.orders["1"].ok && book.orders["1"].d.is_empty());
 

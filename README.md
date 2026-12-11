@@ -77,6 +77,8 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 - A pre-issue compliance check that points at the exact field to fix.
 - An ASP connector: a built-in sandbox, plus a [vendor-neutral HTTP bridge](docs/E-INVOICING.md#bridge-protocol-http-provider)
   with idempotent retries.
+- **Sales to consumers (B2C)**, outside e-invoicing: simplified tax invoices that are numbered and counted in
+  the VAT return but never sent to the ASP ([details](docs/E-INVOICING.md#sales-to-consumers-b2c)).
 
 **Purchases, VAT returns and Corporate Tax**
 
@@ -214,7 +216,8 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   recorded once the provider reports it paid ([N-Genius](docs/plugins/ngenius.md), [Telr](docs/plugins/telr.md)).
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
-  become credit-note tasks ([Shopify](docs/plugins/shopify.md), [Amazon.ae](docs/plugins/amazon.md)).
+  become draft credit notes; one Shopify package for every shop, named at install
+  ([Shopify](docs/plugins/shopify.md), [Amazon.ae](docs/plugins/amazon.md)).
 - **A practice view** for accountants: every client company with its VAT and Corporate Tax deadlines,
   filing status, receivables, approvals and drafts on one page.
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS
