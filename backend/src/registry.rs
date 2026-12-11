@@ -274,7 +274,7 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     all.extend(bank::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     all.extend(excise::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     all.extend(payroll::postings(st, ctx).await?);
-    all.extend(claims::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
+    all.extend(claims::postings(st, ctx).await?);
     all.extend(crate::pos::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     Ok(all)
 }

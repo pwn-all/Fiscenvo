@@ -733,6 +733,9 @@ dated in it (match, categorise, create an expense, reset; ignoring stays allowed
 session while today is in it (cash over and short posts on the closing day). See docs/LEDGER.md,
 "Amendments".
 
+An expense booked from an approved expense claim keeps its AED total and `payment_method: "employee"`, and
+cannot be deleted (`409 claim_expense`, [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#approval-and-booking)).
+
 ## Tax settings (compliance calendar)
 
 Stored **unencrypted** (dates only) so reminders can be scheduled without anyone logged in.
