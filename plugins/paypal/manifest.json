@@ -1,16 +1,17 @@
 {
   "id": "ae.fiscenvo.paypal",
   "name": "PayPal payments",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
-    "en": "PayPal and card payments through a PayPal invoice: Pay online on an invoice in a currency PayPal supports (not AED) creates a PayPal invoice link for the amount due, valid until it is paid or cancelled, and the payment is recorded on the invoice once PayPal reports it paid.",
-    "ar": "مدفوعات PayPal والبطاقات عبر فاتورة PayPal: زر الدفع الإلكتروني في فاتورة بعملة يدعمها PayPal (وليس الدرهم الإماراتي) ينشئ رابط فاتورة لدى PayPal بالمبلغ المستحق يبقى صالحًا حتى السداد أو الإلغاء، وتُسجَّل الدفعة في الفاتورة عندما يؤكد PayPal أنها مدفوعة."
+    "en": "PayPal and card payments through a PayPal invoice: Pay online on an invoice in a currency PayPal supports (not AED) creates a PayPal invoice link for the amount due, valid until it is paid or cancelled, and the payment is recorded on the invoice once PayPal reports it paid. A credit note can refund the payment back through PayPal, in full or in part.",
+    "ar": "مدفوعات PayPal والبطاقات عبر فاتورة PayPal: زر الدفع الإلكتروني في فاتورة بعملة يدعمها PayPal (وليس الدرهم الإماراتي) ينشئ رابط فاتورة لدى PayPal بالمبلغ المستحق يبقى صالحًا حتى السداد أو الإلغاء، وتُسجَّل الدفعة في الفاتورة عندما يؤكد PayPal أنها مدفوعة. ويمكن رد الدفعة كليًا أو جزئيًا عبر PayPal من إشعار دائن."
   },
   "permissions": [
     { "id": "payments.provider", "required": true, "reason": "Creates a PayPal invoice link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "payments.refund", "required": false, "reason": "Refunds a PayPal payment to the PayPal account or card it came from when you refund a credit note to it" },
     { "id": "secrets.store", "required": true, "reason": "Keeps your PayPal app's client secret, which only this plugin can read" },
-    { "id": "net:api-m.paypal.com", "required": true, "reason": "PayPal's live API: creates and shares invoices and reads whether they are paid" },
+    { "id": "net:api-m.paypal.com", "required": true, "reason": "PayPal's live API: creates and shares invoices, reads whether they are paid and makes the refunds you ask for" },
     { "id": "net:www.paypal.com", "required": true, "reason": "PayPal's live invoice page: the link your customers open (the plugin never calls it)" },
     { "id": "net:api-m.sandbox.paypal.com", "required": false, "reason": "PayPal's sandbox API, only to test with a sandbox app" },
     { "id": "net:www.sandbox.paypal.com", "required": false, "reason": "PayPal's sandbox invoice page, only to test with a sandbox app" }

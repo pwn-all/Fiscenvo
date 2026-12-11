@@ -3,6 +3,7 @@
 Card payments through **PayTabs** (UAE region). *Pay online* on an issued invoice creates a PayTabs invoice
 for the amount due; its link goes on the invoice, its PDF and its share page and stays payable until it is
 paid or cancelled. Once PayTabs reports it paid, the payment is recorded on the invoice (method 54, online).
+A credit note can refund the payment to the card it came from.
 
 Plugin id `ae.fiscenvo.paytabs`, source in [`plugins/paytabs`](../../plugins/paytabs). Currencies: AED,
 USD, EUR, GBP and SAR (your profile must accept the invoice's currency).
@@ -33,8 +34,9 @@ The plugin sets none, and the invoice status API tells when it is paid.
 | Permission | Required | Why |
 | --- | --- | --- |
 | `payments.provider` | yes | Creates the invoice link for an invoice's amount due and reports when it is paid |
+| `payments.refund` | no | Refunds a payment to the card when a member refunds a credit note to it (critical: an owner grants it) |
 | `secrets.store` | yes | Keeps the server key; only this plugin can read it |
-| `net:secure.paytabs.com` | yes | PayTabs' UAE gateway: creates the invoice, checks it, and hosts the page your customers open |
+| `net:secure.paytabs.com` | yes | PayTabs' UAE gateway: creates the invoice, checks it, refunds it, and hosts the page your customers open |
 
 ## How a payment is recorded
 
@@ -54,6 +56,28 @@ The plugin sets none, and the invoice status API tells when it is paid.
 (`webhooks.receive`, `jobs.background` and the critical `payments.record`) only to record a payment sooner
 while nobody is signed in. Polling is the source of truth.
 
+## Refunds
+
+On a credit note for an invoice paid through PayTabs: *Record refund* → *Refund to* → the PayTabs payment
+(see [Refunds to the original payment](../PLUGINS.md#refunds-to-the-original-payment)). Needs
+`payments.refund`.
+
+- The plugin queries the paid transaction (it must be in the credit note's currency), then posts a follow-up
+  `refund` to `/payment/request`
+  ([Refund Transaction](https://docs.paytabs.com/manuals/PT-API-Endpoints/Integration-Types-Manuals/Invoices-APIs/Invoices-Step-7-Manage-Transactions/Invoices-Step-7-Refund-Transaction/)):
+  `tran_ref` of the sale, `tran_class: ecom`, the amount in major units as for payments (`250`, `99.99`),
+  the currency, the credit note's reason as `cart_description` (`Refund` without one) and Fiscenvo's refund id
+  as `cart_id`. PayTabs refunds a part of a sale where the payment method supports it, never more than the
+  sale took (it refuses the request otherwise).
+- The refund transaction's `response_status`: `A` is refunded and recorded on the credit note with its
+  `tran_ref`; `P` (pending) and `H` (on hold) are asked again; `D`, `E` and other statuses refunded nothing
+  and show PayTabs' message. A refusal of the request (4xx) refunds nothing.
+- **Never twice.** The refund's `cart_id` is Fiscenvo's refund id. Before sending, the plugin notes the
+  refund in its storage; asked again without PayTabs' `tran_ref` (an answer lost on the way), it first
+  queries PayTabs by that cart
+  ([Query Transaction](https://docs.paytabs.com/manuals/PT-API-Endpoints/Integration-Types-Manuals/Managed-Form/Managed-Form-Step-7-Manage-Transactions/Managed-Form-Step-7-Query-Transaction/))
+  and only sends the refund again when PayTabs has none.
+
 ## Limitations
 
 - **Not tested against PayTabs** (no account): the tests use the request and response examples of
@@ -64,4 +88,6 @@ while nobody is signed in. Polling is the source of truth.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at PayTabs; Fiscenvo
   keeps checking it for a day. Cancel it in the PayTabs dashboard if needed.
 - A paid invoice whose transaction has no readable amount or time is not recorded (the server log says so).
-- No refunds through the plugin.
+- Refunds are not tested against PayTabs either. Its docs do not say what a query by a cart with no
+  transactions answers; if it is an error, a refund whose first answer was lost stays pending until PayTabs
+  answers the query. PayTabs limits queries by cart to 20 a minute.

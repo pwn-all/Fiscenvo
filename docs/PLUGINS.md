@@ -29,13 +29,14 @@ admin ticks when installing it.
 - [Mamo Pay payments](plugins/mamo.md) (`ae.fiscenvo.mamo`): card and wallet payments through a Mamo
   payment link that takes one payment and stays valid until it is paid.
 - [MyFatoorah payments](plugins/myfatoorah.md) (`ae.fiscenvo.myfatoorah`): payments in AED through a
-  MyFatoorah payment link (UAE accounts), valid until the expiry set in the MyFatoorah profile.
+  MyFatoorah payment link (UAE accounts), valid until the invoice's due date and at least 30 days (without
+  a due date: the expiry set in the MyFatoorah profile).
 - [Paymob payments](plugins/paymob.md) (`ae.fiscenvo.paymob`): card payments in AED through a Paymob UAE
   payment link (QuickLink) that stays valid until it is paid.
 - [noon payments](plugins/noonpay.md) (`ae.fiscenvo.noonpay`): card payments through a noon payments link,
-  valid for 7 days.
+  valid until the invoice's due date and at least 7 days.
 - [Paymennt payments](plugins/paymennt.md) (`ae.fiscenvo.paymennt`): card payments through a Paymennt
-  payment link, valid for 30 days.
+  payment link, valid for 7 days (Paymennt's maximum).
 - [Tap payments](plugins/tap.md) (`ae.fiscenvo.tap`): card and wallet payments through a Tap Payments
   invoice link, payable until 30 days after the due date, with refunds to the card that paid.
 - [Adyen Pay by Link](plugins/adyen-paybylink.md) (`ae.fiscenvo.adyen-paybylink`): payments through a
@@ -53,6 +54,12 @@ admin ticks when installing it.
   **on demand**: the invoice carries a lasting Fiscenvo link and each click opens a fresh session for the
   amount due; the payment is recorded once Fiscenvo has captured it. See
   [On-demand payment providers](#on-demand-payment-providers).
+
+Each of these online-payment plugins (from version 1.1.0) also gives a payment back to where it came from
+when a credit note is refunded to it, once an owner grants the optional `payments.refund`
+([Refunds](#refunds-to-the-original-payment)); each plugin's page tells how its provider makes refunds
+and how a refund asked again is never made twice. Telr and Paymob refunds need one more key on the plugin
+page (Telr's Remote API key, Paymob's secret key).
 
 There is no Nomod plugin: Nomod documents no sandbox or test mode.
 

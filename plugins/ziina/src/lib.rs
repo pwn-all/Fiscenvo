@@ -3,12 +3,16 @@
 //! `payment_create` creates a payment intent without `expiry` for the amount due; its `redirect_url` is
 //! the hosted payment page (cards, Apple Pay, Google Pay). `payment_status` reads the intent back:
 //! `completed` is paid. Ziina has no sandbox host: the `sandbox` mode sends `test: true`, which only
-//! test cards can pay. Polling is the source of truth, so there is no webhook.
+//! test cards can pay. Polling is the source of truth, so there is no webhook. `payment_refund` refunds
+//! a completed intent under Fiscenvo's refund id, which Ziina takes as the refund's own id: asked again,
+//! the plugin finds that refund instead of making another.
 //!
 //! The pure functions (request building, response parsing, status mapping) are split from the host
 //! calls so `cargo test` checks them without the host.
 
-use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+use fiscenvo_plugin_sdk::{
+    self as fiscenvo, FnResult, Json, PaymentRefund, RefundAnswer, RefundStatus, extism_pdk, plugin_fn,
+};
 use serde_json::{Value, json};
 
 type Error = extism_pdk::Error;
@@ -127,14 +131,76 @@ fn api_error(status: u16, body: &str) -> String {
     if why.is_empty() { format!("Ziina answered {status}") } else { format!("Ziina answered {status}: {why}") }
 }
 
-/// A call to Ziina's API with the API key; the reply and its `Date` header.
-fn call(method: &str, path: &str, body: Option<&str>) -> Result<(Value, Option<String>), Error> {
+/// Fiscenvo's refund id: a UUID, which Ziina takes as the id of the refund ("client generated UUID").
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+/// The refund for `payment_refund`'s input, in base units, with Fiscenvo's refund id as Ziina's.
+fn refund_body(input: &PaymentRefund, test: bool) -> Result<Value, String> {
+    if !is_segment(&input.reference) {
+        return Err("Not a Ziina payment intent id".into());
+    }
+    if !is_uuid(&input.refund_id) {
+        return Err("Not a refund id".into());
+    }
+    let amount = minor_units(&input.amount).ok_or("The refund amount is not a valid amount")?;
+    if input.currency.len() != 3 || !input.currency.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err("The refund has no currency".into());
+    }
+    Ok(json!({ "id": input.refund_id, "payment_intent_id": input.reference, "amount": amount,
+               "currency_code": input.currency, "test": test }))
+}
+
+/// Whether `intent` can take a refund of `body`: completed, in the same currency, for at least as much.
+fn refundable(intent: &Value, body: &Value) -> Result<(), String> {
+    if intent["status"] != "completed" {
+        return Err("The Ziina payment is not complete, so there is nothing to refund".into());
+    }
+    if intent["currency_code"] != body["currency_code"] {
+        return Err("The Ziina payment is in another currency".into());
+    }
+    match (intent["amount"].as_u64(), body["amount"].as_u64()) {
+        (Some(paid), Some(asked)) if asked <= paid => Ok(()),
+        _ => Err("The refund is more than the Ziina payment".into()),
+    }
+}
+
+/// The `payment_refund` answer for a Ziina refund: `completed` is refunded, `failed` failed (with Ziina's
+/// reason), anything else is still pending.
+fn refund_answer(v: &Value) -> RefundAnswer {
+    let refund_reference = v["id"].as_str().filter(|id| is_segment(id)).map(str::to_string);
+    let (status, message) = match v["status"].as_str() {
+        Some("completed") => (RefundStatus::Refunded, None),
+        Some("failed") => {
+            let why: String = v["error"]["message"].as_str().unwrap_or_default().chars().take(200).collect();
+            (RefundStatus::Failed, Some(if why.is_empty() { "Ziina could not make the refund".into() } else { why }))
+        }
+        _ => (RefundStatus::Pending, None),
+    };
+    RefundAnswer { status, refund_reference, message }
+}
+
+fn failed(message: String) -> RefundAnswer {
+    RefundAnswer { status: RefundStatus::Failed, refund_reference: None, message: Some(message) }
+}
+
+/// A request to Ziina's API with the API key, answered whatever its status.
+fn send(method: &str, path: &str, body: Option<&str>) -> Result<fiscenvo::Response, Error> {
     let key = fiscenvo::secret("api_key")?.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let key = key.ok_or_else(|| Error::msg("Set the Ziina API key on the plugin page"))?;
     let bearer = format!("Bearer {key}");
     let headers =
         [("authorization", bearer.as_str()), ("content-type", "application/json"), ("accept", "application/json")];
-    let r = fiscenvo::http(method, &format!("{API}{path}"), &headers, body)?;
+    Ok(fiscenvo::http(method, &format!("{API}{path}"), &headers, body)?)
+}
+
+/// A call to Ziina's API; the reply and its `Date` header.
+fn call(method: &str, path: &str, body: Option<&str>) -> Result<(Value, Option<String>), Error> {
+    let r = send(method, path, body)?;
     if !(200..300).contains(&r.status) {
         return Err(Error::msg(api_error(r.status, &r.body)));
     }
@@ -163,6 +229,36 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         );
     }
     Ok(Json(answer))
+}
+
+/// Refunds a completed intent under Fiscenvo's refund id. That id is the refund's id at Ziina, so the
+/// plugin first reads it back: a refund made by an earlier ask (whose answer was lost) is reported, never
+/// made again. Only a refund Ziina does not know is created.
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundAnswer>> {
+    let test = test_mode(fiscenvo::setting("environment")?.as_str()).map_err(Error::msg)?;
+    let body = match refund_body(&input, test) {
+        Ok(body) => body,
+        Err(why) => return Ok(Json(failed(why))),
+    };
+    let r = send("GET", &format!("/refund/{}", input.refund_id), None)?;
+    match r.status {
+        200..=299 => return Ok(Json(refund_answer(&r.json()?))),
+        // Unknown to Ziina: never made, unless an earlier answer named it (then it waits to show).
+        404 if input.refund_reference.is_none() => {}
+        _ => return Err(Error::msg(api_error(r.status, &r.body)).into()),
+    }
+    let (intent, _) = call("GET", &format!("/payment_intent/{}", input.reference), None)?;
+    if let Err(why) = refundable(&intent, &body) {
+        return Ok(Json(failed(why)));
+    }
+    let r = send("POST", "/refund", Some(&body.to_string()))?;
+    match r.status {
+        200..=299 => Ok(Json(refund_answer(&r.json()?))),
+        400 | 401 | 403 | 404 | 422 => Ok(Json(failed(api_error(r.status, &r.body)))),
+        // Not known whether Ziina made it: asked again, the read above tells.
+        _ => Err(Error::msg(api_error(r.status, &r.body)).into()),
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +346,69 @@ mod tests {
         ] {
             assert_eq!(http_date(bad), None, "{bad}");
         }
+    }
+
+    const RID: &str = "0193b2c4-7d1e-7a00-8f00-1234567890ab";
+
+    fn refund(amount: &str, refund_reference: Option<&str>) -> PaymentRefund {
+        serde_json::from_value(json!({ "reference": ID, "amount": amount, "currency": "AED", "reason": "Returned",
+                                       "refund_id": RID, "refund_reference": refund_reference }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_refund_carries_our_id_and_base_units() {
+        // `InitiateRefundDto` of Ziina's "Create refund": client UUID, intent id, base units ($10.50 → 1050).
+        assert_eq!(
+            refund_body(&refund("10.5", None), true).unwrap(),
+            json!({ "id": RID, "payment_intent_id": ID, "amount": 1050, "currency_code": "AED", "test": true })
+        );
+        assert_eq!(refund_body(&refund("1050.50", None), false).unwrap()["amount"], 105050);
+        for bad in ["0", "1.005", "-1", ""] {
+            assert!(refund_body(&refund(bad, None), false).is_err(), "{bad}");
+        }
+        let mut odd = refund("10", None);
+        odd.refund_id = "not-a-uuid".into();
+        assert!(refund_body(&odd, false).is_err());
+        let mut path = refund("10", None);
+        path.reference = "../refund".into();
+        assert!(refund_body(&path, false).is_err());
+        let mut lower = refund("10", None);
+        lower.currency = "aed".into();
+        assert!(refund_body(&lower, false).is_err());
+        assert!(is_uuid(RID) && !is_uuid(&RID.replace('-', "x")) && !is_uuid(&RID[1..]));
+    }
+
+    #[test]
+    fn only_a_completed_intent_in_its_currency_is_refunded_up_to_its_amount() {
+        let intent: Value = serde_json::from_str(COMPLETED).unwrap(); // AED 10.50
+        assert_eq!(refundable(&intent, &refund_body(&refund("10.50", None), false).unwrap()), Ok(()));
+        assert_eq!(refundable(&intent, &refund_body(&refund("4", None), false).unwrap()), Ok(()), "partial");
+        assert!(refundable(&intent, &refund_body(&refund("10.51", None), false).unwrap()).is_err());
+        let mut usd = refund("1", None);
+        usd.currency = "USD".into();
+        assert!(refundable(&intent, &refund_body(&usd, false).unwrap()).is_err());
+        let mut open = intent.clone();
+        open["status"] = json!("requires_payment_instrument");
+        assert!(refundable(&open, &refund_body(&refund("1", None), false).unwrap()).is_err());
+    }
+
+    #[test]
+    fn refund_statuses() {
+        // `RefundDto` of Ziina's "Create refund" and "Get refund by Id".
+        let mut v = json!({ "id": RID, "payment_intent_id": ID, "amount": 1050, "currency_code": "AED",
+                            "status": "pending", "created_at": "1712345678901", "error": null });
+        let pending = refund_answer(&v);
+        assert_eq!((pending.status, pending.refund_reference.as_deref()), (RefundStatus::Pending, Some(RID)));
+        v["status"] = json!("completed");
+        assert_eq!(refund_answer(&v).status, RefundStatus::Refunded);
+        v["status"] = json!("failed");
+        v["error"] = json!({ "message": "Insufficient balance", "code": "400" });
+        let failed = refund_answer(&v);
+        assert_eq!((failed.status, failed.message.as_deref()), (RefundStatus::Failed, Some("Insufficient balance")));
+        v["error"] = Value::Null;
+        assert_eq!(refund_answer(&v).message.as_deref(), Some("Ziina could not make the refund"));
+        assert_eq!(refund_answer(&json!({})).status, RefundStatus::Pending, "unknown is never failed");
     }
 
     #[test]

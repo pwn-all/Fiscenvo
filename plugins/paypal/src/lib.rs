@@ -4,13 +4,17 @@
 //! as a share link (`send_to_recipient: false`, so PayPal emails nobody): the invoice becomes `UNPAID`
 //! and stays payable until it is paid or cancelled, and the answer's `payer-view` link goes on the
 //! invoice. `payment_status` reads the invoice back: `PAID` is paid, with its PayPal payments. Polling
-//! is the source of truth, so there is no webhook.
+//! is the source of truth, so there is no webhook. `payment_refund` refunds the invoice's PayPal payment
+//! through the Payments API (`POST /v2/payments/captures/{id}/refund`) with Fiscenvo's refund id as the
+//! `PayPal-Request-Id`, so asking again returns that refund instead of making another.
 //!
 //! The pure functions (request building, response parsing, status mapping) are split from the host
 //! calls so `cargo test` checks them without the host.
 
 use base64::Engine as _;
-use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+use fiscenvo_plugin_sdk::{
+    self as fiscenvo, FnResult, Json, PaymentRefund, RefundAnswer, RefundStatus, extism_pdk, plugin_fn,
+};
 use serde_json::{Value, json};
 
 type Error = extism_pdk::Error;
@@ -158,6 +162,73 @@ fn api_error(status: u16, body: &str) -> String {
     if why.is_empty() { format!("PayPal answered {status}") } else { format!("PayPal answered {status}: {why}") }
 }
 
+/// Fiscenvo's refund id: a UUID (PayPal recommends one as `PayPal-Request-Id`).
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+/// The refund amount of `payment_refund`'s input in minor units, once its ids are safe to use.
+fn refund_minor(input: &PaymentRefund) -> Result<u64, String> {
+    if !is_id(&input.reference) {
+        return Err("Not a PayPal invoice id".into());
+    }
+    if !is_uuid(&input.refund_id) {
+        return Err("Not a refund id".into());
+    }
+    minor_units(&input.amount).ok_or_else(|| "The refund amount is not a valid amount".into())
+}
+
+/// The PayPal payment (capture) of a paid invoice that a refund goes to: its one PayPal payment, in the
+/// refund's currency. An invoice paid in several PayPal payments is refunded at PayPal by hand.
+fn invoice_capture(inv: &Value, currency: &str) -> Result<String, String> {
+    if inv["detail"]["currency_code"] != currency {
+        return Err("The PayPal invoice is in another currency".into());
+    }
+    let txs = inv["payments"]["transactions"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let paypal: Vec<&Value> = txs.iter().filter(|t| t["type"] != "EXTERNAL").collect();
+    match paypal.as_slice() {
+        [t] => t["payment_id"]
+            .as_str()
+            .filter(|id| is_id(id))
+            .map(str::to_string)
+            .ok_or_else(|| "The PayPal invoice names no PayPal payment".into()),
+        [] => Err("The PayPal invoice has no PayPal payment to refund".into()),
+        _ => Err("The PayPal invoice was paid in several PayPal payments: refund it at PayPal".into()),
+    }
+}
+
+/// The refund call's body: the amount (a partial refund names it) and our refund id as `custom_id`, so
+/// the refund shows in PayPal's reports under Fiscenvo's id.
+fn refund_body(minor: u64, currency: &str, refund_id: &str) -> Value {
+    json!({ "amount": { "value": decimal(minor), "currency_code": currency }, "custom_id": refund_id })
+}
+
+/// The `payment_refund` answer for a PayPal refund: `COMPLETED` is refunded, `FAILED` and `CANCELLED`
+/// failed, `PENDING` (an eCheck, say) still pending.
+fn refund_answer(v: &Value) -> RefundAnswer {
+    let refund_reference = v["id"].as_str().filter(|id| is_id(id)).map(str::to_string);
+    let reason = v["status_details"]["reason"].as_str();
+    let (status, message) = match v["status"].as_str() {
+        Some("COMPLETED") => (RefundStatus::Refunded, None),
+        Some(s @ ("FAILED" | "CANCELLED")) => {
+            let why = match reason {
+                Some(r) => format!("PayPal did not make the refund ({s}, {r})"),
+                None => format!("PayPal did not make the refund ({s})"),
+            };
+            (RefundStatus::Failed, Some(why))
+        }
+        _ => (RefundStatus::Pending, reason.map(|r| format!("PayPal has not made the refund yet ({r})"))),
+    };
+    RefundAnswer { status, refund_reference, message }
+}
+
+fn failed(message: String) -> RefundAnswer {
+    RefundAnswer { status: RefundStatus::Failed, refund_reference: None, message: Some(message) }
+}
+
 /// `Authorization: Basic` of a client id and secret, for the token request.
 fn basic(id: &str, secret: &str) -> String {
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{id}:{secret}")))
@@ -207,23 +278,37 @@ impl Api {
         Ok(token)
     }
 
-    /// A call to the Invoicing API; a refused (expired) token is replaced once.
-    fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<Value, Error> {
+    /// A request to the API, answered whatever its status; a refused (expired) token is replaced once.
+    /// `request_id` goes out as the `PayPal-Request-Id`.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<fiscenvo::Response, Error> {
         let url = format!("https://{}{path}", self.host);
         let send = |token: String| {
             let bearer = format!("Bearer {token}");
-            let headers = [
+            let mut headers = vec![
                 ("authorization", bearer.as_str()),
                 ("content-type", "application/json"),
                 ("accept", "application/json"),
                 ("prefer", "return=representation"),
             ];
+            headers.extend(request_id.map(|id| ("paypal-request-id", id)));
             fiscenvo::http(method, &url, &headers, body)
         };
         let mut r = send(self.token(false)?)?;
         if r.status == 401 {
             r = send(self.token(true)?)?;
         }
+        Ok(r)
+    }
+
+    /// A call to the API; a refusal is an error.
+    fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<Value, Error> {
+        let r = self.send(method, path, body, None)?;
         if !(200..300).contains(&r.status) {
             return Err(Error::msg(api_error(r.status, &r.body)));
         }
@@ -253,6 +338,47 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         fiscenvo::log("warn", &format!("PayPal invoice {reference} is paid but its PayPal payments are unreadable"));
     }
     Ok(Json(answer))
+}
+
+/// Refunds the invoice's PayPal payment with Fiscenvo's refund id as the `PayPal-Request-Id`: PayPal
+/// answers a repeat with the refund it made the first time. A refund already known (an earlier answer
+/// gave its id, or the plugin kept it) is only read back.
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundAnswer>> {
+    let minor = match refund_minor(&input) {
+        Ok(minor) => minor,
+        Err(why) => return Ok(Json(failed(why))),
+    };
+    let api = Api::load()?;
+    // shortcut: kept refund ids are never pruned (about 70 bytes each in the 256 KiB storage), prune old
+    // ones when a company makes thousands of PayPal refunds.
+    let slot = format!("refund_{}", input.refund_id);
+    let kept = fiscenvo::storage_get(&slot)?.as_str().map(str::to_string);
+    if let Some(id) = input.refund_reference.clone().or(kept).filter(|id| is_id(id)) {
+        return Ok(Json(refund_answer(&api.call("GET", &format!("/v2/payments/refunds/{id}"), None)?)));
+    }
+    let inv = api.call("GET", &format!("/v2/invoicing/invoices/{}", input.reference), None)?;
+    let capture = match invoice_capture(&inv, &input.currency) {
+        Ok(capture) => capture,
+        Err(why) => return Ok(Json(failed(why))),
+    };
+    let body = refund_body(minor, &input.currency, &input.refund_id).to_string();
+    let path = format!("/v2/payments/captures/{capture}/refund");
+    let r = api.send("POST", &path, Some(&body), Some(&input.refund_id))?;
+    match r.status {
+        200..=299 => {
+            let answer = refund_answer(&r.json()?);
+            // Kept in case this answer is lost on its way to Fiscenvo and PayPal no longer knows the request id.
+            if let Some(id) = &answer.refund_reference {
+                fiscenvo::storage_set(&slot, json!(id))?;
+            }
+            Ok(Json(answer))
+        }
+        // Refused (amount exceeded, disputed, unknown capture, no refund permission): nothing was refunded.
+        400 | 401 | 403 | 404 | 422 => Ok(Json(failed(api_error(r.status, &r.body)))),
+        // 409: the first request is still in progress; asked again, PayPal answers with its result.
+        _ => Err(Error::msg(api_error(r.status, &r.body)).into()),
+    }
 }
 
 #[cfg(test)]
@@ -359,6 +485,80 @@ mod tests {
         let mut none = paid();
         none["payments"] = json!(null);
         assert_eq!(invoice_status(ID, &none)["amount"], Value::Null);
+    }
+
+    const RID: &str = "0193b2c4-7d1e-7a00-8f00-1234567890ab";
+
+    fn refund(amount: &str) -> PaymentRefund {
+        serde_json::from_value(json!({ "reference": ID, "amount": amount, "currency": "USD", "reason": "Returned",
+                                       "refund_id": RID, "refund_reference": null }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_refund_names_its_amount_and_our_id() {
+        assert_eq!(refund_minor(&refund("10.99")), Ok(1099));
+        // As the "Refund captured payment" request example: a money `amount` and a `custom_id`.
+        assert_eq!(
+            refund_body(1099, "USD", RID),
+            json!({ "amount": { "value": "10.99", "currency_code": "USD" }, "custom_id": RID })
+        );
+        for bad in ["0", "1.005", ""] {
+            assert!(refund_minor(&refund(bad)).is_err(), "{bad}");
+        }
+        let mut odd = refund("1");
+        odd.refund_id = "INV2-1".into();
+        assert!(refund_minor(&odd).is_err());
+        let mut path = refund("1");
+        path.reference = "../captures".into();
+        assert!(refund_minor(&path).is_err());
+    }
+
+    #[test]
+    fn the_refund_goes_to_the_one_paypal_payment_of_the_invoice() {
+        assert_eq!(invoice_capture(&paid(), "USD").as_deref(), Ok("5TY07709HB4562045"));
+        assert!(invoice_capture(&paid(), "EUR").is_err(), "another currency");
+        let mut cash = paid();
+        cash["payments"]["transactions"][0]["type"] = json!("EXTERNAL");
+        assert!(invoice_capture(&cash, "USD").is_err(), "a payment recorded at PayPal is not PayPal's");
+        let mut two = paid();
+        let again = two["payments"]["transactions"][0].clone();
+        two["payments"]["transactions"].as_array_mut().unwrap().push(again);
+        assert!(invoice_capture(&two, "USD").is_err());
+        let mut odd = paid();
+        odd["payments"]["transactions"][0]["payment_id"] = json!("../x");
+        assert!(invoice_capture(&odd, "USD").is_err());
+    }
+
+    #[test]
+    fn refund_statuses() {
+        // The 201 example of "Refund captured payment" (with `Prefer: return=representation`).
+        let done = json!({ "id": "1JU08902781691411", "amount": { "value": "10.99", "currency_code": "USD" },
+                           "status": "COMPLETED", "note": "Defective product", "invoice_id": "INVOICE-123",
+                           "create_time": "2018-09-11T23:24:19Z", "update_time": "2018-09-11T23:24:19Z" });
+        let a = refund_answer(&done);
+        assert_eq!((a.status, a.refund_reference.as_deref()), (RefundStatus::Refunded, Some("1JU08902781691411")));
+        let mut pending = done.clone();
+        pending["status"] = json!("PENDING");
+        pending["status_details"] = json!({ "reason": "ECHECK" });
+        let p = refund_answer(&pending);
+        assert_eq!(
+            (p.status, p.message.as_deref()),
+            (RefundStatus::Pending, Some("PayPal has not made the refund yet (ECHECK)"))
+        );
+        for s in ["FAILED", "CANCELLED"] {
+            let mut no = done.clone();
+            no["status"] = json!(s);
+            assert_eq!(refund_answer(&no).status, RefundStatus::Failed, "{s}");
+        }
+        assert_eq!(refund_answer(&json!({})).status, RefundStatus::Pending, "unknown is never failed");
+        // The 422 example: the refund is more than is left on the capture.
+        let exceeded = r#"{"name":"UNPROCCESSABLE_ENTITY","message":"The requested action could not be completed, is semantically incorrect, or failed business validation.","debug_id":"90bff07028f7f","details":[{"issue":"REFUND_AMOUNT_EXCEEDED","description":"The refund amount must be less than or equal to the capture amount that has not yet been refunded."}]}"#;
+        assert_eq!(
+            api_error(422, exceeded),
+            "PayPal answered 422: The refund amount must be less than or equal to the capture amount that has not yet been refunded."
+        );
+        assert!(is_uuid(RID) && !is_uuid("5TY07709HB4562045"));
     }
 
     #[test]

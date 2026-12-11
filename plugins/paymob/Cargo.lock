@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "paymob"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "fiscenvo-plugin-sdk",
  "serde_json",

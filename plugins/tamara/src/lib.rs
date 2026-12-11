@@ -11,12 +11,18 @@
 //! The optional webhook authorises an approved order at once (verified with the notification token),
 //! so the 72 hours never run out while nobody opens the invoice; it records nothing itself.
 //!
+//! `payment_refund` refunds a captured order (`POST /payments/simplified-refund/{order_id}`) with
+//! Fiscenvo's refund id as `merchant_refund_id` and `X-Idempotency-Key`, after looking for a refund
+//! carrying it on the order.
+//!
 //! Pure functions (request building, response parsing, status mapping, the token check) are split from
 //! the host calls so `cargo test` checks them without the host.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
-use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+use fiscenvo_plugin_sdk::{
+    self as fiscenvo, FnResult, Json, PaymentRefund, RefundAnswer, RefundStatus, extism_pdk, plugin_fn,
+};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 
@@ -215,6 +221,62 @@ fn approved_order(body: &str) -> Option<String> {
     (v["event_type"] == "order_approved").then(|| v["order_id"].as_str().filter(|i| is_id(i)).map(str::to_string))?
 }
 
+/// Fiscenvo's refund id (a UUID).
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+fn answer(status: RefundStatus, reference: Option<&str>, message: Option<String>) -> RefundAnswer {
+    RefundAnswer { status, refund_reference: reference.map(str::to_string), message }
+}
+
+/// The refund of `refund_id` on an order, if Tamara lists it (`transactions.refunds`, Fiscenvo's id as
+/// `merchant_refund_id`, or the id an earlier answer gave as `refund_id`), as an answer: Tamara's
+/// examples show `refund_status: "success"`; other values are not documented.
+fn listed_refund(order: &Value, refund_id: &str, known: Option<&str>) -> Option<RefundAnswer> {
+    let refunds = order["transactions"]["refunds"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let r = refunds
+        .iter()
+        .find(|r| r["merchant_refund_id"] == refund_id || (known.is_some() && r["refund_id"].as_str() == known))?;
+    let id = r["refund_id"].as_str().filter(|i| !i.is_empty());
+    Some(match r["refund_status"].as_str().unwrap_or_default() {
+        "success" => answer(RefundStatus::Refunded, id, None),
+        "failed" | "declined" | "rejected" | "canceled" | "cancelled" => {
+            answer(RefundStatus::Failed, None, Some("Tamara did not make the refund".into()))
+        }
+        _ => answer(RefundStatus::Pending, id, None),
+    })
+}
+
+/// The simplified refund: the amount as a JSON number in the order's currency, the credit note's reason
+/// as the required comment, Fiscenvo's refund id as `merchant_refund_id`.
+fn refund_body(amount: &str, refund_id: &str, reason: Option<&str>) -> Value {
+    let comment = reason.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("Refund");
+    json!({ "total_amount": money(amount), "comment": comment.chars().take(255).collect::<String>(),
+            "merchant_refund_id": refund_id })
+}
+
+/// The answer to Tamara's reply to a refund request (`order` read again after a 409, which Tamara
+/// documents for a currency other than the order's). `Err` when it is unknown whether Tamara refunded.
+fn refund_reply(status: u16, reply: &Value, refund_id: &str, order: Option<&Value>) -> Result<RefundAnswer, String> {
+    if (200..300).contains(&status) {
+        let done = matches!(reply["status"].as_str(), Some("fully_refunded" | "partially_refunded"));
+        let id = reply["refund_id"].as_str().filter(|i| !i.is_empty());
+        return Ok(answer(if done { RefundStatus::Refunded } else { RefundStatus::Pending }, id, None));
+    }
+    if let Some(a) = order.and_then(|o| listed_refund(o, refund_id, None)) {
+        return Ok(a);
+    }
+    let why = reply["error"].as_str().unwrap_or("Tamara failed").to_string();
+    match status {
+        400 | 401 | 403 | 404 | 409 => Ok(answer(RefundStatus::Failed, None, Some(why))),
+        _ => Err(why),
+    }
+}
+
 /// The date in the UAE (UTC+4) of a UTC timestamp: "2026-10-05T21:14:15+00:00" → "2026-10-06". Also
 /// takes "Z" and fractions of a second.
 fn uae_date(ts: &str) -> Option<String> {
@@ -271,15 +333,27 @@ impl Api {
 
     /// A call to Tamara's API: `Err` with Tamara's reason unless it answered 2xx.
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+        match self.send(method, path, body, None)? {
+            (200..=299, v) => Ok(v),
+            (_, v) => Err(Error::msg(v["error"].as_str().unwrap_or("Tamara failed").to_string())),
+        }
+    }
+
+    /// A call and its status: the JSON body on 2xx, else `{ "error": <Tamara's reason> }`.
+    fn send(&self, method: &str, path: &str, body: Option<&Value>, key: Option<&str>) -> Result<(u16, Value), Error> {
         let auth = format!("Bearer {}", self.token);
-        let headers =
-            [("authorization", auth.as_str()), ("content-type", "application/json"), ("accept", "application/json")];
+        let mut headers = vec![
+            ("authorization", auth.as_str()),
+            ("content-type", "application/json"),
+            ("accept", "application/json"),
+        ];
+        headers.extend(key.map(|k| ("x-idempotency-key", k)));
         let body = body.map(Value::to_string);
         let r = fiscenvo::http(method, &format!("https://{}{path}", self.host), &headers, body.as_deref())?;
         if !(200..300).contains(&r.status) {
-            return Err(Error::msg(api_error(r.status, &r.body)));
+            return Ok((r.status, json!({ "error": api_error(r.status, &r.body) })));
         }
-        if r.body.trim().is_empty() { Ok(Value::Null) } else { Ok(r.json()?) }
+        Ok((r.status, if r.body.trim().is_empty() { Value::Null } else { r.json()? }))
     }
 
     fn order(&self, id: &str) -> Result<Value, Error> {
@@ -342,6 +416,33 @@ pub fn on_webhook(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         api.call("POST", &format!("/orders/{order}/authorise"), None)?;
     }
     Ok(Json(json!({})))
+}
+
+/// Refunds `amount` of a captured order, once per `refund_id`.
+#[plugin_fn]
+pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundAnswer>> {
+    let fail = |m: &str| Ok(Json(answer(RefundStatus::Failed, None, Some(m.to_string()))));
+    let Some(total) = amount(&input.amount) else { return fail("Not a valid amount to refund") };
+    if !is_id(&input.reference) || !is_uuid(&input.refund_id) {
+        return fail("Not a Tamara order or refund");
+    }
+    let (api, id) = (Api::load()?, input.reference.as_str());
+    let order = api.order(id)?;
+    if let Some(a) = listed_refund(&order, &input.refund_id, input.refund_reference.as_deref()) {
+        return Ok(Json(a));
+    }
+    if input.refund_reference.is_some() {
+        return Err(Error::msg("Tamara does not list this refund yet").into());
+    }
+    // The plugin's checkouts are in AED (`money` writes AED).
+    if input.currency != CURRENCY || order["total_amount"]["currency"].as_str() != Some(CURRENCY) {
+        return fail(&format!("The Tamara order is not in {}", input.currency));
+    }
+    let body = refund_body(&total, &input.refund_id, input.reason.as_deref());
+    let path = format!("/payments/simplified-refund/{id}");
+    let (status, reply) = api.send("POST", &path, Some(&body), Some(&input.refund_id))?;
+    let again = if status == 409 { Some(api.order(id)?) } else { None };
+    Ok(Json(refund_reply(status, &reply, &input.refund_id, again.as_ref()).map_err(Error::msg)?))
 }
 
 #[cfg(test)]
@@ -531,5 +632,79 @@ mod tests {
         let body = r#"{"message": "Unsupported country-currency combination. Please reach out to your account manager for support", "errors": [{"error_code": "not_supported_country_currency"}]}"#;
         assert!(api_error(400, body).starts_with("Tamara answered 400: Unsupported country-currency"));
         assert_eq!(api_error(500, r#"{"error_code": "internal_error"}"#), "Tamara answered 500");
+    }
+
+    const RID: &str = "0193b4f2-7c1e-7a7b-9f3e-2b1c4d5e6f70";
+
+    /// The "Fully Refunded" order example of Tamara's "Get Order Details" (its refund only), with
+    /// `merchant_refund_id` as the simplified refund stores it.
+    fn refunded(merchant_refund_id: Value, refund_status: &str) -> Value {
+        let mut o: Value = serde_json::from_str(ORDER).unwrap();
+        o["status"] = json!("fully_refunded");
+        o["transactions"]["refunds"] = json!([{ "refund_id": "d7fbad89-c557-45a5-8018-d9330f47a27c",
+            "capture_id": "bd10fc2c-4db8-426e-a1fd-b16388d42c01", "merchant_refund_id": merchant_refund_id,
+            "refund_status": refund_status, "total_amount": { "amount": 300, "currency": "SAR" },
+            "created_at": "2026-10-05T18:13:39+00:00" }]);
+        o
+    }
+
+    #[test]
+    fn refunds_carry_fiscenvos_id() {
+        assert!(is_uuid(RID) && !is_uuid("A123-R1"));
+        assert_eq!(
+            refund_body("200.00", RID, Some(" Returned ")),
+            json!({ "total_amount": { "amount": 200.0, "currency": "AED" }, "comment": "Returned", "merchant_refund_id": RID })
+        );
+        assert_eq!(refund_body("0.10", RID, None)["comment"], "Refund", "Tamara requires a comment");
+        let ours = listed_refund(&refunded(json!(RID), "success"), RID, None).unwrap();
+        assert_eq!(
+            (ours.status, ours.refund_reference.as_deref()),
+            (RefundStatus::Refunded, Some("d7fbad89-c557-45a5-8018-d9330f47a27c"))
+        );
+        assert!(listed_refund(&refunded(Value::Null, "success"), RID, None).is_none(), "someone else's refund");
+        let known = listed_refund(&refunded(Value::Null, "success"), RID, Some("d7fbad89-c557-45a5-8018-d9330f47a27c"));
+        assert_eq!(known.map(|a| a.status), Some(RefundStatus::Refunded), "the id an earlier answer gave");
+        assert_eq!(
+            listed_refund(&refunded(json!(RID), "processing"), RID, None).unwrap().status,
+            RefundStatus::Pending
+        );
+        assert_eq!(listed_refund(&refunded(json!(RID), "failed"), RID, None).unwrap().status, RefundStatus::Failed);
+        let order: Value = serde_json::from_str(ORDER).unwrap();
+        assert!(listed_refund(&order, RID, None).is_none(), "no refunds yet");
+    }
+
+    #[test]
+    fn refund_replies_map_to_fiscenvo() {
+        // Shaped as the partial refund example of Tamara's "Simplified Refund" (ids made up).
+        let partial = json!({ "order_id": ID, "comment": "Refund for the order 123", "refund_id": "12f8b1a3-0ce2-47a6-9d6d-3a1b4c8f0e21",
+                              "capture_id": "bd10fc2c-4db8-426e-a1fd-b16388d42c01", "status": "partially_refunded",
+                              "refunded_amount": { "amount": 200, "currency": "SAR" } });
+        let done = refund_reply(200, &partial, RID, None).unwrap();
+        assert_eq!(
+            (done.status, done.refund_reference.as_deref()),
+            (RefundStatus::Refunded, Some("12f8b1a3-0ce2-47a6-9d6d-3a1b4c8f0e21"))
+        );
+        let mut full = partial.clone();
+        full["status"] = json!("fully_refunded");
+        assert_eq!(refund_reply(200, &full, RID, None).unwrap().status, RefundStatus::Refunded);
+        assert_eq!(refund_reply(200, &json!({}), RID, None).unwrap().status, RefundStatus::Pending);
+        let over = json!({ "error": api_error(400, r#"{"message": "The refund amount is greater than refundable amount", "errors": [{"error_code": "refund_amount_greater_than_remaining_captured_amount"}]}"#) });
+        let failed = refund_reply(400, &over, RID, None).unwrap();
+        assert_eq!(failed.status, RefundStatus::Failed);
+        assert_eq!(
+            failed.message.as_deref(),
+            Some("Tamara answered 400: The refund amount is greater than refundable amount")
+        );
+        let conflict =
+            json!({ "error": api_error(409, r#"{"message": "Different currencies: AED vs SAR (greaterThan)"}"#) });
+        let order: Value = serde_json::from_str(ORDER).unwrap();
+        assert_eq!(refund_reply(409, &conflict, RID, Some(&order)).unwrap().status, RefundStatus::Failed);
+        assert_eq!(
+            refund_reply(409, &conflict, RID, Some(&refunded(json!(RID), "success"))).unwrap().status,
+            RefundStatus::Refunded,
+            "made already: found on the order"
+        );
+        assert!(refund_reply(500, &json!({ "error": "Tamara answered 500" }), RID, None).is_err());
+        assert!(refund_reply(429, &json!({}), RID, None).is_err());
     }
 }

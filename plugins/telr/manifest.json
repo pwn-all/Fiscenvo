@@ -1,21 +1,23 @@
 {
   "id": "ae.fiscenvo.telr",
   "name": "Telr payments",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
-    "en": "Card payments through Telr: Pay online on an invoice creates a Telr payment link for the amount due, valid until it is paid, and the payment is recorded on the invoice once Telr reports it paid.",
-    "ar": "مدفوعات البطاقات عبر Telr: زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى Telr بالمبلغ المستحق يبقى صالحًا حتى السداد، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Telr أنها مدفوعة."
+    "en": "Card payments through Telr: Pay online on an invoice creates a Telr payment link for the amount due, valid until it is paid, and the payment is recorded on the invoice once Telr reports it paid. A credit note can refund the payment to the card it came from.",
+    "ar": "مدفوعات البطاقات عبر Telr: زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى Telr بالمبلغ المستحق يبقى صالحًا حتى السداد، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Telr أنها مدفوعة. ويمكن رد الدفعة إلى البطاقة التي دُفعت بها من خلال إشعار دائن."
   },
   "permissions": [
     { "id": "payments.provider", "required": true, "reason": "Creates a Telr payment link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
-    { "id": "secrets.store", "required": true, "reason": "Keeps your Telr authentication key and remote invoice password, which only this plugin can read" },
-    { "id": "net:secure.telr.com", "required": true, "reason": "Telr's gateway: creates the payment link, checks whether it is paid, and hosts the page your customers open" }
+    { "id": "payments.refund", "required": false, "reason": "Refunds a Telr payment to the card it came from when you refund a credit note to it" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your Telr authentication keys and remote invoice password, which only this plugin can read" },
+    { "id": "net:secure.telr.com", "required": true, "reason": "Telr's gateway: creates the payment link, checks whether it is paid, refunds it, and hosts the page your customers open" }
   ],
   "settings": [
     { "key": "store_id", "type": "string", "label": { "en": "Store ID", "ar": "رقم المتجر" } },
     { "key": "auth_key", "type": "secret", "label": { "en": "Authentication key (Hosted Payment Page)", "ar": "مفتاح المصادقة (صفحة الدفع المستضافة)" } },
     { "key": "invoice_password", "type": "secret", "label": { "en": "Remote invoice password (E-Invoicing)", "ar": "كلمة مرور الفواتير عن بُعد (الفوترة الإلكترونية)" } },
+    { "key": "remote_key", "type": "secret", "label": { "en": "Remote API authentication key (refunds only)", "ar": "مفتاح المصادقة لواجهة Remote API (لعمليات الاسترداد فقط)" } },
     { "key": "test_mode", "type": "boolean", "label": { "en": "Test mode (no real charges)", "ar": "وضع الاختبار (دون خصم فعلي)" } }
   ],
   "provides": { "payment": { "currencies": ["AED", "USD", "EUR", "GBP", "SAR"] } }

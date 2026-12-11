@@ -1,6 +1,6 @@
 [package]
 name = "tamara"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 description = "Tamara (buy now, pay later) payments for Fiscenvo invoices: private, not for publication"

@@ -1,16 +1,17 @@
 {
   "id": "ae.fiscenvo.mamo",
   "name": "Mamo Pay payments",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
-    "en": "Card, Apple Pay and Google Pay payments through Mamo Pay: Pay online on an invoice creates a Mamo payment link for the amount due, valid until it is paid, and the payment is recorded on the invoice once Mamo reports it captured.",
-    "ar": "مدفوعات البطاقات وApple Pay وGoogle Pay عبر Mamo Pay: زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى Mamo بالمبلغ المستحق يبقى صالحًا حتى السداد، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Mamo تحصيلها."
+    "en": "Card, Apple Pay and Google Pay payments through Mamo Pay: Pay online on an invoice creates a Mamo payment link for the amount due, valid until it is paid, and the payment is recorded on the invoice once Mamo reports it captured. A credit note can refund the payment back through Mamo, in full or in part.",
+    "ar": "مدفوعات البطاقات وApple Pay وGoogle Pay عبر Mamo Pay: زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى Mamo بالمبلغ المستحق يبقى صالحًا حتى السداد، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Mamo تحصيلها. ويمكن رد الدفعة كليًا أو جزئيًا عبر Mamo من إشعار دائن."
   },
   "permissions": [
     { "id": "payments.provider", "required": true, "reason": "Creates a Mamo payment link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "payments.refund", "required": false, "reason": "Refunds a Mamo payment to the card or wallet it came from when you refund a credit note to it" },
     { "id": "secrets.store", "required": true, "reason": "Keeps your Mamo API key, which only this plugin can read" },
-    { "id": "net:business.mamopay.com", "required": true, "reason": "Mamo's live API and payment pages: creates the payment link, checks whether it is paid, and hosts the page your customers open" },
+    { "id": "net:business.mamopay.com", "required": true, "reason": "Mamo's live API and payment pages: creates the payment link, checks whether it is paid, makes the refunds you ask for, and hosts the page your customers open" },
     { "id": "net:sandbox.dev.business.mamopay.com", "required": false, "reason": "Mamo's sandbox API and payment pages, only to test with a sandbox API key" }
   ],
   "settings": [

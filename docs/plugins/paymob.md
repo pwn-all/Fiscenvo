@@ -2,7 +2,8 @@
 
 Card payments through **Paymob UAE**. *Pay online* on an issued invoice creates a Paymob payment link
 (QuickLink) for the amount due that stays valid until it is paid; the link goes on the invoice, its PDF and
-its share page. Once Paymob reports it paid, the payment is recorded on the invoice (method 54, online).
+its share page. Once Paymob reports it paid, the payment is recorded on the invoice (method 54, online). A
+credit note for the invoice can refund the payment to the card it came from ([Refunds](#refunds)).
 
 Plugin id `ae.fiscenvo.paymob`, source in [`plugins/paymob`](../../plugins/paymob). Currency: AED only
 (Paymob's link takes no currency: it charges in the currency of the integration, and UAE card
@@ -14,13 +15,17 @@ integrations are AED).
    follows the integration and a switch at the top of the dashboard.
 2. **API key.** In the dashboard: *Settings → Account Info* (or *API Keys*) → copy the API key. It is the
    same key for test and live.
-3. **Integration ID.** *Developers → Payment Integrations* → with *Test Mode* or *Live Mode* switched on,
+3. **Secret key (only to refund).** Paymob's refund API takes the secret key, not the API key: in the
+   dashboard's API keys page, copy the secret key of the mode you use (`sk_test_…` or `sk_live_…`). Skip it
+   if you do not refund through Fiscenvo.
+4. **Integration ID.** *Developers → Payment Integrations* → with *Test Mode* or *Live Mode* switched on,
    copy the ID of your AED card integration.
-4. **Install the plugin.** Fiscenvo: *Settings → Plugins → Add plugin* → upload `paymob.fpk`, tick the
-   permissions below.
-5. **Settings.** On the plugin page: the API key, the integration ID and the environment (`test` or `live`,
-   the mode of that integration ID; there is no default, so a live account is never used by accident).
-6. **Use it.** On an issued invoice in AED: *Pay online* → *Paymob payments*. In test mode, pay with one of
+5. **Install the plugin.** Fiscenvo: *Settings → Plugins → Add plugin* → upload `paymob.fpk`, tick the
+   permissions below (`payments.refund` only if you want refunds through Paymob; an owner grants it).
+6. **Settings.** On the plugin page: the API key, the secret key (for refunds), the integration ID and the
+   environment (`test` or `live`, the mode of that integration ID; there is no default, so a live account is
+   never used by accident).
+7. **Use it.** On an issued invoice in AED: *Pay online* → *Paymob payments*. In test mode, pay with one of
    Paymob's test cards ([Paymob docs: test credentials](https://developers.paymob.com/paymob-docs/need-help/setup-guides/test-credentials)).
 
 ## Permissions
@@ -28,8 +33,9 @@ integrations are AED).
 | Permission | Required | Why |
 | --- | --- | --- |
 | `payments.provider` | yes | Creates the payment link for an invoice's amount due and reports when it is paid |
-| `secrets.store` | yes | Keeps the API key; only this plugin can read it |
-| `net:uae.paymob.com` | yes | Paymob's UAE region, test and live: auth token, payment link, transaction inquiry, and the page your customers open |
+| `payments.refund` | no | Refunds a Paymob payment to the card it came from when a member refunds a credit note to it ([Refunds](#refunds)) |
+| `secrets.store` | yes | Keeps the API key and the secret key; only this plugin can read them |
+| `net:uae.paymob.com` | yes | Paymob's UAE region, test and live: auth token, payment link, transaction inquiry, refunds, and the page your customers open |
 
 ## How a payment is recorded
 
@@ -45,6 +51,30 @@ integrations are AED).
   capture, voided nor refunded; in the `live` environment a test transaction (`is_live: false`) never
   counts. Fiscenvo records it once per order, at Paymob's `amount_cents`, in the invoice's currency, never
   above the amount due, dated by `paid_at`.
+
+## Refunds
+
+On a credit note for an invoice paid through Paymob: *Record refund* → *Refund to* → the Paymob payment
+([PLUGINS.md](../PLUGINS.md#refunds-to-the-original-payment)). Needs `payments.refund` and the secret key.
+
+- The plugin asks the transaction inquiry for the order's last transaction; after an earlier refund that
+  is the refund, whose `parent_transaction` is the payment (read with
+  [Retrieve transaction](https://developers.paymob.com/paymob-docs/transaction-inquiry-apis/transaction-inquiry/by-transaction-id)).
+  It refunds only a settled payment (successful, not pending, not an authorisation, not voided) in the
+  credit note's currency; in the `live` environment never a test payment.
+- [Refund](https://developers.paymob.com/paymob-docs/manage-payment-apis/refund):
+  `POST /api/acceptance/void_refund/refund` with `Authorization: Token <secret key>`, the payment's
+  `transaction_id` and `amount_cents` in fils (AED 250.50 → `25050`). Partial refunds are allowed, several
+  per payment; Paymob refuses more than is left (`400`), which the plugin reports as failed.
+- **Status.** The answer is the refund transaction: `success` is refunded (recorded on the credit note
+  with the refund's transaction id), `pending` is asked again later
+  (`GET /api/acceptance/transactions/{id}`), otherwise failed with Paymob's message.
+- **Never twice.** Paymob has no idempotency key and no merchant reference on refunds. Before its first
+  request the plugin notes in its own storage the payment's `refunded_amount_cents` and the order's last
+  transaction. Asked again without the refund's id (an answer lost on the way), it takes a new last
+  transaction refunding the same payment by the same amount as ours, or a refunded total grown by at least
+  our amount (refunded, its id unknown); only when neither shows does it ask Paymob again. A refund made by
+  hand in Paymob's dashboard for the same payment and amount meanwhile would be taken for ours.
 
 **No webhook.** Paymob's transaction callback is signed (HMAC-SHA512 over a list of fields), but using it
 would need three more permissions (`webhooks.receive`, `jobs.background` and the critical
@@ -66,4 +96,7 @@ truth.
   Paymob's dashboard the inquiry's last transaction should be the capture and count as paid (untested).
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at Paymob; Fiscenvo
   keeps checking it for a day. Cancel it in Paymob's dashboard if needed.
-- No refunds through the plugin.
+- **Refunds not tested against Paymob**: the tests use the examples of Paymob's refund docs. That the
+  transaction inquiry's last transaction is the refund after one, and that a pending refund counts in
+  `refunded_amount_cents`, are not documented.
+- The marks the plugin keeps in its storage for refunds are never deleted (about 80 bytes each).

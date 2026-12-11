@@ -1,17 +1,18 @@
 {
   "id": "ae.fiscenvo.tabby",
   "name": "Tabby payments",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
-    "en": "Lets your customers pay an invoice in instalments with Tabby. The invoice carries a lasting Fiscenvo pay link; each click on it opens a fresh Tabby checkout for the amount due at that moment. Once Tabby authorises the payment, the plugin captures it and the payment is recorded on the invoice.",
-    "ar": "يتيح لعملائك دفع الفاتورة على أقساط عبر تابي. تحمل الفاتورة رابط دفع دائمًا من Fiscenvo، وكل نقرة عليه تفتح صفحة دفع جديدة لدى تابي بالمبلغ المستحق في تلك اللحظة. بعد أن تعتمد تابي الدفعة، تؤكدها الإضافة (Capture) وتُسجَّل الدفعة في الفاتورة."
+    "en": "Lets your customers pay an invoice in instalments with Tabby. The invoice carries a lasting Fiscenvo pay link; each click on it opens a fresh Tabby checkout for the amount due at that moment. Once Tabby authorises the payment, the plugin captures it and the payment is recorded on the invoice. A credit note can refund the payment through Tabby.",
+    "ar": "يتيح لعملائك دفع الفاتورة على أقساط عبر تابي. تحمل الفاتورة رابط دفع دائمًا من Fiscenvo، وكل نقرة عليه تفتح صفحة دفع جديدة لدى تابي بالمبلغ المستحق في تلك اللحظة. بعد أن تعتمد تابي الدفعة، تؤكدها الإضافة (Capture) وتُسجَّل الدفعة في الفاتورة. ويمكن رد مبلغ الدفعة عبر تابي من خلال إشعار دائن."
   },
   "permissions": [
     { "id": "payments.provider", "required": true, "reason": "Opens a Tabby checkout for the amount due when your customer clicks Pay on the invoice's link, confirms (captures) the payment once Tabby authorises it, and reports it so Fiscenvo records it on the invoice" },
+    { "id": "payments.refund", "required": false, "reason": "Refunds a Tabby payment to your customer through Tabby when you refund a credit note to it" },
     { "id": "jobs.background", "required": true, "reason": "Your customer clicks Pay while nobody from your company is signed in: the Tabby checkout is opened with this grant. The plugin has no schedules or events" },
     { "id": "secrets.store", "required": true, "reason": "Keeps your Tabby secret key, which only this plugin can read" },
-    { "id": "net:api.tabby.ai", "required": true, "reason": "Tabby's API (UAE): creates checkout sessions, reads payments and captures them" },
+    { "id": "net:api.tabby.ai", "required": true, "reason": "Tabby's API (UAE): creates checkout sessions, reads, captures and refunds payments" },
     { "id": "net:checkout.tabby.ai", "required": true, "reason": "Tabby's checkout page: where your customer is sent to pay (the plugin never calls it)" }
   ],
   "settings": [
