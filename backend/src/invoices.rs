@@ -755,7 +755,10 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     let mut inherited_b2c = None;
     if let Some(original) = original {
         let invalid = || AppError::field("credit_note.original_invoice_id", "invalid");
-        let o = load(st, ctx, original).await.map_err(|_| invalid())?;
+        let o = match load(st, ctx, original).await {
+            Err(AppError::Api { code: "not_found", .. }) => return Err(invalid()),
+            other => other?,
+        };
         // Checked first: a draft moved to another buyer must not keep the status of someone else's invoice.
         if !o.issued() || o.kind != "invoice" || o.doc.input.customer_id != s.doc.input.customer_id {
             return Err(invalid());

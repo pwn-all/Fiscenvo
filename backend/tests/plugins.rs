@@ -1153,9 +1153,13 @@ async fn a_dropped_request_leaves_the_plugin_busy_until_its_module_stops() {
     let run = format!("{}/plugins/{id}/actions/run", w.base);
     let (mut owner, path) = (w.owner.clone(), run.clone());
     let request = tokio::spawn(async move { owner.call("POST", &path, Some(json!({}))).await });
-    while w.fake.hits.load(Ordering::SeqCst) == 0 {
+    for _ in 0..500 {
+        if w.fake.hits.load(Ordering::SeqCst) > 0 || request.is_finished() {
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert!(w.fake.hits.load(Ordering::SeqCst) > 0, "the action never reached the slow site: {:?}", request.await);
     // The member gave up (the handler is dropped); the module is still running.
     request.abort();
     let _ = request.await;

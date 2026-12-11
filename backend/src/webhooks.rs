@@ -272,17 +272,26 @@ async fn deliver_one(
             // Only the target that answered, for a claim still current: the URL may have changed meanwhile
             // (then this counts as an ordinary failure and the new URL gets the retry).
             if status == Some(410) && e.get::<Option<Uuid>, _>("token_id").is_some() {
-                let deleted = sqlx::query(
-                    "DELETE FROM webhook_endpoints WHERE id = $1 AND url = $2 AND EXISTS \
-                     (SELECT 1 FROM webhook_deliveries WHERE id = $3 AND state = 'delivering' AND attempts = $4)",
+                // The claim is locked first, so a worker that took the delivery over meanwhile wins.
+                let mut tx = st.db.begin().await?;
+                let current: Option<i32> = sqlx::query_scalar(
+                    "SELECT attempts FROM webhook_deliveries WHERE id = $1 AND state = 'delivering' FOR UPDATE",
                 )
-                .bind(endpoint)
-                .bind(&url)
                 .bind(id)
-                .bind(attempts)
-                .execute(&st.db)
+                .fetch_optional(&mut *tx)
                 .await?;
-                if deleted.rows_affected() > 0 {
+                let deleted = if current == Some(attempts) {
+                    sqlx::query("DELETE FROM webhook_endpoints WHERE id = $1 AND url = $2")
+                        .bind(endpoint)
+                        .bind(&url)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected()
+                } else {
+                    0
+                };
+                tx.commit().await?;
+                if deleted > 0 {
                     let details = json!({ "endpoint_id": endpoint, "reason": "gone" });
                     crate::audit(&st.db, Some(company), None, "webhook.deleted", details, "").await;
                     return Ok(());

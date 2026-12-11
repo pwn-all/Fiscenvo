@@ -264,6 +264,8 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
     let (provider, link_id, url) = match plugin {
         Some(install) => {
             let (reference, url) = crate::plugins::payment_create(st, ctx, install, &s, due).await?;
+            // The parsed form: two spellings of one install must be one provider for receipt identity.
+            let install = install.parse::<Uuid>().map_err(|_| AppError::field("provider", "invalid"))?;
             (format!("plugin:{install}"), reference, url)
         }
         None => {
@@ -461,8 +463,12 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     }
     // A receipt is recorded once per provider, whichever link it came through. Payments without a provider
     // (manual ones, and online ones recorded before it was kept) match any provider's reference.
-    let mut known: HashSet<(Option<String>, String)> =
-        s.doc.payments.iter().filter_map(|p| Some((p.provider.clone(), p.reference.clone()?))).collect();
+    let mut known: HashSet<(Option<String>, String)> = s
+        .doc
+        .payments
+        .iter()
+        .filter_map(|p| Some((p.provider.as_deref().map(canonical_provider), p.reference.clone()?)))
+        .collect();
     let (mut added, mut over, mut misdated) = (Vec::new(), 0, 0);
     // A plugin reports dates itself: as for a manual payment, after any import cut-over (the opening
     // balance holds what came before), and from the issue date to today.
@@ -473,6 +479,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         })
     };
     for (provider, reference, amount, date) in found {
+        let provider = canonical_provider(&provider);
         let plugin = provider.starts_with("plugin:");
         if reference.is_empty()
             || known.contains(&(None, reference.clone()))
@@ -542,12 +549,25 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         ctx.audit(&st.db, "payments.misdated_skipped", json!({ "invoice_id": s.id, "count": misdated })).await;
     }
     if let Some(e) = failed {
-        return Err(e);
+        // A replacement link must wait for the active link's check; a plain sync still reports what it saved.
+        if force || added.is_empty() {
+            return Err(e);
+        }
+        tracing::warn!("payments: active link of invoice {} not checked: {e:?}", s.id);
     }
     if force && inconclusive {
         return Err(stripe_error("An earlier payment link of this invoice could not be checked; try again shortly"));
     }
     Ok(added.len())
+}
+
+/// One spelling per provider: plugin install ids as parsed UUIDs (links stored before this used the
+/// caller's spelling).
+fn canonical_provider(p: &str) -> String {
+    match p.strip_prefix("plugin:").and_then(|i| i.parse::<Uuid>().ok()) {
+        Some(install) => format!("plugin:{install}"),
+        None => p.to_string(),
+    }
 }
 
 /// A paid Checkout Session as (payment reference, amount, date in UAE time).
