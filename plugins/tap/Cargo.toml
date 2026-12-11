@@ -1,0 +1,19 @@
+[package]
+name = "tap"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Tap Payments invoice links and refunds for Fiscenvo invoices"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fiscenvo-plugin-sdk = { path = "../sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

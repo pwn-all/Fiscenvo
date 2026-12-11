@@ -1,0 +1,28 @@
+{
+  "id": "ae.fiscenvo.aps",
+  "name": "Amazon Payment Services payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Card payments through an Amazon Payment Services payment link: Pay online on an invoice creates a link for the amount due, payable until 30 days after the due date, and the payment is recorded on the invoice once Amazon Payment Services reports it paid. A credit note can refund it to the card that paid.",
+    "ar": "مدفوعات البطاقات عبر رابط دفع من Amazon Payment Services: زر الدفع الإلكتروني في الفاتورة ينشئ رابطًا بالمبلغ المستحق يبقى صالحًا حتى 30 يومًا بعد تاريخ الاستحقاق، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Amazon Payment Services أنها مدفوعة. ويمكن رد المبلغ إلى البطاقة التي دفعت عبر إشعار دائن."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates an Amazon Payment Services payment link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "payments.refund", "required": false, "reason": "Refunds a credit note to the card that paid the invoice, through Amazon Payment Services, when you ask for it" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your access code and SHA request and response phrases, which only this plugin can read" },
+    { "id": "net:paymentservices.payfort.com", "required": true, "reason": "Amazon Payment Services' live API: creates payment links, reads whether they are paid, refunds" },
+    { "id": "net:checkout.payfort.com", "required": true, "reason": "Amazon Payment Services' live payment page: the link your customers open (the plugin never calls it)" },
+    { "id": "net:sbpaymentservices.payfort.com", "required": false, "reason": "Amazon Payment Services' sandbox API, only to test with a test account" },
+    { "id": "net:sbcheckout.payfort.com", "required": false, "reason": "Amazon Payment Services' sandbox payment page, only to test with a test account" }
+  ],
+  "settings": [
+    { "key": "merchant_identifier", "type": "string", "label": { "en": "Merchant identifier", "ar": "معرّف التاجر" } },
+    { "key": "access_code", "type": "secret", "label": { "en": "Access code", "ar": "رمز الوصول" } },
+    { "key": "sha_request_phrase", "type": "secret", "label": { "en": "SHA request phrase", "ar": "عبارة SHA للطلبات" } },
+    { "key": "sha_response_phrase", "type": "secret", "label": { "en": "SHA response phrase", "ar": "عبارة SHA للردود" } },
+    { "key": "sha_type", "type": "select", "options": ["SHA-256", "SHA-512"], "label": { "en": "SHA type (as in your security settings)", "ar": "نوع SHA (كما في إعدادات الأمان لديك)" } },
+    { "key": "environment", "type": "select", "options": ["test", "live"], "label": { "en": "Environment", "ar": "البيئة" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED", "USD", "EUR", "GBP", "SAR"] } }
+}

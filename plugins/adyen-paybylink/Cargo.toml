@@ -1,0 +1,23 @@
+[package]
+name = "adyen-paybylink"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Adyen Pay by Link payments and refunds for Fiscenvo invoices"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fiscenvo-plugin-sdk = { path = "../sdk" }
+serde_json = "1"
+# The webhook check (Adyen's HMAC-SHA256 signature, base64), compared in constant time.
+hmac = "0.12"
+sha2 = { version = "0.10", default-features = false }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

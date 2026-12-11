@@ -1,0 +1,29 @@
+{
+  "id": "ae.fiscenvo.adyen-paybylink",
+  "name": "Adyen Pay by Link",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Payments through Adyen Pay by Link: Pay online on an invoice creates an Adyen payment link for the amount due, valid until the due date (at least 30 days, at most 68), and the payment is recorded on the invoice once Adyen reports the link completed. With Adyen's signed webhook, a credit note can refund the payment to where it came from.",
+    "ar": "المدفوعات عبر Adyen Pay by Link: زر الدفع الإلكتروني في الفاتورة ينشئ رابط دفع لدى Adyen بالمبلغ المستحق، صالحًا حتى تاريخ الاستحقاق (30 يومًا على الأقل و68 يومًا على الأكثر)، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Adyen اكتمال الرابط. ومع إشعارات Adyen الموقَّعة (Webhook) يمكن لإشعار دائن أن يردّ المبلغ إلى وسيلة الدفع الأصلية."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates an Adyen payment link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your Adyen API key and webhook HMAC key, which only this plugin can read" },
+    { "id": "payments.refund", "required": false, "reason": "Refunds a payment made through an Adyen link when a member refunds a credit note to the original payment" },
+    { "id": "webhooks.receive", "required": false, "reason": "Only for refunds: Adyen's signed notifications tell the plugin which Adyen payment a link took (a refund needs it) and how each refund ended. Nothing is recorded from them" },
+    { "id": "net:*.adyenpayments.com", "required": false, "reason": "Your live Adyen Checkout API (<prefix>-checkout-live.adyenpayments.com, from Developers → API URLs in Adyen's live Customer Area): creates payment links, reads them and starts refunds. Only the site you name here can be called" },
+    { "id": "net:eu.adyen.link", "required": false, "reason": "Adyen's live payment link page: the link your customers open (the plugin never calls it)" },
+    { "id": "net:checkout-test.adyen.com", "required": false, "reason": "Adyen's test Checkout API, only to test with a test account" },
+    { "id": "net:test.adyen.link", "required": false, "reason": "Adyen's test payment link page, only to test with a test account (the plugin never calls it)" }
+  ],
+  "settings": [
+    { "key": "api_key", "type": "secret", "label": { "en": "API key (API credential with the Checkout webservice role)", "ar": "مفتاح API (بيانات اعتماد API بدور Checkout webservice)" } },
+    { "key": "merchant_account", "type": "string", "label": { "en": "Merchant account", "ar": "حساب التاجر" } },
+    { "key": "environment", "type": "select", "options": ["test", "live"], "label": { "en": "Environment", "ar": "البيئة" } },
+    { "key": "live_prefix", "type": "string", "label": { "en": "Live URL prefix (Developers → API URLs), for the live environment only", "ar": "بادئة عنوان URL المباشر (Developers ← API URLs)، للبيئة المباشرة فقط" } },
+    { "key": "hmac_key", "type": "secret", "label": { "en": "Webhook HMAC key (for refunds)", "ar": "مفتاح HMAC للإشعارات (لعمليات الاسترداد)" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED", "USD", "EUR", "GBP", "SAR"] } },
+  "webhooks": ["notifications"]
+}

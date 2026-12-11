@@ -1,0 +1,19 @@
+[package]
+name = "checkoutcom"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Checkout.com Payment Links for Fiscenvo invoices"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fiscenvo-plugin-sdk = { path = "../sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

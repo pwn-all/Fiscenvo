@@ -1,0 +1,26 @@
+{
+  "id": "ae.fiscenvo.checkoutcom",
+  "name": "Checkout.com payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Card, Apple Pay and Google Pay payments through a Checkout.com Payment Link: Pay online on an invoice creates a link for the amount due, valid for 60 days, and the payment is recorded on the invoice once Checkout.com has captured it. A credit note can refund it to the card that paid. Payment Links must be enabled on your Checkout.com account.",
+    "ar": "مدفوعات البطاقات وApple Pay وGoogle Pay عبر رابط دفع من Checkout.com: زر الدفع الإلكتروني في الفاتورة ينشئ رابطًا بالمبلغ المستحق صالحًا لمدة 60 يومًا، وتُسجَّل الدفعة في الفاتورة بعد أن تحصّلها Checkout.com. ويمكن لإشعار دائن أن يستردها إلى البطاقة التي دفعت. يجب تفعيل روابط الدفع (Payment Links) في حسابك لدى Checkout.com."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates a Checkout.com payment link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "payments.refund", "required": false, "reason": "Refunds a payment to the card that paid when you refund a credit note to it (you start each refund yourself)" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your Checkout.com secret API key, which only this plugin can read" },
+    { "id": "net:*.api.checkout.com", "required": true, "reason": "Your live Checkout.com API (<prefix>.api.checkout.com, the prefix from your client id): creates payment links, reads payments and refunds them. Only the site you name here can be called" },
+    { "id": "net:pay.checkout.com", "required": true, "reason": "Checkout.com's live payment page: the link your customers open (the plugin never calls it)" },
+    { "id": "net:*.api.sandbox.checkout.com", "required": false, "reason": "Your Checkout.com sandbox API, only to test with a sandbox account" },
+    { "id": "net:pay.sandbox.checkout.com", "required": false, "reason": "Checkout.com's sandbox payment page, only to test with a sandbox account" }
+  ],
+  "settings": [
+    { "key": "secret_key", "type": "secret", "label": { "en": "Secret API key (sk_…)", "ar": "مفتاح API السري (sk_…)" } },
+    { "key": "prefix", "type": "string", "label": { "en": "API prefix: the first 8 characters of your client id after cli_ (the site allowed at install)", "ar": "بادئة API: أول 8 أحرف من معرّف العميل بعد cli_ (الموقع المسموح به عند التثبيت)" } },
+    { "key": "environment", "type": "select", "options": ["sandbox", "live"], "label": { "en": "Environment", "ar": "البيئة" } },
+    { "key": "processing_channel_id", "type": "string", "label": { "en": "Processing channel id (pc_…), only if your key has several", "ar": "معرّف قناة المعالجة (pc_…)، فقط إذا كان لمفتاحك أكثر من قناة" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED", "USD", "EUR", "GBP", "SAR"] } }
+}

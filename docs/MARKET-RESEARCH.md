@@ -170,8 +170,8 @@ differ, this section is newer.
   bridge. Adapters for specific ASPs are still on the roadmap.
 - Live bank feeds need a separately deployed bank bridge ([BANK-CONNECTORS.md](BANK-CONNECTORS.md));
   statement files work without one.
-- 15 plugins ([plugins](plugins/)): 13 payment providers plus Shopify and Amazon.ae. With Stripe built in,
-  that makes 14 payment providers. Zapier and Make apps are also available.
+- 19 plugins ([plugins](plugins/)): 17 payment plugins plus Shopify and Amazon.ae. With Stripe built in,
+  that makes 17 payment providers (Adyen has two plugins: card terminals and Pay by Link). Zapier and Make apps are also available.
 - Corporate Tax: Tax Groups, transfer pricing disclosure and QFZP ([CORPORATE-TAX.md](CORPORATE-TAX.md)).
   Point of sale with offline sales, terminals and printers ([POS.md](POS.md)). VAT and excise FAF and EX200
   ([FAF.md](FAF.md), [EXCISE.md](EXCISE.md)).

@@ -36,17 +36,25 @@ admin ticks when installing it.
   valid for 7 days.
 - [Paymennt payments](plugins/paymennt.md) (`ae.fiscenvo.paymennt`): card payments through a Paymennt
   payment link, valid for 30 days.
+- [Tap payments](plugins/tap.md) (`ae.fiscenvo.tap`): card and wallet payments through a Tap Payments
+  invoice link, payable until 30 days after the due date, with refunds to the card that paid.
+- [Adyen Pay by Link](plugins/adyen-paybylink.md) (`ae.fiscenvo.adyen-paybylink`): payments through a
+  single-use Adyen payment link valid until the due date (30 to 68 days); with Adyen's signed webhook,
+  credit notes refund to the original payment. The live API is the merchant's own
+  `<prefix>-checkout-live.adyenpayments.com`, named at install.
+- [Checkout.com payments](plugins/checkoutcom.md) (`ae.fiscenvo.checkoutcom`): card, Apple Pay and Google
+  Pay payments through a Checkout.com Payment Link valid for 60 days, with refunds to the card. Payment
+  Links must be enabled on the account; the API is the merchant's own `<prefix>.api.checkout.com`, named
+  at install.
+- [Amazon Payment Services payments](plugins/aps.md) (`ae.fiscenvo.aps`): card payments through an Amazon
+  Payment Services payment link, valid until 30 days after the due date, with refunds to the card.
 - [Tabby](plugins/tabby.md) (`ae.fiscenvo.tabby`) and [Tamara](plugins/tamara.md) (`ae.fiscenvo.tamara`):
   buy now, pay later in instalments (UAE, AED). Their checkout sessions expire within minutes, so they are
   **on demand**: the invoice carries a lasting Fiscenvo link and each click opens a fresh session for the
   amount due; the payment is recorded once Fiscenvo has captured it. See
   [On-demand payment providers](#on-demand-payment-providers).
 
-There is no Nomod, Tap, Checkout.com Payment Links or Adyen Pay by Link plugin yet (the Adyen plugin above
-drives card terminals). Nomod documents no sandbox or test mode; Checkout.com must switch Payment Links on
-for the account. What the others need is in place: `payment_create` gets the invoice's due date, today's
-date and the time for an absolute link expiry, and the per-merchant API hosts are host templates
-(`<prefix>-checkout-live.adyenpayments.com`, `<prefix>.api.checkout.com`, `<prefix>.api.sandbox.checkout.com`).
+There is no Nomod plugin: Nomod documents no sandbox or test mode.
 
 Sales channels:
 
