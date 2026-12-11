@@ -66,6 +66,8 @@ pub struct Config {
     pub webhooks: crate::webhooks::WebhookConfig,
     /// OAuth apps for moving from Zoho Books, QuickBooks Online and Xero (docs/MIGRATION.md).
     pub migrate: crate::migrate::MigrateConfig,
+    /// Plugins: `PLUGINS`, `PLUGIN_TRUSTED_KEYS`, `PLUGIN_REVOKED`, `PLUGIN_KEY` (docs/PLUGINS.md).
+    pub plugins: crate::plugins::PluginConfig,
 }
 
 /// GLEIF's public LEI API (company wizard lookup).
@@ -138,6 +140,7 @@ impl Config {
             bank_bridge: crate::bankfeeds::Bridge::from_env(),
             webhooks: crate::webhooks::WebhookConfig::from_env(),
             migrate: crate::migrate::MigrateConfig::from_env(),
+            plugins: crate::plugins::PluginConfig::from_env(),
         };
         if let Err(problems) = cfg.check_transport() {
             panic!("insecure configuration: {problems}");
@@ -284,6 +287,7 @@ mod tests {
             bank_bridge: None,
             webhooks: Default::default(),
             migrate: Default::default(),
+            plugins: Default::default(),
         }
     }
 

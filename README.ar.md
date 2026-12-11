@@ -202,6 +202,9 @@
   ([التفاصيل](docs/MIGRATION.md)).
 - **Webhooks** لـ Zapier وMake وn8n أو لأنظمتك الخاصة: أحداث موقّعة (إصدار فاتورة أو سدادها، دفعة، مصروف، إقرار،
   استيراد كشف بنكي وغيرها) مع إعادة المحاولة ([التفاصيل](docs/WEBHOOKS.md)).
+- **الإضافات**: حزم WebAssembly موقّعة تضيف مزوّد دفع إلكتروني، أو جهة تكامل لتقديم الإقرارات، أو أزرارًا، أو أدوات
+  للوحة التحكم، أو أدوات للمساعد، أو مهام في الخلفية؛ تعمل في بيئة معزولة مع خانة لكل صلاحية، وموافقة المالك على
+  الصلاحيات الحرجة، وقائمة مسموح بها لمواقع الإنترنت، ومفتاح إيقاف فوري ([التفاصيل](docs/PLUGINS.md)).
 - **عرض للمحاسبين**: جميع الشركات العميلة مع مواعيد ضريبة القيمة المضافة وضريبة الشركات، وحالة الإقرارات،
   والمستحقات، والموافقات والمسودات في صفحة واحدة.
 - **رواتب من نظام آخر**: استيراد كشف رواتب (CSV أو Excel) إلى مسير الرواتب وملف WPS والدفاتر ([التفاصيل](docs/PAYROLL.md)).
@@ -318,6 +321,7 @@ docker compose up -d --build
 | `WEBHOOK_KEY` / `ALLOW_PRIVATE_WEBHOOKS` | – (متوقف) / `false` | 32 بايت بصيغة hex لتشفير أسرار توقيع الـ webhooks؛ والسماح بـ http والعناوين الخاصة لـ n8n محلي ([التفاصيل](docs/WEBHOOKS.md)). |
 | `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET`، `QBO_CLIENT_ID` / `QBO_CLIENT_SECRET`، `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET` | – (متوقف) | تطبيقات OAuth للانتقال من تلك الأنظمة؛ عنوان إعادة التوجيه `${PUBLIC_URL}/migrate/callback` ([التفاصيل](docs/MIGRATION.md)). |
 | `AGENT_KEY` | – (متوقف) | 32 بايت بصيغة hex للمساعد المستقل في حملات الذكاء الاصطناعي ([المفاضلة](docs/OUTREACH.md)). |
+| `PLUGINS` / `PLUGIN_TRUSTED_KEYS` / `PLUGIN_REVOKED` / `PLUGIN_KEY` | `any` / – / – / – (بلا عمل في الخلفية) | الإضافات المسموح بتثبيتها (`off` أو `verified` أو `any`)، ومفاتيح ناشرين موثوقة إضافية، والمفاتيح أو الحزم الملغاة، و32 بايت بصيغة hex لعمل الإضافات في الخلفية ([التفاصيل](docs/PLUGINS.md#configuration)). |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (متوقف) | مكالمات الذكاء الاصطناعي؛ ويحدّها `CALL_HOURS` (افتراضيًا `9-18` بتوقيت الإمارات) و`CALL_MAX_MINUTES` (افتراضيًا `10`) ([التفاصيل](docs/CALLS.md)). |
 | `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (متوقف) | الجسر البنكي للربط البنكي المباشر ([البروتوكول](docs/BANK-CONNECTORS.md)). |
 | `RUST_LOG` | `info` | مرشّح السجلات. |
@@ -413,6 +417,7 @@ backend/          خادم Rust (axum, sqlx, RustCrypto)
   src/mail.rs, trash.rs, io.rs        البريد الإلكتروني، سلة المحذوفات لمدة 30 يومًا، النسخ الاحتياطي والاستيراد
   src/crm.rs, contracts.rs            سجل العميل والصفقات والمهام؛ العقود وملفات الرد للبنك
   src/outreach.rs, calls.rs           حملات الذكاء الاصطناعي (الرسائل والردود)؛ المكالمات والجسر الصوتي
+  src/plugins/, bin/fiscenvo-plugin.rs  حزم الإضافات والموافقة والبيئة المعزولة والمهام؛ أداة التحزيم
   src/migrate.rs                      الانتقال من Zoho Books وQuickBooks Online وXero وTally
   src/bankfeeds.rs, webhooks.rs       عميل الجسر البنكي؛ webhooks صادرة موقّعة
   src/messengers.rs, practice.rs      Telegram وWhatsApp؛ عرض المحاسبين
@@ -470,6 +475,7 @@ cd web && npm run check && npm test
 - [x] ربط بنكي مباشر عبر جسر بنكي (تُوزَّع موصلات المزوّدين بشكل منفصل)
 - [x] Webhooks لـ Zapier وMake وn8n؛ عرض للمحاسبين؛ استيراد كشوف الرواتب؛ ملف FAF
 - [x] CRM مع مسار المبيعات والعقود وملفات الرد للبنك؛ حملات بالبريد ومكالمات بالذكاء الاصطناعي
+- [x] الإضافات: حزم WebAssembly موقّعة مع موافقة على كل صلاحية، وSDK ومثال
 - [ ] موصلات أصلية (native) لمزوّدي الخدمة المعتمدين الأكثر انتشارًا
 - [ ] التقديم المباشر عبر EmaraTax بمجرد أن تنشر الهيئة الاتحادية للضرائب واجهة API لجهات التكامل
 - [ ] جلسات مرتبطة بالجهاز وفق معيار DBSC

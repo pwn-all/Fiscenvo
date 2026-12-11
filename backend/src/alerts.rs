@@ -188,6 +188,24 @@ pub const ALERTS: &[Alert] = &[
         "تم إدخال رمز دخول خاطئ من بريدك الإلكتروني.",
     ),
     alert(
+        "plugin.installed",
+        To::Admins,
+        "A plugin was installed in the company. Check what it may do in Settings → Plugins.",
+        "تم تثبيت إضافة في الشركة. تحقّق مما يمكنها فعله في الإعدادات ← الإضافات.",
+    ),
+    alert(
+        "plugin.update_pending",
+        To::Admins,
+        "A plugin was updated and asks for new permissions; they stay off until an owner or admin accepts them in Settings → Plugins.",
+        "تم تحديث إضافة وتطلب صلاحيات جديدة؛ تبقى معطّلة حتى يوافق عليها المالك أو المسؤول في الإعدادات ← الإضافات.",
+    ),
+    alert(
+        "plugin.permissions_granted",
+        To::Admins,
+        "A plugin was granted new permissions. Check them in Settings → Plugins.",
+        "مُنحت إضافة صلاحيات جديدة. تحقّق منها في الإعدادات ← الإضافات.",
+    ),
+    alert(
         "company.recovery_key_replaced",
         To::Admins,
         "The company recovery key was replaced.",

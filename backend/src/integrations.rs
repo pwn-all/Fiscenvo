@@ -228,7 +228,8 @@ pub(crate) async fn insert_token_tx(
                 .bind(g.id)
                 .fetch_one(&mut *tx)
                 .await?;
-        if !ai_enabled {
+        // A plugin's background grant is its own consent (docs/PLUGINS.md), not an AI connector.
+        if !ai_enabled && kind != "plugin" {
             return Err(AppError::field("company_ids", "ai_disabled"));
         }
         if version != g.key_version {
@@ -268,7 +269,7 @@ pub(crate) async fn open_token(st: &AppState, id: Uuid, secret: &[u8], ip: &str,
         "SELECT t.user_id, t.name, t.scope, t.secret_hash, t.wrapped_secret_key, t.public_key, t.last_used_at, \
                 u.email, u.name AS user_name, \
                 ARRAY(SELECT k.company_id FROM token_company_keys k JOIN companies c ON c.id = k.company_id \
-                      WHERE k.token_id = t.id AND c.ai_enabled ORDER BY k.company_id) AS companies \
+                      WHERE k.token_id = t.id AND (c.ai_enabled OR t.kind = 'plugin') ORDER BY k.company_id) AS companies \
          FROM api_tokens t JOIN users u ON u.id = t.user_id \
          WHERE t.id = $1 AND t.kind = $2 AND t.active AND (t.expires_at IS NULL OR t.expires_at > now())",
     )
@@ -319,7 +320,7 @@ pub(crate) async fn open_token(st: &AppState, id: Uuid, secret: &[u8], ip: &str,
 // ---------------------------------------------------------------------------
 
 /// Company paths a token never reaches: team, keys, tokens, the company's mail server, bank feeds, and
-/// the in-app chat (whose confirmations are meant for a person), and phone calls.
+/// the in-app chat (whose confirmations are meant for a person), phone calls and plugins.
 const SESSION_ONLY: &[&str] = &[
     "members",
     "invitations",
@@ -334,6 +335,7 @@ const SESSION_ONLY: &[&str] = &[
     "calls",
     "do-not-call",
     "outreach",
+    "plugins",
 ];
 /// Settings, changed with PUT, need the full scope (so does any PUT to a path ending in `/settings`).
 const SETTINGS: &[&str] =

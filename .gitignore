@@ -1,4 +1,6 @@
 /backend/target/
+/plugins/**/target/
+/backend/tests/fixtures/probe/target/
 /web/node_modules/
 /web/build/
 /web/.svelte-kit/

@@ -15,6 +15,9 @@
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import SendShare from '#lib/components/SendShare.svelte';
+	import Picker from '#lib/components/Picker.svelte';
+	import PluginActions from '#lib/components/PluginActions.svelte';
+	import type { Provider } from '#lib/plugins.ts';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -162,12 +165,32 @@
 
 	// Online payment link ----------------------------------------------------------------------
 	let payLinkSetup = $state(false);
+	// Payment-provider plugins for the invoice's currency; '' is the built-in Stripe.
+	let providers = $state<Provider[]>([]);
+	let provider = $state('');
+	const currency = $derived(inv?.currency);
+
+	$effect(() => {
+		const path = `/api/companies/${cid}/plugins/providers?kind=payment`;
+		const cur = currency;
+		if (!cur || !canWrite()) return;
+		untrack(() =>
+			get<Provider[]>(path).then(
+				(list) => (providers = list.filter((p) => p.currencies.includes(cur))),
+				() => (providers = [])
+			)
+		);
+	});
+	const providerOpts = $derived([
+		{ value: '', label: t('payprov.stripe'), hint: t('plg.pay_builtin') },
+		...providers.map((p) => ({ value: p.install, label: p.name, hint: t('plg.pay_currencies', { currencies: p.currencies.join(', ') }) }))
+	]);
 
 	async function createLink() {
 		payLinkSetup = false;
 		busy = 'link';
 		try {
-			inv = await post<Invoice>(`${base}/payment-link`);
+			inv = await post<Invoice>(`${base}/payment-link`, provider ? { provider } : {});
 			toast(t('olp.created'));
 		} catch (e) {
 			if (e instanceof ApiError && e.error === 'payments_not_configured') payLinkSetup = true;
@@ -255,6 +278,7 @@
 					<button class="btn ghost" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
 					<button class="btn ghost" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
 				{/if}
+				<PluginActions {cid} context="invoice" recordId={inv.id} />
 			</div>
 		</div>
 
@@ -315,6 +339,7 @@
 									<p class="small muted">{t('olp.auto_hint')}</p>
 								{:else if canWrite()}
 									<p class="small muted">{t('olp.intro')}</p>
+									{#if providers.length}<Picker id="olp-provider" label={t('plg.pay_provider')} bind:value={provider} options={providerOpts} />{/if}
 									<button class="btn" onclick={createLink} disabled={!!busy}>{busy === 'link' ? t('common.loading') : t('olp.create')}</button>
 									{#if payLinkSetup}
 										<p class="err" role="alert">{t('err.payments_not_configured')} <a href="/c/{cid}/settings?tab=payments">{t('olp.setup')}</a></p>

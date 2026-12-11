@@ -22,6 +22,7 @@
 	} from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import PluginActions from '#lib/components/PluginActions.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
 	const cid = $derived(page.params.cid!);
@@ -206,7 +207,10 @@
 						{t('tx.period', { from: date(f.period_start), to: date(f.period_end) })} · {t('tx.due', { date: date(f.due_date) })}
 					</p>
 				</div>
-				<span class="badge {f.status === 'filed' ? 'ok' : 'accent'}">{tc('fstatus', f.status)}</span>
+				<div class="row">
+					<PluginActions {cid} context="filing" recordId="{kind}/{start}" />
+					<span class="badge {f.status === 'filed' ? 'ok' : 'accent'}">{tc('fstatus', f.status)}</span>
+				</div>
 			</div>
 
 			<ol class="stepper" aria-label={t('common.actions')}>

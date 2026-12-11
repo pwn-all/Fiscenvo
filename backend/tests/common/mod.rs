@@ -59,6 +59,11 @@ pub fn test_config(url: String) -> Config {
             allow_private: true,
         },
         migrate: Default::default(),
+        // Plugins on, with background work (a fixed test key).
+        plugins: fiscenvo::plugins::PluginConfig {
+            key: Some(zeroize::Zeroizing::new([9u8; 32])),
+            ..Default::default()
+        },
     }
 }
 

@@ -12,6 +12,8 @@
 	import AgingGauge from '#lib/components/AgingGauge.svelte';
 	import Amount from '#lib/components/Amount.svelte';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
+	import PluginActions from '#lib/components/PluginActions.svelte';
+	import PluginWidgets from '#lib/components/PluginWidgets.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let data = $state<Dashboard | null>(null);
@@ -324,6 +326,10 @@
 				</section>
 			</div>
 		</div>
+		<div class="plugins">
+			<div class="row"><PluginActions {cid} context="dashboard" /></div>
+			<PluginWidgets {cid} />
+		</div>
 	{/if}
 </div>
 
@@ -333,6 +339,9 @@
 	}
 	.notices {
 		margin-block-end: var(--s2);
+	}
+	.plugins {
+		margin-block-start: var(--s2);
 	}
 	.chip {
 		display: inline-flex;
@@ -667,7 +676,8 @@
 		.page.wide {
 			padding: var(--s1) 0 0;
 		}
-		.notices {
+		.notices,
+		.plugins {
 			padding: 0 var(--s2);
 		}
 		.bento {

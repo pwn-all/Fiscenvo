@@ -122,6 +122,8 @@ pub fn signature(secret: &str, ts: i64, body: &str) -> String {
 /// Records `kind` for every active endpoint of the company subscribed to it. Best effort, after the
 /// change committed (like `audit`). `data` holds only `object`, `id`, `number`, `status`-style fields.
 pub async fn emit(st: &AppState, company: Uuid, kind: &str, data: Value) {
+    // Plugins hear the same events, with or without webhook endpoints.
+    crate::plugins::jobs::enqueue_event(st, company, kind, &data).await;
     if st.cfg.webhooks.key.is_none() {
         return;
     }

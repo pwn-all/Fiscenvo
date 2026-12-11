@@ -8,6 +8,8 @@ import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, licenceNotice } from './notices.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { niceTicks } from './chart.ts';
+import { comboLive, consentList, describe, GROUPS, groupPerms, initialGrant, loc, missingRequired, widgetKind, type Perm } from './plugins.ts';
+import { readFileSync } from 'node:fs';
 import { en } from './i18n/dicts.ts';
 import { ru } from './i18n/locales/ru.ts';
 import { zh } from './i18n/locales/zh.ts';
@@ -433,6 +435,43 @@ test('chart ticks are signed and always include zero', () => {
 	assert.deepEqual(niceTicks(-5000, 0), [-6000, -4000, -2000, 0]); // a month of credit notes only
 	assert.deepEqual(niceTicks(-1000, 3000), [-1000, 0, 1000, 2000, 3000]);
 	assert.deepEqual(niceTicks(0, 0), [0]);
+});
+
+test('plugin consent: sites as own boxes, groups in catalogue order, required and combos', () => {
+	const perm = (id: string, group: string, required = false): Perm => ({ id, group, risk: 'medium', critical: false, required });
+	const list = consentList({
+		permissions: [perm('secrets.store', 'secrets', true), perm('payroll.read', 'payroll'), perm('net:api.example.com', 'internet', true), perm('customers.read', 'customers')],
+		hosts: ['api.example.com', 'cdn.example.com']
+	});
+	assert.deepEqual(list.map((p) => p.id), ['secrets.store', 'payroll.read', 'net:api.example.com', 'customers.read', 'net:cdn.example.com']);
+	assert.equal(list[4].risk, 'high'); // an unasked site is still high-risk internet access
+	assert.deepEqual(groupPerms(list).map((g) => g.group), ['customers', 'payroll', 'internet', 'secrets']);
+	assert.deepEqual(groupPerms(list)[2].items.map((p) => p.id), ['net:api.example.com', 'net:cdn.example.com']);
+	assert.deepEqual(groupPerms([perm('x', 'mystery'), perm('y', 'sales')]).map((g) => g.group), ['sales', 'mystery']);
+	assert.deepEqual(missingRequired(list, ['secrets.store']), ['net:api.example.com']);
+	assert.deepEqual(missingRequired(list, ['secrets.store', 'net:api.example.com']), []);
+	const combo = { code: 'payroll_internet', permissions: ['payroll.read', 'net:api.example.com'] };
+	assert.equal(comboLive(combo, ['payroll.read']), false);
+	assert.equal(comboLive(combo, ['net:api.example.com', 'payroll.read']), true);
+	// Fresh install: nothing ticked; update: what is granted and still asked stays ticked, new ones off.
+	assert.deepEqual(initialGrant({ installed: null }, list), []);
+	assert.deepEqual(initialGrant({ installed: { id: 'i', version: '1', granted: ['payroll.read', 'files.read'] } }, list), ['payroll.read']);
+	assert.deepEqual(describe('net:x.com', []), { id: 'net:x.com', group: 'internet', risk: 'high', critical: false });
+	assert.equal(describe('tax.file', [{ id: 'tax.file', group: 'tax', risk: 'critical', critical: true }]).critical, true);
+	assert.equal(loc({ en: 'Pay', ar: 'ادفع' }, 'ar'), 'ادفع');
+	assert.equal(loc({ en: 'Pay' }, 'ar'), 'Pay');
+	assert.equal(loc('Plain', 'en'), 'Plain');
+	assert.deepEqual([widgetKind(42), widgetKind({ value: 1, caption: 'x' }), widgetKind(['a']), widgetKind({ columns: ['a'], rows: [] })], ['number', 'number', 'list', 'table']);
+});
+
+test('plugin strings: every catalogue permission of docs/PLUGINS.md, group and risk has a description', () => {
+	const doc = readFileSync(new URL('../../../docs/PLUGINS.md', import.meta.url), 'utf8');
+	const ids = [...doc.matchAll(/^\| `([a-z]+\.[a-z]+)` \|/gm)].map((m) => m[1]);
+	assert.ok(ids.length >= 30, `catalogue rows found: ${ids.length}`);
+	const keys: Record<string, string> = en;
+	for (const id of ids) assert.ok(keys[`plg.perm.${id}`], `plg.perm.${id}`);
+	for (const g of [...GROUPS, 'other']) assert.ok(keys[`plg.group.${g}`], `plg.group.${g}`);
+	for (const r of ['low', 'medium', 'high', 'critical']) assert.ok(keys[`plg.risk.${r}`], `plg.risk.${r}`);
 });
 
 // Official VAT 201 and Corporate Tax labels, tax categories and printed-document labels stay in English.

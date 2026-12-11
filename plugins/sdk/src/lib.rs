@@ -1,0 +1,156 @@
+//! Fiscenvo plugin SDK: typed wrappers over the host functions (docs/PLUGINS.md "Writing a plugin").
+//!
+//! Every host function takes and returns JSON. The host answers `{ "ok": value }` or
+//! `{ "error": code, "message": … }`; the wrappers turn the latter into [`Error`]. Each function works
+//! only with its permission (`secret` needs `secrets.store`, `http` a `net:<host>`, `read`/`write` the
+//! permission of the operation, `ai` `ai.use`, `notify` `email.send`).
+//!
+//! ```ignore
+//! use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
+//! use serde_json::{Value, json};
+//!
+//! #[plugin_fn]
+//! pub fn action(Json(input): Json<Value>) -> FnResult<Json<Value>> {
+//!     let customers = fiscenvo::read("search_customers", json!({ "query": "" }))?;
+//!     Ok(Json(json!({ "message": format!("{} customers", customers["customers"].as_array().map_or(0, |c| c.len())) })))
+//! }
+//! ```
+
+pub use extism_pdk::{self, FnResult, Json, plugin_fn};
+use serde_json::{Value, json};
+
+mod host {
+    use extism_pdk::*;
+
+    #[host_fn]
+    extern "ExtismHost" {
+        pub fn log(input: String) -> String;
+        pub fn setting(input: String) -> String;
+        pub fn secret(input: String) -> String;
+        pub fn storage_get(input: String) -> String;
+        pub fn storage_set(input: String) -> String;
+        pub fn http(input: String) -> String;
+        pub fn read(input: String) -> String;
+        pub fn write(input: String) -> String;
+        pub fn ai(input: String) -> String;
+        pub fn notify(input: String) -> String;
+    }
+}
+
+/// A refusal or failure of the host: `code` is stable (`permission_denied`, `validation_failed`,
+/// `confirmation_required`, `http_failed`…), `message` is for people.
+#[derive(Debug)]
+pub struct Error {
+    pub code: String,
+    pub message: String,
+    /// Field errors of `validation_failed`.
+    pub fields: Value,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+type HostFn = unsafe fn(String) -> std::result::Result<String, extism_pdk::Error>;
+
+fn call(f: HostFn, arg: Value) -> Result<Value> {
+    // SAFETY: the host functions take and return one string, as declared above.
+    let raw = unsafe { f(arg.to_string()) }.map_err(|e| Error {
+        code: "host".into(),
+        message: e.to_string(),
+        fields: Value::Null,
+    })?;
+    let mut reply: Value = serde_json::from_str(&raw).unwrap_or_default();
+    match reply.get("error").and_then(Value::as_str) {
+        Some(code) => Err(Error {
+            code: code.to_string(),
+            message: reply["message"].as_str().unwrap_or_default().to_string(),
+            fields: reply["fields"].take(),
+        }),
+        None => Ok(reply["ok"].take()),
+    }
+}
+
+/// Writes to the server log under the plugin's id (never to the audit log).
+pub fn log(level: &str, message: &str) {
+    let _ = call(host::log, json!({ "level": level, "message": message }));
+}
+
+/// A setting's value from the plugin page (`null` when unset).
+pub fn setting(key: &str) -> Result<Value> {
+    call(host::setting, json!({ "key": key }))
+}
+
+/// A secret setting (needs `secrets.store`); `None` when unset.
+pub fn secret(key: &str) -> Result<Option<String>> {
+    Ok(call(host::secret, json!({ "key": key }))?.as_str().map(str::to_string))
+}
+
+/// The plugin's own storage for this company (256 KiB in all, encrypted with the company key).
+pub fn storage_get(key: &str) -> Result<Value> {
+    call(host::storage_get, json!({ "key": key }))
+}
+
+/// Stores `value` under `key`; `Value::Null` deletes it.
+pub fn storage_set(key: &str, value: Value) -> Result<()> {
+    call(host::storage_set, json!({ "key": key, "value": value })).map(|_| ())
+}
+
+/// An HTTP response: status, headers (lowercase names) and the body as text.
+#[derive(Debug, serde::Deserialize)]
+pub struct Response {
+    pub status: u16,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: String,
+}
+
+impl Response {
+    pub fn json(&self) -> Result<Value> {
+        serde_json::from_str(&self.body).map_err(|e| Error {
+            code: "invalid_json".into(),
+            message: e.to_string(),
+            fields: Value::Null,
+        })
+    }
+}
+
+/// An HTTPS request to a host the plugin was granted (`net:<host>`). Redirects are not followed.
+pub fn http(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> Result<Response> {
+    let headers: serde_json::Map<String, Value> = headers.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+    let v = call(host::http, json!({ "method": method, "url": url, "headers": headers, "body": body }))?;
+    serde_json::from_value(v).map_err(|e| Error {
+        code: "invalid_reply".into(),
+        message: e.to_string(),
+        fields: Value::Null,
+    })
+}
+
+/// Reads company data: `op` is one of the read operations in docs/PLUGINS.md (`search_customers`,
+/// `list_invoices`, `get_invoice`, `list_payments`, …), each behind its permission.
+pub fn read(op: &str, input: Value) -> Result<Value> {
+    call(host::read, json!({ "op": op, "input": input }))
+}
+
+/// Changes company data through the app's own functions (validation, roles and audit apply). Critical
+/// operations (`record_payment`, `issue_invoice`) need the member's confirmation when run from a button.
+pub fn write(op: &str, input: Value) -> Result<Value> {
+    call(host::write, json!({ "op": op, "input": input }))
+}
+
+/// Asks the company's AI provider (needs `ai.use` and AI switched on) for JSON matching `schema`.
+pub fn ai(system: &str, prompt: &str, schema: Value) -> Result<Value> {
+    call(host::ai, json!({ "system": system, "prompt": prompt, "schema": schema }))
+}
+
+/// Emails the company's owners and admins under the plugin's name (needs `email.send`).
+pub fn notify(subject: &str, message: &str) -> Result<()> {
+    call(host::notify, json!({ "subject": subject, "message": message })).map(|_| ())
+}

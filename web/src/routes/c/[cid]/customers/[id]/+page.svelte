@@ -17,6 +17,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
 	import CallPanel from '#lib/components/CallPanel.svelte';
+	import PluginActions from '#lib/components/PluginActions.svelte';
 
 	type Tab = 'timeline' | 'deals' | 'tasks' | 'contracts' | 'calls';
 	const TABS: Tab[] = ['timeline', 'deals', 'tasks', 'contracts', 'calls'];
@@ -187,6 +188,7 @@
 				<div class="row">
 					<button class="btn" onclick={() => (editOpen = true)}><Icon name="edit" size={18} />{t('cust.edit')}</button>
 					<button class="btn" onclick={() => ((editingTask = null), (taskOpen = true))}><Icon name="plus" size={18} />{t('crm.new_task')}</button>
+					<PluginActions {cid} context="customer" recordId={customer.id} />
 					<button class="btn primary" onclick={() => ((editingDeal = null), (dealOpen = true))}><Icon name="plus" size={18} />{t('crm.new_deal')}</button>
 				</div>
 			{/if}

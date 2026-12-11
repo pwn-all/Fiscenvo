@@ -526,7 +526,7 @@ async fn before_confirm(st: &AppState, ctx: &CompanyCtx, name: &str, input: &mut
     Ok(())
 }
 
-async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> String {
+pub(crate) async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> String {
     if name == "create_recurring_invoice" {
         return crate::sales::describe_recurring(st, ctx, input).await;
     }
@@ -964,13 +964,17 @@ impl Repeats {
 async fn execute(
     st: &AppState,
     ctx: &CompanyCtx,
+    plugins: &[crate::plugins::AiTool],
     name: &str,
     input: Value,
     autonomy: &str,
     repeats: &mut Repeats,
 ) -> (Value, Option<ChatAction>, Option<PendingAction>) {
     let asked = input.clone();
-    let out = execute_once(st, ctx, name, input, autonomy).await;
+    let out = match plugins.iter().find(|p| p.name == name) {
+        Some(tool) => (crate::plugins::run_ai_tool(st, ctx, tool, input).await, None, None),
+        None => execute_once(st, ctx, name, input, autonomy).await,
+    };
     repeats.note(name, &asked, &out.0);
     out
 }
@@ -1099,6 +1103,13 @@ async fn run(
 ) -> AppResult<Outcome> {
     let system = system_prompt(st, ctx, autonomy).await?;
     let tools = available(ctx, autonomy);
+    let plugin_tools = crate::plugins::ai_tools(st, ctx).await;
+    // The registry's tools and the company's plugin tools: (name, description, JSON schema).
+    let defs: Vec<(String, String, Value)> = tools
+        .iter()
+        .map(|t| (t.name.to_string(), t.description.to_string(), (t.schema)()))
+        .chain(plugin_tools.iter().map(|p| (p.name.clone(), p.description.clone(), p.schema.clone())))
+        .collect();
     let mut actions = Vec::new();
     let mut pending = Vec::new();
     let mut used = Vec::new();
@@ -1131,10 +1142,8 @@ async fn run(
     }
 
     if settings.provider == "anthropic" {
-        let tool_defs: Vec<Value> = tools
-            .iter()
-            .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": (t.schema)() }))
-            .collect();
+        let tool_defs: Vec<Value> =
+            defs.iter().map(|(n, d, s)| json!({ "name": n, "description": d, "input_schema": s })).collect();
         let mut messages: Vec<Value> = turns.iter().map(|(r, t)| json!({ "role": r, "content": t })).collect();
         for _ in 0..MAX_STEPS {
             if let Some(text) = repeats.stuck() {
@@ -1151,7 +1160,7 @@ async fn run(
                     for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
                         let name = block["name"].as_str().unwrap_or_default();
                         let (result, card, prepared) =
-                            execute(st, ctx, name, block["input"].clone(), autonomy, &mut repeats).await;
+                            execute(st, ctx, &plugin_tools, name, block["input"].clone(), autonomy, &mut repeats).await;
                         used.push(name.to_string());
                         actions.extend(card);
                         pending.extend(prepared);
@@ -1182,7 +1191,7 @@ async fn run(
             }
         }
     } else if settings.provider == "google" {
-        let decls: Vec<Value> = tools.iter().map(google_declaration).collect();
+        let decls: Vec<Value> = defs.iter().map(|(n, d, s)| google_declaration(n, d, s)).collect();
         let mut contents: Vec<Value> = turns
             .iter()
             .map(|(r, t)| json!({ "role": if r == "assistant" { "model" } else { "user" }, "parts": [{ "text": t }] }))
@@ -1222,7 +1231,8 @@ async fn run(
             for call in calls {
                 let name = call["name"].as_str().unwrap_or_default().to_string();
                 let input = if call["args"].is_object() { call["args"].clone() } else { json!({}) };
-                let (result, card, prepared) = execute(st, ctx, &name, input, autonomy, &mut repeats).await;
+                let (result, card, prepared) =
+                    execute(st, ctx, &plugin_tools, &name, input, autonomy, &mut repeats).await;
                 used.push(name.clone());
                 actions.extend(card);
                 pending.extend(prepared);
@@ -1232,9 +1242,9 @@ async fn run(
         }
     } else if settings.provider == "openai" {
         // The Responses API: OpenAI's reasoning models refuse function tools on chat completions.
-        let tool_defs: Vec<Value> = tools
+        let tool_defs: Vec<Value> = defs
             .iter()
-            .map(|t| json!({ "type": "function", "name": t.name, "description": t.description, "parameters": (t.schema)(), "strict": false }))
+            .map(|(n, d, s)| json!({ "type": "function", "name": n, "description": d, "parameters": s, "strict": false }))
             .collect();
         let mut input: Vec<Value> = turns.iter().map(|(r, t)| json!({ "role": r, "content": t })).collect();
         for _ in 0..MAX_STEPS {
@@ -1272,7 +1282,8 @@ async fn run(
             for call in calls {
                 let name = call["name"].as_str().unwrap_or_default().to_string();
                 let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-                let (result, card, prepared) = execute(st, ctx, &name, args, autonomy, &mut repeats).await;
+                let (result, card, prepared) =
+                    execute(st, ctx, &plugin_tools, &name, args, autonomy, &mut repeats).await;
                 used.push(name);
                 actions.extend(card);
                 pending.extend(prepared);
@@ -1283,9 +1294,11 @@ async fn run(
         }
     } else {
         // xAI, Qwen and DeepSeek: chat completions with tools.
-        let tool_defs: Vec<Value> = tools
+        let tool_defs: Vec<Value> = defs
             .iter()
-            .map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": (t.schema)() } }))
+            .map(
+                |(n, d, s)| json!({ "type": "function", "function": { "name": n, "description": d, "parameters": s } }),
+            )
             .collect();
         let mut messages = vec![json!({ "role": "system", "content": system })];
         messages.extend(turns.iter().map(|(r, t)| json!({ "role": r, "content": t })));
@@ -1317,7 +1330,8 @@ async fn run(
                 let name = call["function"]["name"].as_str().unwrap_or_default().to_string();
                 let input: Value =
                     serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-                let (result, card, prepared) = execute(st, ctx, &name, input, autonomy, &mut repeats).await;
+                let (result, card, prepared) =
+                    execute(st, ctx, &plugin_tools, &name, input, autonomy, &mut repeats).await;
                 used.push(name);
                 actions.extend(card);
                 pending.extend(prepared);
@@ -1333,9 +1347,9 @@ async fn run(
     })
 }
 
-/// A registry tool as a Gemini function declaration (JSON Schema parameters).
-fn google_declaration(t: &&'static Tool) -> Value {
-    json!({ "name": t.name, "description": t.description, "parametersJsonSchema": ai::google_schema(&(t.schema)()) })
+/// A tool as a Gemini function declaration (JSON Schema parameters).
+fn google_declaration(name: &str, description: &str, schema: &Value) -> Value {
+    json!({ "name": name, "description": description, "parametersJsonSchema": ai::google_schema(schema) })
 }
 
 /// A tool result for Gemini: `response` must be an object; the call id is echoed when there is one.
@@ -1710,7 +1724,7 @@ mod tests {
     fn gemini_tool_round_trip() {
         // Every registry tool converts to a declaration with no `anyOf` of plain types left.
         for t in crate::registry::tools() {
-            let d = google_declaration(&t);
+            let d = google_declaration(t.name, t.description, &(t.schema)());
             assert_eq!(d["parametersJsonSchema"]["type"], "object", "{}", t.name);
             assert!(!d.to_string().contains(r#""anyOf":[{"type""#), "{}", t.name);
         }

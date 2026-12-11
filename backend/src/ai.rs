@@ -431,7 +431,9 @@ pub async fn put_switch(
         .execute(&mut *tx)
         .await?;
         let revoked: i64 = sqlx::query_scalar(
-            "WITH d AS (DELETE FROM token_company_keys WHERE company_id = $1 RETURNING 1) SELECT count(*) FROM d",
+            // Plugin background grants are not AI access: they stay (docs/PLUGINS.md).
+            "WITH d AS (DELETE FROM token_company_keys WHERE company_id = $1 \
+               AND token_id NOT IN (SELECT id FROM api_tokens WHERE kind = 'plugin') RETURNING 1) SELECT count(*) FROM d",
         )
         .bind(ctx.id)
         .fetch_one(&mut *tx)

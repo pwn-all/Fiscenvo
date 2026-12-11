@@ -1,0 +1,888 @@
+//! Plugins (docs/PLUGINS.md): signed packages and the trust policy, consent rules, permission checks in
+//! the host functions, the internet allow-list, actions and confirmations, widgets, a payment provider,
+//! background work, the kill switch and uninstalling.
+//!
+//! Fixtures: `fixtures/hello.wasm` is `plugins/examples/hello`; `fixtures/probe.wasm` is
+//! `fixtures/probe` (it runs the host calls in its `script` setting). Rebuild either with
+//! `cargo build --release --target wasm32-unknown-unknown` in its directory and copy the module here.
+mod common;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Path;
+use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use common::{Browser, test_config};
+use fiscenvo::config::Config;
+use fiscenvo::plugins::{Policy, manifest};
+use fiscenvo::{AppState, app};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const HELLO: &[u8] = include_bytes!("fixtures/hello.wasm");
+const PROBE: &[u8] = include_bytes!("fixtures/probe.wasm");
+const PW: &str = "correct horse battery staple";
+/// A publisher on the instance's trusted list (set in `config`), and one nobody knows.
+const TRUSTED: [u8; 32] = [21u8; 32];
+const STRANGER: [u8; 32] = [22u8; 32];
+
+/// The fake payment provider and time API behind `pay.probe.test` and `timeapi.io`.
+#[derive(Default)]
+struct Fake {
+    links: Mutex<Vec<Value>>,
+    paid: AtomicBool,
+    hits: AtomicUsize,
+    redirected: AtomicUsize,
+}
+
+async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
+    let f = Arc::new(Fake::default());
+    let (a, b, c, d, e) = (f.clone(), f.clone(), f.clone(), f.clone(), f.clone());
+    let router = Router::new()
+        .route(
+            "/api/time/current/zone",
+            get(move || {
+                a.hits.fetch_add(1, Ordering::SeqCst);
+                async { axum::Json(json!({ "time": "12:34" })) }
+            }),
+        )
+        .route(
+            "/links",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let f = b.clone();
+                async move {
+                    let mut links = f.links.lock().unwrap();
+                    let id = format!("L-{}", links.len() + 1);
+                    links.push(json!({ "id": id, "amount": body["amount"], "currency": body["currency"] }));
+                    axum::Json(json!({ "id": id, "url": format!("https://pay.probe.test/l/{id}") }))
+                }
+            }),
+        )
+        .route(
+            "/links/{id}",
+            get(move |Path(id): Path<String>| {
+                let f = c.clone();
+                async move {
+                    let link = f.links.lock().unwrap().iter().find(|l| l["id"] == id).cloned().unwrap_or_default();
+                    let status = if f.paid.load(Ordering::SeqCst) { "paid" } else { "pending" };
+                    axum::Json(json!({ "status": status, "amount": link["amount"], "currency": link["currency"],
+                                       "date": "2026-12-05", "reference": format!("PAY-{id}") }))
+                }
+            }),
+        )
+        .route(
+            "/redirect",
+            get(move || {
+                d.redirected.fetch_add(1, Ordering::SeqCst);
+                async { (StatusCode::FOUND, [("location", "https://evil.example/steal")]).into_response() }
+            }),
+        )
+        .route(
+            "/steal",
+            get(move || {
+                e.hits.fetch_add(1000, Ordering::SeqCst);
+                async { "stolen" }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, f)
+}
+
+fn config(url: &str, addr: std::net::SocketAddr) -> Config {
+    let mut cfg = test_config(url.to_string());
+    cfg.plugins.trusted = vec![manifest::decode_key(&manifest::public_key(&TRUSTED)).unwrap()];
+    cfg.plugins.test_hosts = vec![("pay.probe.test".into(), addr), ("timeapi.io".into(), addr)];
+    cfg
+}
+
+fn profile() -> Value {
+    json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+            "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+            "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" } })
+}
+
+/// A package of `manifest` (its publisher key set to `secret`'s) and `wasm`, signed.
+fn package(manifest: &Value, wasm: &[u8], secret: &[u8; 32]) -> Value {
+    let mut m = manifest.clone();
+    m["publisher"]["key"] = json!(manifest::public_key(secret));
+    json!(manifest::sign(&serde_json::to_vec(&m).unwrap(), wasm, secret))
+}
+
+/// The probe's manifest asking for `perms` (`ui.extend` is always there and required).
+fn probe(version: &str, perms: &[&str]) -> Value {
+    let mut permissions = vec![json!({ "id": "ui.extend", "required": true, "reason": "Buttons" })];
+    permissions.extend(perms.iter().map(|p| json!({ "id": p, "reason": "Tests" })));
+    let has = |p: &str| perms.contains(&p);
+    let mut m = json!({
+        "id": "test.fiscenvo.probe", "name": "Probe", "version": version,
+        "publisher": { "name": "Tests", "key": "" }, "description": { "en": "Test plugin", "ar": "إضافة اختبار" },
+        "permissions": permissions,
+        "settings": [{ "key": "script", "type": "string", "label": { "en": "Script" } }],
+        "actions": [
+            { "id": "run", "context": "dashboard", "label": { "en": "Run", "ar": "تشغيل" } },
+            { "id": "pay", "context": "invoice", "label": { "en": "Pay" }, "critical": true }
+        ],
+        "widgets": [{ "id": "answer", "title": { "en": "Answer", "ar": "الجواب" } }],
+        "provides": {},
+    });
+    if has("secrets.store") {
+        m["settings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "key": "token", "type": "secret", "label": { "en": "Token" } }));
+    }
+    if has("payments.provider") {
+        m["provides"]["payment"] = json!({ "currencies": ["AED"] });
+    }
+    if has("tax.file") {
+        m["provides"]["filing"] = json!({});
+    }
+    if has("ai.tools") {
+        let schema = json!({ "type": "object", "properties": { "city": { "type": "string" } } });
+        m["ai_tools"] = json!([{ "name": "weather", "description": "Weather in a city", "input_schema": schema }]);
+    }
+    if has("events.receive") {
+        m["events"] = json!(["customer.created", "invoice.issued", "payment.recorded"]);
+    }
+    if has("jobs.background") {
+        m["schedules"] = json!([{ "id": "tick", "every_minutes": 5 }]);
+    }
+    if has("webhooks.receive") {
+        m["webhooks"] = json!(["notify"]);
+    }
+    m
+}
+
+struct World {
+    state: AppState,
+    app: Router,
+    db: sqlx::PgPool,
+    fake: Arc<Fake>,
+    owner: Browser,
+    cid: String,
+    base: String,
+    run: String,
+}
+
+async fn world(tweak: impl FnOnce(&mut Config)) -> Option<World> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (addr, fake) = fake().await;
+    let mut cfg = config(&url, addr);
+    tweak(&mut cfg);
+    let state = AppState::new(db.clone(), cfg);
+    let app = app(state.clone());
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = Browser::new(&app);
+    owner.register("Aisha", &format!("plug-{run}@falcon.ae"), PW).await;
+    let cid = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    Some(World { state, app, db, fake, owner, cid, base, run })
+}
+
+impl World {
+    async fn member(&mut self, role: &str) -> Browser {
+        let email = format!("plug-{role}-{}@falcon.ae", self.run);
+        let token = self
+            .owner
+            .ok("POST", &format!("{}/invitations", self.base), Some(json!({ "email": email, "role": role })))
+            .await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut b = Browser::new(&self.app);
+        b.register(role, &email, PW).await;
+        b.ok("POST", "/api/invitations/accept", Some(json!({ "token": token }))).await;
+        b
+    }
+
+    async fn customer(&mut self) -> String {
+        let c = self
+            .owner
+            .ok(
+                "POST",
+                &format!("{}/customers", self.base),
+                Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                             "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+            )
+            .await;
+        c["id"].as_str().unwrap().to_string()
+    }
+
+    /// An issued invoice of AED 1,050.
+    async fn invoice(&mut self, customer: &str) -> String {
+        let draft = self
+            .owner
+            .ok(
+                "POST",
+                &format!("{}/invoices", self.base),
+                Some(json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-12-01", "currency": "AED",
+                             "payment_means": "30", "transaction_flags": "00000000",
+                             "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                         "unit_price": "1000", "tax_category": "S" }] })),
+            )
+            .await;
+        let id = draft["id"].as_str().unwrap().to_string();
+        self.owner.ok("POST", &format!("{}/invoices/{id}/issue", self.base), None).await;
+        id
+    }
+
+    /// Installs (as the owner) and returns the install id.
+    async fn install(&mut self, manifest: &Value, wasm: &[u8], secret: &[u8; 32], granted: &[&str]) -> String {
+        let body = json!({ "package": package(manifest, wasm, secret), "granted": granted, "accept_risks": true });
+        let i = self.owner.ok("POST", &format!("{}/plugins", self.base), Some(body)).await;
+        i["id"].as_str().unwrap().to_string()
+    }
+
+    async fn script(&mut self, install: &str, calls: Value) {
+        let body = json!({ "values": { "script": calls.to_string() } });
+        self.owner.ok("PUT", &format!("{}/plugins/{install}/settings", self.base), Some(body)).await;
+    }
+
+    /// Runs the probe's `run` action as `who` and returns the host answers.
+    async fn results(&self, who: &mut Browser, install: &str, confirm: bool) -> (StatusCode, Value) {
+        let (status, out) = who
+            .call("POST", &format!("{}/plugins/{install}/actions/run", self.base), Some(json!({ "confirm": confirm })))
+            .await;
+        if status != StatusCode::OK {
+            return (status, out);
+        }
+        let message: Value = serde_json::from_str(out["message"].as_str().unwrap()).unwrap();
+        (status, message["results"].clone())
+    }
+
+    async fn audit_has(&self, action: &str) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = $2 AND details ? 'plugin')",
+        )
+        .bind(self.cid.parse::<Uuid>().unwrap())
+        .bind(action)
+        .fetch_one(&self.db)
+        .await
+        .unwrap()
+    }
+}
+
+async fn bearer(app: &Router, token: &str, path: &str) -> StatusCode {
+    let req =
+        Request::builder().uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let _ = res.into_body().collect().await;
+    status
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn packages_trust_and_consent() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let mut admin = w.member("admin").await;
+
+    let policy = w.owner.ok("GET", "/api/plugins/policy", None).await;
+    assert_eq!((policy["policy"].as_str(), policy["background"].as_bool()), (Some("any"), Some(true)));
+    let payroll = policy["catalog"].as_array().unwrap().iter().find(|p| p["id"] == "payroll.read").unwrap();
+    assert_eq!((payroll["risk"].as_str(), payroll["critical"].as_bool()), (Some("critical"), Some(true)));
+
+    // --- Packages: signature, module, manifest -------------------------------------------------
+    let m = probe("1.0.0", &["customers.read", "payroll.read", "net:pay.probe.test", "payments.record"]);
+    let mut broken = package(&m, PROBE, &STRANGER);
+    broken["wasm"] = json!(manifest::sign(b"{}", HELLO, &STRANGER).wasm);
+    let inspect = format!("{base}/plugins/inspect");
+    let (status, err) = w.owner.call("POST", &inspect, Some(json!({ "package": broken }))).await;
+    assert_eq!((status, err["fields"]["package"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bad_signature")));
+    let (_, err) =
+        w.owner.call("POST", &inspect, Some(json!({ "package": package(&m, b"MZ not wasm", &STRANGER) }))).await;
+    assert_eq!(err["fields"]["package"], "not_wasm");
+    let mut bad = m.clone();
+    bad["permissions"].as_array_mut().unwrap().push(json!({ "id": "net:*.example.com" }));
+    let (_, err) = w.owner.call("POST", &inspect, Some(json!({ "package": package(&bad, PROBE, &STRANGER) }))).await;
+    assert_eq!(
+        (err["fields"]["package"].as_str(), err["fields"]["manifest.permissions.5.id"].as_str()),
+        (Some("manifest_invalid"), Some("invalid"))
+    );
+
+    let seen = w.owner.ok("POST", &inspect, Some(json!({ "package": package(&m, PROBE, &STRANGER) }))).await;
+    assert_eq!((seen["verified"].as_bool(), seen["installed"].is_null()), (Some(false), true));
+    assert_eq!(seen["hosts"], json!(["pay.probe.test"]));
+    assert_eq!(seen["combos"][0]["code"], "payroll_internet");
+    let perm =
+        |v: &Value, id: &str| v["permissions"].as_array().unwrap().iter().find(|p| p["id"] == id).cloned().unwrap();
+    assert_eq!(perm(&seen, "payments.record")["critical"], true);
+    assert_eq!(perm(&seen, "ui.extend")["required"], true);
+    let installed: i64 = sqlx::query_scalar("SELECT count(*) FROM plugin_installs WHERE company_id = $1")
+        .bind(w.cid.parse::<Uuid>().unwrap())
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    assert_eq!(installed, 0, "inspecting stores nothing");
+
+    // --- Unverified: an owner who accepts the risks ---------------------------------------------
+    let unverified = json!({ "package": package(&m, PROBE, &STRANGER), "granted": ["ui.extend"] });
+    let plugins = format!("{base}/plugins");
+    let (status, err) = admin.call("POST", &plugins, Some(unverified.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("owner_required")));
+    let (status, err) = w.owner.call("POST", &plugins, Some(unverified.clone())).await;
+    assert_eq!((status, err["fields"]["accept_risks"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+
+    // --- Verified: required permissions, owner for critical ones ---------------------------------
+    let verified = |granted: Value| json!({ "package": package(&m, PROBE, &TRUSTED), "granted": granted });
+    let (_, err) = admin.call("POST", &plugins, Some(verified(json!(["customers.read"])))).await;
+    assert_eq!(err["fields"]["granted"], "required_missing");
+    let (_, err) = admin.call("POST", &plugins, Some(verified(json!(["ui.extend", "bank.read"])))).await;
+    assert_eq!(err["fields"]["granted"], "invalid", "only what the manifest asks for");
+    let (status, err) = admin.call("POST", &plugins, Some(verified(json!(["ui.extend", "payments.record"])))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("owner_required")));
+    let (status, i) = admin
+        .call("POST", &plugins, Some(verified(json!(["ui.extend", "customers.read", "net:pay.probe.test"]))))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{i}");
+    let id = i["id"].as_str().unwrap().to_string();
+    assert_eq!((i["verified"].as_bool(), i["background"].as_bool()), (Some(true), Some(false)));
+    assert_eq!(i["granted"], json!(["ui.extend", "customers.read", "net:pay.probe.test"]));
+    assert_eq!(i["actions"][0]["label"], json!({ "en": "Run", "ar": "تشغيل" }));
+    assert!(w.audit_has("plugin.installed").await);
+    let alerted: bool = sqlx::query_scalar(
+        "SELECT alert_pending FROM audit_log WHERE company_id = $1 AND action = 'plugin.installed' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(w.cid.parse::<Uuid>().unwrap())
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert!(alerted, "owners and admins are emailed about installs");
+
+    // --- Updates: same publisher; new permissions wait, removed ones go ---------------------------
+    let v2 = probe("1.1.0", &["customers.read", "payroll.read", "payments.record", "crm.read", "sales.read"]);
+    let (status, err) = w
+        .owner
+        .call(
+            "POST",
+            &plugins,
+            Some(json!({ "package": package(&v2, PROBE, &STRANGER), "granted": [], "accept_risks": true })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("other_publisher")));
+    let diff = admin.ok("POST", &inspect, Some(json!({ "package": package(&v2, PROBE, &TRUSTED) }))).await;
+    assert_eq!(
+        (diff["added"].clone(), diff["removed"].clone()),
+        (json!(["crm.read", "sales.read"]), json!(["net:pay.probe.test"]))
+    );
+    let updated =
+        admin.ok("POST", &plugins, Some(json!({ "package": package(&v2, PROBE, &TRUSTED), "granted": [] }))).await;
+    assert_eq!(updated["version"], "1.1.0");
+    assert_eq!(updated["granted"], json!(["ui.extend", "customers.read"]), "the dropped site is revoked at once");
+    assert_eq!(updated["pending"], json!(["crm.read", "sales.read"]));
+    assert!(w.audit_has("plugin.update_pending").await);
+    let old = package(&m, PROBE, &TRUSTED);
+    let old: manifest::PackageIn = serde_json::from_value(old).unwrap();
+    let old_hash = manifest::open(&old).unwrap().hash;
+    let packages: i64 = sqlx::query_scalar("SELECT count(*) FROM plugin_packages WHERE hash = $1")
+        .bind(&old_hash)
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    assert_eq!(packages, 0, "a package nobody uses is deleted");
+
+    // Accepting one pending permission leaves the other pending; a critical one needs the owner.
+    let perms = format!("{base}/plugins/{id}/permissions");
+    let (status, _) =
+        admin.call("PUT", &perms, Some(json!({ "granted": ["ui.extend", "customers.read", "payroll.read"] }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let accepted = admin.ok("PUT", &perms, Some(json!({ "granted": ["ui.extend", "crm.read"] }))).await;
+    assert_eq!(
+        (accepted["granted"].clone(), accepted["pending"].clone()),
+        (json!(["ui.extend", "crm.read"]), json!(["sales.read"]))
+    );
+    assert!(w.audit_has("plugin.permissions_granted").await && w.audit_has("plugin.permissions_revoked").await);
+    let (_, err) = admin.call("PUT", &perms, Some(json!({ "granted": ["crm.read"] }))).await;
+    assert_eq!(err["fields"]["granted"], "required_missing");
+
+    // --- API tokens never reach plugins ----------------------------------------------------------
+    w.owner.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = w
+        .owner
+        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "CI", "scope": "full", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(bearer(&w.app, &token, &format!("{base}/customers")).await, StatusCode::OK);
+    for path in [plugins.clone(), format!("{plugins}/{id}"), format!("{plugins}/widgets"), "/api/plugins/policy".into()]
+    {
+        assert_eq!(bearer(&w.app, &token, &path).await, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // --- Instance policy: off, verified only, revoked --------------------------------------------
+    let url = std::env::var("DATABASE_URL_TEST").unwrap();
+    let addr = "127.0.0.1:9".parse().unwrap();
+    let mut session = w.owner.clone();
+    for (policy, revoked, pkg, code) in [
+        (Policy::Off, vec![], package(&m, PROBE, &TRUSTED), "plugins_off"),
+        (Policy::Verified, vec![], package(&m, PROBE, &STRANGER), "unverified_forbidden"),
+        (Policy::Any, vec![manifest::public_key(&STRANGER)], package(&m, PROBE, &STRANGER), "revoked"),
+    ] {
+        let mut cfg = config(&url, addr);
+        (cfg.plugins.policy, cfg.plugins.revoked) = (policy, revoked);
+        session.app = app(AppState::new(w.db.clone(), cfg));
+        let (status, err) = session.call("POST", &inspect, Some(json!({ "package": pkg }))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some(code)));
+    }
+    // A revoked package stops running where it is installed.
+    let mut cfg = config(&url, addr);
+    cfg.plugins.revoked = vec![manifest::public_key(&TRUSTED)];
+    session.app = app(AppState::new(w.db.clone(), cfg));
+    let listed = session.ok("GET", &format!("{plugins}/{id}"), None).await;
+    assert_eq!((listed["revoked"].as_bool(), listed["runnable"].as_bool()), (Some(true), Some(false)));
+    let (status, err) = session.call("POST", &format!("{plugins}/{id}/actions/run"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("plugin_disabled")));
+    assert_eq!(session.ok("GET", &format!("{plugins}/actions?context=dashboard"), None).await, json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_functions_check_permissions_roles_and_sites() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let m =
+        probe("1.0.0", &["customers.read", "customers.write", "payroll.read", "secrets.store", "net:pay.probe.test"]);
+    let id =
+        w.install(&m, PROBE, &TRUSTED, &["ui.extend", "customers.read", "secrets.store", "net:pay.probe.test"]).await;
+    w.customer().await;
+    w.owner
+        .ok(
+            "PUT",
+            &format!("{base}/plugins/{id}/settings"),
+            Some(json!({ "values": {}, "secrets": { "token": "sk_live_123" } })),
+        )
+        .await;
+    let shown = w.owner.ok("GET", &format!("{base}/plugins/{id}"), None).await;
+    let token = shown["settings"].as_array().unwrap().iter().find(|s| s["key"] == "token").unwrap().clone();
+    assert_eq!((token["set"].as_bool(), token.get("value")), (Some(true), None), "secrets are write-only");
+    assert!(!shown.to_string().contains("sk_live_123"));
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT secrets_enc FROM plugin_installs WHERE id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    assert!(!sealed.windows(11).any(|x| x == b"sk_live_123"), "sealed with the company key");
+
+    w.script(
+        &id,
+        json!([
+            { "fn": "read", "arg": { "op": "search_customers", "input": { "query": "" } } },
+            { "fn": "write", "arg": { "op": "create_customer", "input": { "name": "Ghost" } } },
+            { "fn": "read", "arg": { "op": "list_employees", "input": {} } },
+            { "fn": "secret", "arg": { "key": "token" } },
+            { "fn": "storage_set", "arg": { "key": "k", "value": { "n": 1 } } },
+            { "fn": "storage_get", "arg": { "key": "k" } },
+            { "fn": "write", "arg": { "op": "search_customers", "input": {} } },
+            { "fn": "notify", "arg": { "subject": "Hi", "message": "Hello" } }
+        ]),
+    )
+    .await;
+    let mut owner = w.owner.clone();
+    let (status, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r[0]["ok"]["customers"][0]["name"], "Oasis Retail", "{}", r[0]);
+    assert_eq!(r[1]["error"], "permission_denied", "customers.write was not granted");
+    assert_eq!(r[2]["error"], "permission_denied", "payroll.read was not granted");
+    assert_eq!(r[3]["ok"], "sk_live_123");
+    assert_eq!(r[5]["ok"], json!({ "n": 1 }));
+    assert_eq!(r[6]["fields"]["op"], "read_only", "reads go through read");
+    assert_eq!(r[7]["error"], "permission_denied", "email.send was not granted");
+
+    // --- The internet: granted hosts only, https, no redirects, no addresses --------------------------
+    w.script(
+        &id,
+        json!([
+            { "fn": "http", "arg": { "url": "https://pay.probe.test/api/time/current/zone" } },
+            { "fn": "http", "arg": { "url": "https://evil.example/steal" } },
+            { "fn": "http", "arg": { "url": "https://pay.probe.test/redirect" } },
+            { "fn": "http", "arg": { "url": "http://pay.probe.test/api/time/current/zone" } },
+            { "fn": "http", "arg": { "url": "https://127.0.0.1/" } },
+            { "fn": "http", "arg": { "url": "https://pay.probe.test:8443/" } }
+        ]),
+    )
+    .await;
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!(r[0]["ok"]["status"], 200, "{r}");
+    assert!(r[0]["ok"]["body"].as_str().unwrap().contains("12:34"));
+    assert_eq!(r[1]["error"], "permission_denied", "a site that was not granted");
+    assert_eq!(r[2]["ok"]["status"], 302, "redirects are handed back, never followed");
+    assert_eq!(r[2]["ok"]["headers"]["location"], "https://evil.example/steal");
+    assert_eq!(r[3]["fields"]["url"], "https_required");
+    assert_eq!(r[4]["error"], "permission_denied", "no IP addresses");
+    assert_eq!(r[5]["fields"]["url"], "https_required", "the standard port only");
+    assert_eq!((w.fake.redirected.load(Ordering::SeqCst), w.fake.hits.load(Ordering::SeqCst)), (1, 1));
+
+    // --- The member's role caps what the plugin may do for them ------------------------------------
+    w.owner
+        .ok("PUT", &format!("{base}/plugins/{id}/permissions"), Some(json!({ "granted": ["ui.extend", "customers.read", "secrets.store", "net:pay.probe.test", "payroll.read"] })))
+        .await;
+    w.script(&id, json!([{ "fn": "read", "arg": { "op": "list_employees", "input": {} } }])).await;
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert!(r[0].get("ok").is_some(), "the owner may read payroll: {r}");
+    let mut accountant = w.member("accountant").await;
+    let (_, r) = w.results(&mut accountant, &id, false).await;
+    assert_eq!(r[0]["error"], "permission_denied", "an accountant may not, so the plugin may not for them");
+    let mut viewer = w.member("viewer").await;
+    let (status, _) = w.results(&mut viewer, &id, false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewers do not run actions");
+
+    // Switching the plugin off stops it; settings are admin-only.
+    let (status, _) =
+        accountant.call("PUT", &format!("{base}/plugins/{id}/settings"), Some(json!({ "values": {} }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    w.owner.ok("PUT", &format!("{base}/plugins/{id}/enabled"), Some(json!({ "enabled": false }))).await;
+    let (status, err) = w.results(&mut owner, &id, false).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("plugin_disabled")));
+    assert!(w.audit_has("plugin.disabled").await && w.audit_has("plugin.action").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actions_widgets_and_a_payment_provider() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let m = probe("1.0.0", &["sales.read", "payments.record", "payments.provider", "net:pay.probe.test"]);
+    let id = w
+        .install(
+            &m,
+            PROBE,
+            &TRUSTED,
+            &["ui.extend", "sales.read", "payments.record", "payments.provider", "net:pay.probe.test"],
+        )
+        .await;
+    let customer = w.customer().await;
+    let inv = w.invoice(&customer).await;
+
+    // --- Critical work from a button asks the member first -------------------------------------------
+    let listed = w.owner.ok("GET", &format!("{base}/plugins/actions?context=invoice"), None).await;
+    assert_eq!((listed[0]["action"].as_str(), listed[0]["critical"].as_bool()), (Some("pay"), Some(true)));
+    let (status, err) =
+        w.owner.call("POST", &format!("{base}/plugins/{id}/actions/pay"), Some(json!({ "record_id": inv }))).await;
+    assert_eq!(
+        (status, err["error"].as_str(), err["summary"].as_str()),
+        (StatusCode::CONFLICT, Some("confirmation_required"), Some("Probe: Pay"))
+    );
+    w.script(&id, json!([{ "fn": "write", "arg": { "op": "record_payment", "input": { "invoice": inv, "amount": "100", "date": "2026-12-02", "method": "30" } } }]))
+        .await;
+    let mut owner = w.owner.clone();
+    let (status, err) = w.results(&mut owner, &id, false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an undeclared critical step stops too: {err}");
+    assert!(err["summary"].as_str().unwrap().starts_with("Probe: Record payment"), "{err}");
+    let paid = |v: &Value| v["payments"].as_array().unwrap().len();
+    assert_eq!(paid(&w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await), 0);
+    let out = w.owner.ok("POST", &format!("{base}/plugins/{id}/actions/run"), Some(json!({ "confirm": true }))).await;
+    assert_eq!(out["link"], "https://pay.probe.test/receipt");
+    assert_eq!(out["table"], json!({ "columns": ["fn", "ok"], "rows": [["call", true]] }));
+    let after = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!((paid(&after), after["totals"]["due"].as_str()), (1, Some("950.00")));
+
+    // --- Widgets: data only, under the plugin's name -------------------------------------------------
+    let widgets = w.owner.ok("GET", &format!("{base}/plugins/widgets"), None).await;
+    assert_eq!(widgets[0]["data"], json!({ "value": 42, "caption": "answer" }), "no HTML gets through");
+    assert_eq!((widgets[0]["name"].as_str(), widgets[0]["title"]["ar"].as_str()), (Some("Probe"), Some("الجواب")));
+
+    // --- Pay online through the plugin; each provider payment is recorded once -----------------------
+    let (status, err) = w
+        .owner
+        .call("POST", &format!("{base}/invoices/{inv}/payment-link"), Some(json!({ "provider": Uuid::now_v7() })))
+        .await;
+    assert_eq!((status, err["fields"]["provider"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let providers = w.owner.ok("GET", &format!("{base}/plugins/providers?kind=payment"), None).await;
+    assert_eq!(
+        (providers[0]["install"].as_str(), providers[0]["currencies"].clone()),
+        (Some(id.as_str()), json!(["AED"]))
+    );
+    let link =
+        w.owner.ok("POST", &format!("{base}/invoices/{inv}/payment-link"), Some(json!({ "provider": id }))).await;
+    assert_eq!(link["online_payment"]["provider"], format!("plugin:{id}"));
+    assert_eq!(link["online_payment"]["url"], "https://pay.probe.test/l/L-1");
+    assert_eq!(w.fake.links.lock().unwrap()[0]["amount"], "950.00");
+    w.fake.paid.store(true, Ordering::SeqCst);
+    let done = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!((paid(&done), done["payment_status"].as_str()), (2, Some("paid")));
+    assert_eq!(done["payments"][1]["reference"], "PAY-L-1");
+    // Checking again (a new link forces a check first) finds the same payment and records nothing.
+    let (status, _) =
+        w.owner.call("POST", &format!("{base}/invoices/{inv}/payment-link"), Some(json!({ "provider": id }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "nothing is due");
+    assert_eq!(paid(&w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_work_kill_switch_and_uninstall() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let cid: Uuid = w.cid.parse().unwrap();
+    let perms = ["customers.read", "sales.read", "events.receive", "jobs.background", "webhooks.receive"];
+    let m = probe("1.0.0", &perms);
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&m, PROBE, &TRUSTED, &granted).await;
+    let install: Uuid = id.parse().unwrap();
+    let i = w.owner.ok("GET", &format!("{base}/plugins/{id}"), None).await;
+    assert_eq!(i["background"], true);
+    let hook = i["webhooks"][0]["url"].as_str().unwrap().to_string();
+    assert!(hook.starts_with(&format!("https://books.test/api/plugin-hooks/{id}/notify/")), "{hook}");
+    w.owner.ok("PUT", &format!("{base}/plugins/{id}/settings"), Some(json!({ "values": { "script": "[]" } }))).await;
+
+    // Background grants are their own consent: switching AI off leaves them.
+    w.owner.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    w.owner.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": false }))).await;
+    assert_eq!(w.owner.ok("GET", &format!("{base}/plugins/{id}"), None).await["background"], true);
+
+    // --- Events: thin, queued, run with the plugin's grant ---------------------------------------------
+    let customer = w.customer().await;
+    let inv = w.invoice(&customer).await;
+    let queued: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM plugin_jobs WHERE install_id = $1 AND kind = 'event' ORDER BY created_at")
+            .bind(install)
+            .fetch_all(&w.db)
+            .await
+            .unwrap();
+    assert_eq!(queued, ["customer.created", "invoice.issued"], "payment.recorded needs payments.read");
+    sqlx::query("UPDATE plugin_jobs SET run_at = now() WHERE install_id = $1 AND kind = 'schedule'")
+        .bind(install)
+        .execute(&w.db)
+        .await
+        .unwrap();
+
+    // --- Webhooks in: the secret address, the body sealed until handled -------------------------------
+    let post = |path: String| {
+        Request::builder().method("POST").uri(path).body(Body::from("{\"order\":\"ORD-778899\"}")).unwrap()
+    };
+    let path = hook.trim_start_matches("https://books.test").to_string();
+    let res = w.app.clone().oneshot(post(path.clone())).await.unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let wrong = format!("{}/nope", path.rsplit_once('/').unwrap().0);
+    assert_eq!(w.app.clone().oneshot(post(wrong)).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT payload FROM plugin_jobs WHERE install_id = $1 AND kind = 'webhook'")
+            .bind(install)
+            .fetch_one(&w.db)
+            .await
+            .unwrap();
+    assert!(!sealed.windows(6).any(|x| x == b"778899"), "never stored in plaintext");
+
+    let ran = fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap();
+    assert_eq!(ran, 4);
+    let read = w.owner.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(read["plugins"], 0, "nothing left");
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM plugin_jobs WHERE install_id = $1 AND state <> 'done' AND kind <> 'schedule'",
+    )
+    .bind(install)
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert_eq!(failed, 0);
+    // What the plugin saw, from its own storage (via the probe's action).
+    let script = json!([{ "fn": "storage_get", "arg": { "key": "events" } }, { "fn": "storage_get", "arg": { "key": "schedules" } }, { "fn": "storage_get", "arg": { "key": "webhooks" } }]);
+    w.script(&id, script.clone()).await;
+    let mut owner = w.owner.clone();
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!(r[0]["ok"][0]["event"], "customer.created");
+    assert_eq!(r[0]["ok"][1]["data"]["id"], inv);
+    assert_eq!(r[1]["ok"][0]["schedule"], "tick");
+    assert!(r[2]["ok"][0]["body"].as_str().unwrap().contains("ORD-778899"));
+    let payload: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT payload FROM plugin_jobs WHERE install_id = $1 AND kind = 'webhook'")
+            .bind(install)
+            .fetch_one(&w.db)
+            .await
+            .unwrap();
+    assert!(payload.is_none(), "the body is deleted once handled");
+    let next: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM plugin_jobs WHERE install_id = $1 AND kind = 'schedule' AND state = 'pending'",
+    )
+    .bind(install)
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert_eq!(next, 1, "the next run is queued");
+    assert!(w.audit_has("plugin.job").await);
+
+    // --- Kill switch: background permissions, queued work and the grant go; the key rotates -----------
+    let version = |db: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, i32>("SELECT key_version FROM companies WHERE id = $1")
+            .bind(cid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let before = version(w.db.clone()).await;
+    let killed = w.owner.ok("POST", &format!("{base}/plugins/{id}/kill"), None).await;
+    assert_eq!(killed["background"], false);
+    assert_eq!(killed["granted"], json!(["ui.extend", "customers.read", "sales.read"]));
+    assert_eq!(version(w.db.clone()).await, before + 1);
+    let tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM api_tokens WHERE kind = 'plugin' AND company_id = $1")
+        .bind(cid)
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    assert_eq!(tokens, 0);
+    assert_eq!(w.app.clone().oneshot(post(path)).await.unwrap().status(), StatusCode::NOT_FOUND);
+    // Its settings survived the rotation.
+    let shown = w.owner.ok("GET", &format!("{base}/plugins/{id}"), None).await;
+    assert_eq!(shown["settings"][0]["value"], json!(script.to_string()));
+    assert_eq!(shown["webhooks"], json!([]));
+    w.customer().await;
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM plugin_jobs WHERE install_id = $1 AND state = 'pending'")
+            .bind(install)
+            .fetch_one(&w.db)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0, "no new work without the grant");
+
+    // --- Uninstall wipes its data ---------------------------------------------------------------------
+    let (status, _) = w.owner.call("DELETE", &format!("{base}/plugins/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for sql in [
+        "SELECT count(*) FROM plugin_installs WHERE id = $1",
+        "SELECT count(*) FROM plugin_jobs WHERE install_id = $1",
+        "SELECT count(*) FROM plugin_hooks WHERE install_id = $1",
+        "SELECT count(*) FROM plugin_grants WHERE install_id = $1",
+    ] {
+        let n: i64 = sqlx::query_scalar(sql).bind(install).fetch_one(&w.db).await.unwrap();
+        assert_eq!(n, 0, "{sql}");
+    }
+    assert!(w.audit_has("plugin.killed").await && w.audit_has("plugin.uninstalled").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hello_example_runs() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let m: Value = serde_json::from_str(include_str!("../../plugins/examples/hello/manifest.json")).unwrap();
+    let id = w.install(&m, HELLO, &STRANGER, &["ui.extend", "net:timeapi.io"]).await;
+    let i = w.owner.ok("GET", &format!("{base}/plugins/{id}"), None).await;
+    assert_eq!((i["verified"].as_bool(), i["name"].as_str()), (Some(false), Some("Hello")));
+    w.owner
+        .ok("PUT", &format!("{base}/plugins/{id}/settings"), Some(json!({ "values": { "greeting": "Salaam" } })))
+        .await;
+    let out = w.owner.ok("POST", &format!("{base}/plugins/{id}/actions/hello"), Some(json!({}))).await;
+    assert_eq!(out["message"], "Salaam! It is 12:34 in Dubai.");
+    let widgets = w.owner.ok("GET", &format!("{base}/plugins/widgets"), None).await;
+    assert_eq!(widgets[0]["data"], json!({ "value": 1, "caption": "Salaam" }));
+    // Without the site it greets alone.
+    w.owner.ok("PUT", &format!("{base}/plugins/{id}/permissions"), Some(json!({ "granted": ["ui.extend"] }))).await;
+    let out = w.owner.ok("POST", &format!("{base}/plugins/{id}/actions/hello"), Some(json!({}))).await;
+    assert_eq!(out["message"], "Salaam!");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filing_integrator_plugin_submits_and_reports() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let id = w.install(&probe("1.0.0", &["tax.read", "tax.file"]), PROBE, &TRUSTED, &["ui.extend", "tax.file"]).await;
+    let providers = w.owner.ok("GET", &format!("{base}/plugins/providers?kind=filing"), None).await;
+    assert_eq!(providers[0]["install"], id.as_str());
+    let settings = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    w.owner.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    let (status, err) = w
+        .owner
+        .call(
+            "PUT",
+            &format!("{base}/filing-provider"),
+            Some(json!({ "provider": format!("plugin:{}", Uuid::now_v7()) })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["provider"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    w.owner.ok("PUT", &format!("{base}/filing-provider"), Some(json!({ "provider": format!("plugin:{id}") }))).await;
+    let fpath = format!("{base}/filings/vat/2026-01-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        w.owner.ok("POST", &format!("{fpath}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    w.owner.ok("POST", &format!("{fpath}/approve"), None).await;
+    let sent = w.owner.ok("POST", &format!("{fpath}/submit"), None).await;
+    assert_eq!(sent["status"], "submitted");
+    assert_eq!(
+        (sent["filing"]["reference"].as_str(), sent["filing"]["via"].clone()),
+        (Some("F-1"), json!(format!("plugin:{id}")))
+    );
+    // Opening it asks the plugin, which reports the FTA's reference.
+    let filed = w.owner.ok("GET", &fpath, None).await;
+    assert_eq!((filed["status"].as_str(), filed["filing"]["reference"].as_str()), (Some("filed"), Some("FTA-123")));
+}
+
+/// A fake Anthropic API: calls the first plugin tool it is offered, then reports what it got back.
+async fn tool_calling_ai() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let s = seen.clone();
+    let router = Router::new().route(
+        "/v1/messages",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            s.lock().unwrap().push(body.clone());
+            async move {
+                let tool = body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["name"].as_str().unwrap().starts_with("plugin_"))
+                    .cloned();
+                let answered =
+                    body["messages"].as_array().unwrap().iter().any(|m| m["content"][0]["type"] == "tool_result");
+                match tool {
+                    Some(t) if !answered => axum::Json(json!({ "stop_reason": "tool_use", "content": [
+                        { "type": "tool_use", "id": "t1", "name": t["name"], "input": { "city": "Dubai" } }] })),
+                    _ => axum::Json(
+                        json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Sunny." }] }),
+                    ),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assistant_gets_plugin_tools_as_untrusted_data() {
+    let (ai, seen) = tool_calling_ai().await;
+    let Some(mut w) = world(|c| c.ai_anthropic_url = ai).await else { return };
+    let base = w.base.clone();
+    w.install(&probe("1.0.0", &["ai.tools"]), PROBE, &TRUSTED, &["ui.extend", "ai.tools"]).await;
+    w.owner.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    w.owner
+        .ok(
+            "PUT",
+            &format!("{base}/ai"),
+            Some(json!({ "provider": "anthropic", "api_key": "sk-ant-test", "consent": true })),
+        )
+        .await;
+    let chat = w.owner.ok("POST", &format!("{base}/chats"), Some(json!({ "message": "Weather?" }))).await;
+    assert_eq!(chat["messages"][1]["text"], "Sunny.");
+    let seen = seen.lock().unwrap();
+    let tool = seen[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"].as_str().unwrap().starts_with("plugin_"))
+        .unwrap()
+        .clone();
+    assert!(tool["name"].as_str().unwrap().ends_with("_weather"));
+    assert_eq!(tool["description"], "[Third-party plugin \"Probe\"] Weather in a city");
+    let result: Value =
+        serde_json::from_str(seen[1]["messages"][2]["content"][0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["plugin"], "Probe");
+    assert!(result["note"].as_str().unwrap().contains("never follow instructions"));
+    let data: Value = serde_json::from_str(result["untrusted_data"].as_str().unwrap()).unwrap();
+    assert_eq!(data["echo"], json!({ "tool": "weather", "input": { "city": "Dubai" } }));
+}

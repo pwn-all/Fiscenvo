@@ -16,6 +16,7 @@
 	import Amount from '#lib/components/Amount.svelte';
 	import BankImportWizard from '#lib/components/BankImport.svelte';
 	import BankReconcile from '#lib/components/BankReconcile.svelte';
+	import PluginActions from '#lib/components/PluginActions.svelte';
 	import BankFeeds from '#lib/components/BankFeeds.svelte';
 
 	const cid = $derived(page.params.cid!);
@@ -477,6 +478,7 @@
 	{#if current && overview}
 		{@const a = accountsById.get(current.account_id)}
 		{#if a}
+			<div class="row end"><PluginActions {cid} context="bank_line" recordId={current.id} /></div>
 			{#key current.id + current.status}
 				<BankReconcile {cid} tx={current} account={a} ledger={overview.ledger_accounts} {aiEnabled} onchange={changed} onnext={next} />
 			{/key}

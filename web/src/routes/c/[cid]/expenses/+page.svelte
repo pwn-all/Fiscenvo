@@ -12,6 +12,7 @@
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import PluginActions from '#lib/components/PluginActions.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let items = $state<Expense[] | null>(null);
@@ -145,6 +146,7 @@
 </div>
 
 <Modal bind:open title={!editing ? t('exp.new') : editing.locked || !canWrite() ? t('exp.view') : t('exp.edit')} wide>
+	{#if editing}<div class="row end"><PluginActions {cid} context="expense" recordId={editing.id} /></div>{/if}
 	{#key editing}
 		<ExpenseForm
 			{cid}

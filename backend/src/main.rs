@@ -39,6 +39,8 @@ async fn main() {
     tokio::spawn(fiscenvo::outreach::on_start(state.clone()));
     tokio::spawn(fiscenvo::outreach::worker(state.clone()));
     tokio::spawn(fiscenvo::webhooks::worker(state.clone()));
+    tokio::spawn(fiscenvo::plugins::jobs::on_start(state.clone()));
+    tokio::spawn(fiscenvo::plugins::jobs::worker(state.clone()));
     axum::serve(listener, app(state).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

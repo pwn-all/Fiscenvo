@@ -1,0 +1,114 @@
+// Plugins (docs/PLUGINS.md): API types and the pure logic of the consent dialog. Plain TypeScript so
+// self-checks can import it.
+
+export type Risk = 'low' | 'medium' | 'high' | 'critical';
+export type Label = { en: string; ar?: string };
+export type CatalogEntry = { id: string; group: string; risk: Risk; critical: boolean };
+export type Policy = { policy: 'off' | 'verified' | 'any'; background: boolean; catalog: CatalogEntry[] };
+
+/** A permission as the consent dialog shows it. `reason` and `required` come from the manifest. */
+export type Perm = CatalogEntry & { required?: boolean; reason?: string };
+export type Combo = { code: string; permissions: string[] };
+
+export type Inspection = {
+	manifest: { id: string; name: string; version: string; description?: Label };
+	verified: boolean;
+	publisher: { name: string; key: string };
+	package_hash: string;
+	permissions: Perm[];
+	hosts: string[];
+	combos: Combo[];
+	installed: null | { id: string; version: string; granted: string[] };
+	added: string[];
+	removed: string[];
+};
+
+export type SettingField = {
+	key: string;
+	type: 'string' | 'secret' | 'number' | 'boolean' | 'select';
+	label: Label;
+	options?: string[];
+	value?: unknown;
+	set?: boolean;
+};
+
+export type Install = {
+	id: string;
+	plugin_id: string;
+	name: string;
+	version: string;
+	description: Label;
+	publisher: { name: string; key: string };
+	verified: boolean;
+	enabled: boolean;
+	background: boolean;
+	granted: string[];
+	pending: string[];
+	settings: SettingField[];
+	actions: { id: string; context: string; label: Label }[];
+	provides: { payment?: { currencies: string[] }; filing?: object };
+	webhooks: { name: string; url: string }[];
+	installed_by: string | null;
+	installed_at: string;
+	updated_at: string;
+};
+
+export type ActionContext = 'invoice' | 'customer' | 'expense' | 'bank_line' | 'filing' | 'dashboard';
+export type PluginAction = { install: string; plugin: string; name: string; action: string; label: Label | string; critical: boolean };
+export type Table = { columns: string[]; rows: (string | number | null)[][] };
+export type ActionResult = { message?: string; link?: string; table?: Table };
+// shortcut: widget `data` has no fixed shape in the contract; a number/string, a list or a table is rendered by shape.
+export type WidgetData = number | string | string[] | Table | { value: number | string; caption?: string };
+export type Widget = { install: string; plugin: string; widget: string; title: Label | string; data: WidgetData };
+export type Provider = { install: string; plugin: string; name: string; currencies: string[] };
+
+/** Catalogue groups in the order of docs/PLUGINS.md; unknown groups go last. */
+export const GROUPS = ['customers', 'sales', 'purchases', 'money', 'bank', 'accounting', 'tax', 'payroll', 'files', 'crm', 'messages', 'ai', 'automation', 'data', 'internet', 'interface', 'secrets'];
+export const RISK_TONE: Record<Risk, string> = { low: 'ok', medium: 'info', high: 'warn', critical: 'danger' };
+
+export const isHost = (id: string) => id.startsWith('net:');
+
+/** A label in the reader's language, English when the plugin has none. */
+export const loc = (l: Label | string | undefined, locale: string) => (typeof l === 'string' ? l : (l && ((locale === 'ar' && l.ar) || l.en)) || '');
+
+/** Catalogue facts for any permission id; sites are always high-risk internet access. */
+export function describe(id: string, catalog: CatalogEntry[]): Perm {
+	const hit = catalog.find((c) => c.id === id);
+	if (hit) return hit;
+	return isHost(id) ? { id, group: 'internet', risk: 'high', critical: false } : { id, group: 'other', risk: 'high', critical: false };
+}
+
+/** The dialog's list: asked permissions plus each site as its own entry (from `hosts` when not asked as `net:`). */
+export function consentList(ins: Pick<Inspection, 'permissions' | 'hosts'>): Perm[] {
+	const asked = new Set(ins.permissions.map((p) => p.id));
+	const sites = ins.hosts.filter((h) => !asked.has(`net:${h}`)).map((h): Perm => ({ id: `net:${h}`, group: 'internet', risk: 'high', critical: false }));
+	return [...ins.permissions, ...sites];
+}
+
+/** Permissions grouped by catalogue group, groups in catalogue order, items in the given order. */
+export function groupPerms<T extends { group: string }>(perms: T[]): { group: string; items: T[] }[] {
+	const out: { group: string; items: T[] }[] = [];
+	for (const p of perms) {
+		const g = out.find((x) => x.group === p.group);
+		if (g) g.items.push(p);
+		else out.push({ group: p.group, items: [p] });
+	}
+	const rank = (g: string) => (GROUPS.includes(g) ? GROUPS.indexOf(g) : GROUPS.length);
+	return out.sort((a, b) => rank(a.group) - rank(b.group));
+}
+
+/** Required permissions still unticked (install stays disabled while any are left). */
+export const missingRequired = (perms: Perm[], granted: string[]) => perms.filter((p) => p.required && !granted.includes(p.id)).map((p) => p.id);
+
+/** A dangerous combination is live once every permission in it is ticked. */
+export const comboLive = (c: Combo, granted: string[]) => c.permissions.every((id) => granted.includes(id));
+
+/** Ticks a fresh dialog starts with: none for a new plugin; for an update, what is already granted and still asked. */
+export const initialGrant = (ins: Pick<Inspection, 'installed'>, perms: Perm[]) => (ins.installed ? perms.map((p) => p.id).filter((id) => ins.installed!.granted.includes(id)) : []);
+
+/** Shape of a widget's data, so the dashboard picks how to draw it. */
+export function widgetKind(d: WidgetData): 'number' | 'list' | 'table' {
+	if (Array.isArray(d)) return 'list';
+	if (d && typeof d === 'object' && 'columns' in d) return 'table';
+	return 'number';
+}

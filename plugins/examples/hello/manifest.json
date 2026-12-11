@@ -1,0 +1,23 @@
+{
+  "id": "ae.fiscenvo.hello",
+  "name": "Hello",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo examples", "key": "" },
+  "description": {
+    "en": "An example plugin: a dashboard button that greets you with the time in Dubai, and a widget that counts the greetings.",
+    "ar": "إضافة مثال: زر في لوحة التحكم يحيّيك بالوقت في دبي، وأداة تعدّ التحيات."
+  },
+  "permissions": [
+    { "id": "ui.extend", "required": true, "reason": "Adds the Say hello button and the widget to the dashboard" },
+    { "id": "net:timeapi.io", "required": false, "reason": "Asks timeapi.io for the time in Dubai" }
+  ],
+  "settings": [
+    { "key": "greeting", "type": "string", "label": { "en": "Greeting", "ar": "التحية" } }
+  ],
+  "actions": [
+    { "id": "hello", "context": "dashboard", "label": { "en": "Say hello", "ar": "قل مرحبًا" } }
+  ],
+  "widgets": [
+    { "id": "greetings", "title": { "en": "Greetings", "ar": "التحيات" } }
+  ]
+}

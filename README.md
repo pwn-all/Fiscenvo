@@ -204,6 +204,9 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   of settled ones ([details](docs/MIGRATION.md)).
 - **Webhooks** for Zapier, Make, n8n or your own systems: signed events (invoice issued or paid, payment,
   expense, filing, bank import and more) with retries ([details](docs/WEBHOOKS.md)).
+- **Plugins**: signed WebAssembly packages that add a payment provider, a tax-filing integrator, buttons,
+  dashboard widgets, assistant tools or background jobs, in a sandbox with one permission per box, owner
+  consent for critical ones, an internet allow-list and a kill switch ([details](docs/PLUGINS.md)).
 - **A practice view** for accountants: every client company with its VAT and Corporate Tax deadlines,
   filing status, receivables, approvals and drafts on one page.
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS
@@ -333,6 +336,7 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 | `WEBHOOK_KEY` / `ALLOW_PRIVATE_WEBHOOKS` | – (off) / `false` | 32 bytes in hex that encrypt webhook signing secrets; allow http and private addresses for a local n8n ([details](docs/WEBHOOKS.md)). |
 | `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET`, `QBO_CLIENT_ID` / `QBO_CLIENT_SECRET`, `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET` | – (off) | OAuth apps for moving from those apps; redirect URI `${PUBLIC_URL}/migrate/callback` ([details](docs/MIGRATION.md)). |
 | `AGENT_KEY` | – (off) | 32 bytes in hex for the autonomous assistant of AI campaigns ([trade-off](docs/OUTREACH.md)). |
+| `PLUGINS` / `PLUGIN_TRUSTED_KEYS` / `PLUGIN_REVOKED` / `PLUGIN_KEY` | `any` / – / – / – (no background work) | Which plugins may install (`off`, `verified`, `any`), extra trusted publisher keys, revoked keys or packages, and 32 bytes in hex for plugins' background work ([details](docs/PLUGINS.md#configuration)). |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (off) | Phone calls by the AI; `CALL_HOURS` (default `9-18`, UAE time) and `CALL_MAX_MINUTES` (default `10`) limit them ([details](docs/CALLS.md)). |
 | `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (off) | The bank bridge for live bank feeds ([protocol](docs/BANK-CONNECTORS.md)). |
 | `RUST_LOG` | `info` | Log filter. |
@@ -430,6 +434,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/mail.rs, trash.rs, io.rs        email, 30-day trash, backup and imports
   src/crm.rs, contracts.rs            CRM timeline, deals, tasks; contracts and bank response packs
   src/outreach.rs, calls.rs           AI campaigns (email, replies); AI phone calls and the audio bridge
+  src/plugins/, bin/fiscenvo-plugin.rs  plugin packages, consent, sandbox and jobs; the packaging tool
   src/migrate.rs                      moving from Zoho Books, QuickBooks Online, Xero and Tally
   src/bankfeeds.rs, webhooks.rs       bank bridge client; signed outbound webhooks
   src/messengers.rs, practice.rs      Telegram and WhatsApp; the accountant's practice view
@@ -488,6 +493,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Live bank feeds through a bank bridge (provider adapters are distributed separately)
 - [x] Webhooks for Zapier, Make and n8n; practice view for accountants; payroll register import; FAF
 - [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
+- [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example
 - [ ] Native adapters for popular ASPs
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
 - [ ] DBSC device-bound sessions

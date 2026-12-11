@@ -552,6 +552,51 @@ fieldset {
 	cursor: pointer;
 }
 
+/* On/off switch (role="switch" button with a .knob). */
+.switch {
+	position: relative;
+	flex: none;
+	width: 52px;
+	height: 30px;
+	padding: 0;
+	border: 0;
+	border-radius: 999px;
+	background: var(--faint);
+	cursor: pointer;
+	transition: background 0.2s var(--ease);
+}
+.switch[aria-checked='true'] {
+	background: var(--accent);
+}
+.switch:focus-visible {
+	outline: none;
+	box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.switch:disabled {
+	opacity: 0.6;
+	cursor: default;
+}
+.knob {
+	position: absolute;
+	top: 3px;
+	inset-inline-start: 3px;
+	width: 24px;
+	height: 24px;
+	border-radius: 50%;
+	background: #fff;
+	box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
+	transition: inset-inline-start 0.2s var(--ease);
+}
+.switch[aria-checked='true'] .knob {
+	inset-inline-start: 25px;
+}
+@media (prefers-reduced-motion: reduce) {
+	.switch,
+	.knob {
+		transition: none;
+	}
+}
+
 /* Badges, alerts, tables ----------------------------------------------------------- */
 
 .badge {

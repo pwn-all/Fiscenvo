@@ -31,8 +31,9 @@
 	import AgentSettings from '#lib/components/AgentSettings.svelte';
 	import MailboxSettings from '#lib/components/MailboxSettings.svelte';
 	import ReportPacks from '#lib/components/ReportPacks.svelte';
+	import PluginsSettings from '#lib/components/PluginsSettings.svelte';
 
-	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'data' | 'security' | 'preferences';
+	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'plugins' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
 	let tab = $state<Tab>((page.url.searchParams.get('tab') as Tab) || 'company');
 
@@ -297,6 +298,7 @@
 		{ id: 'ai', label: t('set.tab_ai') },
 		...(isAdmin() ? [{ id: 'packs' as const, label: t('mp.tab') }] : []),
 		{ id: 'integrations', label: t('intg.tab') },
+		...(isAdmin() ? [{ id: 'plugins' as const, label: t('plg.tab') }] : []),
 		{ id: 'data', label: t('set.tab_data') },
 		{ id: 'security', label: t('set.tab_security') },
 		{ id: 'preferences', label: t('set.tab_preferences') }
@@ -502,6 +504,8 @@
 	{:else if tab === 'integrations'}
 		<Integrations {cid} />
 		{#if isAdmin()}<Webhooks {cid} />{/if}
+	{:else if tab === 'plugins'}
+		{#if isAdmin()}<PluginsSettings {cid} />{:else}<div class="alert">{t('plg.admin_only')}</div>{/if}
 	{:else if tab === 'security'}
 		<div class="stack loose">
 			<section class="card stack">

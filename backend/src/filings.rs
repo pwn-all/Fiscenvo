@@ -999,7 +999,13 @@ async fn put_provider(
     ctx.require(Role::Admin)?;
     let mut current = load_provider(&st, &ctx).await?;
     let mut e = Errors::default();
-    if !["manual", "http"].contains(&req.provider.as_str()) {
+    // A filing plugin (docs/PLUGINS.md) is named by its install id.
+    let plugin = req.provider.strip_prefix("plugin:");
+    if let Some(install) = plugin {
+        if crate::plugins::filing_provider(&st, &ctx, install).await.is_err() {
+            e.add("provider", "invalid");
+        }
+    } else if !["manual", "http"].contains(&req.provider.as_str()) {
         e.add("provider", "invalid");
     }
     if req.provider == "http" {
@@ -1119,8 +1125,47 @@ async fn read(
     Path((_, kind, start)): Path<(Uuid, String, String)>,
 ) -> AppResult<Json<Value>> {
     let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
-    let f = load(&st, &ctx, &kind, p).await?;
+    let mut f = load(&st, &ctx, &kind, p).await?;
+    plugin_status(&st, &ctx, &mut f).await;
     Ok(Json(render(&st, &ctx, &f).await?))
+}
+
+/// A return submitted through a filing plugin: asks it (`filing_status`) whether the FTA has decided.
+/// Best effort: the return stays submitted when the plugin cannot say.
+async fn plugin_status(st: &AppState, ctx: &CompanyCtx, f: &mut Ctx) {
+    let Some(rec) = f.data.filing.clone().filter(|_| f.status == "submitted") else { return };
+    let (Some(install), Some(id)) = (rec.via.strip_prefix("plugin:"), rec.reference.as_deref()) else { return };
+    let v = match crate::plugins::filing_status(st, ctx, install, id).await {
+        Ok(v) => v,
+        Err(e) => return tracing::warn!("filing status from plugin {install} failed: {e:?}"),
+    };
+    let message = v["message"].as_str().map(str::to_string).or(rec.message.clone());
+    match v["status"].as_str() {
+        Some("filed") => {
+            f.status = "filed".into();
+            f.data.filing = Some(FilingRecord {
+                reference: v["reference"].as_str().map(str::to_string).or(rec.reference.clone()),
+                filed_at: Some(today().to_string()),
+                message,
+                ..rec
+            });
+        }
+        Some("rejected") => {
+            f.status = "approved".into();
+            f.data.filing = Some(FilingRecord { message, ..rec });
+        }
+        _ => return,
+    }
+    if let Err(e) = save(st, ctx, f).await {
+        return tracing::warn!("filing status not saved: {e:?}");
+    }
+    let outcome = f.status.clone();
+    ctx.audit(
+        &st.db,
+        "filing.submitted",
+        json!({ "kind": f.kind, "period_start": f.period.start, "outcome": outcome }),
+    )
+    .await;
 }
 
 /// One filing as the API renders it; `start = None` means the last VAT period that has ended.
@@ -1624,40 +1669,31 @@ async fn submit(
         return Err(AppError::conflict("conflict", "Approve the filing first"));
     }
     let provider = load_provider(&st, &ctx).await?;
-    if provider.provider != "http" {
+    let plugin = provider.provider.strip_prefix("plugin:");
+    if provider.provider != "http" && plugin.is_none() {
         return Err(AppError::conflict(
             "manual_filing",
             "No integrator configured: export the figures and file on EmaraTax",
         ));
     }
     let body = export_json(&st, &ctx, &f).await?;
-    let mut req = st
-        .asp_http
-        .post(asp::checked_url(&st, provider.endpoint_url.as_deref(), "/returns")?)
-        .header("Idempotency-Key", format!("{}:{kind}:{start}", ctx.id))
-        .json(&body);
-    if let Some(key) = &provider.api_key {
-        req = req.bearer_auth(key);
-    }
-    let res = req.send().await.map_err(|e| {
-        AppError::new(StatusCode::FAILED_DEPENDENCY, "integrator_error", format!("Integrator unreachable: {e}"))
-    })?;
-    let code = res.status();
-    let v: Value = res.json().await.unwrap_or_default();
+    let (outcome, v, via) = match plugin {
+        Some(install) => {
+            let v = crate::plugins::filing_submit(&st, &ctx, install, &body).await?;
+            (v["status"].as_str().unwrap_or("submitted").to_string(), v, provider.provider.clone())
+        }
+        None => {
+            let (outcome, v) = submit_http(&st, &ctx, &provider, &kind, &start, &body).await?;
+            (outcome, v, "integrator".to_string())
+        }
+    };
+    let outcome = outcome.as_str();
     let message = v["message"].as_str().map(str::to_string);
-    if code.is_server_error() {
-        return Err(AppError::new(
-            StatusCode::FAILED_DEPENDENCY,
-            "integrator_error",
-            message.unwrap_or_else(|| format!("HTTP {code}")),
-        ));
-    }
-    let outcome = if code.is_client_error() { "rejected" } else { v["status"].as_str().unwrap_or("submitted") };
     let record = |reference: Option<String>| FilingRecord {
         reference,
         filed_at: (outcome == "filed").then(|| today().to_string()),
         paid_at: None,
-        via: "integrator".into(),
+        via: via.clone(),
         message: message.clone(),
     };
     let (status, filing) = match outcome {
@@ -1692,6 +1728,40 @@ async fn submit(
     }
     ctx.audit(&st.db, "filing.submitted", json!({ "kind": kind, "period_start": start, "outcome": outcome })).await;
     Ok(Json(render(&st, &ctx, &f).await?))
+}
+
+/// Sends the return to the HTTP integrator bridge: its outcome (`submitted`, `filed`, `rejected`) and reply.
+async fn submit_http(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    provider: &crate::company::AspSettings,
+    kind: &str,
+    start: &str,
+    body: &Value,
+) -> AppResult<(String, Value)> {
+    let mut req = st
+        .asp_http
+        .post(asp::checked_url(st, provider.endpoint_url.as_deref(), "/returns")?)
+        .header("Idempotency-Key", format!("{}:{kind}:{start}", ctx.id))
+        .json(body);
+    if let Some(key) = &provider.api_key {
+        req = req.bearer_auth(key);
+    }
+    let res = req.send().await.map_err(|e| {
+        AppError::new(StatusCode::FAILED_DEPENDENCY, "integrator_error", format!("Integrator unreachable: {e}"))
+    })?;
+    let code = res.status();
+    let v: Value = res.json().await.unwrap_or_default();
+    if code.is_server_error() {
+        let message = v["message"].as_str().map(str::to_string);
+        return Err(AppError::new(
+            StatusCode::FAILED_DEPENDENCY,
+            "integrator_error",
+            message.unwrap_or_else(|| format!("HTTP {code}")),
+        ));
+    }
+    let outcome = if code.is_client_error() { "rejected" } else { v["status"].as_str().unwrap_or("submitted") };
+    Ok((outcome.to_string(), v))
 }
 
 const REVIEW_SYSTEM: &str = "You review a UAE tax filing prepared by accounting software before an accountant approves it. \

@@ -1,0 +1,321 @@
+# Plugins
+
+Plugins add integrations and features to Fiscenvo without changing its core: an online-payment provider
+(Telr, N-Genius…), a sales channel (Shopify, Amazon.ae…), a tax-filing integrator (EmaraTax), a report, a
+button on an invoice, a tool for the AI assistant. A plugin is a WebAssembly module that runs **inside the
+server in a sandbox**: it has no file system, no network and no access to company data except through the
+functions the host gives it, and each of those functions is behind a **permission** the company's owner or
+admin ticks when installing it.
+
+> [!WARNING]
+> A plugin can only do what you allow, but what you allow it does with your data. Install plugins from
+> publishers you trust. A plugin from an unverified publisher shows a red warning and only an owner can
+> install it; an operator can forbid them entirely.
+
+## Installing
+
+Settings → **Plugins** → *Add plugin* → upload the package (`.fpk`). The server checks the package before
+anything is shown:
+
+1. **Signature.** Every package is signed with its publisher's Ed25519 key over the exact manifest bytes and
+   the SHA-256 of the module. A broken signature is refused.
+2. **Publisher.** The publisher is **verified** when its public key is on the instance's trusted list (the
+   Fiscenvo key is built in; operators add their own with `PLUGIN_TRUSTED_KEYS`). Anyone else is
+   **unverified**: the dialog shows the (!) warning below, only an owner can continue, and an extra box
+   "I understand the risks" must be ticked. `PLUGINS=verified` forbids unverified plugins, `PLUGINS=off`
+   disables plugins. A key or package on `PLUGIN_REVOKED` cannot be installed and is switched off.
+3. **Permissions.** One checkbox per permission, unticked by default, each with its risk level, a plain
+   description and the publisher's reason (from the manifest). Permissions the plugin cannot work without are
+   marked *required*: it cannot be installed with them unticked; optional ones can stay off. Critical
+   permissions can be granted by an owner only. Dangerous combinations are pointed out (for example payroll
+   data together with internet access: "this plugin could send salaries to the listed sites").
+4. **Internet.** Each site the plugin may call is listed as its own checkbox (exact host names, no wildcards,
+   no IP addresses, never private networks). In data-residency mode only hosts on `RESIDENCY_ALLOWED_HOSTS`
+   can be ticked.
+
+The unverified warning reads:
+
+> (!) **Unverified publisher.** Fiscenvo does not know who made this plugin and nobody has reviewed its code.
+> With the boxes you tick it could read or change your company's data, move money, file tax returns, message
+> people in your name and keep running while nobody is signed in — and send what it can read to the sites you
+> allow. Continue only if you got this publisher's key through a channel you already trust. Only an owner can
+> install it.
+
+**Updates** are signed by the same publisher key (another key is a different plugin). A new version that
+asks for more permissions or sites installs with the new ones **off** (`pending`) until an owner or admin
+accepts the difference; removed permissions apply at once. **Uninstalling** deletes the plugin's settings,
+secrets, storage, queued work and background grant. A **kill switch** on the plugin page stops its
+background work (events, schedules, webhooks) at once: the three background permissions are revoked,
+queued work and webhook addresses are dropped, the grant is deleted and the company key rotated.
+
+Every install, update, consent, run of an action and background job is written to the audit log with the
+plugin's id; installs, updates and new permissions are emailed to owners and admins.
+
+## Permissions
+
+| Permission | Group | Risk | What it allows |
+| --- | --- | --- | --- |
+| `customers.read` | Customers and suppliers | medium | See customers, suppliers and their contact details |
+| `customers.write` | Customers and suppliers | medium | Create and edit customers and suppliers |
+| `sales.read` | Sales | medium | See invoices, credit notes, quotes and recurring invoices |
+| `sales.write` | Sales | medium | Create and edit drafts (never issue) |
+| `sales.issue` | Sales | critical | Issue tax invoices and credit notes (numbered, final) |
+| `purchases.read` | Purchases | medium | See expenses, bills and purchase orders |
+| `purchases.write` | Purchases | medium | Create and edit expenses and purchase orders |
+| `payments.read` | Money | high | See payments received and paid, and balances due |
+| `payments.record` | Money | critical | Record payments against invoices |
+| `payments.provider` | Money | critical | Act as an online-payment provider: create payment links, report payments |
+| `payments.refund` | Money | critical | Start refunds through the provider |
+| `bank.read` | Bank | high | See bank accounts, balances and transactions |
+| `bank.reconcile` | Bank | high | Match and categorise bank transactions |
+| `ledger.read` | Accounting | medium | See the ledger, reports and budgets |
+| `ledger.write` | Accounting | high | Post manual journals |
+| `tax.read` | Tax | high | See VAT and Corporate Tax returns and figures |
+| `tax.file` | Tax | critical | Act as a tax-filing integrator: submit returns to the FTA |
+| `payroll.read` | Payroll | critical | See employees, salaries, IBANs and WPS files |
+| `payroll.write` | Payroll | high | Edit payroll runs (not pay them) |
+| `files.read` | Files | high | Open uploaded documents, receipts and contracts |
+| `files.write` | Files | medium | Upload and attach files |
+| `crm.read` | CRM | medium | See deals, notes, tasks, calls and campaigns |
+| `crm.write` | CRM | medium | Create and edit deals, notes and tasks |
+| `email.send` | Messages | high | Send email in the company's name |
+| `ai.use` | AI | high | Send company data to the company's AI provider (spends its credit) |
+| `ai.tools` | AI | high | Offer tools to the in-app assistant |
+| `events.receive` | Automation | medium | Be told when records change (only those it may read) |
+| `jobs.background` | Automation | high | Run on a schedule and on events while nobody is signed in |
+| `webhooks.receive` | Automation | high | Receive calls from the internet at its own address |
+| `export.bulk` | Data | high | Read whole lists at once (exports) |
+| `net:<host>` | Internet | high | Send HTTPS requests to that exact site |
+| `ui.extend` | Interface | low | Add buttons, a settings page and dashboard widgets |
+| `secrets.store` | Secrets | medium | Keep its own API keys (encrypted, only it can read them) |
+
+`export.bulk`, `files.write` and `payments.refund` are part of the catalogue so manifests can ask for them,
+but no host function uses them yet: granting them gives nothing today.
+
+**Never grantable:** the company key or any member's key, passwords, sessions or tokens, the company's own
+bank, Stripe, SMTP, AI or ASP credentials (the host uses them on the plugin's behalf), the audit log, other
+companies, users and roles, other plugins and the trust list, SQL, files, raw sockets, wildcard or private
+network access, and acting as a member while nobody is signed in.
+
+## How permissions are enforced
+
+- **Inside the host.** Every host function is linked, but each refuses (`permission_denied`) unless its
+  permission is granted; every call is checked again against the grant as it is now, the company and — for
+  a button a member pressed — that member's role
+  (the effective right is the intersection). A background job acts with the plugin's grant only, capped at
+  the accountant role.
+- **Critical actions** (`sales.issue`, `payments.record`, `payments.refund`, `tax.file`, bulk email) from a
+  button ask the member to confirm each time; from background work they need the critical permission and are
+  logged as such (`plugin.critical`). An action the manifest marks `critical` asks before it runs; any
+  other action that reaches a critical change without the member's confirmation stops there with
+  `409 confirmation_required` and a summary of the change, and the app asks and runs it again. Reading
+  (even payroll, a critical permission) never needs a confirmation. A plugin tool called by the AI
+  assistant cannot make critical changes at all.
+- **Internet** requests go through the host: HTTPS on port 443 only, the exact host must be granted, data
+  residency applies, redirects are handed back to the plugin and never followed, private, loopback and
+  metadata addresses are refused when dialling, at most 20 requests per call, 1 MiB out, 2 MiB in and
+  15 seconds each. Every request is logged (host and status) to the `security` log target.
+- **Data the plugin returns** to the AI assistant or the screen is treated as data, never as instructions,
+  and shown under the plugin's name.
+- **Limits** per call: 32 MiB of memory, 20 seconds (host calls included), 1 MiB of output; a fresh
+  sandbox (Extism on Wasmtime, no WASI: no files, clock, environment or sockets) per call and company.
+  The plugin's own storage holds 256 KiB.
+- **Background work** needs `PLUGIN_KEY` on the server: the company key is sealed for the plugin when an
+  owner or admin grants `jobs.background`, `events.receive` or `webhooks.receive`, as for the autonomous
+  assistant ([OUTREACH.md](OUTREACH.md)): a token of kind `plugin` whose secret is wrapped under
+  HKDF(`PLUGIN_KEY`, token id). Unlike AI connectors it does not need AI switched on (it is its own
+  consent; switching AI off leaves it), it acts with the granting member's role capped at accountant and
+  ends when that member leaves the company. Revoking all three, the kill switch or uninstalling deletes
+  that grant and rotates the company key; a replaced `PLUGIN_KEY` revokes every grant at start-up (the key
+  rotates at the next owner or admin visit). Jobs run every few seconds on every instance and during
+  `automation/run`; an event or webhook job is tried three times. Events carry identifiers only (the thin
+  webhook payload), and only for records the plugin may read; a received webhook body is stored encrypted
+  under `PLUGIN_KEY` and deleted once handled.
+
+## Writing a plugin
+
+A plugin is a WebAssembly module built with the [Extism PDK](https://extism.org/docs/concepts/pdk) for
+Rust, JavaScript, Go, Python or another supported language, plus a manifest. Fiscenvo's host functions are in
+`plugins/sdk` (Rust) with an example in `plugins/examples/hello`. Build, then pack and sign with the `fiscenvo-plugin` tool (`cargo build --release --bin fiscenvo-plugin`
+in `backend/`):
+
+```sh
+cargo build --release --target wasm32-unknown-unknown
+fiscenvo-plugin keygen > publisher.key            # once; keep it secret (the public key goes to stderr)
+fiscenvo-plugin pack manifest.json target/wasm32-unknown-unknown/release/plugin.wasm publisher.key > plugin.fpk
+fiscenvo-plugin verify plugin.fpk                 # signature, id, version, permissions
+```
+
+`pack` writes the key's public half into the manifest's `publisher.key`, checks the manifest as the server
+does and signs the exact bytes it packs. With the Rust SDK, bring its PDK into scope for `#[plugin_fn]`:
+`use fiscenvo_plugin_sdk::{self as fiscenvo, extism_pdk, plugin_fn, FnResult, Json};`.
+
+### Manifest
+
+```json
+{
+  "id": "ae.example.telr",
+  "name": "Telr payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Example LLC", "key": "<Ed25519 public key, base64>" },
+  "description": { "en": "…", "ar": "…" },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates a Telr payment link for an invoice" },
+    { "id": "net:secure.telr.com", "required": true, "reason": "Telr's payment API" },
+    { "id": "secrets.store", "required": true, "reason": "Your Telr store id and key" }
+  ],
+  "settings": [
+    { "key": "store_id", "type": "string", "label": { "en": "Store ID", "ar": "…" } },
+    { "key": "auth_key", "type": "secret", "label": { "en": "Authentication key", "ar": "…" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED", "USD"] } },
+  "actions": [{ "id": "sync", "context": "invoice", "label": { "en": "Check payment", "ar": "…" }, "critical": false }],
+  "events": ["invoice.issued"],
+  "schedules": [{ "id": "poll", "every_minutes": 60 }],
+  "webhooks": ["notify"],
+  "ai_tools": [],
+  "widgets": []
+}
+```
+
+### Extension points
+
+| Point | The plugin exports | When it runs |
+| --- | --- | --- |
+| Actions | `action` | A member presses its button on an invoice, customer, expense, bank line, return or the dashboard |
+| Settings | (manifest only) | The plugin page shows a form from `settings`; secrets are write-only |
+| Events | `on_event` | After a matching event (the webhook catalogue in [WEBHOOKS.md](WEBHOOKS.md)) |
+| Schedules | `on_schedule` | When due, during the automation run |
+| Webhooks | `on_webhook` | A call to `/api/plugin-hooks/:install/:name/:secret` (the plugin verifies the sender's signature) |
+| Payment provider | `payment_create`, `payment_status` | *Pay online* on an invoice; payments found are recorded on it |
+| Filing integrator | `filing_submit`, `filing_status` | *Submit* on an approved return |
+| AI tools | `ai_tool` | The in-app assistant calls a tool the plugin declares |
+| Widgets | `widget` | The dashboard shows a number, a short list or a small table |
+
+Manifest rules: `id` is reverse-domain (`ae.example.telr`), `version` is semver, setting keys, action,
+schedule, webhook, tool and widget ids are `snake_case` (40 characters); `type: "select"` needs
+`options`, a `secret` setting needs `secrets.store`; actions and widgets need `ui.extend`, `events` (names
+from [WEBHOOKS.md](WEBHOOKS.md)) `events.receive`, `schedules` (5 minutes to a week) `jobs.background`,
+`webhooks` `webhooks.receive`, `provides.payment` `payments.provider`, `provides.filing` `tax.file`,
+`ai_tools` (`{ name, description, input_schema }`, an object schema) `ai.tools`.
+
+### Exports
+
+All exports take and return JSON.
+
+| Export | Input | Output |
+| --- | --- | --- |
+| `action` | `{ action, context, record_id?, role }`; `record_id` is the record's UUID, or `"<kind>/<period_start>"` for a tax return (e.g. `vat/2026-01-01`), absent on the dashboard | `{ message?, link?, table?: { columns, rows } }`: text up to 2,000 characters, an https link, up to 200 rows of scalars |
+| `widget` | `{ widget }` | a number or string, or `{ value, caption? }` (a big number); an array of strings or flat objects (a list, 20 items); `{ columns, rows }` (a table, 20 rows). Anything else shows nothing |
+| `payment_create` | `{ invoice_id, number, amount, currency, description }` (`amount`: the amount due, a decimal string) | `{ reference, url }`: the provider's reference and an https link on one of its granted hosts |
+| `payment_status` | `{ reference }` | `{ status: "paid" \| …, amount, currency?, date: "YYYY-MM-DD", reference }`: a `paid` answer is recorded once per `reference` (method 54), never above the amount due |
+| `filing_submit` | the return's export JSON (`GET …/export?format=json`) | `{ status: "submitted" \| "filed" \| "rejected", id?, reference?, message? }` |
+| `filing_status` | `{ id }` (the `id` `filing_submit` returned) | as `filing_submit`; asked when someone opens a submitted return |
+| `on_event` | `{ event, data }` (the thin event: `object`, `id`, `number`, `status`) | ignored |
+| `on_schedule` | `{ schedule }` | ignored |
+| `on_webhook` | `{ webhook, headers, body }` (the body as text) | ignored |
+| `ai_tool` | `{ tool, input }` | any JSON: the assistant receives it as untrusted data under the plugin's name |
+
+### Host functions
+
+Each takes one JSON string and answers `{ "ok": value }` or `{ "error": code, "message", "fields"? }`
+(`permission_denied`, `validation_failed`, `confirmation_required`, `http_failed`, …); the SDK turns the
+latter into `Err`.
+
+| Function | Permission | Argument → `ok` |
+| --- | --- | --- |
+| `log` | – | `{ level, message }` → `null` (server log only) |
+| `setting` | – | `{ key }` → the value or `null` |
+| `secret` | `secrets.store` | `{ key }` → the secret or `null` |
+| `storage_get`, `storage_set` | – | `{ key }` → the value; `{ key, value }` stores it (`null` deletes) |
+| `http` | `net:<host>` | `{ method?, url, headers?, body? }` → `{ status, headers, body }` |
+| `read` | per operation | `{ op, input }` → the operation's answer |
+| `write` | per operation | `{ op, input }` → the operation's answer |
+| `ai` | `ai.use` (AI switched on) | `{ system?, prompt, schema }` → JSON matching `schema` |
+| `notify` | `email.send` | `{ subject, message }` → `null`: emails the company's owners and admins under the plugin's name (10 an hour) |
+
+`read` and `write` call the same functions as the app and the assistant (their input is the assistant
+tool's input, as MCP `tools/list` describes it), so validation, roles and the audit apply:
+
+| Permission | Operations |
+| --- | --- |
+| `customers.read` | `search_customers` |
+| `customers.write` | `create_customer`, `update_customer` |
+| `sales.read` | `list_invoices`, `get_invoice`, `list_quotes`, `list_recurring` |
+| `sales.write` | `create_invoice_draft`, `update_invoice_draft`, `create_quote` |
+| `sales.issue` | `issue_invoice` (critical) |
+| `purchases.read` | `list_expenses`, `list_purchase_orders`, `list_inbound_invoices` |
+| `purchases.write` | `create_expense`, `update_expense`, `create_purchase_order` |
+| `payments.read` | `list_payments` |
+| `payments.record` | `record_payment` (critical) |
+| `bank.read` | `list_bank_accounts`, `list_bank_transactions` |
+| `bank.reconcile` | `categorise_bank_transaction`, `reconcile_bank_transaction` |
+| `ledger.read` | `get_profit_and_loss`, `get_balance_sheet`, `get_trial_balance`, `get_account_ledger`, `list_budgets`, `get_budget_vs_actual`, `list_fixed_assets` |
+| `ledger.write` | `create_journal_entry` |
+| `tax.read` | `get_vat_return`, `get_tax_deadlines` |
+| `payroll.read` | `list_employees`, `get_payroll_summary` (owners and admins only) |
+| `payroll.write` | `create_payroll_run` |
+| `files.read` | `list_files`, `get_file` (`{ id }` → `{ file, data_base64 }`, up to 5 MiB) |
+| `crm.read` | `list_customer_timeline`, `list_deals`, `list_my_tasks` |
+| `crm.write` | `add_customer_note`, `create_task`, `create_deal`, `move_deal_stage` |
+
+## API
+
+Plugin endpoints are for people only: API tokens and chat links get `403`. Package problems are
+`422` with field `package`: `invalid` (not base64), `too_large` (manifest 64 KiB, module 5 MiB),
+`not_wasm`, `manifest_invalid` (with the manifest's own field errors as `manifest.<path>`) or
+`bad_signature`.
+
+A package travels as JSON: `{ "manifest": "<base64 of the exact manifest.json bytes>", "wasm": "<base64>",
+"signature": "<base64, 64 bytes: Ed25519 over SHA-256(manifest bytes) ‖ SHA-256(wasm)>" }` (`.fpk` files are
+this JSON).
+
+| Method | Path | Role | Body → Response |
+| --- | --- | --- | --- |
+| GET | `/api/plugins/policy` | signed in | `{ policy: "off" \| "verified" \| "any", background: bool, catalog: [{ id, group, risk, critical }] }` |
+| POST | `/api/companies/:cid/plugins/inspect` | admin | `{ package }` → `{ manifest, verified, publisher, package_hash, permissions: [{ id, required, reason, group, risk, critical }], hosts: [string], combos: [{ code, permissions: [id] }], installed: null \| { id, version, granted }, added: [id], removed: [id] }`; nothing is stored |
+| POST | `/api/companies/:cid/plugins` | admin (owner for critical or unverified) | `{ package, granted: [id], accept_risks?: bool }` → `201 Install` (an update of the installed plugin of that id keeps the grants it still asks for, new ones go to `pending`, `granted` is ignored); `422 granted: required_missing \| invalid \| residency_blocked`, `422 accept_risks: required`, `403 owner_required`, `409 unverified_forbidden \| plugins_off \| revoked \| other_publisher \| background_unavailable` (a background permission without `PLUGIN_KEY`) |
+| GET | `/api/companies/:cid/plugins` | admin | `[Install]` |
+| GET | `/api/companies/:cid/plugins/:id` | admin | `Install` |
+| PUT | `/api/companies/:cid/plugins/:id/permissions` | admin (owner for critical, or any new grant of an unverified plugin) | `{ granted: [id] }` → `Install`: pending ones in `granted` are accepted (the others stay pending), granted ones left out are revoked; the same `422`/`403` as installing |
+| PUT | `/api/companies/:cid/plugins/:id/settings` | admin | `{ values: {…}, secrets: {…} }` → `Install`: `values` replace the settings, the `secrets` given are set (write-only; needs `secrets.store`); `422 values.<key> \| secrets.<key>: invalid \| permission_missing` |
+| PUT | `/api/companies/:cid/plugins/:id/enabled` | admin | `{ enabled }` → `Install` |
+| POST | `/api/companies/:cid/plugins/:id/kill` | admin | stops background work: revokes the background permissions, drops queued work and webhook addresses, deletes the grant, rotates the key → `Install` |
+| DELETE | `/api/companies/:cid/plugins/:id` | admin | `204` |
+| GET | `/api/companies/:cid/plugins/actions?context=invoice` | accountant | `[{ install, plugin, name, action, context, label, critical }]` for that context (`invoice`, `customer`, `expense`, `bank_line`, `filing`, `dashboard`), from runnable plugins granted `ui.extend` |
+| POST | `/api/companies/:cid/plugins/:id/actions/:action` | accountant | `{ record_id?, confirm?: bool }` → `{ message?, link?, table?: { columns, rows } }`; `409 { error: "confirmation_required", message, summary }` for a critical action or change without `confirm`; `409 plugin_disabled` (off, revoked or not allowed by the policy), `502 plugin_failed` |
+| GET | `/api/companies/:cid/plugins/widgets` | viewer | `[{ install, plugin, name, widget, title, data }]` (`data` as the `widget` export above, `null` when it failed) |
+| GET | `/api/companies/:cid/plugins/providers?kind=payment` | accountant | `[{ install, plugin, name, currencies }]`; `kind=filing` → `[{ install, plugin, name }]` |
+| POST | `/api/plugin-hooks/:install/:name/:secret` | public | queued for the plugin's `on_webhook`; `202`; `404` for an unknown address or a plugin without background work; 256 KiB, 120 a minute |
+
+*Pay online* on an invoice takes the provider: `POST …/invoices/:id/payment-link` with
+`{ "provider": "<install id>" }` (empty body or `{}`: Stripe), see [API.md](API.md#online-payments-stripe).
+A filing plugin is chosen in the filing provider setting as `provider: "plugin:<install id>"`.
+
+```ts
+type Install = { id: string; plugin_id: string; name: string; version: string; description: { en: string; ar?: string };
+  publisher: { name: string; key: string }; verified: boolean; enabled: boolean; background: boolean;
+  granted: string[]; pending: string[] /* asked by an update, not yet accepted */;
+  settings: { key: string; type: "string" | "secret" | "number" | "boolean" | "select"; label: { en: string; ar?: string };
+              options?: string[]; value?: unknown; set?: boolean /* secrets */ }[];
+  actions: { id: string; context: string; label: { en: string; ar?: string } }[];
+  provides: { payment?: { currencies: string[] }; filing?: object };
+  webhooks: { name: string; url: string | null /* shown to admins; null without PLUGIN_KEY */ }[];
+  installed_by: string | null; installed_at: string; updated_at: string;
+  // Also: permissions (as in inspect), revoked, runnable, widgets, events, schedules, ai_tools.
+};
+```
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PLUGINS` | `any` | `off` (no plugin installs or runs), `verified` (trusted publishers only) or `any` |
+| `PLUGIN_TRUSTED_KEYS` | – | Publisher keys (base64 Ed25519, comma-separated) the operator trusts, on top of the built-in Fiscenvo key |
+| `PLUGIN_REVOKED` | – | Publisher keys (base64) or package hashes (hex, as `fiscenvo-plugin verify` prints) that may not install or run |
+| `PLUGIN_KEY` | – (no background work) | 64 hex characters (`openssl rand -hex 32`): wraps background grants, received webhook bodies and webhook secrets. Keep it out of database backups; replacing it revokes every grant |
+
+Limitations: compiled modules are cached per package (32 at most per instance), instances are not; a
+plugin's payment link is not cancelled at its provider when a newer link replaces it (it is still
+checked for a day, like Stripe's); an action that stopped for a confirmation runs again from the start
+once confirmed, so its earlier, non-critical steps run twice.

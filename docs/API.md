@@ -31,14 +31,17 @@ Each module documents its own endpoints and behaviour:
 | Assistant in Telegram and WhatsApp (webhooks under `/api/messengers`) | [MESSENGERS.md](MESSENGERS.md) |
 | AI phone calls (Twilio media streams and callbacks under `/api/calls`) | [CALLS.md](CALLS.md) |
 | AI outreach campaigns (email, calls, replies) | [OUTREACH.md](OUTREACH.md) (endpoints below) |
+| Plugins: packages, consent, actions, widgets, providers, webhooks in (`/plugins`, `/api/plugin-hooks`; session only) | [PLUGINS.md](PLUGINS.md#api) |
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
-reminders, bank rules and management packs (`packs: {sent, failed}`, [REPORTS.md](REPORTS.md)). The app calls it when a member opens it; an API token with the full scope can
+reminders and bank rules, plus the company's due plugin jobs (each with its plugin's own background grant;
+the answer's `plugins` counts them) and management packs (`packs: {sent, failed}`, [REPORTS.md](REPORTS.md)). The app calls it when a member opens it; an API token with the full scope can
 call it from a scheduler (it issues and emails due invoices). The server never holds a company key on its own, except for companies with linked messenger
-chats ([MESSENGERS.md](MESSENGERS.md)) or the autonomous assistant on ([OUTREACH.md](OUTREACH.md)).
-When an owner or admin opens a company whose messenger links or assistant grant were revoked because
-`MESSENGER_KEY` or `AGENT_KEY` was replaced, this call rotates the company key once instead and answers
+chats ([MESSENGERS.md](MESSENGERS.md)), the autonomous assistant on ([OUTREACH.md](OUTREACH.md)) or a
+plugin granted background work ([PLUGINS.md](PLUGINS.md)).
+When an owner or admin opens a company whose messenger links or assistant or plugin grants were revoked
+because `MESSENGER_KEY`, `AGENT_KEY` or `PLUGIN_KEY` was replaced, this call rotates the company key once instead and answers
 `{ "rotated": true }`; automation runs on the next call.
 
 ### Bank feeds (session only; no API token reaches these)
@@ -965,9 +968,10 @@ type TaxSettings = {
 `GET /api/companies/:cid/tax-settings`, `PUT` (admin+) with the same shape minus `configured`.
 
 Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/filing-provider`:
-`{ provider: "manual" | "http", endpoint_url?, api_key?, has_api_key }`.
+`{ provider: "manual" | "http" | "plugin:<install id>", endpoint_url?, api_key?, has_api_key }`.
 `manual` = export and file on EmaraTax yourself. `http` = bridge to an FTA-approved tax integrator (see
-`docs/TAX-FILING.md`).
+`docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md)):
+*Submit* calls its `filing_submit`; opening a `submitted` return asks its `filing_status`.
 
 ## Filings (VAT returns and Corporate Tax)
 
@@ -1201,7 +1205,7 @@ Use a **restricted key** with write access to Prices and Payment Links and read 
 
 ```ts
 type OnlinePayment = {
-  provider: "stripe"; url: string; amount: string; currency: string;
+  provider: "stripe" | `plugin:${string}`; url: string; amount: string; currency: string;
   active: boolean; created_at: string; last_checked_at?: string;
 };
 // Invoice gains: online_payment?: OnlinePayment
@@ -1210,14 +1214,15 @@ type OnlinePayment = {
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| POST | `/api/companies/:cid/invoices/:id/payment-link` | – | `Invoice` with an active `online_payment` for the current amount due (accountant+; issued invoices with `due > 0`; a previous link is first synced, then deactivated, so `409 conflict` when it was already paid). `409 payments_not_configured` when Stripe is not set up. |
+| POST | `/api/companies/:cid/invoices/:id/payment-link` | `{ provider?: "<plugin install id>" }` (optional; empty or `{}` = Stripe) | `Invoice` with an active `online_payment` for the current amount due (accountant+; issued invoices with `due > 0`; a previous link is first synced, then deactivated, so `409 conflict` when it was already paid). `409 payments_not_configured` when Stripe is not set up; a plugin that is not a runnable payment provider: `422 provider: invalid` or `409 provider_unavailable`. |
 | DELETE | `/api/companies/:cid/invoices/:id/payment-link` | – | `Invoice` (link deactivated) |
 | POST | `/api/companies/:cid/payments/sync` | – | `{ recorded: number }`: checks every invoice with an active link (the client calls this when it opens the invoice list or the dashboard) |
 
 `GET /api/companies/:cid/invoices/:id` also syncs that invoice's link, at most once a minute. Recording a
 manual payment deactivates a link whose amount no longer matches the amount due. A replaced or deactivated
 link is still synced for 24 hours (a Checkout session opened on it can still be paid); each Stripe payment
-is recorded once, by its payment intent id.
+is recorded once, by its payment intent id. A payment plugin's link is synced through its `payment_status`
+and each payment it reports is recorded once by the provider's reference (never more than is due).
 
 ## AI agent (chat)
 

@@ -80,7 +80,7 @@ async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Doc> {
     decode(ctx, &r)
 }
 
-async fn load_file(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<u8>> {
+pub(crate) async fn load_file(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<u8>> {
     let enc: Vec<u8> =
         sqlx::query_scalar("SELECT file_enc FROM documents WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL")
             .bind(id)
@@ -117,7 +117,7 @@ async fn save_in(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, d: &Doc) -> AppR
     Ok(())
 }
 
-async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+pub(crate) async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
         "SELECT id, status, mime, size, data, created_at FROM documents WHERE company_id = $1 AND deleted_at IS NULL \
          ORDER BY created_at DESC",
@@ -168,7 +168,7 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<U
     Ok((StatusCode::CREATED, Json(out(&doc))).into_response())
 }
 
-async fn read(
+pub(crate) async fn read(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,

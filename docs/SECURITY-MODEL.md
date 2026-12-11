@@ -7,8 +7,9 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
 
 1. A stolen database (dump, backup, replica, leaked volume) reveals no business data.
 2. Stolen server secrets plus a stolen database still reveal no business data: there is no master key.
-   One opt-in exception: a company that links Telegram or WhatsApp chats lets the server open its key
-   for those chats (see [Messenger links](#messenger-links-telegram-whatsapp)).
+   Opt-in exceptions: a company that links Telegram or WhatsApp chats lets the server open its key
+   for those chats (see [Messenger links](#messenger-links-telegram-whatsapp)); so do the autonomous
+   assistant and plugins granted background work (see [Plugins](#plugins)).
 3. Access to a company is cryptographic. Removing a member removes their ability to decrypt.
 4. A stolen session cookie is useless on another device.
 5. Every security-relevant action leaves an audit record.
@@ -191,7 +192,7 @@ What can make data leave the country is processing by outside services. With `DA
 server sends company data only to the hosts listed in `RESIDENCY_ALLOWED_HOSTS` (exact host names, for
 example an in-country AI gateway, your ASP and your SMTP server):
 
-- every outgoing call (AI, speech, Stripe, GLEIF, ASP, filing bridge, email) is checked against the list
+- every outgoing call (AI, speech, Stripe, GLEIF, ASP, filing bridge, email, plugins) is checked against the list
   in one place (`Config::residency_check`); a call to any other host fails with `403 residency_blocked`
   before a connection is opened;
 - settings refuse such providers when saved (`422`, field error `residency_blocked`), and the web app
@@ -260,6 +261,51 @@ the assistant is on.**
   next time an owner or admin opens it.
 - Mailbox credentials (IMAP) are sealed with the company key; replies are stored sealed; the audit log
   records that a message went out, never its content.
+
+## Plugins
+
+Plugins ([PLUGINS.md](PLUGINS.md)) are third-party code that runs inside the server, so they are boxed
+in by the host, not trusted:
+
+- **Signed packages.** Ed25519 over SHA-256(manifest bytes) ‖ SHA-256(wasm); a broken signature is refused.
+  A key on the trusted list (the built-in Fiscenvo key plus `PLUGIN_TRUSTED_KEYS`) makes the publisher
+  *verified*. An unverified one needs an owner who ticks "I understand the risks"; `PLUGINS=verified`
+  refuses them and `PLUGINS=off` disables plugins. Keys and package hashes on `PLUGIN_REVOKED` neither
+  install nor run. An update must carry the installed plugin's publisher key.
+- **Consent per permission.** One box per permission and per internet host; required ones must be ticked;
+  critical ones (and anything for an unverified publisher) only by an owner. Risky pairs (payroll, bank,
+  files or tax data with internet access; critical permissions with background work) are pointed out. An
+  update's new permissions wait (`pending`) until an owner or admin accepts them; removed ones end at once.
+  Installs, updates asking for more and new grants are audited and emailed to owners and admins.
+- **Sandbox.** WebAssembly (Wasmtime through Extism) without WASI: no files, clock, environment or
+  sockets. A fresh instance per call and company, 32 MiB of memory, 20 seconds, 1 MiB of output.
+- **Host functions re-check every call:** the grant as it is now (switched off, revoked or killed takes
+  effect at the next call), the permission of the function, and for a member's button that member's role
+  (the effective right is the intersection). Reads and writes go through the app's own functions, so
+  validation, roles and audit apply as for a person. Critical changes from a button need the member's
+  confirmation each time (`409 confirmation_required` with a summary), from background work they are
+  audited as `plugin.critical`.
+- **Internet:** https on port 443 to an exact granted host only (no wildcards, IP addresses or local
+  names in manifests), data residency checked, private, loopback and metadata addresses refused when
+  dialling, redirects never followed, 20 requests per call, 1 MiB out, 2 MiB in, 15 seconds each. Each
+  request is logged to the `security` target with the host and status.
+- **Data:** settings, write-only secrets and the plugin's own storage (256 KiB) are sealed with the
+  company key and re-encrypted on rotation. What a plugin returns is data: action and widget output is
+  reduced to text, https links and small tables, payment and filing answers are validated, and tool
+  output given to the AI assistant is wrapped as untrusted data under the plugin's name. A payment plugin
+  never records more than is due, and each provider reference once.
+- **Background work** (events, schedules, webhooks in) needs `PLUGIN_KEY`: a token of kind `plugin` with
+  its own key pair, the company key sealed to it, its secret wrapped under HKDF(`PLUGIN_KEY`, token id)
+  with a key fingerprint, as for the autonomous assistant. It does not need AI switched on (granting
+  background work is its own consent), acts with the granting member's role capped at accountant, and
+  stops when that member leaves. The kill switch, revoking the background permissions or uninstalling
+  deletes the grant and rotates the company key; replacing `PLUGIN_KEY` revokes every grant at start-up.
+  Queued work holds identifiers only (thin events as webhooks send them); a received webhook body is
+  encrypted under HKDF(`PLUGIN_KEY`, job id) and deleted once handled. Webhook addresses carry a secret
+  derived from `PLUGIN_KEY`; only its hash is stored.
+- **Never grantable:** company or member keys, passwords, sessions and tokens, the company's own bank,
+  Stripe, SMTP, AI or ASP credentials, the audit log, other companies, users and roles, other plugins and
+  the trust list, SQL, files, raw sockets. API tokens never reach `/plugins` endpoints.
 
 ## Email, AI and data export
 

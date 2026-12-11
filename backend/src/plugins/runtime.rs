@@ -1,0 +1,684 @@
+//! The sandbox: an Extism (Wasmtime) instance per call and company, without WASI (no files, clock or
+//! sockets), with memory and time limits, and the host functions a plugin reaches the books through.
+//! Every host call re-reads the plugin's grant and checks the permission it needs; a member's call is
+//! also limited by that member's role, background work by the accountant role at most.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use base64::Engine;
+use extism::{CompiledPlugin, Function, PTR, Plugin, PluginBuilder, UserData};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::{Install, manifest};
+use crate::company::{CompanyCtx, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::registry::{self, Access};
+use crate::{AppState, ai, documents, invoices, mail};
+
+/// 64 KiB pages: 32 MiB of linear memory.
+const MEMORY_PAGES: u32 = 512;
+/// Wall time of one call, host calls included (checked whenever the module runs).
+const TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_OUTPUT: usize = 1024 * 1024;
+const HTTP_CALLS: u32 = 20;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_REQUEST_MAX: usize = 1024 * 1024;
+const HTTP_RESPONSE_MAX: usize = 2 * 1024 * 1024;
+/// The plugin's own storage, all keys together.
+const STORAGE_MAX: usize = 256 * 1024;
+const FILE_MAX: usize = 5 * 1024 * 1024;
+const HOST_FUNCTIONS: [&str; 10] =
+    ["log", "setting", "secret", "storage_get", "storage_set", "http", "read", "write", "ai", "notify"];
+
+/// Agent tools reachable through `read` (read access) and `write` (the others), each behind one
+/// permission. They are the same functions the app and the assistant use: validation, roles and audit
+/// apply as for a person.
+const OPS: &[(&str, &str)] = &[
+    ("search_customers", "customers.read"),
+    ("list_invoices", "sales.read"),
+    ("get_invoice", "sales.read"),
+    ("list_quotes", "sales.read"),
+    ("list_recurring", "sales.read"),
+    ("list_expenses", "purchases.read"),
+    ("list_purchase_orders", "purchases.read"),
+    ("list_inbound_invoices", "purchases.read"),
+    ("list_bank_accounts", "bank.read"),
+    ("list_bank_transactions", "bank.read"),
+    ("get_profit_and_loss", "ledger.read"),
+    ("get_balance_sheet", "ledger.read"),
+    ("get_trial_balance", "ledger.read"),
+    ("get_account_ledger", "ledger.read"),
+    ("list_budgets", "ledger.read"),
+    ("get_budget_vs_actual", "ledger.read"),
+    ("list_fixed_assets", "ledger.read"),
+    ("get_vat_return", "tax.read"),
+    ("get_tax_deadlines", "tax.read"),
+    ("list_employees", "payroll.read"),
+    ("get_payroll_summary", "payroll.read"),
+    ("list_customer_timeline", "crm.read"),
+    ("list_deals", "crm.read"),
+    ("list_my_tasks", "crm.read"),
+    ("create_customer", "customers.write"),
+    ("update_customer", "customers.write"),
+    ("create_invoice_draft", "sales.write"),
+    ("update_invoice_draft", "sales.write"),
+    ("create_quote", "sales.write"),
+    ("issue_invoice", "sales.issue"),
+    ("create_expense", "purchases.write"),
+    ("update_expense", "purchases.write"),
+    ("create_purchase_order", "purchases.write"),
+    ("record_payment", "payments.record"),
+    ("create_journal_entry", "ledger.write"),
+    ("add_customer_note", "crm.write"),
+    ("create_task", "crm.write"),
+    ("create_deal", "crm.write"),
+    ("move_deal_stage", "crm.write"),
+    ("categorise_bank_transaction", "bank.reconcile"),
+    ("reconcile_bank_transaction", "bank.reconcile"),
+    ("create_payroll_run", "payroll.write"),
+    // Not agent tools: answered below.
+    ("list_payments", "payments.read"),
+    ("list_files", "files.read"),
+    ("get_file", "files.read"),
+];
+
+/// Who started the call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trigger {
+    /// A member pressed a button or opened a page: their role applies; critical operations need
+    /// `confirmed` (the member confirmed this run).
+    Member { confirmed: bool },
+    /// Events, schedules and webhooks, with the plugin's background grant (accountant at most).
+    Background,
+}
+
+/// What a call returned, or the critical operation it stopped at for want of a confirmation.
+pub struct Outcome {
+    pub value: Value,
+    pub confirm: Option<String>,
+}
+
+/// Per-call state the host functions see (Extism host context).
+struct Host {
+    st: AppState,
+    ctx: CompanyCtx,
+    install: Uuid,
+    plugin: String,
+    name: String,
+    trigger: Trigger,
+    rt: tokio::runtime::Handle,
+    confirm: Mutex<Option<String>>,
+    http_calls: AtomicU32,
+}
+
+fn failed(message: impl Into<String>) -> AppError {
+    let m: String = message.into();
+    AppError::new(StatusCode::BAD_GATEWAY, "plugin_failed", m.chars().take(300).collect::<String>())
+}
+
+fn denied(what: &str) -> AppError {
+    AppError::new(StatusCode::FORBIDDEN, "permission_denied", format!("The plugin may not {what}"))
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+/// Compiled modules by package hash: instances are still fresh for every call.
+static COMPILED: LazyLock<Mutex<HashMap<String, Arc<CompiledPlugin>>>> = LazyLock::new(Default::default);
+
+fn functions() -> Vec<Function> {
+    HOST_FUNCTIONS
+        .iter()
+        .map(|&name| {
+            Function::new(name, [PTR], [PTR], UserData::new(()), move |plugin, inputs, outputs, _| {
+                let host = plugin.host_context::<Arc<Host>>()?.clone();
+                let raw: String = plugin.memory_get_val(&inputs[0])?;
+                let arg: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                // A blocking-pool thread: waiting here for the database or the network is fine.
+                let reply = match host.rt.block_on(dispatch(&host, name, arg)) {
+                    Ok(v) => json!({ "ok": v }),
+                    Err(e) => error_json(e),
+                };
+                plugin.memory_set_val(&mut outputs[0], reply.to_string())?;
+                Ok(())
+            })
+        })
+        .collect()
+}
+
+fn error_json(e: AppError) -> Value {
+    match e {
+        AppError::Api { code, message, .. } => json!({ "error": code, "message": message }),
+        AppError::Validation(fields) => {
+            let fields: Map<String, Value> = fields.into_iter().map(|(k, c)| (k, json!(c))).collect();
+            json!({ "error": "validation_failed", "fields": fields })
+        }
+        AppError::Internal(detail) => {
+            tracing::warn!("plugin host call failed: {detail}");
+            json!({ "error": "internal" })
+        }
+    }
+}
+
+async fn compiled(st: &AppState, hash: &str) -> AppResult<Arc<CompiledPlugin>> {
+    if let Some(c) = COMPILED.lock().expect("cache").get(hash) {
+        return Ok(c.clone());
+    }
+    let wasm: Vec<u8> = sqlx::query_scalar("SELECT wasm FROM plugin_packages WHERE hash = $1")
+        .bind(hash)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let c = tokio::task::spawn_blocking(move || {
+        let manifest = extism::Manifest::new([extism::Wasm::data(wasm)])
+            .with_memory_max(MEMORY_PAGES)
+            .with_timeout(TIMEOUT)
+            .disallow_all_hosts();
+        CompiledPlugin::new(
+            PluginBuilder::new(manifest).with_wasi(false).with_functions(functions()).with_cache_disabled(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("plugin compile task: {e}")))?
+    .map_err(|e| failed(format!("The plugin module does not load: {e}")))?;
+    let c = Arc::new(c);
+    let mut cache = COMPILED.lock().expect("cache");
+    if cache.len() >= 32 {
+        cache.clear(); // shortcut: drop all instead of LRU; fine for a few dozen plugins per instance.
+    }
+    cache.insert(hash.to_string(), c.clone());
+    Ok(c)
+}
+
+/// Runs `export` of the plugin with JSON `input` in a fresh instance.
+pub async fn call(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    install: &Install,
+    export: &str,
+    input: &Value,
+    trigger: Trigger,
+) -> AppResult<Outcome> {
+    if !install.runnable(st) {
+        return Err(AppError::conflict("plugin_disabled", "This plugin is switched off"));
+    }
+    let c = compiled(st, &install.hash).await?;
+    let host = Arc::new(Host {
+        st: st.clone(),
+        ctx: ctx.clone(),
+        install: install.id,
+        plugin: install.plugin_id.clone(),
+        name: install.manifest.name.clone(),
+        trigger,
+        rt: tokio::runtime::Handle::current(),
+        confirm: Mutex::new(None),
+        http_calls: AtomicU32::new(0),
+    });
+    let (export, input, h) = (export.to_string(), input.to_string(), host.clone());
+    let out = tokio::task::spawn_blocking(move || -> AppResult<String> {
+        let mut plugin = Plugin::new_from_compiled(&c).map_err(|e| failed(e.to_string()))?;
+        if !plugin.function_exists(&export) {
+            return Err(AppError::conflict("not_supported", format!("The plugin does not implement {export}")));
+        }
+        plugin
+            .call_with_host_context::<&str, String, Arc<Host>>(&export, &input, h)
+            .map_err(|e| failed(format!("{e:#}")))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("plugin task: {e}")))?;
+    let confirm = host.confirm.lock().expect("confirm").take();
+    if confirm.is_some() {
+        return Ok(Outcome { value: Value::Null, confirm });
+    }
+    let out = out?;
+    if out.len() > MAX_OUTPUT {
+        return Err(failed("The plugin returned too much data"));
+    }
+    let value = if out.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&out).map_err(|_| failed("The plugin returned invalid JSON"))?
+    };
+    Ok(Outcome { value, confirm: None })
+}
+
+// ---------------------------------------------------------------------------
+// Host functions
+// ---------------------------------------------------------------------------
+
+fn text(arg: &Value, key: &str, max: usize) -> AppResult<String> {
+    let s = arg[key].as_str().unwrap_or_default();
+    if s.is_empty() || s.chars().count() > max {
+        return Err(AppError::field(key, "invalid"));
+    }
+    Ok(s.to_string())
+}
+
+async fn dispatch(h: &Host, name: &str, arg: Value) -> AppResult<Value> {
+    // The grant as it is now: switching the plugin off, revoking a permission or the kill switch take
+    // effect at the next host call.
+    let row: Option<(Vec<String>, bool, bool)> = sqlx::query_as(
+        "SELECT granted, enabled, EXISTS (SELECT 1 FROM plugin_grants g WHERE g.install_id = i.id) \
+         FROM plugin_installs i WHERE id = $1 AND company_id = $2",
+    )
+    .bind(h.install)
+    .bind(h.ctx.id)
+    .fetch_optional(&h.st.db)
+    .await?;
+    let Some((granted, enabled, background)) = row else { return Err(denied("run: it was uninstalled")) };
+    if !enabled || (h.trigger == Trigger::Background && !background) {
+        return Err(denied("run: it was switched off"));
+    }
+    let need =
+        |perm: &str| if granted.iter().any(|g| g == perm) { Ok(()) } else { Err(denied(&format!("use {perm}"))) };
+    match name {
+        "log" => {
+            // No control characters: one plugin line stays one log line.
+            let msg: String =
+                arg["message"].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(2000).collect();
+            tracing::info!(target: "plugins", plugin = %h.plugin, install = %h.install, level = arg["level"].as_str().unwrap_or("info"), "{msg}");
+            Ok(Value::Null)
+        }
+        "setting" => Ok(settings(h, "settings").await?.remove(&text(&arg, "key", 40)?).unwrap_or(Value::Null)),
+        "secret" => {
+            need("secrets.store")?;
+            Ok(settings(h, "secrets").await?.remove(&text(&arg, "key", 40)?).unwrap_or(Value::Null))
+        }
+        "storage_get" => Ok(storage(h, &text(&arg, "key", 100)?, None).await?),
+        "storage_set" => storage(h, &text(&arg, "key", 100)?, Some(arg["value"].clone())).await,
+        "http" => http(h, &granted, arg).await,
+        "read" => op(h, &granted, arg, false).await,
+        "write" => op(h, &granted, arg, true).await,
+        "ai" => {
+            need("ai.use")?;
+            let settings = ai::load(&h.st, &h.ctx).await?;
+            let prompt = text(&arg, "prompt", 50_000)?;
+            let schema = arg["schema"].clone();
+            if schema["type"] != "object" {
+                return Err(AppError::field("schema", "invalid"));
+            }
+            let system = format!(
+                "You answer a request from \"{}\", a plugin installed in an accounting app. {}",
+                h.name,
+                arg["system"].as_str().unwrap_or_default().chars().take(4000).collect::<String>()
+            );
+            ai::json_call(&h.st, &h.ctx, &settings, "plugin", &system, vec![ai::Part::Text(prompt)], schema).await
+        }
+        "notify" => {
+            need("email.send")?;
+            notify(h, &arg).await
+        }
+        _ => Err(AppError::not_found()),
+    }
+}
+
+/// The install's settings or secrets document, opened with the company key.
+async fn settings(h: &Host, which: &str) -> AppResult<Map<String, Value>> {
+    super::open_map(&h.st, &h.ctx, h.install, which).await
+}
+
+/// Reads one key, or (with `value`) writes it; `null` deletes it.
+async fn storage(h: &Host, key: &str, value: Option<Value>) -> AppResult<Value> {
+    let aad = "plugin_installs-storage";
+    let Some(value) = value else {
+        let enc: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT storage_enc FROM plugin_installs WHERE id = $1 AND company_id = $2")
+                .bind(h.install)
+                .bind(h.ctx.id)
+                .fetch_one(&h.st.db)
+                .await?;
+        let mut map: Map<String, Value> =
+            enc.map(|d| open_doc(&h.ctx.dek, aad, h.install, &d)).transpose()?.unwrap_or_default();
+        return Ok(map.remove(key).unwrap_or(Value::Null));
+    };
+    let mut tx = h.ctx.begin(&h.st.db).await?;
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT storage_enc FROM plugin_installs WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(h.install)
+            .bind(h.ctx.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut map: Map<String, Value> =
+        enc.map(|d| open_doc(&h.ctx.dek, aad, h.install, &d)).transpose()?.unwrap_or_default();
+    if value.is_null() {
+        map.remove(key);
+    } else {
+        map.insert(key.to_string(), value);
+    }
+    if serde_json::to_vec(&map).map(|v| v.len()).unwrap_or(usize::MAX) > STORAGE_MAX {
+        return Err(AppError::conflict("storage_full", "The plugin's storage is full (256 KiB)"));
+    }
+    sqlx::query("UPDATE plugin_installs SET storage_enc = $2 WHERE id = $1")
+        .bind(h.install)
+        .bind(seal_doc(&h.ctx.dek, aad, h.install, &map))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Value::Null)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct HttpIn {
+    method: String,
+    url: String,
+    headers: BTreeMap<String, String>,
+    body: Option<String>,
+}
+
+/// Public addresses only (the resolver refuses private, loopback and metadata addresses when it dials),
+/// https only, no redirects followed; tests pin host names to local fakes over plain http.
+fn client(local: bool) -> &'static reqwest::Client {
+    static PUBLIC: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
+    (if local { &LOCAL } else { &PUBLIC }).get_or_init(|| crate::asp::client(local))
+}
+
+/// An HTTPS request to a host the plugin was granted (`net:<host>`), within the residency rules.
+async fn http(h: &Host, granted: &[String], arg: Value) -> AppResult<Value> {
+    let req: HttpIn = serde_json::from_value(arg).map_err(|_| AppError::field("request", "invalid"))?;
+    let url = reqwest::Url::parse(&req.url).map_err(|_| AppError::field("url", "invalid"))?;
+    let host = match url.host() {
+        Some(url::Host::Domain(d)) => d.to_string(),
+        _ => return Err(denied("call IP addresses")),
+    };
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+        return Err(AppError::field("url", "https_required"));
+    }
+    if !granted.iter().any(|g| g.strip_prefix("net:") == Some(host.as_str())) {
+        return Err(denied(&format!("call {host}")));
+    }
+    h.st.cfg.residency_check(&host)?;
+    if h.http_calls.fetch_add(1, Ordering::SeqCst) >= HTTP_CALLS {
+        return Err(AppError::conflict("too_many_requests", "At most 20 requests per call"));
+    }
+    let method = match req.method.to_ascii_uppercase().as_str() {
+        "" | "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "PATCH" => reqwest::Method::PATCH,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => return Err(AppError::field("method", "invalid")),
+    };
+    if req.body.as_ref().is_some_and(|b| b.len() > HTTP_REQUEST_MAX) || req.headers.len() > 30 {
+        return Err(AppError::field("request", "too_large"));
+    }
+    // Integration tests only: a granted host pinned to a local fake.
+    let pinned = h.st.cfg.plugins.test_hosts.iter().find(|(name, _)| *name == host).map(|(_, addr)| *addr);
+    let target = match pinned {
+        Some(addr) => {
+            format!("http://{addr}{}{}", url.path(), url.query().map(|q| format!("?{q}")).unwrap_or_default())
+        }
+        None => url.to_string(),
+    };
+    let mut builder = client(pinned.is_some()).request(method, &target).timeout(HTTP_TIMEOUT);
+    for (k, v) in &req.headers {
+        let k = k.to_ascii_lowercase();
+        if !["host", "content-length", "connection", "transfer-encoding", "upgrade"].contains(&k.as_str()) {
+            builder = builder.header(k, v);
+        }
+    }
+    if let Some(body) = req.body {
+        builder = builder.body(body);
+    }
+    let mut res = builder.send().await.map_err(|e| {
+        let kind = if e.is_timeout() {
+            "timeout"
+        } else if e.is_connect() {
+            "connect_failed"
+        } else {
+            "request_failed"
+        };
+        AppError::new(StatusCode::BAD_GATEWAY, "http_failed", kind)
+    })?;
+    let status = res.status().as_u16();
+    let headers: Map<String, Value> = res
+        .headers()
+        .iter()
+        .filter(|(k, _)| *k != reqwest::header::SET_COOKIE)
+        .filter_map(|(k, v)| Some((k.to_string(), json!(v.to_str().ok()?))))
+        .collect();
+    let mut body = Vec::new();
+    while let Some(chunk) =
+        res.chunk().await.map_err(|_| AppError::new(StatusCode::BAD_GATEWAY, "http_failed", "read_failed"))?
+    {
+        body.extend_from_slice(&chunk);
+        if body.len() > HTTP_RESPONSE_MAX {
+            return Err(AppError::new(StatusCode::BAD_GATEWAY, "http_failed", "response_too_large"));
+        }
+    }
+    tracing::info!(target: "security", plugin = %h.plugin, company = %h.ctx.id, host, status, "plugin http request");
+    Ok(json!({ "status": status, "headers": headers, "body": String::from_utf8_lossy(&body) }))
+}
+
+/// `read` and `write`: one operation by name, behind its permission, the role and, for critical ones,
+/// the member's confirmation.
+async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<Value> {
+    let name = arg["op"].as_str().unwrap_or_default();
+    let input = if arg["input"].is_object() { arg["input"].clone() } else { json!({}) };
+    let Some(&(_, perm)) = OPS.iter().find(|(n, _)| *n == name) else { return Err(AppError::field("op", "invalid")) };
+    if !granted.iter().any(|g| g == perm) {
+        return Err(denied(&format!("use {perm}")));
+    }
+    let ctx = &h.ctx;
+    match name {
+        "list_payments" | "list_files" | "get_file" if write => return Err(AppError::field("op", "read_only")),
+        "list_payments" => return list_payments(&h.st, ctx).await,
+        "list_files" => return Ok(json!(documents::list(State(h.st.clone()), ctx.clone()).await?.0)),
+        "get_file" => {
+            let id: Uuid =
+                input["id"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| AppError::field("id", "invalid"))?;
+            let meta = documents::read(State(h.st.clone()), ctx.clone(), Path((ctx.id, id))).await?.0;
+            if meta["size"].as_u64().unwrap_or(u64::MAX) > FILE_MAX as u64 {
+                return Err(AppError::field("id", "too_large"));
+            }
+            let data = documents::load_file(&h.st, ctx, id).await?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+            return Ok(json!({ "file": meta, "data_base64": b64 }));
+        }
+        _ => {}
+    }
+    let tool = registry::find(name).ok_or_else(|| AppError::field("op", "invalid"))?;
+    let access = registry::effective_access(tool, &input);
+    if write == (access == Access::Read) {
+        return Err(AppError::field("op", if write { "read_only" } else { "use_write" }));
+    }
+    if ctx.role < tool.min_role {
+        return Err(denied(&format!("{name} with the {} role", ctx.role.as_str())));
+    }
+    // Critical changes (issue, record a payment…); reading payroll is a critical grant, not an action.
+    let critical = write && (manifest::is_critical(perm) || access == Access::Critical);
+    if critical {
+        match h.trigger {
+            Trigger::Member { confirmed: false } => {
+                let summary = format!("{}: {}", h.name, crate::agent::describe(&h.st, ctx, name, &input).await);
+                *h.confirm.lock().expect("confirm") = Some(summary);
+                return Err(AppError::conflict("confirmation_required", "A member must confirm this action"));
+            }
+            Trigger::Member { confirmed: true } => {}
+            Trigger::Background => {
+                ctx.audit(
+                    &h.st.db,
+                    "plugin.critical",
+                    json!({ "install_id": h.install, "plugin": h.plugin, "op": name }),
+                )
+                .await;
+            }
+        }
+    }
+    let (value, _) = registry::call(&h.st, ctx, name, &input).await?;
+    Ok(value)
+}
+
+/// Payments received and paid back, over issued invoices and credit notes.
+async fn list_payments(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let mut out = Vec::new();
+    for s in invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()) {
+        for p in s.doc.payments.iter().filter(|p| p.applied_with.is_none()) {
+            out.push(json!({
+                "invoice_id": s.id, "kind": s.kind, "number": s.number, "currency": s.doc.input.currency,
+                "payment_id": p.id, "date": p.date, "amount": p.amount, "method": p.method, "reference": p.reference,
+            }));
+        }
+    }
+    Ok(json!(out))
+}
+
+/// Emails the company's owners and admins, under the plugin's name.
+async fn notify(h: &Host, arg: &Value) -> AppResult<Value> {
+    let subject = text(arg, "subject", 120)?;
+    let message = text(arg, "message", 4000)?;
+    h.st.guard.hit(&format!("plugin-notify:{}", h.install), 10, 3600).await?;
+    let to: Vec<String> = sqlx::query_scalar(
+        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
+    )
+    .bind(h.ctx.id)
+    .fetch_all(&h.st.db)
+    .await?;
+    let body = format!(
+        "{message}\n\n— Sent by the plugin \"{name}\" installed in your company. / أرسلتها الإضافة \"{name}\" المثبتة في شركتك.{}",
+        mail::FOOTER,
+        name = h.name
+    );
+    mail::send_later_with(
+        crate::smtp::mailer(&h.st, &h.ctx).await.ok().flatten(),
+        to,
+        format!("[{}] {subject}", h.name),
+        body,
+    );
+    h.ctx.audit(&h.st.db, "plugin.notified", json!({ "install_id": h.install, "plugin": h.plugin })).await;
+    Ok(Value::Null)
+}
+
+// ---------------------------------------------------------------------------
+// Output checks (plugin output is data: shown under the plugin's name, never trusted)
+// ---------------------------------------------------------------------------
+
+fn short(v: &Value, max: usize) -> Option<String> {
+    v.as_str().map(|s| s.chars().take(max).collect())
+}
+
+fn cell(v: &Value) -> Value {
+    match v {
+        Value::String(s) => json!(s.chars().take(200).collect::<String>()),
+        Value::Number(_) | Value::Bool(_) | Value::Null => v.clone(),
+        other => json!(other.to_string().chars().take(200).collect::<String>()),
+    }
+}
+
+/// `{ columns, rows }` with at most `max_rows` rows of scalars.
+pub fn table(v: &Value, max_rows: usize) -> Option<Value> {
+    let columns: Vec<String> = v["columns"].as_array()?.iter().take(20).filter_map(|c| short(c, 100)).collect();
+    let rows: Vec<Value> = v["rows"]
+        .as_array()?
+        .iter()
+        .take(max_rows)
+        .filter_map(|r| r.as_array().map(|r| json!(r.iter().take(columns.len()).map(cell).collect::<Vec<_>>())))
+        .collect();
+    Some(json!({ "columns": columns, "rows": rows }))
+}
+
+/// An action's answer: a message, an https link and a small table.
+pub fn action_output(v: &Value) -> Value {
+    let link = short(&v["link"], 2000).filter(|l| l.starts_with("https://") && reqwest::Url::parse(l).is_ok());
+    json!({ "message": short(&v["message"], 2000), "link": link, "table": table(&v["table"], 200) })
+}
+
+/// A widget's data, in the shapes the dashboard draws: a number or string, or `{ value, caption }` (a
+/// big number); an array of strings or flat objects (a list); `{ columns, rows }` (a table).
+pub fn widget_output(v: &Value) -> Value {
+    match v {
+        Value::Number(_) => v.clone(),
+        Value::String(_) => json!(short(v, 200)),
+        Value::Array(items) => {
+            json!(
+                items
+                    .iter()
+                    .take(20)
+                    .map(|i| match i {
+                        Value::Object(o) => Value::Object(
+                            o.iter().take(10).map(|(k, v)| (k.chars().take(40).collect(), cell(v))).collect()
+                        ),
+                        other => cell(other),
+                    })
+                    .collect::<Vec<_>>()
+            )
+        }
+        Value::Object(o) if o.contains_key("columns") => table(v, 20).unwrap_or(Value::Null),
+        Value::Object(o) if o.contains_key("value") => {
+            json!({ "value": cell(&v["value"]), "caption": short(&v["caption"], 100) })
+        }
+        _ => Value::Null,
+    }
+}
+
+/// A payment the provider reports, checked before it is recorded.
+pub fn paid(v: &Value, currency: &str) -> Option<(String, Decimal, String)> {
+    if v["status"] != "paid" {
+        return None;
+    }
+    let amount: Decimal = match &v["amount"] {
+        Value::String(s) => s.parse().ok()?,
+        Value::Number(n) => n.to_string().parse().ok()?,
+        _ => return None,
+    };
+    let date = v["date"].as_str().filter(|d| crate::validate::parse_date(d).is_some())?.to_string();
+    let reference = short(&v["reference"], 100).filter(|r| !r.trim().is_empty())?;
+    let currency_ok = v["currency"].as_str().is_none_or(|c| c.eq_ignore_ascii_case(currency));
+    (amount > Decimal::ZERO && amount.normalize().scale() <= 2 && currency_ok).then_some((reference, amount, date))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_op_is_a_tool_or_answered_here() {
+        for (name, perm) in OPS {
+            assert!(manifest::info(perm).is_some(), "{perm}");
+            assert!(
+                registry::find(name).is_some() || ["list_payments", "list_files", "get_file"].contains(name),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_is_trimmed_to_data() {
+        let out = action_output(
+            &json!({ "message": "ok", "link": "javascript:alert(1)", "table": { "columns": ["a"], "rows": [[1, 2], [{ "x": 1 }]] } }),
+        );
+        assert_eq!(out["link"], Value::Null);
+        assert_eq!(out["table"]["rows"], json!([[1], ["{\"x\":1}"]]));
+        assert_eq!(widget_output(&json!({ "html": "<script>" })), Value::Null);
+        assert_eq!(
+            widget_output(&json!({ "value": 42, "caption": "Open", "x": 1 })),
+            json!({ "value": 42, "caption": "Open" })
+        );
+        assert_eq!(widget_output(&json!(["a", { "k": [1] }])), json!(["a", { "k": "[1]" }]));
+        let v = json!({ "status": "paid", "amount": "105.50", "date": "2026-12-02", "reference": "T-1", "currency": "aed" });
+        assert_eq!(paid(&v, "AED").map(|p| p.1.to_string()), Some("105.50".into()));
+        assert_eq!(
+            paid(&json!({ "status": "paid", "amount": "-1", "date": "2026-12-02", "reference": "T" }), "AED"),
+            None
+        );
+        assert_eq!(
+            paid(&json!({ "status": "paid", "amount": "1.001", "date": "2026-12-02", "reference": "T" }), "AED"),
+            None
+        );
+        assert_eq!(
+            paid(&json!({ "status": "pending", "amount": "1", "date": "2026-12-02", "reference": "T" }), "AED"),
+            None
+        );
+    }
+}

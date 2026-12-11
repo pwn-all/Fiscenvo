@@ -6,11 +6,14 @@ export class ApiError extends Error {
 	status: number;
 	error: string;
 	fields: Record<string, string>;
-	constructor(status: number, error: string, message: string, fields: Record<string, string> = {}) {
+	/** The whole error body, for errors that carry more (e.g. `summary` of `confirmation_required`). */
+	data: Record<string, unknown>;
+	constructor(status: number, error: string, message: string, fields: Record<string, string> = {}, data: Record<string, unknown> = {}) {
 		super(message);
 		this.status = status;
 		this.error = error;
 		this.fields = fields;
+		this.data = data;
 	}
 }
 
@@ -66,13 +69,13 @@ async function request(method: string, path: string, body?: unknown, retried = f
 
 	const clockChanged = learnClock(res);
 	if (!res.ok) {
-		let data: { error?: string; message?: string; fields?: Record<string, string> } = {};
+		let data: { error?: string; message?: string; fields?: Record<string, string>; [k: string]: unknown } = {};
 		try {
 			data = await res.json();
 		} catch {
 			/* non-JSON error (proxy, etc.) */
 		}
-		const err = new ApiError(res.status, data.error ?? 'http_' + res.status, data.message ?? res.statusText, data.fields);
+		const err = new ApiError(res.status, data.error ?? 'http_' + res.status, data.message ?? res.statusText, data.fields, data);
 		// A stale timestamp is rejected without revoking the session: retry once with the corrected clock.
 		if (err.error === 'bad_signature' && clockChanged && !retried) return request(method, path, body, true);
 		// A session without a second factor can only set one up.

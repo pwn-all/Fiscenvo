@@ -17,6 +17,8 @@ ciborium = "0.2"
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 ed25519-dalek = { version = "3", default-features = false }
+# Plugins (docs/PLUGINS.md): WebAssembly sandbox without WASI or the built-in HTTP host function.
+extism = { version = "1.42", default-features = false, features = ["wasmtime-default-features"] }
 getrandom = "0.4"
 hkdf = "0.13"
 hmac = "0.13" # WhatsApp webhook signatures (X-Hub-Signature-256)
