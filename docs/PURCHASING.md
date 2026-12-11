@@ -27,8 +27,9 @@ the order is billed (turned into a purchase).
   - it covers what was received, or the whole order when nothing was received;
   - it uses category `cost_of_sales` when stock-tracked items are on the order;
   - a foreign supplier is booked as reverse charge, with VAT self-assessed at 5%;
-  - the stock receipts are linked to the purchase, so their cost moves from cost of sales into stock
-    instead of being owed twice;
+  - the stock receipts are linked to the purchase: on the purchase's date its cost of the received goods
+    clears what the receipts left owed (Dr 2000 / Cr 5000), so stock is not paid for twice and the
+    receipts' own period never changes ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings));
   - when the purchase waits for approval, the receipts are linked once it is approved.
   - Limitation: one purchase per order. A second supplier invoice for the rest of a partly billed order
     is recorded as a separate expense.

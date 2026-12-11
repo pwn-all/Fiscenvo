@@ -361,8 +361,15 @@ fn decode<T: DeserializeOwned>(ctx: &CompanyCtx, table: &str, r: &sqlx::postgres
 }
 
 // `table` is always one of our constants, never user input.
-async fn load_all<T: DeserializeOwned>(st: &AppState, ctx: &CompanyCtx, table: &str) -> AppResult<Vec<Stored<T>>> {
-    let sql = format!("SELECT {COLUMNS} FROM {table} WHERE company_id = $1 ORDER BY created_at DESC LIMIT 1000");
+/// Newest first; `limit` only for lists people read, never for what the valuation and the books use.
+async fn load_all<T: DeserializeOwned>(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    table: &str,
+    limit: Option<i64>,
+) -> AppResult<Vec<Stored<T>>> {
+    let limit = limit.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
+    let sql = format!("SELECT {COLUMNS} FROM {table} WHERE company_id = $1 ORDER BY created_at DESC{limit}");
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(ctx.id).fetch_all(&st.db).await?;
     rows.iter().map(|r| decode(ctx, table, r)).collect()
 }
@@ -520,12 +527,12 @@ impl TransferInput {
 
 /// Every transfer (the excise module reads which leave a designated zone).
 pub async fn load_transfers(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored<TransferDoc>>> {
-    load_all(st, ctx, TRANSFERS).await
+    load_all(st, ctx, TRANSFERS, None).await
 }
 
 /// Transfer movements for the valuation: out of the source when sent, into the destination when received.
 pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Event)>> {
-    let list: Vec<Stored<TransferDoc>> = load_all(st, ctx, TRANSFERS).await?;
+    let list: Vec<Stored<TransferDoc>> = load_all(st, ctx, TRANSFERS, None).await?;
     let mut out = Vec::new();
     for t in list.iter().filter(|t| t.status == "sent" || t.status == "received") {
         let d = &t.doc;
@@ -563,7 +570,7 @@ pub async fn create_transfer(st: &AppState, ctx: &CompanyCtx, input: TransferInp
 }
 
 async fn list_transfers(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
-    let list: Vec<Stored<TransferDoc>> = load_all(&st, &ctx, TRANSFERS).await?;
+    let list: Vec<Stored<TransferDoc>> = load_all(&st, &ctx, TRANSFERS, Some(1000)).await?;
     Ok(Json(list.iter().map(Stored::to_json).collect()))
 }
 
@@ -790,7 +797,7 @@ pub async fn create_count(st: &AppState, ctx: &CompanyCtx, req: NewCount) -> App
 }
 
 async fn list_counts(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
-    let list: Vec<Stored<CountDoc>> = load_all(&st, &ctx, COUNTS).await?;
+    let list: Vec<Stored<CountDoc>> = load_all(&st, &ctx, COUNTS, Some(1000)).await?;
     Ok(Json(
         list.iter()
             .map(|c| {

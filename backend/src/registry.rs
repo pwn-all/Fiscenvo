@@ -270,7 +270,7 @@ pub fn rotated_columns() -> Vec<String> {
 /// Postings contributed by modules other than the ledger core (stock, bank lines, payroll, POS cash over/short).
 /// Postings derived from module data, each with the only basis it belongs to (`None`: both).
 pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
-    let mut all: Vec<_> = items::postings(st, ctx).await?.into_iter().map(|p| (None, p)).collect();
+    let mut all = items::postings(st, ctx).await?;
     all.extend(bank::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     all.extend(excise::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     all.extend(payroll::postings(st, ctx).await?);
