@@ -370,6 +370,29 @@ impl World {
             .unwrap()
     }
 
+    /// Marks the VAT period `start..=end` filed: the period lock reads only these columns.
+    async fn file_vat(&self, start: &str, end: &str) {
+        sqlx::query(
+            "INSERT INTO filings (company_id, kind, period_start, period_end, due_date, status, data) \
+             VALUES ($1, 'vat', $2::date, $3::date, $3::date, 'filed', '\\x00')",
+        )
+        .bind(self.cid.parse::<Uuid>().unwrap())
+        .bind(start)
+        .bind(end)
+        .execute(&self.db)
+        .await
+        .unwrap();
+    }
+
+    async fn unfile_vat(&self, start: &str) {
+        sqlx::query("DELETE FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2::date")
+            .bind(self.cid.parse::<Uuid>().unwrap())
+            .bind(start)
+            .execute(&self.db)
+            .await
+            .unwrap();
+    }
+
     async fn audit_has(&self, action: &str) -> bool {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = $2 AND details ? 'plugin')",
@@ -918,8 +941,13 @@ async fn a_payment_is_refunded_through_its_provider() {
         (2, Some("RF-1")),
         "asked again about the same one"
     );
+    // Confirmed while the VAT period holding today is already filed (filed early): the refund happened,
+    // so it is recorded, on the first day after the filed periods.
+    let day = |n: i64| (fiscenvo::invoices::today() + time::Duration::days(n)).to_string();
+    w.file_vat(&day(-2), &day(1)).await;
     *w.fake.refund.lock().unwrap() = "refunded".into();
     let done = w.owner.ok("GET", &format!("{base}/invoices/{cn}"), None).await;
+    w.unfile_vat(&day(-2)).await;
     assert_eq!(
         (
             done["payments"][0]["amount"].as_str(),
@@ -928,6 +956,7 @@ async fn a_payment_is_refunded_through_its_provider() {
         ),
         (Some("400.00"), Some("RF-1"), Some("650.00"))
     );
+    assert_eq!(done["payments"][0]["date"].as_str(), Some(day(2).as_str()));
     assert_eq!(
         (done["payments"][0]["online"].as_bool(), done["online_refunds"][0]["status"].as_str()),
         (Some(true), Some("refunded"))
@@ -1050,6 +1079,12 @@ async fn a_refund_left_pending_is_closed_by_an_admin() {
             "{body} {err}"
         );
     }
+
+    // A date in a VAT period already filed is refused: the filed period keeps its payments.
+    w.file_vat(&day(-1), &day(-1)).await;
+    let (status, err) = w.owner.call("POST", &resolve(ra), Some(marked("RF-DASH-1", day(-1), "Checked"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    w.unfile_vat(&day(-1)).await;
 
     // --- Marked as refunded: recorded like a confirmed refund, with the provider's reference and date ---
     let out = w.owner.ok("POST", &resolve(ra), Some(marked("RF-DASH-1", day(-1), "Seen in the dashboard"))).await;
