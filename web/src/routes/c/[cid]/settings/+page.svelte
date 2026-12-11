@@ -508,8 +508,10 @@
 	{:else if tab === 'packs'}
 		{#if isAdmin()}<ReportPacks {cid} />{:else}<div class="alert">{t('mp.admin_only')}</div>{/if}
 	{:else if tab === 'integrations'}
-		<Integrations {cid} />
-		{#if isAdmin()}<Webhooks {cid} />{/if}
+		<div class="stack loose">
+			<Integrations {cid} />
+			{#if isAdmin()}<Webhooks {cid} />{/if}
+		</div>
 	{:else if tab === 'plugins'}
 		{#if isAdmin()}<PluginsSettings {cid} />{:else}<div class="alert">{t('plg.admin_only')}</div>{/if}
 	{:else if tab === 'security'}
