@@ -629,6 +629,7 @@ async fn bank_match_calls_stripe_outside_the_line_lock() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = test_config(url);
     cfg.stripe_api_url = format!("http://{}", listener.local_addr().unwrap());
+    cfg.plugins.key = None; // Payment Links (not on demand): the link is switched off at Stripe
     tokio::spawn(async move { axum::serve(listener, stripe).await.unwrap() });
     let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());

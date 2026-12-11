@@ -77,6 +77,10 @@ the disposal date are not depreciated) and books the gain (4100) or loss (7900).
   credit receivables). A refund recorded on it debits receivables and credits the bank or cash.
 - **Cash:** a credit note counts when the money goes back: each refund debits sales and output VAT
   in proportion and credits the bank.
+- An **overpayment refunded** (money paid beyond an invoice's total, given back to the original payment
+  through its provider without a credit note, docs/API.md "Online payments") debits receivables (the
+  customer's credit) and credits the bank on the day it is confirmed, on both bases: sales and VAT never
+  included it.
 - **Applied credit** (a credit note set against an open invoice of the same customer) moves no money:
   it is skipped on both sides, so the receivable nets to zero (accrual) and neither the credited part
   of the invoice nor the credit note ever reaches revenue (cash).

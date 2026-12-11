@@ -22,6 +22,17 @@ Application instances keep nothing that matters in memory. Everything shared liv
 The only per-process resource is the Argon2id concurrency limit, which is meant to follow each
 machine's CPU count.
 
+**`PLUGIN_KEY` and online payments.** Besides payment plugins' background grants, `PLUGIN_KEY` lets the
+public pay page of **Stripe** open a company with no member signed in (`stripe_grants`: a token whose
+secret is wrapped under HKDF(`PLUGIN_KEY`, token id), made when an owner or admin saves Stripe in Settings →
+Payments). With it, each customer click opens a fresh Stripe Checkout Session and expires the invoice's
+earlier open ones, so a declined card never blocks the next attempt ([API.md](API.md#online-payments-stripe)).
+Without it, Stripe falls back to Payment Links limited to one completed session. Keep `PLUGIN_KEY` (64 hex
+characters, `openssl rand -hex 32`) out of database backups, like the other instance keys: whoever holds
+both can open the companies that granted it. Replacing it revokes every grant at start-up (plugins and
+Stripe); Stripe pay links then answer 404 until an owner or admin saves Settings → Payments again, which
+makes a new grant (links created before keep their address).
+
 The two UNLOGGED tables skip the write-ahead log because they are written on almost every request.
 After a database crash or a failover to a replica they start empty. That only reopens a rate-limit
 window and the 5-minute window in which a captured request could be replayed, and a replay still

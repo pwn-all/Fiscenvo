@@ -140,6 +140,12 @@ pub const ALERTS: &[Alert] = &[
         "أبلغ مزود خدمة الدفع عن دفعة تزيد قيمتها عن المبلغ المتبقي المستحق على إحدى الفواتير. ولم يتم تسجيل هذه الدفعة أو تحصيلها: يرجى التحقق من ذلك في لوحة التحكم الخاصة بالمزود وإلغاء المبلغ الزائد أو ردّه.",
     ),
     alert(
+        "payments.overpaid",
+        To::Admins,
+        "A customer paid an invoice online beyond its total (for example a payment link paid after a manual payment). The payment was recorded and the excess is a credit on the customer: refund it to the original payment from the invoice (Refund overpayment).",
+        "دفع أحد العملاء فاتورة عبر الإنترنت بمبلغ يتجاوز إجماليها (مثل رابط دفع سُدِّد بعد دفعة يدوية). سُجّلت الدفعة، والمبلغ الزائد رصيد دائن للعميل: ردّه إلى الدفعة الأصلية من الفاتورة (استرداد المبلغ الزائد).",
+    ),
+    alert(
         "payments.misdated_skipped",
         To::Admins,
         "A payment provider reported a payment dated outside the invoice's dates. It was not recorded: check it in the provider's dashboard and record it by hand if it is genuine.",

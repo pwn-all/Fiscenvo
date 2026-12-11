@@ -196,6 +196,12 @@
 			{/if}
 		</div>
 
+		{#each customer.overpaid ?? [] as o (o.invoice_id)}
+			<p class="alert info small" style="margin-bottom: 12px">
+				<a href="/c/{cid}/invoices/{o.invoice_id}">{t('cust.overpaid', { amount: money(o.amount, o.currency), number: o.number ?? '' })}</a>
+			</p>
+		{/each}
+
 		<div class="tabs seg" role="tablist" aria-label={customer.name}>
 			{#each TABS.filter((x) => x !== 'portal' || canWrite()) as x (x)}
 				<button role="tab" aria-selected={tab === x} onclick={() => (tab = x)}>

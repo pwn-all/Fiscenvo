@@ -25,6 +25,7 @@ struct FakeStripe {
     lose: bool,            // the next refund is made but its answer is lost (500)
     unlisted: bool,        // the next refund is not in the list yet (Stripe's list lags behind)
     keys: std::collections::HashMap<String, Value>, // Idempotency-Key → the refund it made, as Stripe keeps them
+    sessions: Vec<Value>,  // Checkout Sessions made one by one (on demand), with their current state
 }
 
 async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
@@ -40,6 +41,14 @@ async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
                     body,
                 ));
                 Json(json!({ "id": "price_1" }))
+            })
+            // The key check when the settings are saved: Stripe refuses an unknown key with a 401.
+            .get(|h: HeaderMap| async move {
+                if h["authorization"] == "Bearer rk_test_bad" {
+                    let error = json!({ "error": { "type": "invalid_request_error", "message": "Invalid API Key provided: rk_test_bad" } });
+                    return (StatusCode::UNAUTHORIZED, Json(error));
+                }
+                (StatusCode::OK, Json(json!({ "data": [] })))
             }),
         )
         .route(
@@ -72,6 +81,44 @@ async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
                 }
                 let data: Vec<Value> = st.paid.iter().filter(|p| p["payment_link"] == link).cloned().collect();
                 (StatusCode::OK, Json(json!({ "data": data })))
+            })
+            .post(|AxState(s): S, axum::Form(form): axum::Form<std::collections::HashMap<String, String>>| async move {
+                let mut st = s.lock().unwrap();
+                let id = format!("cs_{}", st.sessions.len() + 1);
+                st.requests.push(("POST /v1/checkout/sessions".into(), String::new(), json!(form).to_string()));
+                let session = json!({ "id": id, "url": format!("https://checkout.stripe.com/c/pay/{id}"), "status": "open",
+                                      "payment_status": "unpaid", "currency": form["line_items[0][price_data][currency]"],
+                                      "amount_total": form["line_items[0][price_data][unit_amount]"].parse::<i64>().unwrap(),
+                                      "created": 1_796_000_000, "form": form });
+                st.sessions.push(session.clone());
+                Json(session)
+            }),
+        )
+        .route(
+            "/v1/checkout/sessions/{id}",
+            get(|AxState(s): S, Path(id): Path<String>| async move {
+                let st = s.lock().unwrap();
+                match st.sessions.iter().find(|x| x["id"] == id) {
+                    Some(x) => (StatusCode::OK, Json(x.clone())),
+                    None => (StatusCode::NOT_FOUND, Json(json!({ "error": { "code": "resource_missing", "message": "No such session" } }))),
+                }
+            }),
+        )
+        .route(
+            "/v1/checkout/sessions/{id}/expire",
+            post(|AxState(s): S, Path(id): Path<String>| async move {
+                let mut st = s.lock().unwrap();
+                st.requests.push((format!("/v1/checkout/sessions/{id}/expire"), String::new(), String::new()));
+                match st.sessions.iter_mut().find(|x| x["id"] == id) {
+                    Some(x) if x["status"] == "open" => {
+                        x["status"] = json!("expired");
+                        (StatusCode::OK, Json(x.clone()))
+                    }
+                    _ => {
+                        let error = json!({ "error": { "type": "invalid_request_error", "message": "Only open sessions can be expired" } });
+                        (StatusCode::BAD_REQUEST, Json(error))
+                    }
+                }
             }),
         )
         .route(
@@ -179,6 +226,7 @@ async fn payments_and_agent() {
     let mut cfg = test_config(url);
     cfg.stripe_api_url = stripe_url;
     cfg.ai_anthropic_url = claude_url;
+    cfg.plugins.key = None; // without PLUGIN_KEY Stripe falls back to Payment Links (one completed session)
     let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let pw = "correct horse battery staple";
@@ -394,6 +442,7 @@ async fn payments_and_agent() {
     assert_eq!(stripe.lock().unwrap().links, 6, "no second link was created");
     let inv5 = ceo.ok("GET", &format!("{base}/invoices/{inv5_id}"), None).await;
     assert_eq!(inv5["online_payment"]["retired"][0]["link_id"], "plink_6", "still to be checked");
+    assert_eq!(inv5["online_payment"]["last_error"], "No such payment_link: 'plink_6'", "shown to staff");
     // Unknown to Stripe for good (another account or mode since): dropped and audited, no longer blocking.
     stripe.lock().unwrap().broken.insert("plink_6".into(), (400, "resource_missing"));
     let relinked = ceo.ok("POST", &link_path, None).await;
@@ -495,4 +544,188 @@ async fn payments_and_agent() {
         .unwrap();
     assert!(agent::purge(&db).await.unwrap() >= 1);
     assert_eq!(ceo.call("GET", &format!("{base}/chats/{chat_id}"), None).await.0, StatusCode::NOT_FOUND);
+}
+
+/// Stripe on demand (PLUGIN_KEY set): the invoice carries Fiscenvo's pay page; each click closes earlier
+/// open Checkout Sessions and opens one for what is due; an overpayment is flagged and refunded to the card
+/// without a credit note; the key is checked when saved.
+#[tokio::test]
+async fn stripe_on_demand_sessions_and_overpayments() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (stripe_url, stripe) = fake_stripe().await;
+    let mut cfg = test_config(url);
+    cfg.stripe_api_url = stripe_url;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("od-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "email": "pay@oasis.example",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let calls = |path: &str| stripe.lock().unwrap().requests.iter().filter(|r| r.0 == path).count();
+
+    // --- The key is tried when saved; Stripe's own words come back ----------------------------------
+    let settings = |key: &str| json!({ "provider": "stripe", "secret_key": key });
+    let (status, err) = ceo.call("PUT", &format!("{base}/payment-settings"), Some(settings("rk_test_bad"))).await;
+    assert_eq!(
+        (status, err["error"].as_str(), err["message"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("stripe_key_rejected"), Some("Invalid API Key provided: rk_test_bad"))
+    );
+    let ps = ceo.ok("PUT", &format!("{base}/payment-settings"), Some(settings("rk_test_123"))).await;
+    assert_eq!((ps["has_secret_key"].as_bool(), ps["on_demand"].as_bool()), (Some(true), Some(true)));
+
+    // --- The invoice carries the pay page; nothing is made at Stripe before a click -------------------
+    let inv = issue(&mut ceo, &base, &customer).await;
+    let inv_id = inv["id"].as_str().unwrap().to_string();
+    let link = ceo.ok("POST", &format!("{base}/invoices/{inv_id}/payment-link"), None).await["online_payment"].clone();
+    let page = link["url"].as_str().unwrap().to_string();
+    let token =
+        page.strip_prefix(&format!("https://books.test/pay/{cid}/{inv_id}/")).unwrap_or_else(|| panic!("{page}"));
+    assert_eq!((link["provider"].as_str(), link["on_demand"].as_bool()), (Some("stripe"), Some(true)));
+    assert_eq!((calls("/v1/payment_links"), calls("POST /v1/checkout/sessions")), (0, 0));
+    let api = format!("/api/pay/{cid}/{inv_id}/{token}");
+    let mut customer_side = Browser::new(&app);
+    let shown = customer_side.ok("GET", &api, None).await;
+    assert_eq!((shown["due"].as_str(), shown["provider"].as_str()), (Some("1050.00"), Some("Stripe")));
+
+    // --- A click: one Checkout Session for what is due, back to the pay page ----------------------------
+    let first = customer_side.ok("POST", &api, Some(json!({ "amount": "1" }))).await;
+    assert_eq!(first["url"], "https://checkout.stripe.com/c/pay/cs_1");
+    let made = stripe.lock().unwrap().sessions[0]["form"].clone();
+    assert_eq!(
+        (
+            made["line_items[0][price_data][unit_amount]"].as_str(),
+            made["client_reference_id"].as_str(),
+            made["mode"].as_str()
+        ),
+        (Some("105000"), Some(inv_id.as_str()), Some("payment"))
+    );
+    assert_eq!(
+        (made["success_url"].as_str(), made["customer_email"].as_str()),
+        (Some(format!("{page}?result=success").as_str()), Some("pay@oasis.example"))
+    );
+    let expires: i64 = made["expires_at"].as_str().unwrap().parse().unwrap();
+    assert!(expires - time::OffsetDateTime::now_utc().unix_timestamp() >= 30 * 60, "Stripe's minimum");
+    // A declined card leaves the session unpaid; it ended (expired) at Stripe: the next click opens a new
+    // one instead of being blocked.
+    stripe.lock().unwrap().sessions[0]["status"] = json!("expired");
+    let second = customer_side.ok("POST", &api, None).await;
+    assert_eq!(second["url"], "https://checkout.stripe.com/c/pay/cs_2");
+
+    // --- A manual payment closes the open session at once; the next click is for the new amount ---------
+    let partial = json!({ "date": "2026-12-05", "amount": "300", "method": "30" });
+    ceo.ok("POST", &format!("{base}/invoices/{inv_id}/payments"), Some(partial)).await;
+    assert_eq!(stripe.lock().unwrap().sessions[1]["status"], "expired");
+    let third = customer_side.ok("POST", &api, None).await;
+    assert_eq!(third["url"], "https://checkout.stripe.com/c/pay/cs_3");
+    assert_eq!(stripe.lock().unwrap().sessions[2]["amount_total"], 75000);
+
+    // --- Paid at Stripe: recorded on the pay page, dated by the charge; no new session meanwhile ---------
+    {
+        let mut st = stripe.lock().unwrap();
+        let s3 = &mut st.sessions[2];
+        s3["status"] = json!("complete");
+        s3["payment_status"] = json!("paid");
+        s3["payment_intent"] = json!({ "id": "pi_3", "latest_charge": { "created": 1_796_100_000 } });
+    }
+    let (status, err) = customer_side.call("POST", &api, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_due")));
+    let paid = ceo.ok("GET", &format!("{base}/invoices/{inv_id}"), None).await;
+    let card = paid["payments"].as_array().unwrap().iter().find(|p| p["reference"] == "pi_3").unwrap().clone();
+    let charged =
+        time::OffsetDateTime::from_unix_timestamp(1_796_100_000).unwrap().to_offset(time::macros::offset!(+4)).date();
+    assert_eq!((card["amount"].as_str(), card["date"].as_str()), (Some("750.00"), Some(charged.to_string().as_str())));
+    assert_eq!((paid["payment_status"].as_str(), paid["overpaid"].as_str()), (Some("paid"), Some("0.00")));
+    assert_eq!(calls("POST /v1/checkout/sessions"), 3, "no fourth session");
+
+    // --- An overpayment (a session paid just before a manual payment) is recorded, flagged, refunded ----
+    let inv2 = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    let link2 = ceo.ok("POST", &format!("{base}/invoices/{inv2}/payment-link"), None).await["online_payment"]["url"]
+        .as_str()
+        .unwrap()
+        .replace("https://books.test/pay/", "/api/pay/");
+    customer_side.ok("POST", &link2, None).await; // cs_4 for 1,050
+    {
+        let mut st = stripe.lock().unwrap();
+        let s4 = &mut st.sessions[3];
+        s4["status"] = json!("complete");
+        s4["payment_status"] = json!("paid");
+        s4["payment_intent"] = json!("pi_4");
+    }
+    let bank_transfer = json!({ "date": "2026-12-05", "amount": "100", "method": "30" });
+    ceo.ok("POST", &format!("{base}/invoices/{inv2}/payments"), Some(bank_transfer)).await;
+    let over = ceo.ok("GET", &format!("{base}/invoices/{inv2}"), None).await;
+    assert_eq!((over["payments"].as_array().unwrap().len(), over["overpaid"].as_str()), (2, Some("100.00")));
+    let overpaid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1::uuid AND action = 'payments.overpaid')",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(overpaid, "audited (and emailed to owners and admins)");
+    let c = ceo.ok("GET", &format!("{base}/customers/{}", customer["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (c["overpaid"][0]["invoice_id"].as_str(), c["overpaid"][0]["amount"].as_str()),
+        (Some(inv2.as_str()), Some("100.00"))
+    );
+    let receipt = over["payments"].as_array().unwrap().iter().find(|p| p["reference"] == "pi_4").unwrap()["id"].clone();
+    let refunds = format!("{base}/invoices/{inv2}/refunds");
+    let (status, err) = ceo.call("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "100.01" }))).await;
+    assert_eq!(
+        (status, err["error"].as_str(), err["message"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("refund_exceeds"),
+            Some("At most 100.00 AED can still be refunded from this payment")
+        )
+    );
+    let rid = uuid::Uuid::now_v7();
+    let ask = json!({ "payment_id": receipt, "amount": "100", "refund_id": rid });
+    let done = ceo.ok("POST", &refunds, Some(ask.clone())).await;
+    let r = &done["online_refunds"][0];
+    assert_eq!(
+        (r["status"].as_str(), r["credit_note_id"].clone(), r["reference"].as_str()),
+        (Some("refunded"), Value::Null, Some("re_1"))
+    );
+    assert_eq!(
+        (done["overpaid"].as_str(), done["payments"].as_array().unwrap().len()),
+        (Some("0.00"), 2),
+        "no credit note, the receipts stay"
+    );
+    ceo.ok("POST", &refunds, Some(ask)).await;
+    assert_eq!(stripe.lock().unwrap().refunds.len(), 1, "idempotent by refund id");
+    let c = ceo.ok("GET", &format!("{base}/customers/{}", customer["id"].as_str().unwrap()), None).await;
+    assert_eq!(c["overpaid"], json!([]));
+    let (status, _) = ceo.call("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "1" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "nothing left beyond the total");
+    // Ledger: the refund leaves the bank and clears the customer's credit (receivables back to zero).
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance"), None).await;
+    let receivables = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1100").cloned();
+    assert!(receivables.is_none_or(|r| r["debit"] == r["credit"]), "{tb}");
+
+    // --- Switching Stripe off deletes the pay page's grant: its links answer 404 ---------------------------
+    ceo.ok("PUT", &format!("{base}/payment-settings"), Some(json!({ "provider": "none" }))).await;
+    assert_eq!(customer_side.call("GET", &link2, None).await.0, StatusCode::NOT_FOUND);
 }

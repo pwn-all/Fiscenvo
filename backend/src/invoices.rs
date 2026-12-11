@@ -254,6 +254,8 @@ impl Stored {
             obj.insert("b2c".into(), json!(b2c));
         }
         obj.insert("totals".into(), json!(totals));
+        // Paid beyond the total and not refunded: a credit on the customer (docs/API.md "Online payments").
+        obj.insert("overpaid".into(), json!(crate::payments::overpaid(self)));
         obj.insert("created_at".into(), json!(rfc3339(self.created_at)));
         obj.insert("updated_at".into(), json!(rfc3339(self.updated_at)));
         out

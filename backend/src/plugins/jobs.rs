@@ -170,13 +170,78 @@ async fn schedule(db: &mut sqlx::PgConnection, install: Uuid, company: Uuid, id:
 /// the current `PLUGIN_KEY` and the member who granted it still is one. Unlike API tokens it does not
 /// need AI switched on: granting background work is its own consent. The role is capped at accountant.
 pub async fn plugin_ctx(st: &AppState, install: Uuid) -> AppResult<CompanyCtx> {
-    let key = plugin_key(st)?;
     let row =
         sqlx::query("SELECT token_id, wrapped_secret, key_fp, company_id FROM plugin_grants WHERE install_id = $1")
             .bind(install)
             .fetch_optional(&st.db)
             .await?
             .ok_or_else(|| AppError::conflict("no_background_grant", "Background work is off for this plugin"))?;
+    grant_ctx(st, &row).await
+}
+
+/// The company context of Stripe's public pay page (docs/API.md "Online payments"): a grant like a
+/// plugin's, made when an owner or admin saved Stripe as the provider.
+pub async fn stripe_ctx(st: &AppState, company: Uuid) -> AppResult<CompanyCtx> {
+    let row =
+        sqlx::query("SELECT token_id, wrapped_secret, key_fp, company_id FROM stripe_grants WHERE company_id = $1")
+            .bind(company)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    grant_ctx(st, &row).await
+}
+
+/// Makes or deletes the company's Stripe grant (`wants`: Stripe is the provider and PLUGIN_KEY is set).
+/// Returns whether the company key was rotated (a grant deleted).
+pub async fn sync_stripe_grant(
+    tx: &mut sqlx::PgConnection,
+    st: &AppState,
+    ctx: &CompanyCtx,
+    wants: bool,
+) -> AppResult<bool> {
+    let has: Option<Uuid> = sqlx::query_scalar("SELECT token_id FROM stripe_grants WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    match (wants, has) {
+        (true, None) => {
+            let key = plugin_key(st)?;
+            let (token, secret) = insert_token_tx(
+                &mut *tx,
+                &ctx.auth,
+                ctx.id,
+                std::slice::from_ref(ctx),
+                "Stripe pay page",
+                Scope::Full,
+                None,
+                None,
+                true,
+                "plugin",
+            )
+            .await?;
+            sqlx::query(
+                "INSERT INTO stripe_grants (company_id, token_id, wrapped_secret, key_fp) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(ctx.id)
+            .bind(token)
+            .bind(crypto::encrypt(&wrap_key(key, token), &wrap_aad(token), secret.as_slice()))
+            .bind(key_fp(key).as_slice())
+            .execute(&mut *tx)
+            .await?;
+            Ok(false)
+        }
+        (false, Some(token)) => {
+            sqlx::query("DELETE FROM api_tokens WHERE id = $1").bind(token).execute(&mut *tx).await?;
+            crate::team::rotate(&mut *tx, ctx).await?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Opens a grant row (`token_id`, `wrapped_secret`, `key_fp`, `company_id`) into a company context.
+async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<CompanyCtx> {
+    let key = plugin_key(st)?;
     if !crypto::ct_eq(&row.get::<Vec<u8>, _>("key_fp"), key_fp(key).as_slice()) {
         return Err(AppError::unauthorized("invalid_token"));
     }
@@ -222,8 +287,10 @@ pub async fn revoke_stale(st: &AppState) -> AppResult<u64> {
     let mut tx = st.db.begin().await?;
     let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT token_id, company_id FROM plugin_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
+         UNION SELECT token_id, company_id FROM stripe_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
          UNION SELECT t.id, k.company_id FROM api_tokens t JOIN token_company_keys k ON k.token_id = t.id \
-         WHERE t.kind = 'plugin' AND NOT EXISTS (SELECT 1 FROM plugin_grants g WHERE g.token_id = t.id)",
+         WHERE t.kind = 'plugin' AND NOT EXISTS (SELECT 1 FROM plugin_grants g WHERE g.token_id = t.id) \
+         AND NOT EXISTS (SELECT 1 FROM stripe_grants s WHERE s.token_id = t.id)",
     )
     .bind(&fp)
     .fetch_all(&mut *tx)
