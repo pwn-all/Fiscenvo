@@ -189,6 +189,11 @@ async fn tokens_oauth_mcp_and_confirmations() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("insufficient_scope")));
     let issued = bearer(&app, &full, "POST", &format!("{base}/invoices/{d1}/issue"), None).await;
     assert_eq!(issued.0, StatusCode::OK, "{}", issued.1);
+    // Money back to a card, and closing such a refund by hand, need the full scope.
+    for path in [format!("{base}/invoices/{d1}/refunds"), format!("{base}/invoices/{d1}/refunds/{d1}/resolve")] {
+        let (status, err) = bearer(&app, &write, "POST", &path, Some(json!({}))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("insufficient_scope")), "{path}");
+    }
     let audit = ceo.ok("GET", &format!("{base}/audit"), None).await;
     assert!(
         audit

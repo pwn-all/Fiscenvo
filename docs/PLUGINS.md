@@ -348,6 +348,15 @@ Each refund is written to the audit log with identifiers only (`payments.refund_
 `payments.refund_recorded`, `payments.refund_failed`). One refund of an invoice is made or checked at a
 time.
 
+A refund still `pending` a day after it was asked for (the provider's answer was lost and it cannot tell
+whether the refund happened, so the plugin keeps answering `pending`) is shown on the credit note with a
+warning. An owner or admin checks it in the provider's dashboard and closes it with a required note
+(`POST …/refunds/:refund/resolve`, [API.md](API.md#online-payments-stripe)): *It was refunded* records it
+like a confirmed refund, with the provider's refund reference and date; *It was not refunded* fails it and
+frees the credit it held. Either way the plugin is never asked about that `refund_id` again (asking with it
+again changes nothing): a plugin must not refund a `refund_id` it was last asked about long ago without
+checking the provider first. Audited as `payments.refund_resolved` (identifiers and the outcome).
+
 ### Card terminals
 
 The point of sale ([POS.md](POS.md)) takes card payments on terminals through plugins that declare
@@ -517,4 +526,5 @@ plugin's payment link (or an on-demand session) is not cancelled at its provider
 it (it is still checked for a day, like Stripe's); an authorised payment above the amount due is left
 uncaptured for the admin to cancel at the provider; an action that stopped for a confirmation runs again from the start
 once confirmed, so its earlier, non-critical steps run twice; a refund stays `pending` (holding its amount)
-while its provider cannot be asked (switched off, uninstalled): check it in the provider's dashboard.
+while its provider cannot be asked (switched off, uninstalled): after a day an owner or admin closes it by
+hand once they checked the provider's dashboard ([Refunds](#refunds-to-the-original-payment)).

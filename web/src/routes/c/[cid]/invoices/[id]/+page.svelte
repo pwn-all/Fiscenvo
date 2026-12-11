@@ -4,7 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { app, canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { isDecimal } from '#lib/validators.ts';
@@ -164,6 +164,39 @@
 			else toast(t(status === 'refunded' ? 'cr.refunded' : 'rf.sent'));
 		} catch (e) {
 			if (e instanceof ApiError && e.fields.amount) payError = e.fields.amount;
+			else toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
+	// A refund the provider left pending for over a day (it cannot tell whether it happened): an owner or
+	// admin checks the provider's dashboard and closes it here, either way with a note.
+	const stuck = (r: OnlineRefund) => r.status === 'pending' && Date.now() - new Date(r.created_at).getTime() > 86_400_000;
+	let closing = $state<OnlineRefund | null>(null);
+	let closeOpen = $state(false);
+	let close = $state({ outcome: 'refunded', reference: '', date: today(), note: '' });
+	let closeErrors = $state<Record<string, string>>({});
+	const outcomeOpts = $derived([
+		{ value: 'refunded', label: t('rf.done'), hint: t('rf.done_hint') },
+		{ value: 'not_refunded', label: t('rf.not_done'), hint: t('rf.not_done_hint') }
+	]);
+
+	function openClose(r: OnlineRefund) {
+		[closing, close, closeErrors, closeOpen] = [r, { outcome: 'refunded', reference: r.reference ?? '', date: today(), note: '' }, {}, true];
+	}
+
+	async function closeRefund(e: SubmitEvent) {
+		e.preventDefault();
+		if (!closing) return;
+		if (!close.note.trim()) return (closeErrors = { note: 'required' });
+		busy = 'close';
+		try {
+			const res = await post<Invoice>(`${base}/refunds/${closing.id}/resolve`, close);
+			[inv, refunds, closeOpen] = [res, res.online_refunds ?? [], false];
+			toast(t('rf.closed'));
+		} catch (e) {
+			if (e instanceof ApiError && Object.keys(e.fields).length) closeErrors = e.fields;
 			else toastError(e);
 		} finally {
 			busy = null;
@@ -429,6 +462,12 @@
 									<span class="num strong">{money(r.amount, inv.currency)}</span>
 									{#if r.message}<span class="muted">{r.message}</span>{/if}
 								</p>
+								{#if credit && stuck(r)}
+									<div class="alert warn stack tight small">
+										<span>{t('rf.stuck', { date: dateTime(r.created_at) })}</span>
+										{#if isAdmin()}<button class="btn sm" onclick={() => openClose(r)} disabled={!!busy}>{t('rf.close')}</button>{/if}
+									</div>
+								{/if}
 							{/each}
 							{#if inv.payments.length}
 								<ul class="list">
@@ -498,6 +537,24 @@
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (payOpen = false)}>{t('common.cancel')}</button>
 			<button type="submit" class="btn primary" disabled={busy === 'pay'}>{refundTo ? t('rf.send') : credit ? t('cr.refund') : t('pay.add')}</button>
+		</div>
+	</form>
+</Modal>
+
+<Modal bind:open={closeOpen} title={t('rf.close_title')}>
+	<form class="stack" onsubmit={closeRefund} novalidate>
+		<p class="small muted">{t('rf.close_intro', { amount: money(closing?.amount, inv?.currency), reference: closing?.payment_reference ?? '' })}</p>
+		<Picker id="rf-outcome" label={t('rf.outcome')} bind:value={close.outcome} options={outcomeOpts} />
+		{#if close.outcome === 'refunded'}
+			<div class="grid c2">
+				<Field id="rf-ref" label={t('rf.reference')} bind:value={close.reference} dir="ltr" error={closeErrors.reference} />
+				<Field id="rf-date" label={t('rf.date')} type="date" bind:value={close.date} error={closeErrors.date} />
+			</div>
+		{/if}
+		<Field id="rf-note" label={t('rf.note')} type="textarea" bind:value={close.note} maxlength={500} error={closeErrors.note} />
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (closeOpen = false)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={busy === 'close'}>{t('rf.close')}</button>
 		</div>
 	</form>
 </Modal>

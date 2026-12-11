@@ -185,6 +185,8 @@ export type OnlineRefund = {
 	message: string | null;
 	created_at: string;
 	recorded: string | null;
+	/** Closed by an owner or admin who checked the provider's dashboard. */
+	note?: string | null;
 };
 
 export type Totals = {
