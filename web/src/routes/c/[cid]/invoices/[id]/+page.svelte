@@ -281,8 +281,8 @@
 						</p>
 						{#if inv.einvoice.message}<p class="small muted">{inv.einvoice.message}</p>{/if}
 						<dl class="kv small">
-							{#if inv.einvoice.asp_ref}<dt class="wide">{t('view.asp_ref')}</dt><dd class="mono wide">{inv.einvoice.asp_ref}</dd>{/if}
-							{#if inv.uuid}<dt class="wide">{t('view.uuid')}</dt><dd class="mono wide">{inv.uuid}</dd>{/if}
+							{#if inv.einvoice.asp_ref}<dt>{t('view.asp_ref')}</dt><dd class="mono">{inv.einvoice.asp_ref}</dd>{/if}
+							{#if inv.uuid}<dt>{t('view.uuid')}</dt><dd class="mono">{inv.uuid}</dd>{/if}
 							{#if inv.type_code}<dt>{t('view.type_code')}</dt><dd class="mono">{inv.type_code}</dd>{/if}
 							{#if inv.issued_at}<dt>{t('status.issued')}</dt><dd>{dateTime(inv.issued_at)}</dd>{/if}
 						</dl>
@@ -422,25 +422,19 @@
 	.actions {
 		gap: var(--s1);
 	}
+	/* Each value sits under its label. */
 	.kv {
-		display: grid;
-		grid-template-columns: auto 1fr;
-		gap: 4px 12px;
 		margin: 0;
 	}
 	.kv dt {
 		color: var(--muted);
 	}
 	.kv dd {
-		margin: 0;
+		margin: 2px 0 10px;
 		overflow-wrap: anywhere;
 	}
-	/* Long identifiers sit under their label, across the full card width. */
-	.kv .wide {
-		grid-column: 1 / -1;
-	}
-	.kv dd.wide {
-		margin-block-end: 8px;
+	.kv dd:last-child {
+		margin-block-end: 0;
 	}
 	.pay {
 		display: flex;

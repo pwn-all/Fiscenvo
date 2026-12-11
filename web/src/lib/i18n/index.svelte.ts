@@ -28,6 +28,7 @@ import * as faf from './modules/faf';
 import * as crm from './modules/crm';
 import * as calls from './modules/calls';
 import * as outreach from './modules/outreach';
+import * as setup from './modules/setup';
 
 const en = {
 	...coreEn,
@@ -58,6 +59,7 @@ const en = {
 	...crm.en,
 	...calls.en,
 	...outreach.en,
+	...setup.en,
 };
 
 export type Locale = 'en' | 'ar';
@@ -92,6 +94,7 @@ const ar: Record<Key, string> = {
 	...crm.ar,
 	...calls.ar,
 	...outreach.ar,
+	...setup.ar,
 };
 
 const dicts: Record<Locale, Record<Key, string>> = { en, ar };

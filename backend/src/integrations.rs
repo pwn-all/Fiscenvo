@@ -1222,6 +1222,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/tokens/{id}", delete(revoke_token))
         .route("/api/companies/{cid}/ai/autonomy", get(get_autonomy).put(put_autonomy))
         .route("/api/companies/{cid}/ai/enabled", axum::routing::put(crate::ai::put_switch))
+        .route("/api/companies/{cid}/ai/check", axum::routing::post(crate::ai::check_key))
         .route("/api/oauth/authorize", post(authorize))
 }
 

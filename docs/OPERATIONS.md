@@ -154,7 +154,9 @@ event type and recipient every 15 minutes and 20 per recipient per hour:
   changed or reset, authenticator app on or off, passkey added or removed, account recovered,
   suspicious session ended, connected-app token reused, API token created;
 - to the company's owners and admins: member invited, joined or revoked, company key rotated,
-  recovery key replaced.
+  recovery key replaced, and the AI provider refusing the company key (`ai.key_rejected`: expired or
+  revoked; `ai.no_credit`: no credit or quota left). An AI refusal is recorded once per change, not on
+  every failed call, and shows in Settings → AI until the key passes a check or is replaced.
 
 The list is `ALERTS` in `backend/src/alerts.rs`. Each user also sees their recent security events in
 Settings → Security. Without SMTP the events are still recorded and shown, but no email is sent. An

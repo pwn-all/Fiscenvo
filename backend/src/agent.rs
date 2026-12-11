@@ -1112,7 +1112,7 @@ async fn run(
             if !decls.is_empty() {
                 body["tools"] = json!([{ "functionDeclarations": decls }]);
             }
-            let v = ai::google_post(st, key, &model, &body).await?;
+            let v = ai::google_post(st, settings.company, key, &model, &body).await?;
             let content = v["candidates"][0]["content"].clone();
             let calls: Vec<Value> = content["parts"]
                 .as_array()

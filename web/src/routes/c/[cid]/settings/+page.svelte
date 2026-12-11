@@ -8,7 +8,7 @@
 	import { applyLocale, i18n, intlLocale, t, tc, type Locale } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
-	import { AI_DEFAULT_MODELS, AI_PROVIDERS, type AiModel, type AiSettings, type Company, type CompanyProfile, type EinvoicingSettings, type FilingProvider, type PaymentSettings, type Session, type TaxSettings } from '#lib/types.ts';
+	import { type Company, type CompanyProfile, type EinvoicingSettings, type FilingProvider, type PaymentSettings, type Session, type TaxSettings } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 	import StepLegal from '#lib/components/StepLegal.svelte';
 	import StepTax from '#lib/components/StepTax.svelte';
@@ -19,13 +19,10 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import ImportExport from '#lib/components/ImportExport.svelte';
 	import PasskeysCard from '#lib/components/PasskeysCard.svelte';
-	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
-	import type { VoiceInfo } from '#lib/voice.ts';
 	import Integrations from '#lib/components/Integrations.svelte';
 	import Webhooks from '#lib/components/Webhooks.svelte';
 	import CtProfileCard from '#lib/components/CtProfileCard.svelte';
-	import AutonomySetting from '#lib/components/AutonomySetting.svelte';
-	import AiSwitch from '#lib/components/AiSwitch.svelte';
+	import AiSetup from '#lib/components/AiSetup.svelte';
 	import Pager from '#lib/components/Pager.svelte';
 	import SecurityEvents from '#lib/components/SecurityEvents.svelte';
 	import { paginate } from '#lib/paging.ts';
@@ -206,84 +203,6 @@
 		}
 	}
 
-	// AI assistant -------------------------------------------------------------------------
-	let ai = $state<(AiSettings & { voice?: VoiceInfo }) | null>(null);
-	let aiKey = $state('');
-	let voiceKey = $state('');
-	let aiErrs = $state<Record<string, string>>({});
-
-	const OTHER = '__other__';
-	let modelSel = $state('');
-
-	const catalogFor = (p: AiSettings['provider']): AiModel[] => (p === 'none' ? [] : (ai?.catalog?.[p] ?? []));
-	const economyFor = (p: Exclude<AiSettings['provider'], 'none'>) => catalogFor(p).find((m) => m.tier === 'economy')?.id ?? AI_DEFAULT_MODELS[p];
-
-	function syncModelSel() {
-		if (!ai) return;
-		modelSel = catalogFor(ai.provider).some((m) => m.id === ai!.model) ? ai.model : OTHER;
-	}
-
-	async function loadAi() {
-		try {
-			ai = await get<AiSettings & { voice?: VoiceInfo }>(`/api/companies/${cid}/ai`);
-			syncModelSel();
-		} catch (e) {
-			toastError(e);
-		}
-	}
-
-	// Switching provider starts from that provider's economy model.
-	function pickProvider(p: AiSettings['provider']) {
-		if (!ai) return;
-		ai.provider = p;
-		if (p !== 'none') ai.model = economyFor(p);
-		syncModelSel();
-	}
-
-	function pickModel() {
-		if (ai && modelSel !== OTHER) ai.model = modelSel;
-	}
-
-	const price = (m: AiModel) =>
-		m.input_per_mtok !== null && m.output_per_mtok !== null ? ` · ${t('ai.price', { in: m.input_per_mtok, out: m.output_per_mtok })}` : '';
-	const modelOpts = $derived(
-		ai
-			? [
-					...catalogFor(ai.provider).map((m) => ({ value: m.id, label: `${m.id} · ${tc('aitier', m.tier)}${price(m)}` })),
-					{ value: OTHER, label: t('ai.other_model') }
-				]
-			: []
-	);
-	// Unknown (custom) models are treated as possibly expensive.
-	const pricey = $derived(!!ai && ai.provider !== 'none' && catalogFor(ai.provider).find((m) => m.id === ai!.model)?.tier !== 'economy');
-
-	async function saveAi(e: SubmitEvent) {
-		e.preventDefault();
-		if (!ai) return;
-		aiErrs = clean({
-			model: ai.provider === 'none' ? null : length(ai.model, 1, 100),
-			consent: ai.provider !== 'none' && !ai.consent ? 'consent_required' : null
-		});
-		if (Object.keys(aiErrs).length) return;
-		try {
-			const v = ai.voice;
-			ai = await put<AiSettings & { voice?: VoiceInfo }>(`/api/companies/${cid}/ai`, {
-				provider: ai.provider,
-				model: ai.model.trim(),
-				api_key: aiKey ? aiKey : undefined,
-				consent: ai.consent,
-				voice: v && { input: v.input, output: v.output, model: v.model?.trim() || undefined, voice: v.voice?.trim() || undefined, api_key: voiceKey || undefined }
-			});
-			syncModelSel();
-			aiKey = '';
-			voiceKey = '';
-			toast(t('ai.saved'));
-		} catch (err) {
-			aiErrs = fieldErrors(err);
-			toastError(err);
-		}
-	}
-
 	// Security ------------------------------------------------------------------------
 	let pw = $state({ current: '', next: '', repeat: '' });
 	let pwErrs = $state<Record<string, string>>({});
@@ -365,7 +284,6 @@
 		if (tab === 'einvoicing' && !einv) loadEinv();
 		if (tab === 'payments' && !paySet) loadPayments();
 		if (tab === 'tax' && !tax) loadTax();
-		if (tab === 'ai' && !ai) loadAi();
 		if (tab === 'security' && !sessions) loadSessions();
 	});
 
@@ -568,67 +486,15 @@
 			</div>
 		{/if}
 	{:else if tab === 'ai'}
-		<div class="stack loose">
-		{#if !ai}
-			<section class="card stack"><div class="skeleton" style="height: 160px"></div></section>
-		{:else}
-			<AiSwitch {cid} value={ai} onchange={(v) => (ai = { ...ai!, ...v })} />
-		{/if}
-		{#if ai?.ai_enabled}
-			<section class="card stack">
-				<p class="muted">{t('ai.intro')}</p>
-				<form class="stack" onsubmit={saveAi} novalidate>
-					<fieldset class="stack tight" disabled={!isAdmin()}>
-						<legend class="label">{t('ai.provider')}</legend>
-						{#each AI_PROVIDERS as p (p)}
-							{@const off = p !== 'none' && !allowed(p)}
-							<label class="check"><input type="radio" name="ai-provider" value={p} checked={ai.provider === p} onchange={() => pickProvider(p)} disabled={off} /><span>{tc('aiprov', p)}{#if off}<span class="muted">{` · ${t('res.blocked')}`}</span>{/if}</span></label>
-						{/each}
-						{#if residency.mode === 'ae'}<p class="small muted">{t('res.note')}</p>{/if}
-						{#if aiErrs.provider}<span class="err" role="alert">{tc('v', aiErrs.provider)}</span>{/if}
-					</fieldset>
-					{#if ai.provider !== 'none'}
-						<div class="grid c2">
-							<div class="stack tight">
-								<Field
-									id="ai-model-select"
-									label={t('ai.model')}
-									bind:value={modelSel}
-									options={modelOpts}
-									oninput={pickModel}
-									hint={t('ai.model_hint', { model: economyFor(ai.provider) })}
-									disabled={!isAdmin()}
-								/>
-								{#if modelSel === OTHER}
-									<Field id="ai-model" label={t('ai.other_model')} bind:value={ai.model} dir="ltr" error={aiErrs.model} disabled={!isAdmin()} />
-								{/if}
-							</div>
-							<Field
-								id="ai-key"
-								label={t('ai.api_key')}
-								type="password"
-								bind:value={aiKey}
-								autocomplete="off"
-								dir="ltr"
-								hint={ai.has_api_key ? t('einv.api_key_set') : ai.provider === 'google' ? t('ai.key_hint_google') : undefined}
-								error={aiErrs.api_key}
-								disabled={!isAdmin()}
-							/>
-						</div>
-						{#if pricey}<div class="alert warn" role="status">{t('ai.cost_warning')}</div>{/if}
-						<label class="check consent"><input type="checkbox" bind:checked={ai.consent} disabled={!isAdmin()} /><span>{t('ai.consent')}</span></label>
-						{#if aiErrs.consent}<span class="err" role="alert">{t('ai.consent_required')}</span>{/if}
-						{#if ai.voice}<VoiceSettings bind:voice={ai.voice} bind:apiKey={voiceKey} aiProvider={ai.provider} errors={aiErrs} disabled={!isAdmin()} />{/if}
-						<p class="small muted">{t('ai.audit_note')}</p>
-					{/if}
-					{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
-				</form>
-			</section>
-			<AutonomySetting {cid} />
-		{/if}
-		</div>
+		<AiSetup {cid} />
 	{:else if tab === 'email'}
-		{#if isAdmin()}<SmtpSettings {cid} /><MailboxSettings {cid} /><AgentSettings {cid} />{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
+		{#if isAdmin()}
+			<div class="stack loose">
+				<SmtpSettings {cid} />
+				<MailboxSettings {cid} />
+				<AgentSettings {cid} />
+			</div>
+		{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
 	{:else if tab === 'integrations'}
 		<Integrations {cid} />
 		{#if isAdmin()}<Webhooks {cid} />{/if}
@@ -747,13 +613,6 @@
 		.save-bar {
 			bottom: var(--s2);
 		}
-	}
-	.consent {
-		align-items: flex-start;
-		min-height: 0;
-	}
-	.consent input {
-		margin-block-start: 3px;
 	}
 	.session {
 		padding-block: 12px;

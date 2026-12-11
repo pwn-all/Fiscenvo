@@ -14,6 +14,7 @@
 	import StepBranding from '#lib/components/StepBranding.svelte';
 	import RecoveryKit from '#lib/components/RecoveryKit.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import Stepper from '#lib/components/Stepper.svelte';
 
 	const DRAFT = 'wizard_draft';
 	const STEPS = ['wiz.step1', 'wiz.step2', 'wiz.step3', 'wiz.step4', 'wiz.step5'] as const;
@@ -174,22 +175,9 @@
 				<p class="muted">{t('wiz.sub')}</p>
 			</div>
 
-			<nav class="progress" aria-label={t('wiz.step_of', { n: step, total: STEPS.length })}>
-				<ol>
-					{#each STEPS as key, i (key)}
-						<li class:done={i + 1 < step} class:current={i + 1 === step} aria-current={i + 1 === step ? 'step' : undefined}>
-							<button type="button" disabled={i + 1 > step} onclick={() => go(i + 1)}>
-								<span class="dot">{#if i + 1 < step}<Icon name="check" size={14} />{:else}{i + 1}{/if}</span>
-								<span class="name">{t(key)}</span>
-							</button>
-						</li>
-					{/each}
-				</ol>
-				<div class="mobile-step stack tight">
-					<p class="small muted">{t('wiz.step_of', { n: step, total: STEPS.length })} · {t(STEPS[step - 1])}</p>
-					<div class="bar" aria-hidden="true"><span style="width: {(step / STEPS.length) * 100}%"></span></div>
-				</div>
-			</nav>
+			<div class="progress">
+				<Stepper steps={STEPS.map((key, i) => ({ label: t(key), done: i + 1 < step, disabled: i + 1 > step }))} current={step} onpick={go} />
+			</div>
 
 			<form
 				class="card stack loose"
@@ -261,75 +249,6 @@
 	}
 	.progress {
 		margin-block-end: var(--s2);
-	}
-	.progress ol {
-		display: none;
-		list-style: none;
-		margin: 0;
-		padding: 0;
-		gap: 4px;
-	}
-	@media (min-width: 720px) {
-		.progress ol {
-			display: flex;
-		}
-		.mobile-step {
-			display: none;
-		}
-	}
-	.bar {
-		height: 4px;
-		border-radius: 2px;
-		background: var(--border);
-		overflow: hidden;
-	}
-	.bar span {
-		display: block;
-		height: 100%;
-		background: var(--accent);
-		transition: width 0.25s;
-	}
-	.progress li {
-		flex: 1;
-	}
-	.progress button {
-		width: 100%;
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		padding: 8px 4px;
-		border: 0;
-		border-block-start: 3px solid var(--border);
-		background: none;
-		font: inherit;
-		font-size: 0.82rem;
-		color: var(--muted);
-		cursor: pointer;
-		text-align: start;
-	}
-	.progress button:disabled {
-		cursor: default;
-	}
-	.progress .done button,
-	.progress .current button {
-		border-block-start-color: var(--accent);
-		color: var(--text);
-	}
-	.dot {
-		display: inline-grid;
-		place-items: center;
-		width: 22px;
-		height: 22px;
-		border-radius: 50%;
-		background: var(--surface-2);
-		font-size: 0.75rem;
-		font-weight: 650;
-		flex: none;
-	}
-	.done .dot,
-	.current .dot {
-		background: var(--accent);
-		color: var(--accent-contrast);
 	}
 	.actions {
 		padding-block-start: var(--s2);

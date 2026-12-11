@@ -115,6 +115,9 @@ pub struct AiSettings {
     pub consent: bool,
     /// `None` until an admin saves voice options (a PUT without `voice` keeps the stored ones).
     pub voice: Option<VoiceSettings>,
+    /// The company these settings belong to, so a refused key raises an alert there. Never stored.
+    #[serde(skip)]
+    pub company: Option<uuid::Uuid>,
 }
 
 /// Company-wide voice options. Personal ones (auto-send, reading replies aloud) stay on the device.
@@ -240,7 +243,10 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<AiSettings> {
 async fn stored(st: &AppState, ctx: &CompanyCtx) -> AppResult<AiSettings> {
     let enc: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT ai_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
-    enc.map(|d| open_doc(&ctx.dek, "companies-ai", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+    let mut s: AiSettings =
+        enc.map(|d| open_doc(&ctx.dek, "companies-ai", ctx.id, &d)).transpose().map(Option::unwrap_or_default)?;
+    s.company = Some(ctx.id);
+    Ok(s)
 }
 
 /// Whether AI is on, who switched it on and when.
@@ -266,7 +272,57 @@ async fn with_switch(st: &AppState, ctx: &CompanyCtx, s: &AiSettings) -> AppResu
     if let (Some(o), Value::Object(sw)) = (out.as_object_mut(), switch_json(st, ctx.id).await?) {
         o.extend(sw);
     }
+    out["key_alert"] = match key_event(&st.db, ctx.id).await? {
+        Some((action, at)) if action != "ai.key_ok" && action != "ai.key_replaced" => {
+            json!({ "kind": action.trim_start_matches("ai."), "at": rfc3339(at) })
+        }
+        _ => Value::Null,
+    };
     Ok(Json(out))
+}
+
+/// The latest event about the company's AI key: refused (`ai.key_rejected`, `ai.no_credit`), checked
+/// (`ai.key_ok`) or replaced (`ai.key_replaced`). A refusal stands until one of the latter two.
+async fn key_event(db: &sqlx::PgPool, company: uuid::Uuid) -> AppResult<Option<(String, time::OffsetDateTime)>> {
+    // The literal list matches the partial index `audit_ai_key_idx`.
+    Ok(sqlx::query_as(
+        "SELECT action, created_at FROM audit_log WHERE company_id = $1 \
+         AND action IN ('ai.key_rejected', 'ai.no_credit', 'ai.key_ok', 'ai.key_replaced') ORDER BY id DESC LIMIT 1",
+    )
+    .bind(company)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// A provider's refusal. A dead key or an empty balance stops every AI feature until someone acts, so
+/// it gets its own code and, once per change (not per failed call), an alert to owners and admins.
+async fn refused(
+    st: &AppState,
+    provider: &str,
+    company: Option<uuid::Uuid>,
+    status: StatusCode,
+    message: &str,
+) -> AppError {
+    let m = message.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    let (code, action, text) = if status == StatusCode::PAYMENT_REQUIRED
+        || has(&["credit", "balance", "quota", "billing", "exhausted"])
+    {
+        ("ai_no_credit", "ai.no_credit", "The AI provider refused: no credit or quota left on this key")
+    } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        || (m.contains("api key") && has(&["invalid", "not valid", "incorrect", "expired"]))
+    {
+        ("ai_key_rejected", "ai.key_rejected", "The AI provider rejected the key: it may have expired or been revoked")
+    } else {
+        return ai_error(format!("{provider} error {status}: {message}"));
+    };
+    if let Some(c) = company {
+        match key_event(&st.db, c).await {
+            Ok(Some((last, _))) if last == action => {}
+            _ => crate::audit(&st.db, Some(c), None, action, json!({ "provider": provider }), "").await,
+        }
+    }
+    AppError::new(StatusCode::FAILED_DEPENDENCY, code, format!("{text} ({provider}: {message})"))
 }
 
 #[derive(Deserialize)]
@@ -416,6 +472,7 @@ pub async fn put_settings(
         }
     }
     e.finish()?;
+    let key_replaced = req.api_key.is_some() || req.provider != current.provider;
     if req.provider != current.provider {
         current.api_key = None; // a key never moves to another provider
     }
@@ -480,7 +537,120 @@ pub async fn put_settings(
         json!({ "provider": current.provider, "model": current.model(), "voice": current.voice_input() }),
     )
     .await;
+    if key_replaced {
+        ctx.audit(&st.db, "ai.key_replaced", json!({ "provider": current.provider })).await;
+    }
     with_switch(&st, &ctx, &current).await
+}
+
+#[derive(Deserialize)]
+pub struct CheckIn {
+    provider: String,
+    #[serde(default)]
+    model: Option<String>,
+    /// A key typed but not saved yet; without one the stored key of the same provider is checked.
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+/// Checks an AI key with the smallest request a provider bills (one output token), so a typo, an expired
+/// key, an empty balance or a wrong model shows before anyone relies on it. DeepSeek also reports its
+/// balance. A passing check of the stored key clears the key alert; a check never raises one (the
+/// person checking is already looking at it).
+pub async fn check_key(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<CheckIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    if !ctx.ai_enabled {
+        return Err(ai_disabled());
+    }
+    let mut e = Errors::default();
+    if !PROVIDERS.contains(&req.provider.as_str()) || req.provider == "none" {
+        e.add("provider", "invalid");
+    } else if !st.cfg.url_allowed(provider_url(&st.cfg, &req.provider)) {
+        e.add("provider", "residency_blocked");
+    }
+    e.opt_text("model", &req.model, 100);
+    e.opt_text("api_key", &req.api_key, 4096);
+    e.finish()?;
+    let saved = stored(&st, &ctx).await?;
+    let typed = req.api_key.filter(|k| !k.trim().is_empty());
+    let stored_key = typed.is_none();
+    let Some(key) = typed.or_else(|| (saved.provider == req.provider).then_some(saved.api_key).flatten()) else {
+        return Err(AppError::field("api_key", "required"));
+    };
+    st.guard.hit(&format!("ai-check:{}", ctx.id), 30, 3600).await?;
+    let s = AiSettings {
+        provider: req.provider,
+        model: req.model.filter(|m| !m.trim().is_empty()),
+        api_key: Some(key),
+        consent: true,
+        ..Default::default() // no company: a failed check raises no alert
+    };
+    let out = match ping(&st, &s).await {
+        Ok(()) => {
+            if stored_key {
+                ctx.audit(&st.db, "ai.key_ok", json!({ "provider": s.provider })).await;
+            }
+            let balance = if s.provider == "deepseek" { deepseek_balance(&st, &s).await } else { None };
+            json!({ "ok": true, "model": s.model(), "balance": balance })
+        }
+        Err(AppError::Api { code, message, .. }) => {
+            let problem = match code {
+                "ai_key_rejected" => "key_rejected",
+                "ai_no_credit" => "no_credit",
+                _ => "error",
+            };
+            json!({ "ok": false, "problem": problem, "message": message })
+        }
+        Err(other) => return Err(other),
+    };
+    Ok(Json(out))
+}
+
+/// One-token request to the provider with the given settings.
+async fn ping(st: &AppState, s: &AiSettings) -> AppResult<()> {
+    let hi = "Reply with OK.";
+    match s.provider.as_str() {
+        "anthropic" => {
+            anthropic_post(st, s, json!({ "max_tokens": 1, "messages": [{ "role": "user", "content": hi }] }), "low")
+                .await?;
+        }
+        // 16 is the smallest output limit the Responses API takes.
+        "openai" => {
+            openai_responses(st, s, json!({ "max_output_tokens": 16, "input": hi })).await?;
+        }
+        "google" => {
+            let body =
+                json!({ "contents": [{ "parts": [{ "text": hi }] }], "generationConfig": { "maxOutputTokens": 1 } });
+            google_post(st, None, s.api_key.as_deref().unwrap_or_default(), &s.model(), &body).await?;
+        }
+        _ => {
+            openai_post(st, s, json!({ "max_tokens": 1, "messages": [{ "role": "user", "content": hi }] })).await?;
+        }
+    }
+    Ok(())
+}
+
+/// DeepSeek's balance (`GET /user/balance`): `{ currency, amount, available }`, or `None` when unknown.
+async fn deepseek_balance(st: &AppState, s: &AiSettings) -> Option<Value> {
+    let res = st
+        .outbound(Method::GET, &format!("{}/user/balance", st.cfg.ai_deepseek_url))
+        .ok()?
+        .bearer_auth(s.api_key.as_deref().unwrap_or_default())
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    let v: Value = res.error_for_status().ok()?.json().await.ok()?;
+    let info = &v["balance_infos"][0];
+    Some(json!({
+        "currency": info["currency"].as_str()?,
+        "amount": info["total_balance"].as_str()?,
+        "available": v["is_available"].as_bool().unwrap_or(true),
+    }))
 }
 
 /// A piece of user content: text, or a base64 file the model should read.
@@ -527,10 +697,8 @@ pub async fn anthropic_post(st: &AppState, s: &AiSettings, mut body: Value, effo
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("Anthropic sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        return Err(ai_error(format!(
-            "Anthropic error {status}: {}",
-            v["error"]["message"].as_str().unwrap_or("unknown")
-        )));
+        let msg = v["error"]["message"].as_str().unwrap_or("unknown");
+        return Err(refused(st, "anthropic", s.company, status, msg).await);
     }
     Ok(v)
 }
@@ -550,11 +718,8 @@ pub async fn openai_post(st: &AppState, s: &AiSettings, mut body: Value) -> AppR
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("{} sent invalid JSON: {e}", s.provider)))?;
     if !status.is_success() {
-        return Err(ai_error(format!(
-            "{} error {status}: {}",
-            s.provider,
-            v["error"]["message"].as_str().unwrap_or("unknown")
-        )));
+        let msg = v["error"]["message"].as_str().unwrap_or("unknown");
+        return Err(refused(st, &s.provider, s.company, status, msg).await);
     }
     Ok(v)
 }
@@ -575,16 +740,21 @@ pub async fn openai_responses(st: &AppState, s: &AiSettings, mut body: Value) ->
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("openai sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        return Err(ai_error(format!(
-            "openai error {status}: {}",
-            v["error"]["message"].as_str().unwrap_or("unknown")
-        )));
+        let msg = v["error"]["message"].as_str().unwrap_or("unknown");
+        return Err(refused(st, "openai", s.company, status, msg).await);
     }
     Ok(v)
 }
 
-/// `POST /v1beta/models/{model}:generateContent` (Google Gemini).
-pub async fn google_post(st: &AppState, key: &str, model: &str, body: &Value) -> AppResult<Value> {
+/// `POST /v1beta/models/{model}:generateContent` (Google Gemini). `company` is set when `key` is the
+/// company's AI key (not a separate voice key), so a refusal raises the key alert.
+pub async fn google_post(
+    st: &AppState,
+    company: Option<uuid::Uuid>,
+    key: &str,
+    model: &str,
+    body: &Value,
+) -> AppResult<Value> {
     let res = st
         .outbound(Method::POST, &format!("{}/v1beta/models/{model}:generateContent", st.cfg.ai_google_url))?
         .header("x-goog-api-key", key)
@@ -596,10 +766,8 @@ pub async fn google_post(st: &AppState, key: &str, model: &str, body: &Value) ->
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("Google sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        return Err(ai_error(format!(
-            "Google error {status}: {}",
-            v["error"]["message"].as_str().unwrap_or("unknown")
-        )));
+        let msg = v["error"]["message"].as_str().unwrap_or("unknown");
+        return Err(refused(st, "google", company, status, msg).await);
     }
     if let Some(reason) = v["promptFeedback"]["blockReason"].as_str() {
         return Err(ai_error(format!("The model declined this request ({reason})")));
@@ -734,7 +902,7 @@ pub async fn json_call(
                 "responseFormat": { "text": { "mimeType": "APPLICATION_JSON", "schema": google_schema(&schema) } },
             },
         });
-        google_text(&google_post(st, s.api_key.as_deref().unwrap_or_default(), &model, &body).await?)?
+        google_text(&google_post(st, s.company, s.api_key.as_deref().unwrap_or_default(), &model, &body).await?)?
     } else if s.provider == "openai" {
         // The Responses API takes PDFs as files (chat completions only takes images).
         let content: Vec<Value> = parts

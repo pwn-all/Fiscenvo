@@ -1,6 +1,6 @@
 <script lang="ts">
-	// Settings → AI assistant: the company's AI switch. Switching on is an owner's or admin's decision
-	// with an explicit responsibility consent; switching off cuts every AI app and token off this company.
+	// Settings → AI, step 1: the company's AI switch. Switching on is an owner's or admin's decision with
+	// an explicit responsibility consent; switching off cuts every AI app and token off this company.
 	import { put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { isAdmin, loadMe, toast, toastError } from '#lib/state.svelte.ts';
@@ -14,7 +14,8 @@
 	let consentErr = $state(false);
 	let busy = $state(false);
 
-	async function set(enabled: boolean) {
+	async function flip() {
+		const enabled = !value.ai_enabled;
 		if (enabled && !consent) {
 			consentErr = true;
 			return;
@@ -36,35 +37,95 @@
 	}
 </script>
 
-<section class="card stack" aria-labelledby="aisc-title">
-	<div class="row between">
-		<h2 id="aisc-title">{t('aisc.title')}</h2>
-		<span class="badge {value.ai_enabled ? 'ok' : ''}">{t(value.ai_enabled ? 'aisc.on' : 'aisc.off')}</span>
+<div class="stack">
+	<div class="toggle-row">
+		<div class="grow stack tight">
+			<span id="aisc-label" class="strong">{t('aisc.title')}</span>
+			<span class="small muted">{value.ai_enabled ? t('aisc.on_intro') : t('aisc.off_intro')}</span>
+		</div>
+		<button
+			type="button"
+			role="switch"
+			class="switch"
+			aria-checked={value.ai_enabled}
+			aria-labelledby="aisc-label"
+			aria-describedby={consentErr ? 'aisc-err' : undefined}
+			disabled={busy || !isAdmin()}
+			onclick={flip}
+		>
+			<span class="knob"></span>
+		</button>
 	</div>
 	{#if value.ai_enabled}
-		<p class="muted">{t('aisc.on_intro')}</p>
 		{#if value.ai_enabled_by && value.ai_enabled_at}
 			<p class="small muted">{t('aisc.enabled_by', { name: value.ai_enabled_by, date: date(value.ai_enabled_at) })}</p>
 		{/if}
-		{#if isAdmin()}
-			<div class="row end"><button type="button" class="btn danger" onclick={() => set(false)} disabled={busy}>{t('aisc.turn_off')}</button></div>
-		{/if}
+	{:else if isAdmin()}
+		<label class="check consent">
+			<input type="checkbox" bind:checked={consent} onchange={() => (consentErr = false)} />
+			<span>{t('aisc.consent')}</span>
+		</label>
+		{#if consentErr}<span id="aisc-err" class="err" role="alert">{t('aisc.consent_required')}</span>{/if}
 	{:else}
-		<p class="muted">{t('aisc.off_intro')}</p>
-		{#if isAdmin()}
-			<label class="check consent">
-				<input type="checkbox" bind:checked={consent} onchange={() => (consentErr = false)} aria-describedby={consentErr ? 'aisc-err' : undefined} />
-				<span>{t('aisc.consent')}</span>
-			</label>
-			{#if consentErr}<span id="aisc-err" class="err" role="alert">{t('aisc.consent_required')}</span>{/if}
-			<div class="row end"><button type="button" class="btn primary" onclick={() => set(true)} disabled={busy}>{t('aisc.turn_on')}</button></div>
-		{:else}
-			<p class="small muted">{t('aisc.admin_only')}</p>
-		{/if}
+		<p class="small muted">{t('aisc.admin_only')}</p>
 	{/if}
-</section>
+</div>
 
 <style>
+	.toggle-row {
+		display: flex;
+		align-items: center;
+		gap: var(--s2);
+		padding: var(--s2);
+		border-radius: var(--radius);
+		background: var(--surface-2);
+	}
+	.strong {
+		font-weight: 600;
+	}
+	.switch {
+		position: relative;
+		flex: none;
+		width: 52px;
+		height: 30px;
+		padding: 0;
+		border: 0;
+		border-radius: 999px;
+		background: var(--faint);
+		cursor: pointer;
+		transition: background 0.2s var(--ease);
+	}
+	.switch[aria-checked='true'] {
+		background: var(--accent);
+	}
+	.switch:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 4px var(--accent-soft);
+	}
+	.switch:disabled {
+		opacity: 0.6;
+		cursor: default;
+	}
+	.knob {
+		position: absolute;
+		top: 3px;
+		inset-inline-start: 3px;
+		width: 24px;
+		height: 24px;
+		border-radius: 50%;
+		background: #fff;
+		box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
+		transition: inset-inline-start 0.2s var(--ease);
+	}
+	.switch[aria-checked='true'] .knob {
+		inset-inline-start: 25px;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.switch,
+		.knob {
+			transition: none;
+		}
+	}
 	.consent {
 		align-items: flex-start;
 	}

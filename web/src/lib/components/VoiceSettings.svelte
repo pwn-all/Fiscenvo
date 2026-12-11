@@ -6,6 +6,7 @@
 	import { loadPrefs, savePrefs, voicesFor, type VoiceInfo } from '#lib/voice.ts';
 	import { allowed, residency } from '#lib/state.svelte.ts';
 	import Field from './Field.svelte';
+	import Picker from './Picker.svelte';
 
 	let {
 		voice = $bindable(),
@@ -38,25 +39,22 @@
 	// Data residency: cloud engines outside the UAE, and browser recognition (it uploads the audio), are off.
 	const blocked = (v: string) => (v === 'browser' ? residency.mode !== 'off' : CLOUD.includes(v) && !allowed(v));
 
-	function pickInput(v: VoiceInfo['input']) {
-		voice.input = v;
+	function pickInput(v: string) {
+		voice.input = v as VoiceInfo['input'];
 		voice.model = ''; // a model id belongs to one provider: the server picks the default
 	}
+	const blockedBadge = (v: string) => (blocked(v) ? { badge: t('res.blocked'), tone: 'danger' as const, disabled: true } : {});
+	const inputOpts = $derived(INPUTS.map((v) => ({ value: v, label: tc('vin', v), ...blockedBadge(v) })));
+	const outputOpts = $derived((['browser', 'xai', 'google'] as const).map((v) => ({ value: v, label: tc('vout', v), ...(v === 'browser' ? {} : blockedBadge(v)) })));
 </script>
 
 <section class="stack voice">
-	<div class="stack tight">
-		<h3>{t('voice.title')}</h3>
-		<p class="small muted">{t('voice.intro')}</p>
-	</div>
+	<p class="small muted">{t('voice.intro')}</p>
 
-	<fieldset class="stack tight" {disabled}>
-		<legend class="label">{t('voice.input')}</legend>
-		{#each INPUTS as v (v)}
-			<label class="check"><input type="radio" name="voice-input" value={v} checked={voice.input === v} onchange={() => pickInput(v)} disabled={blocked(v)} /><span>{tc('vin', v)}{#if blocked(v)}<span class="muted">{` · ${t('res.blocked')}`}</span>{/if}</span></label>
-		{/each}
-		{#if errors['voice.input']}<span class="err" role="alert">{tc('v', errors['voice.input'])}</span>{/if}
-	</fieldset>
+	<div class="grid c2">
+		<Picker id="voice-input" label={t('voice.input')} value={voice.input} options={inputOpts} error={errors['voice.input']} {disabled} onchange={pickInput} />
+		<Picker id="voice-output" label={t('voice.output')} value={voice.output} options={outputOpts} error={errors['voice.output']} {disabled} onchange={(v) => ((voice.output = v as VoiceInfo['output']), (voice.voice = ''))} />
+	</div>
 	{#if cloud}
 		<div class="grid c2">
 			<Field id="voice-model" label={t('voice.model')} bind:value={voice.model} dir="ltr" placeholder={DEFAULT_MODEL[cloud]} hint={t('voice.model_hint', { model: DEFAULT_MODEL[cloud]! })} error={errors['voice.model']} {disabled} optional />
@@ -77,21 +75,13 @@
 	{:else if browserStt && residency.mode === 'off'}
 		<p class="small muted">{t('voice.browser_privacy')}</p>
 	{/if}
-
-	<fieldset class="stack tight" {disabled}>
-		<legend class="label">{t('voice.output')}</legend>
-		{#each ['browser', 'xai', 'google'] as const as v (v)}
-			<label class="check"><input type="radio" name="voice-output" value={v} bind:group={voice.output} onchange={() => (voice.voice = '')} disabled={v !== 'browser' && blocked(v)} /><span>{tc('vout', v)}{#if v !== 'browser' && blocked(v)}<span class="muted">{` · ${t('res.blocked')}`}</span>{/if}</span></label>
-		{/each}
-		{#if errors['voice.output']}<span class="err" role="alert">{tc('v', errors['voice.output'])}</span>{/if}
-	</fieldset>
 	{#if voice.output !== 'browser'}
 		<Field id="voice-voice" label={t('voice.voice')} bind:value={voice.voice} dir="ltr" placeholder={DEFAULT_VOICE[voice.output]} hint={t(voice.output === 'google' ? 'voice.voice_hint_google' : 'voice.voice_hint')} {disabled} optional />
 	{/if}
 
 	<!-- Personal choices: never disabled, stored on this device only. -->
-	<fieldset class="stack tight device">
-		<legend class="label">{t('voice.device')}</legend>
+	<div class="stack tight device" role="group" aria-labelledby="voice-device-label">
+		<span id="voice-device-label" class="label">{t('voice.device')}</span>
 		<label class="check"><input type="checkbox" bind:checked={prefs.autoSend} onchange={keep} /><span>{t('voice.auto_send')}</span></label>
 		<label class="check"><input type="checkbox" bind:checked={prefs.speak} onchange={keep} /><span>{t('voice.speak')}</span></label>
 		{#if deviceVoices.length}
@@ -106,15 +96,12 @@
 		{#if residency.mode === 'off'}
 			<label class="check"><input type="checkbox" bind:checked={prefs.browserStt} onchange={keep} /><span>{t('voice.browser_stt')}</span></label>
 		{/if}
-	</fieldset>
+	</div>
 </section>
 
 <style>
-	.voice {
+	.device {
 		padding-block-start: var(--s2);
 		border-block-start: 1px solid var(--border);
-	}
-	.device {
-		padding-block-start: var(--s1);
 	}
 </style>

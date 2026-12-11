@@ -145,6 +145,7 @@
 	const ready = $derived(!!info?.realtime && !!goal.trim() && !live && !busy);
 </script>
 
+<div class="stack loose">
 <section class="card stack">
 	<div class="stack tight">
 		<h2 class="row"><Icon name="phone" size={20} />{t('call.title')}</h2>
@@ -260,6 +261,7 @@
 		</ul>
 	{/if}
 </section>
+</div>
 
 <style>
 	.grid2 {
@@ -285,11 +287,22 @@
 		border-radius: var(--radius-sm);
 		padding: var(--s2);
 	}
+	/* Flush card (the list runs edge to edge): heading and text keep the padding of a normal card. */
 	.pad {
-		padding: var(--s2) var(--s2) 0;
+		padding: var(--s3) var(--s2) var(--s1);
 	}
+	p.pad,
 	.detail {
-		padding: 0 var(--s2) var(--s2);
+		padding: 0 var(--s2) var(--s3);
+	}
+	@media (min-width: 640px) {
+		.pad {
+			padding: var(--s3) 28px var(--s2);
+		}
+		p.pad,
+		.detail {
+			padding: 0 28px var(--s3);
+		}
 	}
 	.item {
 		width: 100%;

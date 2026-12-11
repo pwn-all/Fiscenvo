@@ -147,18 +147,19 @@
 </div>
 
 <style>
+	/* Each value sits under its label. */
 	.kv {
-		display: grid;
-		grid-template-columns: auto 1fr;
-		gap: 6px 16px;
 		margin: 0;
 	}
 	.kv dt {
 		color: var(--muted);
 	}
 	.kv dd {
-		margin: 0;
+		margin: 2px 0 10px;
 		overflow-wrap: anywhere;
+	}
+	.kv dd:last-child {
+		margin-block-end: 0;
 	}
 	.sub {
 		font-size: 1rem;

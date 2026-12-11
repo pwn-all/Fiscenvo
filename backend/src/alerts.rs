@@ -122,6 +122,18 @@ pub const ALERTS: &[Alert] = &[
     ),
     alert("ai.enabled", To::Admins, "AI was switched on for the company.", "تم تفعيل الذكاء الاصطناعي للشركة."),
     alert(
+        "ai.key_rejected",
+        To::Admins,
+        "The AI provider rejected the company's AI key: it may have expired or been revoked. AI features stop until an owner or admin replaces it in Settings → AI.",
+        "رفض مزوّد الذكاء الاصطناعي مفتاح الشركة: ربما انتهت صلاحيته أو أُلغي. تتوقف ميزات الذكاء الاصطناعي حتى يستبدله المالك أو المسؤول في الإعدادات ← الذكاء الاصطناعي.",
+    ),
+    alert(
+        "ai.no_credit",
+        To::Admins,
+        "The AI provider refused requests: no credit or quota is left on the company's AI key. Top up with the provider, then check the key in Settings → AI.",
+        "رفض مزوّد الذكاء الاصطناعي الطلبات: لم يتبقَّ رصيد أو حصة على مفتاح الشركة. اشحن الرصيد لدى المزوّد ثم تحقّق من المفتاح في الإعدادات ← الذكاء الاصطناعي.",
+    ),
+    alert(
         "messenger.enabled",
         To::Admins,
         "The messenger assistant (Telegram, WhatsApp) was switched on for the company.",

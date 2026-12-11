@@ -149,7 +149,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 409 | `conflict`, `email_taken`, `key_rotated` (retry the request) |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
-| 424 | `asp_error`, `ai_error`, `payment_error`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason, e.g. "credit balance is too low"). Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
+| 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
 
 ## Session security (client obligations)
 
@@ -486,7 +486,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 409 | `conflict`, `email_taken`, `key_rotated` (retry the request) |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
-| 424 | `asp_error`, `ai_error`, `payment_error`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason, e.g. "credit balance is too low"). Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
+| 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
 
 ## Session security (client obligations)
 
@@ -1051,6 +1051,18 @@ People's Republic of China, and Qwen Cloud keys belong to the region they were c
 `consent: true` is required to enable a provider: it acknowledges that the documents being analysed
 (a receipt, or a period's figures and document list) are sent, decrypted, to that provider. Every
 call is written to the audit log (`ai.request`).
+
+`key_alert` is `null`, or `{ kind: "key_rejected" | "no_credit", at }` after the provider refused the
+company key. It stays until the key passes a check or is replaced. The first refusal of each kind
+(`ai.key_rejected`, `ai.no_credit` in the audit log) emails the company's owners and admins once; repeated
+failures do not.
+
+`POST /api/companies/:cid/ai/check` (admin+, AI on) with `{ provider, model?, api_key? }` checks a key with
+the provider using a one-output-token request (a fraction of a cent). Without `api_key` it checks the stored
+key of that provider (`422 api_key: required` when there is none). Response `200`:
+`{ ok: true, model, balance: { currency, amount, available } | null }` (the balance comes from DeepSeek only)
+or `{ ok: false, problem: "key_rejected" | "no_credit" | "error", message }`. A failed check raises no alert;
+a passing check of the stored key clears `key_alert`. Limited to 30 checks per company per hour.
 
 ---
 

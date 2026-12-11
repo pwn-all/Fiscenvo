@@ -1,13 +1,18 @@
 <script lang="ts">
-	// Settings → Email server: the mailbox where replies to outreach emails arrive (IMAP over TLS, owners
-	// and admins only). The password is write-only: the server only says whether one is stored.
+	// Settings → Email server → receiving: the mailbox where replies to outreach emails arrive (IMAP over
+	// TLS, owners and admins only), set up step by step. The password is write-only: the server only says
+	// whether one is stored.
 	import { onMount } from 'svelte';
 	import { del, get, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { t } from '#lib/i18n/index.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { MAIL_PRESETS, preset, presetOf } from '#lib/mailpresets.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import Picker from './Picker.svelte';
+	import SetupCard from './SetupCard.svelte';
+	import Stepper from './Stepper.svelte';
 
 	type Mailbox = { configured: boolean; host?: string; port?: number; username?: string; folder?: string; has_password?: boolean };
 	const blank = () => ({ host: '', port: 993, username: '', password: '', folder: 'INBOX' });
@@ -16,12 +21,21 @@
 	const url = $derived(`/api/companies/${cid}/outreach/mailbox`);
 	let current = $state<Mailbox | null>(null);
 	let form = $state(blank());
+	let provider = $state('');
+	let editServer = $state(false);
 	let errs = $state<Record<string, string>>({});
 	let busy = $state<'' | 'save' | 'test' | 'remove'>('');
+	let open = $state(false);
+	let step = $state(1);
+
+	const STEPS = ['smtpw.step_server', 'smtpw.step_auth', 'smtpw.step_check'] as const;
+	const FIELD_STEP: Record<string, number> = { host: 1, port: 1, username: 2, password: 2, folder: 3 };
 
 	function fill(m: Mailbox) {
 		current = m;
 		form = m.configured ? { host: m.host ?? '', port: m.port ?? 993, username: m.username ?? '', password: '', folder: m.folder ?? 'INBOX' } : blank();
+		provider = presetOf(m.host) ?? '';
+		editServer = provider === 'other';
 	}
 
 	onMount(async () => {
@@ -32,19 +46,80 @@
 		}
 	});
 
-	async function save(e: SubmitEvent) {
-		e.preventDefault();
+	const providerOpts = $derived(
+		MAIL_PRESETS.map((p) => ({
+			value: p.id,
+			label: tc('mailp', p.id),
+			hint: p.imap === null ? t('mailp.no_imap') : p.imap ? p.imap.host : t('mailp.other_hint'),
+			disabled: p.imap === null
+		}))
+	);
+
+	function pickProvider(id: string) {
+		const p = preset(id);
+		if (p.imap) form = { ...form, ...p.imap };
+		editServer = !p.imap;
 		errs = {};
-		if (!form.host.trim()) errs.host = 'required';
-		if (!form.username.trim()) errs.username = 'required';
-		if (!form.password && !current?.has_password) errs.password = 'required';
-		if (Object.keys(errs).length) return;
+	}
+
+	function check(n: number): Record<string, string> {
+		const e: Record<string, string> = {};
+		if (n === 1) {
+			if (!provider) e.provider = 'required';
+			if (!form.host.trim()) e.host = 'required';
+			const port = Number(form.port);
+			if (!Number.isInteger(port) || port < 1 || port > 65535) e.port = 'invalid';
+		}
+		if (n === 2) {
+			if (!form.username.trim()) e.username = 'required';
+			if (!form.password && !current?.has_password) e.password = 'required';
+		}
+		if (n === 3 && !form.folder.trim()) e.folder = 'required';
+		return e;
+	}
+
+	function go(n: number) {
+		errs = {};
+		step = n;
+	}
+
+	function next() {
+		errs = check(step);
+		if (Object.keys(errs).length) {
+			if (errs.host || errs.port) editServer = true;
+			return false;
+		}
+		go(step + 1);
+		return true;
+	}
+
+	function jump(n: number) {
+		if (n <= step) return go(n);
+		while (step < n && next());
+	}
+
+	async function save() {
+		for (const n of [1, 2, 3]) {
+			const e = check(n);
+			if (Object.keys(e).length) {
+				go(n);
+				errs = e;
+				return;
+			}
+		}
 		busy = 'save';
 		try {
 			fill(await put<Mailbox>(url, { ...form, port: Number(form.port), password: form.password || null }));
 			toast(t('out.mb_saved'));
+			open = false;
+			step = 1;
 		} catch (err) {
 			errs = fieldErrors(err);
+			const first = Object.keys(errs).map((k) => FIELD_STEP[k]).find(Boolean);
+			if (first) {
+				step = first;
+				if (first === 1) editServer = true;
+			}
 			toastError(err);
 		} finally {
 			busy = '';
@@ -69,6 +144,8 @@
 		try {
 			await del(url);
 			fill({ configured: false });
+			open = false;
+			step = 1;
 			toast(t('out.mb_removed'));
 		} catch (err) {
 			toastError(err);
@@ -76,23 +153,49 @@
 			busy = '';
 		}
 	}
+
+	const status = $derived(
+		!current ? t('common.loading') : current.configured ? t('out.mb_status_on', { user: current.username ?? '', host: current.host ?? '' }) : t('out.mb_status_off')
+	);
 </script>
 
-<section class="card stack" aria-labelledby="mb-title">
-	<h2 id="mb-title">{t('out.mb_title')}</h2>
-	<p class="muted">{t('out.mb_intro')}</p>
-	{#if !current}
-		<div class="skeleton" style="height: 120px"></div>
-	{:else}
-		<div class="status row" class:on={current.configured}>
-			<Icon name={current.configured ? 'check' : 'inbox'} size={18} />
-			<span>{current.configured ? t('out.mb_status_on', { user: current.username ?? '', host: current.host ?? '' }) : t('out.mb_status_off')}</span>
-		</div>
-		<form class="stack" onsubmit={save} novalidate>
-			<div class="grid host">
-				<Field id="mb-host" label={t('out.mb_host')} bind:value={form.host} dir="ltr" placeholder="imap.example.ae" autocomplete="off" error={errs.host} />
-				<Field id="mb-port" label={t('out.mb_port')} type="number" bind:value={form.port} dir="ltr" inputmode="numeric" min="1" max="65535" error={errs.port} />
-			</div>
+<SetupCard id="mb" icon="inbox" title={t('mbw.title')} {status} done={!!current?.configured} bind:open>
+	{#snippet actions()}
+		{#if current?.configured}<button type="button" class="btn" onclick={test} disabled={!!busy}><Icon name="inbox" size={18} />{busy === 'test' ? t('common.loading') : t('out.mb_test')}</button>{/if}
+	{/snippet}
+
+	<Stepper steps={STEPS.map((k, i) => ({ label: t(k), done: i + 1 < step }))} current={step} onpick={jump} />
+
+	<form
+		class="stack"
+		novalidate
+		onsubmit={(e) => {
+			e.preventDefault();
+			if (step < STEPS.length) next();
+			else save();
+		}}
+	>
+		{#if step === 1}
+			<p class="muted">{t('out.mb_intro')}</p>
+			<Picker id="mb-provider" label={t('mailp.provider')} bind:value={provider} options={providerOpts} placeholder={t('mailp.choose')} error={errs.provider} onchange={pickProvider} />
+			{#if provider}
+				{#if !editServer}
+					<div class="summary row">
+						<Icon name="lock" size={16} />
+						<span class="grow mono" dir="ltr">{form.host} · {form.port} · TLS</span>
+						<button type="button" class="btn ghost sm" onclick={() => (editServer = true)}><Icon name="edit" size={16} />{t('common.edit')}</button>
+					</div>
+					{#if provider === 'zoho'}<p class="small muted">{t('mailp.zoho_region')}</p>{/if}
+				{:else}
+					<div class="grid host">
+						<Field id="mb-host" label={t('out.mb_host')} bind:value={form.host} dir="ltr" placeholder="imap.example.ae" autocomplete="off" error={errs.host} />
+						<Field id="mb-port" label={t('out.mb_port')} type="number" bind:value={form.port} dir="ltr" inputmode="numeric" min="1" max="65535" error={errs.port} />
+					</div>
+				{/if}
+			{/if}
+			<p class="small muted">{t('mailp.microsoft_imap')}</p>
+		{:else if step === 2}
+			{#if provider && provider !== 'other'}<p class="small muted">{tc('mailp.auth', provider)}</p>{/if}
 			<div class="grid c2">
 				<Field id="mb-user" label={t('out.mb_username')} bind:value={form.username} dir="ltr" autocomplete="off" placeholder="billing@example.ae" error={errs.username} />
 				<Field
@@ -102,37 +205,48 @@
 					bind:value={form.password}
 					dir="ltr"
 					autocomplete="new-password"
-					hint={current.has_password ? t('out.mb_password_set') : undefined}
+					hint={current?.has_password ? t('out.mb_password_set') : undefined}
 					error={errs.password}
 				/>
 			</div>
-			<Field id="mb-folder" label={t('out.mb_folder')} bind:value={form.folder} dir="ltr" error={errs.folder} />
+		{:else}
+			<Field id="mb-folder" label={t('out.mb_folder')} bind:value={form.folder} dir="ltr" hint={t('mbw.folder_hint')} error={errs.folder} />
+			<dl class="review">
+				<dt>{t('mailp.provider')}</dt><dd>{tc('mailp', provider || 'other')}</dd>
+				<dt>{t('smtp.server')}</dt><dd class="mono" dir="ltr">{form.host}:{form.port} · TLS</dd>
+				<dt>{t('out.mb_username')}</dt><dd class="mono" dir="ltr">{form.username}</dd>
+			</dl>
 			<p class="small muted row note"><Icon name="lock" size={16} /><span>{t('out.mb_tls_note')}</span></p>
-			<div class="row end wrap">
-				{#if current.configured}
-					<button type="button" class="btn ghost danger" onclick={remove} disabled={!!busy}>{t('out.mb_remove')}</button>
-					<button type="button" class="btn" onclick={test} disabled={!!busy}><Icon name="inbox" size={18} />{busy === 'test' ? t('common.loading') : t('out.mb_test')}</button>
-				{/if}
-				<button type="submit" class="btn primary" disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('common.save')}</button>
-			</div>
-		</form>
-	{/if}
-</section>
+		{/if}
+
+		<div class="row between actions">
+			<span class="row">
+				{#if step > 1}<button type="button" class="btn" onclick={() => go(step - 1)}>{t('common.back')}</button>{/if}
+				{#if step === STEPS.length && current?.configured}<button type="button" class="btn ghost danger" onclick={remove} disabled={!!busy}>{t('out.mb_remove')}</button>{/if}
+			</span>
+			<button type="submit" class="btn primary" disabled={!!busy}>
+				{#if step < STEPS.length}{t('common.next')}{:else if busy === 'save'}{t('common.loading')}{:else}{t('common.save')}{/if}
+			</button>
+		</div>
+	</form>
+</SetupCard>
 
 <style>
-	.status {
-		gap: 8px;
-		align-items: center;
-		padding: 10px 14px;
-		border-radius: 12px;
-		background: var(--surface-2, rgba(127, 127, 127, 0.08));
+	.summary {
+		gap: 10px;
+		padding: 10px 10px 10px 16px;
+		border-radius: 14px;
+		background: var(--surface-2);
+		color: var(--muted);
+		flex-wrap: nowrap;
 	}
-	.status.on {
-		color: var(--ok, inherit);
+	.summary .mono {
+		color: var(--text);
+		overflow-wrap: anywhere;
 	}
 	.grid.host {
 		display: grid;
-		gap: 12px;
+		gap: var(--s2);
 		grid-template-columns: minmax(0, 1fr) 120px;
 	}
 	.note {
@@ -144,9 +258,20 @@
 		flex: 1;
 		min-width: 0;
 	}
-	.wrap {
-		flex-wrap: wrap;
-		gap: 8px;
+	.review {
+		margin: 0;
+	}
+	.review dt {
+		font-size: 0.86rem;
+		color: var(--muted);
+	}
+	.review dd {
+		margin: 2px 0 12px;
+		overflow-wrap: anywhere;
+	}
+	.actions {
+		padding-block-start: var(--s2);
+		border-block-start: 1px solid var(--border);
 	}
 	@media (max-width: 560px) {
 		.grid.host {

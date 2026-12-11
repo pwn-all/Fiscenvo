@@ -71,10 +71,16 @@
 		{/if}
 	</section>
 {:else if data}
-	<p class="small muted">{t('out.agent_unavailable')}</p>
+	<section class="card stack tight" aria-labelledby="agent-title">
+		<h2 id="agent-title">{t('out.agent_title')}</h2>
+		<p class="small muted">{t('out.agent_unavailable')}</p>
+	</section>
 {/if}
 
 <style>
+	h2 {
+		font-size: 1.15rem;
+	}
 	.consent {
 		align-items: flex-start;
 	}

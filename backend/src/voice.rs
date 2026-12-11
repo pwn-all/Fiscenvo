@@ -171,7 +171,7 @@ async fn google_transcribe(
             { "text": prompt },
         ] }],
     });
-    let v = ai::google_post(st, key, model, &body).await?;
+    let v = ai::google_post(st, None, key, model, &body).await?;
     // The dedicated transcription models answer in `audioTranscription`; general models in text.
     let parts = v["candidates"][0]["content"]["parts"].as_array().cloned().unwrap_or_default();
     let text: String = parts
@@ -262,7 +262,7 @@ async fn google_speech(st: &AppState, key: &str, voice: &str, text: &str) -> App
         "contents": [{ "role": "user", "parts": [{ "text": text }] }],
         "generationConfig": { "responseModalities": ["AUDIO"], "speechConfig": { "voiceConfig": { "voice": voice } } },
     });
-    let v = ai::google_post(st, key, GOOGLE_TTS_MODEL, &body).await?;
+    let v = ai::google_post(st, None, key, GOOGLE_TTS_MODEL, &body).await?;
     let part = v["candidates"][0]["content"]["parts"]
         .as_array()
         .into_iter()
