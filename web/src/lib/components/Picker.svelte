@@ -35,8 +35,16 @@
 	const selected = $derived(options.find((o) => o.value === value));
 	const describedBy = $derived([error ? `${id}-err` : '', hint ? `${id}-hint` : ''].filter(Boolean).join(' ') || undefined);
 
+	let root = $state<HTMLDivElement>();
 	$effect(() => {
 		if (open) list?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+	});
+	// Safari does not focus a clicked button, so blur alone cannot close the list: a press outside does.
+	$effect(() => {
+		if (!open) return;
+		const outside = (e: PointerEvent) => !root?.contains(e.target as Node) && (open = false);
+		document.addEventListener('pointerdown', outside);
+		return () => document.removeEventListener('pointerdown', outside);
 	});
 
 	function show() {
@@ -76,14 +84,14 @@
 			e.preventDefault();
 			open = false;
 		} else if (e.key === 'Tab' && open) {
-			open = false;
+			choose(active); // like a native select: leaving keeps the highlighted option
 		}
 	}
 </script>
 
 <div class="field">
 	<label for={id} id="{id}-label">{label}</label>
-	<div class="wrap">
+	<div class="wrap" bind:this={root}>
 		<button
 			{id}
 			type="button"
@@ -98,7 +106,7 @@
 			aria-invalid={!!error}
 			aria-describedby={describedBy}
 			{disabled}
-			onclick={() => (open ? (open = false) : show())}
+			onclick={(e) => (e.currentTarget.focus(), open ? (open = false) : show())}
 			onblur={() => (open = false)}
 			{onkeydown}
 		>
@@ -114,7 +122,8 @@
 			<svg class="chev" width="12" height="8" viewBox="0 0 12 8" aria-hidden="true"><path d="M1 1.5l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
 		</button>
 		{#if open}
-			<ul id="{id}-list" role="listbox" aria-labelledby="{id}-label" bind:this={list}>
+			<!-- Pressing the list (its scrollbar too) keeps focus on the button. -->
+			<ul id="{id}-list" role="listbox" aria-labelledby="{id}-label" bind:this={list} onmousedown={(e) => e.preventDefault()}>
 				{#each options as o, i (o.value)}
 					<li
 						id="{id}-o-{i}"

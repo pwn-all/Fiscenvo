@@ -370,7 +370,12 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
     }
     let first = tail.split('/').next().unwrap_or("");
     // AI never switches AI on or off itself: that is a person's decision.
-    if SESSION_ONLY.contains(&first) || tail == "import/backup" || (tail == "export" && !read) || tail == "ai/enabled" {
+    if SESSION_ONLY.contains(&first)
+        || tail == "import/backup"
+        || (tail == "export" && !read)
+        || tail == "ai/enabled"
+        || tail == "ai/check"
+    {
         return Err(denied());
     }
     let last = tail.rsplit('/').next().unwrap_or("");

@@ -586,9 +586,13 @@ async fn import_backup(
             }
         }
     }
-    // Applied credit and the invoice a credit note corrects point at the backup's ids.
+    // Applied credit and the invoice a credit note corrects point at the backup's ids. A credit applied with
+    // a document that is not restored now (a duplicate kept as it was, or a row that failed) is dropped: the
+    // other half of the pair would be missing, so the credit stays open to apply again.
     let remap = |id: Uuid| doc_ids.get(&id).copied().unwrap_or(id);
+    let restored: std::collections::HashSet<Uuid> = new_invoices.iter().map(|(id, ..)| *id).collect();
     for (_, _, _, _, doc) in &mut new_invoices {
+        doc.payments.retain(|p| p.applied_with.is_none_or(|w| restored.contains(&remap(w))));
         for p in &mut doc.payments {
             p.applied_with = p.applied_with.map(remap);
         }

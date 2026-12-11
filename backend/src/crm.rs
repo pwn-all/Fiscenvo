@@ -1137,24 +1137,35 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
-/// A customer by id or (unique) name.
+/// A customer by id or name: an exact name (or legal name) first, then a unique partial match.
 pub(crate) async fn find_customer(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid> {
+    find_customer_by(st, ctx, key, true).await
+}
+
+/// `loose`: also accept a unique partial name (never for deleting: "Gulf" must not pick "Royal Gulf").
+pub(crate) async fn find_customer_by(st: &AppState, ctx: &CompanyCtx, key: &str, loose: bool) -> AppResult<Uuid> {
     if let Ok(id) = key.parse::<Uuid>() {
         return Ok(customers::load(&st.db, ctx, id).await?.id);
     }
     let key = key.trim().to_lowercase();
+    if key.is_empty() {
+        return Err(AppError::field("customer", "not_found"));
+    }
     let all = customers::load_all(&st.db, ctx).await?;
-    let hits: Vec<_> = all
+    let unique = |hits: Vec<Uuid>| match hits.as_slice() {
+        [] => None,
+        [one] => Some(Ok(*one)),
+        _ => Some(Err(AppError::field("customer", "ambiguous"))),
+    };
+    let exact = all
         .iter()
         .filter(|c| c.data.name.to_lowercase() == key || c.data.legal_name().to_lowercase() == key)
-        .chain(all.iter().filter(|c| c.data.name.to_lowercase().contains(&key)))
         .map(|c| c.id)
         .collect();
-    match hits.first() {
-        Some(first) if hits.iter().all(|h| h == first) => Ok(*first),
-        Some(_) => Err(AppError::field("customer", "ambiguous")),
-        None => Err(AppError::field("customer", "not_found")),
-    }
+    let partial = || all.iter().filter(|c| c.data.name.to_lowercase().contains(&key)).map(|c| c.id).collect();
+    unique(exact)
+        .or_else(|| if loose { unique(partial()) } else { None })
+        .unwrap_or_else(|| Err(AppError::field("customer", "not_found")))
 }
 
 async fn find_deal(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid> {

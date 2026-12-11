@@ -127,6 +127,8 @@ struct Tx {
     import_id: Option<Uuid>,
     date: Date,
     data: TxData,
+    /// The version read: a write succeeds only if nobody wrote the line since.
+    updated_at: time::OffsetDateTime,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -204,12 +206,13 @@ fn decode_tx(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Tx> {
         import_id: r.get("import_id"),
         date: r.get("date"),
         data: open_doc(&ctx.dek, "bank_transactions", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        updated_at: r.get("updated_at"),
     })
 }
 
 async fn load_txs(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>, status: Option<&str>) -> AppResult<Vec<Tx>> {
     let rows = sqlx::query(
-        "SELECT id, account_id, import_id, date, data FROM bank_transactions WHERE company_id = $1 \
+        "SELECT id, account_id, import_id, date, data, updated_at FROM bank_transactions WHERE company_id = $1 \
          AND ($2::uuid IS NULL OR account_id = $2) AND ($3::text IS NULL OR status = $3) ORDER BY date DESC, created_at DESC",
     )
     .bind(ctx.id)
@@ -222,7 +225,7 @@ async fn load_txs(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>, status
 
 async fn load_tx(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Tx> {
     let r = sqlx::query(
-        "SELECT id, account_id, import_id, date, data FROM bank_transactions WHERE id = $1 AND company_id = $2",
+        "SELECT id, account_id, import_id, date, data, updated_at FROM bank_transactions WHERE id = $1 AND company_id = $2",
     )
     .bind(id)
     .bind(ctx.id)
@@ -261,28 +264,31 @@ pub async fn line_facts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<
 
 /// Saves the line if its status is still `from` (what it was when loaded): whoever reconciled it in
 /// the meantime (another tab, automation, the assistant) wins and this gets a 409.
-async fn save_tx(st: &AppState, ctx: &CompanyCtx, t: &Tx, from: &str) -> AppResult<()> {
+async fn save_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, from: &str) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     save_line(&mut tx, ctx, t, from).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn save_line(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, t: &Tx, from: &str) -> AppResult<()> {
-    let done = sqlx::query(
-        "UPDATE bank_transactions SET data = $3, status = $4, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND status = $5",
+/// Writes the line if it is still in the status and version it was read in (a line undone and matched
+/// again meanwhile has the same status but a newer version).
+async fn save_line(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, t: &mut Tx, from: &str) -> AppResult<()> {
+    let written: Option<time::OffsetDateTime> = sqlx::query_scalar(
+        "UPDATE bank_transactions SET data = $3, status = $4, updated_at = clock_timestamp() \
+         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at",
     )
     .bind(t.id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "bank_transactions", t.id, &t.data))
     .bind(t.data.status())
     .bind(from)
-    .execute(db)
+    .bind(t.updated_at)
+    .fetch_optional(db)
     .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it"));
-    }
+    t.updated_at = written.ok_or_else(|| {
+        AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it")
+    })?;
     Ok(())
 }
 
@@ -1228,10 +1234,16 @@ async fn apply_match(
     t.data.by = by.map(str::to_string);
     save_tx(st, ctx, t, "unmatched").await?;
     if let Err(e) = record_links(st, ctx, t, &stale).await {
-        undo_links(st, ctx, t.id, &t.data.links).await;
-        t.data = before;
-        if let Err(release) = save_tx(st, ctx, t, "matched").await {
-            tracing::warn!("bank: line {} stays matched after a failed match (undo it): {release:?}", t.id);
+        // Released only once its payments are gone, so the line can never be matched a second time
+        // while the first payment still sits on the invoice.
+        match undo_links(st, ctx, t.id, &t.data.links).await {
+            Ok(()) => {
+                t.data = before;
+                if let Err(release) = save_tx(st, ctx, t, "matched").await {
+                    tracing::warn!("bank: line {} stays matched after a failed match (undo it): {release:?}", t.id);
+                }
+            }
+            Err(undo) => tracing::warn!("bank: line {} stays matched, its undo failed (undo it again): {undo:?}", t.id),
         }
         return Err(e);
     }
@@ -1248,12 +1260,11 @@ async fn record_links(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, stale: &[Opti
         if l.payment_id.is_some() {
             continue;
         }
-        if let Some(old) = old {
-            invoices::delete_payment(st, ctx, l.id, *old).await?;
-        }
+        // A leftover payment with another amount is replaced in the same invoice write, never deleted first.
         let payment =
             PaymentIn { date: date.clone(), amount: l.amount, method: "30".into(), reference: Some(reference.clone()) };
-        l.payment_id = invoices::record_payment(st, ctx, l.id, payment).await?.doc.payments.last().map(|p| p.id);
+        let saved = invoices::record_payment_replacing(st, ctx, l.id, payment, *old).await?;
+        l.payment_id = saved.doc.payments.last().map(|p| p.id);
     }
     for l in t.data.links.iter().filter(|l| l.settled) {
         expenses::set_paid(st, ctx, l.id, Some((date.clone(), "bank_transfer".into()))).await?;
@@ -1277,11 +1288,9 @@ fn recorded_by(p: &invoices::Payment, line: Uuid) -> bool {
 
 /// Removes the payments a match recorded on invoices and the paid dates it set on imported bills
 /// (best effort: a payment already deleted by hand is fine).
-async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link]) {
+async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link]) -> AppResult<()> {
     for l in links.iter().filter(|l| l.kind == "expense" && l.settled) {
-        if let Err(e) = expenses::set_paid(st, ctx, l.id, None).await {
-            tracing::debug!("bank undo: paid date on expense {} not cleared: {e:?}", l.id);
-        }
+        expenses::set_paid(st, ctx, l.id, None).await?;
     }
     for l in links.iter().filter(|l| l.kind == "invoice") {
         // No id: the match was interrupted before saving it, and its payment (if any) names the line.
@@ -1292,12 +1301,19 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
                 .ok()
                 .and_then(|inv| inv.doc.payments.iter().find(|p| recorded_by(p, line)).map(|p| p.id)),
         };
-        if let Some(pid) = pid {
-            if let Err(e) = invoices::delete_payment(st, ctx, l.id, pid).await {
-                tracing::debug!("bank undo: payment {pid} on invoice {} not removed: {e:?}", l.id);
+        let Some(pid) = pid else { continue };
+        // The invoice may be written meanwhile (a payment page, automation): each try reloads it.
+        let mut tries = 0;
+        loop {
+            match invoices::delete_payment(st, ctx, l.id, pid).await {
+                Ok(_) => break,
+                Err(AppError::Api { code: "not_found", .. }) => break, // already gone
+                Err(AppError::Api { code: "invoice_changed", .. }) if tries < 3 => tries += 1,
+                Err(e) => return Err(e),
             }
         }
     }
+    Ok(())
 }
 
 async fn match_tx(
@@ -1315,7 +1331,7 @@ async fn match_tx(
 async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     let from = t.data.status();
-    undo_links(st, ctx, t.id, &t.data.links).await;
+    undo_links(st, ctx, t.id, &t.data.links).await?;
     t.data = TxData {
         links: Vec::new(),
         account: None,
@@ -1406,7 +1422,7 @@ async fn ignore(
     }
     let from = t.data.status();
     t.data.ignored = req.ignored;
-    save_tx(&st, &ctx, &t, from).await?;
+    save_tx(&st, &ctx, &mut t, from).await?;
     Ok(Json(tx_json(&t)))
 }
 
@@ -2130,6 +2146,7 @@ mod tests {
             import_id: None,
             date: day(date),
             data: TxData { account: Some(code.into()), ..line(amount, "x") },
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
         };
         let txs = [
             tx(1, a, "2026-12-01", "-25.00", acct::BANK_CHARGES),

@@ -1361,6 +1361,7 @@ async fn converse(
     let mut answered = live.browser;
     let (mut said_in, mut said_out) = (String::new(), String::new());
     let mut heard_item: Option<String> = None;
+    let mut written: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut line_ended = false;
     // A function call is announced twice (arguments done, output item done); it runs once.
@@ -1469,6 +1470,9 @@ async fn converse(
                             }
                         }
                         "response.output_audio_transcript.done" => {
+                            if let Some(item) = heard_item.as_ref().filter(|_| !said_in.trim().is_empty()) {
+                                written.insert(item.clone(), live.transcript.len());
+                            }
                             flush(live, socket, "customer", &mut said_in).await;
                             let mut t = e["transcript"].as_str().unwrap_or_default().to_string();
                             flush(live, socket, "assistant", &mut t).await;
@@ -1476,13 +1480,26 @@ async fn converse(
                         // xAI sends the line again as it grows: keep the latest text per item, write it once.
                         "conversation.item.input_audio_transcription.completed" => {
                             let item = e["item_id"].as_str().unwrap_or_default();
-                            if heard_item.as_deref() != Some(item) {
-                                flush(live, socket, "customer", &mut said_in).await;
-                                heard_item = Some(item.to_string());
+                            let latest = e["transcript"].as_str().unwrap_or_default().trim().to_string();
+                            if let Some(line) = written.get(item).and_then(|&i| live.transcript.get_mut(i)) {
+                                // A repeat after the line was written: keep the longer, later text in place.
+                                if !latest.is_empty() { line.text = latest; }
+                            } else {
+                                if heard_item.as_deref() != Some(item) {
+                                    if let Some(prev) = heard_item.as_ref().filter(|_| !said_in.trim().is_empty()) {
+                                        written.insert(prev.clone(), live.transcript.len());
+                                    }
+                                    flush(live, socket, "customer", &mut said_in).await;
+                                    heard_item = Some(item.to_string());
+                                }
+                                said_in = latest;
                             }
-                            said_in = e["transcript"].as_str().unwrap_or_default().to_string();
                         }
-                        "error" => tracing::warn!("realtime model error on call {}: {}", live.id, e["error"]["message"]),
+                        "error" => tracing::warn!(
+                            "realtime model error on call {}: {}",
+                            live.id,
+                            redact(e["error"]["message"].as_str().unwrap_or_default(), s.api_key.as_deref().unwrap_or_default())
+                        ),
                         _ => {}
                     }
                 }
@@ -1562,7 +1579,9 @@ async fn finish(
     live: &Live,
     status: &str,
 ) -> AppResult<()> {
-    let text: String = live.transcript.iter().map(|l| format!("{}: {}\n", l.who, l.text)).collect();
+    // Numbered, so a translation keeps one string per line.
+    let text: String =
+        live.transcript.iter().enumerate().map(|(i, l)| format!("{}. {}: {}\n", i + 1, l.who, l.text)).collect();
     let (mut outcome, mut summary) = (live.outcome.clone(), Summary::default());
     if !text.is_empty() {
         let ui = if data.ui_language.is_empty() { "en" } else { data.ui_language.as_str() };
@@ -1576,14 +1595,33 @@ async fn finish(
             "Summarise this phone call between an AI assistant of the company and {}. Goal: {}. \
              Two or three plain sentences: what was said and agreed. Facts only from the transcript. \
              Write the summary and next step in {lang}. If any transcript line is not in {lang}, also return \
-             `translation`: each of the {n} lines translated into {lang}, one string per line, in order, without \
-             the speaker label; otherwise null.",
+             `translation`: the {n} numbered lines translated into {lang}, exactly one string per line in the same \
+             order, without the number or speaker label; otherwise null.",
             data.customer_name,
             data.goal,
             lang = language_name(ui),
             n = live.transcript.len(),
         );
-        match ai::json_call(st, ctx, s, "call_summary", &system, vec![Part::Text(text.clone())], schema).await {
+        let mut answer =
+            ai::json_call(st, ctx, s, "call_summary", &system, vec![Part::Text(text.clone())], schema).await;
+        if answer.is_err() {
+            // A long call can make the translation too long for one answer: the summary matters more.
+            let mut short = json!({ "type": "object", "additionalProperties": false, "required": ["outcome", "summary", "next_step"],
+                "properties": { "outcome": { "type": "string", "enum": OUTCOMES }, "summary": { "type": "string" },
+                                "next_step": ai::nullable("What should happen next, if anything") } });
+            let system = format!("{system} Leave out the translation.");
+            answer = ai::json_call(
+                st,
+                ctx,
+                s,
+                "call_summary",
+                &system,
+                vec![Part::Text(text.clone())],
+                std::mem::take(&mut short),
+            )
+            .await;
+        }
+        match answer {
             Ok(v) => {
                 summary.summary = v["summary"].as_str().unwrap_or_default().to_string();
                 summary.next_step = v["next_step"].as_str().map(str::to_string);

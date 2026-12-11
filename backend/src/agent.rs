@@ -486,9 +486,13 @@ fn one_payment<'a>(inv: &'a invoices::Stored, id: Option<&str>) -> Result<&'a in
 /// Checks a critical action before it is offered for confirmation: fills in what is unambiguous and
 /// returns a question for the model when the user must choose or something is missing.
 async fn before_confirm(st: &AppState, ctx: &CompanyCtx, name: &str, input: &mut Value) -> Result<(), Value> {
-    // Models often pass the customer's name where a tool asks for its id.
+    // Models often pass the customer's name where a tool asks for its id (an empty one means none).
+    if input["customer_id"].as_str().is_some_and(|k| k.trim().is_empty()) {
+        input.as_object_mut().map(|o| o.remove("customer_id"));
+    }
     if let Some(key) = input["customer_id"].as_str().filter(|k| k.parse::<Uuid>().is_err()).map(str::to_string) {
-        input["customer_id"] = json!(crate::crm::find_customer(st, ctx, &key).await.map_err(failure)?);
+        let loose = !name.starts_with("delete") && !name.starts_with("trash");
+        input["customer_id"] = json!(crate::crm::find_customer_by(st, ctx, &key, loose).await.map_err(failure)?);
     }
     match name {
         "delete_payment" => {
@@ -931,14 +935,25 @@ struct Repeats {
 }
 
 impl Repeats {
+    /// Counts a call that fails the same way with the same input; a success clears that tool's failures.
     fn note(&mut self, name: &str, input: &Value, result: &Value) {
-        if let Some(err) = result.get("error") {
-            let e = self.failed.entry(format!("{name} {input}")).or_insert((0, String::new()));
-            e.0 += 1;
-            e.1 = format!("{name}: {}", result.get("fields").unwrap_or(err));
-        }
+        let Some(err) = result.get("error") else {
+            self.failed.retain(|k, _| !k.starts_with(&format!("{name} ")));
+            return;
+        };
+        let why = match result["fields"].as_object() {
+            Some(f) => f
+                .iter()
+                .map(|(k, v)| format!("{k} ({})", v.as_str().unwrap_or("invalid")))
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => err.as_str().unwrap_or("failed").to_string(),
+        };
+        let e = self.failed.entry(format!("{name} {input} {result}")).or_insert((0, String::new()));
+        e.0 += 1;
+        e.1 = format!("{name}: {why}");
     }
-    /// What to tell the user once one call has failed three times in a row.
+    /// What to tell the user once the same call has failed the same way three times.
     fn stuck(&self) -> Option<String> {
         self.failed.values().find(|(n, _)| *n >= 3).map(|(_, why)| {
             format!("I could not finish this: {why}. Please give me the missing details and I will try again.")
@@ -1637,12 +1652,19 @@ mod tests {
             serde_json::json!({ "error": "validation_failed", "fields": { "customer_id": "required" } }),
         );
         r.note("create_project", &input, &err);
+        r.note("create_project", &input, &err);
         r.note("create_project", &serde_json::json!({ "name": "Y" }), &err);
-        r.note("create_project", &input, &serde_json::json!({ "created": {} }));
-        assert!(r.stuck().is_none(), "different inputs and successes do not count");
+        r.note("create_project", &input, &serde_json::json!({ "error": "other" }));
+        assert!(r.stuck().is_none(), "other inputs and other errors do not count");
+        r.note("create_project", &serde_json::json!({ "name": "Z" }), &serde_json::json!({ "created": {} }));
+        r.note("create_project", &input, &err);
+        assert!(r.stuck().is_none(), "a success of the tool starts over");
         r.note("create_project", &input, &err);
         r.note("create_project", &input, &err);
-        assert!(r.stuck().unwrap().contains("customer_id"));
+        assert_eq!(
+            r.stuck().unwrap(),
+            "I could not finish this: create_project: customer_id (required). Please give me the missing details and I will try again."
+        );
     }
 
     #[test]

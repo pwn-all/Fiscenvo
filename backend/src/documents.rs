@@ -209,7 +209,7 @@ async fn parse(
             doc.data.error = None;
             doc.status = "parsed".into();
         }
-        Err(AppError::Api { code: "ai_error", message, .. }) => {
+        Err(AppError::Api { code: "ai_error" | "ai_key_rejected" | "ai_no_credit", message, .. }) => {
             doc.data.error = Some(message);
             doc.status = "failed".into();
         }

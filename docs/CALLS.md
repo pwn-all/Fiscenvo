@@ -51,6 +51,13 @@ only the detection callback URL given to Twilio carries (`?k=`; the callback arr
 key), and the text is deleted when the call ends. Like the call token in the media stream URL, that key
 is a secret in a URL: do not log query strings on `/api/calls/*` at a reverse proxy or load balancer.
 
+**Languages:** the form offers every language the company's realtime model documents (OpenAI about
+57, Gemini 3.8 Live about 80, Grok Voice 16; `GET …/calls/info` lists them). The assistant starts in the
+chosen one and switches at once, for the rest of the call, when the person asks for another language or
+speaks it. The summary and next step are written in the app language of whoever placed the call; when the
+call was held in another language, the transcript keeps the original lines and a line-by-line translation
+(shown by default, the original one click away). Campaign calls start in the campaign's language.
+
 **Barge-in:** when the person speaks over the assistant, the queued audio is cleared on the phone line
 (Media Streams `clear`) and the model's response is cancelled (OpenAI and xAI `response.cancel`; Gemini
 Live interrupts itself and the server clears the line).

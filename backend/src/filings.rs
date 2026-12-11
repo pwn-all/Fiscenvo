@@ -710,7 +710,7 @@ async fn save(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
     let json = zeroize::Zeroizing::new(serde_json::to_vec(&f.data).expect("filing serialises"));
     let enc = crate::crypto::encrypt(&ctx.dek, filing_aad(ctx.id, &f.kind, f.period.start).as_bytes(), &json);
     let sql = if f.read_at.is_some() {
-        "UPDATE filings SET period_end = $4, due_date = $5, status = $6, data = $7, updated_at = now() \
+        "UPDATE filings SET period_end = $4, due_date = $5, status = $6, data = $7, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE company_id = $1 AND kind = $2 AND period_start = $3 AND updated_at = $8"
     } else {
         "INSERT INTO filings (company_id, kind, period_start, period_end, due_date, status, data) VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -1440,18 +1440,26 @@ async fn submit(
         via: "integrator".into(),
         message: message.clone(),
     };
-    match outcome {
-        "filed" => {
-            f.status = "filed".into();
-            f.data.filing = Some(record(v["reference"].as_str().map(str::to_string)));
+    let (status, filing) = match outcome {
+        "filed" => (Some("filed"), record(v["reference"].as_str().map(str::to_string))),
+        "rejected" => (None, record(None)),
+        _ => (Some("submitted"), record(v["id"].as_str().map(str::to_string))),
+    };
+    // The integrator already has the return: a write elsewhere meanwhile must not drop its answer, so
+    // reload and record only the outcome again.
+    for attempt in 0..4 {
+        if let Some(status) = status {
+            f.status = status.into();
         }
-        "rejected" => f.data.filing = Some(record(None)),
-        _ => {
-            f.status = "submitted".into();
-            f.data.filing = Some(record(v["id"].as_str().map(str::to_string)));
+        f.data.filing = Some(filing.clone());
+        match save(&st, &ctx, &f).await {
+            Err(AppError::Api { code: "filing_changed", .. }) if attempt < 3 => f = load(&st, &ctx, &kind, p).await?,
+            done => {
+                done?;
+                break;
+            }
         }
     }
-    save(&st, &ctx, &f).await?;
     ctx.audit(&st.db, "filing.submitted", json!({ "kind": kind, "period_start": start, "outcome": outcome })).await;
     Ok(Json(render(&st, &ctx, &f).await?))
 }

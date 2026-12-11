@@ -1597,6 +1597,10 @@ pub async fn set_paused(st: &AppState, ctx: &CompanyCtx, id: Uuid, paused: bool)
     ctx.require(Role::Accountant)?;
     let mut r = load_recurring(st, ctx, Some(id)).await?.pop().ok_or_else(AppError::not_found)?;
     if !paused {
+        // Resuming a schedule that issues or sends on its own is as critical as switching that on.
+        if r.data.auto_issue || r.data.auto_send {
+            crate::integrations::require_full_scope(&ctx.auth)?;
+        }
         r.data.last_error = None;
     }
     let mut tx = ctx.begin(&st.db).await?;
@@ -1734,7 +1738,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     let mut input = data.template.clone();
     input.issue_date = date.to_string();
     input.due_date = Some((date + Duration::days(data.due_days.unwrap_or(terms).into())).to_string());
-    let inv = match invoices::insert_draft_in(st, ctx, &mut tx, input).await {
+    let inv = match invoices::insert_draft_in(ctx, &mut tx, input).await {
         Ok(id) => id,
         Err(e) => {
             let _ = tx.rollback().await; // releases the date and the row lock

@@ -294,35 +294,77 @@ async fn key_event(db: &sqlx::PgPool, company: uuid::Uuid) -> AppResult<Option<(
     .await?)
 }
 
+/// What a provider's refusal means for the company: `"no_credit"`, `"key_rejected"` or `None` (anything else,
+/// such as a rate limit or a bad request). Matched on the provider's error code and specific phrases only,
+/// so a per-minute rate limit or a tool named `get_balance_sheet` in a schema error is not "no credit".
+fn classify(status: StatusCode, err: &Value) -> Option<&'static str> {
+    let message = err["message"].as_str().or(err.as_str()).unwrap_or_default();
+    let m = format!("{message} {} {} {}", err["code"], err["type"], err["status"]).to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    const NO_CREDIT: [&str; 13] = [
+        "insufficient_quota",
+        "exceeded your current quota",
+        "quota exhausted",
+        "credit balance",
+        "insufficient balance",
+        "insufficient_balance",
+        "balance is too low",
+        "any credits",
+        "available credits",
+        "out of credits",
+        "spending limit",
+        "arrearage",
+        "payment required",
+    ];
+    const BAD_KEY: [&str; 7] = [
+        "invalid_api_key",
+        "invalid api key",
+        "incorrect api key",
+        "api key not valid",
+        "api_key_invalid",
+        "api key expired",
+        "invalid x-api-key",
+    ];
+    if status == StatusCode::PAYMENT_REQUIRED || has(&NO_CREDIT) {
+        Some("no_credit")
+    } else if status == StatusCode::UNAUTHORIZED
+        || has(&BAD_KEY)
+        || (status == StatusCode::FORBIDDEN && has(&["api key", "api_key"]))
+    {
+        Some("key_rejected")
+    } else {
+        None
+    }
+}
+
 /// A provider's refusal. A dead key or an empty balance stops every AI feature until someone acts, so
-/// it gets its own code and, once per change (not per failed call), an alert to owners and admins.
+/// it gets its own code and an alert to owners and admins: once per change, again after a day if it
+/// still happens (the alert emails are rate-limited per recipient as well).
 async fn refused(
     st: &AppState,
     provider: &str,
     company: Option<uuid::Uuid>,
     status: StatusCode,
-    message: &str,
+    err: &Value,
 ) -> AppError {
-    let m = message.to_ascii_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
-    let (code, action, text) = if status == StatusCode::PAYMENT_REQUIRED
-        || has(&["credit", "balance", "quota", "billing", "exhausted"])
-    {
-        ("ai_no_credit", "ai.no_credit", "The AI provider refused: no credit or quota left on this key")
-    } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        || (m.contains("api key") && has(&["invalid", "not valid", "incorrect", "expired"]))
-    {
-        ("ai_key_rejected", "ai.key_rejected", "The AI provider rejected the key: it may have expired or been revoked")
-    } else {
-        return ai_error(format!("{provider} error {status}: {message}"));
+    let message = err["message"].as_str().or(err.as_str()).unwrap_or("unknown");
+    let (code, text) = match classify(status, err) {
+        Some("no_credit") => ("ai_no_credit", "The AI provider refused: no credit or quota left on this key"),
+        Some(_) => ("ai_key_rejected", "The AI provider rejected the key: it may have expired or been revoked"),
+        None => return ai_error(format!("{provider} error {status}: {message}")),
     };
+    let action = if code == "ai_no_credit" { "ai.no_credit" } else { "ai.key_rejected" };
     if let Some(c) = company {
+        let day_ago = time::OffsetDateTime::now_utc() - time::Duration::days(1);
         match key_event(&st.db, c).await {
-            Ok(Some((last, _))) if last == action => {}
+            Ok(Some((last, at))) if last == action && at > day_ago => {}
             _ => crate::audit(&st.db, Some(c), None, action, json!({ "provider": provider }), "").await,
         }
     }
-    AppError::new(StatusCode::FAILED_DEPENDENCY, code, format!("{text} ({provider}: {message})"))
+    // The provider's own words stay in the server log: they can quote part of the key (OpenAI masks all
+    // but the last characters) and every member sees this error.
+    tracing::info!("{provider} refused ({status}): {message}");
+    AppError::new(StatusCode::FAILED_DEPENDENCY, code, format!("{text} ({provider})"))
 }
 
 #[derive(Deserialize)]
@@ -697,8 +739,7 @@ pub async fn anthropic_post(st: &AppState, s: &AiSettings, mut body: Value, effo
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("Anthropic sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        let msg = v["error"]["message"].as_str().unwrap_or("unknown");
-        return Err(refused(st, "anthropic", s.company, status, msg).await);
+        return Err(refused(st, "anthropic", s.company, status, &v["error"]).await);
     }
     Ok(v)
 }
@@ -718,8 +759,7 @@ pub async fn openai_post(st: &AppState, s: &AiSettings, mut body: Value) -> AppR
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("{} sent invalid JSON: {e}", s.provider)))?;
     if !status.is_success() {
-        let msg = v["error"]["message"].as_str().unwrap_or("unknown");
-        return Err(refused(st, &s.provider, s.company, status, msg).await);
+        return Err(refused(st, &s.provider, s.company, status, &v["error"]).await);
     }
     Ok(v)
 }
@@ -740,8 +780,7 @@ pub async fn openai_responses(st: &AppState, s: &AiSettings, mut body: Value) ->
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("openai sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        let msg = v["error"]["message"].as_str().unwrap_or("unknown");
-        return Err(refused(st, "openai", s.company, status, msg).await);
+        return Err(refused(st, "openai", s.company, status, &v["error"]).await);
     }
     Ok(v)
 }
@@ -766,8 +805,7 @@ pub async fn google_post(
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| ai_error(format!("Google sent invalid JSON: {e}")))?;
     if !status.is_success() {
-        let msg = v["error"]["message"].as_str().unwrap_or("unknown");
-        return Err(refused(st, "google", company, status, msg).await);
+        return Err(refused(st, "google", company, status, &v["error"]).await);
     }
     if let Some(reason) = v["promptFeedback"]["blockReason"].as_str() {
         return Err(ai_error(format!("The model declined this request ({reason})")));
@@ -978,6 +1016,86 @@ pub fn now() -> String {
 /// JSON-schema helper: a nullable string.
 pub fn nullable(description: &str) -> Value {
     json!({ "anyOf": [{ "type": "string" }, { "type": "null" }], "description": description })
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::classify;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    #[test]
+    fn only_real_key_and_credit_problems_raise_the_alert() {
+        let e = |m: &str| json!({ "message": m });
+        // Real refusals seen from the providers.
+        assert_eq!(
+            classify(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "message": "You exceeded your current quota, please check your plan and billing details.", "code": "insufficient_quota" })
+            ),
+            Some("no_credit")
+        );
+        assert_eq!(
+            classify(
+                StatusCode::FORBIDDEN,
+                &e("Your team abc has either used all available credits or reached its monthly spending limit.")
+            ),
+            Some("no_credit")
+        );
+        assert_eq!(
+            classify(StatusCode::BAD_REQUEST, &e("Your credit balance is too low to access the Anthropic API.")),
+            Some("no_credit")
+        );
+        assert_eq!(classify(StatusCode::PAYMENT_REQUIRED, &e("Insufficient Balance")), Some("no_credit"));
+        assert_eq!(
+            classify(
+                StatusCode::BAD_REQUEST,
+                &json!({ "message": "Access denied, please make sure your account is in good standing.", "code": "Arrearage" })
+            ),
+            Some("no_credit")
+        );
+        assert_eq!(
+            classify(StatusCode::UNAUTHORIZED, &e("Authentication Fails, Your api key is invalid")),
+            Some("key_rejected")
+        );
+        assert_eq!(
+            classify(StatusCode::BAD_REQUEST, &e("API key not valid. Please pass a valid API key.")),
+            Some("key_rejected")
+        );
+        assert_eq!(
+            classify(StatusCode::BAD_REQUEST, &e("API key expired. Please renew the API key.")),
+            Some("key_rejected")
+        );
+        // Not the key or the money: rate limits, schema errors naming tools, model access.
+        assert_eq!(
+            classify(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "message": "Rate limit reached for gpt-6-luna on tokens per min (TPM). Visit https://platform.openai.com/account/rate-limits to learn more.", "code": "rate_limit_exceeded" })
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "message": "Resource has been exhausted (e.g. check quota).", "status": "RESOURCE_EXHAUSTED" })
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                StatusCode::BAD_REQUEST,
+                &e("Invalid schema for function 'get_balance_sheet': 'apply_credit_note' is not valid")
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                StatusCode::FORBIDDEN,
+                &e("The model `gpt-6.2-sol` does not exist or you do not have access to it.")
+            ),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

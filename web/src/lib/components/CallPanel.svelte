@@ -128,6 +128,7 @@
 
 	async function show(c: CallRow) {
 		if (open?.id === c.id) return (open = null);
+		original = false;
 		try {
 			open = await get<CallDetail>(`${base}/${c.id}`);
 		} catch (e) {
@@ -261,7 +262,7 @@
 									{/if}
 									<ol class="lines">
 										{#each open.transcript as l, i (i)}
-											<li class:me={l.who === 'customer'}><span class="small muted">{t(`call.who_${l.who}`)}</span><p dir="auto">{open.translation && !original ? open.translation[i] : l.text}</p></li>
+											<li class:me={l.who === 'customer'}><span class="small muted">{t(`call.who_${l.who}`)}</span><p dir="auto">{(!original && open.translation?.[i]) || l.text}</p></li>
 										{/each}
 									</ol>
 								{/if}

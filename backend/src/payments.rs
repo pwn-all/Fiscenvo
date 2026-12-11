@@ -224,11 +224,12 @@ pub async fn create_for(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<
     }
     let currency = s.doc.input.currency.to_ascii_lowercase();
     let cents = minor_units(due, &s.doc.input.currency)?;
-    let mut retired = Vec::new();
+    // The old link is switched off at Stripe only once the new one is saved (a refused save keeps it).
+    let (mut retired, mut old_link) = (Vec::new(), None);
     if let Some(old) = s.doc.online_payment.as_mut() {
         if old.active {
-            deactivate(st, key, &old.link_id).await;
             old.retire();
+            old_link = Some(old.link_id.clone());
         }
         retired = std::mem::take(&mut old.retired);
     }
@@ -281,7 +282,13 @@ pub async fn create_for(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<
         last_checked_at: None,
         retired,
     });
-    invoices::save(st, ctx, &mut s).await?;
+    if let Err(e) = invoices::save(st, ctx, &mut s).await {
+        deactivate(st, key, link_id).await; // never payable while the invoice does not know it
+        return Err(e);
+    }
+    if let Some(old) = old_link {
+        deactivate(st, key, &old).await;
+    }
     ctx.audit(&st.db, "payments.link_created", json!({ "invoice_id": id })).await;
     Ok(s)
 }
@@ -379,8 +386,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         l.retired.retain(retired_recently);
     }
     // The amount due changed (or the link was paid): switch off a link that no longer matches it.
-    after_manual_payment(st, ctx, s).await;
+    let stale = retire_stale_link(s);
     invoices::save(st, ctx, s).await?;
+    switch_off(st, ctx, stale).await;
     if added > 0 {
         ctx.audit(&st.db, "payments.online_recorded", json!({ "invoice_id": s.id, "count": added })).await;
         if let Some(p) = s.doc.payments.last() {
@@ -404,11 +412,18 @@ async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
 }
 
 /// After a manual payment the link amount no longer matches what is due: switch it off.
-pub async fn after_manual_payment(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) {
+/// Before a save that changes the amount due: retires a link that no longer matches it. Returns the link
+/// to switch off at Stripe, which the caller does with [`switch_off`] only after the save succeeded, so
+/// a refused save leaves the invoice and Stripe agreeing.
+pub fn retire_stale_link(s: &mut Stored) -> Option<String> {
     let due = s.doc.totals().due;
-    let Some(link) = s.doc.online_payment.as_mut().filter(|o| o.active && o.amount != due) else { return };
+    let link = s.doc.online_payment.as_mut().filter(|o| o.active && o.amount != due)?;
     link.retire();
-    let link_id = link.link_id.clone();
+    Some(link.link_id.clone())
+}
+
+pub async fn switch_off(st: &AppState, ctx: &CompanyCtx, link_id: Option<String>) {
+    let Some(link_id) = link_id else { return };
     if let Ok(settings) = load_settings(st, ctx).await {
         if let Ok(key) = require_stripe(&settings) {
             deactivate(st, key, &link_id).await;

@@ -140,7 +140,7 @@
 		}
 		if (Object.keys(errs).length) return;
 		// A new key is checked first; a failed check needs a second, deliberate press.
-		if (step === 2 && aiKey.trim() && !saveAnyway) {
+		if (aiKey.trim() && !saveAnyway) {
 			const c = await checkKey();
 			if (!c) return;
 			if (!c.ok) {

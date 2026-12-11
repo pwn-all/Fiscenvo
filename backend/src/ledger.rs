@@ -967,6 +967,15 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     out.extend(assets(&src.assets, &src.expenses).iter().flat_map(|a| asset_postings(a, basis)));
     out.extend(src.journals.iter().filter_map(journal_posting));
     out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
+    if basis == Basis::Cash {
+        // No gratuity provision is built on the cash basis, so paying it out (booked against the
+        // provision) is the cost itself, on the day it is paid.
+        for l in out.iter_mut().flat_map(|p| p.lines.iter_mut()) {
+            if l.account == acct::GRATUITY_PROVISION && l.debit > Decimal::ZERO {
+                l.account = acct::GRATUITY.into();
+            }
+        }
+    }
     out.sort_by_key(|p| p.date);
     out
 }
@@ -2294,6 +2303,37 @@ mod tests {
         assert_eq!(pl.account(acct::DEPRECIATION), d("1750")); // 7 months x 250
         let tb = trial_balance(&ps, &ch, day("2026-12-31"), Basis::Accrual);
         assert_eq!(tb.total_debit, tb.total_credit);
+    }
+
+    #[test]
+    fn cash_basis_counts_a_gratuity_payout_as_a_cost_when_paid() {
+        let mut src = sources_of(vec![], vec![]);
+        let line = |account: &str, debit: &str, credit: &str| JournalLine {
+            account: account.into(),
+            debit: d(debit),
+            credit: d(credit),
+        };
+        src.journals.push(Journal {
+            id: Uuid::now_v7(),
+            data: JournalData {
+                date: "2026-09-30".into(),
+                memo: "End-of-service gratuity".into(),
+                lines: vec![line(acct::GRATUITY_PROVISION, "5000", "0"), line(acct::BANK, "0", "5000")],
+                ..Default::default()
+            },
+            created_at: time::OffsetDateTime::now_utc(),
+        });
+        let ch = chart0();
+        let cash = derive(&src, Basis::Cash);
+        all_balanced(&cash);
+        let pl = pl_of(&cash, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Cash);
+        assert_eq!(pl.account(acct::GRATUITY), d("5000"));
+        let acc = derive(&src, Basis::Accrual);
+        assert_eq!(
+            pl_of(&acc, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual).account(acct::GRATUITY),
+            Decimal::ZERO,
+            "accrual uses the provision"
+        );
     }
 
     #[test]

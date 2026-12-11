@@ -94,13 +94,18 @@ or higher; removing a number from the do-not-call list needs owner or admin.
 
 ```ts
 type CallInfo = { ai: boolean; phone: boolean /* Twilio configured */; realtime: boolean /* OpenAI, Google or xAI */;
+                  languages: string[] /* ISO 639 codes the company's realtime model can hold a call in */;
                   hours: { start: number; end: number } /* UAE time */; max_minutes: number };
 type CallRow = { id: string; customer_id: string | null; provider: "twilio" | "browser";
                  status: "queued" | "ringing" | "in_progress" | "completed" | "busy" | "no_answer" | "failed" | "canceled";
                  outcome: string | null; created_at: string; started_at: string | null; ended_at: string | null;
                  duration: number | null /* seconds */ };
-type CallDetail = CallRow & { phone: string; goal: string; language: "en" | "ar"; customer_name: string;
+type CallDetail = CallRow & { phone: string; goal: string; language: string /* the call started in */;
+                              ui_language: string /* app language of the caller: summary and translation */;
+                              customer_name: string;
                               transcript: { who: "customer" | "assistant"; text: string }[];
+                              translation: string[] | null /* one line per transcript line, in ui_language,
+                                                              when the call was held in another language */;
                               summary: string; next_step: string | null;
                               promised_date: string | null /* a promise to pay the assistant recorded */ };
 ```
@@ -109,8 +114,8 @@ type CallDetail = CallRow & { phone: string; goal: string; language: "en" | "ar"
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/calls/info` | – | `CallInfo` |
 | GET | `/api/companies/:cid/calls?customer_id=` | – | `CallRow[]`, newest first (200) |
-| POST | `/api/companies/:cid/calls` | `{customer_id, goal, phone?, language?: "en" \| "ar", voicemail?, record?}` | `201 {id}`: dialling. `phone` defaults to the customer's. `422 phone: invalid_phone \| required`, `goal: required`; `409 calls_not_configured \| realtime_unsupported \| ai_not_configured \| quiet_hours \| do_not_contact \| dncr \| call_rejected \| opted_out \| do_not_call \| attempt_limit`; `502 telephony_failed \| telephony_unavailable` |
-| POST | `/api/companies/:cid/calls/test` | `{customer_id, goal, language?}` | `201 {id, stream, token}`: a browser test call. Open a WebSocket to `stream` and speak the Media Streams protocol below |
+| POST | `/api/companies/:cid/calls` | `{customer_id, goal, phone?, language?, ui_language?, voicemail?, record?}` | `201 {id}`: dialling. `language`: one of `CallInfo.languages` (default `en`); `ui_language`: `en`, `ar`, `ru`, `zh`, `hi` or `es` (default `en`). `phone` defaults to the customer's. `422 phone: invalid_phone \| required`, `goal: required`, `language: unsupported`; `409 calls_not_configured \| realtime_unsupported \| ai_not_configured \| quiet_hours \| do_not_contact \| dncr \| call_rejected \| opted_out \| do_not_call \| attempt_limit`; `502 telephony_failed \| telephony_unavailable` |
+| POST | `/api/companies/:cid/calls/test` | `{customer_id, goal, language?, ui_language?}` | `201 {id, stream, token}`: a browser test call. Open a WebSocket to `stream` and speak the Media Streams protocol below |
 | GET | `/api/companies/:cid/calls/:id` | – | `CallDetail` |
 | POST | `/api/companies/:cid/calls/:id/hangup` | – | `204` (Twilio ended the call); `502 telephony_failed \| telephony_unavailable` when it did not |
 | GET | `/api/companies/:cid/do-not-call` | – | `{id, phone, reason: "manual" \| "customer_request"}[]` |
@@ -1060,7 +1065,7 @@ company key. It stays until the key passes a check or is replaced. The first ref
 (`ai.key_rejected`, `ai.no_credit` in the audit log) emails the company's owners and admins once; repeated
 failures do not.
 
-`POST /api/companies/:cid/ai/check` (admin+, AI on) with `{ provider, model?, api_key? }` checks a key with
+`POST /api/companies/:cid/ai/check` (admin+, AI on, signed-in session only: not API tokens) with `{ provider, model?, api_key? }` checks a key with
 the provider using a one-output-token request (a fraction of a cent). Without `api_key` it checks the stored
 key of that provider (`422 api_key: required` when there is none). Response `200`:
 `{ ok: true, model, balance: { currency, amount, available } | null }` (the balance comes from DeepSeek only)
