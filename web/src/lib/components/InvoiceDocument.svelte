@@ -19,7 +19,7 @@
 		isQuote
 			? bi('p.quote')
 			: invoice.kind === 'credit_note'
-				? bi('p.credit_note')
+				? bi(invoice.type_code === '81' ? 'p.credit_note_out_of_scope' : 'p.credit_note')
 				: invoice.type_code === '480'
 					? bi('p.invoice_out_of_scope')
 					: invoice.b2c

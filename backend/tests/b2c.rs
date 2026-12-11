@@ -120,4 +120,28 @@ async fn consumer_sales_are_vat_documents_but_not_einvoices() {
     let sent = ceo.ok("POST", &format!("{base}/invoices/{b2b}/submit"), None).await;
     assert_eq!(sent["einvoice"]["status"], "submitted");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // --- A credit note follows the invoice it corrects, not the customer's data today -------------
+    // Omar deregisters: a credit note on his e-invoice is still an e-invoice, so it needs his TIN.
+    let mut omar = customer("individual", "Omar (sole trader)", None);
+    ceo.ok("PUT", &format!("{base}/customers/{sole}"), Some(omar.clone())).await;
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{b2b}/credit-note"), None).await;
+    let cn_id = cn["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    assert_eq!((status, err["fields"]["customer.tin"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    omar["tin"] = json!("1007654321");
+    ceo.ok("PUT", &format!("{base}/customers/{sole}"), Some(omar)).await;
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    assert_eq!((cn["b2c"].as_bool(), cn["type_code"].as_str()), (Some(false), Some("381")));
+
+    // A summary invoice's credit note keeps the period it covers (ibr-138-ae).
+    let mut summary = draft(&sole);
+    summary["transaction_flags"] = json!("00010000");
+    summary["period_start"] = json!("2026-12-01");
+    summary["period_end"] = json!("2026-12-31");
+    let d = ceo.ok("POST", &format!("{base}/invoices"), Some(summary)).await;
+    let id = d["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{id}/credit-note"), None).await;
+    assert_eq!((cn["period_start"].as_str(), cn["period_end"].as_str()), (Some("2026-12-01"), Some("2026-12-31")));
 }

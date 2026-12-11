@@ -456,6 +456,7 @@ export const en = {
 	'p.tax_invoice': 'Tax Invoice',
 	'p.credit_note': 'Tax Credit Note',
 	'p.invoice_out_of_scope': 'Invoice',
+	'p.credit_note_out_of_scope': 'Credit Note',
 	'p.draft': 'DRAFT',
 	'p.number': 'Number',
 	'p.date': 'Date',
