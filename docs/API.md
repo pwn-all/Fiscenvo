@@ -20,6 +20,7 @@ Each module documents its own endpoints and behaviour:
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
 | CRM (deals, pipeline, tasks, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
+| Customer portal (`/customers/:id/portal`, `/customers/:id/portal/email`; public `/api/portal/:id`, `/api/portal/:id/files/:doc`, `/api/portal/:id/quotes/:quote`) | [PORTAL.md](PORTAL.md#api) |
 | Bank accounts and reconciliation | [BANK.md](BANK.md) |
 | Payroll and WPS | [PAYROLL.md](PAYROLL.md) (register import: `POST /api/companies/:cid/payroll/import`, `PUT /api/companies/:cid/payroll/import-presets`) |
 | FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`) |
@@ -36,7 +37,7 @@ Each module documents its own endpoints and behaviour:
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
-reminders and bank rules, plus the company's due plugin jobs (each with its plugin's own background grant;
+reminders and bank rules, customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), plus the company's due plugin jobs (each with its plugin's own background grant;
 the answer's `plugins` counts those run, not those deferred behind a busy plugin) and management packs (`packs: {sent, failed}`, [REPORTS.md](REPORTS.md)). The app calls it when a member opens it; an API token with the full scope can
 call it from a scheduler (it issues and emails due invoices). The server never holds a company key on its own, except for companies with linked messenger
 chats ([MESSENGERS.md](MESSENGERS.md)), the autonomous assistant on ([OUTREACH.md](OUTREACH.md)) or a

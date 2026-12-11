@@ -38,8 +38,8 @@ const RULE: Rgb = (228, 228, 231);
 const SHADE: Rgb = (244, 244, 245);
 const RED: Rgb = (220, 38, 38);
 
-/// Everything one document needs, already decrypted.
-#[derive(Clone)]
+/// Everything one document needs, already decrypted (serialised only to fingerprint it, `portal.rs`).
+#[derive(Clone, serde::Serialize)]
 pub struct Doc {
     /// "invoice", "credit_note", "quote" or "purchase_order" (then `seller` is us, `buyer` the supplier).
     pub kind: String,

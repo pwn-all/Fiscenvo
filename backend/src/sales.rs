@@ -273,6 +273,7 @@ async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<()>
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    crate::portal::touch(st, ctx, q.doc.input.customer_id).await;
     Ok(())
 }
 
@@ -507,7 +508,7 @@ struct DocView {
 }
 
 /// The printable form of an invoice or credit note (drafts too, for the download button).
-async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<pdf::Doc> {
+pub(crate) async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<pdf::Doc> {
     let totals = s.doc.totals();
     let seller = match s.doc.seller.clone() {
         Some(p) => p,
@@ -543,25 +544,72 @@ async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult
     })
 }
 
+fn quote_doc(q: &Quote, seller: CompanyProfile, buyer: Option<Customer>) -> pdf::Doc {
+    pdf::Doc {
+        kind: "quote".into(),
+        draft: false,
+        number: q.number.clone(),
+        type_code: None,
+        input: q.doc.input.clone(),
+        seller,
+        buyer,
+        totals: q.totals(),
+        pay_url: None,
+        uuid: None,
+        simplified: false,
+    }
+}
+
 async fn quote_print(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<pdf::Doc> {
     let buyer = match (&q.doc.customer, q.doc.input.customer_id) {
         (Some(c), _) => Some(c.clone()),
         (None, Some(c)) => customers::load(&st.db, ctx, c).await.ok(),
         _ => None,
     };
-    Ok(pdf::Doc {
-        kind: "quote".into(),
-        draft: false,
-        number: q.number.clone(),
-        type_code: None,
-        input: q.doc.input.clone(),
-        seller: ctx.profile(&st.db).await?,
-        buyer,
-        totals: q.totals(),
-        pay_url: None,
-        uuid: None,
-        simplified: false,
-    })
+    Ok(quote_doc(q, ctx.profile(&st.db).await?, buyer))
+}
+
+/// Every quote that left draft, for the customer portal: its customer, id, row and printable form.
+pub(crate) async fn portal_quotes(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Uuid, Value, pdf::Doc)>> {
+    let (seller, customers, today) =
+        (ctx.profile(&st.db).await?, invoices::customer_map(st, ctx).await?, invoices::today());
+    let mut out = Vec::new();
+    for q in load_quotes(st, ctx).await? {
+        let Some(c) = q.doc.input.customer_id.filter(|_| q.status != "draft") else { continue };
+        let row = json!({
+            "id": q.id, "number": q.number, "status": q.state(today), "issue_date": q.doc.input.issue_date,
+            "valid_until": q.doc.input.due_date, "currency": q.doc.input.currency, "total": q.totals().tax_inclusive,
+        });
+        let buyer = q.doc.customer.clone().or_else(|| customers.get(&c).cloned());
+        out.push((c, q.id, row, quote_doc(&q, seller.clone(), buyer)));
+    }
+    Ok(out)
+}
+
+/// Writes the time of each answer a customer gave in the portal into the encrypted quote (the status
+/// changed when they answered, without the key). Returns how many were applied.
+pub(crate) async fn apply_portal_answers(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
+    let rows = sqlx::query(
+        "SELECT id, quote_id, decision, created_at FROM portal_answers WHERE company_id = $1 AND applied_at IS NULL",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    for r in &rows {
+        let mut q = load_quote(st, ctx, r.get("quote_id")).await?;
+        let at = Some(rfc3339(r.get("created_at")));
+        if r.get::<String, _>("decision") == "accepted" {
+            q.doc.accepted_at = at;
+        } else {
+            q.doc.declined_at = at;
+        }
+        save_quote(st, ctx, &q).await?;
+        sqlx::query("UPDATE portal_answers SET applied_at = now() WHERE id = $1")
+            .bind(r.get::<Uuid, _>("id"))
+            .execute(&st.db)
+            .await?;
+    }
+    Ok(rows.len())
 }
 
 /// Renders off the async workers: shaping a long document takes a while.
@@ -649,7 +697,7 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
     }
 }
 
-async fn company_logo(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<String>> {
+pub(crate) async fn company_logo(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<String>> {
     let enc: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT logo_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
     let Some(enc) = enc else { return Ok(None) };
@@ -671,7 +719,7 @@ async fn company_logo(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Strin
 // ---------------------------------------------------------------------------
 
 /// AES-256-GCM, output `ciphertext || tag`, exactly what WebCrypto's `decrypt` expects.
-fn seal_share(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+pub(crate) fn seal_share(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> Vec<u8> {
     use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("32-byte key"));
     let mut buf = plain.to_vec();
@@ -882,7 +930,7 @@ pub struct SendReq {
 }
 
 impl SendReq {
-    fn validate(&self) -> AppResult<()> {
+    pub(crate) fn validate(&self) -> AppResult<()> {
         let mut e = Errors::default();
         if self.to.len() + self.cc.len() > MAX_RECIPIENTS {
             e.add("to", "too_long");

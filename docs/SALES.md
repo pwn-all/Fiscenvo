@@ -47,6 +47,9 @@ company key. This is what lets automation (recurring sends, reminders) include a
 lets members copy the same link again later. The trust level is the same as any decrypted request: the
 server sees the document while serving a member, never at rest.
 
+A customer can also get one link for their whole account (every document, quotes to answer, a
+statement of account): see [PORTAL.md](PORTAL.md).
+
 ## Email to customers
 
 `POST /api/companies/:cid/{invoices|quotes}/:id/email`

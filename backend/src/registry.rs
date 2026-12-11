@@ -223,6 +223,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::outreach::ROTATED,
     crate::plugins::ROTATED,
     crate::revisions::ROTATED,
+    crate::portal::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -262,7 +263,7 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
 }
 
 /// Due work that needs the company key: recurring invoices, reminders, bank rules, plugin jobs,
-/// management packs.
+/// customer portals, management packs.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     Ok(json!({
         "sales": sales::automate(st, ctx).await?,
@@ -271,6 +272,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "bank": bank::automate(st, ctx).await?,
         // Due plugin jobs run with each plugin's own background grant, not this member's key.
         "plugins": crate::plugins::jobs::run_due(st, Some(ctx.id)).await?,
+        // Customer portals show the books as the steps above left them (payments synced, invoices issued).
+        "portal": crate::portal::automate(st, ctx).await?,
         // Last: a pack reports on the books as the steps above left them.
         "packs": packs::automate(st, ctx).await?,
     }))
@@ -324,11 +327,13 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::calls::routes())
         .merge(crate::plugins::routes())
         .merge(crate::revisions::routes())
+        .merge(crate::portal::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {
     Router::new()
         .merge(sales::public_routes())
+        .merge(crate::portal::public_routes())
         .merge(inbound::public_routes())
         .merge(passkeys::public_routes())
         .merge(integrations::public_routes())

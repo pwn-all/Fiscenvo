@@ -40,6 +40,7 @@ pub mod payroll;
 pub mod pdf;
 pub mod pint_ae;
 pub mod plugins;
+pub mod portal;
 pub mod practice;
 pub mod projects;
 pub mod purchasing;
