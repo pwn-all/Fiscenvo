@@ -505,12 +505,22 @@ async fn before_confirm(st: &AppState, ctx: &CompanyCtx, name: &str, input: &mut
             }
             input["invoice"] = json!(inv.id); // confirm acts on exactly the document checked here
         }
+        "create_recurring_invoice" => {
+            // The tool reads only `true`: the card then shows exactly the flags that will run.
+            for k in ["auto_issue", "auto_send"] {
+                let on = input[k] == true || input[k] == "true";
+                input[k] = json!(on);
+            }
+        }
         _ => {}
     }
     Ok(())
 }
 
 async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> String {
+    if name == "create_recurring_invoice" {
+        return crate::sales::describe_recurring(st, ctx, input).await;
+    }
     if name == "delete_payment"
         && let (Some(key), Some(pid)) = (s(input, "invoice"), s(input, "payment_id"))
         && let Ok(inv) = find_invoice(st, ctx, &key).await

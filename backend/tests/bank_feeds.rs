@@ -19,6 +19,8 @@ const SECRET: &str = "very-secret-credential";
 struct Fake {
     calls: Vec<(String, Value)>,
     expired: bool,
+    /// Every statements page has a next cursor (more than the sync reads in one go).
+    endless: bool,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -97,6 +99,11 @@ async fn fake_bridge() -> (String, Shared) {
                 rec(&f4, "statements", &b);
                 if f4.lock().unwrap().expired {
                     return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "consent_expired", "message": "again" })));
+                }
+                if f4.lock().unwrap().endless {
+                    let n: u32 = b["cursor"].as_str().and_then(|c| c.trim_start_matches('c').parse().ok()).unwrap_or(0) + 1;
+                    let line = json!({ "id": format!("e{n}"), "booking_date": "2026-12-04", "amount": "1.00", "currency": "AED" });
+                    return (StatusCode::OK, Json(json!({ "lines": [line], "next_cursor": format!("c{n}") })));
                 }
                 let line = |id: &str, date: &str, amount: &str| {
                     json!({ "id": id, "booking_date": date, "amount": amount, "currency": "AED", "description": format!("Line {id}") })
@@ -262,6 +269,59 @@ async fn bank_feeds_through_the_bridge() {
     );
     assert_eq!(fake.lock().unwrap().calls.iter().rfind(|c| c.0 == "statements").unwrap().1["connection"], "conn-3");
     assert_eq!(ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await["total"], 3);
+
+    // --- A portable backup never carries live connector secrets ------------------------------------------
+    let backup =
+        ceo.ok("POST", &format!("{base}/export"), Some(json!({ "password": "correct horse battery staple" }))).await;
+    assert!(backup["modules"].get("bank_feeds").is_none() && backup["modules"].get("data_migrations").is_none());
+    assert!(!backup.to_string().contains("conn-"), "no bridge connection in the backup");
+
+    // --- A mapping change waits for a running sync (each saves the whole connection row) ---------------
+    let lease = fiscenvo::try_lock(&db, &format!("bankfeed:{id}")).await.unwrap().unwrap();
+    let (status, err) =
+        ceo.call("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("sync_running")));
+    lease.release().await;
+
+    // --- Remapping starts the new account's own history: no checkpoint from the old one -------------
+    let account = async |b: &mut Browser, name: &str| {
+        b.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": name, "opening_balance": "0" }))).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let second = account(&mut ceo, "Second").await;
+    ceo.ok("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-aed": second } }))).await;
+    let s = acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    assert_eq!(s["accounts"][0]["imported"].as_u64(), Some(3), "{s}");
+    let from =
+        fake.lock().unwrap().calls.iter().rfind(|c| c.0 == "statements" && c.1["cursor"].is_null()).unwrap().1["from"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert!(from.as_str() < "2026-11-01", "the first-sync window, not the old account's checkpoint: {from}");
+
+    // --- An account with statement lines: the feed takes over after them, never repeating them ---------
+    let third = account(&mut ceo, "Third").await;
+    let csv = "Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n02/12/2026;FROM A STATEMENT;R1;;500.00;500.00\n";
+    ceo.ok("POST", &format!("{base}/bank/accounts/{third}/import"), Some(json!({ "content": csv }))).await;
+    let m = ceo.ok("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-aed": third } }))).await;
+    assert_eq!(m["accounts"][0]["from"], "2026-12-03", "{m}");
+    let s = acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    assert_eq!(s["accounts"][0]["imported"].as_u64(), Some(1), "only t3 (3 Dec) is after the statement: {s}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/bank/transactions?account_id={third}"), None).await["total"], 2);
+
+    // --- A fetch longer than one sync resumes from its cursor before the checkpoint moves --------------
+    let fourth = account(&mut ceo, "Fourth").await;
+    ceo.ok("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-aed": fourth } }))).await;
+    fake.lock().unwrap().endless = true;
+    let s = acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    assert_eq!(s["accounts"][0]["incomplete"], true, "{s}");
+    fake.lock().unwrap().endless = false;
+    let before = fake.lock().unwrap().calls.len();
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    let first_call = fake.lock().unwrap().calls[before..].iter().find(|c| c.0 == "statements").unwrap().1.clone();
+    assert!(first_call["cursor"].as_str().is_some_and(|c| c.starts_with('c')), "resumed: {first_call}");
 
     // --- Expired consent: the connection needs reconnecting ------------------------------------------
     fake.lock().unwrap().expired = true;

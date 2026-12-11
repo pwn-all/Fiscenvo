@@ -83,12 +83,34 @@ fn source_type(source: &str) -> &str {
     }
 }
 
-/// Splits `target` over `parts` in proportion to their own rounded amounts: each part keeps its value
-/// and the last absorbs the rounding, so the parts add up to the total the VAT return reports.
+/// Makes `parts` (each already rounded) add up to `target`, the total the VAT return reports: the
+/// rounding difference moves one cent at a time onto the largest lines, and a cent never turns a line's
+/// sign (a sale never shows negative VAT). Only when no line can take a cent does the last one.
 fn allocate(target: Decimal, parts: &[Decimal]) -> Vec<Decimal> {
     let mut out: Vec<Decimal> = parts.to_vec();
+    let mut order: Vec<usize> = (0..out.len()).collect();
+    order.sort_by(|&a, &b| out[b].abs().cmp(&out[a].abs()).then(b.cmp(&a))); // ties: the later line, as before
+    let mut diff = target - out.iter().sum::<Decimal>();
+    while diff.abs() >= Decimal::new(1, 2) {
+        let step = if diff.is_sign_positive() { Decimal::new(1, 2) } else { Decimal::new(-1, 2) };
+        let mut moved = false;
+        for &k in &order {
+            let next = out[k] + step;
+            if diff.abs() >= step.abs()
+                && !out[k].is_zero()
+                && (next.is_zero() || next.is_sign_negative() == out[k].is_sign_negative())
+            {
+                out[k] = next;
+                diff -= step;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
     if let Some(last) = out.last_mut() {
-        *last = target - parts[..parts.len() - 1].iter().sum::<Decimal>();
+        *last += diff; // whatever no line could take, or a sub-cent rest
     }
     out
 }
@@ -357,7 +379,14 @@ mod tests {
     #[test]
     fn allocation_keeps_the_reported_total() {
         let d = |s: &str| s.parse::<Decimal>().unwrap();
-        assert_eq!(allocate(d("10.01"), &[d("3.33"), d("3.33"), d("3.33")]), vec![d("3.33"), d("3.33"), d("3.35")]);
+        assert_eq!(allocate(d("10.01"), &[d("3.33"), d("3.33"), d("3.33")]), vec![d("3.33"), d("3.34"), d("3.34")]);
+        // Four AED 0.10 lines: 0.01 VAT each when rounded per line, 0.02 on the invoice. No line goes negative.
+        let four = allocate(d("0.02"), &[d("0.01"), d("0.01"), d("0.01"), d("0.01")]);
+        assert_eq!(four.iter().sum::<Decimal>(), d("0.02"));
+        assert!(four.iter().all(|v| !v.is_sign_negative()), "{four:?}");
+        // A credit note (negative lines) keeps its sign too.
+        let back = allocate(d("-0.02"), &[d("-0.01"), d("-0.01"), d("-0.01"), d("-0.01")]);
+        assert!(back.iter().all(|v| !v.is_sign_positive() || v.is_zero()), "{back:?}");
         assert_eq!(allocate(d("5"), &[d("5")]), vec![d("5")]);
         assert!(allocate(d("0"), &[]).is_empty());
     }

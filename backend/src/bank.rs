@@ -93,6 +93,9 @@ struct Link {
     payment_id: Option<Uuid>,
     amount: Decimal,
     label: String,
+    /// This match set the paid date of an imported bill (undone with the match).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    settled: bool,
 }
 
 impl TxData {
@@ -754,6 +757,15 @@ pub(crate) async fn book_balance(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> A
     Ok((balance(&a, &txs.iter().collect::<Vec<_>>()), a.currency))
 }
 
+/// The date of the newest line on a bank account, if any: where a live feed takes over.
+pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<Date>> {
+    Ok(sqlx::query_scalar("SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?)
+}
+
 /// The company's bank accounts (id, name, currency), for mapping feed accounts.
 pub(crate) async fn account_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, String, String)>> {
     Ok(load_accounts(st, ctx).await?.into_iter().map(|(id, a)| (id, a.name, a.currency)).collect())
@@ -1157,6 +1169,7 @@ async fn apply_match(
                     payment_id: saved.doc.payments.last().map(|p| p.id),
                     amount,
                     label: inv.number.clone().unwrap_or_default(),
+                    settled: false,
                 }),
                 Err(e) => {
                     undo_links(st, ctx, &out).await;
@@ -1178,13 +1191,23 @@ async fn apply_match(
                 return Err(AppError::field("links", "already_linked"));
             }
             let e = expenses::load_one(st, ctx, l.id).await?;
+            // An imported bill posts only its payment, and only once it has a paid date: the match is it.
+            let settle = e.imported.is_some_and(|c| t.date > c) && e.data.paid_at.is_none();
             out.push(Link {
                 kind: "expense".into(),
                 id: e.id,
                 payment_id: None,
                 amount: e.data.totals().total_aed,
                 label: format!("{} · {}", e.data.supplier_name, e.data.date),
+                settled: settle,
             });
+        }
+        for l in out.iter().filter(|l| l.settled) {
+            let paid = Some((t.date.to_string(), "bank_transfer".to_string()));
+            if let Err(e) = expenses::set_paid(st, ctx, l.id, paid).await {
+                undo_links(st, ctx, &out).await;
+                return Err(e);
+            }
         }
     }
     t.data.links = out;
@@ -1194,8 +1217,14 @@ async fn apply_match(
     Ok(())
 }
 
-/// Removes the payments a match recorded on invoices (best effort: a payment already deleted by hand is fine).
+/// Removes the payments a match recorded on invoices and the paid dates it set on imported bills
+/// (best effort: a payment already deleted by hand is fine).
 async fn undo_links(st: &AppState, ctx: &CompanyCtx, links: &[Link]) {
+    for l in links.iter().filter(|l| l.kind == "expense" && l.settled) {
+        if let Err(e) = expenses::set_paid(st, ctx, l.id, None).await {
+            tracing::debug!("bank undo: paid date on expense {} not cleared: {e:?}", l.id);
+        }
+    }
     for l in links.iter().filter(|l| l.kind == "invoice") {
         if let Some(pid) = l.payment_id {
             if let Err(e) = invoices::delete_payment(st, ctx, l.id, pid).await {
@@ -1334,6 +1363,7 @@ async fn expense_for_line(
         payment_id: None,
         amount: e.data.totals().total_aed,
         label: format!("{} · {}", e.data.supplier_name, e.data.date),
+        settled: false,
     }];
     t.data.by = by.map(str::to_string);
     save_tx(st, ctx, t).await?;

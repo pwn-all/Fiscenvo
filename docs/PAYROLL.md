@@ -36,7 +36,7 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
 
    | Field | Notes |
    | ----- | ----- |
-   | Employee | Matched in this order: labour card / personal number (leading zeros ignored), Emirates ID, IBAN, then exact name. An `employee_id` field (our id) is accepted through the API. |
+   | Employee | Matched in this order: labour card / personal number (leading zeros ignored), Emirates ID, IBAN; the exact name only when the row has none of these. A match is never a guess: an identifier or name shared by two employees is `ambiguous`, identifiers pointing at different employees are `conflicting_ids`, and a row whose identifiers match nobody is a new employee even if the name exists. An `employee_id` field (our id) is accepted through the API. |
    | Basic, housing, transport, other allowances | The fixed pay as paid this month. It is already pro rata and net of unpaid leave, so it is not pro-rated again. |
    | Overtime | Overtime, bonus, commission and other variable pay. |
    | Deductions | Positive or negative in the file; always stored as a deduction. |
@@ -44,6 +44,7 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
    | Employer costs | Optional, for example pension contributions on top of pay. |
    | Period start and end, unpaid leave days | Optional. By default, the employee's days in the month. |
    | Nationality, joining date, routing code, designation | Used only to create new employees. |
+   | Monthly pay in the contract | Only for a new employee who did not work the whole month: the row's amounts are pro rata, so the contractual monthly gross is asked for (`employee.monthly_gross`) and split in the row's proportions. For a full month the row's amounts are the contract. |
 
 3. **Check** (dry run). Each row shows how the employee was matched, its gross and net, and any
    problems:
@@ -51,6 +52,8 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
    - `exceeds_pay`;
    - `outside_month`;
    - `duplicate` (the same employee twice);
+   - `not_active` (the employee has no employment in the month) and `outside_employment` (the period
+     starts before joining or ends after leaving);
    - the validation errors for an employee who has to be created, for example an invalid IBAN or a
      missing labour card number or bank routing code. These details are required for WPS.
 
@@ -61,7 +64,9 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
    the same.
 
 Re-importing a month replaces its draft run. If the run is already approved or paid, the import is
-refused (`409 run_locked`). Nothing is written when a row has a problem. Importing and saving presets
+refused (`409 run_locked`). Approving, editing or marking a run paid checks that it is still in the
+state it was read in: if an import replaced the draft meanwhile, the action fails with
+`409 run_changed` instead of approving the new draft unseen. Nothing is written when a row has a problem. Importing and saving presets
 need the Owner or Admin role and are recorded in the audit log (`payroll.imported`,
 `payroll.import_presets_saved`).
 
@@ -148,7 +153,7 @@ All routes require Owner or Admin.
 | ------ | ---- | ------------- |
 | GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, payment_account?, import_presets? }` (PUT keeps the presets) |
 | PUT | `/api/companies/:cid/payroll/import-presets` | `{ presets: [{ name, columns: { field: header }, date_format }] }`, at most 20 |
-| POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation? }], dry_run?, create_unknown? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
+| POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
 | GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, notes?` |
 | GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid |
 | GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`) |

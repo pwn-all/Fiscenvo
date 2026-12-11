@@ -60,8 +60,8 @@ type Feed = {
 | POST | `/api/companies/:cid/bank-feeds` | `{provider, credentials?}` | `Feed`, or `{id, status: "redirect", redirect_url}` for a consent page. Owner/admin. `422` field errors `credentials.<name>`; `bank_*` errors from the bridge |
 | POST | `/api/companies/:cid/bank-feeds/:id/complete` | `{state, callback}` | `Feed`. Owner/admin who started it, within 15 minutes; `422 state: invalid \| expired` |
 | POST | `/api/companies/:cid/bank-feeds/:id/accounts` | – | `Feed` with the bank's accounts. Owner/admin |
-| PUT | `/api/companies/:cid/bank-feeds/:id/mapping` | `{mapping: {<bank account id>: <app bank account id> \| null}}` | `Feed`. Owner/admin; `422 mapping.<id>: invalid \| other_currency` |
-| POST | `/api/companies/:cid/bank-feeds/:id/sync` | – | `{imported, accounts, automation}`. Accountant+; `409 not_connected \| bank_consent_expired` |
+| PUT | `/api/companies/:cid/bank-feeds/:id/mapping` | `{mapping: {<bank account id>: <app bank account id> \| null}}` | `Feed`. Owner/admin; `422 mapping.<id>: invalid \| other_currency`; `409 sync_running` |
+| POST | `/api/companies/:cid/bank-feeds/:id/sync` | – | `{imported, accounts, automation}` (`accounts[].incomplete`: the page cap was hit, the next sync resumes). Accountant+; `409 not_connected \| bank_consent_expired` |
 | DELETE | `/api/companies/:cid/bank-feeds/:id` | – | `204`; revoked at the bridge when possible, removed in any case. Owner/admin |
 
 Automation (`POST /automation/run`) also syncs connections not synced for six hours.

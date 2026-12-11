@@ -11,11 +11,11 @@ messenger assistant cannot. (The CSV mapping in the same tab remains for spreads
 
 | From the old app | Here |
 | ---------------- | ---- |
-| Chart of accounts | Each account maps to one of ours: suggested by name and type, changeable in the wizard. "New account" adds a custom account with the source name and a free code in the right range. |
-| Trial balance at the cut-over | **One opening journal** dated on the cut-over, posted to the mapped accounts. More than 99 accounts split into several journals that balance through account 3999 "Opening balance clearing" (net zero). A rounding difference up to AED 1 goes to 3999; a larger one blocks the import. |
+| Chart of accounts | Each account maps to one of ours: suggested by name and type, changeable in the wizard. "New account" adds a custom account with the source name and a free code in the right range. The receivables and payables control accounts stay on 1100 and 2000: later payments of the open documents clear those, so another target blocks the import. |
+| Trial balance at the cut-over | **One opening journal** dated on the cut-over, posted to the mapped accounts. More than 99 accounts split into several journals that balance through account 3999 "Opening balance clearing" (net zero). A rounding difference up to AED 1 goes to 3999; a larger one blocks the import. A trial balance that cannot be read (or comes back empty while there are open documents) blocks the import. |
 | Contacts | Customers (matched on TRN, then name; existing ones are reused). Suppliers stay as names on their bills. |
 | Items | Items (matched on name). Stock quantities are not moved. |
-| Invoices and credit notes **open** at the cut-over | Issued documents with their **original numbers**, lines, VAT categories and the customer snapshot. Whatever was already paid before the cut-over is carried as one prior payment, so the amount due matches the source to the fils. |
+| Invoices and credit notes **open** at the cut-over | Issued documents with their **original numbers**, lines, VAT categories and the customer snapshot. Whatever was already paid before the cut-over is carried as one prior payment, so the amount due matches the source **as of the cut-over** to the fils (Xero and QuickBooks report today's balance; what was paid or credited after the cut-over is added back). |
 | Bills and supplier credits **open** at the cut-over | Unpaid purchases (expenses) for the open amount, out of VAT scope. |
 | Documents **settled** by the cut-over | A read-only, encrypted **archive** (Settings → Import / Export, search by number or name). Not in the books, not in VAT. |
 | Documents dated **after** the cut-over | Nothing; they are counted in the report. Keep using the old app until the cut-over, then switch. |
@@ -31,7 +31,13 @@ out of VAT.
 
 - **Ledger.** Their value is already inside the opening receivables and payables, so issuing them
   posts nothing. Only payments dated **after** the cut-over post (Dr bank / Cr receivables, a refund
-  of a credit note Dr receivables / Cr bank, a bill paid Dr payables / Cr bank).
+  of a credit note Dr receivables / Cr bank, a bill paid Dr payables / Cr bank). A payment or paid
+  date on or before the cut-over is refused (`before_cutover`), and the carried prior payment cannot
+  be deleted (`409 opening_settlement`).
+- **Bank.** Matching a bank line dated after the cut-over to an open imported bill sets its paid date
+  (bank transfer), so the payment posts; undoing the match clears it again.
+- **Backups.** A backup marks them with `imported_cutover`; restoring a backup skips them
+  (`not_restorable`), since without their opening journal they would be booked twice.
 - **VAT.** They are left out of VAT returns here: their VAT was reported in the old app.
 - **E-invoicing.** They are never submitted (`409 imported`) and show a "Brought over" badge.
 - **Numbering.** Our invoice and credit-note sequences continue after the highest imported number. A
@@ -44,7 +50,8 @@ Before anything is written the wizard shows a dry run: counts, the trial balance
 receivables and payables in the trial balance against the open documents. A mismatch is shown (for
 example documents in another currency, or a manual journal to the receivables account), and the user
 decides. "Check again" re-runs the dry run with the edited mapping. **Import** writes everything in one
-database transaction.
+database transaction, together with the move's "done" state; one import runs per company at a time
+(another gets `409 busy`), so concurrent requests cannot bring anything twice.
 
 Running the move again (a second pass after more documents were settled, or an interrupted first one)
 brings nothing twice: every imported record is remembered by its source id (`migration_records`),
@@ -54,6 +61,11 @@ including the opening journal per cut-over date.
 
 Use the last day the old app is used, usually today, or the end of a VAT period. It cannot be in the
 future. Enter everything up to that day in the old app first; after it, enter new documents here only.
+
+For **Zoho Books** the cut-over is always today: its lists report today's balances without settlement
+dates, so an earlier day cannot be reconstructed (`must_be_today`). Xero and QuickBooks can move as of
+an earlier day: payments, applied credits and allocations dated after it are added back to each open
+document's balance. Tally works from the vouchers in the export.
 
 ## Security
 

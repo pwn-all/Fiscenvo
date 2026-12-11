@@ -73,6 +73,12 @@ async fn fake_claude() -> (String, Arc<Mutex<Vec<Value>>>) {
                     return Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Please confirm it in the app." }] }));
                 }
                 let text = last["content"].as_str().unwrap_or_default().to_string();
+                if let Some(customer) = text.strip_prefix("Repeat ") {
+                    return Json(json!({ "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": "t2",
+                        "name": "create_recurring_invoice", "input": { "customer_id": customer, "frequency": "monthly",
+                        "interval": 2, "start_date": "2027-01-01", "auto_issue": true, "auto_send": "true",
+                        "lines": [{ "description": "Retainer", "quantity": "1", "unit_price": "1000" }] } }] }));
+                }
                 let offered = body["tools"].as_array().unwrap().iter().any(|t| t["name"] == "issue_invoice");
                 Json(match text.strip_prefix("Issue ") {
                     Some(id) if offered => json!({
@@ -519,6 +525,18 @@ async fn tokens_oauth_mcp_and_confirmations() {
         .await;
     assert_eq!(cancelled["messages"][1]["pending"][0]["state"], "cancelled");
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{d3}"), None).await["status"], "draft");
+
+    // A schedule that issues and emails on its own: the card itself says to whom, how often, how much
+    // and exactly what runs unattended.
+    let repeat = format!("Repeat {}", customer["id"].as_str().unwrap());
+    let chat = ceo.ok("POST", &format!("{base}/chats"), Some(json!({ "message": repeat }))).await;
+    let p = &chat["messages"][1]["pending"][0];
+    assert_eq!(p["tool"], "create_recurring_invoice");
+    assert_eq!(
+        p["summary"],
+        "Create recurring invoice: Oasis, every 2 months from 2027-01-01, AED 1050.00 each, VAT included. \
+         Auto-issue: yes. Auto-send by email to the customer: yes."
+    );
 
     // "prepare" hides critical tools from the model; "auto" runs them directly.
     let (status, _) = acct.call("PUT", &format!("{base}/ai/autonomy"), Some(json!({ "autonomy": "auto" }))).await;

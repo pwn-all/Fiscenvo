@@ -397,15 +397,23 @@ async fn load_run(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Run> {
     decode_run(ctx, &r)
 }
 
-async fn save_run(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<()> {
+/// Saves a run that was `from` when loaded. A run replaced or moved on meanwhile (an import replacing
+/// a draft, a second approval) is a conflict, never a silent success.
+async fn save_run(st: &AppState, ctx: &CompanyCtx, run: &Run, from: &str) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE payroll_runs SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
-        .bind(run.id)
-        .bind(ctx.id)
-        .bind(&run.status)
-        .bind(seal_doc(&ctx.dek, "payroll_runs", run.id, &run.data))
-        .execute(&mut *tx)
-        .await?;
+    let done = sqlx::query(
+        "UPDATE payroll_runs SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2 AND status = $5",
+    )
+    .bind(run.id)
+    .bind(ctx.id)
+    .bind(&run.status)
+    .bind(seal_doc(&ctx.dek, "payroll_runs", run.id, &run.data))
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::conflict("run_changed", "This payroll run was changed or replaced meanwhile; reload it"));
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -487,7 +495,7 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Run
     run.status = "approved".into();
     run.data.approved_by = Some(ctx.auth.name.clone());
     run.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
-    save_run(st, ctx, &run).await?;
+    save_run(st, ctx, &run, "draft").await?;
     ctx.audit(&st.db, "payroll.run_approved", json!({ "run_id": id, "month": month_key(run.month) })).await;
     Ok(run)
 }
@@ -863,7 +871,7 @@ async fn update_run(
         }
     }
     e.finish()?;
-    save_run(&st, &ctx, &run).await?;
+    save_run(&st, &ctx, &run, "draft").await?;
     ctx.audit(&st.db, "payroll.run_updated", json!({ "run_id": id })).await;
     Ok(Json(run.to_json()))
 }
@@ -915,7 +923,7 @@ async fn post_paid(
     run.status = "paid".into();
     run.data.paid_on = Some(date.to_string());
     run.data.paid_by = Some(ctx.auth.name.clone());
-    save_run(&st, &ctx, &run).await?;
+    save_run(&st, &ctx, &run, "approved").await?;
     ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "date": date })).await;
     Ok(Json(run.to_json()))
 }

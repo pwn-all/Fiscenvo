@@ -513,6 +513,12 @@ pub async fn update(
     data.normalize();
     let date = data.validate()?;
     let mut e = load_one(&st, &ctx, id).await?;
+    // A bill brought over at a cut-over can only be paid after it (the opening journal holds the rest).
+    if let Some(c) = e.imported
+        && data.paid_at.as_deref().and_then(v::parse_date).is_some_and(|p| p <= c)
+    {
+        return Err(AppError::field("paid_at", "before_cutover"));
+    }
     // Neither the old nor the new date may sit in a filed period.
     filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&e.data.date).unwrap_or(date)).await?;
     filings::ensure_unlocked(&st.db, ctx.id, date).await?;
@@ -547,6 +553,30 @@ pub async fn update(
         }
     }
     Ok(Json(out(&e, false)))
+}
+
+/// Records (or with `None` clears) when an expense was paid, e.g. when a bank line is matched to an
+/// imported bill whose payment only posts once it has a paid date.
+pub(crate) async fn set_paid(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    paid: Option<(String, String)>,
+) -> AppResult<()> {
+    let mut e = load_one(st, ctx, id).await?;
+    (e.data.paid_at, e.data.payment_method) = match paid {
+        Some((date, method)) => (Some(date), Some(method)),
+        None => (None, None),
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE expenses SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "expenses", id, &e.data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn remove(

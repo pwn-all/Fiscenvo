@@ -175,18 +175,42 @@ fn clean(v: Value) -> Value {
 /// JSON body extractor that normalises whitespace before deserialising.
 pub struct Input<T>(pub T);
 
+async fn json_body<S: Send + Sync>(req: Request, state: &S) -> Result<Value, AppError> {
+    let bytes = axum::body::Bytes::from_request(req, state)
+        .await
+        .map_err(|_| AppError::bad_request("Request body too large or unreadable"))?;
+    serde_json::from_slice(&bytes).map_err(|e| AppError::bad_request(format!("Invalid JSON: {e}")))
+}
+
+fn typed<T: DeserializeOwned>(value: Value) -> Result<T, AppError> {
+    serde_json::from_value(clean(value)).map_err(|e| AppError::bad_request(format!("Invalid request: {e}")))
+}
+
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Input<T> {
     type Rejection = AppError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let bytes = axum::body::Bytes::from_request(req, state)
-            .await
-            .map_err(|_| AppError::bad_request("Request body too large or unreadable"))?;
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|e| AppError::bad_request(format!("Invalid JSON: {e}")))?;
-        serde_json::from_value(clean(value))
-            .map(Input)
-            .map_err(|e| AppError::bad_request(format!("Invalid request: {e}")))
+        typed(json_body(req, state).await?).map(Input)
+    }
+}
+
+/// Like [`Input`], plus the top-level fields sent as `null` or blank, which `Input` drops: for edits
+/// where clearing a field is not the same as leaving it out.
+pub struct Patch<T>(pub T, pub Vec<String>);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Patch<T> {
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let value = json_body(req, state).await?;
+        let cleared = value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| clean((*v).clone()).is_null())
+            .map(|(k, _)| k.clone())
+            .collect();
+        Ok(Patch(typed(value)?, cleared))
     }
 }
 

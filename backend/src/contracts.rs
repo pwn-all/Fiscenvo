@@ -20,7 +20,7 @@ use crate::crypto;
 use crate::error::{AppError, AppResult};
 use crate::pdf::{Attachment, Cover};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Errors, Input, Patch};
 use crate::{AppState, bank, customers, expenses, invoices, rfc3339, sales};
 
 pub const STATUSES: [&str; 3] = ["active", "expired", "terminated"];
@@ -173,6 +173,24 @@ pub struct TermsIn {
     /// Upload only.
     pub file: Option<String>,
     pub filename: Option<String>,
+}
+
+/// Empties the optional terms an edit sent as `null` or blank (absent ones are kept).
+fn clear(d: &mut ContractData, keys: &[String]) {
+    for k in keys {
+        match k.as_str() {
+            "supplier_name" => d.supplier_name = None,
+            "parties" => d.parties = None,
+            "subject" => d.subject = None,
+            "value" => d.value = None,
+            "currency" => d.currency = None,
+            "start_date" => d.start_date = None,
+            "end_date" => d.end_date = None,
+            "renewal" => d.renewal = None,
+            "notice_days" => d.notice_days = None,
+            _ => {}
+        }
+    }
 }
 
 fn blank(o: Option<String>) -> Option<String> {
@@ -374,10 +392,11 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<TermsIn>,
+    Patch(req, cleared): Patch<TermsIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut c = load(&st, &ctx, id).await?;
+    clear(&mut c.data, &cleared);
     apply(&st, &ctx, &mut c.data, req).await?;
     // Confirmed terms replace what the AI suggested.
     c.data.suggestion = None;
@@ -589,7 +608,7 @@ pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResul
             let l = bank::line_facts(st, ctx, tx).await?;
             let pay = json!({ "date": l.date.to_string(), "amount": l.amount.abs(), "currency": l.currency,
                               "reference": l.reference, "payer": l.counterparty, "description": l.description,
-                              "direction": if l.amount >= Decimal::ZERO { "in" } else { "out" } });
+                              "direction": if l.amount >= Decimal::ZERO { "in" } else { "out" }, "recorded": true });
             (pay, l.invoices)
         }
         (None, Some(inv)) => (json!({}), vec![(inv, req.payment_id)]),
@@ -605,13 +624,16 @@ pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResul
             if payment.is_some() && p.is_none() {
                 return Err(AppError::field("payment_id", "invalid"));
             }
+            // A credit note's payment is a refund: money out.
+            let direction = if s.kind == "credit_note" { "out" } else { "in" };
             pay = match p {
                 Some(p) => {
                     json!({ "date": p.date, "amount": p.amount, "currency": s.doc.input.currency, "reference": p.reference,
-                                   "payer": null, "description": null, "direction": "in" })
+                                   "payer": null, "description": null, "direction": direction, "recorded": true })
                 }
                 None => json!({ "date": null, "amount": s.doc.totals().tax_inclusive, "currency": s.doc.input.currency,
-                                "reference": null, "payer": null, "description": null, "direction": "in" }),
+                                "reference": null, "payer": null, "description": null, "direction": direction,
+                                "recorded": false }),
             };
         }
         invs.push(s);
@@ -683,17 +705,61 @@ fn letter(f: &Value) -> (String, String) {
     let date = s(&p["date"]).unwrap_or_else(|| "[date]".into());
     let reference = s(&p["reference"]).map(|r| format!(" (reference {r})")).unwrap_or_default();
     let reference_ar = s(&p["reference"]).map(|r| format!(" (المرجع {r})")).unwrap_or_default();
-    let payer = s(&f["customer"]["legal_name"]).or_else(|| s(&p["payer"])).unwrap_or_else(|| "[payer]".into());
-    let numbers: Vec<String> = f["invoices"].as_array().into_iter().flatten().filter_map(|i| s(&i["number"])).collect();
-    let invoices_en = if numbers.is_empty() {
-        "[describe the goods or services]".into()
-    } else {
-        format!("our invoice(s) {}", numbers.join(", "))
+    let out = p["direction"] == "out";
+    let recorded = p["recorded"] != false;
+    let party = s(&f["customer"]["legal_name"])
+        .or_else(|| s(&p["payer"]))
+        .unwrap_or_else(|| if out { "[payee]" } else { "[payer]" }.into());
+    // What happened, in the bank's words: received or paid on a date, or (nothing recorded yet) due.
+    let (when_en, when_ar, with_en, with_ar) = match (out, recorded) {
+        (false, true) => (
+            format!(" received on {date}{reference}"),
+            format!(" مستلمة بتاريخ {date}{reference_ar}"),
+            format!(" from {party}"),
+            format!(" من {party}"),
+        ),
+        (true, true) => (
+            format!(" paid on {date}{reference}"),
+            format!(" مدفوعة بتاريخ {date}{reference_ar}"),
+            format!(" to {party}"),
+            format!(" إلى {party}"),
+        ),
+        (false, false) => (String::new(), String::new(), format!(" due from {party}"), format!(" المستحقة من {party}")),
+        (true, false) => (String::new(), String::new(), format!(" due to {party}"), format!(" المستحقة إلى {party}")),
     };
-    let invoices_ar = if numbers.is_empty() {
-        "[صف السلع أو الخدمات]".into()
+    let docs = f["invoices"].as_array().cloned().unwrap_or_default();
+    let numbers = |credit: bool| -> Vec<String> {
+        docs.iter().filter(|i| (i["kind"] == "credit_note") == credit).filter_map(|i| s(&i["number"])).collect()
+    };
+    let (invs, notes) = (numbers(false), numbers(true));
+    let mut docs_en = Vec::new();
+    let mut docs_ar = Vec::new();
+    if !invs.is_empty() {
+        docs_en.push(format!("our invoice(s) {}", invs.join(", ")));
+        docs_ar.push(format!("فاتورتنا/فواتيرنا {}", invs.join("، ")));
+    }
+    if !notes.is_empty() {
+        docs_en.push(format!("our credit note(s) {}", notes.join(", ")));
+        docs_ar.push(format!("إشعارنا/إشعاراتنا الدائنة {}", notes.join("، ")));
+    }
+    let (invoices_en, invoices_ar) = if docs_en.is_empty() {
+        ("[describe the goods or services]".to_string(), "[صف السلع أو الخدمات]".to_string())
     } else {
-        format!("فاتورتنا/فواتيرنا {}", numbers.join("، "))
+        (docs_en.join(" and "), docs_ar.join(" و"))
+    };
+    // Money back to a customer against our documents is a refund; anything else a payment.
+    let refund = out && !docs_en.is_empty();
+    let (purpose_en, purpose_ar) =
+        if refund { ("the refund under", "رد مبلغ بموجب") } else { ("the payment for", "سداد") };
+    let doc_en = match (invs.is_empty(), notes.is_empty()) {
+        (false, false) => "invoice and the credit note",
+        (true, false) => "credit note",
+        _ => "invoice",
+    };
+    let doc_ar = match (invs.is_empty(), notes.is_empty()) {
+        (false, false) => "الفاتورة والإشعار الدائن",
+        (true, false) => "الإشعار الدائن",
+        _ => "الفاتورة",
     };
     let contracts: Vec<String> = f["contracts"]
         .as_array()
@@ -730,24 +796,33 @@ fn letter(f: &Value) -> (String, String) {
     .join("، ");
     let company = s(&f["company"]["legal_name"]).unwrap_or_default();
     let company_trn = s(&f["company"]["trn"]).map(|t| format!(", TRN {t}")).unwrap_or_default();
-    let enclosed_en =
-        if contracts.is_empty() { "The invoice is enclosed." } else { "The invoice and the contract are enclosed." };
-    let enclosed_ar = if contracts.is_empty() {
-        "مرفق طيه الفاتورة."
+    let enclosed_en = if contracts.is_empty() {
+        format!("The {doc_en} is enclosed.")
     } else {
-        "مرفق طيه الفاتورة والعقد."
+        format!("The {doc_en} and the contract are enclosed.")
+    };
+    let enclosed_ar = if contracts.is_empty() {
+        format!("مرفق طيه {doc_ar}.")
+    } else {
+        format!("مرفق طيه {doc_ar} والعقد.")
+    };
+    // A payment out with no customer behind it goes to someone the user names.
+    let (role_en, role_ar) = if out && f["customer"].is_null() {
+        ("our [supplier]", "[مورد] لدينا")
+    } else {
+        ("our customer", "عميل لدينا")
     };
     let en = format!(
-        "To the Compliance Department\nDate: {today}\nSubject: Payment of {amount} received on {date}{reference}\n\nDear Sir or Madam,\n\n\
-         We confirm that the payment of {amount} received on {date}{reference} from {payer} is the payment for {invoices_en}{under_en}.\n\n\
-         {payer}{ids} is our customer.\n\n{enclosed_en}\n\nYours faithfully,\n{company}{company_trn}",
+        "To the Compliance Department\nDate: {today}\nSubject: Payment of {amount}{when_en}\n\nDear Sir or Madam,\n\n\
+         We confirm that the payment of {amount}{when_en}{with_en} is {purpose_en} {invoices_en}{under_en}.\n\n\
+         {party}{ids} is {role_en}.\n\n{enclosed_en}\n\nYours faithfully,\n{company}{company_trn}",
         today = invoices::today(),
         ids = if ids_en.is_empty() { String::new() } else { format!(" ({ids_en})") },
     );
     let ar = format!(
-        "إلى إدارة الامتثال\nالتاريخ: {today}\nالموضوع: دفعة بقيمة {amount} مستلمة بتاريخ {date}{reference_ar}\n\nالسادة المحترمون،\n\n\
-         نؤكد أن الدفعة البالغة {amount} المستلمة بتاريخ {date}{reference_ar} من {payer} هي سداد {invoices_ar}{under_ar}.\n\n\
-         {payer}{ids} عميل لدينا.\n\n{enclosed_ar}\n\nوتفضلوا بقبول فائق الاحترام،\n{company}{company_trn}",
+        "إلى إدارة الامتثال\nالتاريخ: {today}\nالموضوع: دفعة بقيمة {amount}{when_ar}\n\nالسادة المحترمون،\n\n\
+         نؤكد أن الدفعة البالغة {amount}{when_ar}{with_ar} هي {purpose_ar} {invoices_ar}{under_ar}.\n\n\
+         {party}{ids} {role_ar}.\n\n{enclosed_ar}\n\nوتفضلوا بقبول فائق الاحترام،\n{company}{company_trn}",
         today = invoices::today(),
         ids = if ids_ar.is_empty() { String::new() } else { format!(" ({ids_ar})") },
     );
@@ -1041,6 +1116,31 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_follow_the_direction_and_the_document() {
+        let facts = |payment: Value, kind: &str| {
+            json!({ "payment": payment, "company": { "legal_name": "Falcon Trading LLC" },
+                    "customer": { "legal_name": "Oasis Retail LLC" },
+                    "invoices": [{ "number": "CN-00001", "kind": kind }], "contracts": [] })
+        };
+        let refund = json!({ "date": "2026-12-09", "amount": "105.00", "currency": "AED", "direction": "out", "recorded": true });
+        let (en, ar) = letter(&facts(refund, "credit_note"));
+        assert!(
+            en.contains("paid on 2026-12-09 to Oasis Retail LLC is the refund under our credit note(s) CN-00001"),
+            "{en}"
+        );
+        assert!(en.contains("The credit note is enclosed.") && !en.contains("received"), "{en}");
+        assert!(ar.contains("مدفوعة بتاريخ") && ar.contains("الدائنة CN-00001") && !ar.contains("مستلمة"), "{ar}");
+        let open =
+            json!({ "date": null, "amount": "1050.00", "currency": "AED", "direction": "in", "recorded": false });
+        let (en, ar) = letter(&facts(open, "invoice"));
+        assert!(
+            en.contains("payment of AED 1050.00 due from Oasis Retail LLC is the payment for our invoice(s)"),
+            "{en}"
+        );
+        assert!(!en.contains("received") && !ar.contains("مستلمة") && !en.contains("[date]"), "{en}\n{ar}");
+    }
 
     #[test]
     fn zip_is_well_formed() {

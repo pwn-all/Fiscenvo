@@ -246,4 +246,13 @@ async fn pipeline_notes_tasks_and_roles() {
     assert!(labels.contains(&"Fit-out of the Khalifa St store") && labels.contains(&"Met their CFO"), "{labels:?}");
     ceo.ok("POST", &format!("{base}/trash/deal/{deal_id}/restore"), None).await;
     assert_eq!(ceo.ok("GET", &format!("{base}/crm/deals"), None).await.as_array().unwrap().len(), 1);
+
+    // Private notes stay private in the trash: another accountant neither sees nor restores them.
+    ceo.ok("DELETE", &format!("{base}/crm/notes/{ceo_note}"), None).await;
+    let theirs = acct.ok("GET", &format!("{base}/trash"), None).await;
+    assert!(!theirs.as_array().unwrap().iter().any(|t| t["id"] == ceo_note.as_str()), "{theirs}");
+    let (status, _) = acct.call("POST", &format!("{base}/trash/note/{ceo_note}/restore"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let mine = ceo.ok("GET", &format!("{base}/trash"), None).await;
+    assert!(mine.as_array().unwrap().iter().any(|t| t["id"] == ceo_note.as_str()), "the author's admin still sees it");
 }

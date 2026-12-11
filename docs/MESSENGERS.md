@@ -29,7 +29,9 @@ provider (Settings → AI assistant → Voice) and answered like text; the bot f
 **Confirmations:** a critical action (issue an invoice, email it, cancel a payment…) comes back as a
 message with *Confirm* and *Cancel* buttons (Telegram inline keyboard, WhatsApp reply buttons). A button
 only works in the chat whose conversation prepared it. In messengers a person always confirms, even
-when the company lets the in-app assistant act without asking.
+when the company lets the in-app assistant act without asking. The text next to the buttons is written
+by the server, not the model: for a recurring invoice that issues or emails on its own it names the
+customer, the cadence, the amount and whether auto-issue and auto-send are on.
 
 The conversation is a normal chat of the member: encrypted with the company key, visible in the app's
 chat history, deleted 90 days after the last message.

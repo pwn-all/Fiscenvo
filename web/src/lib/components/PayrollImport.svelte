@@ -15,7 +15,7 @@
 	const base = $derived(`/api/companies/${cid}`);
 	const fields = Object.keys(SYNONYMS.payroll);
 	// Details needed to create someone the register names but the company does not have yet.
-	const CREATE = ['person_id', 'routing_code', 'nationality', 'joining_date'] as const;
+	const CREATE = ['person_id', 'routing_code', 'nationality', 'joining_date', 'monthly_gross'] as const;
 
 	let month = $state(today().slice(0, 7));
 	let dateFmt = $state<DateFormat>('DMY');
@@ -119,7 +119,9 @@
 	const fieldLabel = (f: string) => tc('pim.field', f.replace(/^employee\./, ''));
 	const needs = (errors: Record<string, string>) => CREATE.filter((f) => `employee.${f}` in errors);
 	function fix(i: number, f: string, value: string) {
-		fixes = { ...fixes, [i]: { ...(fixes[i] ?? {}), [f]: f === 'nationality' ? value.toUpperCase() : value } };
+		const row = { ...(fixes[i] ?? {}), [f]: f === 'nationality' ? value.toUpperCase() : value.trim() };
+		if (!row[f]) delete row[f]; // an emptied field is not sent (amounts must be numbers)
+		fixes = { ...fixes, [i]: row };
 	}
 </script>
 
@@ -186,6 +188,7 @@
 															id="pim-fix-{r.row}-{f}"
 															label={fieldLabel(f)}
 															type={f === 'joining_date' ? 'date' : 'text'}
+															inputmode={f === 'monthly_gross' ? 'decimal' : undefined}
 															bind:value={() => fixes[r.row]?.[f] ?? '', (v: string) => fix(r.row, f, v)}
 														/>
 													{/each}

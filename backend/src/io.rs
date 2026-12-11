@@ -68,7 +68,10 @@ async fn export_backup(
     let invoices: Vec<Value> = invoices::load_all(&st, &ctx)
         .await?
         .into_iter()
-        .map(|s| json!({ "id": s.id, "kind": s.kind, "status": s.status, "number": s.number, "doc": s.doc }))
+        .map(|s| {
+            json!({ "id": s.id, "kind": s.kind, "status": s.status, "number": s.number, "doc": s.doc,
+                    "imported_cutover": s.imported.map(|d| d.to_string()) })
+        })
         .collect();
     let expenses: Vec<Value> = expenses::load_range_all(&st, &ctx, None, None)
         .await?
@@ -77,15 +80,17 @@ async fn export_backup(
             let mut v = serde_json::to_value(&e.data).expect("serialises");
             v["id"] = json!(e.id);
             v["approval"] = json!(e.approval);
+            v["imported_cutover"] = json!(e.imported.map(|d| d.to_string()));
             v
         })
         .collect();
     // Every other encrypted document the modules keep (ledger, items, quotes, bank, payroll, …), by
-    // table. Chats stay out: they belong to their author, not to the company.
+    // table. Chats stay out: they belong to their author, not to the company. Live connector secrets
+    // (bank feed connections, migration OAuth tokens) stay out too: a backup is a portable file.
     let mut modules = serde_json::Map::new();
     for r in crate::registry::rotated() {
         let Some(table) = r.column.strip_suffix(".data") else { continue };
-        if ["customers", "invoices", "expenses", "chats"].contains(&table) {
+        if ["customers", "invoices", "expenses", "chats", "bank_feeds", "data_migrations"].contains(&table) {
             continue;
         }
         let mut docs = Vec::new();
@@ -511,6 +516,12 @@ async fn import_backup(
         invoices::load_all(&st, &ctx).await?.into_iter().filter_map(|s| s.number).collect();
     let mut new_invoices: Vec<(Uuid, String, String, Option<String>, InvoiceDoc)> = Vec::new();
     for (i, row) in raw_invoices.into_iter().enumerate() {
+        // Brought over at a cut-over: only meaningful with their opening journal, which this partial
+        // restore does not bring back; restoring them as ordinary documents would book them twice.
+        if row["imported_cutover"].is_string() {
+            report.error("invoices", i, AppError::field("imported_cutover", "not_restorable"));
+            continue;
+        }
         let kind = row["kind"].as_str().unwrap_or_default().to_string();
         let status = row["status"].as_str().unwrap_or_default().to_string();
         let number = row["number"].as_str().map(str::to_string);
@@ -555,6 +566,10 @@ async fn import_backup(
         expenses::load_range(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
     let mut new_expenses = Vec::new();
     for (i, row) in raw_expenses.into_iter().enumerate() {
+        if row["imported_cutover"].is_string() {
+            report.error("expenses", i, AppError::field("imported_cutover", "not_restorable"));
+            continue;
+        }
         match expense_row(row, &filed) {
             Err(e) => report.error("expenses", i, e),
             Ok((d, date)) if seen.insert(expense_key(&d)) => new_expenses.push((d, date)),

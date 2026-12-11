@@ -811,8 +811,12 @@ pub async fn record_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Paym
     }
     let due = s.doc.totals().due;
     let mut e = Errors::default();
-    if v::parse_date(&req.date).is_none() {
-        e.add("date", "invalid_date");
+    match v::parse_date(&req.date) {
+        None => e.add("date", "invalid_date"),
+        // Brought over at a cut-over: the opening journal holds everything up to it, so an earlier
+        // payment would change the balance without ever reaching the books.
+        Some(d) if s.imported.is_some_and(|c| d <= c) => e.add("date", "before_cutover"),
+        Some(_) => {}
     }
     if req.amount <= Decimal::ZERO || req.amount > due {
         e.add("amount", "out_of_range");
@@ -936,7 +940,15 @@ async fn remove_payment(
 pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = load(st, ctx, id).await?;
-    let removed = s.doc.payments.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?.applied_with;
+    let payment = s.doc.payments.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?;
+    // What was settled before a cut-over is part of the opening balance, not a payment to undo.
+    if s.imported.is_some_and(|c| v::parse_date(&payment.date).is_some_and(|d| d <= c)) {
+        return Err(AppError::conflict(
+            "opening_settlement",
+            "This was settled before the move; it is part of the opening balance",
+        ));
+    }
+    let removed = payment.applied_with;
     s.doc.payments.retain(|p| p.id != pid);
     // Applied credit is one entry on two documents: remove it from both.
     match removed {

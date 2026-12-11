@@ -83,7 +83,8 @@ archive_timeout = 60
 - Backup files contain business data only as ciphertext. Restoring them is useless without a
   member's password or the company recovery key, which is why recovery keys need custody (below).
 - The in-app backup (Settings → Data, password-confirmed JSON) is a portable copy per company, not a
-  replacement for database backups.
+  replacement for database backups. It leaves out live connector secrets (bank feed connections and
+  migration source credentials): after a restore, connect those again.
 - The audit log is never purged by the application. Keep it in backups for at least as long as tax
   records (5 years for VAT, 7 years for Corporate Tax).
 

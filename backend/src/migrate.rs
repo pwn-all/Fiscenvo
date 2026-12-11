@@ -247,6 +247,8 @@ struct Move {
 }
 
 const AAD: &str = "data_migrations";
+/// Lines per opening journal part (a journal holds at most 100: one is left for the clearing line).
+const JOURNAL_PART: usize = 99;
 
 async fn load_move(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Move> {
     let r = sqlx::query(
@@ -268,13 +270,21 @@ async fn load_move(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Move>
 }
 
 async fn save_move(st: &AppState, ctx: &CompanyCtx, m: &Move) -> AppResult<()> {
+    // Under the company-key check: a rotation meanwhile must not get a row sealed with the old key.
+    let mut tx = ctx.begin(&st.db).await?;
+    write_move(&mut tx, ctx, m).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn write_move(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, m: &Move) -> AppResult<()> {
     sqlx::query("UPDATE data_migrations SET status = $3, state_hash = $4, data = $5, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(m.id)
         .bind(ctx.id)
         .bind(&m.status)
         .bind(&m.state_hash)
         .bind(seal_doc(&ctx.dek, AAD, m.id, &m.data))
-        .execute(&st.db)
+        .execute(tx)
         .await?;
     Ok(())
 }
@@ -354,6 +364,8 @@ async fn start(
     match v::parse_date(&req.cutover) {
         None => e.add("cutover", if req.cutover.is_empty() { "required" } else { "invalid_date" }),
         Some(d) if d > invoices::today() => e.add("cutover", "in_future"),
+        // Zoho's lists give today's balances and no settlement dates: no as-of view of an earlier day.
+        Some(d) if req.source == "zoho" && d < invoices::today() => e.add("cutover", "must_be_today"),
         Some(_) => {}
     }
     let dc = req.zoho_dc.unwrap_or_else(|| "com".into());
@@ -492,7 +504,13 @@ async fn callback(
             Err(e) => fail(&st2, &ctx2, &mut m, reason(&e)).await,
         }
         if let Err(e) = save_move(&st2, &ctx2, &m).await {
+            // Typically the company key was rotated while reading: the fetched copy is dropped and the
+            // move shows as failed (status only; its sealed data stays as the rotation left it).
             tracing::warn!("migration {} could not be saved: {e:?}", m.id);
+            let _ = sqlx::query("UPDATE data_migrations SET status = 'failed', updated_at = now() WHERE id = $1")
+                .bind(m.id)
+                .execute(&st2.db)
+                .await;
         }
     });
     Ok(Json(json!({ "id": id, "status": "fetching" })))
@@ -606,6 +624,15 @@ async fn import(
     Input(req): Input<ImportIn>,
 ) -> AppResult<Json<Value>> {
     guard(&ctx)?;
+    // One import per company at a time, so each plans against what the previous one wrote.
+    let lease = match req.dry_run {
+        true => None,
+        false => Some(
+            crate::try_lock(&st.db, &format!("migrate:{}", ctx.id))
+                .await?
+                .ok_or_else(|| AppError::conflict("busy", "Another import is running for this company"))?,
+        ),
+    };
     let mut m = load_move(&st, &ctx, id).await?;
     if m.status != "ready" {
         return Err(AppError::conflict("not_ready", "The data is not ready to import"));
@@ -620,14 +647,17 @@ async fn import(
         return Err(AppError::conflict("cannot_import", p.blocking.join("; ")));
     }
     let counts = p.report["counts"].clone();
-    apply(&st, &ctx, &m.source, p).await?;
-    // Done: forget the tokens and the fetched copy; keep the counts until the row expires.
+    // Done: forget the tokens and the fetched copy; keep the counts until the row expires. Written in
+    // the same transaction as the data, so a second request sees "done" and imports nothing twice.
     m.status = "done".into();
     m.data.access_token = None;
     m.data.refresh_token = None;
     m.data.bundle = None;
     m.data.result = Some(counts.clone());
-    save_move(&st, &ctx, &m).await?;
+    apply(&st, &ctx, &m, p).await?;
+    if let Some(l) = lease {
+        l.release().await;
+    }
     ctx.audit(&st.db, "migration.completed", json!({ "source": m.source, "counts": counts })).await;
     Ok(Json(json!({ "dry_run": false, "result": counts })))
 }
@@ -956,6 +986,36 @@ fn kind_from_hint(hint: &str) -> String {
     .into()
 }
 
+/// What Xero settled on a document after the cut-over (payments, applied credit, allocations): its
+/// amounts due are today's, so this is added back to get the balance as of the cut-over.
+fn xero_settled_after(x: &Value, cutover: Date) -> Decimal {
+    let mut sum = Decimal::ZERO;
+    for (list, amount) in [
+        ("Payments", "Amount"),
+        ("CreditNotes", "AppliedAmount"),
+        ("Prepayments", "AppliedAmount"),
+        ("Overpayments", "AppliedAmount"),
+        ("Allocations", "Amount"),
+    ] {
+        for p in x[list].as_array().into_iter().flatten() {
+            if xero_date(&p["Date"]).or_else(|| xero_date(&p["DateString"])).is_some_and(|d| d > cutover) {
+                sum += dec(&p[amount]);
+            }
+        }
+    }
+    sum
+}
+
+/// Xero dates: `/Date(1717200000000+0000)/` or an ISO date string.
+fn xero_date(v: &Value) -> Option<Date> {
+    let s = v.as_str()?;
+    if let Some(rest) = s.strip_prefix("/Date(") {
+        let ms: i64 = rest.split(['+', ')']).next()?.parse().ok()?;
+        return OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000)).ok().map(|t| t.date());
+    }
+    v::parse_date(&s.chars().take(10).collect::<String>())
+}
+
 /// Open at the cut-over: dated on or before it, still due, not void or draft.
 fn open_at(d: &SrcDoc, cutover: Date) -> bool {
     counted(d, cutover) && d.balance > Decimal::ZERO
@@ -1053,6 +1113,17 @@ async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
             service: text(&i["Type"]) == "Service",
         });
     }
+    // Balances are today's: add back what was settled after the cut-over (payments, applied credits).
+    let mut after: HashMap<(String, String), Decimal> = HashMap::new();
+    for entity in ["Payment", "BillPayment"] {
+        for p in query(entity, &format!(" WHERE TxnDate > '{cutover}'")).await? {
+            for l in p["Line"].as_array().into_iter().flatten() {
+                for t in l["LinkedTxn"].as_array().into_iter().flatten() {
+                    *after.entry((text(&t["TxnType"]), text(&t["TxnId"]))).or_default() += dec(&l["Amount"]);
+                }
+            }
+        }
+    }
     let until = format!(" WHERE TxnDate <= '{cutover}'");
     for (entity, kind, contact, prefix, balance_key) in [
         ("Invoice", "invoice", "CustomerRef", "c", "Balance"),
@@ -1081,7 +1152,8 @@ async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                 rate: Some(dec(&d["ExchangeRate"])).filter(|r| !r.is_zero()),
                 total,
                 tax,
-                balance: dec(&d[balance_key]),
+                balance: dec(&d[balance_key])
+                    + after.get(&(entity.to_string(), text(&d["Id"]))).copied().unwrap_or_default(),
                 status: if d["Balance"] == json!(0) { "paid".into() } else { "open".into() },
                 ..Default::default()
             };
@@ -1231,7 +1303,7 @@ async fn xero(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                     .map(|r| (Decimal::ONE / r).round_dp(6)),
                 total: dec(&x["Total"]),
                 tax: dec(&x["TotalTax"]),
-                balance: dec(&x[balance_key]),
+                balance: dec(&x[balance_key]) + xero_settled_after(&x, cutover),
                 status: text(&x["Status"]),
                 ..Default::default()
             };
@@ -1758,6 +1830,11 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 }
             }
         } else if used.contains(&chosen) {
+            if [acct::RECEIVABLES, acct::PAYABLES].contains(&suggested) && chosen != suggested {
+                // Later receipts and payments of the open documents clear these control accounts.
+                problems.push(json!({ "code": "control_account", "account": a.name, "target": suggested }));
+                blocking.push(format!("{} must map to {suggested}: settlements clear it there", a.name));
+            }
             chosen.clone()
         } else {
             problems.push(json!({ "code": "unknown_account", "account": a.name }));
@@ -1802,7 +1879,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         })
         .collect();
     let difference = debits - credits;
-    let needs_clearing = !difference.is_zero() || lines.len() > 100;
+    let needs_clearing = !difference.is_zero() || lines.len() > JOURNAL_PART;
     if difference.abs() > Decimal::ONE {
         blocking.push(format!("the trial balance does not balance (difference {difference})"));
     } else if !difference.is_zero() {
@@ -1820,6 +1897,16 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         });
         new_accounts.push(clearing);
     }
+    let open_documents = b.documents.iter().any(|d| open_at(d, cutover));
+    let no_balances =
+        b.problems.iter().any(|p| p == "trial_balance_unavailable") || (lines.is_empty() && open_documents);
+    if no_balances && !done.contains_key(&opening_key) {
+        // Open documents without their opening receivables and payables would be cleared by later
+        // payments that the books never held.
+        blocking.push(
+            "the opening trial balance could not be read: retry, or pick a cut-over the source can report".into(),
+        );
+    }
     if done.contains_key(&opening_key) {
         already += 1;
     } else if !lines.is_empty() {
@@ -1828,7 +1915,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         let validator = ledger::Chart(chart.iter().map(|a| (a.code.clone(), a.clone())).collect());
         let mut parts: Vec<Vec<JournalLine>> = Vec::new();
         while !lines.is_empty() {
-            let take = lines.len().min(99);
+            let take = lines.len().min(JOURNAL_PART);
             parts.push(lines.drain(..take).collect());
         }
         let n = parts.len();
@@ -2233,9 +2320,20 @@ fn country_code(s: &str) -> String {
 }
 
 /// Writes the whole move in one transaction: all of it lands, or none.
-async fn apply(st: &AppState, ctx: &CompanyCtx, source: &str, p: Plan) -> AppResult<()> {
+async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResult<()> {
+    let source = done.source.as_str();
     let profile = ctx.profile(&st.db).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    // Concurrent imports of the same move queue here; only the first finds it still ready.
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM data_migrations WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(done.id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if status.as_deref() != Some("ready") {
+        return Err(AppError::conflict("not_ready", "The data is not ready to import"));
+    }
     if !p.new_accounts.is_empty() {
         let mut s = ledger::settings(st, ctx).await?;
         s.accounts.extend(p.new_accounts.iter().cloned());
@@ -2323,6 +2421,7 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, source: &str, p: Plan) -> AppRes
         .bind(cn)
         .execute(&mut *tx)
         .await?;
+    write_move(&mut tx, ctx, done).await?;
     tx.commit().await?;
     Ok(())
 }

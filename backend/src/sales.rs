@@ -2112,6 +2112,46 @@ fn strings(input: &Value, key: &str) -> Vec<String> {
 }
 
 /// Invoice input from a model's loose JSON: defaults for unit, VAT and item type, numbers as decimals.
+/// The confirmation card for a schedule that issues or emails invoices on its own: the customer, the
+/// cadence, the amount and exactly what runs unattended, read from the input the tool will get (the
+/// chat text around the button is the model's and proves nothing).
+pub(crate) async fn describe_recurring(st: &AppState, ctx: &CompanyCtx, input: &Value) -> String {
+    let customer = match text(input, "customer_id").and_then(|c| c.parse().ok()) {
+        Some(id) => {
+            customers::load(&st.db, ctx, id).await.map_or_else(|_| "[unknown customer]".into(), |c| c.data.name)
+        }
+        None => "[no customer]".into(),
+    };
+    let unit = match text(input, "frequency").as_deref() {
+        Some("weekly") => "week",
+        Some("quarterly") => "quarter",
+        Some("yearly") => "year",
+        _ => "month",
+    };
+    let every = match input["interval"].as_u64().unwrap_or(1) {
+        0 | 1 => format!("every {unit}"),
+        n => format!("every {n} {unit}s"),
+    };
+    let start = text(input, "start_date").unwrap_or_else(|| invoices::today().to_string());
+    let until = match (text(input, "end_date"), input["max_runs"].as_u64()) {
+        (Some(end), _) => format!(" until {end}"),
+        (None, Some(n)) => format!(", {n} invoices"),
+        (None, None) => String::new(),
+    };
+    let amount = match input_from_tool(st, ctx, input).await {
+        Ok(t) => {
+            format!("{} {} each, VAT included", t.currency, calc::compute(&t.lines, &[], Decimal::ONE).tax_inclusive)
+        }
+        Err(_) => "[amount unknown]".into(),
+    };
+    let yes = |k: &str| if input[k] == true { "yes" } else { "no" };
+    format!(
+        "Create recurring invoice: {customer}, {every} from {start}{until}, {amount}. Auto-issue: {}. Auto-send by email to the customer: {}.",
+        yes("auto_issue"),
+        yes("auto_send")
+    )
+}
+
 async fn input_from_tool(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<InvoiceInput> {
     let vat = ctx.profile(&st.db).await?.vat_registered;
     let dec = |l: &Value, k: &str| text(l, k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok());

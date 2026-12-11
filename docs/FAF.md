@@ -69,7 +69,9 @@ SupplyValueAED, VATValueAED, TaxCode, Country, FCYCode, SupplyFCY, VATFCY.
 
 - Country is filled only for zero-rated supplies to customers outside the UAE (exports).
 - Each line's AED amounts are its share of its tax category's total on the document. The VAT return
-  rounds per category, so the lines add up exactly to the return.
+  rounds per category, so the lines add up exactly to the return: the rounding difference is spread a
+  cent at a time over the largest lines, and never turns a line's sign (four AED 0.10 lines with AED
+  0.02 VAT on the document show 0.01, 0.01, 0.00, 0.00, not a negative line).
 
 ### 4. General ledger
 

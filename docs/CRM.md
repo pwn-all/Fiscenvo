@@ -52,7 +52,8 @@ On phones the columns scroll sideways; the stage can also be changed in the deal
 Each event carries `at`, `title`, `id`, and where relevant `amount`, `currency` and an app `link`.
 A note can belong to a customer, a deal or both (a deal note inherits the deal's customer). Only the
 author or an admin can edit or delete a note. With **private notes** on (pipeline settings), notes are
-visible only to their author and to admins.
+visible only to their author and to admins, in the trash too: others neither see a deleted private
+note there nor restore it.
 
 ## Tasks and reminders
 
@@ -77,7 +78,8 @@ removed. Uploads are rate limited (100 per user per hour). A contract is with a 
 Terms: title, parties, subject, value and currency, start and end date, renewal (`none`, `auto`,
 `manual`), notice period in days and status (`active`, `terminated`; an active contract past its end
 date reads as `expired`). Links: `invoice_ids` for customer contracts, `expense_ids` for supplier
-contracts (each is checked to exist, at most 200).
+contracts (each is checked to exist, at most 200). An edit is partial: a field left out keeps its
+value, while `null` or an empty string clears it (the end date and notice period with their reminder).
 
 **AI reading** (`POST /contracts/:id/read`, AI switched on and configured) sends the file to the
 company's AI provider and stores the result as a `suggestion` only. AI output is untrusted: values are
@@ -93,7 +95,8 @@ one of its payments; without `payment_id` the latest payment, or the open amount
 ```ts
 type Facts = {
   payment: { date: string | null; amount: string; currency: string; reference: string | null;
-             payer: string | null; description: string | null; direction: "in" | "out" };
+             payer: string | null; description: string | null; direction: "in" | "out";
+             recorded: boolean };   // false: an invoice with no payment yet (the open amount)
   company: { legal_name: string | null; trn: string | null };
   customer: { id: string; name: string; legal_name: string | null; trn: string | null;
               licence: string | null; licence_authority: string | null; address: string } | null;
@@ -110,7 +113,11 @@ type Facts = {
 A bank line brings the invoices it is matched to. `missing` says what a bank will ask for that is not
 there yet: an unmatched line has no `invoice` (match it in Bank first), and an invoice without a
 linked contract has no `contract`; `candidates` lists the customer's other contracts so one can be
-linked. The template letters use only these facts; gaps stay visible as `[brackets]`.
+linked. The template letters use only these facts; gaps stay visible as `[brackets]`. They follow
+the money's direction and the documents: money in is *received from* the customer, money out (a bank
+debit, or a credit note's refund) is *paid to* them, and a credit note is named as one. When no
+payment is recorded (`payment.recorded: false`, an open invoice), the letter says the amount is *due*
+and never that it was received.
 
 `POST /justification/draft` asks the AI provider for both letters from the same facts (the template
 and candidates are not sent) and returns `{letter_en, letter_ar}` for the user to edit; nothing is

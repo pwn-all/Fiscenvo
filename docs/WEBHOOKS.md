@@ -110,7 +110,9 @@ fn verify(secret: &str, header: &str, raw_body: &[u8], now: i64) -> bool {
 - After 20 failed attempts in a row the endpoint is **paused** and the company's owners and admins get an
   email. Resume it in Settings; what waited is then delivered.
 - Delivery is **at least once**: a retry or a restart can repeat an event. Deduplicate on
-  `Fiscenvo-Event-Id`.
+  `Fiscenvo-Event-Id`. Each delivery is claimed (for two minutes) just before it is sent, one at a
+  time, and only the claim that sent it records the outcome, so a slow endpoint does not make another
+  server instance send the rest of a batch again.
 - Order is not guaranteed, especially after retries. Use `created_at`, and fetch the current state from
   the API rather than relying on the event's `status` alone.
 - Settings → Webhooks shows the latest 50 deliveries per endpoint (status, HTTP code, duration; response

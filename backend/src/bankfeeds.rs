@@ -104,8 +104,21 @@ struct FeedData {
     mapping: BTreeMap<String, Uuid>,
     /// Bank account id at the bank → latest booking date received.
     synced_to: BTreeMap<String, String>,
+    /// Bank account id at the bank → first booking date the feed brings: the day after the last line the
+    /// mapped account already had (from statement files), so the feed never repeats them.
+    handover: BTreeMap<String, String>,
+    /// Bank account id at the bank → an unfinished fetch (page cap reached): resumed by the next sync
+    /// before the checkpoint moves.
+    resume: BTreeMap<String, Resume>,
     /// The last sync: counts and balances per account.
     last: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Resume {
+    from: String,
+    to: String,
+    cursor: String,
 }
 
 struct Feed {
@@ -265,6 +278,7 @@ fn out(f: &Feed, banks: &[(Uuid, String, String)]) -> Value {
         .map(|a| {
             let mapped = f.data.mapping.get(&a.id);
             json!({ "id": a.id, "name": a.name, "iban": a.iban, "currency": a.currency, "type": a.kind,
+                    "from": f.data.handover.get(&a.id),
                     "mapped_to": mapped, "mapped_name": mapped.and_then(|m| banks.iter().find(|b| b.0 == *m).map(|b| b.1.clone())) })
         })
         .collect();
@@ -456,6 +470,7 @@ async fn accounts(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     session_admin(&ctx)?;
+    let lease = sync_lease(&st, id).await?;
     let mut f = load(&st, &ctx, id).await?;
     let body = json!({ "provider": f.provider, "connection": connected(&f)? });
     let v = match call(&st, Method::POST, "/v1/accounts", Some(&body)).await {
@@ -465,6 +480,7 @@ async fn accounts(
     refresh(&mut f.data, &v);
     f.data.accounts = serde_json::from_value(v["accounts"].clone()).unwrap_or_default();
     save(&st, &ctx, &f).await?;
+    lease.release().await; // now, not in the background: the next edit may follow at once
     Ok(Json(out(&f, &bank::account_names(&st, &ctx).await?)))
 }
 
@@ -481,6 +497,7 @@ async fn mapping(
     Input(req): Input<MappingIn>,
 ) -> AppResult<Json<Value>> {
     session_admin(&ctx)?;
+    let lease = sync_lease(&st, id).await?;
     let mut f = load(&st, &ctx, id).await?;
     let banks = bank::account_names(&st, &ctx).await?;
     let mut e = crate::validate::Errors::default();
@@ -501,12 +518,28 @@ async fn mapping(
     }
     e.finish()?;
     for (ext, app) in req.mapping {
+        if f.data.mapping.get(&ext).copied() == app {
+            continue; // unchanged: keeps its checkpoint
+        }
+        // A new destination has its own history: no checkpoint, and it takes over after the last line
+        // the account already has, so statements imported before are not repeated.
+        f.data.synced_to.remove(&ext);
+        f.data.resume.remove(&ext);
+        f.data.handover.remove(&ext);
         match app {
-            Some(app) => f.data.mapping.insert(ext, app),
-            None => f.data.mapping.remove(&ext),
-        };
+            Some(app) => {
+                if let Some(last) = bank::last_line_date(&st, &ctx, app).await? {
+                    f.data.handover.insert(ext.clone(), (last + time::Duration::days(1)).to_string());
+                }
+                f.data.mapping.insert(ext, app);
+            }
+            None => {
+                f.data.mapping.remove(&ext);
+            }
+        }
     }
     save(&st, &ctx, &f).await?;
+    lease.release().await;
     Ok(Json(out(&f, &banks)))
 }
 
@@ -529,10 +562,18 @@ fn date(s: &str) -> Option<Date> {
     crate::validate::parse_date(s)
 }
 
+/// One writer per connection at a time: a sync, an account refresh or a mapping change. Each saves the
+/// whole sealed row, so overlapping them would lose the other's change.
+async fn sync_lease(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
+    crate::try_lock(&st.db, &format!("bankfeed:{id}")).await?.ok_or_else(|| {
+        AppError::conflict("sync_running", "A sync is running for this connection; try again in a moment")
+    })
+}
+
 /// Fetches new lines for every mapped account and imports them; then compares balances. One sync per
 /// connection at a time, across instances.
 async fn sync_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
-    let Some(_lease) = crate::try_lock(&st.db, &format!("bankfeed:{id}")).await? else {
+    let Some(lease) = crate::try_lock(&st.db, &format!("bankfeed:{id}")).await? else {
         return Ok(json!({ "skipped": "busy" }));
     };
     let mut f = load(st, ctx, id).await?;
@@ -541,16 +582,25 @@ async fn sync_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value>
     let mut results = Vec::new();
     let mut imported_total = 0;
     for (ext, app) in f.data.mapping.clone() {
-        let from = f
-            .data
-            .synced_to
-            .get(&ext)
-            .and_then(|d| date(d))
-            .map_or(today - time::Duration::days(FIRST_SYNC_DAYS), |d| d - time::Duration::days(OVERLAP_DAYS));
-        let (mut lines, mut bad, mut latest, mut cursor) = (Vec::new(), 0, None::<Date>, None::<String>);
+        let handover = f.data.handover.get(&ext).and_then(|d| date(d));
+        let resume = f.data.resume.get(&ext).cloned();
+        let (from, to, mut cursor) = match resume.as_ref().and_then(|r| Some((date(&r.from)?, date(&r.to)?, &r.cursor)))
+        {
+            Some((from, to, c)) => (from, to, Some(c.clone())),
+            None => {
+                let from = f
+                    .data
+                    .synced_to
+                    .get(&ext)
+                    .and_then(|d| date(d))
+                    .map_or(today - time::Duration::days(FIRST_SYNC_DAYS), |d| d - time::Duration::days(OVERLAP_DAYS));
+                (handover.map_or(from, |h| from.max(h)), today, None)
+            }
+        };
+        let (mut lines, mut bad, mut latest) = (Vec::new(), 0, None::<Date>);
         for _ in 0..MAX_PAGES {
             let mut body = json!({ "provider": f.provider, "connection": f.data.connection, "account": ext,
-                                   "from": from.to_string(), "to": today.to_string() });
+                                   "from": from.to_string(), "to": to.to_string() });
             if let Some(c) = &cursor {
                 body["cursor"] = json!(c);
             }
@@ -573,16 +623,28 @@ async fn sync_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value>
                 break;
             }
         }
+        // Lines the account already had from statement files stay with them.
+        lines.retain(|l| handover.is_none_or(|h| l.line.date >= h));
         let (imported, duplicates, skipped) =
             bank::feed_import(st, ctx, app, &format!("{}:{ext}", f.provider), &lines).await?;
         imported_total += imported;
-        if let Some(d) = latest {
-            let keep = f.data.synced_to.get(&ext).and_then(|s| date(s)).max(Some(d)).unwrap_or(d);
-            f.data.synced_to.insert(ext.clone(), keep.to_string());
+        // The checkpoint moves only once the whole range was read; otherwise the next sync resumes it.
+        let incomplete = cursor.is_some();
+        match cursor.take() {
+            Some(c) => {
+                f.data.resume.insert(ext.clone(), Resume { from: from.to_string(), to: to.to_string(), cursor: c });
+            }
+            None => {
+                f.data.resume.remove(&ext);
+                if let Some(d) = latest {
+                    let keep = f.data.synced_to.get(&ext).and_then(|s| date(s)).max(Some(d)).unwrap_or(d);
+                    f.data.synced_to.insert(ext.clone(), keep.to_string());
+                }
+            }
         }
         let balance = balance_check(st, ctx, &mut f, &ext, app).await;
         results.push(json!({ "account": ext, "bank_account_id": app, "imported": imported, "duplicates": duplicates,
-                             "skipped": skipped, "invalid": bad, "balance": balance }));
+                             "skipped": skipped, "invalid": bad, "balance": balance, "incomplete": incomplete }));
     }
     let at = time::OffsetDateTime::now_utc();
     f.status = "connected".into();
@@ -590,6 +652,7 @@ async fn sync_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value>
     f.last_sync_at = Some(at);
     f.data.last = Some(json!({ "at": rfc3339(at), "accounts": results }));
     save(st, ctx, &f).await?;
+    lease.release().await;
     ctx.audit(
         &st.db,
         "bankfeed.synced",

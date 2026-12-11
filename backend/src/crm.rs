@@ -271,7 +271,7 @@ async fn members(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Str
     Ok(rows.iter().map(|r| (r.get("id"), r.get("name"))).collect())
 }
 
-fn can_see(ctx: &CompanyCtx, s: &Settings, n: &NoteData) -> bool {
+pub(crate) fn can_see(ctx: &CompanyCtx, s: &Settings, n: &NoteData) -> bool {
     !s.private_notes || ctx.role >= Role::Admin || n.author_id == Some(ctx.auth.user_id)
 }
 

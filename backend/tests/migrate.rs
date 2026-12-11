@@ -58,6 +58,7 @@ async fn fake(uri: Uri) -> axum::Json<Value> {
             { "AccountID": "a-dep", "Code": "720", "Name": "Security Deposit", "Class": "ASSET", "Type": "NONCURRENT" },
             { "AccountID": "a-rent", "Code": "469", "Name": "Office Rent", "Class": "EXPENSE", "Type": "OVERHEADS" }
         ]}),
+        "/xero-api/Reports/TrialBalance" if query.contains("2026-06-29") => json!({}),
         "/xero-api/Reports/TrialBalance" => {
             let row = |id: &str, dr: &str, cr: &str| {
                 json!({ "RowType": "Row", "Cells": [
@@ -85,9 +86,13 @@ async fn fake(uri: Uri) -> axum::Json<Value> {
                 "Total": total, "TotalTax": total / 21, "AmountDue": due, "Status": status, "LineAmountTypes": "Exclusive",
                 "LineItems": if total == 2100 { line.clone() } else { json!([]) } })
             };
+            // 525 due today; 525 of it was paid after the cut-over, so 1050 was due at it.
+            let mut x2 = inv("x2", "INV-0002", "2026-05-15", 2100, 525, "AUTHORISED", "ACCREC", "c-oasis");
+            x2["Payments"] = json!([{ "DateString": "2026-05-20T00:00:00", "Amount": 1050 },
+                                    { "Date": "/Date(1783641600000+0000)/", "Amount": 525 }]);
             json!({ "Invoices": [
                 inv("x1", "INV-0001", "2026-03-10", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
-                inv("x2", "INV-0002", "2026-05-15", 2100, 1050, "AUTHORISED", "ACCREC", "c-oasis"),
+                x2,
                 inv("x3", "INV-0003", "2026-02-01", 525, 0, "PAID", "ACCREC", "c-oasis"),
                 inv("x4", "INV-0004", "2026-07-05", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
                 inv("b1", "B-77", "2026-06-01", 1050, 1050, "AUTHORISED", "ACCPAY", "c-gulf")
@@ -148,11 +153,13 @@ async fn fake(uri: Uri) -> axum::Json<Value> {
                 "Invoice" => {
                     json!([{ "Id": "130", "DocNumber": "1001", "TxnDate": "2026-04-20", "DueDate": "2026-05-20",
                     "CustomerRef": { "value": "7", "name": "Amy's Bird Sanctuary" }, "CurrencyRef": { "value": "AED" },
-                    "TotalAmt": 105, "Balance": 105, "TxnTaxDetail": { "TotalTax": 5 }, "GlobalTaxCalculation": "TaxExcluded",
+                    "TotalAmt": 105, "Balance": 55, "TxnTaxDetail": { "TotalTax": 5 }, "GlobalTaxCalculation": "TaxExcluded",
                     "Line": [{ "Amount": 100, "Description": "Gardening", "DetailType": "SalesItemLineDetail",
                                "SalesItemLineDetail": { "Qty": 1, "UnitPrice": 100, "TaxCodeRef": { "value": "TAX" } } },
                              { "Amount": 100, "DetailType": "SubTotalLineDetail", "SubTotalLineDetail": {} }] }])
                 }
+                "Payment" => json!([{ "Id": "p1", "TxnDate": "2026-07-03", "TotalAmt": 50,
+                    "Line": [{ "Amount": 50, "LinkedTxn": [{ "TxnId": "130", "TxnType": "Invoice" }] }] }]),
                 _ => json!([]),
             };
             json!({ "QueryResponse": { entity: rows } })
@@ -344,8 +351,28 @@ async fn moving_from_other_apps() {
         "3000"
     );
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), 0);
-    let done =
-        ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({ "accounts": { "a-eq": "3000" } }))).await;
+    let moved = ceo
+        .ok(
+            "POST",
+            &format!("{base}/migrate/{id}/import"),
+            Some(json!({ "dry_run": true, "accounts": { "a-ar": "1010" } })),
+        )
+        .await;
+    assert!(
+        moved["report"]["problems"].as_array().unwrap().iter().any(|p| p["code"] == "control_account")
+            && !moved["report"]["blocking"].as_array().unwrap().is_empty(),
+        "receivables stay on 1100: {}",
+        moved["report"]
+    );
+    // Two imports at once: one lands, the other is refused.
+    let path = format!("{base}/migrate/{id}/import");
+    let body = json!({ "accounts": { "a-eq": "3000" } });
+    let mut other = ceo.clone();
+    let (a, b) = tokio::join!(ceo.call("POST", &path, Some(body.clone())), other.call("POST", &path, Some(body)));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    let done = if a.0 == StatusCode::OK { a.1 } else { b.1 };
     assert_eq!(done["result"]["invoices"]["count"], 2);
 
     // The opening trial balance equals the source's.
@@ -379,6 +406,18 @@ async fn moving_from_other_apps() {
     let second = inv("INV-0002")["id"].as_str().unwrap().to_string();
     let (status, err) = ceo.call("POST", &format!("{base}/invoices/{second}/submit"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("imported")));
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/invoices/{second}/payments"),
+            Some(json!({ "date": "2026-06-30", "amount": "100", "method": "30" })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("before_cutover")));
+    let opening = ceo.ok("GET", &format!("{base}/invoices/{second}"), None).await["payments"][0]["id"].clone();
+    let (status, err) =
+        ceo.call("DELETE", &format!("{base}/invoices/{second}/payments/{}", opening.as_str().unwrap()), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("opening_settlement")));
     // A payment after the cut-over posts; nothing else from the imported documents does.
     ceo.ok(
         "POST",
@@ -393,11 +432,49 @@ async fn moving_from_other_apps() {
     let expenses = ceo.ok("GET", &format!("{base}/expenses"), None).await;
     let bill = expenses.as_array().unwrap().iter().find(|e| e["document_number"] == "B-77").expect("open bill");
     assert_eq!((bill["net_amount"].as_str(), bill["imported_cutover"].as_str()), (Some("1050.00"), Some("2026-06-30")));
+    let bill_id = bill["id"].as_str().unwrap().to_string();
+    let mut early = bill.clone();
+    early["paid_at"] = json!("2026-06-30");
+    let (status, err) = ceo.call("PUT", &format!("{base}/expenses/{bill_id}"), Some(early)).await;
+    assert_eq!((status, err["fields"]["paid_at"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("before_cutover")));
+    let bank = format!("{base}/bank");
+    let account = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current" }))).await;
+    let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n15/07/2026;OUTWARD TRANSFER;M1;1,050.00;\n";
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{}/import", account["id"].as_str().unwrap()),
+        Some(json!({ "content": statement, "filename": "statement" })),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{bank}/transactions"), None).await;
+    let line = lines["items"][0]["id"].as_str().unwrap().to_string();
+    ceo.ok(
+        "POST",
+        &format!("{bank}/transactions/{line}/match"),
+        Some(json!({ "links": [{ "kind": "expense", "id": bill_id }] })),
+    )
+    .await;
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-07-31"), None).await;
+    assert_eq!(tb_row(&tb, "2000"), (Decimal::ZERO, Decimal::ZERO), "the match paid the bill: {tb}");
+    ceo.ok("POST", &format!("{bank}/transactions/{line}/reset"), None).await;
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-07-31"), None).await;
+    assert_eq!(tb_row(&tb, "2000"), (Decimal::ZERO, d("1050")), "undoing the match unpays it");
     let vat = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
     let box8 = vat["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "8").unwrap().clone();
     assert_eq!(box8["vat"], "0.00", "imported documents were reported by the previous app: {box8}");
     let archive = ceo.ok("GET", &format!("{base}/archive?q=inv-0003"), None).await;
     assert_eq!((archive[0]["number"].as_str(), archive[0]["source"].as_str()), (Some("INV-0003"), Some("xero")));
+
+    let backup = ceo.ok("POST", &format!("{base}/export"), Some(json!({ "password": PW }))).await;
+    let restored_into = company(&mut ceo, "Falcon Restored LLC").await;
+    let restored = ceo
+        .ok("POST", &format!("/api/companies/{restored_into}/import/backup"), Some(json!({ "backup": backup })))
+        .await;
+    assert_eq!(restored["created"]["invoices"], 0, "{restored}");
+    assert_eq!(restored["created"]["expenses"], 0, "{restored}");
+    let refused = restored["errors"].as_array().unwrap().iter();
+    let refused = refused.filter(|e| e["fields"]["imported_cutover"] == "not_restorable").count();
+    assert_eq!(refused, 3, "two invoices and the bill: {restored}");
 
     // Tokens are gone once done; a second run brings nothing twice.
     let s = ceo.ok("GET", &format!("{base}/migrate/{id}"), None).await;
@@ -425,10 +502,21 @@ async fn moving_from_other_apps() {
         "one opening journal"
     );
 
-    // ---- Zoho Books ---------------------------------------------------------------------------------
+    let cid = company(&mut ceo, "Falcon Blank LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let (id, _) = connect(&mut ceo, &base, "xero", json!({ "cutover": "2026-06-29" })).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cannot_import")), "{err}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), 0);
+
+    // ---- Zoho Books (today's balances only, so the cut-over is today) -------------------------------
     let cid = company(&mut ceo, "Falcon Zoho LLC").await;
     let base = format!("/api/companies/{cid}");
-    let (id, ready) = connect(&mut ceo, &base, "zoho", json!({ "zoho_dc": "eu" })).await;
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/migrate"), Some(json!({ "source": "zoho", "cutover": "2026-06-30" }))).await;
+    assert_eq!((status, err["fields"]["cutover"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("must_be_today")));
+    let today = fiscenvo::invoices::today().to_string();
+    let (id, ready) = connect(&mut ceo, &base, "zoho", json!({ "zoho_dc": "eu", "cutover": today })).await;
     assert_eq!(ready["report"]["counts"]["invoices"]["count"], 1, "{}", ready["report"]);
     ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
     let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
@@ -436,7 +524,7 @@ async fn moving_from_other_apps() {
         (list[0]["number"].as_str(), list[0]["total"].as_str(), list[0]["due"].as_str()),
         (Some("INV-000101"), Some("1050.00"), Some("525.00"))
     );
-    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={today}"), None).await;
     assert_eq!((tb_row(&tb, "1010"), tb_row(&tb, "1100")), ((d("9475"), Decimal::ZERO), (d("525"), Decimal::ZERO)));
 
     // ---- QuickBooks Online --------------------------------------------------------------------------
@@ -483,4 +571,29 @@ async fn moving_from_other_apps() {
     );
     let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
     assert_eq!((list[0]["number"].as_str(), list[0]["due"].as_str()), (Some("S-1"), Some("1050.00")));
+
+    // ---- A balanced trial balance of exactly 100 lines -----------------------------------------------
+    let cid = company(&mut ceo, "Falcon Hundred LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let mut xml = String::from("<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA>");
+    let mut accounts = serde_json::Map::new();
+    for i in 0..50 {
+        for (name, parent, balance) in
+            [(format!("Cash {i}"), "Bank Accounts", "-100.00"), (format!("Partner {i}"), "Capital Account", "100.00")]
+        {
+            xml += &format!(
+                "<TALLYMESSAGE><LEDGER NAME=\"{name}\"><PARENT>{parent}</PARENT><OPENINGBALANCE>{balance}</OPENINGBALANCE></LEDGER></TALLYMESSAGE>"
+            );
+            accounts.insert(name, json!("new"));
+        }
+    }
+    xml += "</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>";
+    let started =
+        ceo.ok("POST", &format!("{base}/migrate"), Some(json!({ "source": "tally", "cutover": "2026-06-30" }))).await;
+    let id = started["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/migrate/{id}/tally"), Some(json!({ "xml": xml }))).await;
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({ "accounts": accounts }))).await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/ledger/journals"), None).await.as_array().unwrap().len(), 2);
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
+    assert_eq!((tb["total_debit"].as_str(), tb["total_credit"].as_str()), (Some("5000.00"), Some("5000.00")), "{tb}");
 }

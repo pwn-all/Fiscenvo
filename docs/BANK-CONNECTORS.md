@@ -23,13 +23,15 @@ Both or neither. With `DATA_RESIDENCY=ae` the bridge host must be listed in `RES
 
 - **Per company, sealed.** A connection belongs to one company. The bridge's opaque connection string,
   a pending consent step and the account mapping are stored encrypted with the company key
-  (`bank_feeds.data`), covered by key rotation.
+  (`bank_feeds.data`), covered by key rotation. The in-app backup leaves connections out: they are
+  live credentials, so a restored company connects again.
 - **Credentials pass through once.** When a provider takes credentials, they go to the bridge to
   connect and are not kept afterwards (for a consent redirect, only until it completes). Nothing
   secret is returned to the browser.
 - **No server-held keys.** A sync needs the company key, so it runs when a member opens the company
   (connections not synced for six hours) or presses **Sync now**. One sync per connection at a time,
-  across instances.
+  across instances; loading the bank's accounts and saving the mapping take the same lock, so a sync
+  never writes back an older mapping (`409 sync_running` while one runs).
 - **Consent redirects** carry a random `state` bound to the company, the user who started it and the
   pending connection; it expires after 15 minutes.
 - **Roles.** Owners and admins connect, map accounts and disconnect; accountants sync; everyone else
@@ -40,7 +42,15 @@ Both or neither. With `DATA_RESIDENCY=ae` the bridge host must be listed in `RES
 ## How a sync works
 
 1. For each mapped account, statements are requested from the last booking date received minus 5 days
-   (the first sync: 90 days) to today, following `next_cursor` pages.
+   (the first sync: 90 days) to today, following `next_cursor` pages (at most 200 per sync).
+   - **Handover.** When an app account is mapped, the feed starts the day after the last line already
+     in it (from statement files, for example): earlier lines are neither requested nor imported, as
+     their ids differ from the file's and would come in twice. The mapping shows this date as `from`.
+   - **Remapping** an account (or unmapping it) forgets its progress; the next sync starts afresh
+     with a new handover date.
+   - **Page cap.** When the 200 pages run out, the sync keeps the period and the cursor reached and
+     reports the account as `incomplete`; the next sync continues from that cursor before the
+     checkpoint moves on.
 2. Lines become bank lines through the bank module's import path. They are deduplicated on the bridge's
    line `id`, so overlapping periods add nothing twice. Lines in another currency than the app account,
    or without an id, booking date, amount or currency, are skipped and counted.

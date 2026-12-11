@@ -123,6 +123,8 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         ),
     ];
     let mut out: Vec<(OffsetDateTime, Value)> = Vec::new();
+    // Private notes stay private in the trash too.
+    let crm_settings = crm::settings(&st, &ctx).await?;
     for (kind, query) in QUERIES {
         for r in sqlx::query(query).bind(ctx.id).fetch_all(&st.db).await? {
             let id: Uuid = r.get("id");
@@ -139,7 +141,13 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
                     format!("{} · {} · {} {}", e.supplier_name, e.date, e.currency, e.net_amount + e.vat_amount)
                 }
                 "deal" => open_doc::<crm::DealData>(&ctx.dek, "crm_deals", id, &data)?.title,
-                "note" => open_doc::<crm::NoteData>(&ctx.dek, "crm_notes", id, &data)?.text.chars().take(80).collect(),
+                "note" => {
+                    let n: crm::NoteData = open_doc(&ctx.dek, "crm_notes", id, &data)?;
+                    if !crm::can_see(&ctx, &crm_settings, &n) {
+                        continue;
+                    }
+                    n.text.chars().take(80).collect()
+                }
                 "task" => open_doc::<crm::TaskData>(&ctx.dek, "crm_tasks", id, &data)?.title,
                 "contract" => open_doc::<ContractData>(&ctx.dek, "contracts", id, &data)?.title,
                 _ => open_doc::<DocData>(&ctx.dek, "documents", id, &data)?.filename,
@@ -166,6 +174,18 @@ pub async fn restore(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let (_, restore) = sql(&kind)?;
+    if kind == "note" {
+        // Only someone who may read a private note may bring it back.
+        let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM crm_notes WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?;
+        let n: crm::NoteData = open_doc(&ctx.dek, "crm_notes", id, &data.ok_or_else(AppError::not_found)?)?;
+        if !crm::can_see(&ctx, &crm::settings(&st, &ctx).await?, &n) {
+            return Err(AppError::not_found());
+        }
+    }
     if kind == "expense" {
         // An expense cannot come back into a VAT period that has been filed meanwhile.
         let date: Option<time::Date> =

@@ -2,7 +2,7 @@
 //! instances, safe targets and roles (docs/WEBHOOKS.md).
 mod common;
 
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -15,23 +15,51 @@ use uuid::Uuid;
 
 type Seen = Arc<Mutex<Vec<(HeaderMap, String)>>>;
 
+/// Set `steal` and the next send is taken over by "another instance" while it is in flight; `claimed`
+/// then holds how many of the company's deliveries were claimed at that moment.
+#[derive(Default)]
+struct Probe {
+    steal: AtomicBool,
+    claimed: AtomicI64,
+}
+
 /// A receiver that records every delivery and answers with the status in `code`.
-async fn receiver() -> (String, Seen, Arc<AtomicU16>) {
+async fn receiver(db: sqlx::PgPool) -> (String, Seen, Arc<AtomicU16>, Arc<Probe>) {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let code = Arc::new(AtomicU16::new(200));
-    let (s, c) = (seen.clone(), code.clone());
+    let probe = Arc::new(Probe::default());
+    let (s, c, p) = (seen.clone(), code.clone(), probe.clone());
     let router = Router::new().route(
         "/hook",
         post(move |headers: HeaderMap, body: String| {
-            s.lock().unwrap().push((headers, body));
-            let status = StatusCode::from_u16(c.load(Ordering::SeqCst)).unwrap();
-            async move { status }
+            let (s, c, p, db) = (s.clone(), c.clone(), p.clone(), db.clone());
+            async move {
+                if p.steal.swap(false, Ordering::SeqCst) {
+                    let event: Uuid = headers["fiscenvo-event-id"].to_str().unwrap().parse().unwrap();
+                    let claimed: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM webhook_deliveries d JOIN webhook_events e ON e.id = d.event_id \
+                         WHERE d.state = 'delivering' AND e.company_id = (SELECT company_id FROM webhook_events WHERE id = $1)",
+                    )
+                    .bind(event)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+                    p.claimed.store(claimed, Ordering::SeqCst);
+                    sqlx::query("UPDATE webhook_deliveries SET attempts = attempts + 1, lease_until = now() + interval '2 minutes' WHERE event_id = $1")
+                        .bind(event)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                }
+                s.lock().unwrap().push((headers, body));
+                StatusCode::from_u16(c.load(Ordering::SeqCst)).unwrap()
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/hook", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (url, seen, code)
+    (url, seen, code, probe)
 }
 
 fn profile() -> Value {
@@ -56,7 +84,7 @@ async fn webhooks_deliver_signed_thin_events() {
     sqlx::migrate!().run(&db).await.unwrap();
     let state = AppState::new(db.clone(), test_config(url.clone()));
     let app = app(state.clone());
-    let (hook, seen, code) = receiver().await;
+    let (hook, seen, code, probe) = receiver(db.clone()).await;
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("wh-{run}@falcon.ae"), "correct horse battery staple").await;
@@ -237,6 +265,22 @@ async fn webhooks_deliver_signed_thin_events() {
         (got.len() - before, ids.len())
     };
     assert_eq!((count, ids), (12, 12), "each event delivered exactly once");
+
+    // --- A row is claimed right before its send, and only that claim settles it ---------------------
+    for _ in 0..3 {
+        emit().await;
+    }
+    probe.steal.store(true, Ordering::SeqCst);
+    assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 3);
+    assert_eq!(probe.claimed.load(Ordering::SeqCst), 1, "the others were not claimed yet");
+    let (taken, attempts, status): (i64, i32, Option<i32>) = sqlx::query_as(
+        "SELECT count(*) OVER (), attempts, last_status FROM webhook_deliveries WHERE endpoint_id = $1 AND state = 'delivering'",
+    )
+    .bind(endpoint.parse::<Uuid>().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((taken, attempts, status), (1, 2, None), "the takeover's claim is left to its new owner");
 
     // --- Roles: only owners and admins ---------------------------------------------------------------
     let token = ceo

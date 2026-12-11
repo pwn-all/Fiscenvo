@@ -104,6 +104,9 @@ struct RowIn {
     joining_date: Option<String>,
     routing_code: Option<String>,
     designation: Option<String>,
+    /// Contractual monthly fixed pay of a new employee whose row covers part of the month (joiner or
+    /// leaver): the row's amounts are prorated, so they cannot be the contract.
+    monthly_gross: Option<Decimal>,
 }
 
 #[derive(Deserialize, Default)]
@@ -120,31 +123,47 @@ fn clean(s: &Option<String>) -> Option<String> {
     s.as_deref().map(v::compact_upper).filter(|x| !x.is_empty())
 }
 
-/// Index of the employee a row means: by employee id, labour card (person) number, Emirates ID,
-/// IBAN, then exact name.
-fn find(employees: &[Employee], r: &RowIn) -> Option<(usize, &'static str)> {
-    let by = |f: &dyn Fn(&Employee) -> bool| employees.iter().position(f);
+/// The employee a row means, by employee id, labour card (person) number, Emirates ID or IBAN; by
+/// exact name only when the row has none of those. Never a guess: identifiers that point at different
+/// employees, or a name or identifier shared by several, are an error. `Ok(None)`: nobody matches.
+fn find(employees: &[Employee], r: &RowIn) -> Result<Option<(usize, &'static str)>, &'static str> {
+    let all = |f: &dyn Fn(&Employee) -> bool| {
+        employees.iter().enumerate().filter(|(_, e)| f(e)).map(|(i, _)| i).collect::<Vec<_>>()
+    };
     if let Some(id) = r.employee_id {
-        return by(&|e| e.id == id).map(|i| (i, "employee_id"));
+        return Ok(employees.iter().position(|e| e.id == id).map(|i| (i, "employee_id")));
     }
-    if let Some(p) = clean(&r.person_id) {
-        let p = p.trim_start_matches('0').to_string();
-        if let Some(i) = by(&|e| e.data.person_id.trim_start_matches('0') == p) {
-            return Some((i, "person_id"));
+    let person = clean(&r.person_id).map(|p| p.trim_start_matches('0').to_string());
+    let eid = clean(&r.emirates_id).map(|x| x.replace('-', ""));
+    let iban = clean(&r.iban);
+    let mut hits: Vec<(Vec<usize>, &'static str)> = Vec::new();
+    if let Some(p) = &person {
+        hits.push((all(&|e| e.data.person_id.trim_start_matches('0') == p), "person_id"));
+    }
+    if let Some(x) = &eid {
+        hits.push((all(&|e| e.data.emirates_id.as_deref() == Some(x.as_str())), "emirates_id"));
+    }
+    if let Some(x) = &iban {
+        hits.push((all(&|e| &e.data.iban == x), "iban"));
+    }
+    if !hits.is_empty() {
+        if hits.iter().any(|(m, _)| m.len() > 1) {
+            return Err("ambiguous");
         }
+        let found: Vec<(usize, &'static str)> =
+            hits.iter().filter_map(|(m, how)| m.first().map(|i| (*i, *how))).collect();
+        return match found.first() {
+            None => Ok(None), // identifiers given, none known: a new person, not a name guess
+            Some(&(i, how)) if found.iter().all(|(j, _)| *j == i) => Ok(Some((i, how))),
+            Some(_) => Err("conflicting_ids"),
+        };
     }
-    if let Some(x) = clean(&r.emirates_id).map(|x| x.replace('-', "")) {
-        if let Some(i) = by(&|e| e.data.emirates_id.as_deref() == Some(x.as_str())) {
-            return Some((i, "emirates_id"));
-        }
+    let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { return Ok(None) };
+    match all(&|e| e.data.name.trim().eq_ignore_ascii_case(name)).as_slice() {
+        [] => Ok(None),
+        [i] => Ok(Some((*i, "name"))),
+        _ => Err("ambiguous"),
     }
-    if let Some(x) = clean(&r.iban) {
-        if let Some(i) = by(&|e| e.data.iban == x) {
-            return Some((i, "iban"));
-        }
-    }
-    let name = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
-    by(&|e| e.data.name.trim().eq_ignore_ascii_case(name)).map(|i| (i, "name"))
 }
 
 /// The employee a row would create, from the WPS details it carries.
@@ -217,8 +236,12 @@ pub async fn import_register(
         }
         // Who.
         let (idx, matched) = match find(&employees, r) {
-            Some((idx, how)) => (Some(idx), how),
-            None => {
+            Err(code) => {
+                e.add("employee", code);
+                (None, "unknown")
+            }
+            Ok(Some((idx, how))) => (Some(idx), how),
+            Ok(None) => {
                 let d = new_employee(r);
                 match d.validate() {
                     Ok(()) => {
@@ -240,16 +263,48 @@ pub async fn import_register(
         }
         // When: the register's period, else the employee's days in the month.
         let emp = idx.map(|k| &employees[k]);
-        let default = emp.and_then(|x| x.data.active_in(start, end)).unwrap_or((start, end));
+        // Someone who left before the month or joins after it is not paid in it.
+        let active = emp.map(|x| x.data.active_in(start, end));
+        if let Some(None) = active {
+            e.add("employee", "not_active");
+        }
+        let active = active.flatten();
+        let default = active.unwrap_or((start, end));
         let from = r.start.as_deref().filter(|x| !x.is_empty()).map(v::parse_date).unwrap_or(Some(default.0));
         let to = r.end.as_deref().filter(|x| !x.is_empty()).map(v::parse_date).unwrap_or(Some(default.1));
         let period = match (from, to) {
-            (Some(f), Some(t)) if start <= f && f <= t && t <= end => Some((f, t)),
+            (Some(f), Some(t)) if start <= f && f <= t && t <= end => {
+                if active.is_some_and(|(a, b)| f < a || t > b) {
+                    e.add("start", "outside_employment");
+                }
+                Some((f, t))
+            }
             _ => {
                 e.add("start", "outside_month");
                 None
             }
         };
+        // A new employee from a part-month row: the row is prorated, the contract comes separately.
+        if let (Some(k), "new", Some(p)) = (idx, matched, period) {
+            if p != (start, end) {
+                match r.monthly_gross.filter(|g| *g > Decimal::ZERO) {
+                    None => e.add("employee.monthly_gross", "required"),
+                    Some(g) => {
+                        let d = &mut employees[k].data;
+                        let fixed = d.basic + d.housing + d.transport + d.other_allowances;
+                        let share = |x: Decimal| {
+                            if fixed.is_zero() { Decimal::ZERO } else { crate::calc::round2(x * g / fixed) }
+                        };
+                        let (housing, transport, other) =
+                            (share(d.housing), share(d.transport), share(d.other_allowances));
+                        // The basic takes the rounding, so the parts add up to the contract.
+                        (d.basic, d.housing, d.transport, d.other_allowances) =
+                            (g - housing - transport - other, housing, transport, other);
+                    }
+                }
+            }
+        }
+        let emp = idx.map(|k| &employees[k]);
         if let Some((f, t)) = period {
             if i64::from(r.leave_days) > (t - f).whole_days() + 1 {
                 e.add("leave_days", "out_of_range");

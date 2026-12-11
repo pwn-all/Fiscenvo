@@ -49,10 +49,14 @@ export const en = {
 	'pim.field.end': 'Period end',
 	'pim.field.nationality': 'Nationality (country code)',
 	'pim.field.joining_date': 'Joining date',
+	'pim.field.monthly_gross': 'Monthly pay in the contract',
 	'pim.field.routing_code': 'Bank routing code',
 	'pim.field.designation': 'Designation',
 	'v.net_mismatch': 'does not match the pay lines',
 	'v.outside_month': 'is outside the salary month',
+	'v.outside_employment': 'is outside the employment dates',
+	'v.not_active': 'is not employed in this month',
+	'v.conflicting_ids': 'identifiers point to different employees',
 	'v.duplicate': 'appears more than once',
 	'v.unknown': 'is not an employee yet'
 };
@@ -107,10 +111,14 @@ export const ar: Record<keyof typeof en, string> = {
 	'pim.field.end': 'نهاية الفترة',
 	'pim.field.nationality': 'الجنسية (رمز الدولة)',
 	'pim.field.joining_date': 'تاريخ الالتحاق',
+	'pim.field.monthly_gross': 'الراتب الشهري حسب العقد',
 	'pim.field.routing_code': 'رمز توجيه البنك',
 	'pim.field.designation': 'المسمى الوظيفي',
 	'v.net_mismatch': 'لا يطابق بنود الراتب',
 	'v.outside_month': 'خارج شهر الراتب',
+	'v.outside_employment': 'خارج فترة التوظيف',
+	'v.not_active': 'غير موظف في هذا الشهر',
+	'v.conflicting_ids': 'المعرّفات تشير إلى موظفين مختلفين',
 	'v.duplicate': 'مكرر أكثر من مرة',
 	'v.unknown': 'ليس موظفًا بعد'
 };

@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 const CSV: &str = "Account Statement\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
 05/12/2026;\"TT FROM OASIS RETAIL INV-00001\";R1;;1,050.00;2,050.00\n\
-08/12/2026;TRANSFER FROM UNKNOWN;R5;;700.00;2,750.00\n";
+08/12/2026;TRANSFER FROM UNKNOWN;R5;;700.00;2,750.00\n\
+09/12/2026;TRANSFER TO GULF SUPPLIES;R6;250.00;;2,500.00\n";
 
 async fn download(app: &axum::Router, b: &Browser, path: &str, body: Value) -> (StatusCode, String, Vec<u8>) {
     let req = b.request("POST", path, &body.to_string(), true);
@@ -111,6 +112,28 @@ async fn bank_payment_justification() {
     let f = ceo.ok("POST", &format!("{base}/justification"), Some(json!({ "bank_tx_id": unknown }))).await;
     assert_eq!(f["missing"], json!(["invoice", "contract"]));
     assert!(f["letter_en"].as_str().unwrap().contains("[describe the goods or services]"), "gaps stay visible");
+    // Money out is described as paid, never as received.
+    let f = ceo.ok("POST", &format!("{base}/justification"), Some(json!({ "bank_tx_id": line("R6") }))).await;
+    let (en, ar) = (f["letter_en"].as_str().unwrap(), f["letter_ar"].as_str().unwrap());
+    assert_eq!(f["payment"]["direction"], "out");
+    assert!(en.contains("paid on 2026-12-09 (reference R6) to ") && !en.contains("received"), "{en}");
+    assert!(!ar.contains("مستلمة") && !en.contains("our customer"), "{ar}");
+    // An invoice with no payment recorded: due, not received.
+    let open = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-12-01", "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Design", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": "200", "tax_category": "S" }] })),
+        )
+        .await;
+    let open = ceo.ok("POST", &format!("{base}/invoices/{}/issue", open["id"].as_str().unwrap()), None).await;
+    let f = ceo.ok("POST", &format!("{base}/justification"), Some(json!({ "invoice_id": open["id"] }))).await;
+    let en = f["letter_en"].as_str().unwrap();
+    assert!(en.contains("due from Oasis Retail LLC") && !en.contains("received"), "{en}");
+    assert!(!f["letter_ar"].as_str().unwrap().contains("مستلمة"));
 
     // --- Invoice without a contract: the customer's contracts are offered -------------------------------
     let pdf = {

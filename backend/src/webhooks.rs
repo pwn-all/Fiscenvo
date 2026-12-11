@@ -158,24 +158,28 @@ fn client(allow_private: bool) -> &'static reqwest::Client {
 /// instance at once.
 pub async fn deliver_due(st: &AppState) -> AppResult<usize> {
     let Some(key) = st.cfg.webhooks.key.clone() else { return Ok(0) };
-    let rows = sqlx::query(
-        "UPDATE webhook_deliveries d SET state = 'delivering', lease_until = now() + interval '2 minutes', \
-                attempts = d.attempts + 1 \
-         WHERE d.id IN (SELECT d2.id FROM webhook_deliveries d2 JOIN webhook_endpoints e ON e.id = d2.endpoint_id \
-                        WHERE e.active AND ((d2.state = 'pending' AND d2.next_attempt_at <= now()) \
-                              OR (d2.state = 'delivering' AND d2.lease_until < now())) \
-                        ORDER BY d2.next_attempt_at LIMIT 20 FOR UPDATE OF d2 SKIP LOCKED) \
-         RETURNING d.id, d.endpoint_id, d.event_id, d.attempts, d.created_at",
-    )
-    .fetch_all(&st.db)
-    .await?;
-    // RETURNING has no order: send oldest first (retries can still reorder; events carry created_at).
-    let mut rows = rows;
-    rows.sort_by_key(|r| r.get::<OffsetDateTime, _>("created_at"));
-    for r in &rows {
+    let mut sent = 0;
+    // One row at a time, claimed right before its send: a lease never runs out while a row waits behind
+    // slow endpoints in a batch, so another instance does not send it too.
+    while sent < 20 {
+        let Some(r) = sqlx::query(
+            "UPDATE webhook_deliveries d SET state = 'delivering', lease_until = now() + interval '2 minutes', \
+                    attempts = d.attempts + 1 \
+             WHERE d.id = (SELECT d2.id FROM webhook_deliveries d2 JOIN webhook_endpoints e ON e.id = d2.endpoint_id \
+                           WHERE e.active AND ((d2.state = 'pending' AND d2.next_attempt_at <= now()) \
+                                 OR (d2.state = 'delivering' AND d2.lease_until < now())) \
+                           ORDER BY d2.next_attempt_at, d2.created_at LIMIT 1 FOR UPDATE OF d2 SKIP LOCKED) \
+             RETURNING d.id, d.endpoint_id, d.event_id, d.attempts",
+        )
+        .fetch_optional(&st.db)
+        .await?
+        else {
+            break;
+        };
         deliver_one(st, &key, r.get("id"), r.get("endpoint_id"), r.get("event_id"), r.get("attempts")).await?;
+        sent += 1;
     }
-    Ok(rows.len())
+    Ok(sent)
 }
 
 async fn deliver_one(
@@ -229,17 +233,22 @@ async fn deliver_one(
         }
     };
     let ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+    // Only the claim that sent it settles it: `attempts` changes whenever another instance takes the row over.
     match outcome {
         Ok(code) => {
-            sqlx::query(
+            let done = sqlx::query(
                 "UPDATE webhook_deliveries SET state = 'delivered', last_status = $2, last_error = NULL, duration_ms = $3, \
-                        delivered_at = now(), lease_until = NULL WHERE id = $1",
+                        delivered_at = now(), lease_until = NULL WHERE id = $1 AND state = 'delivering' AND attempts = $4",
             )
             .bind(id)
             .bind(i32::from(code))
             .bind(ms)
+            .bind(attempts)
             .execute(&st.db)
             .await?;
+            if done.rows_affected() == 0 {
+                return Ok(());
+            }
             sqlx::query("UPDATE webhook_endpoints SET failures = 0 WHERE id = $1")
                 .bind(endpoint)
                 .execute(&st.db)
@@ -248,9 +257,10 @@ async fn deliver_one(
         Err(err) => {
             let status: Option<i32> = err.strip_prefix("HTTP ").and_then(|c| c.parse().ok());
             let gap = BACKOFF_SECS.get((attempts - 1).max(0) as usize).copied();
-            sqlx::query(
+            let done = sqlx::query(
                 "UPDATE webhook_deliveries SET state = $2, last_status = $3, last_error = $4, duration_ms = $5, \
-                        next_attempt_at = now() + make_interval(secs => $6), lease_until = NULL WHERE id = $1",
+                        next_attempt_at = now() + make_interval(secs => $6), lease_until = NULL \
+                 WHERE id = $1 AND state = 'delivering' AND attempts = $7",
             )
             .bind(id)
             .bind(if gap.is_some() { "pending" } else { "failed" })
@@ -258,8 +268,12 @@ async fn deliver_one(
             .bind(&err)
             .bind(ms)
             .bind(gap.unwrap_or(0) as f64)
+            .bind(attempts)
             .execute(&st.db)
             .await?;
+            if done.rows_affected() == 0 {
+                return Ok(());
+            }
             let paused: Option<bool> = sqlx::query_scalar(
                 "UPDATE webhook_endpoints SET failures = failures + 1, \
                         active = CASE WHEN failures + 1 >= $2 THEN false ELSE active END, \

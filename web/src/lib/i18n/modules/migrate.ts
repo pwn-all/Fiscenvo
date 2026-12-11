@@ -77,6 +77,11 @@ export const en = {
 	'mig.callback_failed': 'The connection could not be finished. Go back to Settings → Import / Export and start again.',
 	'mig.imported_badge': 'Brought over',
 	'v.in_future': 'Can’t be in the future',
+	'v.must_be_today': 'This source can only move as of today',
+	'v.before_cutover': 'Must be after the date you moved over',
+	'v.not_restorable': 'Brought over from another app: not restored from a backup',
+	'err.opening_settlement': 'This was settled before you moved over and is part of the opening balance.',
+	'err.busy': 'Another import is running for this company. Try again in a moment.',
 	'v.not_configured': 'Not set up on this server'
 };
 
@@ -158,5 +163,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'mig.callback_failed': 'تعذّر إكمال الربط. ارجع إلى الإعدادات ← الاستيراد / التصدير وابدأ من جديد.',
 	'mig.imported_badge': 'منقول',
 	'v.in_future': 'لا يمكن أن يكون في المستقبل',
+	'v.must_be_today': 'لا يمكن الانتقال من هذا المصدر إلا بتاريخ اليوم',
+	'v.before_cutover': 'يجب أن يكون بعد تاريخ الانتقال',
+	'v.not_restorable': 'منقول من تطبيق آخر: لا يُستعاد من نسخة احتياطية',
+	'err.opening_settlement': 'سُدّد هذا قبل الانتقال وهو جزء من الرصيد الافتتاحي.',
+	'err.busy': 'يجري استيراد آخر لهذه الشركة. حاول مرة أخرى بعد قليل.',
 	'v.not_configured': 'غير مُعدّ على هذا الخادم'
 };

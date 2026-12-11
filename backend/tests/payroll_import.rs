@@ -99,6 +99,16 @@ async fn payroll_register_import() {
     sara["routing_code"] = json!("803320101");
     sara["nationality"] = json!("PH");
     sara["joining_date"] = json!("2026-11-16");
+    // A half-month row is prorated: a new employee's contract pay comes separately.
+    let partial = ceo
+        .ok(
+            "POST",
+            &import,
+            Some(json!({ "month": "2026-11", "dry_run": true, "rows": [known.clone(), sara.clone()] })),
+        )
+        .await;
+    assert_eq!(partial["rows"][1]["errors"]["employee.monthly_gross"], "required", "{partial}");
+    sara["monthly_gross"] = json!("10000");
     let body = json!({ "month": "2026-11", "rows": [known.clone(), sara.clone()] });
     let mut dry_body = body.clone();
     dry_body["dry_run"] = json!(true);
@@ -117,7 +127,14 @@ async fn payroll_register_import() {
     // The register's amounts are kept as paid (no second pro-rata cut for Sara's half month).
     assert_eq!(r["totals"]["gross"], "15950.00", "{r}"); // 10500 + 450 + 5000
     assert_eq!(r["totals"]["net"], "15750.00");
-    assert_eq!(ceo.ok("GET", &format!("{base}/employees"), None).await.as_array().unwrap().len(), 2);
+    let staff = ceo.ok("GET", &format!("{base}/employees"), None).await;
+    assert_eq!(staff.as_array().unwrap().len(), 2);
+    let new = staff.as_array().unwrap().iter().find(|e| e["name"] == "Sara Ali").unwrap();
+    assert_eq!(
+        (new["basic"].as_str(), new["housing"].as_str()),
+        (Some("8000.00"), Some("2000.00")),
+        "the contract, in the register's proportions, not the half month: {new}"
+    );
 
     // --- Re-importing the month replaces the draft (with employer costs this time) -------------------
     go["rows"][1]["employer_costs"] = json!("300");
@@ -153,6 +170,28 @@ async fn payroll_register_import() {
     assert_eq!(account(&tb, "2500").1, "300.00", "employer contributions accrued");
     let (status, err) = ceo.call("POST", &import, Some(go)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("run_locked")));
+
+    // --- Matching never guesses -------------------------------------------------------------------
+    ceo.ok("POST", &format!("{base}/employees"), Some(employee("Omar Khan", "11112222333344", "9876543210987654")))
+        .await;
+    let check = async |b: &mut Browser, month: &str, row: Value| {
+        b.ok("POST", &import, Some(json!({ "month": month, "dry_run": true, "rows": [row] }))).await["rows"][0].clone()
+    };
+    let pay = json!({ "basic": "8000", "housing": "2000", "transport": "500" });
+    let with = |extra: Value| {
+        let mut r = pay.clone();
+        r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        r
+    };
+    let r = check(&mut ceo, "2026-12", with(json!({ "name": "Omar Khan" }))).await;
+    assert_eq!(r["errors"]["employee"], "ambiguous", "two Omar Khans: {r}");
+    let r =
+        check(&mut ceo, "2026-12", with(json!({ "person_id": "12345678901234", "iban": "1234567890123456" }))).await;
+    assert_eq!(r["errors"]["employee"], "conflicting_ids", "Omar's card, Sara's IBAN: {r}");
+    let r = check(&mut ceo, "2026-12", with(json!({ "name": "Sara Ali", "person_id": "55555555555555" }))).await;
+    assert!(r["match"] != "name" && r["employee_id"].is_null(), "an unknown card is not matched by name: {r}");
+    let r = check(&mut ceo, "2024-06", with(json!({ "person_id": "12345678901234" }))).await;
+    assert_eq!(r["errors"]["employee"], "not_active", "Omar joined in 2025: {r}");
 
     // --- Roles: payroll stays with owners and admins -------------------------------------------------
     let invite = ceo

@@ -193,6 +193,33 @@ async fn contracts_files_terms_and_reminders() {
         Some(json!({ "start_date": "2026-01-01", "end_date": (soon + time::Duration::days(60)).to_string(), "notice_days": 60 })),
     )
     .await;
+    // null clears a term (and its reminder dates); an absent field keeps it.
+    let cleared = ceo
+        .ok(
+            "PUT",
+            &format!("{base}/contracts/{contract}"),
+            Some(json!({ "end_date": null, "notice_days": null, "subject": null })),
+        )
+        .await;
+    assert_eq!(
+        (cleared["end_date"].is_null(), cleared["notice_days"].is_null(), cleared["subject"].is_null()),
+        (true, true, true),
+        "{cleared}"
+    );
+    assert_eq!((cleared["start_date"].as_str(), cleared["value"].as_str()), (Some("2026-01-01"), Some("48000")));
+    let stored: (Option<time::Date>, Option<time::Date>) =
+        sqlx::query_as("SELECT end_date, notice_date FROM contracts WHERE id = $1")
+            .bind(contract.parse::<uuid::Uuid>().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(stored, (None, None), "no reminder for a cleared end date");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/contracts/{contract}"),
+        Some(json!({ "end_date": (soon + time::Duration::days(60)).to_string(), "notice_days": 60 })),
+    )
+    .await;
     let before = inbox.lock().unwrap().len();
     assert!(contracts::send_reminders(&state).await.unwrap() >= 1);
     assert_eq!(contracts::send_reminders(&state).await.unwrap(), 0, "not again this week");
