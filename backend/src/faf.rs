@@ -3,7 +3,7 @@
 //! Listing and General Ledger tables, each between its start and end marker rows, the end rows carrying
 //! the totals. Purchases and supplies are the documents the VAT return of the same dates uses, so the
 //! two reconcile. Sources and open points: docs/FAF.md.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Query, State};
 use axum::{Json, Router, routing::get};
@@ -68,18 +68,21 @@ fn purchase_code(treatment: &str) -> &'static str {
     }
 }
 
-fn source_type(source: &str) -> &str {
-    match source {
-        "invoice" => "AR",
-        "payment" => "Cash Receipt",
-        "refund" => "Cash Disbursement",
-        "expense" => "AP",
-        "journal" => "General Journal",
-        "stock" => "Inventory",
-        "bank" => "Cash Book",
-        "payroll" => "Payroll",
-        "depreciation" | "disposal" => "Fixed Assets",
-        other => other,
+/// SourceType of a GL line (Appendix 1 "Source type", String[20]). A supplier credit note (`supplier_credit`)
+/// is AP, flipped: its payment is money coming back.
+fn source_type(source: &str, supplier_credit: bool) -> &'static str {
+    match (source, supplier_credit) {
+        ("invoice", _) => "AR",
+        ("credit_note", _) => "AR Credit Note",
+        ("payment", _) | ("expense_payment", true) => "Cash Receipt",
+        ("refund", _) | ("expense_payment", false) => "Cash Disbursement",
+        ("expense", true) => "AP Credit Note",
+        ("expense", false) => "AP",
+        ("stock", _) => "Inventory",
+        ("bank", _) => "Cash Book",
+        ("payroll", _) => "Payroll",
+        ("depreciation" | "disposal" | "fixed_asset", _) => "Fixed Assets",
+        _ => "General Journal", // journals, revenue and cost recognised over a period
     }
 }
 
@@ -115,6 +118,185 @@ fn allocate(target: Decimal, parts: &[Decimal]) -> Vec<Decimal> {
     out
 }
 
+/// Appendix 5 data types: String[n], Date (DD-MM-YYYY), Decimal[14,2] and Long.
+#[derive(Clone, Copy)]
+enum Ty {
+    S(usize),
+    D,
+    N,
+    L,
+}
+use Ty::{D, L, N, S};
+
+type Fields = &'static [(&'static str, Ty)];
+
+/// Each table: its start and end markers, the body fields, the fields after the end marker, and which
+/// body columns the footer's first totals add up.
+const TABLES: [(&str, &str, Fields, Fields, &[usize]); 4] = [
+    (
+        "CompInfoStart",
+        "CompInfoEnd",
+        &[
+            ("TaxablePersonNameEn", S(100)),
+            ("TaxablePersonNameAr", S(100)),
+            ("TRN", S(15)),
+            ("TaxAgencyName", S(100)),
+            ("TAN", S(20)),
+            ("TaxAgentName", S(100)),
+            ("TAAN", S(20)),
+            ("PeriodStart", D),
+            ("PeriodEnd", D),
+            ("FAFCreationDate", D),
+            ("ProductVersion", S(100)),
+            ("FAFVersion", S(20)),
+        ],
+        &[],
+        &[],
+    ),
+    (
+        "PurcDataStart",
+        "PurcDataEnd",
+        &[
+            ("SupplierName", S(100)),
+            ("SupplierTRN", S(15)),
+            ("InvoiceDate", D),
+            ("InvoiceNo", S(50)),
+            ("PermitNo", S(20)),
+            ("LineNo", L),
+            ("ProductDescription", S(250)),
+            ("PurchaseValueAED", N),
+            ("VATValueAED", N),
+            ("TaxCode", S(2)),
+            ("FCYCode", S(3)),
+            ("PurchaseFCY", N),
+            ("VATFCY", N),
+        ],
+        &[("PurchaseTotalAED", N), ("VATTotalAED", N), ("TransactionCountTotal", L)],
+        &[7, 8],
+    ),
+    (
+        "SuppDataStart",
+        "SuppDataEnd",
+        &[
+            ("CustomerName", S(100)),
+            ("CustomerTRN", S(15)),
+            ("InvoiceDate", D),
+            ("InvoiceNo", S(50)),
+            ("LineNo", L),
+            ("ProductDescription", S(250)),
+            ("SupplyValueAED", N),
+            ("VATValueAED", N),
+            ("TaxCode", S(20)),
+            ("Country", S(50)),
+            ("FCYCode", S(3)),
+            ("SupplyFCY", N),
+            ("VATFCY", N),
+        ],
+        &[("SupplyTotalAED", N), ("VATTotalAED", N), ("TransactionCountTotal", L)],
+        &[6, 7],
+    ),
+    (
+        "GLDataStart",
+        "GLDataEnd",
+        &[
+            ("TransactionDate", D),
+            ("AccountID", S(20)),
+            ("AccountName", S(100)),
+            ("TransactionDescription", S(250)),
+            ("Name", S(100)),
+            ("TransactionID", S(50)),
+            ("SourceDocumentID", S(50)),
+            ("SourceType", S(20)),
+            ("Debit", N),
+            ("Credit", N),
+            ("Balance", N),
+        ],
+        &[("TotalDebit", N), ("TotalCredit", N), ("TransactionCountTotal", L), ("GLTCurrency", S(3))],
+        &[8, 9],
+    ),
+];
+
+/// The problem with one value, if any.
+fn bad(ty: Ty, v: &str) -> Option<&'static str> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match ty {
+        S(n) => (v.chars().count() > n).then_some("too_long"),
+        D => Date::parse(v, time::macros::format_description!("[day]-[month]-[year]")).is_err().then_some("invalid"),
+        // [14,2]: at most 12 digits before the point and exactly 2 after it.
+        N => match v.strip_prefix('-').unwrap_or(v).split_once('.') {
+            Some((i, f)) if digits(i) && f.len() == 2 && digits(f) => (i.len() > 12).then_some("too_long"),
+            _ => Some("invalid"),
+        },
+        L => (!digits(v)).then_some("invalid"),
+    }
+}
+
+/// Reads a generated file back against Appendix 5: markers in order, field counts, data types and the
+/// footer totals. This is the output control that tells the user the FAF was not generated correctly
+/// (FTA Certification Guidelines, Appendix 2 "Output Controls"). Each problem names the file line.
+pub fn verify(csv: &str) -> Vec<Value> {
+    let lines: Vec<&str> = csv.strip_suffix("\r\n").unwrap_or(csv).split("\r\n").collect();
+    let mut errors = Vec::new();
+    let mut err = |line: usize, field: &str, error: &str| {
+        errors.push(json!({ "line": line + 1, "field": field, "error": error }));
+    };
+    let mut at = 0;
+    for (start, end, body, footer, sums) in TABLES {
+        if lines.get(at) != Some(&start) {
+            err(at, start, "missing");
+            return errors; // the rest cannot be located
+        }
+        at += 1;
+        let first = at;
+        let mut totals = vec![Decimal::ZERO; sums.len()];
+        while at < lines.len() && lines[at].split(',').next() != Some(end) {
+            let cells: Vec<&str> = lines[at].split(',').collect();
+            if cells.len() != body.len() {
+                err(at, start, "field_count");
+            } else {
+                for ((name, ty), v) in body.iter().zip(&cells) {
+                    if let Some(e) = bad(*ty, v) {
+                        err(at, name, e);
+                    }
+                }
+                for (t, &c) in totals.iter_mut().zip(sums) {
+                    *t += cells[c].parse::<Decimal>().unwrap_or_default();
+                }
+            }
+            at += 1;
+        }
+        let Some(row) = lines.get(at) else {
+            err(at, end, "missing");
+            return errors;
+        };
+        let cells: Vec<&str> = row.split(',').skip(1).collect();
+        if cells.len() != footer.len() {
+            err(at, end, "field_count");
+        } else {
+            for ((name, ty), v) in footer.iter().zip(&cells) {
+                if let Some(e) = bad(*ty, v) {
+                    err(at, name, e);
+                }
+            }
+            for (k, t) in totals.iter().enumerate() {
+                if cells[k].parse::<Decimal>().ok() != Some(*t) {
+                    err(at, footer[k].0, "total_mismatch");
+                }
+            }
+            if let Some(i) = footer.iter().position(|f| f.0 == "TransactionCountTotal") {
+                if cells[i].parse::<usize>().ok() != Some(at - first) {
+                    err(at, footer[i].0, "total_mismatch");
+                }
+            }
+        }
+        at += 1;
+    }
+    if at != lines.len() {
+        err(at, "GLDataEnd", "field_count"); // rows after the last table
+    }
+    errors
+}
+
 struct Built {
     csv: String,
     summary: Value,
@@ -141,10 +323,10 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         text(&profile.legal_name, 100),
         text(profile.legal_name_ar.as_deref().unwrap_or(""), 100),
         text(profile.trn.as_deref().unwrap_or(""), 15),
-        String::new(), // TaxAgencyName
-        String::new(), // TAN
-        String::new(), // TaxAgentName
-        String::new(), // TAAN
+        text(profile.tax_agency_name.as_deref().unwrap_or(""), 100),
+        text(profile.tan.as_deref().unwrap_or(""), 20),
+        text(profile.tax_agent_name.as_deref().unwrap_or(""), 100),
+        text(profile.taan.as_deref().unwrap_or(""), 20),
         date(from),
         date(to),
         date(filings::today()),
@@ -155,7 +337,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
 
     // 2. Purchase listing: one line per purchase document, by invoice date.
     let mut expenses: Vec<_> = snap.expenses.iter().collect();
-    expenses.sort_by(|a, b| a.data.date.cmp(&b.data.date));
+    expenses.sort_by(|a, b| (&a.data.date, &a.data.document_number).cmp(&(&b.data.date, &b.data.document_number)));
     let (mut p_net, mut p_vat, mut p_recoverable) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
     out += "PurcDataStart\r\n";
     for e in &expenses {
@@ -169,7 +351,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
             text(d.supplier_trn.as_deref().unwrap_or(""), 15),
             v::parse_date(&d.date).map(date).unwrap_or_else(|| "31-12-9999".into()),
             text(d.document_number.as_deref().unwrap_or(""), 50),
-            String::new(), // PermitNo: customs permits are not recorded
+            text(d.permit_no.as_deref().unwrap_or(""), 20),
             "1".into(),
             text(&d.description, 250),
             money(t.net_aed),
@@ -247,6 +429,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     let books = Books::load(st, ctx).await?;
     let basis = ledger::settings(st, ctx).await?.basis;
     let postings = books.postings(basis);
+    let supplier_credits: HashSet<Uuid> =
+        books.expenses().iter().filter(|e| e.data.credit_note).map(|e| e.id).collect();
     let names: HashMap<Uuid, String> = books
         .invoices()
         .iter()
@@ -277,7 +461,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
                     text(name, 100),
                     format!("T{:06}", n + 1),
                     text(&p.reference, 50),
-                    text(source_type(p.source), 20),
+                    source_type(p.source, p.source_id.is_some_and(|id| supplier_credits.contains(&id))).into(),
                     money(l.debit),
                     money(l.credit),
                     money(*b),
@@ -330,6 +514,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     if profile.trn.is_none() {
         warnings.push("company_trn_missing");
     }
+    let file_errors = verify(&out);
+    let file_ok = file_errors.is_empty();
     let supplies_ok = round2(reported_net) == round2(return_net) && round2(reported_vat) == round2(return_vat);
     let purchases_ok = round2(p_recoverable) == round2(return_recoverable);
     let ledger_ok = g_debit == g_credit && balance == trial;
@@ -342,7 +528,9 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
                        "recoverable_vat": round2(p_recoverable), "return_recoverable_vat": round2(return_recoverable),
                        "ok": purchases_ok },
         "ledger": { "lines": g_count, "debit": round2(g_debit), "credit": round2(g_credit), "ok": ledger_ok },
-        "ok": supplies_ok && purchases_ok && ledger_ok,
+        "file": { "ok": file_ok, "problems": file_errors.len(),
+                  "errors": file_errors.into_iter().take(50).collect::<Vec<_>>() },
+        "ok": supplies_ok && purchases_ok && ledger_ok && file_ok,
         "warnings": warnings,
     });
     Ok(Built { csv: out, summary })
@@ -374,6 +562,71 @@ mod tests {
         assert_eq!(money(Decimal::new(12345, 3)), "12.35");
         assert_eq!(supply_code("S"), "SR");
         assert_eq!(purchase_code("import_goods"), "RC");
+        // Every source the ledger derives maps to an FTA source type of at most 20 characters.
+        for src in [
+            "invoice",
+            "credit_note",
+            "revenue_recognition",
+            "payment",
+            "refund",
+            "expense",
+            "expense_payment",
+            "expense_recognition",
+            "fixed_asset",
+            "depreciation",
+            "disposal",
+            "journal",
+            "bank",
+            "stock",
+            "payroll",
+        ] {
+            for credit in [false, true] {
+                assert!(source_type(src, credit).len() <= 20 && !source_type(src, credit).contains('_'), "{src}");
+            }
+        }
+        assert_eq!(source_type("expense", true), "AP Credit Note");
+        assert_eq!(source_type("expense_payment", true), "Cash Receipt");
+        assert_eq!(source_type("revenue_recognition", false), "General Journal");
+    }
+
+    #[test]
+    fn verify_reads_the_file_back() {
+        let good = "CompInfoStart\r\nFalcon,,100123456700003,,,,,01-10-2026,31-12-2026,11-12-2026,Fiscenvo 1,FAFv1.0.0\r\n\
+                    CompInfoEnd\r\nPurcDataStart\r\nDEWA,,05-10-2026,B1,,1,Power,100.00,5.00,SR,XXX,0.00,0.00\r\n\
+                    PurcDataEnd,100.00,5.00,1\r\nSuppDataStart\r\nSuppDataEnd,0.00,0.00,0\r\nGLDataStart\r\n\
+                    05-10-2026,6200,Utilities,Power,DEWA,T000001,B1,AP,100.00,0.00,100.00\r\n\
+                    05-10-2026,1010,Bank,Power,DEWA,T000001,B1,AP,0.00,100.00,-100.00\r\nGLDataEnd,100.00,100.00,2,AED\r\n";
+        assert!(verify(good).is_empty(), "{:?}", verify(good));
+        let problems = |csv: String| -> Vec<(u64, String, String)> {
+            verify(&csv)
+                .iter()
+                .map(|e| {
+                    (
+                        e["line"].as_u64().unwrap(),
+                        e["field"].as_str().unwrap().into(),
+                        e["error"].as_str().unwrap().into(),
+                    )
+                })
+                .collect()
+        };
+        let p = |line: u64, field: &str, error: &str| (line, field.to_string(), error.to_string());
+        // An amount beyond Decimal[14,2], and the footer that no longer adds up.
+        assert_eq!(
+            problems(good.replace("Power,100.00,5.00", "Power,1000000000000.00,5.00")),
+            [p(5, "PurchaseValueAED", "too_long"), p(6, "PurchaseTotalAED", "total_mismatch")]
+        );
+        assert_eq!(problems(good.replace("05-10-2026,B1", "2026-10-05,B1")), [p(5, "InvoiceDate", "invalid")]);
+        assert_eq!(problems(good.replace("DEWA,,", "DEWA,1001234567890123,")), [p(5, "SupplierTRN", "too_long")]);
+        assert_eq!(problems(good.replace("SR,XXX,0.00", "SR,XXX,0")), [p(5, "PurchaseFCY", "invalid")]);
+        assert_eq!(
+            problems(good.replace(",AP,100.00,0.00,", ",AP,100.00,")),
+            [p(10, "GLDataStart", "field_count"), p(12, "TotalDebit", "total_mismatch"),]
+        );
+        assert_eq!(
+            problems(good.replace("100.00,2,AED", "100.00,3,AED")),
+            [p(12, "TransactionCountTotal", "total_mismatch")]
+        );
+        assert_eq!(problems(good.replace("SuppDataStart\r\n", "")), [p(7, "SuppDataStart", "missing")]);
     }
 
     #[test]

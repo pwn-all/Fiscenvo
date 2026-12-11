@@ -9,6 +9,7 @@
 	import { clean, isDate, isDecimal, type Code } from '#lib/validators.ts';
 	import {
 		CREDIT_REASONS,
+		DEBIT_REASONS,
 		CURRENCIES,
 		EXEMPTION_CODES,
 		ITEM_TYPES,
@@ -61,7 +62,7 @@
 			const keys: (keyof InvoiceInput)[] = [
 				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
-				'payment_means', 'credit_note', 'lines', 'notes', 'terms'
+				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
 			return $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as InvoiceInput;
@@ -91,6 +92,7 @@
 	let newCustomerOpen = $state(false);
 	let dueAuto = untrack(() => !invoice);
 	const isCredit = $derived(inv.kind === 'credit_note');
+	const isDebit = $derived(inv.kind === 'invoice' && !!inv.debit_note);
 
 	onMount(async () => {
 		get<Item[]>(`/api/companies/${cid}/items`).then((list) => (catalogue = list), () => {}); // the picker is optional
@@ -167,6 +169,10 @@
 			e['credit_note.original_number'] =
 				inv.credit_note.reason_code !== 'VD' && !inv.credit_note.original_number?.trim() ? 'required' : null;
 		}
+		if (isDebit && inv.debit_note) {
+			e['debit_note.original_number'] = inv.debit_note.original_number?.trim() ? null : 'required';
+			e['debit_note.original_issue_date'] = isDate(inv.debit_note.original_issue_date ?? '') ? null : 'invalid_date';
+		}
 		inv.lines.forEach((l, i) => {
 			const p = `lines.${i}.`;
 			e[p + 'description'] = l.description.trim() ? null : 'required';
@@ -188,7 +194,6 @@
 		return {
 			...inv,
 			due_date: opt(inv.due_date),
-			supply_date: opt(inv.supply_date),
 			exchange_rate: inv.currency === 'AED' ? undefined : opt(inv.exchange_rate),
 			purchase_order: opt(inv.purchase_order),
 			buyer_reference: opt(inv.buyer_reference),
@@ -199,6 +204,10 @@
 			credit_note: isCredit && inv.credit_note
 				? { ...inv.credit_note, original_number: opt(inv.credit_note.original_number), original_issue_date: opt(inv.credit_note.original_issue_date), reason: opt(inv.credit_note.reason) }
 				: undefined,
+			debit_note: isDebit && inv.debit_note
+				? { ...inv.debit_note, original_number: opt(inv.debit_note.original_number), original_issue_date: opt(inv.debit_note.original_issue_date), reason: opt(inv.debit_note.reason) }
+				: undefined,
+			supply_date: isDebit ? undefined : opt(inv.supply_date),
 			lines: inv.lines.map((l) => ({
 				...l,
 				description: l.description.trim(),
@@ -273,7 +282,7 @@
 				{#if !isCredit && mode !== 'template'}
 					<Field id="inv-due" label={mode === 'quote' ? t('sq.valid_until') : t('ed.due_date')} type="date" bind:value={inv.due_date} error={errors.due_date} oninput={() => (dueAuto = false)} />
 				{/if}
-				{#if mode === 'invoice'}
+				{#if mode === 'invoice' && !isDebit}
 					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional hint={t('ed.supply_hint')} error={errors.supply_date} />
 				{/if}
 				<Field id="inv-currency" label={t('ed.currency')} bind:value={inv.currency} options={currencyOpts} error={errors.currency} />
@@ -302,6 +311,19 @@
 					<Field id="cn-date" label={t('cn.original_date')} type="date" bind:value={inv.credit_note.original_issue_date} optional error={errors['credit_note.original_issue_date']} />
 				</div>
 				<Field id="cn-text" label={t('cn.reason')} bind:value={inv.credit_note.reason} optional />
+			</section>
+		{/if}
+
+		{#if isDebit && inv.debit_note}
+			<section class="card stack">
+				<h2>{t('dn.section')}</h2>
+				<p class="small muted">{t('dn.hint')}</p>
+				<div class="grid c3">
+					<Field id="dn-reason" label={t('dn.reason_code')} bind:value={inv.debit_note.reason_code} options={opts(DEBIT_REASONS, 'cr')} />
+					<Field id="dn-number" label={t('dn.original_number')} bind:value={inv.debit_note.original_number} dir="ltr" error={errors['debit_note.original_number']} />
+					<Field id="dn-date" label={t('dn.original_date')} type="date" bind:value={inv.debit_note.original_issue_date} error={errors['debit_note.original_issue_date']} />
+				</div>
+				<Field id="dn-text" label={t('dn.reason')} bind:value={inv.debit_note.reason} optional />
 			</section>
 		{/if}
 

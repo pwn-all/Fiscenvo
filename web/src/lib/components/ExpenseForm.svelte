@@ -19,6 +19,7 @@
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import CountrySelect from './CountrySelect.svelte';
+	import Picker from './Picker.svelte';
 	import { readReceipt, ReceiptError, type Engine } from '#lib/receipts/reader.ts';
 
 	let {
@@ -44,7 +45,7 @@
 	} = $props();
 
 	// Ledger / tax fields live in `more` (booleans and numbers), the rest of the form is text.
-	type MoreKey = 'service_start' | 'service_end' | 'capitalize' | 'useful_life_months' | 'paid_at' | 'payment_method' | 'deductibility' | 'private_percent' | 'connected_person' | 'credit_note' | 'project_id';
+	type MoreKey = 'service_start' | 'service_end' | 'capitalize' | 'useful_life_months' | 'paid_at' | 'payment_method' | 'deductibility' | 'private_percent' | 'connected_person' | 'credit_note' | 'debit_note' | 'project_id';
 	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey>]: string }>;
 	const initial = (): Form => ({
 		date: expense?.date ?? today(),
@@ -60,7 +61,9 @@
 		vat_amount: expense?.vat_amount ?? '',
 		treatment: expense?.treatment ?? 'standard',
 		recoverable_percent: expense?.recoverable_percent ?? '100',
-		notes: expense?.notes ?? ''
+		notes: expense?.notes ?? '',
+		original_document: expense?.original_document ?? '',
+		permit_no: expense?.permit_no ?? ''
 	});
 	// Like `expense`, `prefill` is read once: the parent remounts the form ({#key}) when it changes.
 	const filledFrom = (p?: Partial<ExpenseInput>) =>
@@ -80,7 +83,7 @@
 		deductibility: expense?.deductibility ?? '',
 		private_percent: expense?.private_percent ?? '0',
 		connected_person: expense?.connected_person ?? false,
-		credit_note: expense?.credit_note ?? false,
+		doc: expense?.credit_note ? 'credit_note' : expense?.debit_note ? 'debit_note' : 'invoice',
 		project_id: expense?.project_id ?? prefill?.project_id ?? ''
 	});
 	let more = $state(initialMore());
@@ -244,6 +247,8 @@
 			vat_amount: !x.vat_amount.trim() || isDecimal(x.vat_amount, 2) ? null : 'invalid_decimal',
 			recoverable_percent: isDecimal(x.recoverable_percent, 2) && Number(x.recoverable_percent) <= 100 ? null : 'out_of_range',
 			notes: length(x.notes, 0, 2000, false),
+			original_document: more.doc !== 'invoice' ? length(x.original_document, 0, 100, false) : null,
+			permit_no: x.treatment === 'import_goods' ? length(x.permit_no, 0, 20, false) : null,
 			service_start: more.period && !more.capitalize && !isDate(more.service_start) ? 'invalid_date' : null,
 			service_end:
 				more.period && !more.capitalize && (!isDate(more.service_end) || more.service_end < more.service_start) ? 'out_of_range' : null,
@@ -277,14 +282,17 @@
 			notes: opt(x.notes),
 			service_start: more.period && !more.capitalize ? more.service_start : undefined,
 			service_end: more.period && !more.capitalize ? more.service_end : undefined,
-			capitalize: more.capitalize && !more.credit_note,
-			useful_life_months: more.capitalize && !more.credit_note ? Number(more.useful_life_months) : undefined,
+			capitalize: more.capitalize && more.doc !== 'credit_note',
+			useful_life_months: more.capitalize && more.doc !== 'credit_note' ? Number(more.useful_life_months) : undefined,
 			paid_at: more.paid_later ? more.paid_at : undefined,
 			payment_method: (more.payment_method || undefined) as ExpenseInput['payment_method'],
 			deductibility: more.deductibility || undefined,
 			private_percent: more.private_percent.trim() || '0',
 			connected_person: more.connected_person,
-			credit_note: more.credit_note,
+			credit_note: more.doc === 'credit_note',
+			debit_note: more.doc === 'debit_note',
+			original_document: more.doc !== 'invoice' ? opt(x.original_document) : undefined,
+			permit_no: x.treatment === 'import_goods' ? opt(x.permit_no) : undefined,
 			project_id: more.project_id || null
 		};
 		busy = true;
@@ -313,6 +321,13 @@
 	const categories = $derived(EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) })));
 	const treatments = $derived(EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) })));
 	const currencies = CURRENCIES.map((c) => ({ value: c, label: c }));
+	const docKinds = $derived(
+		(['invoice', 'credit_note', 'debit_note'] as const).map((k) => ({
+			value: k,
+			label: t(`exp.doc.${k}`),
+			hint: k === 'credit_note' ? t('exp.credit_note_hint') : k === 'debit_note' ? t('exp.debit_note_hint') : undefined
+		}))
+	);
 	const blocked = $derived(BLOCKED_CATEGORIES.includes(x.category as never));
 	const recoverable = $derived(percentOf(x.vat_amount, x.recoverable_percent || '0'));
 	const isImage = (type?: string) => !!type && type.startsWith('image/');
@@ -393,6 +408,9 @@
 				</div>
 			{/if}
 			<div class:ai={ai('treatment')}><Field id="ex-treatment" label={t('exp.treatment')} bind:value={x.treatment} options={treatments} /></div>
+			{#if x.treatment === 'import_goods'}
+				<div><Field id="ex-permit" label={t('exp.permit_no')} bind:value={x.permit_no} optional maxlength={20} dir="ltr" hint={t('exp.permit_no_hint')} error={errors.permit_no} /></div>
+			{/if}
 			<div class:ai={ai('currency')}><Field id="ex-currency" label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
 			{#if x.currency !== 'AED'}
 				<div class:ai={ai('exchange_rate')}>
@@ -450,9 +468,13 @@
 				{/if}
 				<span class="hint">{t('lg.exp.period_hint')}</span>
 			{/if}
-			<label class="check"><input type="checkbox" bind:checked={more.credit_note} /><span>{t('exp.credit_note')}</span></label>
-			<span class="hint">{t('exp.credit_note_hint')}</span>
-			{#if !more.credit_note}
+			<div class="grid c2">
+				<Picker id="ex-doc-kind" label={t('exp.doc_kind')} bind:value={more.doc} options={docKinds} />
+				{#if more.doc !== 'invoice'}
+					<Field id="ex-original" label={t('exp.original_document')} bind:value={x.original_document} optional dir="ltr" error={errors.original_document} />
+				{/if}
+			</div>
+			{#if more.doc !== 'credit_note'}
 				<label class="check"><input type="checkbox" bind:checked={more.capitalize} /><span>{t('lg.exp.capitalize')}</span></label>
 				{#if more.capitalize}
 					<Field id="ex-life" label={t('lg.exp.useful_life')} bind:value={more.useful_life_months} inputmode="numeric" dir="ltr" error={errors.useful_life_months} />

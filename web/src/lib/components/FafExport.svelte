@@ -8,7 +8,9 @@
 	import Icon from './Icon.svelte';
 
 	type Part = { lines: number; ok: boolean } & Record<string, string | number | boolean>;
-	type Summary = { supplies: Part; purchases: Part; ledger: Part; ok: boolean; warnings: string[] };
+	type Problem = { line: number; field: string; error: string };
+	type FileCheck = { ok: boolean; problems: number; errors: Problem[] };
+	type Summary = { supplies: Part; purchases: Part; ledger: Part; file: FileCheck; ok: boolean; warnings: string[] };
 
 	let { cid }: { cid: string } = $props();
 
@@ -72,7 +74,11 @@
 	</div>
 	{#if summary}
 		<div class="stack tight" role="status" aria-live="polite">
-			<div class="alert {summary.ok ? 'ok' : 'warn'}">{summary.ok ? t('faf.reconciles') : t('faf.mismatch')}</div>
+			{#if !summary.file.ok}
+				<div class="alert danger" role="alert">{t('faf.invalid')}</div>
+			{:else}
+				<div class="alert {summary.ok ? 'ok' : 'warn'}">{summary.ok ? t('faf.reconciles') : t('faf.mismatch')}</div>
+			{/if}
 			<ul class="parts">
 				{#each rows as r (r.key)}
 					<li>
@@ -86,7 +92,22 @@
 						<span class="badge {r.part.ok ? 'ok' : 'danger'}">{r.part.ok ? t('faf.ok') : t('faf.differs')}</span>
 					</li>
 				{/each}
+				<li>
+					<span class="stack tight">
+						<span class="strong">{t('faf.file')}</span>
+						<span class="small muted">{t('faf.file_hint')}</span>
+					</span>
+					<span class="badge {summary.file.ok ? 'ok' : 'danger'}">{summary.file.ok ? t('faf.ok') : t('faf.differs')}</span>
+				</li>
 			</ul>
+			{#if summary.file.errors.length}
+				<ul class="problems small">
+					{#each summary.file.errors as p (`${p.line}-${p.field}`)}
+						<li><span class="muted">{t('faf.line', { n: p.line })}</span> · <code dir="ltr">{p.field}</code>: {tc('faf.err', p.error)}</li>
+					{/each}
+					{#if summary.file.problems > summary.file.errors.length}<li class="muted">{t('faf.more_problems', { n: summary.file.problems - summary.file.errors.length })}</li>{/if}
+				</ul>
+			{/if}
 			{#each summary.warnings as w (w)}<p class="small muted">⚠ {tc('faf.warn', w)}</p>{/each}
 		</div>
 	{/if}
@@ -119,5 +140,9 @@
 	}
 	.num {
 		font-variant-numeric: tabular-nums;
+	}
+	.problems {
+		margin: 0;
+		padding-inline-start: var(--s3);
 	}
 </style>

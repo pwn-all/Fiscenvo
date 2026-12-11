@@ -7,13 +7,15 @@
 		payment,
 		overdue = false,
 		einvoice,
-		kind = 'invoice'
+		kind = 'invoice',
+		debitNote = false
 	}: {
 		status: 'draft' | 'issued';
 		payment: 'unpaid' | 'partial' | 'paid';
 		overdue?: boolean;
 		einvoice?: EinvoiceStatus;
 		kind?: 'invoice' | 'credit_note';
+		debitNote?: boolean;
 	} = $props();
 
 	const einvClass: Record<EinvoiceStatus, string> = {
@@ -26,6 +28,7 @@
 </script>
 
 <span class="row badges">
+	{#if debitNote}<span class="badge info">{t('dn.badge')}</span>{/if}
 	{#if status === 'draft'}
 		<span class="badge">{t('status.draft')}</span>
 	{:else}

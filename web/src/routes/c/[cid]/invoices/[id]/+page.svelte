@@ -87,10 +87,11 @@
 		if (await act('delete', () => del(`${base}`), t('view.deleted'))) await goto(`/c/${cid}/invoices`);
 	}
 
-	async function creditNote() {
-		busy = 'credit';
+	/** Starts a credit or debit note draft from this invoice and opens it for editing. */
+	async function note(kind: 'credit' | 'debit') {
+		busy = kind;
 		try {
-			const cn = await post<Invoice>(`${base}/credit-note`);
+			const cn = await post<Invoice>(`${base}/${kind}-note`);
 			await goto(`/c/${cid}/invoices/${cn.id}/edit`);
 		} catch (e) {
 			toastError(e);
@@ -247,7 +248,7 @@
 				<a href="/c/{cid}/invoices{inv.kind === 'credit_note' ? '?kind=credit_note' : ''}" class="small">← {t('inv.title')}</a>
 				<div class="row">
 					<h1 class="mono">{title}</h1>
-					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} />
+					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} debitNote={!!inv.debit_note} />
 					{#if inv.b2c}<span class="badge info">{t('b2c.badge')}</span>{/if}
 					{#if inv.imported_cutover}<span class="badge info" title={date(inv.imported_cutover)}>{t('mig.imported_badge')}</span>{/if}
 				</div>
@@ -264,7 +265,8 @@
 					{#if !inv.b2c}<button class="btn" onclick={xml} disabled={!!busy}><Icon name="download" size={18} />{t('view.xml')}</button>{/if}
 					{#if canWrite()}
 						{#if inv.kind === 'invoice'}
-							<button class="btn" onclick={creditNote} disabled={!!busy}><Icon name="receipt" size={18} />{t('view.credit_note')}</button>
+							<button class="btn" onclick={() => note('credit')} disabled={!!busy}><Icon name="receipt" size={18} />{t('view.credit_note')}</button>
+							<button class="btn" onclick={() => note('debit')} disabled={!!busy}><Icon name="plus" size={18} />{t('dn.create')}</button>
 							<a class="btn" href="/c/{cid}/justify?invoice={inv.id}"><Icon name="file" size={18} />{t('crm.justify')}</a>
 							{#if inv.payment_status !== 'paid'}
 								<button class="btn" onclick={openPay} disabled={!!busy}>{t('view.record_payment')}</button>

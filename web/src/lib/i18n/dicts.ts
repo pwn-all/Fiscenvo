@@ -36,6 +36,7 @@ import * as ctgroups from './modules/ctgroups.ts';
 import * as plugins from './modules/plugins.ts';
 import * as about from './modules/about.ts';
 import * as history from './modules/history.ts';
+import * as taxdocs from './modules/taxdocs.ts';
 
 export const en = {
 	...coreEn,
@@ -72,6 +73,7 @@ export const en = {
 	...plugins.en,
 	...about.en,
 	...history.en,
+	...taxdocs.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -113,4 +115,5 @@ export const ar: Record<Key, string> = {
 	...plugins.ar,
 	...about.ar,
 	...history.ar,
+	...taxdocs.ar,
 };

@@ -25,6 +25,9 @@ pub const PAYMENT_MEANS: [&str; 7] = ["10", "30", "42", "48", "49", "54", "55"];
 pub const EXEMPTION_CODES: [&str; 4] = ["DL8.46.1", "DL8.46.2", "DL8.46.3", "DL8.46.4"];
 pub const RC_GOODS: [&str; 6] = ["DL8.48.3.1", "DL8.48.3.2", "DL8.48.3.3", "DL8.48.8.1", "DL8.48.8.2", "DL8.48.8.3"];
 pub const CREDIT_REASONS: [&str; 6] = ["DL8.61.1.A", "DL8.61.1.B", "DL8.61.1.C", "DL8.61.1.D", "DL8.61.1.E", "VD"];
+/// The Art. 61(1) cases that can raise the tax on a supply: the tax treatment changed, the consideration
+/// went up, or too little tax was charged.
+pub const DEBIT_REASONS: [&str; 3] = ["DL8.61.1.B", "DL8.61.1.C", "DL8.61.1.E"];
 
 // ---------------------------------------------------------------------------
 // Model
@@ -79,6 +82,10 @@ pub struct InvoiceInput {
     pub period_end: Option<String>,
     pub payment_means: String,
     pub credit_note: Option<CreditNoteRef>,
+    /// Makes an invoice a debit note: the additional tax invoice the supplier issues when the tax on an
+    /// issued invoice goes up (Federal Decree-Law 8/2017 Art. 62(1)). PINT AE has no debit-note type, so
+    /// it stays an invoice (380/480) that references the original (IBG-03). Only on `kind: invoice`.
+    pub debit_note: Option<CreditNoteRef>,
     pub lines: Vec<Line>,
     pub notes: Option<String>,
     pub terms: Option<String>,
@@ -101,6 +108,7 @@ impl Default for InvoiceInput {
             period_end: None,
             payment_means: "30".into(),
             credit_note: None,
+            debit_note: None,
             lines: Vec::new(),
             notes: None,
             terms: None,
@@ -238,7 +246,7 @@ impl Stored {
             "number": self.number, "issue_date": self.doc.input.issue_date, "due_date": self.doc.input.due_date,
             "currency": self.doc.input.currency, "customer_id": self.doc.input.customer_id, "customer_name": customer_name, "total": t.tax_inclusive, "due": t.due,
             "total_aed": t.tax_inclusive_aed, "einvoice_status": self.doc.einvoice.status, "overdue": self.overdue(&t, today),
-            "imported_cutover": self.imported.map(|d| d.to_string()),
+            "imported_cutover": self.imported.map(|d| d.to_string()), "debit_note": self.doc.input.debit_note.is_some(),
         })
     }
 
@@ -395,6 +403,14 @@ fn opt_date(e: &mut Errors, field: &str, value: &Option<String>) -> Option<Date>
 
 pub fn normalize(input: &mut InvoiceInput) {
     input.currency = input.currency.to_ascii_uppercase();
+    if input.kind != "invoice" {
+        input.debit_note = None;
+    }
+    if input.debit_note.is_some() {
+        // The additional tax is due in the period the increase is identified (Art. 62(1)): the debit
+        // note's own date, never the original date of supply.
+        input.supply_date = None;
+    }
     if input.currency == "AED" {
         input.exchange_rate = None;
     }
@@ -496,6 +512,22 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             }
         }
     }
+    if let Some(dn) = &input.debit_note {
+        if !DEBIT_REASONS.contains(&dn.reason_code.as_str()) {
+            e.add("debit_note.reason_code", "invalid");
+        }
+        if dn.original_number.is_none() {
+            e.add("debit_note.original_number", "required");
+        }
+        match &dn.original_issue_date {
+            None => e.add("debit_note.original_issue_date", "required"),
+            d => {
+                opt_date(&mut e, "debit_note.original_issue_date", d);
+            }
+        }
+        e.opt_text("debit_note.original_number", &dn.original_number, 100);
+        e.opt_text("debit_note.reason", &dn.reason, 500);
+    }
     if input.lines.is_empty() {
         e.add("lines", "required");
     }
@@ -563,6 +595,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/invoices/{id}", get(read).put(update).delete(remove))
         .route("/api/companies/{cid}/invoices/{id}/issue", post(issue))
         .route("/api/companies/{cid}/invoices/{id}/credit-note", post(credit_note))
+        .route("/api/companies/{cid}/invoices/{id}/debit-note", post(debit_note))
         .route("/api/companies/{cid}/invoices/{id}/payments", post(add_payment))
         .route("/api/companies/{cid}/invoices/{id}/payments/{pid}", delete(remove_payment))
         .route("/api/companies/{cid}/invoices/{id}/apply-credit", post(apply))
@@ -722,7 +755,8 @@ pub async fn issue(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(issue_one(&st, &ctx, id).await?.to_json(None)))
+    // Boxed: issuing is a large future, and the assistant calls this deep inside its own (messenger turns).
+    Ok(Json(Box::pin(issue_one(&st, &ctx, id)).await?.to_json(None)))
 }
 
 /// Freezes a draft into a legal document: PINT AE checks, gapless number, UUID, snapshots.
@@ -750,12 +784,15 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     // receivables, so it must use the invoice's rate (refused before anything is issued).
     // It is also an e-invoice exactly when that invoice was, whatever the customer is now (documents brought
     // over at cut-over never recorded it).
-    // Only a credit note corrects an invoice: the reference on an ordinary invoice is ignored.
-    let original =
-        s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id).filter(|_| s.kind == "credit_note");
+    // A debit note, the same way, is an e-invoice exactly when its invoice was.
+    // Only a credit note corrects an invoice: the credit-note reference on an ordinary invoice is ignored.
+    let credit = s.kind == "credit_note";
+    let reference = if credit { &s.doc.input.credit_note } else { &s.doc.input.debit_note };
+    let original = reference.as_ref().and_then(|c| c.original_invoice_id);
     let mut inherited_b2c = None;
     if let Some(original) = original {
-        let invalid = || AppError::field("credit_note.original_invoice_id", "invalid");
+        let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
+        let invalid = || AppError::field(field, "invalid");
         let o = match load(st, ctx, original).await {
             Err(AppError::Api { code: "not_found", .. }) => return Err(invalid()),
             other => other?,
@@ -764,7 +801,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
         if !o.issued() || o.kind != "invoice" || o.doc.input.customer_id != s.doc.input.customer_id {
             return Err(invalid());
         }
-        if o.doc.input.currency == s.doc.input.currency && o.doc.fx() != s.doc.fx() {
+        if credit && o.doc.input.currency == s.doc.input.currency && o.doc.fx() != s.doc.fx() {
             return Err(AppError::conflict(
                 "exchange_rate_mismatch",
                 format!("Use the exchange rate of the invoice it corrects ({})", o.doc.fx()),
@@ -832,7 +869,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     s.number = Some(number);
     // A credit note first settles what the customer still owes on the invoice it corrects; whatever
     // is left stays as credit to apply elsewhere or refund.
-    if let Some(original) = original {
+    if let Some(original) = original.filter(|_| credit) {
         // The invoice may be written meanwhile (a payment page): each try reloads both documents.
         for _ in 0..3 {
             let auto = ApplyIn { invoice_id: Some(original), amount: None, date: Some(s.doc.input.issue_date.clone()) };
@@ -862,6 +899,17 @@ async fn credit_note(
     Ok((StatusCode::CREATED, Json(s.to_json(customer.as_ref()))).into_response())
 }
 
+/// Starts a draft debit note (an additional tax invoice, Art. 62(1)) pre-filled from an issued invoice:
+/// its buyer, currency and lines, which the user cuts down to the additional amount.
+async fn debit_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let (s, customer) = note_draft(&st, &ctx, id, true, None, None, None).await?;
+    Ok((StatusCode::CREATED, Json(s.to_json(customer.as_ref()))).into_response())
+}
+
 /// A draft credit note for an issued invoice (the API, the assistant and plugins): all its lines (a full
 /// credit) unless `lines` are given, for a reason of Art. 61(1) of the VAT law (default C, the
 /// consideration altered). Issuing it stays a separate step. Returns it with the invoice's buyer.
@@ -873,14 +921,36 @@ pub async fn credit_note_draft(
     reason_code: Option<String>,
     reason: Option<String>,
 ) -> AppResult<(Stored, Option<Customer>)> {
+    note_draft(st, ctx, id, false, lines, reason_code, reason).await
+}
+
+/// A draft credit note or (`debit`) debit note for an issued invoice.
+async fn note_draft(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    debit: bool,
+    lines: Option<Vec<Line>>,
+    reason_code: Option<String>,
+    reason: Option<String>,
+) -> AppResult<(Stored, Option<Customer>)> {
     ctx.require(Role::Accountant)?;
     let orig = load(st, ctx, id).await?;
     if !orig.issued() || orig.kind != "invoice" {
-        return Err(AppError::conflict("conflict", "Credit notes can only be created from issued invoices"));
+        return Err(AppError::conflict("conflict", "Credit and debit notes can only be created from issued invoices"));
     }
+    let kind = if debit { "invoice" } else { "credit_note" };
     let o = &orig.doc.input;
+    let reference = CreditNoteRef {
+        original_invoice_id: Some(orig.id),
+        original_number: orig.number.clone(),
+        original_issue_date: Some(o.issue_date.clone()),
+        reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
+        reason,
+    };
+    let (credit_note, debit_note) = if debit { (None, Some(reference)) } else { (Some(reference), None) };
     let mut input = InvoiceInput {
-        kind: "credit_note".into(),
+        kind: kind.into(),
         customer_id: o.customer_id,
         issue_date: today().to_string(),
         currency: o.currency.clone(),
@@ -890,13 +960,8 @@ pub async fn credit_note_draft(
         period_end: o.period_end.clone(),
         payment_means: o.payment_means.clone(),
         lines: lines.unwrap_or_else(|| o.lines.clone()),
-        credit_note: Some(CreditNoteRef {
-            original_invoice_id: Some(orig.id),
-            original_number: orig.number.clone(),
-            original_issue_date: Some(o.issue_date.clone()),
-            reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
-            reason,
-        }),
+        credit_note,
+        debit_note,
         ..Default::default()
     };
     normalize(&mut input);
@@ -905,19 +970,20 @@ pub async fn credit_note_draft(
     let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
     let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(
-        "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, 'credit_note', 'draft', $3) RETURNING created_at, updated_at",
+        "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4) RETURNING created_at, updated_at",
     )
     .bind(new_id)
     .bind(ctx.id)
+    .bind(kind)
     .bind(seal_doc(&ctx.dek, "invoices", new_id, &doc))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": new_id, "kind": "credit_note", "from": id }))
-        .await;
+    let note = if debit { "debit_note" } else { "credit_note" };
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": new_id, "kind": note, "from": id })).await;
     let s = Stored {
         id: new_id,
-        kind: "credit_note".into(),
+        kind: kind.into(),
         status: "draft".into(),
         number: None,
         doc,

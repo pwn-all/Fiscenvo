@@ -37,6 +37,18 @@ export function emptyProfile(): CompanyProfile {
 	};
 }
 
+/** Tax agency and agent (FAF header): each name goes with its FTA number (letters and digits, at most 20). */
+function agentErrors(p: CompanyProfile): Record<string, Code> {
+	const pair = (name: string | undefined, num: string | undefined, nameKey: string, numKey: string) => {
+		const [n, k] = [name?.trim() ?? '', num?.trim() ?? ''];
+		return {
+			[nameKey]: n.length > 100 ? 'too_long' : !n && k ? 'required' : null,
+			[numKey]: k && !/^[A-Za-z0-9]{1,20}$/.test(k) ? 'invalid' : n && !k ? 'required' : null
+		};
+	};
+	return { ...pair(p.tax_agency_name, p.tan, 'tax_agency_name', 'tan'), ...pair(p.tax_agent_name, p.taan, 'tax_agent_name', 'taan') };
+}
+
 const country = (v?: string): Code => (!v ? 'required' : /^[A-Z]{2}$/.test(v) ? null : 'invalid');
 
 export function validateAddress(a: Address, prefix = 'address.'): Record<string, Code> {
@@ -67,7 +79,8 @@ export function validateStep(step: number, p: CompanyProfile): Record<string, st
 				tin: optTin(p.tin),
 				ct_trn: p.ct_trn && !/^\d{15}$/.test(p.ct_trn) ? 'invalid' : null,
 				lei: optLei(p.lei),
-				duns: optDuns(p.duns)
+				duns: optDuns(p.duns),
+				...agentErrors(p)
 			});
 		case 3:
 			return clean({
@@ -95,7 +108,7 @@ export function validateStep(step: number, p: CompanyProfile): Record<string, st
 /** Which wizard step owns a field path (server errors use `profile.<path>`). */
 export function stepOf(field: string): number {
 	const f = field.replace(/^profile\./, '');
-	if (/^(trn|tin|ct_trn|lei|duns|vat_registered)/.test(f)) return 2;
+	if (/^(trn|tin|ct_trn|lei|duns|vat_registered|tax_agency_name|tan|tax_agent_name|taan)/.test(f)) return 2;
 	if (/^(address|phone|email|website)/.test(f)) return 3;
 	if (/^(invoice_prefix|credit_note_prefix|payment_terms_days|bank|invoice_footer|brand_color|logo)/.test(f)) return 4;
 	return 1;
@@ -140,7 +153,11 @@ export function normalizeProfile(p: CompanyProfile): CompanyProfile {
 		payment_terms_days: Number(p.payment_terms_days),
 		bank: Object.values(bank).some(Boolean) ? bank : undefined,
 		invoice_footer: trimOrUndef(p.invoice_footer),
-		brand_color: trimOrUndef(p.brand_color)
+		brand_color: trimOrUndef(p.brand_color),
+		tax_agency_name: trimOrUndef(p.tax_agency_name),
+		tan: trimOrUndef(p.tan)?.toUpperCase(),
+		tax_agent_name: trimOrUndef(p.tax_agent_name),
+		taan: trimOrUndef(p.taan)?.toUpperCase()
 	};
 }
 

@@ -91,6 +91,13 @@ pub struct ExpenseData {
     pub connected_person: bool,
     /// A supplier credit note: amounts are entered as printed (positive) and count negative everywhere.
     pub credit_note: bool,
+    /// A supplier debit note: the additional tax invoice a supplier issues when the price or tax of an
+    /// earlier invoice goes up (Decree-Law 8/2017 Art. 62(1)). Counts like any purchase.
+    pub debit_note: bool,
+    /// The supplier's invoice a credit or debit note adjusts.
+    pub original_document: Option<String>,
+    /// Customs declaration (import permit) number of imported goods, for the FAF (`PermitNo`).
+    pub permit_no: Option<String>,
     /// Project the cost belongs to (project profitability, re-billing).
     pub project_id: Option<Uuid>,
 }
@@ -122,6 +129,9 @@ impl Default for ExpenseData {
             private_percent: Decimal::ZERO,
             connected_person: false,
             credit_note: false,
+            debit_note: false,
+            original_document: None,
+            permit_no: None,
             project_id: None,
         }
     }
@@ -168,6 +178,15 @@ impl ExpenseData {
         }
         if !self.capitalize {
             self.useful_life_months = None;
+        }
+        if !self.credit_note && !self.debit_note {
+            self.original_document = None;
+        }
+        if self.treatment != "import_goods" {
+            self.permit_no = None;
+        }
+        for s in [&mut self.original_document, &mut self.permit_no] {
+            *s = s.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
         }
     }
 
@@ -258,6 +277,11 @@ impl ExpenseData {
         if self.capitalize && self.credit_note {
             e.add("capitalize", "invalid"); // a supplier credit note reduces costs; it is never an asset
         }
+        if self.credit_note && self.debit_note {
+            e.add("debit_note", "invalid");
+        }
+        e.opt_text("original_document", &self.original_document, 100);
+        e.opt_text("permit_no", &self.permit_no, 20); // FAF String[20]
         if self.capitalize {
             match self.useful_life_months {
                 None => e.add("useful_life_months", "required"),

@@ -1,0 +1,76 @@
+CompInfoStart
+Falcon Trading LLC,فالكون للتجارة,100123456700003,Gulf Tax Agency,20000123,Omar Haddad,30000456,01-10-2026,31-12-2026,{FAFCreationDate},{ProductVersion},FAFv1.0.0
+CompInfoEnd
+PurcDataStart
+Dubai Electricity & Water Authority,100111222333003,03-10-2026,DEWA-7781,,1,Electricity October,1000.00,50.00,SR,XXX,0.00,0.00
+Cloud Co,,08-10-2026,CC-2026-10,,1,Cloud hosting,367.25,18.36,RC,USD,100.00,5.00
+Shenzhen Parts Ltd,,15-10-2026,SZP-889,101-26-0012345,1,Spare parts,20000.00,1000.00,RC,XXX,0.00,0.00
+Emirates,100300400500003,22-10-2026,EK-445,,1,Flight to London,2500.00,0.00,ZR,XXX,0.00,0.00
+Atlantis The Palm,100400500600003,05-11-2026,ATL-3321,,1,Client dinner,800.00,40.00,SR,XXX,0.00,0.00
+Ali Carpentry,,12-11-2026,AC-17,,1,Shelving,1200.00,0.00,OS,XXX,0.00,0.00
+Emirates NBD,100500600700003,18-11-2026,ENBD-1101,,1,Loan interest,150.00,0.00,EX,XXX,0.00,0.00
+Al Futtaim Facilities,100600700800003,25-11-2026,AFF-5521,,1,Office maintenance,3000.00,150.00,SR,XXX,0.00,0.00
+Dubai Electricity & Water Authority,100111222333003,05-12-2026,DEWA-CN-12,,1,Billing correction,-200.00,-10.00,SR,XXX,0.00,0.00
+Al Futtaim Facilities,100600700800003,12-12-2026,AFF-5521-D1,,1,Extra maintenance hours,500.00,25.00,SR,XXX,0.00,0.00
+PurcDataEnd,29317.25,1273.36,10
+SuppDataStart
+Oasis Retail LLC,100765432100003,05-10-2026,INV-00001,1,Laptop,8000.00,400.00,SR,,XXX,0.00,0.00
+Oasis Retail LLC,100765432100003,05-10-2026,INV-00001,2,Installation,500.00,25.00,SR,,XXX,0.00,0.00
+Globex Inc,,12-10-2026,INV-00002,1,Consulting abroad,3672.50,0.00,ZR,US,USD,1000.00,0.00
+Riyadh Foods Co,,20-10-2026,INV-00003,1,Dates,6250.00,0.00,ZR,SA,XXX,0.00,0.00
+Oasis Retail LLC,100765432100003,02-11-2026,INV-00004,1,Residential lease,60000.00,0.00,EX,,XXX,0.00,0.00
+Oasis Retail LLC,100765432100003,02-11-2026,INV-00004,2,Government fees,300.00,0.00,OS,,XXX,0.00,0.00
+Oasis Retail LLC,100765432100003,16-11-2026,INV-00005,1,Gift hampers,1200.00,60.00,SR,,XXX,0.00,0.00
+Oasis Retail LLC,100765432100003,20-11-2026,CN-00001,1,Laptop,-4000.00,-200.00,SR,,XXX,0.00,0.00
+Oasis Retail LLC,100765432100003,03-12-2026,INV-00006,1,Installation (additional hours),500.00,25.00,SR,,XXX,0.00,0.00
+SuppDataEnd,76422.50,310.00,9
+GLDataStart
+03-10-2026,1010,Bank,Dubai Electricity & Water Authority: Electricity October,Dubai Electricity & Water Authority,T000001,DEWA-7781,AP,0.00,1050.00,-1050.00
+03-10-2026,1300,VAT recoverable (input),Dubai Electricity & Water Authority: Electricity October,Dubai Electricity & Water Authority,T000001,DEWA-7781,AP,50.00,0.00,50.00
+03-10-2026,6200,Utilities,Dubai Electricity & Water Authority: Electricity October,Dubai Electricity & Water Authority,T000001,DEWA-7781,AP,1000.00,0.00,1000.00
+05-10-2026,1100,Accounts receivable,Invoice Oasis Retail LLC,Oasis Retail LLC,T000002,INV-00001,AR,8925.00,0.00,8925.00
+05-10-2026,2100,VAT payable (output),Invoice Oasis Retail LLC,Oasis Retail LLC,T000002,INV-00001,AR,0.00,425.00,-425.00
+05-10-2026,4000,Sales,Invoice Oasis Retail LLC,Oasis Retail LLC,T000002,INV-00001,AR,0.00,8500.00,-8500.00
+08-10-2026,1010,Bank,Cloud Co: Cloud hosting,Cloud Co,T000003,CC-2026-10,AP,0.00,367.25,-1417.25
+08-10-2026,1300,VAT recoverable (input),Cloud Co: Cloud hosting,Cloud Co,T000003,CC-2026-10,AP,18.36,0.00,68.36
+08-10-2026,2100,VAT payable (output),Cloud Co: Cloud hosting,Cloud Co,T000003,CC-2026-10,AP,0.00,18.36,-443.36
+08-10-2026,6800,Software and subscriptions,Cloud Co: Cloud hosting,Cloud Co,T000003,CC-2026-10,AP,367.25,0.00,367.25
+12-10-2026,1100,Accounts receivable,Invoice Globex Inc,Globex Inc,T000004,INV-00002,AR,3672.50,0.00,12597.50
+12-10-2026,4000,Sales,Invoice Globex Inc,Globex Inc,T000004,INV-00002,AR,0.00,3672.50,-12172.50
+15-10-2026,1010,Bank,Shenzhen Parts Ltd: Spare parts,Shenzhen Parts Ltd,T000005,SZP-889,AP,0.00,20000.00,-21417.25
+15-10-2026,1300,VAT recoverable (input),Shenzhen Parts Ltd: Spare parts,Shenzhen Parts Ltd,T000005,SZP-889,AP,1000.00,0.00,1068.36
+15-10-2026,2100,VAT payable (output),Shenzhen Parts Ltd: Spare parts,Shenzhen Parts Ltd,T000005,SZP-889,AP,0.00,1000.00,-1443.36
+15-10-2026,5000,Cost of sales,Shenzhen Parts Ltd: Spare parts,Shenzhen Parts Ltd,T000005,SZP-889,AP,20000.00,0.00,20000.00
+20-10-2026,1100,Accounts receivable,Invoice Riyadh Foods Co,Riyadh Foods Co,T000006,INV-00003,AR,6250.00,0.00,18847.50
+20-10-2026,4000,Sales,Invoice Riyadh Foods Co,Riyadh Foods Co,T000006,INV-00003,AR,0.00,6250.00,-18422.50
+22-10-2026,1010,Bank,Emirates: Flight to London,Emirates,T000007,EK-445,AP,0.00,2500.00,-23917.25
+22-10-2026,6400,Travel,Emirates: Flight to London,Emirates,T000007,EK-445,AP,2500.00,0.00,2500.00
+02-11-2026,1100,Accounts receivable,Invoice Oasis Retail LLC,Oasis Retail LLC,T000008,INV-00004,AR,60300.00,0.00,79147.50
+02-11-2026,4000,Sales,Invoice Oasis Retail LLC,Oasis Retail LLC,T000008,INV-00004,AR,0.00,60300.00,-78722.50
+05-11-2026,1010,Bank,Atlantis The Palm: Client dinner,Atlantis The Palm,T000009,ATL-3321,AP,0.00,840.00,-24757.25
+05-11-2026,6500,Entertainment,Atlantis The Palm: Client dinner,Atlantis The Palm,T000009,ATL-3321,AP,840.00,0.00,840.00
+12-11-2026,1010,Bank,Ali Carpentry: Shelving,Ali Carpentry,T000010,AC-17,AP,0.00,1200.00,-25957.25
+12-11-2026,7000,Office and supplies,Ali Carpentry: Shelving,Ali Carpentry,T000010,AC-17,AP,1200.00,0.00,1200.00
+16-11-2026,1100,Accounts receivable,Invoice Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,1260.00,0.00,80407.50
+16-11-2026,2100,VAT payable (output),Invoice Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,0.00,60.00,-1503.36
+16-11-2026,4000,Sales,Invoice Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,0.00,1200.00,-79922.50
+18-11-2026,1010,Bank,Emirates NBD: Loan interest,Emirates NBD,T000012,ENBD-1101,AP,0.00,150.00,-26107.25
+18-11-2026,7100,Bank charges,Emirates NBD: Loan interest,Emirates NBD,T000012,ENBD-1101,AP,150.00,0.00,150.00
+20-11-2026,1100,Accounts receivable,Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,0.00,4200.00,76207.50
+20-11-2026,2100,VAT payable (output),Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,200.00,0.00,-1303.36
+20-11-2026,4000,Sales,Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,4000.00,0.00,-75922.50
+25-11-2026,1010,Bank,Al Futtaim Facilities: Office maintenance,Al Futtaim Facilities,T000014,AFF-5521,AP,0.00,3150.00,-29257.25
+25-11-2026,1300,VAT recoverable (input),Al Futtaim Facilities: Office maintenance,Al Futtaim Facilities,T000014,AFF-5521,AP,90.00,0.00,1158.36
+25-11-2026,7000,Office and supplies,Al Futtaim Facilities: Office maintenance,Al Futtaim Facilities,T000014,AFF-5521,AP,3060.00,0.00,4260.00
+03-12-2026,1100,Accounts receivable,Invoice Oasis Retail LLC,Oasis Retail LLC,T000015,INV-00006,AR,525.00,0.00,76732.50
+03-12-2026,2100,VAT payable (output),Invoice Oasis Retail LLC,Oasis Retail LLC,T000015,INV-00006,AR,0.00,25.00,-1328.36
+03-12-2026,4000,Sales,Invoice Oasis Retail LLC,Oasis Retail LLC,T000015,INV-00006,AR,0.00,500.00,-76422.50
+05-12-2026,1010,Bank,Dubai Electricity & Water Authority: Billing correction,Dubai Electricity & Water Authority,T000016,DEWA-CN-12,AP Credit Note,210.00,0.00,-29047.25
+05-12-2026,1300,VAT recoverable (input),Dubai Electricity & Water Authority: Billing correction,Dubai Electricity & Water Authority,T000016,DEWA-CN-12,AP Credit Note,0.00,10.00,1148.36
+05-12-2026,6200,Utilities,Dubai Electricity & Water Authority: Billing correction,Dubai Electricity & Water Authority,T000016,DEWA-CN-12,AP Credit Note,0.00,200.00,800.00
+10-12-2026,1010,Bank,Payment received: Oasis Retail LLC,Oasis Retail LLC,T000017,INV-00001,Cash Receipt,4725.00,0.00,-24322.25
+10-12-2026,1100,Accounts receivable,Payment received: Oasis Retail LLC,Oasis Retail LLC,T000017,INV-00001,Cash Receipt,0.00,4725.00,72007.50
+12-12-2026,1010,Bank,Al Futtaim Facilities: Extra maintenance hours,Al Futtaim Facilities,T000018,AFF-5521-D1,AP,0.00,525.00,-24847.25
+12-12-2026,1300,VAT recoverable (input),Al Futtaim Facilities: Extra maintenance hours,Al Futtaim Facilities,T000018,AFF-5521-D1,AP,15.00,0.00,1163.36
+12-12-2026,7000,Office and supplies,Al Futtaim Facilities: Extra maintenance hours,Al Futtaim Facilities,T000018,AFF-5521-D1,AP,510.00,0.00,4770.00
+GLDataEnd,120868.11,120868.11,48,AED

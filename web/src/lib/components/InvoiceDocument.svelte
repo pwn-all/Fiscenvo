@@ -20,13 +20,21 @@
 			? bi('p.quote')
 			: invoice.kind === 'credit_note'
 				? bi(invoice.type_code === '81' ? 'p.credit_note_out_of_scope' : 'p.credit_note')
-				: invoice.type_code === '480'
+				: invoice.debit_note
+					? bi(invoice.type_code === '480' ? 'p.debit_note_out_of_scope' : invoice.b2c ? 'p.debit_note_simplified' : 'p.debit_note')
+					: invoice.type_code === '480'
 					? bi('p.invoice_out_of_scope')
 					: invoice.b2c
 						? bi('p.simplified_tax_invoice')
 						: bi('p.tax_invoice')
 	);
+	// What a credit note corrects or a debit note adds to.
+	const ref = $derived(invoice.kind === 'credit_note' ? invoice.credit_note : invoice.debit_note);
 	const buyer = $derived(invoice.customer);
+	// Executive Regulation Art. 59(1)(l): one statement per clause of Decree-Law Art. 48 among the reverse-charge lines.
+	const rcKeys = $derived(
+		isQuote ? [] : [...new Set(invoice.lines.filter((l) => l.tax_category === 'AE').map((l) => (l.rc_goods_type?.startsWith('DL8.48.3.') ? 'p.rc.3' : 'p.rc.8') as Key))]
+	);
 	const foreign = $derived(invoice.currency !== 'AED');
 	const addr = (a?: Address) =>
 		a ? [a.building, a.street, a.additional, a.city, a.region, a.po_box ? `P.O. Box ${a.po_box}` : '', a.country !== 'AE' ? a.country : ''].filter(Boolean).join(', ') : '';
@@ -76,13 +84,13 @@
 			{#if invoice.due_date}<dt>{@render L(isQuote ? 'p.valid_until' : 'p.due_date')}</dt><dd>{day(invoice.due_date)}</dd>{/if}
 			{#if invoice.supply_date}<dt>{@render L('p.supply_date')}</dt><dd>{day(invoice.supply_date)}</dd>{/if}
 			{#if invoice.purchase_order}<dt>{@render L('p.po')}</dt><dd class="mono">{invoice.purchase_order}</dd>{/if}
-			{#if invoice.credit_note?.original_number}
+			{#if ref?.original_number}
 				<dt>{@render L('p.original_invoice')}</dt>
-				<dd class="mono">{invoice.credit_note.original_number} {day(invoice.credit_note.original_issue_date)}</dd>
+				<dd class="mono">{ref.original_number} {day(ref.original_issue_date)}</dd>
 			{/if}
-			{#if invoice.credit_note}
+			{#if ref}
 				<dt>{@render L('p.reason')}</dt>
-				<dd>{en[`cr.${invoice.credit_note.reason_code}` as keyof typeof en]} / <span lang="ar">{ar[`cr.${invoice.credit_note.reason_code}` as keyof typeof en]}</span>{#if invoice.credit_note.reason}<br />{invoice.credit_note.reason}{/if}</dd>
+				<dd>{en[`cr.${ref.reason_code}` as keyof typeof en]} / <span lang="ar">{ar[`cr.${ref.reason_code}` as keyof typeof en]}</span>{#if ref.reason}<br />{ref.reason}{/if}</dd>
 			{/if}
 			{#if foreign}<dt>{@render L('p.exchange_rate')}</dt><dd class="mono">1 {invoice.currency} = {invoice.exchange_rate} AED</dd>{/if}
 		</dl>
@@ -120,6 +128,10 @@
 
 	<section class="bottom">
 		<div class="notes">
+			{#each rcKeys as k (k)}
+				{@const b = bi(k)}
+				<p class="rc strong">{b.en}<br /><span lang="ar" dir="rtl">{b.ar}</span></p>
+			{/each}
 			{#if seller.bank?.iban}
 				<div class="cap">{@render L('p.bank')}</div>
 				<div>{seller.bank.bank_name ?? ''} {seller.bank.account_name ? `· ${seller.bank.account_name}` : ''}</div>
@@ -162,6 +174,12 @@
 <style>
 	.link {
 		overflow-wrap: anywhere;
+	}
+	.rc {
+		margin: 0 0 10px;
+	}
+	.rc span {
+		display: block;
 	}
 	.paper {
 		position: relative;
