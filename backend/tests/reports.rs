@@ -413,3 +413,230 @@ async fn management_packs_schedule_and_send() {
     ceo.ok("DELETE", &format!("{packs}/{id}"), None).await;
     assert_eq!(ceo.ok("GET", &packs, None).await, json!([]));
 }
+
+/// Invoice amounts in AED add up as the ledger posts them; a customer's balance counts open credit.
+#[tokio::test]
+async fn report_amounts_match_the_books() {
+    let Some((_, app, inbox)) = setup().await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let (mut ceo, base, _) = owner(&app, &inbox, &run_id()).await;
+    let m = first_of_last_month();
+    let oasis = customer(&mut ceo, &base, "Oasis", "100765432100003").await;
+    let gulf = customer(&mut ceo, &base, "Gulf", "100222333444003").await;
+    // USD 9.00 + 0.45 VAT at 3.6725: total AED 34.71 and VAT 1.65, so the net is 33.06 (not 33.05).
+    sell(&mut ceo, &base, &gulf, m + Duration::days(1), "USD", "9").await;
+    let reports = format!("{base}/custom-reports");
+    let listing = json!({ "name": "AED", "source": "invoices", "columns": ["number", "net_aed", "vat_aed", "total_aed"],
+                          "filters": { "customer": [gulf] } });
+    let out = ceo.ok("POST", &format!("{reports}/preview"), Some(listing)).await;
+    assert_eq!(out["rows"][0].as_array().unwrap()[1..], [json!("33.06"), json!("1.65"), json!("34.71")], "{out}");
+
+    // Paid in full, then credited in full: the customer is in credit, with another invoice still open.
+    let paid = sell(&mut ceo, &base, &oasis, m + Duration::days(2), "AED", "1000").await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{paid}/payments"),
+        Some(json!({ "date": (m + Duration::days(3)).to_string(), "amount": "1050", "method": "30" })),
+    )
+    .await;
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{paid}/credit-note"), None).await;
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{}/issue", cn["id"].as_str().unwrap()), None).await;
+    assert_eq!(cn["totals"]["due"], "1050.00", "an open credit: {cn}");
+    sell(&mut ceo, &base, &oasis, m + Duration::days(4), "AED", "500").await;
+    let customers = json!({ "name": "Balances", "source": "customers", "columns": ["customer", "revenue_aed", "balance_aed"],
+                            "filters": { "customer": [oasis, gulf] }, "sort": { "field": "customer", "desc": false } });
+    let out = ceo.ok("POST", &format!("{reports}/preview"), Some(customers)).await;
+    assert_eq!(out["rows"], json!([["Gulf", "33.06", "34.71"], ["Oasis", "500.00", "-525.00"]]), "{out}");
+}
+
+/// The workbook attached to a raw message, as text (a stored zip: its XML is readable).
+fn workbook(raw: &str) -> String {
+    use base64::Engine;
+    let part = raw.split("\n--").find(|p| p.contains("spreadsheetml.sheet")).expect("a workbook");
+    let clean: String = part.split_once("\n\n").unwrap().1.chars().filter(|c| !c.is_whitespace()).collect();
+    String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(clean).unwrap()).into_owned()
+}
+
+/// Members get the books as their role sees them (payroll for owners and admins only), members without
+/// key access get nothing, and a pack with no tables left is not sent.
+#[tokio::test]
+async fn management_packs_follow_each_recipients_role() {
+    let Some((db, app, inbox)) = setup().await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let run = run_id();
+    let (mut ceo, base, ceo_email) = owner(&app, &inbox, &run).await;
+    let mut accountant = member(&app, &mut ceo, &base, &inbox, "accountant").await;
+    member(&app, &mut ceo, &base, &inbox, "viewer").await;
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await["members"].clone();
+    let who = |role: &str| members.as_array().unwrap().iter().find(|x| x["role"] == role).unwrap().clone();
+    let (acct, viewer) = (who("accountant"), who("viewer"));
+    let m = first_of_last_month();
+    let employee = json!({
+        "name": "Ravi Kumar", "person_id": "12345678", "nationality": "IN", "designation": "Engineer",
+        "joining_date": "2023-01-01", "routing_code": "803320101", "iban": "AE070331234567890123456",
+        "basic": "6000", "housing": "2000", "transport": "500", "other_allowances": "0"
+    });
+    ceo.ok("POST", &format!("{base}/employees"), Some(employee)).await;
+    let month = format!("{:04}-{:02}", m.year(), u8::from(m.month()));
+    let pay = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": month }))).await;
+    ceo.ok("POST", &format!("{base}/payroll/runs/{}/approve", pay["id"].as_str().unwrap()), None).await;
+    let wages = ceo
+        .ok(
+            "POST",
+            &format!("{base}/custom-reports"),
+            Some(json!({ "name": "Wages", "source": "payroll", "columns": ["employee", "net"] })),
+        )
+        .await;
+
+    let packs = format!("{base}/report-packs");
+    let cfo = format!("cfo-{run}@board.test");
+    let pack = ceo
+        .ok(
+            "POST",
+            &packs,
+            Some(json!({
+                "name": "Board pack", "reports": [wages["id"]], "standard": ["profit_and_loss"], "period": "last_month",
+                "schedule": { "every": "month", "day": 1 }, "formats": ["xlsx"], "emails": [cfo],
+                "members": [who("owner")["user_id"], acct["user_id"], viewer["user_id"]]
+            })),
+        )
+        .await;
+    let id = pack["id"].as_str().unwrap();
+    let sent = ceo.ok("POST", &format!("{packs}/{id}/email"), None).await;
+    assert_eq!((sent["status"].as_str(), sent["recipients"].as_u64()), (Some("sent"), Some(4)), "{sent}");
+    let mail_to = |address: &str| -> Vec<String> {
+        let pack = |raw: &String| common::decode_mail(raw).contains("management pack \"Board pack\"");
+        inbox.lock().unwrap().iter().filter(|raw| raw.contains(address) && pack(raw)).cloned().collect()
+    };
+    for address in [ceo_email.as_str(), cfo.as_str()] {
+        let raw = &mail_to(address)[0];
+        assert!(common::decode_mail(raw).contains("1. Wages"), "{address} gets the payroll report");
+        let book = workbook(raw);
+        assert!(book.contains("Salaries and wages") && book.contains("Ravi Kumar"), "{address}: {book}");
+    }
+    for member in [&acct, &viewer] {
+        let address = member["email"].as_str().unwrap().to_lowercase();
+        let raw = &mail_to(&address)[0];
+        let body = common::decode_mail(raw);
+        assert!(!body.contains("Wages") && body.contains("1. Profit and loss"), "{address}: {body}");
+        let book = workbook(raw);
+        assert!(!book.contains("Salaries and wages") && !book.contains("Ravi Kumar"), "{address}: {book}");
+    }
+
+    // A member whose key access waits for an admin's re-grant (after a password reset) is skipped.
+    sqlx::query("UPDATE memberships SET wrapped_dek = NULL WHERE user_id = $1::uuid")
+        .bind(viewer["user_id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let sent = ceo.ok("POST", &format!("{packs}/{id}/email"), None).await;
+    assert_eq!((sent["status"].as_str(), sent["recipients"].as_u64()), (Some("sent"), Some(3)), "{sent}");
+    assert_eq!(mail_to(&viewer["email"].as_str().unwrap().to_lowercase()).len(), 1, "no second pack");
+
+    // Payroll only: nothing left for the accountant, so no empty workbook goes out.
+    let only = json!({
+        "name": "Board pack", "reports": [wages["id"]], "period": "last_month", "schedule": { "every": "month", "day": 1 },
+        "formats": ["xlsx"], "members": [who("owner")["user_id"], acct["user_id"]]
+    });
+    ceo.ok("PUT", &format!("{packs}/{id}"), Some(only)).await;
+    let before = mail_to(acct["email"].as_str().unwrap()).len();
+    let sent = ceo.ok("POST", &format!("{packs}/{id}/email"), None).await;
+    assert_eq!((sent["status"].as_str(), sent["error"].as_str()), (Some("partial"), Some("build_failed")), "{sent}");
+    assert_eq!(mail_to(acct["email"].as_str().unwrap()).len(), before);
+    ceo.ok("DELETE", &format!("{base}/custom-reports/{}", wages["id"].as_str().unwrap()), None).await;
+    let sent = ceo.ok("POST", &format!("{packs}/{id}/email"), None).await;
+    assert_eq!((sent["status"].as_str(), sent["error"].as_str()), (Some("failed"), Some("build_failed")), "{sent}");
+
+    // An accountant's edit cannot make an admin's pack carry payroll: a saved report shows at most what
+    // its last saver sees, until an owner or admin saves it again.
+    let reports = format!("{base}/custom-reports");
+    let sales =
+        json!({ "name": "Ledger", "source": "invoices", "group_by": "customer", "aggregates": [{ "func": "count" }] });
+    let report = ceo.ok("POST", &reports, Some(sales)).await["id"].as_str().unwrap().to_string();
+    let ledger = json!({ "name": "Ledger", "source": "postings", "group_by": "account",
+                         "aggregates": [{ "func": "sum", "field": "debit" }] });
+    let pack = json!({ "name": "Ledger pack", "reports": [report], "period": "last_month", "formats": ["xlsx"],
+                       "schedule": { "every": "month", "day": 1 }, "members": [who("owner")["user_id"]], "emails": [cfo] });
+    let ledger_pack = ceo.ok("POST", &packs, Some(pack)).await["id"].as_str().unwrap().to_string();
+    // The latest workbook of this pack for the owner and for the outside address.
+    let books = || -> [String; 2] {
+        let mine = |raw: &&String| common::decode_mail(raw).contains("management pack \"Ledger pack\"");
+        let all: Vec<String> = inbox.lock().unwrap().iter().filter(mine).cloned().collect();
+        [&ceo_email, &cfo].map(|address| workbook(all.iter().rfind(|raw| raw.contains(address.as_str())).unwrap()))
+    };
+    accountant.ok("PUT", &format!("{reports}/{report}"), Some(ledger.clone())).await;
+    assert_eq!(ceo.ok("POST", &format!("{packs}/{ledger_pack}/email"), None).await["status"], "sent");
+    for book in books() {
+        assert!(book.contains("Sum of Debit") && !book.contains("Salaries and wages"), "{book}");
+    }
+    ceo.ok("PUT", &format!("{reports}/{report}"), Some(ledger)).await;
+    assert_eq!(ceo.ok("POST", &format!("{packs}/{ledger_pack}/email"), None).await["status"], "sent");
+    for book in books() {
+        assert!(book.contains("Salaries and wages"), "{book}");
+    }
+}
+
+/// Concurrent automation runs send a due pack once; one pack's error does not stop the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn management_packs_are_claimed_once() {
+    let Some((db, app, inbox)) = setup().await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let (mut ceo, base, ceo_email) = owner(&app, &inbox, &run_id()).await;
+    let mut acct = member(&app, &mut ceo, &base, &inbox, "accountant").await;
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let me =
+        members["members"].as_array().unwrap().iter().find(|x| x["email"] == ceo_email.as_str()).unwrap()["user_id"]
+            .clone();
+    let packs = format!("{base}/report-packs");
+    let mut ids = Vec::new();
+    for name in ["Weekly VAT", "Weekly cash"] {
+        let p = json!({ "name": name, "standard": ["vat_summary"], "period": "last_month",
+                        "schedule": { "every": "week", "weekday": 1 }, "members": [me], "formats": ["xlsx"] });
+        ids.push(ceo.ok("POST", &packs, Some(p)).await["id"].as_str().unwrap().to_string());
+    }
+    let due = || async {
+        sqlx::query("UPDATE report_packs SET next_run = $2 WHERE id = ANY($1::uuid[])")
+            .bind(&ids)
+            .bind(invoices::today() - Duration::days(3))
+            .execute(&db)
+            .await
+            .unwrap();
+    };
+    due().await;
+    let path = format!("{base}/automation/run");
+    let runs = (0..12u64).map(|i| {
+        let (app, req) = (app.clone(), acct.request("POST", &path, "", true));
+        async move {
+            tokio::time::sleep(std::time::Duration::from_micros(400 * i)).await;
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["packs"]["sent"].as_u64().unwrap()
+        }
+    });
+    let sent: u64 = futures_util::future::join_all(runs).await.into_iter().sum();
+    let deliveries: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM report_pack_deliveries WHERE pack_id = ANY($1::uuid[])")
+            .bind(&ids)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!((sent, deliveries), (2, 2), "each due pack once");
+
+    // A broken company mail setting fails both packs, not the automation run.
+    due().await;
+    let cid = base.rsplit('/').next().unwrap();
+    sqlx::query("UPDATE companies SET smtp_enc = '\\x00'::bytea WHERE id = $1::uuid")
+        .bind(cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    let auto = acct.ok("POST", &path, None).await;
+    assert_eq!(auto["packs"], json!({ "sent": 0, "failed": 2 }), "{auto}");
+}

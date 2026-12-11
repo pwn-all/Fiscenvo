@@ -269,19 +269,21 @@ fn vat_sheet(figures: &Value, note: String) -> Sheet {
     s
 }
 
-/// Every table of the pack for `[from, to]`. Saved reports use the pack's period instead of their own
-/// (unless their source has no dates); reports deleted since are skipped.
+/// Every table of the pack for `[from, to]` as `ctx.role` sees the books (saved reports: at most as
+/// their last saver does). Saved reports use the pack's period instead of their own (unless their source
+/// has no dates); reports deleted since, and payroll reports below admin, are skipped.
 async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Date) -> AppResult<Vec<Sheet>> {
     let mut sheets = Vec::new();
     let saved = reports::load_all(st, ctx).await?;
     for id in &p.reports {
-        let Some(r) = saved.iter().find(|r| r.id == *id) else { continue };
+        let Some(r) = saved.iter().find(|r| r.id == *id && reports::allowed(&r.def, ctx.role)) else { continue };
         let mut def = r.def.clone();
         if reports::source(&def.source).is_some_and(|s| s.date.is_some()) {
             def.filters.period = Some("custom".into());
             (def.filters.from, def.filters.to) = (Some(from.to_string()), Some(to.to_string()));
         }
-        let out = reports::execute(st, ctx, &def, reports::MAX_ROWS).await?;
+        let view = CompanyCtx { role: ctx.role.min(def.saver()), ..ctx.clone() };
+        let out = reports::execute(st, &view, &def, reports::MAX_ROWS).await?;
         sheets.push(reports::to_sheet(&def.name, &out));
     }
     if p.standard.is_empty() {
@@ -460,19 +462,23 @@ async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, new: bool
 // Delivery
 // ---------------------------------------------------------------------------
 
-/// Member addresses (current members only) and the outside ones, without duplicates.
-async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<Vec<String>> {
-    let mut to: Vec<String> = sqlx::query_scalar(
-        "SELECT lower(u.email) FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND m.user_id = ANY($2) ORDER BY 1",
+/// Member addresses with their role (current members with key access only: not someone who left or
+/// awaits an admin's re-grant after a password reset), then the outside ones, without duplicates.
+/// Outside addresses were set by an owner or admin and get their view.
+async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<Vec<(String, Role)>> {
+    let members: Vec<(String, String)> = sqlx::query_as(
+        "SELECT lower(u.email), m.role FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND m.user_id = ANY($2) AND m.wrapped_dek IS NOT NULL ORDER BY 1",
     )
     .bind(ctx.id)
     .bind(&p.members)
     .fetch_all(&st.db)
     .await?;
+    let mut to: Vec<(String, Role)> =
+        members.into_iter().map(|(e, r)| (e, Role::parse(&r).unwrap_or(Role::Viewer).min(Role::Admin))).collect();
     for e in &p.emails {
-        if !to.contains(e) {
-            to.push(e.clone());
+        if !to.iter().any(|(x, _)| x == e) {
+            to.push((e.clone(), Role::Admin));
         }
     }
     Ok(to)
@@ -490,6 +496,9 @@ async fn render(
     company: &str,
 ) -> AppResult<(String, Vec<String>, Vec<Attachment>)> {
     let sheets = build(st, ctx, p, from, to).await?;
+    if sheets.is_empty() {
+        return Err(AppError::internal("no tables left")); // a workbook without sheets is a corrupt file
+    }
     let title = format!("{} {from} – {to}", p.name);
     let contents = sheets.iter().enumerate().map(|(i, s)| format!("{}. {}", i + 1, s.title)).collect();
     let base = reports::file_name(&p.name);
@@ -508,9 +517,6 @@ async fn render(
 /// recipients never see each other's addresses). Records the delivery: status, period and recipient
 /// count, never figures or addresses.
 async fn deliver(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, on: Date, trigger: &str) -> AppResult<Value> {
-    // A pack holds what an owner or admin set up (payroll costs included), whoever's visit produced
-    // it; that member gets only the delivery status back.
-    let ctx = &CompanyCtx { role: ctx.role.max(Role::Admin), ..ctx.clone() };
     let (from, to) = period(&p.period, on, ledger::year_end_month(st, ctx).await?);
     let addresses = recipients(st, ctx, p).await?;
     let profile = ctx.profile(&st.db).await?;
@@ -518,12 +524,24 @@ async fn deliver(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, on: Dat
     let (status, error) = match (crate::smtp::mailer(st, ctx).await?, addresses.is_empty()) {
         (None, _) => ("failed", Some("email_off")),
         (_, true) => ("failed", Some("no_recipients")),
-        (Some(mailer), false) => match render(st, ctx, p, from, to, &company).await {
-            Err(e) => {
-                tracing::warn!("management pack {id} could not be built: {e:?}");
-                ("failed", Some("build_failed"))
+        (Some(mailer), false) => {
+            // Built once per recipient role, whoever's visit produced it (they get only the status
+            // back): payroll goes to owners and admins and the outside addresses they chose.
+            let mut by_role: BTreeMap<Role, Vec<&String>> = BTreeMap::new();
+            for (address, role) in &addresses {
+                by_role.entry(*role).or_default().push(address);
             }
-            Ok((title, contents, attachments)) => {
+            let (mut failed, mut error) = (0, None);
+            for (role, group) in by_role {
+                let (title, contents, attachments) =
+                    match render(st, &CompanyCtx { role, ..ctx.clone() }, p, from, to, &company).await {
+                        Ok(built) => built,
+                        Err(e) => {
+                            tracing::warn!("management pack {id} could not be built: {e:?}");
+                            (failed, error) = (failed + group.len(), error.or(Some("build_failed")));
+                            continue;
+                        }
+                    };
                 let body = format!(
                     "{company}: management pack \"{}\" for {from} – {to} is attached.\n\n{}\n\n\
                      Amounts are in AED from the books unless a report shows another currency.\n\n\
@@ -532,8 +550,7 @@ async fn deliver(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, on: Dat
                     contents.join("\n"),
                     p.name
                 );
-                let mut failed = 0;
-                for address in &addresses {
+                for address in group {
                     let message = Outgoing {
                         to: vec![address.clone()],
                         cc: Vec::new(),
@@ -545,16 +562,16 @@ async fn deliver(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, on: Dat
                     };
                     if let Err(e) = mailer.send_full(&message).await {
                         tracing::warn!("management pack {id} to one recipient failed: {e}");
-                        failed += 1;
+                        (failed, error) = (failed + 1, error.or(Some("send_failed")));
                     }
                 }
-                match failed {
-                    0 => ("sent", None),
-                    n if n == addresses.len() => ("failed", Some("send_failed")),
-                    _ => ("partial", Some("send_failed")),
-                }
             }
-        },
+            match failed {
+                0 => ("sent", None),
+                n if n == addresses.len() => ("failed", error),
+                _ => ("partial", error),
+            }
+        }
     };
     let delivery = Uuid::now_v7();
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -584,7 +601,8 @@ async fn deliver(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, on: Dat
 }
 
 /// Due packs: each is claimed by moving its next run on (so two visits never send it twice), then sent
-/// once for the latest scheduled day; days missed while nobody opened the app are not sent again.
+/// once for the latest scheduled day; days missed while nobody opened the app are not sent again, nor
+/// is a claimed run whose sending failed.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     if ctx.role < Role::Accountant {
         return Ok(json!({}));
@@ -600,9 +618,10 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         return Ok(json!({ "sent": 0, "failed": 0 }));
     }
     for pack in load_all(st, ctx).await?.into_iter().filter(|p| due.contains(&p.id)) {
-        let claimed = sqlx::query("UPDATE report_packs SET next_run = $3 WHERE id = $1 AND next_run = $2")
+        // Still due, not "unchanged": a visit that read `due` before another claimed it loads the new date.
+        let claimed = sqlx::query("UPDATE report_packs SET next_run = $3 WHERE id = $1 AND next_run <= $2")
             .bind(pack.id)
-            .bind(pack.next_run)
+            .bind(today)
             .bind(next_after(&pack.def.schedule, today))
             .execute(&st.db)
             .await?
@@ -611,8 +630,15 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             continue; // another request is sending it
         }
         let on = last_on_or_before(&pack.def.schedule, today);
-        let d = deliver(st, ctx, pack.id, &pack.def, on, "schedule").await?;
-        if d["status"] == "sent" { sent += 1 } else { failed += 1 }
+        match deliver(st, ctx, pack.id, &pack.def, on, "schedule").await {
+            Ok(d) if d["status"] == "sent" => sent += 1,
+            Ok(_) => failed += 1,
+            Err(e) => {
+                // One pack's error (e.g. unreadable mail settings) must not stop the others or the run.
+                tracing::warn!("management pack {} could not be sent: {e:?}", pack.id);
+                failed += 1;
+            }
+        }
     }
     Ok(json!({ "sent": sent, "failed": failed }))
 }

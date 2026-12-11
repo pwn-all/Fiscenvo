@@ -21,10 +21,10 @@ against that list on the server (`reports::check`); anything else is a `422` fie
 
 | Source | One row per | Notes |
 | --- | --- | --- |
-| `invoices` | invoice or credit note (drafts included) | status `draft`, `unpaid`, `partial`, `paid`, `overdue`; credit notes count negative; AED at the document's rate |
+| `invoices` | invoice or credit note (drafts included) | status `draft`, `unpaid`, `partial`, `paid`, `overdue`; credit notes count negative; AED at the document's rate, net (AED) = total (AED) − VAT (AED) as the ledger posts it |
 | `expenses` | booked expense | expenses waiting for approval or rejected stay out, as in the books; supplier credit notes count negative |
 | `payments` | payment received on an issued invoice | applied credit notes are not payments |
-| `customers` | customer | issued invoices, revenue (net of VAT and credit notes) and balance due; no dates |
+| `customers` | customer | issued invoices, revenue (net of VAT and credit notes, as posted) and balance due (open invoices less open credit notes, so negative when the customer is in credit); no dates |
 | `postings` | debit or credit line of the ledger | on the company's accounting basis; payroll postings only for owners and admins, as in every ledger report |
 | `vat` | VAT category of an issued document, or an expense | documents by tax point, expenses by date, without documents brought over from another app (as the VAT return counts them) |
 | `time` | time entry | hours, billable value (project currency), cost (AED), status `unbilled`, `billed`, `non_billable`, `running` |
@@ -86,7 +86,8 @@ admins: others get `403` when building one and `404` for a saved one.
 | GET | `/custom-reports/:id/export?format=csv\|xlsx\|pdf` | accountant | the file; `422 format: invalid` |
 
 ```ts
-type SavedReport = ReportDef & { id: string; updated_at: string };
+type SavedReport = ReportDef & { id: string; updated_at: string;
+  saved_by: "owner" | "admin" | "accountant" | null };   // role of whoever last saved it; set by the server
 type Output = {
   columns: { key: string; field: string; func: "sum" | "count" | "avg" | null;
              kind: "text" | "date" | "money" | "amount" | "number"; label: string }[];
@@ -127,22 +128,32 @@ reports in a pack use this period instead of their own (except sources without d
 **Schedule**: weekly on a weekday (1 Monday … 7 Sunday) or monthly on day 1–28. `next_run` is the first
 scheduled day after the day the pack was saved.
 
-**Recipients**: members (current members only; someone who left is skipped) and outside addresses, at
-most 20 in total. Each recipient gets their own message, so outside recipients never see other
-addresses. **Formats**: one PDF with every table, and/or one workbook with a sheet per table.
+**Recipients**: members (current members with key access; someone who left, or whose access awaits an
+admin's re-grant after a password reset, is skipped) and outside addresses, at most 20 in total. Each
+recipient gets their own message, so outside recipients never see other addresses. **Formats**: one
+PDF with every table, and/or one workbook with a sheet per table.
 
 ### When packs are sent
 
 The server holds no company key on its own, so packs go out from `POST /api/companies/:cid/automation/run`:
 the app calls it when a member (accountant or above) opens the company, and a scheduler can call it with
 a full-scope API token. A due pack (`next_run` on or before today) is claimed by moving `next_run` to the
-next scheduled day in one conditional update, so two visits or two instances never send it twice, then
-sent once for the latest scheduled day. Scheduled days missed while nobody opened the app are not sent
-again.
+next scheduled day in one conditional update (`… WHERE next_run <= today`), so two visits or two
+instances never send it twice, then sent once for the latest scheduled day. Scheduled days missed while
+nobody opened the app are not sent again, nor is a claimed run that failed; one pack's failure does not
+stop the others or the automation run.
 
-A pack holds what an owner or admin set up: it is built with an admin's view of the books (payroll
-postings included) whoever's visit produced it. That member gets only counts back
-(`{"packs": {"sent": n, "failed": n}}`), never the content.
+Whoever's visit produced it, each recipient gets the pack as their role sees the books: payroll (payroll
+reports, and payroll postings in the statements and in ledger reports) goes only to owners and admins
+and to the outside addresses, which only an owner or admin can set. Accountants and viewers get the
+pack without payroll reports and with the books as their ledger reports show them. A saved report in a
+pack shows at most what its last saver sees (`saved_by`; reports saved before it was recorded count as
+an accountant's, payroll reports as an admin's), so an accountant who edits a report an admin's pack
+uses (e.g. switches it to `postings`) cannot make the pack carry payroll until an owner or admin saves it
+again. The visiting member
+gets only counts back (`{"packs": {"sent": n, "failed": n}}`), never the content. A pack with no table
+left for a recipient (every saved report deleted, or only payroll reports for an accountant) is not
+sent to them: the delivery is `failed` or `partial` with `build_failed`.
 
 Mail goes through the company's SMTP server when one is configured, else the instance server
 (`mail.rs`, `smtp.rs`). Without either the delivery is recorded as `failed` with `email_off`.
