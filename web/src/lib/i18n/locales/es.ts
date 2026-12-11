@@ -2773,9 +2773,9 @@ export const es: Record<string, string> = {
   "mig.src.qbo": "QuickBooks Online",
   "mig.src.xero": "Xero",
   "mig.src.tally": "Tally (exportación XML)",
-  "mig.not_configured": "No configurado en este servidor",
+  "mig.not_configured": "Sin configurar",
   "mig.not_configured_hint":
-    "El operador del servidor conecta cada aplicación una sola vez (docs/MIGRATION.md).",
+    "El propietario o el administrador pueden registrar la aplicación en Configuración → Servicios, o bien el operador del servidor de cada empresa (docs/MIGRATION.md).",
   "mig.cutover": "Fecha de corte",
   "mig.zoho_dc": "Centro de datos de Zoho",
   "mig.sandbox": "Empresa sandbox de QuickBooks",
@@ -2866,7 +2866,7 @@ export const es: Record<string, string> = {
     "Esto se liquidó antes de la migración y forma parte del saldo inicial.",
   "err.busy":
     "Hay otra importación en curso para esta empresa. Inténtelo de nuevo en un momento.",
-  "v.not_configured": "No configurado en este servidor",
+  "v.not_configured": "Sin configurar",
   "sev.title": "Actividad de seguridad reciente",
   "sev.hint":
     "Inicios de sesión y cambios en la seguridad de su cuenta. Si algo no le resulta familiar, cambie su contraseña y cierre las sesiones que no reconozca. También le avisamos por correo electrónico de los eventos importantes.",
@@ -2991,7 +2991,7 @@ export const es: Record<string, string> = {
   "msg.consent":
     "Soy propietario o administrador de esta empresa y acepto que: los mensajes al bot pasan por los servidores de Telegram o de Meta (WhatsApp) y, en el caso de los bots, no están cifrados de extremo a extremo; una vez vinculado un chat con su código de un solo uso, y mientras siga vinculado, este servidor de Fiscenvo puede abrir los datos de esta empresa para responderle, sin que nadie haya iniciado sesión (un código que nunca se usa no otorga nada al servidor); los vínculos se pueden revocar en cualquier momento, y al desactivar esta función se desconectan todos los chats y se rota la clave de la empresa.",
   "msg.no_bot":
-    "En este momento no hay ningún bot de Telegram ni de WhatsApp configurado en este servidor, por lo que no se pueden vincular chats nuevos. Los chats vinculados ya no reciben respuestas; aún puede desconectarlos o desactivar esta función.",
+    "Actualmente no hay ningún bot de Telegram ni de WhatsApp configurado (Configuración → Servicios, o por parte del operador del servidor), por lo que no se pueden vincular nuevos chats. Los chats vinculados ya no reciben respuestas; no obstante, aún puede desconectarlos o desactivar esta función.",
   "msg.turn_on": "Activar para esta empresa",
   "msg.turn_off": "Desactivar para esta empresa",
   "msg.admin_only":
@@ -3424,7 +3424,7 @@ export const es: Record<string, string> = {
   "call.hours":
     "Las llamadas telefónicas se realizan entre las {start}:00 y las {end}:00, hora de los EAU, como máximo una vez al día por número y nunca a números de la lista de exclusión de llamadas.",
   "call.no_phone":
-    "Las llamadas telefónicas no están configuradas en este servidor (el operador conecta una cuenta de Twilio). Aun así, puede hacer una llamada de prueba en el navegador.",
+    "Las llamadas telefónicas no están configuradas: el propietario o el administrador pueden añadir una cuenta de Twilio en «Configuración» → «Servicios». No obstante, puede realizar una llamada de prueba en el navegador.",
   "call.no_realtime":
     "Las llamadas requieren OpenAI, Google o xAI (Grok) como proveedor de IA, por sus modelos de voz en tiempo real. Cámbielo en Configuración → Asistente de IA.",
   "call.no_ai":
@@ -3483,7 +3483,7 @@ export const es: Record<string, string> = {
   "err.call_rejected": "Este cliente rechazó las llamadas.",
   "err.opted_out": "Este cliente se dio de baja de las comunicaciones.",
   "err.calls_not_configured":
-    "Las llamadas telefónicas no están configuradas en este servidor.",
+    "Las llamadas telefónicas no están configuradas: un propietario o administrador puede añadir una cuenta de Twilio en Configuración → Servicios.",
   "err.realtime_unsupported":
     "Las llamadas requieren OpenAI, Google o xAI (Grok) como proveedor de IA.",
   "out.title": "Campañas",
@@ -5680,4 +5680,442 @@ export const es: Record<string, string> = {
   "v.payout_only": "Hacer coincidir un pago de un mercado por sí solo",
   "err.overlap":
     "El periodo de este informe se solapa con una liquidación ya importada para este mercado.",
+  "ovp.banner": "{amount} pago en exceso: un abono a favor del cliente.",
+  "ovp.refund": "Reembolso por pago en exceso",
+  "ovp.explain":
+    "Se solicita al proveedor de pagos que reembolse hasta {amount} al pago original. No se necesita ninguna nota de crédito: la venta y su IVA no varían.",
+  "olp.check_failed": "No se ha podido comprobar el enlace de pago: {message}",
+  "cust.overpaid":
+    "Pago en exceso {amount} en {number}: un abono a favor de este cliente.",
+  "paym.on_demand":
+    "Las facturas incluyen un enlace de pago permanente de Fiscenvo: cada vez que su cliente haga clic en «Pagar», se abrirá una nueva ventana de pago de Stripe con el importe pendiente en ese momento, de modo que una tarjeta rechazada nunca bloqueará el siguiente intento.",
+  "paym.links":
+    "Las facturas incluyen un enlace de pago de Stripe que permite realizar un único pago. Pida al administrador del servidor que configure PLUGIN_KEY y, a continuación, guarde de nuevo esta página para obtener un enlace de pago de Fiscenvo permanente.",
+  "err.currency_unsupported":
+    "El pago en línea no está disponible en esta moneda.",
+  "err.currency_mismatch":
+    "La nota de crédito y la factura están en monedas diferentes.",
+  "err.refund_exceeds":
+    "Aún se puede reembolsar una cantidad superior a la de este pago.",
+  "crmi.open": "Importar",
+  "crmi.title": "Importación desde otro CRM",
+  "crmi.step.source": "Aplicación",
+  "crmi.step.data": "Datos",
+  "crmi.step.match": "Coincidir",
+  "crmi.step.import": "Comprobar e importar",
+  "crmi.source": "Su CRM actual",
+  "crmi.src.other": "Otro CRM o una hoja de cálculo",
+  "crmi.hint.files": "Exportar archivos",
+  "crmi.hint.api": "Exportar archivos o un token",
+  "crmi.hint.oauth": "Exporte archivos o su aplicación de Salesforce",
+  "crmi.how": "Cómo importar los datos",
+  "crmi.method.files": "Cargar archivos de exportación",
+  "crmi.method.files_hint":
+    "CSV, Excel o el archivo ZIP de exportación. Los archivos se leen en este dispositivo; solo se envían los registros.",
+  "crmi.method.api": "Inicie sesión con un token",
+  "crmi.method.api_hint":
+    "Consulte toda la información en {app} con un token que deberá crear allí. Propietarios y administradores.",
+  "crmi.method.oauth": "Conecte su organización de Salesforce",
+  "crmi.method.oauth_hint":
+    "Inicie sesión en Salesforce a través de una aplicación creada por su administrador de Salesforce. Propietarios y administradores.",
+  "crmi.where.salesforce":
+    "En Salesforce, abra «Configuración» → «Exportación de datos» → «Exportar ahora», marque «Cuenta», «Contacto», «Oportunidad», «Fase de la oportunidad», «Tarea», «Evento», «Nota» y «Usuario», y suba el archivo ZIP que reciba (o los archivos CSV que contenga).",
+  "crmi.where.hubspot":
+    "En HubSpot, abra «Empresas», «Contactos», «Oportunidades» y «Tareas» una por una, seleccione «Exportar» e incluya las relaciones. Cargue los archivos (descomprímalos si HubSpot le ha enviado un archivo ZIP).",
+  "crmi.where.zoho":
+    "En Zoho CRM, abra «Configuración» → «Administración de datos» → «Exportar» y exporte «Cuentas», «Contactos», «Oportunidades», «Tareas», «Llamadas», «Eventos» y «Notas» con todos los campos.",
+  "crmi.where.pipedrive":
+    "En Pipedrive, abra «Herramientas y aplicaciones» → «Exportar datos» y exporte «Organizaciones», «Personas», «Oportunidades», «Actividades» y «Notas» (añada la columna «ID» a cada una).",
+  "crmi.where.dynamics":
+    "En Dynamics 365 Sales, abra cada vista (Cuentas, Contactos, Oportunidades, Actividades) y seleccione «Exportar a Excel». Cargue los archivos tal y como están.",
+  "crmi.where.freshsales":
+    "En Freshsales, abra «Configuración de administrador» → «Exportar datos» y cargue los archivos CSV del archivo ZIP que reciba.",
+  "crmi.where.bitrix24":
+    "En Bitrix24, abra «Empresas», «Contactos» y «Oportunidades», y seleccione «Exportar a CSV o Excel» en la configuración de la lista. Cargue los archivos tal y como están.",
+  "crmi.where.kommo":
+    "En Kommo, exporte los clientes potenciales del canal de ventas y los contactos y empresas de las Listas (⋯ → Exportar, CSV o Excel).",
+  "crmi.where.other":
+    "Cualquier archivo CSV o Excel: uno para empresas, personas, operaciones, notas o tareas. Usted selecciona las columnas en el siguiente paso.",
+  "crmi.pick": "Seleccione archivos",
+  "crmi.formats": "CSV, XLSX, Bitrix24 .xls o un archivo ZIP; varios a la vez.",
+  "crmi.rows": "{n} filas",
+  "crmi.remove": "Eliminar {name}",
+  "crmi.bad_file":
+    "No se ha podido leer {name}. Guárdelo como CSV o XLSX e inténtelo de nuevo.",
+  "crmi.unknown_file": "No reconocido: elija qué contiene o omítalo.",
+  "crmi.kind": "En espera",
+  "crmi.kind.accounts": "Empresas",
+  "crmi.kind.contacts": "Contactos",
+  "crmi.kind.deals": "Oportunidades",
+  "crmi.kind.notes": "Notas y actividades registradas",
+  "crmi.kind.tasks": "Tareas y actividades planificadas",
+  "crmi.kind.users": "Usuarios (titulares de operaciones)",
+  "crmi.kind.stages": "Etapas del embudo",
+  "crmi.kind.skip": "Omita este archivo",
+  "crmi.activity": "Las actividades sin tipo son",
+  "crmi.act.note": "Notas",
+  "crmi.act.call": "Llamadas",
+  "crmi.act.meeting": "Reuniones",
+  "crmi.act.email": "Correos electrónicos",
+  "crmi.act.task": "Tareas",
+  "crmi.columns": "Columnas",
+  "crmi.not_mapped": "— no incluido en el archivo —",
+  "crmi.found": "Encontrado",
+  "crmi.too_big":
+    "Esto supera la capacidad de una sola importación. Importe primero las empresas y las personas, después las operaciones, y a continuación las notas y las tareas: posteriormente, los archivos se vincularán a lo que ya se encuentra aquí.",
+  "crmi.f.id": "ID de registro",
+  "crmi.f.name": "Nombre",
+  "crmi.f.trn": "TRN",
+  "crmi.f.email": "Correo electrónico",
+  "crmi.f.phone": "Teléfono",
+  "crmi.f.website": "Sitio web",
+  "crmi.f.street": "Calle",
+  "crmi.f.city": "Ciudad",
+  "crmi.f.region": "Estado o emirato",
+  "crmi.f.postal_code": "Código postal",
+  "crmi.f.country": "País",
+  "crmi.f.first_name": "Nombre",
+  "crmi.f.last_name": "Apellido",
+  "crmi.f.title": "Cargo",
+  "crmi.f.account": "N.º de identificación de la empresa",
+  "crmi.f.account_name": "Nombre de la empresa",
+  "crmi.f.contact": "ID de persona",
+  "crmi.f.contact_name": "Nombre de la persona",
+  "crmi.f.deal": "ID de operación",
+  "crmi.f.deal_name": "Nombre de la operación",
+  "crmi.f.parent": "ID del registro relacionado",
+  "crmi.f.parent_name": "Relacionado con (nombre)",
+  "crmi.f.record_type": "Empresa o persona",
+  "crmi.f.amount": "Importe",
+  "crmi.f.currency": "Moneda",
+  "crmi.f.stage": "Etapa",
+  "crmi.f.status": "Estado (abierto, ganado, perdido)",
+  "crmi.f.won": "Ganada (sí/no)",
+  "crmi.f.closed": "Cerrado (sí/no)",
+  "crmi.f.close_date": "Fecha de cierre",
+  "crmi.f.owner": "Propietario",
+  "crmi.f.description": "Descripción",
+  "crmi.f.created": "Creada",
+  "crmi.f.kind": "Tipo",
+  "crmi.f.subject": "Asunto",
+  "crmi.f.body": "Texto",
+  "crmi.f.date": "Fecha o fecha de vencimiento",
+  "crmi.f.done": "Hecho",
+  "crmi.token": "Token",
+  "crmi.token.hubspot":
+    "Token de acceso privado a la aplicación o clave de servicio",
+  "crmi.token.pipedrive": "Token de API personal",
+  "crmi.token.freshsales": "Clave de API",
+  "crmi.token.kommo": "Token de acceso de larga duración",
+  "crmi.webhook": "URL del webhook de entrada",
+  "crmi.host.pipedrive": "Su dirección de Pipedrive",
+  "crmi.host.freshsales": "Su dirección de Freshsales",
+  "crmi.host.kommo": "Su dirección de Kommo",
+  "crmi.host_hint.pipedrive":
+    "Al igual que en su navegador, p. ej., falcon.pipedrive.com",
+  "crmi.host_hint.freshsales":
+    "Al igual que en su navegador, p. ej., falcon.myfreshworks.com",
+  "crmi.host_hint.kommo":
+    "Tal y como aparece en su navegador, p. ej., falcon.kommo.com (o .amocrm.ru)",
+  "crmi.api.hubspot":
+    "En HubSpot, abra «Configuración» → «Integraciones» → «Claves de servicio» (o «Aplicaciones privadas») y cree una con los ámbitos de lectura crm.objects.companies.read, crm.objects.contacts.read, crm.objects.deals.read y crm.objects.owners.read (añada los ámbitos «notes», «calls», «meetings», «tasks» y «emails», así como «sales-email-read» si se ofrece).",
+  "crmi.api.pipedrive":
+    "En Pipedrive, abra su perfil → Preferencias personales → API y copie su token personal. Este token refleja lo que su usuario puede ver, por lo que debe utilizar una cuenta de administrador.",
+  "crmi.api.freshsales":
+    "En Freshsales, abra «Configuración del perfil» → «Configuración de la API» y copie su clave API y la dirección de su cuenta. Las notas no se pueden leer de esta forma: expórtelas como archivos si las necesita.",
+  "crmi.api.bitrix24":
+    "En Bitrix24, abra «Recursos para desarrolladores» → «Otros» → «Webhook de entrada», asígnele los permisos de CRM y de usuarios, y copie su URL. Créelo como administrador.",
+  "crmi.api.kommo":
+    "En Kommo, abra «Configuración» → «Integraciones» → «Crear integración (privada)», a continuación «Claves y ámbitos», y genere un token de larga duración.",
+  "crmi.api.salesforce":
+    "Su administrador de Salesforce crea una aplicación de cliente externo (Configuración → Gestor de aplicaciones de cliente externo → Nueva, local): active OAuth, introduzca la URL de devolución de llamada a continuación, seleccione los ámbitos «api» y «refresh_token», «offline_access» y requiera PKCE. A continuación, copie aquí su clave de consumidor y su secreto.",
+  "crmi.client_id": "Clave de consumidor",
+  "crmi.client_secret": "Secreto del consumidor",
+  "crmi.my_domain": "Mi dominio (opcional)",
+  "crmi.my_domain_hint":
+    "Por ejemplo: falcon.my.salesforce.com, cuando su organización bloquea el acceso a login.salesforce.com",
+  "crmi.sandbox": "Entorno de pruebas (test.salesforce.com)",
+  "crmi.callback_url":
+    "URL de devolución de llamada que debe introducirse en Salesforce",
+  "crmi.secret_note":
+    "Se mantienen cifrados con la clave de la empresa únicamente mientras se leen los datos, tras lo cual se eliminan.",
+  "crmi.connect": "Conéctese y lea",
+  "crmi.fetching":
+    "Se están leyendo sus datos desde {app}… Esto puede tardar unos minutos; puede cerrar esta ventana y volver más tarde.",
+  "crmi.read": "Leer desde {app}",
+  "crmi.failed": "Fin de la lectura: {error}",
+  "crmi.start_over": "Empezar de nuevo",
+  "crmi.admin_only":
+    "Solo los propietarios y los administradores pueden conectar otra aplicación. Los archivos de exportación le facilitan el trabajo.",
+  "crmi.stages": "Etapas del embudo",
+  "crmi.stages_hint":
+    "Cada etapa de {app} se corresponde con una de sus etapas. Si necesita más etapas, añádalas primero en «Etapas del proceso».",
+  "crmi.col.their_stage": "En {app}",
+  "crmi.col.deals": "Oportunidades",
+  "crmi.col.here": "Aquí",
+  "crmi.owners": "Propietarios",
+  "crmi.owners_hint":
+    "Las operaciones, notas y tareas de cada usuario se asignan a un miembro aquí. Los miembros se asignan primero por correo electrónico y, a continuación, por nombre; el resto se le asigna a usted.",
+  "crmi.col.records": "Registros",
+  "crmi.no_stages": "No hay transacciones en los datos.",
+  "crmi.no_owners": "Los datos no tienen propietarios: todo será suyo.",
+  "crmi.will": "Qué se va a traer",
+  "crmi.count.customers": "Clientes nuevos",
+  "crmi.count.customers_matched": "Adaptado a los clientes con los que cuenta",
+  "crmi.count.contacts": "Personas añadidas a la cronología de su empresa",
+  "crmi.count.deals": "Oportunidades",
+  "crmi.count.notes": "Notas y actividades",
+  "crmi.count.tasks": "Tareas",
+  "crmi.count.already": "Ya se ha importado anteriormente (omitido)",
+  "crmi.problems": "Información de interés",
+  "crmi.problem.account_without_name":
+    "Se han omitido las empresas sin nombre.",
+  "crmi.problem.contact_without_name":
+    "Se han omitido las personas sin nombre ni correo electrónico.",
+  "crmi.problem.deal_without_title":
+    "Se han omitido las operaciones que no tenían nombre.",
+  "crmi.problem.task_without_title":
+    "Se han omitido las tareas que carecían de asunto.",
+  "crmi.problem.empty_note": "Se han omitido las notas vacías.",
+  "crmi.problem.unlinked_note":
+    "Se han omitido aquí las notas que no están vinculadas a una empresa, una persona o una operación (por ejemplo, los clientes potenciales).",
+  "crmi.problem.invalid_amount":
+    "Los importes que no son números se han mostrado como 0",
+  "crmi.problem.invalid_currency":
+    "Las divisas desconocidas se han convertido a AED",
+  "crmi.problem.invalid_date":
+    "Las fechas que no se han podido leer se han dejado en blanco: compruebe el formato de fecha",
+  "crmi.problem.contact_account_missing":
+    "Las personas cuya empresa no figura en los datos se han registrado por su cuenta.",
+  "crmi.problem.notes_unavailable":
+    "No se han podido leer las notas a través de la API: expórtelas como archivos",
+  "crmi.problem.activities_unavailable":
+    "No se han podido leer algunas notas o actividades con los permisos de este token.",
+  "crmi.problem.tasks_unavailable":
+    "No se han podido leer las tareas o actividades con los permisos de este token.",
+  "crmi.problem.truncated":
+    "Las listas muy extensas solo se leyeron parcialmente: importe el resto desde los archivos de exportación.",
+  "crmi.problem.read_incomplete": "No se han podido leer algunos datos",
+  "crmi.check": "Volver a comprobar",
+  "crmi.import": "Importar",
+  "crmi.confirm_title": "¿Desea realizar la importación ahora?",
+  "crmi.confirm_body":
+    "Aquí se añaden clientes, operaciones, notas y tareas. Si se vuelve a importar más adelante, solo se añaden las novedades.",
+  "crmi.done":
+    "Importado. Al volver a ejecutarlo más tarde, solo se muestran las novedades.",
+  "crmi.callback": "Finalizando la conexión con Salesforce…",
+  "crmi.callback_failed":
+    "No se ha podido completar la conexión. Vuelva a CRM → Importar y vuelva a intentarlo.",
+  "crmi.imported_n": "{n} importado",
+  "err.import_not_ready":
+    "Los datos aún no están listos para importarse o ya se han importado.",
+  "err.source_unauthorized":
+    "La otra aplicación ha rechazado el token o la clave. Compruébelo y vuelva a conectarse.",
+  "err.source_forbidden":
+    "Es posible que el token no pueda leer esto. Compruebe sus permisos en la otra aplicación.",
+  "err.source_error":
+    "No se ha podido leer la otra aplicación. Inténtelo de nuevo más tarde.",
+  "err.invalid_state":
+    "Este enlace de inicio de sesión ha caducado. Vuelva a intentarlo.",
+  "err.access_denied": "No se concedió acceso en la otra aplicación.",
+  "svc.tab": "Servicios",
+  "svc.intro":
+    "Cuentas que utiliza esta empresa con servicios externos. Cada una de ellas es opcional: en su ausencia, la empresa utiliza lo que haya configurado el operador del servidor, si es que hay algo.",
+  "svc.admin_only":
+    "Solo los propietarios y los administradores pueden ver y modificar estos servicios.",
+  "svc.secure_note":
+    "Se almacenan cifrados. Los datos confidenciales nunca vuelven a mostrarse, y los tokens de la API no pueden leer ni modificar esta configuración.",
+  "svc.secret_kept":
+    "Se almacena una clave secreta. Déjelo en blanco para conservarla.",
+  "svc.test": "Probar la conexión",
+  "svc.test_ok": "La conexión funciona",
+  "svc.saved": "Guardado",
+  "svc.remove": "Eliminar",
+  "svc.removed": "Eliminado",
+  "svc.step_check": "Compruebe",
+  "svc.default": "Por defecto: {value}",
+  "svc.server_default": "Configuración predeterminada del servidor",
+  "svc.residency":
+    "Este servicio no figura en la lista de servicios autorizados en el país de este servidor (residencia de datos): no se puede utilizar.",
+  "svc.phone.title": "Llamadas telefónicas (Twilio)",
+  "svc.phone.status_own": "Su propia cuenta de Twilio {sid}",
+  "svc.phone.status_server": "La cuenta de Twilio del servidor",
+  "svc.phone.status_none":
+    "Sin configurar: solo llamadas de prueba en el navegador",
+  "svc.phone.step_account": "Cuenta",
+  "svc.phone.step_rules": "Reglas de llamada",
+  "svc.phone.account": "Cuenta de Twilio",
+  "svc.phone.own": "Nuestra propia cuenta de Twilio",
+  "svc.phone.own_hint":
+    "Las llamadas se realizan desde sus números y se facturan a su cuenta.",
+  "svc.phone.server": "La cuenta del servidor",
+  "svc.phone.server_hint": "Configuración a cargo del operador del servidor",
+  "svc.phone.server_none": "No hay ninguno en este servidor",
+  "svc.phone.sid": "SID de la cuenta",
+  "svc.phone.sid_hint":
+    "Comienza con «AC». Consola de Twilio → Información de la cuenta.",
+  "svc.phone.token": "Token de autenticación",
+  "svc.phone.token_hint":
+    "Consola de Twilio → Información de la cuenta. También verifica los informes de estado de Twilio.",
+  "svc.phone.numbers": "Números de llamada",
+  "svc.phone.numbers_hint":
+    "Números de esta cuenta de Twilio en formato internacional, uno por línea. Cada llamada utiliza el número más cercano al número al que se llama (un número de los EAU para las llamadas a los EAU).",
+  "svc.phone.hours": "Horario de atención telefónica (hora de los EAU)",
+  "svc.phone.from": "Desde",
+  "svc.phone.until": "Hasta",
+  "svc.phone.hours_hint":
+    "La normativa de telemarketing de los EAU permite las llamadas comerciales entre las 9:00 y las 18:00 (Resolución del Consejo de Ministros n.º 56 de 2024). Su empresa es responsable de sus llamadas.",
+  "svc.phone.max": "Llamada más larga (minutos)",
+  "svc.phone.max_hint":
+    "De 1 a 60. En la cuenta del servidor, el límite máximo del servidor es de {n} minutos.",
+  "svc.phone.remove_title":
+    "¿Desea eliminar la configuración del teléfono de la empresa?",
+  "svc.phone.remove_body":
+    "Las llamadas se remiten a la cuenta del servidor y a las reglas, si las hubiera. Se elimina el token de autenticación almacenado.",
+  "svc.bots.title": "Bots de Telegram y WhatsApp",
+  "svc.bots.intro":
+    "Su propio bot responde a sus miembros en nombre de su empresa. Si no dispone de uno, los miembros utilizarán el bot del servidor, si lo hubiera. El asistente se activa en Configuración → Integraciones.",
+  "svc.bots.status_own": "El suyo propio: {names}",
+  "svc.bots.status_server": "Los bots del servidor",
+  "svc.bots.status_none": "Sin bot",
+  "svc.bots.no_key":
+    "El operador del servidor debe configurar MESSENGER_KEY en el servidor antes de que las empresas puedan añadir sus propios bots (docs/MESSENGERS.md).",
+  "svc.bots.platform": "Messenger",
+  "svc.bots.own": "Su propio bot",
+  "svc.bots.server": "El bot del servidor",
+  "svc.bots.none": "Sin bot",
+  "svc.bots.tg_token": "Token de bot",
+  "svc.bots.tg_token_hint":
+    "Desde @BotFather: envíe /newbot, elija un nombre y, a continuación, copie el token.",
+  "svc.bots.tg_webhook_hint":
+    "Se registra automáticamente en Telegram. Si cambia la dirección del servidor, pulse «Probar conexión».",
+  "svc.bots.wa_phone_id": "Identificador de número de teléfono",
+  "svc.bots.wa_phone_id_hint":
+    "Su aplicación Meta → WhatsApp → Configuración de la API.",
+  "svc.bots.wa_token": "Token de acceso permanente",
+  "svc.bots.wa_token_hint":
+    "Un usuario del sistema con el permiso «whatsapp_business_messaging» (Configuración empresarial → Usuarios del sistema).",
+  "svc.bots.wa_secret": "Clave secreta de la aplicación",
+  "svc.bots.wa_secret_hint":
+    "Su aplicación Meta → Configuración de la aplicación → Básico.",
+  "svc.bots.webhook": "URL del webhook",
+  "svc.bots.verify_token": "Token de verificación",
+  "svc.bots.wa_webhook_hint":
+    "En su aplicación Meta: WhatsApp → Configuración → Webhook. Introduzca esta URL de devolución de llamada y verifique el token; a continuación, suscríbase a los mensajes.",
+  "svc.bots.unusable":
+    "Se almacenan bajo una clave de servidor que ha sido sustituida: introdúzcala de nuevo.",
+  "svc.bots.remove_title": "¿Desea eliminar este bot?",
+  "svc.bots.remove_body":
+    "Los chats vinculados a través de este se desconectan. Los miembros pueden volver a conectarse a través del bot del servidor, si existe.",
+  "svc.mig.title":
+    "Aplicaciones para migrar desde Zoho Books, QuickBooks y Xero",
+  "svc.mig.intro":
+    "Registre una aplicación OAuth con el proveedor e introduzca su ID de cliente y su clave secreta. Solo se utiliza para leer sus datos cuando se traslada a Fiscenvo (Configuración → Datos).",
+  "svc.mig.status_own": "El suyo propio: {names}",
+  "svc.mig.status_server": "Las aplicaciones del servidor",
+  "svc.mig.status_none": "Sin configurar: solo importación desde Tally",
+  "svc.mig.source": "Proveedor",
+  "svc.mig.own": "Su propia aplicación",
+  "svc.mig.server": "La aplicación del servidor",
+  "svc.mig.none": "Sin configurar",
+  "svc.mig.redirect": "URI de redireccionamiento",
+  "svc.mig.redirect_hint":
+    "Registre exactamente esta dirección en la aplicación.",
+  "svc.mig.client_id": "ID de cliente",
+  "svc.mig.client_secret": "Secreto del cliente",
+  "svc.mig.no_test":
+    "Estas aplicaciones no pueden probarse sin iniciar sesión en el proveedor: el sistema las comprueba al iniciarse.",
+  "svc.mig.remove_title": "¿Desea eliminar esta aplicación?",
+  "svc.mig.remove_body":
+    "Las migraciones desde este proveedor vuelven a utilizar la aplicación del servidor, si existe. El secreto almacenado se elimina.",
+  "svc.bridge.title": "Puente bancario",
+  "svc.bridge.intro":
+    "Las conexiones bancarias se establecen a través de un puente bancario, un servicio independiente (docs/BANK-CONNECTORS.md). Introduzca sus propios datos o deje que se encargue el operador del servidor.",
+  "svc.bridge.status_own": "Su propio puente {host}",
+  "svc.bridge.status_server": "El puente del servidor",
+  "svc.bridge.status_none":
+    "Sin configurar: únicamente archivos de extractos bancarios",
+  "svc.bridge.url": "URL de Bridge",
+  "svc.bridge.url_hint": "Una dirección https pública.",
+  "svc.bridge.token": "Token de acceso",
+  "svc.bridge.token_hint":
+    "El token de portador que el puente espera recibir de este servidor.",
+  "svc.bridge.connected_note":
+    "El puente no se puede modificar mientras haya bancos conectados a través de él: primero debe desconectarlos en la página «Bancos».",
+  "svc.bridge.test_ok": "Puente establecido: {n} proveedores bancarios",
+  "svc.bridge.remove_title": "¿Desea eliminar el puente de la empresa?",
+  "svc.bridge.remove_body":
+    "Las conexiones bancarias vuelven a utilizar el puente del servidor, si existe. El token almacenado se elimina.",
+  "err.messenger_key_missing":
+    "El operador del servidor debe configurar primero MESSENGER_KEY.",
+  "err.bot_not_configured": "Guarde primero el bot.",
+  "err.messenger_rejected":
+    "El servicio de mensajería rechazó las credenciales del bot.",
+  "err.bridge_not_configured": "Guarde primero el puente.",
+  "err.bank_feeds_connected":
+    "Desconecte las conexiones bancarias antes de cambiar el puente.",
+  "err.telephony_failed":
+    "Twilio ha rechazado la solicitud. Compruebe el SID de la cuenta y el token de autenticación.",
+  "err.telephony_unavailable":
+    "No se ha podido establecer conexión con Twilio. Inténtelo de nuevo más tarde.",
+  "v.public_https": "Utilice una dirección https pública",
+  "v.rejected": "Rechazado por el proveedor: compruébelo e inténtelo de nuevo",
+  "onb.step": "Servicios",
+  "onb.title": "Configurar servicios",
+  "onb.sub":
+    "Active lo que necesite ahora y omita el resto. Todo permanece en «Configuración», y el panel de control muestra lo que queda pendiente.",
+  "onb.progress": "Configuración de {done} de {total}",
+  "onb.skipped_n": "{n} omitido",
+  "onb.setup_now": "Configurar ahora",
+  "onb.skip": "Omitir",
+  "onb.done_next": "Hecho",
+  "onb.state.done": "Hecho",
+  "onb.state.skipped": "Omitido",
+  "onb.later": "Finalizar más tarde",
+  "onb.finish": "Ir al panel de control",
+  "onb.all_set":
+    "Todo listo. Puede modificar cualquiera de estos elementos más adelante en «Configuración».",
+  "onb.email.title": "Correo electrónico",
+  "onb.email.hint":
+    "Envíe facturas y recordatorios desde su propia dirección (SMTP).",
+  "onb.einvoicing.title": "Proveedor de facturación electrónica",
+  "onb.einvoicing.hint":
+    "Conecte a su proveedor de servicios acreditado (ASP) para intercambiar facturas electrónicas.",
+  "onb.ai.title": "Asistente de IA",
+  "onb.ai.hint":
+    "Confirme la recepción de mensajes, responda a preguntas y redacte documentos con su propia clave de IA.",
+  "onb.payments.title": "Pagos en línea",
+  "onb.payments.hint":
+    "Permita a los clientes pagar las facturas en línea mediante Stripe o un complemento de pago.",
+  "onb.phone.title": "Llamadas telefónicas",
+  "onb.phone.hint":
+    "Deje que el asistente llame a los clientes a través de Twilio.",
+  "onb.messengers.title": "Servicios de mensajería",
+  "onb.messengers.hint": "Su propio bot de Telegram o número de WhatsApp.",
+  "onb.bank.title": "Banco",
+  "onb.bank.hint":
+    "Añada sus cuentas bancarias y, a continuación, conecte una fuente de datos o importe los extractos.",
+  "onb.migrate.title": "Cambiar desde otra aplicación de contabilidad",
+  "onb.migrate.hint":
+    "Importe sus libros contables desde Zoho Books, QuickBooks, Xero o Tally.",
+  "onb.crm.title": "Importar clientes",
+  "onb.crm.hint":
+    "Importe sus contactos y operaciones desde un archivo o desde otro CRM.",
+  "onb.team.title": "Equipo",
+  "onb.team.hint": "Invite a su contable y a sus compañeros de trabajo.",
+  "onb.bank.note":
+    "Añada una cuenta, importe un extracto o conecte una conexión en tiempo real en la página «Banco».",
+  "onb.bank.open": "Abrir Banco",
+  "onb.crm.note":
+    "Añada clientes en la página del CRM o impórtelos desde un archivo u otro CRM.",
+  "onb.crm.open": "Abrir CRM",
+  "onb.team.note":
+    "Invite a personas por correo electrónico en la página «Equipo» y elija qué funciones puede realizar cada una de ellas.",
+  "onb.team.open": "Abrir Equipo",
+  "onb.payments.plugins": "O un complemento de pago",
+  "onb.reminder": "Finalizar la configuración",
+  "onb.reminder_sub": "Servicios que ha omitido o que aún no ha configurado.",
+  "onb.continue": "Continuar con la configuración",
+  "onb.hide": "Ocultar",
+  "onb.hidden": "Oculto. Todos los servicios se encuentran en «Configuración».",
 };
