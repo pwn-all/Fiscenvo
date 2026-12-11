@@ -134,6 +134,7 @@ export const en = {
 	'stk.supplier_hint': 'Reorder suggestions become purchase orders to this supplier.',
 	'stk.sale_location': 'Ships from',
 	'stk.return_location': 'Returned to',
+	'stk.return_hint': "Goods returned? Choose 'Goods or services returned' (D) so they go back into stock.",
 
 	'items.mv.transfer': 'Transfer',
 	'notice.low_stock': '{n} items are at or below their reorder point.'
@@ -274,6 +275,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'stk.supplier_hint': 'تتحول اقتراحات إعادة الطلب إلى أوامر شراء لهذا المورد.',
 	'stk.sale_location': 'يُشحن من',
 	'stk.return_location': 'يُعاد إلى',
+	'stk.return_hint': 'هل أُعيدت البضائع؟ اختر «إرجاع السلع أو الخدمات» (D) لتعود إلى المخزون.',
 
 	'items.mv.transfer': 'تحويل',
 	'notice.low_stock': '{n} من الأصناف عند نقطة إعادة الطلب أو أقل.'

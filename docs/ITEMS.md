@@ -97,7 +97,10 @@ cost formula; one average per item keeps the Inventory account equal to the valu
   date. Credit notes bring them back only for a cancelled supply or returned goods (reasons
   `DL8.61.1.A` and `DL8.61.1.D`, VAT law Art. 61(1)(a) and (d)). Debit notes and credit notes that
   only change the price or the tax (`B`, `C`, `E`, volume discount) move no goods and post no cost of
-  sales. Drafts never move stock.
+  sales. The answer is decided once when the document is issued and kept on it (`moves_goods`, shared
+  with excise); credit notes issued before it was recorded keep restocking as they did, so past
+  periods never change. The credit note form says so when a stock item's credit note has another
+  reason. Drafts never move stock.
 - Transfers move units between locations and change neither the company's stock nor its value.
 - Excise on goods that stay in stock and the cost of digital tax stamps are added to the value of the
   units on hand (value-only `excise` and `stamps` movements, IAS 2.10–11; [EXCISE.md](EXCISE.md#ledger)).

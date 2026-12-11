@@ -174,6 +174,20 @@ pub struct InvoiceDoc {
     pub online_refunds: Vec<crate::payments::OnlineRefund>,
     pub created_by: Option<Uuid>,
     pub issued_at: Option<String>,
+    /// Whether it moves goods (stock and excise), decided once on issue by `goods_move`; documents
+    /// issued before it was recorded keep their old meaning (`excise::moves_goods`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moves_goods: Option<bool>,
+}
+
+/// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
+/// note for a cancelled supply or returned goods (VAT Law Art. 61(1)(a) and (d)). Price and tax
+/// corrections move no goods.
+pub fn goods_move(kind: &str, input: &InvoiceInput) -> bool {
+    match kind {
+        "invoice" => input.debit_note.is_none(),
+        _ => input.credit_note.as_ref().is_some_and(|c| ["DL8.61.1.A", "DL8.61.1.D"].contains(&c.reason_code.as_str())),
+    }
 }
 
 impl InvoiceDoc {
@@ -857,6 +871,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     s.doc.seller = Some(seller);
     s.doc.customer = Some(customer);
     pint_ae::check(&s.doc)?;
+    s.doc.moves_goods = Some(goods_move(&s.kind, &s.doc.input));
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
     let mut tx = ctx.begin(&st.db).await?;
