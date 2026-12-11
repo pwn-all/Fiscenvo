@@ -14,9 +14,9 @@ use crate::company::{CompanyCtx, Role};
 use crate::error::AppResult;
 use crate::ledger::{Basis, Posting};
 use crate::{
-    AppState, agent, bank, bankfeeds, budgets, claims, consolidation, contracts, corporate_tax, crm, excise, faf, inbound,
-    integrations, inventory, items, ledger, migrate, packs, passkeys, payroll, projects, purchasing, reports, sales,
-    smtp, voice,
+    AppState, agent, bank, bankfeeds, budgets, claims, consolidation, contracts, corporate_tax, crm, excise, faf,
+    inbound, integrations, inventory, items, ledger, migrate, packs, passkeys, payroll, projects, purchasing, reports,
+    sales, smtp, voice,
 };
 
 // ---------------------------------------------------------------------------
