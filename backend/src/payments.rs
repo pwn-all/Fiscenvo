@@ -120,6 +120,8 @@ pub struct OnlineRefund {
     pub created_at: String,
     /// The refund recorded on the credit note once the provider confirmed it.
     pub recorded: Option<Uuid>,
+    /// Closed by an owner or admin who checked the provider's dashboard: their note.
+    pub note: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -140,6 +142,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/payment-settings", get(get_settings).put(put_settings))
         .route("/api/companies/{cid}/invoices/{id}/payment-link", post(create_link).delete(remove_link))
         .route("/api/companies/{cid}/invoices/{id}/refunds", post(refund))
+        .route("/api/companies/{cid}/invoices/{id}/refunds/{refund}/resolve", post(resolve_refund))
         .route("/api/companies/{cid}/payments/sync", post(sync_all))
 }
 
@@ -806,10 +809,94 @@ async fn refund(
     let done = start_refund(&st, &ctx, &cn, inv, req).await;
     lease.release().await;
     done?;
-    let mut out = invoices::load(&st, &ctx, id).await?.to_json(None);
-    let refunds = invoices::load(&st, &ctx, inv).await?.doc.online_refunds;
+    credit_note_json(&st, &ctx, id, inv).await
+}
+
+/// The credit note with its refunds through a provider (kept on the invoice it corrects).
+async fn credit_note_json(st: &AppState, ctx: &CompanyCtx, id: Uuid, inv: Uuid) -> AppResult<Json<Value>> {
+    let mut out = invoices::load(st, ctx, id).await?.to_json(None);
+    let refunds = invoices::load(st, ctx, inv).await?.doc.online_refunds;
     out["online_refunds"] = json!(refunds.iter().filter(|r| r.credit_note_id == id).collect::<Vec<_>>());
     Ok(Json(out))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ResolveIn {
+    /// `refunded` (the provider's dashboard shows it) or `not_refunded`.
+    outcome: String,
+    /// The provider's refund reference and the date it was made (`refunded` only).
+    reference: String,
+    date: String,
+    note: String,
+}
+
+/// `POST …/invoices/:id/refunds/:refund/resolve`: an owner or admin closes a refund that stayed pending
+/// for a day (its provider cannot tell whether it happened) after checking the provider's dashboard.
+/// `refunded` records it like a confirmed one, with the provider's reference and date; `not_refunded`
+/// fails it, releasing the credit it held. Either way it is never asked about again (its refund id is
+/// spent: the same request again changes nothing).
+async fn resolve_refund(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, rid)): Path<(Uuid, Uuid, Uuid)>,
+    Input(req): Input<ResolveIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let cn = invoices::load(&st, &ctx, id).await?;
+    let inv = corrected(&cn).ok_or_else(AppError::not_found)?;
+    let (note, reference) = (req.note.trim(), req.reference.trim());
+    let mut e = Errors::default();
+    e.text("note", note, 1, 500);
+    let refunded = match req.outcome.as_str() {
+        "refunded" => true,
+        "not_refunded" => false,
+        _ => {
+            e.add("outcome", "invalid");
+            false
+        }
+    };
+    let date = crate::validate::parse_date(&req.date);
+    if refunded {
+        e.text("reference", reference, 1, 200);
+        // As a manual refund: after any import cut-over, and not in the future.
+        if !date.is_some_and(|d| cn.imported.is_none_or(|c| d > c) && d <= invoices::today()) {
+            e.add("date", "invalid_date");
+        }
+    }
+    e.finish()?;
+    let lease = crate::try_lock(&st.db, &format!("refund:{inv}"))
+        .await?
+        .ok_or_else(|| AppError::conflict("busy", "A refund of this invoice is being made; try again"))?;
+    let done = async {
+        let stored = invoices::load(&st, &ctx, inv).await?.doc.online_refunds;
+        let mut r =
+            stored.into_iter().find(|r| r.id == rid && r.credit_note_id == id).ok_or_else(AppError::not_found)?;
+        if r.status != "pending" {
+            return Err(AppError::conflict("not_pending", "This refund is not pending any more"));
+        }
+        let made = OffsetDateTime::parse(&r.created_at, &time::format_description::well_known::Rfc3339);
+        let made = made.map_err(|_| AppError::internal("refund without a creation time"))?;
+        if OffsetDateTime::now_utc() - made < time::Duration::days(1) {
+            return Err(AppError::conflict("too_early", "The provider may still answer: wait a day after the refund"));
+        }
+        // Not before the refund was asked for (UAE date).
+        if refunded && date.is_some_and(|d| d < made.to_offset(time::macros::offset!(+4)).date()) {
+            return Err(AppError::field("date", "invalid_date"));
+        }
+        (r.status, r.note) = (if refunded { "refunded" } else { "failed" }.into(), Some(note.to_string()));
+        if refunded {
+            r.reference = Some(reference.to_string());
+        }
+        store_refund(&st, &ctx, inv, &r, &req.date).await
+    }
+    .await;
+    lease.release().await;
+    done?;
+    let outcome = if refunded { "refunded" } else { "not_refunded" };
+    let ids = json!({ "credit_note_id": id, "invoice_id": inv, "refund_id": rid, "outcome": outcome });
+    ctx.audit(&st.db, "payments.refund_resolved", ids).await;
+    credit_note_json(&st, &ctx, id, inv).await
 }
 
 async fn start_refund(st: &AppState, ctx: &CompanyCtx, cn: &Stored, inv_id: Uuid, req: RefundIn) -> AppResult<()> {
@@ -823,7 +910,7 @@ async fn start_refund(st: &AppState, ctx: &CompanyCtx, cn: &Stored, inv_id: Uuid
         }
         let mut r = r.clone();
         if r.status == "pending" && ask_refund(st, ctx, &currency, None, &mut r, true).await? {
-            store_refund(st, ctx, inv_id, &r).await?;
+            store_refund(st, ctx, inv_id, &r, &invoices::today().to_string()).await?;
         }
         return Ok(());
     }
@@ -883,7 +970,7 @@ async fn start_refund(st: &AppState, ctx: &CompanyCtx, cn: &Stored, inv_id: Uuid
     ctx.audit(&st.db, "payments.refund_started", ids).await;
     let reason = cn.doc.input.credit_note.as_ref().and_then(|c| c.reason.clone());
     match ask_refund(st, ctx, &currency, reason.as_deref(), &mut r, false).await {
-        Ok(_) => store_refund(st, ctx, inv_id, &r).await,
+        Ok(_) => store_refund(st, ctx, inv_id, &r, &invoices::today().to_string()).await,
         Err(e) => {
             // Not known to have happened or not: it stays pending and is asked again with the same id.
             tracing::warn!("payments: refund {id} of invoice {inv_id} not confirmed yet: {e:?}");
@@ -982,9 +1069,9 @@ async fn stripe_refund(
 }
 
 /// Stores the provider's answer about `r` on a fresh copy of its invoice and, once refunded, records the
-/// refund on its credit note in the same write. A write in between is retried: the answer is already
+/// refund on its credit note (dated `date`) in the same write. A write in between is retried: the answer is already
 /// true at the provider. An answer stored meanwhile by another check wins.
-async fn store_refund(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid, r: &OnlineRefund) -> AppResult<()> {
+async fn store_refund(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid, r: &OnlineRefund, date: &str) -> AppResult<()> {
     for _ in 0..3 {
         let mut inv = invoices::load(st, ctx, inv_id).await?;
         let Some(i) = inv.doc.online_refunds.iter().position(|x| x.id == r.id && x.status == "pending") else {
@@ -998,7 +1085,7 @@ async fn store_refund(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid, r: &OnlineR
             let mut cn = invoices::load(st, ctx, r.credit_note_id).await?;
             cn.doc.payments.push(Payment {
                 id: pid,
-                date: invoices::today().to_string(),
+                date: date.to_string(),
                 amount: r.amount,
                 method: "54".into(),
                 reference: Some(r.reference.clone().unwrap_or_else(|| r.id.to_string())),
@@ -1046,7 +1133,7 @@ pub async fn sync_refunds(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid) -> AppR
         }
         match ask_refund(st, ctx, &inv.doc.input.currency, None, &mut r, true).await {
             Ok(true) => {
-                done = store_refund(st, ctx, inv_id, &r).await;
+                done = store_refund(st, ctx, inv_id, &r, &invoices::today().to_string()).await;
                 changed = true;
             }
             Ok(false) => {}

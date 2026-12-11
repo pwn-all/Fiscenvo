@@ -161,7 +161,20 @@ export const en = {
 	'rf.send': 'Refund to the card',
 	'rf.sent': 'Refund sent to the payment provider',
 	'rf.pending': 'Waiting for the payment provider',
-	'rf.failed': 'Not refunded by the payment provider'
+	'rf.failed': 'Not refunded by the payment provider',
+	'rf.stuck': 'Asked on {date} and still not confirmed: the provider cannot tell whether it happened. Check this refund in the provider’s dashboard, then an owner or admin closes it here.',
+	'rf.close': 'Close refund',
+	'rf.close_title': 'Close a refund the provider did not confirm',
+	'rf.close_intro': 'Look up the refund of {amount} of payment {reference} in the payment provider’s dashboard first.',
+	'rf.outcome': 'In the provider’s dashboard',
+	'rf.done': 'It was refunded',
+	'rf.done_hint': 'Recorded on this credit note with the provider’s reference and date',
+	'rf.not_done': 'It was not refunded',
+	'rf.not_done_hint': 'Frees the amount on this credit note; this refund is never asked about again',
+	'rf.reference': 'Provider’s refund reference',
+	'rf.date': 'Refund date',
+	'rf.note': 'Note (what you checked)',
+	'rf.closed': 'Refund closed'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -323,5 +336,18 @@ export const ar: Record<keyof typeof en, string> = {
 	'rf.send': 'الاسترداد إلى البطاقة',
 	'rf.sent': 'أُرسل الاسترداد إلى مزوّد الدفع',
 	'rf.pending': 'بانتظار مزوّد الدفع',
-	'rf.failed': 'لم يردّه مزوّد الدفع'
+	'rf.failed': 'لم يردّه مزوّد الدفع',
+	'rf.stuck': 'طُلب في {date} ولم يُؤكَّد بعد: لا يستطيع المزوّد معرفة ما إذا تمّ. تحقّق من هذا الاسترداد في لوحة تحكم المزوّد، ثم يغلقه هنا مالك أو مسؤول.',
+	'rf.close': 'إغلاق الاسترداد',
+	'rf.close_title': 'إغلاق استرداد لم يؤكده المزوّد',
+	'rf.close_intro': 'ابحث أولًا عن استرداد {amount} من الدفعة {reference} في لوحة تحكم مزوّد الدفع.',
+	'rf.outcome': 'في لوحة تحكم المزوّد',
+	'rf.done': 'تمّ الاسترداد',
+	'rf.done_hint': 'يُسجَّل على هذا الإشعار الدائن بمرجع المزوّد وتاريخه',
+	'rf.not_done': 'لم يتمّ الاسترداد',
+	'rf.not_done_hint': 'يُحرّر المبلغ على هذا الإشعار الدائن، ولن يُسأل عن هذا الاسترداد مرة أخرى',
+	'rf.reference': 'مرجع الاسترداد لدى المزوّد',
+	'rf.date': 'تاريخ الاسترداد',
+	'rf.note': 'ملاحظة (ما الذي تحقّقت منه)',
+	'rf.closed': 'أُغلق الاسترداد'
 };

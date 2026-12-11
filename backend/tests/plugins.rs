@@ -971,6 +971,131 @@ async fn a_payment_is_refunded_through_its_provider() {
     assert_eq!(amounts, 0, "identifiers only");
 }
 
+/// The test's clock: backdates every refund through a provider by two days, as if asked for then.
+async fn age_refunds(
+    axum::extract::State(st): axum::extract::State<AppState>,
+    ctx: CompanyCtx,
+) -> Result<axum::Json<Value>, AppError> {
+    for mut s in fiscenvo::invoices::load_all(&st, &ctx).await? {
+        if s.doc.online_refunds.is_empty() {
+            continue;
+        }
+        for r in &mut s.doc.online_refunds {
+            let at = time::OffsetDateTime::parse(&r.created_at, &time::format_description::well_known::Rfc3339);
+            r.created_at = fiscenvo::rfc3339(at.unwrap() - time::Duration::days(2));
+        }
+        fiscenvo::invoices::save(&st, &ctx, &mut s).await?;
+    }
+    Ok(axum::Json(json!({})))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refund_left_pending_is_closed_by_an_admin() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let perms = ["payments.provider", "payments.refund", "net:pay.probe.test"];
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&probe("1.0.0", &perms), PROBE, &TRUSTED, &granted).await;
+    let customer = w.customer().await;
+    let inv = w.invoice(&customer).await;
+    w.owner.ok("POST", &format!("{base}/invoices/{inv}/payment-link"), Some(json!({ "provider": id }))).await;
+    w.fake.paid.store(true, Ordering::SeqCst);
+    let receipt = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await["payments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cn = w.owner.ok("POST", &format!("{base}/invoices/{inv}/credit-note"), None).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    w.owner.ok("POST", &format!("{base}/invoices/{cn}/issue"), None).await;
+    let refunds = format!("{base}/invoices/{cn}/refunds");
+    // The provider lost its answer and cannot tell: both stay pending, holding 500 of the credit.
+    *w.fake.refund.lock().unwrap() = "pending".into();
+    let (ra, rb) = (Uuid::now_v7(), Uuid::now_v7());
+    w.owner.ok("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "300", "refund_id": ra }))).await;
+    let out =
+        w.owner.ok("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "200", "refund_id": rb }))).await;
+    assert_eq!(out["online_refunds"].as_array().unwrap().iter().filter(|r| r["status"] == "pending").count(), 2);
+    let resolve = |rid: Uuid| format!("{refunds}/{rid}/resolve");
+    let not_refunded = json!({ "outcome": "not_refunded", "note": "Not in the provider's dashboard" });
+
+    // --- Owners and admins only, and only once the provider had a day to answer ------------------------
+    let mut accountant = w.member("accountant").await;
+    let (status, _) = accountant.call("POST", &resolve(rb), Some(not_refunded.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, err) = w.owner.call("POST", &resolve(rb), Some(not_refunded.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("too_early")));
+    let mut clock = w.owner.clone();
+    clock.app = Router::new()
+        .route("/api/companies/{cid}/refunds-age-test", post(age_refunds))
+        .route_layer(axum::middleware::from_fn_with_state(w.state.clone(), fiscenvo::auth::require_session))
+        .with_state(w.state.clone());
+    clock.ok("POST", &format!("{base}/refunds-age-test"), None).await;
+    let today = fiscenvo::invoices::today();
+    let day = |n: i64| (today + time::Duration::days(n)).to_string();
+    let marked = |reference: &str, date: String, note: &str| json!({ "outcome": "refunded", "reference": reference, "date": date, "note": note });
+    for (body, field) in [
+        (marked("RF-9", day(0), " "), "note"),
+        (json!({ "outcome": "maybe", "note": "Checked" }), "outcome"),
+        (marked("", day(0), "Checked"), "reference"),
+        (marked("RF-9", day(1), "Checked"), "date"),
+        (marked("RF-9", day(-3), "Checked"), "date"),
+    ] {
+        let (status, err) = w.owner.call("POST", &resolve(ra), Some(body.clone())).await;
+        assert_eq!(
+            (status, err["fields"][field].is_string()),
+            (StatusCode::UNPROCESSABLE_ENTITY, true),
+            "{body} {err}"
+        );
+    }
+
+    // --- Marked as refunded: recorded like a confirmed refund, with the provider's reference and date ---
+    let out = w.owner.ok("POST", &resolve(ra), Some(marked("RF-DASH-1", day(-1), "Seen in the dashboard"))).await;
+    let p = &out["payments"][0];
+    assert_eq!(
+        (p["amount"].as_str(), p["reference"].as_str(), p["date"].as_str(), p["online"].as_bool()),
+        (Some("300.00"), Some("RF-DASH-1"), Some(day(-1).as_str()), Some(true))
+    );
+    let a = out["online_refunds"].as_array().unwrap().iter().find(|r| r["id"] == ra.to_string()).unwrap().clone();
+    assert_eq!((a["status"].as_str(), a["note"].as_str()), (Some("refunded"), Some("Seen in the dashboard")));
+    assert_eq!(a["recorded"], p["id"]);
+
+    // --- Marked as not refunded: the held credit is free, the refund id is spent ------------------------
+    let out = w.owner.ok("POST", &resolve(rb), Some(not_refunded.clone())).await;
+    let b = out["online_refunds"].as_array().unwrap().iter().find(|r| r["id"] == rb.to_string()).unwrap().clone();
+    assert_eq!((b["status"].as_str(), out["payments"].as_array().unwrap().len()), (Some("failed"), 1));
+    let (status, err) = w.owner.call("POST", &resolve(rb), Some(not_refunded)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_pending")));
+    let asked = w.fake.refunds.lock().unwrap().len();
+    *w.fake.refund.lock().unwrap() = "refunded".into();
+    let again = json!({ "payment_id": receipt, "amount": "200", "refund_id": rb });
+    let out = w.owner.ok("POST", &refunds, Some(again)).await;
+    w.owner.ok("GET", &format!("{base}/invoices/{cn}"), None).await;
+    assert_eq!(w.fake.refunds.lock().unwrap().len(), asked, "never asked about again");
+    assert_eq!((out["payments"].as_array().unwrap().len(), out["totals"]["due"].as_str()), (1, Some("750.00")));
+    let by_hand = json!({ "date": day(0), "amount": "750", "method": "10" });
+    let paid_back = w.owner.ok("POST", &format!("{base}/invoices/{cn}/payments"), Some(by_hand)).await;
+    assert_eq!(paid_back["totals"]["due"], "0.00", "the whole credit left is free again");
+
+    // --- Audited by identifiers only; critical for API tokens ------------------------------------------
+    let details: Vec<Value> = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE company_id = $1 AND action = 'payments.refund_resolved' ORDER BY created_at",
+    )
+    .bind(w.cid.parse::<Uuid>().unwrap())
+    .fetch_all(&w.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        details.iter().map(|d| d["outcome"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["refunded", "not_refunded"]
+    );
+    assert!(
+        details.iter().all(|d| d.get("note").is_none() && d.get("amount").is_none() && d.get("reference").is_none())
+    );
+}
+
 fn field_code(field: &str) -> &'static str {
     if field == "amount" { "out_of_range" } else { "invalid" }
 }
