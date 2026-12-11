@@ -1,0 +1,24 @@
+[package]
+name = "tamara"
+version = "1.0.0"
+edition = "2024"
+description = "Tamara (buy now, pay later) payments for Fiscenvo invoices: private, not for publication"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fiscenvo-plugin-sdk = { path = "../sdk" }
+serde_json = "1"
+# The notification token check (HS256 JWT): HMAC-SHA256 with a constant-time compare.
+hmac = "0.12"
+sha2 = { version = "0.10", default-features = false }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+[workspace]

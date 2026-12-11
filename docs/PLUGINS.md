@@ -21,10 +21,11 @@ admin ticks when installing it.
 - [Adyen card terminals](plugins/adyen-terminal.md) (`ae.fiscenvo.adyen-terminal`): card payments and
   refunds on Adyen payment terminals at the till ([POS.md](POS.md)), through Adyen's cloud Terminal API.
 
-Some providers (instalment providers in particular) open checkout sessions that expire within minutes, too
-short for a link printed on an invoice or sent by email. A payment plugin for them declares itself
-**on demand** and the invoice carries a lasting Fiscenvo link instead; see
-[On-demand payment providers](#on-demand-payment-providers).
+- [Tabby](plugins/tabby.md) (`ae.fiscenvo.tabby`) and [Tamara](plugins/tamara.md) (`ae.fiscenvo.tamara`):
+  buy now, pay later in instalments (UAE, AED). Their checkout sessions expire within minutes, so they are
+  **on demand**: the invoice carries a lasting Fiscenvo link and each click opens a fresh session for the
+  amount due; the payment is recorded once Fiscenvo has captured it. See
+  [On-demand payment providers](#on-demand-payment-providers).
 
 Sales channels:
 

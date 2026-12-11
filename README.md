@@ -51,7 +51,7 @@ Fiscenvo is the opposite:
 
 **Scope.** Fiscenvo covers invoicing and e-invoicing, VAT and Corporate Tax, the books, bank, payroll,
 purchasing, projects and a CRM with AI outreach, for small and medium businesses. It is not an ERP: there is
-no manufacturing, point of sale or HR beyond payroll. Those connect through the API, MCP and webhooks.
+no manufacturing or HR beyond payroll. Those connect through the API, MCP and webhooks.
 
 ## Features
 
@@ -241,6 +241,9 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 - **Adyen card terminals at the till**: a plugin that sends the amount to an Adyen payment terminal through
   Adyen's cloud Terminal API, follows the payment until it is approved, declined or cancelled, and refunds
   approved payments to the card that paid; a cashier can use it ([details](docs/plugins/adyen-terminal.md)).
+- **Buy now, pay later with Tabby and Tamara**: instalment plugins on a lasting pay link; each click opens a
+  fresh checkout for the amount due and the payment is recorded once captured ([Tabby](docs/plugins/tabby.md),
+  [Tamara](docs/plugins/tamara.md)).
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install
