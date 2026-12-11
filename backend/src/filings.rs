@@ -657,6 +657,10 @@ struct Approved {
     by: String,
     at: String,
     figures: Value,
+    /// The integrator's idempotency key for this approval; absent on approvals stored before it existed,
+    /// which keep the former `<company>:<kind>:<start>` key so a retry is still recognised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submission: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1352,8 +1356,12 @@ pub async fn approve(
         return Err(AppError::conflict("checklist_incomplete", format!("Not confirmed yet: {missing:?}")));
     }
     let (live, _, _) = figures(&st, &ctx, &f).await?;
-    f.data.approved =
-        Some(Approved { by: ctx.auth.name.clone(), at: rfc3339(OffsetDateTime::now_utc()), figures: live });
+    f.data.approved = Some(Approved {
+        by: ctx.auth.name.clone(),
+        at: rfc3339(OffsetDateTime::now_utc()),
+        figures: live,
+        submission: Some(Uuid::now_v7().to_string()),
+    });
     f.status = "approved".into();
     save(&st, &ctx, &f).await?;
     ctx.audit(&st.db, "filing.approved", json!({ "kind": kind, "period_start": start })).await;
@@ -1689,14 +1697,17 @@ async fn submit(
     let body = export_json(&st, &ctx, &f).await?;
     let sent = f.data.approved.clone();
     // Per approval: a return reopened and approved again is a new submission, not a retry of the old one.
-    let approved_at = sent.as_ref().map(|a| a.at.as_str()).unwrap_or_default();
+    let idempotency = match sent.as_ref().and_then(|a| a.submission.as_deref()) {
+        Some(key) => format!("{}:{kind}:{start}:{key}", ctx.id),
+        None => format!("{}:{kind}:{start}", ctx.id),
+    };
     let (outcome, v, via) = match plugin {
         Some(install) => {
             let v = crate::plugins::filing_submit(&st, &ctx, install, &body).await?;
             (v["status"].as_str().unwrap_or("submitted").to_string(), v, provider.provider.clone())
         }
         None => {
-            let (outcome, v) = submit_http(&st, &ctx, &provider, &kind, &start, approved_at, &body).await?;
+            let (outcome, v) = submit_http(&st, &ctx, &provider, &idempotency, &body).await?;
             (outcome, v, "integrator".to_string())
         }
     };
@@ -1748,15 +1759,13 @@ async fn submit_http(
     st: &AppState,
     ctx: &CompanyCtx,
     provider: &crate::company::AspSettings,
-    kind: &str,
-    start: &str,
-    approved_at: &str,
+    idempotency: &str,
     body: &Value,
 ) -> AppResult<(String, Value)> {
     let mut req = st
         .asp_http
         .post(asp::checked_url(st, provider.endpoint_url.as_deref(), "/returns")?)
-        .header("Idempotency-Key", format!("{}:{kind}:{start}:{approved_at}", ctx.id))
+        .header("Idempotency-Key", idempotency)
         .json(body);
     if let Some(key) = &provider.api_key {
         req = req.bearer_auth(key);

@@ -459,7 +459,8 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         }
     }
     if !gone.is_empty() {
-        let event = json!({ "invoice_id": s.id, "count": gone.len() });
+        // Provider link ids are identifiers, not amounts or names: they let an accountant reconcile them.
+        let event = json!({ "invoice_id": s.id, "count": gone.len(), "links": gone.iter().collect::<Vec<_>>() });
         ctx.audit(&st.db, "payments.link_unreadable", event).await;
     }
     if over > 0 {

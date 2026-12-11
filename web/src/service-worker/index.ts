@@ -14,12 +14,14 @@ const SHELL = ['/', ...immutable.map((f) => f.path), ...assets.map((f) => f.path
 	.filter((p) => !p.startsWith('/ocr/') && !ON_DEMAND.has(p));
 const PRECACHED = new Set(SHELL);
 
-function cachedOnUse(name: string, req: Request, path: string): Promise<Response> {
+// The cache write is handed to `waitUntil`, so the worker is not stopped before it lands; a failed write
+// still returns the fetched response.
+function cachedOnUse(event: FetchEvent, name: string, path: string): Promise<Response> {
 	return caches.open(name).then(async (cache) => {
 		const hit = await cache.match(path);
 		if (hit) return hit;
-		const res = await fetch(req);
-		if (res.ok) cache.put(path, res.clone());
+		const res = await fetch(event.request);
+		if (res.ok) event.waitUntil(cache.put(path, res.clone()).catch(() => undefined));
 		return res;
 	});
 }
@@ -54,12 +56,12 @@ self.addEventListener('fetch', (event) => {
 	}
 
 	if (url.pathname.startsWith('/ocr/')) {
-		event.respondWith(cachedOnUse(OCR_CACHE, req, url.pathname));
+		event.respondWith(cachedOnUse(event, OCR_CACHE, url.pathname));
 		return;
 	}
 	// Versioned like the shell: a new build's chunks have new names.
 	if (ON_DEMAND.has(url.pathname)) {
-		event.respondWith(cachedOnUse(CACHE, req, url.pathname));
+		event.respondWith(cachedOnUse(event, CACHE, url.pathname));
 		return;
 	}
 
