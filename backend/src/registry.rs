@@ -360,6 +360,7 @@ pub fn public_routes() -> Router<AppState> {
         .merge(crate::messengers::public_routes())
         .merge(crate::calls::public_routes())
         .merge(crate::plugins::public_routes())
+        .merge(crate::payments::public_routes())
 }
 
 #[cfg(test)]

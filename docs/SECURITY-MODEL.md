@@ -360,6 +360,13 @@ in by the host, not trusted:
   Queued work holds identifiers only (thin events as webhooks send them); a received webhook body is
   encrypted under HKDF(`PLUGIN_KEY`, job id) and deleted once handled. Webhook addresses carry a secret
   derived from `PLUGIN_KEY`; only its hash is stored.
+- **On-demand payment links** (a provider whose sessions expire within minutes): the invoice carries a public
+  pay link with a random 128-bit token kept in the encrypted invoice. A click opens the company with that
+  plugin's background grant (so such a plugin needs `jobs.background`), checks the token in constant time,
+  computes the amount due itself and lets the plugin only call its sites (no `write`, no `notify`).
+  Answers are the same `404` for any mismatch; 60 requests an hour per address, 10 new sessions an hour
+  per invoice, one click at a time per invoice. Authorised payments are captured only when they pass the
+  checks for recording them.
 - **Never grantable:** company or member keys, passwords, sessions and tokens, the company's own bank,
   Stripe, SMTP, AI or ASP credentials, the audit log, other companies, users and roles, other plugins and
   the trust list, SQL, files, raw sockets. API tokens never reach `/plugins` endpoints.

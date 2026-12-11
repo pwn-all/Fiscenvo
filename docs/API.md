@@ -1039,6 +1039,10 @@ Use a **restricted key** with write access to Prices and Payment Links and read 
 type OnlinePayment = {
   provider: "stripe" | `plugin:${string}`; url: string; amount: string; currency: string;
   active: boolean; created_at: string; last_checked_at?: string;
+  // An on-demand payment plugin (docs/PLUGINS.md): `url` is Fiscenvo's lasting pay link
+  // (`<public url>/pay/<install>/<invoice>/<token>`); link_id, session_url, session_at and amount are
+  // those of the last session a customer's click opened ("" / null before the first).
+  on_demand?: boolean; token?: string; link_id?: string; session_url?: string; session_at?: string | null;
 };
 // Invoice gains: online_payment?: OnlinePayment
 // Payment gains: online?: boolean   (method "54" = card; reference = Stripe payment intent id)
@@ -1051,6 +1055,13 @@ type OnlinePayment = {
 | POST | `/api/companies/:cid/invoices/:id/payment-link` | `{ provider?: "<plugin install id>" }` (optional; empty or `{}` = Stripe) | `Invoice` with an active `online_payment` for the current amount due (accountant+; issued invoices with `due > 0`; a previous link is first synced, then deactivated, so `409 conflict` when it was already paid). `409 payments_not_configured` when Stripe is not set up; a plugin that is not a runnable payment provider: `422 provider: invalid` or `409 provider_unavailable`. |
 | DELETE | `/api/companies/:cid/invoices/:id/payment-link` | – | `Invoice` (link deactivated) |
 | POST | `/api/companies/:cid/payments/sync` | – | `{ recorded: number }`: checks every invoice with an active link (the client calls this when it opens the invoice list or the dashboard) |
+| GET | `/api/pay/:install/:invoice/:token` | public | An on-demand provider's pay page: `{ seller, number, currency, total, due, provider }` (`provider`: the plugin's name), after checking (and capturing) what the customer paid. `404 not_found` for any link that is not the invoice's active on-demand link, or when the plugin lost its background grant |
+| POST | `/api/pay/:install/:invoice/:token` | public, `{ lang?: "en" \| "ar" }` | `{ url }`: the provider's payment page for the amount due now (computed here, never taken from the request). `409 nothing_due`; `409 busy` while another click on the same invoice is being handled; `424 payment_error` while an earlier session cannot be checked; `502 provider_failed` |
+
+Creating the link of an on-demand plugin calls nothing at the provider: it needs the plugin's background
+grant (`409 background_required`). The public pay page is limited to 60 requests an hour per address and
+10 new sessions an hour per invoice; a click within 10 minutes of the last session, for the same amount,
+gets that session again. See [PLUGINS.md](PLUGINS.md#on-demand-payment-providers).
 
 `GET /api/companies/:cid/invoices/:id` also syncs that invoice's link, at most once a minute. Recording a
 manual payment deactivates a link whose amount no longer matches the amount due. A replaced or deactivated

@@ -4,11 +4,17 @@
 //! The company's Stripe key is encrypted with the company key, so it is only usable inside a member's
 //! session. Instead of webhooks (which would need a server-readable secret), paid Checkout Sessions are
 //! pulled and recorded whenever a member opens the invoice, the invoice list or the dashboard.
+//!
+//! An on-demand provider (`provides.payment.on_demand`: its sessions last minutes, too short for a link
+//! printed on an invoice) gets a stable link of ours instead, `/pay/:install/:invoice/:token`. When the
+//! customer clicks Pay there, the server opens the company with the plugin's background grant, records
+//! what was paid, and asks the plugin for a fresh session for the amount due then.
 
 use std::collections::HashSet;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -16,12 +22,13 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::auth::ReqMeta;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::invoices::{self, Payment, Stored};
 use crate::validate::{Errors, Input};
-use crate::{AppState, rfc3339};
+use crate::{AppState, crypto, rfc3339};
 
 /// Stored on the invoice document (encrypted with it).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -38,6 +45,12 @@ pub struct OnlinePayment {
     /// Links switched off in the last day: a Checkout session opened on one before can still be paid
     /// (sessions live 24 h), so they are still reconciled.
     pub retired: Vec<RetiredLink>,
+    /// An on-demand provider's link: `url` is our pay page with `token`; `link_id`, `session_url`,
+    /// `session_at` and `amount` are those of the last session a click made (none before the first).
+    pub on_demand: bool,
+    pub token: String,
+    pub session_url: String,
+    pub session_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -61,7 +74,21 @@ impl OnlinePayment {
     fn retire(&mut self) {
         self.active = false;
         let at = rfc3339(OffsetDateTime::now_utc());
-        self.retired.push(RetiredLink { link_id: self.link_id.clone(), at, provider: self.provider.clone() });
+        if !self.link_id.is_empty() {
+            self.retired.push(RetiredLink { link_id: self.link_id.clone(), at, provider: self.provider.clone() });
+        }
+    }
+
+    /// An on-demand link's current session ends (still checked for a day, as a retired link); the link
+    /// stays and the next click makes a new session.
+    fn end_session(&mut self) {
+        if !self.link_id.is_empty() {
+            let at = rfc3339(OffsetDateTime::now_utc());
+            let link_id = std::mem::take(&mut self.link_id);
+            self.retired.push(RetiredLink { link_id, at, provider: self.provider.clone() });
+        }
+        self.session_url.clear();
+        self.session_at = None;
     }
 }
 
@@ -90,6 +117,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/payment-settings", get(get_settings).put(put_settings))
         .route("/api/companies/{cid}/invoices/{id}/payment-link", post(create_link).delete(remove_link))
         .route("/api/companies/{cid}/payments/sync", post(sync_all))
+}
+
+/// The customer's side of an on-demand provider's stable link (no session: the link is the key).
+pub fn public_routes() -> Router<AppState> {
+    Router::new().route("/api/pay/{install}/{invoice}/{token}", get(pay_page).post(pay_start))
 }
 
 pub async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<PaymentSettings> {
@@ -261,12 +293,27 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
         }
         retired = std::mem::take(&mut old.retired);
     }
+    let on_demand = match plugin {
+        Some(install) => crate::plugins::payment_provider(st, ctx, install, Some(&s.doc.input.currency))
+            .await?
+            .manifest
+            .provides
+            .payment
+            .is_some_and(|p| p.on_demand),
+        None => false,
+    };
+    let token = if on_demand { crypto::hex(&crypto::random_bytes::<16>()) } else { String::new() };
     let (provider, link_id, url) = match plugin {
         Some(install) => {
-            let (reference, url) = crate::plugins::payment_create(st, ctx, install, &s, due).await?;
             // The parsed form: two spellings of one install must be one provider for receipt identity.
-            let install = install.parse::<Uuid>().map_err(|_| AppError::field("provider", "invalid"))?;
-            (format!("plugin:{install}"), reference, url)
+            let parsed = install.parse::<Uuid>().map_err(|_| AppError::field("provider", "invalid"))?;
+            if on_demand {
+                // No session yet: each click on our link makes one for what is due then.
+                (format!("plugin:{parsed}"), String::new(), pay_url(st, parsed, id, &token))
+            } else {
+                let (reference, url) = crate::plugins::payment_create(st, ctx, install, &s, due, None).await?;
+                (format!("plugin:{parsed}"), reference, url)
+            }
         }
         None => {
             let (link_id, url) = stripe_link(st, key, &s, due).await?;
@@ -283,6 +330,9 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
         created_at: rfc3339(OffsetDateTime::now_utc()),
         last_checked_at: None,
         retired,
+        on_demand,
+        token,
+        ..Default::default()
     });
     if let Err(e) = invoices::save(st, ctx, &mut s).await {
         if provider == "stripe" {
@@ -295,6 +345,12 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
     }
     ctx.audit(&st.db, "payments.link_created", json!({ "invoice_id": id, "provider": provider })).await;
     Ok(s)
+}
+
+/// The stable link of an on-demand provider's payment on an invoice (the web app's pay page). Hex only:
+/// providers allow few characters in the return addresses made from it.
+fn pay_url(st: &AppState, install: Uuid, invoice: Uuid, token: &str) -> String {
+    format!("{}/pay/{install}/{invoice}/{token}", st.cfg.public_url.trim_end_matches('/'))
 }
 
 /// A Stripe payment link (price and link) for `due` on the invoice.
@@ -388,7 +444,8 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     // references are only unique per provider.
     let mut links: Vec<(String, String)> =
         link.retired.iter().map(|r| (r.provider.clone(), r.link_id.clone())).collect();
-    if link.active {
+    // An on-demand link has no session to check before its first click.
+    if link.active && !link.link_id.is_empty() {
         links.push((link.provider.clone(), link.link_id.clone()));
     }
     if links.is_empty() {
@@ -402,9 +459,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     if recent && !force {
         return Ok(0);
     }
-    // Paid receipts as (provider, its reference, amount, date), from Stripe or a plugin.
+    // Paid (or authorised) receipts, from Stripe or a plugin.
     let started = OffsetDateTime::now_utc();
-    let mut found: Vec<(String, String, Decimal, String)> = Vec::new();
+    let mut found: Vec<Receipt> = Vec::new();
     let (mut unread, mut gone) = (HashSet::new(), HashSet::new());
     // An unread link that may still have been paid: a new link must wait for it.
     let mut inconclusive = false;
@@ -421,7 +478,14 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     for (provider, link_id) in links {
         if let Some(install) = provider.strip_prefix("plugin:") {
             match crate::plugins::payment_status(st, ctx, install, &link_id, &s.doc.input.currency).await {
-                Ok(paid) => found.extend(paid.map(|(r, a, d)| (provider.clone(), r, a, d))),
+                Ok(paid) => found.extend(paid.map(|(reference, amount, date, authorized)| Receipt {
+                    provider: provider.clone(),
+                    link: link_id.clone(),
+                    reference,
+                    amount,
+                    date,
+                    authorized,
+                })),
                 Err(e) => {
                     tracing::warn!("payments: plugin link {link_id} of invoice {} not checked: {e:?}", s.id);
                     // A plugin switched off or uninstalled is the admin's choice and must not block the
@@ -440,14 +504,18 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         };
         let asked = [("payment_link", link_id.clone()), ("status", "complete".into()), ("limit", "100".into())];
         match stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked).await {
-            Ok(sessions) => found.extend(
-                sessions["data"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(stripe_paid)
-                    .map(|(r, a, d)| ("stripe".to_string(), r, a, d)),
-            ),
+            Ok(sessions) => {
+                found.extend(sessions["data"].as_array().into_iter().flatten().filter_map(stripe_paid).map(
+                    |(reference, amount, date)| Receipt {
+                        provider: "stripe".into(),
+                        link: link_id.clone(),
+                        reference,
+                        amount,
+                        date,
+                        authorized: false,
+                    },
+                ))
+            }
             Err(e) if link.active && (&provider, &link_id) == (&link.provider, &link.link_id) => failed = Some(e),
             // A retired link Stripe no longer knows (another account or mode since) is never readable
             // again: stop asking, and leave it to the audit trail for reconciliation.
@@ -488,7 +556,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             s.imported.is_none_or(|c| d > c) && issued.is_none_or(|i| d >= i) && d <= invoices::today()
         })
     };
-    for (provider, reference, amount, date) in found {
+    for Receipt { provider, link, reference, mut amount, mut date, authorized } in found {
         let provider = canonical_provider(&provider);
         let plugin = provider.starts_with("plugin:");
         if reference.is_empty()
@@ -513,6 +581,20 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             );
             over += 1;
             continue;
+        }
+        if let (Some(install), true) = (provider.strip_prefix("plugin:"), authorized) {
+            // Captured only now that it passed the checks: never more than is due. Until it is, the
+            // amount stays due and no new link or session is offered (a second payment).
+            let currency = &s.doc.input.currency;
+            match crate::plugins::payment_capture(st, ctx, install, &reference, amount, currency).await {
+                Ok(Some((_, a, d))) if a <= amount && date_ok(&d) => (amount, date) = (a, d),
+                other => {
+                    tracing::warn!("payments: plugin payment {reference} of invoice {} not captured: {other:?}", s.id);
+                    inconclusive = true;
+                    unread.insert((provider, link));
+                    continue;
+                }
+            }
         }
         let id = Uuid::now_v7();
         s.doc.payments.push(Payment {
@@ -578,6 +660,17 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     Ok(added.len())
 }
 
+/// A payment found at a provider: the provider and link it came through, its reference, amount and date,
+/// and whether it waits for a capture (an on-demand plugin's authorised payment).
+struct Receipt {
+    provider: String,
+    link: String,
+    reference: String,
+    amount: Decimal,
+    date: String,
+    authorized: bool,
+}
+
 /// One spelling per provider: plugin install ids as parsed UUIDs (links stored before this used the
 /// caller's spelling).
 fn canonical_provider(p: &str) -> String {
@@ -622,6 +715,12 @@ async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
 pub fn retire_stale_link(s: &mut Stored) -> Option<String> {
     let due = s.doc.totals().due;
     let link = s.doc.online_payment.as_mut().filter(|o| o.active && o.amount != due)?;
+    if link.on_demand {
+        // The link asks for what is due at each click: only the session made for the old amount ends.
+        link.end_session();
+        link.amount = due;
+        return None;
+    }
     link.retire();
     // shortcut: a plugin's link is only retired here (no cancel export yet); its provider keeps it
     // payable, and a late payment is still found while the link is checked (a day).
@@ -635,6 +734,136 @@ pub async fn switch_off(st: &AppState, ctx: &CompanyCtx, link_id: Option<String>
             deactivate(st, key, &link_id).await;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// On-demand providers: the customer's pay page
+// ---------------------------------------------------------------------------
+
+/// Requests per address and hour to the pay page (both calls), and new provider sessions per invoice
+/// and hour.
+const PAY_HITS: u32 = 60;
+const PAY_SESSIONS: u32 = 10;
+/// Checks with the provider the pay page may force per invoice and hour (beyond them: once a minute).
+const PAY_CHECKS: u32 = 30;
+/// A click this soon after the last session, for the same amount, gets that session again (an
+/// on-demand provider's sessions must stay open longer: 20 and 30 minutes at the providers known).
+const SESSION_REUSE: time::Duration = time::Duration::minutes(10);
+
+fn link_gone() -> AppError {
+    AppError::new(StatusCode::NOT_FOUND, "not_found", "This payment link is not valid any more")
+}
+
+/// The company (opened with the provider plugin's background grant), the invoice and the provider's
+/// name behind a pay link. Anything that does not match is the same 404: a guessed address learns nothing.
+async fn pay_link(st: &AppState, install: Uuid, invoice: Uuid, token: &str) -> AppResult<(CompanyCtx, Stored, String)> {
+    let ctx = crate::plugins::jobs::plugin_ctx(st, install).await.map_err(|_| link_gone())?;
+    let i = crate::plugins::payment_provider(st, &ctx, &install.to_string(), None).await.map_err(|_| link_gone())?;
+    let s = invoices::load(st, &ctx, invoice).await.map_err(|_| link_gone())?;
+    let provider = format!("plugin:{install}");
+    let ok = s.issued()
+        && s.kind == "invoice"
+        && s.doc.online_payment.as_ref().is_some_and(|o| {
+            o.active
+                && o.on_demand
+                && o.provider == provider
+                && !o.token.is_empty()
+                && crypto::ct_eq(o.token.as_bytes(), token.as_bytes())
+        });
+    if !ok || !i.manifest.provides.payment.as_ref().is_some_and(|p| p.on_demand) {
+        return Err(link_gone());
+    }
+    Ok((ctx, s, i.manifest.name))
+}
+
+/// `GET /api/pay/:install/:invoice/:token`: what the customer is asked to pay. A customer back from
+/// the provider's page finds the payment recorded (and captured) here.
+async fn pay_page(
+    State(st): State<AppState>,
+    meta: ReqMeta,
+    Path((install, invoice, token)): Path<(Uuid, Uuid, String)>,
+) -> AppResult<Response> {
+    st.guard.hit(&format!("pay:{}", meta.ip), PAY_HITS, 3600).await?;
+    let (ctx, mut s, provider) = pay_link(&st, install, invoice, &token).await?;
+    // Checked now even right after the click (a fast checkout), within a budget per invoice.
+    let force = st.guard.hit(&format!("pay-check:{invoice}"), PAY_CHECKS, 3600).await.is_ok();
+    if let Err(e) = sync_one(&st, &ctx, &mut s, force).await {
+        tracing::warn!("payments: pay page check of invoice {invoice} failed: {e:?}");
+        s = invoices::load(&st, &ctx, invoice).await?; // without what the failed check added
+    }
+    let seller = match &s.doc.seller {
+        Some(p) => p.display_name().to_string(),
+        None => ctx.profile(&st.db).await?.display_name().to_string(),
+    };
+    let t = s.doc.totals();
+    let body = json!({ "seller": seller, "number": s.number, "currency": s.doc.input.currency,
+                       "total": t.tax_inclusive, "due": t.due.max(Decimal::ZERO), "provider": provider });
+    Ok((
+        [(header::CACHE_CONTROL, "no-store"), (header::HeaderName::from_static("x-robots-tag"), "noindex")],
+        Json(body),
+    )
+        .into_response())
+}
+
+/// `POST /api/pay/:install/:invoice/:token` `{ lang? }` → `{ url }`: the provider's page for what is due
+/// now, a fresh session unless the last one (same amount) is younger than [`SESSION_REUSE`].
+async fn pay_start(
+    State(st): State<AppState>,
+    meta: ReqMeta,
+    Path((install, invoice, token)): Path<(Uuid, Uuid, String)>,
+    body: axum::body::Bytes,
+) -> AppResult<Json<Value>> {
+    st.guard.hit(&format!("pay:{}", meta.ip), PAY_HITS, 3600).await?;
+    let lang = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["lang"].as_str().map(str::to_string));
+    let lang = if lang.as_deref() == Some("ar") { "ar" } else { "en" };
+    pay_link(&st, install, invoice, &token).await?;
+    // One click at a time per invoice: a second one meanwhile is told to try again, and then gets the
+    // session the first one made instead of a second payable one.
+    let lease = crate::try_lock(&st.db, &format!("pay:{invoice}"))
+        .await?
+        .ok_or_else(|| AppError::conflict("busy", "A payment page is being prepared for this invoice; try again"))?;
+    let url = start_session(&st, install, invoice, &token, lang).await;
+    lease.release().await;
+    Ok(Json(json!({ "url": url? })))
+}
+
+async fn start_session(st: &AppState, install: Uuid, invoice: Uuid, token: &str, lang: &str) -> AppResult<String> {
+    let (ctx, mut s, _) = pay_link(st, install, invoice, token).await?; // as it is under the lock
+    // What was paid (or authorised and now captured) first: the amount due must be today's. An earlier
+    // session that could not be checked refuses a new one.
+    sync_one(st, &ctx, &mut s, true).await?;
+    let due = s.doc.totals().due;
+    if due <= Decimal::ZERO {
+        return Err(AppError::conflict("nothing_due", "Nothing is due on this invoice"));
+    }
+    let link = s.doc.online_payment.clone().ok_or_else(link_gone)?;
+    let recent = link
+        .session_at
+        .as_deref()
+        .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+        .is_some_and(|t| OffsetDateTime::now_utc() - t < SESSION_REUSE);
+    if recent && link.amount == due && !link.link_id.is_empty() && !link.session_url.is_empty() {
+        return Ok(link.session_url);
+    }
+    st.guard.hit(&format!("pay-session:{invoice}"), PAY_SESSIONS, 3600).await?;
+    let session = crate::plugins::Session { return_url: &link.url, lang };
+    let (reference, url) =
+        crate::plugins::payment_create(st, &ctx, &install.to_string(), &s, due, Some(session)).await.map_err(|e| {
+            tracing::warn!("payments: no session for invoice {invoice}: {e:?}");
+            AppError::new(
+                StatusCode::BAD_GATEWAY,
+                "provider_failed",
+                "The payment provider could not open a payment page. Try again later or pay another way.",
+            )
+        })?;
+    let o = s.doc.online_payment.as_mut().ok_or_else(link_gone)?;
+    o.end_session();
+    (o.link_id, o.session_url, o.amount) = (reference, url.clone(), due);
+    o.session_at = Some(rfc3339(OffsetDateTime::now_utc()));
+    // A refused save hands out nothing: the session expires unpaid at the provider.
+    invoices::save(st, &ctx, &mut s).await?;
+    ctx.audit(&st.db, "payments.session_created", json!({ "invoice_id": s.id, "provider": link.provider })).await;
+    Ok(url)
 }
 
 #[cfg(test)]

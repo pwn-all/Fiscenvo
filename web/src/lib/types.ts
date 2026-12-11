@@ -569,13 +569,16 @@ export type ImportResult = {
 // Phase 4: online payments, AI agent ---------------------------------------------------------------
 
 export type OnlinePayment = {
-	provider: 'stripe';
+	/** `stripe` or `plugin:<install id>`. */
+	provider: string;
 	url: string;
 	amount: string;
 	currency: string;
 	active: boolean;
 	created_at: string;
 	last_checked_at?: string;
+	/** An on-demand provider: `url` is Fiscenvo's lasting pay link; each click opens a session for what is due then. */
+	on_demand?: boolean;
 };
 export type PaymentSettings = { provider: 'none' | 'stripe'; has_secret_key: boolean; mode: 'test' | 'live' | null };
 

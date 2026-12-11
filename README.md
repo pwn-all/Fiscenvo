@@ -233,7 +233,9 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   from this repository ([details](docs/ZAPIER-MAKE.md)).
 - **Plugins**: signed WebAssembly packages that add a payment provider, a tax-filing integrator, buttons,
   dashboard widgets, assistant tools or background jobs, in a sandbox with one permission per box, owner
-  consent for critical ones, an internet allow-list and a kill switch ([details](docs/PLUGINS.md)).
+  consent for critical ones, an internet allow-list and a kill switch ([details](docs/PLUGINS.md)). A payment
+  provider whose checkout expires within minutes works **on demand**: the invoice carries a lasting Fiscenvo
+  pay link, and each click opens a fresh checkout for the amount due then, captured before it is recorded.
 - **Card payments through N-Genius and Telr**: payment plugins for *Pay online* on an invoice; the payment is
   recorded once the provider reports it paid ([N-Genius](docs/plugins/ngenius.md), [Telr](docs/plugins/telr.md)).
 - **Adyen card terminals at the till**: a plugin that sends the amount to an Adyen payment terminal through
@@ -483,7 +485,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/tax_group.rs, transfer_pricing.rs, qfzp.rs   Tax Groups, TP disclosure, Free Zone Persons
   src/ai.rs, agent.rs, voice.rs       AI providers, chat agent, voice
   src/integrations.rs                 MCP server, OAuth 2.1, API tokens
-  src/payments.rs                     Stripe payment links and automatic payment sync
+  src/payments.rs                     Stripe and plugin payment links, on-demand pay page, payment sync
   src/pint_ae.rs                      PINT AE / UBL 2.1 generation and compliance check
   src/asp.rs                          e-invoicing provider connectors
   src/mail.rs, trash.rs, io.rs        email, 30-day trash, backup and imports

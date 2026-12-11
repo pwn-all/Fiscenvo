@@ -21,8 +21,10 @@ admin ticks when installing it.
 - [Adyen card terminals](plugins/adyen-terminal.md) (`ae.fiscenvo.adyen-terminal`): card payments and
   refunds on Adyen payment terminals at the till ([POS.md](POS.md)), through Adyen's cloud Terminal API.
 
-Providers whose checkout sessions last only minutes cannot back the link printed on an invoice; they are not
-built as published plugins.
+Some providers (instalment providers in particular) open checkout sessions that expire within minutes, too
+short for a link printed on an invoice or sent by email. A payment plugin for them declares itself
+**on demand** and the invoice carries a lasting Fiscenvo link instead; see
+[On-demand payment providers](#on-demand-payment-providers).
 
 Sales channels:
 
@@ -140,9 +142,11 @@ template grants one named site) or private network access, and acting as a membe
   call acts for: for a viewer the plugin may only read. The one exception is the till: the card-terminal
   exports (`terminal_*`) may use `http` and `secret` for any member, a cashier included, while
   `pos.terminal` is granted; `write` and `notify` keep their role rules there.
-- **Showing is read-only.** `widget` (on every dashboard load), `payment_status`, `filing_status`,
-  `terminal_list` and `terminal_status` run with `write` and `notify` refused (`permission_denied`); they
-  may read, keep their own storage and call their sites. A payment `payment_status` reports is recorded by Fiscenvo itself, after its checks.
+- **Showing is read-only.** `widget` (on every dashboard load), `payment_status`, `payment_capture`,
+  `filing_status`, `terminal_list` and `terminal_status` run with `write` and `notify` refused
+  (`permission_denied`); they may read, keep their own storage and call their sites. A payment
+  `payment_status` reports is recorded by Fiscenvo itself, after its checks. So does a customer's click on
+  an on-demand provider's pay link (`payment_create`), which runs on the plugin's background grant.
 - **Critical actions** (`sales.issue`, `payments.record`, `payments.refund`, `tax.file`, bulk email) from a
   button ask the member to confirm each time; from background work they need the critical permission and are
   logged as such (`plugin.critical`). An action the manifest marks `critical` asks before it runs; any
@@ -229,7 +233,7 @@ does and signs the exact bytes it packs. With the Rust SDK, bring its PDK into s
 | Events | `on_event` | After a matching event (the webhook catalogue in [WEBHOOKS.md](WEBHOOKS.md)) |
 | Schedules | `on_schedule` | When due, during the automation run |
 | Webhooks | `on_webhook` | A call to `/api/plugin-hooks/:install/:name/:secret` (the plugin verifies the sender's signature) |
-| Payment provider | `payment_create`, `payment_status` | *Pay online* on an invoice; payments found are recorded on it |
+| Payment provider | `payment_create`, `payment_status`, `payment_capture` (optional) | *Pay online* on an invoice; payments found are recorded on it (authorised ones once captured) |
 | Filing integrator | `filing_submit`, `filing_status` | *Submit* on an approved return |
 | Card terminals | `terminal_list`, `terminal_sale`, `terminal_status`, `terminal_cancel`, `terminal_refund` | The till charges a card on a terminal, follows the payment, cancels it or refunds it ([Card terminals](#card-terminals)) |
 | AI tools | `ai_tool` | The in-app assistant calls a tool the plugin declares |
@@ -241,7 +245,8 @@ schedule, webhook, tool and widget ids are `snake_case` (40 characters); `type: 
 from [WEBHOOKS.md](WEBHOOKS.md)) `events.receive`, `schedules` (5 minutes to a week) `jobs.background`,
 `webhooks` `webhooks.receive`, `provides.payment` `payments.provider`, `provides.filing` `tax.file`,
 `provides.terminal` (`{ "currencies": ["AED", …], "refunds": true }`) `pos.terminal`,
-`ai_tools` (`{ name, description, input_schema }`, an object schema) `ai.tools`. A `net:` permission is an
+`ai_tools` (`{ name, description, input_schema }`, an object schema) `ai.tools`, `provides.payment.on_demand`
+`jobs.background`. A `net:` permission is an
 exact host or a host template `net:*.<suffix>` for a suffix on `HOST_TEMPLATES` (`myshopify.com`).
 
 ### Exports
@@ -252,8 +257,9 @@ All exports take and return JSON.
 | --- | --- | --- |
 | `action` | `{ action, context, record_id?, role }`; `record_id` is the record's UUID, or `"<kind>/<period_start>"` for a tax return (e.g. `vat/2026-01-01`), absent on the dashboard | `{ message?, link?, table?: { columns, rows } }`: text up to 2,000 characters, an https link, up to 200 rows of scalars |
 | `widget` | `{ widget }` | a number or string, or `{ value, caption? }` (a big number); an array of strings or flat objects (a list, 20 items); `{ columns, rows }` (a table, 20 rows). Anything else shows nothing |
-| `payment_create` | `{ invoice_id, number, amount, currency, description, buyer }` (`amount`: the amount due, a decimal string; `buyer`: `{ name, email }` as frozen on the invoice, or `null`) | `{ reference, url }`: the provider's reference and an https link on one of its granted hosts |
-| `payment_status` | `{ reference }` | `{ status: "paid" \| …, amount, currency, date: "YYYY-MM-DD", reference }`: a `paid` answer in the invoice's currency is recorded once per plugin and `reference` (method 54); a `paid` answer without a valid amount, currency, date and reference counts as a link that could not be checked (a new link waits for it), never as unpaid. It is recorded as a manual payment, never above the amount due and only when dated from the invoice's issue date to today (UAE time) and after any import cut-over; others are left to the audit log (`payments.overpayment_skipped`, `payments.misdated_skipped`). Each link is checked with the provider that made it, also after the invoice moved to another one; a provider switched off or uninstalled does not block a new link |
+| `payment_create` | `{ invoice_id, number, amount, currency, description, buyer }` (`amount`: the amount due, a decimal string; `buyer`: `{ name, email, phone, address, since }` as frozen on the invoice (`address`: the customer's address object, `since`: when the customer was added to the books), or `null`); for an on-demand provider also `return_url` (the pay page to send the customer back to; add `?result=success`, `cancel` or `failure`) and `lang` (`en` or `ar`) | `{ reference, url }`: the provider's reference and an https link on one of its granted hosts |
+| `payment_status` | `{ reference }` | `{ status: "paid" \| "authorized" \| …, amount, currency, date: "YYYY-MM-DD", reference }`: a `paid` answer in the invoice's currency is recorded once per plugin and `reference` (method 54); a `paid` or `authorized` answer without a valid amount, currency, date and reference counts as a link that could not be checked (a new link waits for it), never as unpaid. It is recorded as a manual payment, never above the amount due and only when dated from the invoice's issue date to today (UAE time) and after any import cut-over; others are written to the audit log and emailed to owners and admins (`payments.overpayment_skipped`, `payments.misdated_skipped`). `authorized` (the customer paid, the provider waits for the merchant's capture) passes the same checks, then Fiscenvo calls `payment_capture` and records the payment only once that answers `paid`; until then the amount stays due and no new link or session is made. Each link is checked with the provider that made it, also after the invoice moved to another one; a provider switched off or uninstalled does not block a new link |
+| `payment_capture` | `{ reference, amount, currency, now }` (`now`: RFC 3339, plugins have no clock) | as `payment_status`, `paid` once captured (the same `reference`). Asked only for an `authorized` payment that would be recorded: never for more than is due |
 | `filing_submit` | the return's export JSON (`GET …/export?format=json`) | `{ status: "submitted" \| "filed" \| "rejected", id?, reference?, message? }` |
 | `filing_status` | `{ id }` (the `id` `filing_submit` returned) | as `filing_submit`; asked when someone opens a submitted return |
 | `terminal_list` | `{}` | `[{ id, name }]`: the terminals this company can use (50 at most; ids up to 64 characters) |
@@ -363,6 +369,40 @@ this JSON).
 | GET | `/api/companies/:cid/plugins/widgets` | viewer | `[{ install, plugin, name, widget, title, data }]` (`data` as the `widget` export above, `null` when it failed) |
 | GET | `/api/companies/:cid/plugins/providers?kind=payment` | accountant | `[{ install, plugin, name, currencies }]`; `kind=filing` → `[{ install, plugin, name }]` |
 | POST | `/api/plugin-hooks/:install/:name/:secret` | public | queued for the plugin's `on_webhook`; `202`; `404` for an unknown address or a plugin without background work; 256 KiB, 120 a minute |
+| GET, POST | `/api/pay/:install/:invoice/:token` | public | an on-demand provider's pay page: what is due, and a fresh session ([API.md](API.md#online-payments-stripe)) |
+
+### On-demand payment providers
+
+A provider whose checkout sessions expire within minutes declares `"provides": { "payment": { "currencies":
+[…], "on_demand": true } }` and asks for `jobs.background`. *Pay online* then makes no session: the invoice
+gets a lasting link of Fiscenvo's, `<public url>/pay/<install>/<invoice>/<token>` (a random 128-bit token kept
+in the encrypted invoice), printed on the PDF, sent in emails and shown behind the share page's *Pay* button.
+
+- **The click.** The customer opens the link and presses *Pay*. The server opens the company with the
+  plugin's **background grant** (the page has no member session and the server holds no company key of its
+  own; see "Background work" above), checks the link is the invoice's active on-demand link, records what
+  was paid (capturing authorised payments), computes the amount **due now** and calls `payment_create`
+  with it (never an amount from the request), then sends the customer to the provider's page. Nothing is
+  due: `409 nothing_due`. The provider sends the customer back to the same page (`return_url`), which
+  checks again and shows the invoice paid once the payment is captured and recorded.
+- **Concurrent clicks** are handled one at a time per invoice (a second one meanwhile gets `409 busy` and,
+  when retried, the first one's session); a click within 10 minutes of the last session, for the same
+  amount, gets that session again, so a double click or a second tab never opens two payable sessions.
+  A session made for an amount that is no longer due (a manual payment, a credit note) ends: it is still
+  checked for a day, and what it took beyond the amount due is never captured (audit
+  `payments.overpayment_skipped`).
+- **Limits.** 60 requests an hour per address to the pay page, 10 new sessions an hour per invoice, 30
+  forced provider checks an hour per invoice from the page.
+- **The trade-off.** A customer's click makes the plugin run while nobody from the company is signed in,
+  with its background grant (the granting member's role, capped at accountant). It runs like showing
+  (`write` and `notify` refused): it may only call its sites, read and keep its own storage. The consent
+  dialog says so (`payment_on_demand`) next to `jobs.background`; without `PLUGIN_KEY` such a plugin cannot
+  be installed. Revoking `jobs.background`, the kill switch or uninstalling makes every link of the plugin
+  answer `404`, and creating one is refused (`409 background_required`). Each session is written to the
+  audit log (`payments.session_created`, identifiers only).
+- **Captures.** A provider that authorises first and settles only after the merchant's capture reports
+  `authorized`; Fiscenvo captures it through `payment_capture` when a member opens the invoice, the list
+  or the dashboard, or when the customer comes back to the pay page.
 
 *Pay online* on an invoice takes the provider: `POST …/invoices/:id/payment-link` with
 `{ "provider": "<install id>" }` (empty body or `{}`: Stripe), see [API.md](API.md#online-payments-stripe).
@@ -375,7 +415,7 @@ type Install = { id: string; plugin_id: string; name: string; version: string; d
   settings: { key: string; type: "string" | "secret" | "number" | "boolean" | "select"; label: { en: string; ar?: string };
               options?: string[]; value?: unknown; set?: boolean /* secrets */ }[];
   actions: { id: string; context: string; label: { en: string; ar?: string } }[];
-  provides: { payment?: { currencies: string[] }; filing?: object; terminal?: { currencies: string[]; refunds: boolean } };
+  provides: { payment?: { currencies: string[]; on_demand?: boolean }; filing?: object; terminal?: { currencies: string[]; refunds: boolean } };
   webhooks: { name: string; url: string | null /* shown to admins; null without PLUGIN_KEY */ }[];
   installed_by: string | null; installed_at: string; updated_at: string;
   // Also: permissions (as in inspect), revoked, runnable, widgets, events, schedules, ai_tools.
@@ -392,6 +432,7 @@ type Install = { id: string; plugin_id: string; name: string; version: string; d
 | `PLUGIN_KEY` | – (no background work) | 64 hex characters (`openssl rand -hex 32`): wraps background grants, received webhook bodies and webhook secrets. Keep it out of database backups; replacing it revokes every grant |
 
 Limitations: compiled modules are cached per package (32 at most per instance), instances are not; a
-plugin's payment link is not cancelled at its provider when a newer link replaces it (it is still
-checked for a day, like Stripe's); an action that stopped for a confirmation runs again from the start
+plugin's payment link (or an on-demand session) is not cancelled at its provider when a newer one replaces
+it (it is still checked for a day, like Stripe's); an authorised payment above the amount due is left
+uncaptured for the admin to cancel at the provider; an action that stopped for a confirmation runs again from the start
 once confirmed, so its earlier, non-critical steps run twice.

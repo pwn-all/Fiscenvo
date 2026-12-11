@@ -134,6 +134,18 @@ pub const ALERTS: &[Alert] = &[
         "رفض مزوّد الذكاء الاصطناعي الطلبات: لم يتبقَّ رصيد أو حصة على مفتاح الشركة. اشحن الرصيد لدى المزوّد ثم تحقّق من المفتاح في الإعدادات ← الذكاء الاصطناعي.",
     ),
     alert(
+        "payments.overpayment_skipped",
+        To::Admins,
+        "A payment provider reported a payment above the amount still due on an invoice. It was not recorded or captured: check it in the provider's dashboard and cancel or refund the excess.",
+        "أبلغ مزود خدمة الدفع عن دفعة تزيد قيمتها عن المبلغ المتبقي المستحق على إحدى الفواتير. ولم يتم تسجيل هذه الدفعة أو تحصيلها: يرجى التحقق من ذلك في لوحة التحكم الخاصة بالمزود وإلغاء المبلغ الزائد أو ردّه.",
+    ),
+    alert(
+        "payments.misdated_skipped",
+        To::Admins,
+        "A payment provider reported a payment dated outside the invoice's dates. It was not recorded: check it in the provider's dashboard and record it by hand if it is genuine.",
+        "أبلغ أحد مزودي خدمات الدفع عن دفعة تاريخها خارج نطاق تواريخ الفاتورة. ولم يتم تسجيلها: يرجى التحقق منها في لوحة التحكم الخاصة بالمزود وتسجيلها يدويًّا إذا كانت صحيحة.",
+    ),
+    alert(
         "messenger.enabled",
         To::Admins,
         "The messenger assistant (Telegram, WhatsApp) was switched on for the company.",

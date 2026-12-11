@@ -346,9 +346,14 @@
 										{#if canShare}<button class="btn sm" onclick={() => shareLink(link.url)}><Icon name="send" size={16} />{t('olp.share')}</button>{/if}
 										{#if canWrite()}<button class="btn sm ghost danger" onclick={deactivateLink} disabled={!!busy}>{t('olp.deactivate')}</button>{/if}
 									</div>
-									<p class="small muted">
-										{money(link.amount, link.currency)}{#if link.last_checked_at} · {t('olp.checked', { time: dateTime(link.last_checked_at) })}{/if}
-									</p>
+									{#if link.on_demand}
+										{@const name = providers.find((p) => `plugin:${p.install}` === link.provider)?.name ?? t('plg.pay_provider')}
+										<p class="small muted">{t('plg.pay_on_demand', { name })}</p>
+									{:else}
+										<p class="small muted">
+											{money(link.amount, link.currency)}{#if link.last_checked_at} · {t('olp.checked', { time: dateTime(link.last_checked_at) })}{/if}
+										</p>
+									{/if}
 									<p class="small muted">{t('olp.auto_hint')}</p>
 								{:else if canWrite()}
 									<p class="small muted">{t('olp.intro')}</p>
