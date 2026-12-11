@@ -307,3 +307,138 @@ async fn locations_transfers_counts_reorder_and_valuation() {
     let count = ceo.ok("GET", &count_url, None).await;
     assert_eq!(count["lines"][0]["counted"], "23");
 }
+
+/// A note on the invoice at `doc`, on its own date, with these lines and reason, issued.
+async fn note(ceo: &mut Browser, doc: &str, kind: &str, date: &str, lines: Value, reason: &str) {
+    let d = ceo.ok("POST", &format!("{doc}/{kind}"), None).await;
+    let mut input = d.clone();
+    input["issue_date"] = json!(date);
+    input["lines"] = lines;
+    input[kind.replace('-', "_")]["reason_code"] = json!(reason);
+    let url = doc.rsplit_once('/').unwrap().0.to_string() + "/" + d["id"].as_str().unwrap();
+    ceo.ok("PUT", &url, Some(input)).await;
+    ceo.ok("POST", &format!("{url}/issue"), None).await;
+}
+
+/// Debit notes and price-only credit notes leave stock alone; a receipt billed in a later period is owed
+/// until then instead of turning that period's cost of sales negative; old transfers are never dropped.
+#[tokio::test]
+async fn notes_billed_receipts_and_old_transfers() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let item = |name: &str| json!({ "name": name, "item_type": "G", "unit_code": "H87", "price": "4000", "hs_code": "847130", "track_stock": true });
+    let laptop =
+        ceo.ok("POST", &format!("{base}/items"), Some(item("Laptop"))).await["id"].as_str().unwrap().to_string();
+    let laptop_url = format!("{base}/items/{laptop}");
+    ceo.ok(
+        "POST",
+        &format!("{laptop_url}/movements"),
+        Some(json!({ "kind": "opening", "date": "2026-10-01", "quantity": "10", "unit_cost": "3000" })),
+    )
+    .await;
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                          "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let sold = |qty: &str, price: &str| {
+        json!([{ "description": "Laptop", "item_type": "G", "hs_code": "847130", "quantity": qty, "unit_code": "H87",
+                 "unit_price": price, "tax_category": "S", "item_id": laptop }])
+    };
+    let draft = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-10-05", "currency": "AED",
+                          "payment_means": "30", "transaction_flags": "00000000", "lines": sold("2", "4000") }),
+            ),
+        )
+        .await;
+    let inv = draft["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    let doc = format!("{base}/invoices/{inv}");
+    let on_hand = |v: &Value| v["stock"]["on_hand"].as_str().unwrap().to_string();
+    note(&mut ceo, &doc, "debit-note", "2026-10-06", sold("2", "250"), "DL8.61.1.C").await; // the price went up
+    assert_eq!(on_hand(&ceo.ok("GET", &laptop_url, None).await), "8", "a debit note sells nothing more");
+    note(&mut ceo, &doc, "credit-note", "2026-10-07", sold("2", "100"), "DL8.61.1.C").await; // a discount afterwards
+    assert_eq!(on_hand(&ceo.ok("GET", &laptop_url, None).await), "8", "a price credit note takes nothing back");
+    note(&mut ceo, &doc, "credit-note", "2026-10-08", sold("1", "4000"), "DL8.61.1.D").await; // one laptop came back
+    assert_eq!(on_hand(&ceo.ok("GET", &laptop_url, None).await), "9");
+    let l = format!("{base}/ledger/reports");
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-10-01&to=2026-10-31"), None).await;
+    assert_eq!(line(&pl["lines"], "5000"), Decimal::from(3000), "two sold, one returned: {pl}");
+
+    // --- A receipt in August billed by a purchase in September -----------------------------------
+    let monitor =
+        ceo.ok("POST", &format!("{base}/items"), Some(item("Monitor"))).await["id"].as_str().unwrap().to_string();
+    let bill = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-09-05", "supplier_name": "Gulf IT", "supplier_country": "AE", "description": "Monitors",
+                          "category": "cost_of_sales", "currency": "AED", "net_amount": "8000", "vat_amount": "0",
+                          "treatment": "zero", "recoverable_percent": "100" })),
+        )
+        .await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/items/{monitor}/movements"),
+        Some(json!({ "kind": "receipt", "date": "2026-08-28", "quantity": "4", "unit_cost": "2000", "expense_id": bill["id"] })),
+    )
+    .await;
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-08-01&to=2026-08-31"), None).await;
+    assert_eq!(line(&pl["lines"], "5000"), Decimal::ZERO, "no negative cost of sales before the bill: {pl}");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-08-31"), None).await;
+    assert_eq!(
+        (line(&bs["assets"], "1200"), line(&bs["liabilities"], "2000")),
+        (Decimal::from(8000), Decimal::from(8000)),
+        "received, owed until billed"
+    );
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-09-01&to=2026-09-30"), None).await;
+    assert_eq!(line(&pl["lines"], "5000"), Decimal::ZERO, "the bill's cost went into stock: {pl}");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-09-30"), None).await;
+    assert_eq!((line(&bs["assets"], "1200"), line(&bs["liabilities"], "2000")), (Decimal::from(8000), Decimal::ZERO));
+
+    // --- Transfers beyond the newest thousand still count ----------------------------------------
+    let main = ceo.ok("GET", &format!("{base}/stock/locations"), None).await["default_location_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let shop = ceo.ok("POST", &format!("{base}/stock/locations"), Some(json!({ "name": "Shop" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let transfer =
+        json!({ "from_location_id": main, "to_location_id": shop, "lines": [{ "item_id": laptop, "quantity": "3" }] });
+    let first = ceo.ok("POST", &format!("{base}/stock/transfers"), Some(transfer.clone())).await;
+    let first = format!("{base}/stock/transfers/{}", first["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{first}/send"), Some(json!({ "date": "2026-11-01" }))).await;
+    ceo.ok("POST", &format!("{first}/receive"), Some(json!({ "date": "2026-11-02" }))).await;
+    for _ in 0..1000 {
+        ceo.ok("POST", &format!("{base}/stock/transfers"), Some(transfer.clone())).await; // drafts move nothing
+    }
+    let stock = ceo.ok("GET", &laptop_url, None).await["stock"].clone();
+    assert_eq!((stock["locations"][&shop].as_str(), stock["locations"][&main].as_str()), (Some("3"), Some("6")));
+}

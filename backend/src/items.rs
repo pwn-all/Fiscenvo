@@ -22,7 +22,8 @@ use crate::ai::{self, Part, nullable};
 use crate::calc::{self, round2};
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
-use crate::ledger::{PostLine, Posting, acct};
+use crate::expenses::StoredExpense;
+use crate::ledger::{self, Basis, PostLine, Posting, acct};
 use crate::purchasing::Supplier;
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
@@ -424,6 +425,9 @@ pub struct Applied {
     pub reference: String,
     #[serde(skip)]
     pub expense_linked: bool,
+    /// Part of `value` that corrects cost of sales: a receipt settling units sold before they arrived.
+    #[serde(skip)]
+    pub variance: Decimal,
 }
 
 /// Dates as YYYY-MM-DD (the `time` crate's default serialisation is a tuple).
@@ -463,6 +467,7 @@ pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
         let here = locations.entry(e.location).or_default();
         *here += e.quantity;
         let location_on_hand = *here;
+        let mut variance = Decimal::ZERO;
         let (unit_cost, change) = match e.kind {
             EventKind::Transfer => (avg, Decimal::ZERO),
             // Added to the value of the units on hand; with none on hand it stays an expense.
@@ -479,7 +484,18 @@ pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
             EventKind::Opening | EventKind::Receipt => {
                 let c = e.unit_cost.unwrap_or(avg);
                 let change = round2(e.quantity * c);
-                avg = if qty <= Decimal::ZERO { c } else { (val + change) / (qty + e.quantity) };
+                let after = qty + e.quantity;
+                if qty < Decimal::ZERO {
+                    // Units sold before they arrived were costed at the average of the day; this receipt's
+                    // cost settles them and the difference corrects cost of sales (IAS 2.34), so the value
+                    // stays quantity × average. Units still short keep the average they were sold at.
+                    if after >= Decimal::ZERO {
+                        avg = c;
+                    }
+                    variance = round2(after * avg) - (val + change);
+                } else {
+                    avg = if qty.is_zero() { c } else { (val + change) / after };
+                }
                 (c, change)
             }
             // Selling or writing off the last units clears the value exactly, so no cents linger.
@@ -489,13 +505,14 @@ pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
         if e.kind != EventKind::Transfer {
             qty += e.quantity;
         }
-        val += change;
+        val += change + variance;
         history.push(Applied {
             date: e.date,
             kind: e.kind,
             quantity: e.quantity,
             unit_cost: unit_cost.round_dp(4),
-            value: change,
+            value: change + variance,
+            variance,
             on_hand: qty,
             average: avg.round_dp(4),
             location_id: e.location,
@@ -579,9 +596,9 @@ pub async fn valuations_at(
         );
     }
     for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
-        let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
-        let (kind, sign) =
-            if s.kind == "credit_note" { (EventKind::Return, Decimal::ONE) } else { (EventKind::Sale, -Decimal::ONE) };
+        let (Some(date), Some((kind, sign))) = (v::parse_date(&s.doc.input.issue_date), stock_effect(s)) else {
+            continue;
+        };
         for l in &s.doc.input.lines {
             let Some(item) = l.item_id else { continue };
             push(
@@ -608,55 +625,130 @@ pub async fn valuations_at(
     Ok(events.into_iter().map(|(id, ev)| (id, value(ev, tracked[&id].data.cost.unwrap_or_default()))).collect())
 }
 
-/// Ledger postings for one item's valued history.
+/// What an issued document does to stock: an invoice sells, a credit note for a cancelled supply or
+/// returned goods takes them back. Debit notes and price or tax corrections move no goods; the rule is
+/// the excise module's, so stock and excise always agree.
+fn stock_effect(s: &invoices::Stored) -> Option<(EventKind, Decimal)> {
+    match s.kind.as_str() {
+        _ if !crate::excise::moves_goods(s) => None,
+        "credit_note" => Some((EventKind::Return, Decimal::ONE)),
+        _ => Some((EventKind::Sale, -Decimal::ONE)),
+    }
+}
+
+/// Ledger postings for one item's valued history. The sign of each change decides the side of 1200.
 fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
-    // Sales and returns of one document become one posting per item.
     let mut out: Vec<Posting> = Vec::new();
-    for a in val.history.iter().filter(|a| !a.value.is_zero()) {
-        let amount = a.value.abs();
-        let (debit, credit, source, memo) = match a.kind {
+    for a in &val.history {
+        let (other, source, memo) = match a.kind {
             EventKind::Transfer => continue, // moves units between locations: no value changes
-            EventKind::Excise if a.value > Decimal::ZERO => {
-                (acct::INVENTORY, acct::EXCISE_TAX, "excise", "Excise capitalised")
-            }
+            EventKind::Excise if a.value > Decimal::ZERO => (acct::EXCISE_TAX, "excise", "Excise capitalised"),
             // Duty-paid goods moved into a designated zone: the deducted excise leaves their cost.
-            EventKind::Excise => (acct::EXCISE_TAX, acct::INVENTORY, "excise", "Excise deducted from cost"),
-            EventKind::Stamps => (acct::INVENTORY, acct::TAX_STAMPS, "stock", "Tax stamps capitalised"),
-            EventKind::Opening => (acct::INVENTORY, acct::RETAINED_EARNINGS, "stock", "Opening stock"),
-            EventKind::Receipt if a.expense_linked => (acct::INVENTORY, acct::COST_OF_SALES, "stock", "Stock received"),
-            EventKind::Receipt => (acct::INVENTORY, acct::PAYABLES, "stock", "Stock received"),
-            EventKind::Adjustment if a.value > Decimal::ZERO => {
-                (acct::INVENTORY, acct::STOCK_ADJUSTMENTS, "stock", "Stock adjustment")
-            }
-            EventKind::Adjustment => (acct::STOCK_ADJUSTMENTS, acct::INVENTORY, "stock", "Stock adjustment"),
-            EventKind::Sale => (acct::COST_OF_SALES, acct::INVENTORY, "invoice", "Cost of goods sold"),
-            EventKind::Return => (acct::INVENTORY, acct::COST_OF_SALES, "credit_note", "Goods returned"),
+            EventKind::Excise => (acct::EXCISE_TAX, "excise", "Excise deducted from cost"),
+            EventKind::Stamps => (acct::TAX_STAMPS, "stock", "Tax stamps capitalised"),
+            EventKind::Opening => (acct::RETAINED_EARNINGS, "stock", "Opening stock"),
+            // Owed to the supplier until the purchase that bills it reaches the books (`billed_receipts`).
+            EventKind::Receipt => (acct::PAYABLES, "stock", "Stock received"),
+            EventKind::Adjustment => (acct::STOCK_ADJUSTMENTS, "stock", "Stock adjustment"),
+            EventKind::Sale => (acct::COST_OF_SALES, "invoice", "Cost of goods sold"),
+            EventKind::Return => (acct::COST_OF_SALES, "credit_note", "Goods returned"),
         };
+        // Sales and returns of one document become one posting per item and side.
         let merge = matches!(a.kind, EventKind::Sale | EventKind::Return);
-        if let Some(p) =
-            out.iter_mut().find(|p| merge && p.source_id == Some(a.source_id) && p.lines[0].account == debit)
-        {
-            p.lines[0].debit += amount;
-            p.lines[1].credit += amount;
+        let parts = [
+            (a.value - a.variance, other, source, memo, merge),
+            (a.variance, acct::COST_OF_SALES, "stock", "Cost of goods sold before receipt settled", false),
+        ];
+        for (value, other, source, memo, merge) in parts.into_iter().filter(|p| !p.0.is_zero()) {
+            let (debit, credit) =
+                if value > Decimal::ZERO { (acct::INVENTORY, other) } else { (other, acct::INVENTORY) };
+            let amount = value.abs();
+            if let Some(p) =
+                out.iter_mut().find(|p| merge && p.source_id == Some(a.source_id) && p.lines[0].account == debit)
+            {
+                p.lines[0].debit += amount;
+                p.lines[1].credit += amount;
+                continue;
+            }
+            out.push(Posting {
+                date: a.date,
+                source,
+                source_id: Some(a.source_id),
+                reference: a.reference.clone(),
+                memo: format!("{memo}: {}", item.data.name),
+                lines: vec![PostLine::debit(debit, amount), PostLine::credit(credit, amount)],
+            });
+        }
+    }
+    out
+}
+
+/// Receipts billed by a purchase: owed (Cr 2000) from the receipt date; when the purchase posts its cost
+/// (its own date, or the payment date on the cash basis) the receipt's value moves out of that cost and
+/// clears the debt, so no period shows a negative cost and the receipt's period never changes.
+fn billed_receipts(
+    item: &Item,
+    val: &Valuation,
+    links: &HashMap<Uuid, Uuid>,
+    bills: &HashMap<Uuid, StoredExpense>,
+) -> Vec<(Option<Basis>, Posting)> {
+    let mut out = Vec::new();
+    for a in val.history.iter().filter(|a| a.kind == EventKind::Receipt) {
+        let amount = a.value - a.variance;
+        let Some(e) = links.get(&a.source_id).and_then(|id| bills.get(id)).filter(|e| !e.data.credit_note) else {
+            continue;
+        };
+        if amount <= Decimal::ZERO {
             continue;
         }
-        out.push(Posting {
-            date: a.date,
-            source,
-            source_id: Some(a.source_id),
-            reference: a.reference.clone(),
-            memo: format!("{memo}: {}", item.data.name),
-            lines: vec![PostLine::debit(debit, amount), PostLine::credit(credit, amount)],
-        });
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let Some(date) = ledger::expense_postings(e, basis).iter().find(|p| p.source == "expense").map(|p| p.date)
+            else {
+                continue;
+            };
+            let account = ledger::expense_account(&e.data.category);
+            out.push((
+                Some(basis),
+                Posting {
+                    date,
+                    source: "stock",
+                    source_id: Some(a.source_id),
+                    reference: e.data.document_number.clone().unwrap_or_default(),
+                    memo: format!("Stock received, billed: {}", item.data.name),
+                    lines: vec![PostLine::debit(acct::PAYABLES, amount), PostLine::credit(account, amount)],
+                },
+            ));
+        }
     }
     out
 }
 
 /// Inventory postings for the ledger (see `registry::module_postings`).
-pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     let items = load_items(st, ctx).await?;
     let vals = valuations(st, ctx, &items).await?;
-    Ok(items.iter().filter_map(|i| vals.get(&i.id).map(|v| item_postings(i, v))).flatten().collect())
+    let mut out: Vec<(Option<Basis>, Posting)> = items
+        .iter()
+        .filter_map(|i| vals.get(&i.id).map(|v| item_postings(i, v)))
+        .flatten()
+        .map(|p| (None, p))
+        .collect();
+    let links: HashMap<Uuid, Uuid> = if vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked) {
+        load_movements(st, ctx).await?.into_iter().filter_map(|m| m.data.expense_id.map(|e| (m.id, e))).collect()
+    } else {
+        HashMap::new()
+    };
+    if !links.is_empty() {
+        // Approved purchases still in the books only: a pending or deleted one leaves the receipt owed.
+        let bills: HashMap<Uuid, StoredExpense> =
+            expenses::load_range(st, ctx, None, None).await?.into_iter().map(|e| (e.id, e)).collect();
+        for i in &items {
+            if let Some(v) = vals.get(&i.id) {
+                out.extend(billed_receipts(i, v, &links, &bills));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Reorder points that apply: `(location, level, quantity to order)`. Per-location points replace the
@@ -1396,6 +1488,57 @@ mod tests {
     }
 
     #[test]
+    fn receipts_settle_units_sold_short_and_the_books_follow_the_valuation() {
+        let item = Item {
+            id: Uuid::now_v7(),
+            data: ItemData { name: "Cable".into(), item_type: "G".into(), track_stock: true, ..Default::default() },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let stock = |posts: &[Posting]| -> Decimal {
+            posts
+                .iter()
+                .flat_map(|p| &p.lines)
+                .filter(|l| l.account == acct::INVENTORY)
+                .map(|l| l.debit - l.credit)
+                .sum()
+        };
+        let cogs = |posts: &[Posting]| -> Decimal {
+            posts
+                .iter()
+                .flat_map(|p| &p.lines)
+                .filter(|l| l.account == acct::COST_OF_SALES)
+                .map(|l| l.debit - l.credit)
+                .sum()
+        };
+        // Sold 5 at the catalogue cost 20 before any arrived, then 6 received at 10, then the last one sold.
+        let v = value(
+            vec![
+                ev(1, EventKind::Sale, "-5", None),
+                ev(2, EventKind::Receipt, "6", Some("10")),
+                ev(3, EventKind::Sale, "-1", None),
+            ],
+            d("20"),
+        );
+        assert_eq!(v.history[1].value, d("110.00"), "60 received plus 50 of cost of sales settled at 10");
+        assert_eq!((v.history[1].on_hand, v.history[1].average), (d("1"), d("10")));
+        assert_eq!((v.on_hand, v.value), (Decimal::ZERO, d("0.00")));
+        let posts = item_postings(&item, &v);
+        assert!(posts.iter().all(Posting::is_balanced));
+        assert_eq!(stock(&posts), v.value, "1200 equals the valuation");
+        assert_eq!(cogs(&posts), d("60.00"), "6 units at their real cost of 10");
+        // Sold 5 at 10, then 5 received at 20: nothing left, nothing valued.
+        let v = value(vec![ev(1, EventKind::Sale, "-5", None), ev(2, EventKind::Receipt, "5", Some("20"))], d("10"));
+        assert_eq!((v.on_hand, v.value), (Decimal::ZERO, d("0.00")));
+        let posts = item_postings(&item, &v);
+        assert_eq!((stock(&posts), cogs(&posts)), (Decimal::ZERO, d("100.00")));
+        // Partly covered: the 2 units still short keep the average they were sold at.
+        let v = value(vec![ev(1, EventKind::Sale, "-5", None), ev(2, EventKind::Receipt, "3", Some("10"))], d("20"));
+        assert_eq!((v.on_hand, v.average, v.value), (d("-2"), d("20"), d("-40.00")));
+        assert_eq!(stock(&item_postings(&item, &v)), d("-40.00"));
+    }
+
+    #[test]
     fn every_posting_balances_and_sales_merge_per_document() {
         let item = Item {
             id: Uuid::now_v7(),
@@ -1430,7 +1573,7 @@ mod tests {
             accounts,
             vec![
                 (acct::INVENTORY, acct::RETAINED_EARNINGS),
-                (acct::INVENTORY, acct::COST_OF_SALES),
+                (acct::INVENTORY, acct::PAYABLES), // owed until its purchase posts (`billed_receipts`)
                 (acct::COST_OF_SALES, acct::INVENTORY),
                 (acct::STOCK_ADJUSTMENTS, acct::INVENTORY),
                 (acct::INVENTORY, acct::STOCK_ADJUSTMENTS),

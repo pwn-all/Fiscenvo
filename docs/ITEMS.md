@@ -94,7 +94,10 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 - Stored movements: opening stock and receipts (in, at their unit cost) and adjustments (signed,
   at the current average).
 - Derived movements: every **issued** invoice line with the item takes units out on the issue
-  date; credit notes bring them back. Drafts never move stock.
+  date. Credit notes bring them back only for a cancelled supply or returned goods (reasons
+  `DL8.61.1.A` and `DL8.61.1.D`, VAT law Art. 61(1)(a) and (d)). Debit notes and credit notes that
+  only change the price or the tax (`B`, `C`, `E`, volume discount) move no goods and post no cost of
+  sales. Drafts never move stock.
 - Transfers move units between locations and change neither the company's stock nor its value.
 - Excise on goods that stay in stock and the cost of digital tax stamps are added to the value of the
   units on hand (value-only `excise` and `stamps` movements, IAS 2.10–11; [EXCISE.md](EXCISE.md#ledger)).
@@ -102,24 +105,31 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 - Same-day order: opening, receipts, transfers, adjustments, returns, sales.
 - Selling or writing off the last units clears the value exactly, so no cents linger.
 - Before the first receipt, sales are valued at the catalogue `cost` (zero when absent).
-- Negative stock is allowed (invoices can precede receipts); the next receipt resets the average.
+- Negative stock is allowed (invoices can precede receipts). Units sold before they arrived were
+  costed at the average of the day; the receipt that covers them settles them at its own cost and
+  posts the difference to cost of sales (IAS 2.34), so the value always stays quantity × average
+  (nothing left on hand, nothing left in 1200). Units still short keep the average they were sold at.
 
 ## Ledger postings (`items::postings`)
 
 | Event | Debit | Credit |
 | ----- | ----- | ------ |
 | Opening stock | 1200 Inventory | 3100 Retained earnings |
-| Receipt linked to an expense (booked to cost of sales) | 1200 Inventory | 5000 Cost of sales |
-| Receipt without an expense | 1200 Inventory | 2000 Payables |
+| Receipt (owed to the supplier until billed) | 1200 Inventory | 2000 Payables |
+| Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis) | 2000 Payables | the expense's account (5000 for cost of sales) |
+| Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
-| Credit note return | 1200 Inventory | 5000 Cost of sales |
+| Credit note return (reasons A, D) | 1200 Inventory | 5000 Cost of sales |
 | Adjustment up / down (also stock count differences) | 1200 / 5100 Stock adjustments | 5100 / 1200 |
 | Excise capitalised (import, production, release from a designated zone to an own location) | 1200 Inventory | 5150 Excise tax |
 | Excise deducted on duty-paid goods brought into a designated zone | 5150 Excise tax | 1200 Inventory |
 | Digital tax stamps capitalised | 1200 Inventory | 5160 Digital tax stamps |
 | Transfer | – | – |
 
-Every posting balances; the 1200 balance equals the stock valuation (unit-tested).
+Every posting balances and takes its side of 1200 from the sign of the change; the 1200 balance equals
+the stock valuation (unit-tested). A receipt's own posting never changes when it is billed later, so a
+receipt in one period and its bill in the next leave no negative cost of sales behind: the goods are
+owed in between. A pending, rejected or deleted purchase leaves the receipt owed.
 
 ## Locations
 

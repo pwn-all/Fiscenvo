@@ -204,6 +204,7 @@ async fn catalogue_ai_and_inventory() {
     cn_input["lines"][0]["quantity"] = json!("1");
     // A fixed date: the draft defaults to today, which would tie with the adjustment below.
     cn_input["issue_date"] = json!("2026-12-05");
+    cn_input["credit_note"]["reason_code"] = json!("DL8.61.1.D"); // goods returned: only these restock
     ceo.ok("PUT", &format!("{base}/invoices/{}", cn["id"].as_str().unwrap()), Some(cn_input)).await;
     ceo.ok("POST", &format!("{base}/invoices/{}/issue", cn["id"].as_str().unwrap()), None).await;
     let (status, err) =
