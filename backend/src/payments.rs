@@ -341,15 +341,14 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     let Ok(key) = require_stripe(&settings) else { return Ok(0) };
     let mut sessions = Vec::new();
     for link_id in links {
-        let found = stripe(
-            st,
-            key,
-            reqwest::Method::GET,
-            "/v1/checkout/sessions",
-            &[("payment_link", link_id), ("status", "complete".into()), ("limit", "100".into())],
-        )
-        .await?;
-        sessions.extend(found["data"].as_array().cloned().unwrap_or_default());
+        let asked = [("payment_link", link_id.clone()), ("status", "complete".into()), ("limit", "100".into())];
+        match stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked).await {
+            Ok(found) => sessions.extend(found["data"].as_array().cloned().unwrap_or_default()),
+            // A retired link Stripe no longer knows (another account or mode since) must not block the
+            // invoice forever; the active link's errors still count.
+            Err(e) if link.active && link_id == link.link_id => return Err(e),
+            Err(e) => tracing::warn!("payments: retired link {link_id} of invoice {} not checked: {e:?}", s.id),
+        }
     }
     // A receipt is recorded once, whichever link it came through.
     let mut known: HashSet<String> = s.doc.payments.iter().filter_map(|p| p.reference.clone()).collect();

@@ -1293,7 +1293,10 @@ fn recorded_by(p: &invoices::Payment, line: Uuid) -> bool {
 /// (best effort: a payment already deleted by hand is fine).
 async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link]) -> AppResult<()> {
     for l in links.iter().filter(|l| l.kind == "expense" && l.settled) {
-        expenses::set_paid(st, ctx, l.id, None).await?;
+        match expenses::set_paid(st, ctx, l.id, None).await {
+            Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill moved to the trash is fine
+            Err(e) => return Err(e),
+        }
     }
     for l in links.iter().filter(|l| l.kind == "invoice") {
         // No id: the match was interrupted before saving it, and its payment (if any) names the line.

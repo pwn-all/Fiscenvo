@@ -344,7 +344,7 @@ fn classify(status: StatusCode, err: &Value) -> Option<&'static str> {
         Some("no_credit")
     } else if status == StatusCode::UNAUTHORIZED
         || has(&BAD_KEY)
-        || (status == StatusCode::FORBIDDEN && has(&["api key", "api_key"]))
+        || (status == StatusCode::FORBIDDEN && has(&["api key", "api_key"]) && !has(&["permission"]))
     {
         Some("key_rejected")
     } else {

@@ -615,10 +615,10 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
     if let Some(i) = f.data.next_account.as_ref().and_then(|n| order.iter().position(|(e, _)| e == n)) {
         order.rotate_left(i);
     }
-    let mut unfinished: Option<String> = None;
+    let (mut skipped, mut unfinished): (Option<String>, Option<String>) = (None, None);
     for (ext, app) in order {
         if started.elapsed() > SYNC_BUDGET {
-            unfinished.get_or_insert_with(|| ext.clone());
+            skipped.get_or_insert_with(|| ext.clone());
             results.push(
                 json!({ "account": ext, "bank_account_id": app, "imported": 0, "duplicates": 0, "incomplete": true }),
             );
@@ -695,7 +695,8 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
         results.push(json!({ "account": ext, "bank_account_id": app, "imported": imported, "duplicates": duplicates,
                              "skipped": skipped, "invalid": bad, "balance": balance, "incomplete": incomplete }));
     }
-    f.data.next_account = unfinished;
+    // An account never reached goes first next time; else the one the budget cut short.
+    f.data.next_account = skipped.or(unfinished);
     let at = time::OffsetDateTime::now_utc();
     f.status = "connected".into();
     f.last_error = None;

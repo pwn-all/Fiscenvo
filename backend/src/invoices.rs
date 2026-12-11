@@ -728,7 +728,10 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     // receivables, so it must use the invoice's rate (refused before anything is issued).
     if let Some(original) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
         let o = load(st, ctx, original).await?;
-        if o.doc.input.currency == s.doc.input.currency && o.doc.fx() != s.doc.fx() {
+        if o.doc.input.currency == s.doc.input.currency
+            && o.doc.fx() != s.doc.fx()
+            && o.doc.totals().due > Decimal::ZERO
+        {
             return Err(AppError::conflict(
                 "exchange_rate_mismatch",
                 format!("Use the exchange rate of the invoice it corrects ({})", o.doc.fx()),
@@ -905,9 +908,11 @@ pub async fn record_payment_replacing(
 ) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = load(st, ctx, id).await?;
+    let before = s.doc.payments.len();
     if let Some(old) = replacing {
         s.doc.payments.retain(|p| p.id != old || p.applied_with.is_some());
     }
+    let replaced = replacing.filter(|_| s.doc.payments.len() < before);
     // On a credit note a payment is a refund: money paid back to the customer, up to the credit left.
     if !s.issued() {
         return Err(AppError::conflict("conflict", "Payments can only be recorded on issued documents"));
@@ -944,6 +949,13 @@ pub async fn record_payment_replacing(
     crate::payments::switch_off(st, ctx, stale).await;
     let action = if s.kind == "credit_note" { "invoice.refund_recorded" } else { "invoice.payment_recorded" };
     ctx.audit(&st.db, action, json!({ "invoice_id": id, "payment_id": pid })).await;
+    if let Some(old) = replaced {
+        // As if it had been deleted first: the audit trail and webhook consumers see both changes.
+        ctx.audit(&st.db, "invoice.payment_removed", json!({ "invoice_id": id, "payment_id": old })).await;
+        let status = s.payment_status(&s.doc.totals());
+        let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": old });
+        crate::webhooks::emit(st, ctx.id, "payment.deleted", data).await;
+    }
     emit_payment(st, ctx, &s, pid).await;
     Ok(s)
 }

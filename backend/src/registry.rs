@@ -87,6 +87,10 @@ pub fn effective_access(tool: &Tool, input: &Value) -> Access {
     if tool.name == "create_recurring_invoice" && (on("auto_issue") || on("auto_send")) {
         return Access::Critical;
     }
+    // Resuming may restart a schedule that issues or sends on its own.
+    if tool.name == "pause_recurring" && (input["paused"] == false || input["paused"] == "false") {
+        return Access::Critical;
+    }
     tool.access
 }
 
