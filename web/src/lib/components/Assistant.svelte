@@ -364,6 +364,8 @@
 		</div>
 	{:else}
 		<div class="body messages" bind:this={list} aria-live="polite">
+			<!-- Where the conversation goes, as the chat's first message rather than a footer under the input. -->
+			<div class="msg assistant notice"><div class="bubble small muted">{t('chat.privacy')}{#if engine === 'browser'}{' '}{t('voice.browser_note')}{/if}</div></div>
 			{#if !chat && !pending}
 				<div class="stack hello">
 					<h3>{t('chat.hello')}</h3>
@@ -485,7 +487,6 @@
 					</div>
 				</div>
 				{#if voiceError}<p class="err small" role="alert">{voiceError}</p>{/if}
-				<p class="small muted note">{t('chat.privacy')}{#if engine === 'browser'} {t('voice.browser_note')}{/if}</p>
 			{/if}
 		</form>
 	{/if}
@@ -708,8 +709,9 @@
 		min-height: 52px;
 		max-height: 160px;
 	}
-	.note {
-		margin: 0;
+	.notice .bubble {
+		background: transparent;
+		border: 1px dashed var(--border-strong);
 	}
 	.voice-tools {
 		flex-wrap: nowrap;
