@@ -616,7 +616,15 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
         order.rotate_left(i);
     }
     let (mut skipped, mut unfinished): (Option<String>, Option<String>) = (None, None);
+    let active = bank::account_names(st, ctx).await?; // archived accounts are left out
     for (ext, app) in order {
+        if !active.iter().any(|b| b.0 == app) {
+            // An archived account takes no lines; its checkpoint waits until it is brought back.
+            results.push(
+                json!({ "account": ext, "bank_account_id": app, "imported": 0, "duplicates": 0, "archived": true }),
+            );
+            continue;
+        }
         if started.elapsed() > SYNC_BUDGET {
             skipped.get_or_insert_with(|| ext.clone());
             results.push(

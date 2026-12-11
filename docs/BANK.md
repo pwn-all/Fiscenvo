@@ -97,6 +97,14 @@ hash. Viewers can read; accountants import and reconcile; admins delete accounts
 reconciled lines, and without lines kept for record retention: voided or with an amendment history,
 `409 lines_kept`). Every action is audited (`bank.*`).
 
+**Archiving** is the way out for an account that cannot be deleted (owner or admin, `bank.account_archived`
+/ `bank.account_unarchived`). An archived account keeps its lines, their postings and history, and still
+shows in the account list (marked `archived`) and in the lines list when asked for by `account_id`. It
+leaves everything that adds to it: imports and bank feeds (`409 account_archived`; a feed sync skips it
+and keeps its checkpoint for when it is unarchived), automatic matching and rules, manual reconciliation
+of its lines (`409 account_archived`), the default lines list, the feed mapping picker and the import
+picker. Unarchiving brings it all back.
+
 A line dated in a filed VAT period cannot be matched, categorised, turned into an expense or reset
 (`409 period_locked`): each of these posts on the line's date. Ignoring it posts nothing and stays
 allowed.
@@ -109,7 +117,8 @@ All under `/api/companies/:cid/bank`.
 | ------ | ---- | ---- | ------ |
 | GET | `/accounts` | – | `{ accounts: Account[], ledger_accounts: { code, name }[] }` with balances and counts |
 | POST / PUT | `/accounts[/:id]` | `{ name, bank?, iban?, currency?, exchange_rate?, opening_balance?, opening_date? }` | `Account` |
-| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`) |
+| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead) |
+| POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |
 | POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |

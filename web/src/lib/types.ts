@@ -394,6 +394,8 @@ export type Expense = ExpenseInput & {
 	locked: boolean;
 	/** Expense approvals (docs/PURCHASING.md): null when booked. */
 	approval?: 'pending' | 'rejected' | null;
+	/** Booked at some point: deleting it voids it and keeps it (record retention). */
+	ever_booked?: boolean;
 	submitted_by?: string | null;
 	decision?: { status: 'approved' | 'rejected'; by_name: string; at: string; comment?: string | null } | null;
 };

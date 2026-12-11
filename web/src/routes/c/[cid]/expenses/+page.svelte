@@ -62,8 +62,9 @@
 	}
 
 	async function remove(e: Expense) {
-		// A booked expense is voided and kept (record keeping); one that never reached the books goes to the 30-day trash.
-		const body = e.approval ? t('exp.delete_body') : t('exp.void_body');
+		// One ever in the books (even if an edit sent it back for approval) is voided and kept (record keeping); one
+		// that never reached them goes to the 30-day trash.
+		const body = e.ever_booked || !e.approval ? t('exp.void_body') : t('exp.delete_body');
 		if (!(await ask({ title: t('exp.delete_title'), body, confirm: t('trash.move'), danger: true }))) return;
 		try {
 			await del(`/api/companies/${cid}/expenses/${e.id}`);
