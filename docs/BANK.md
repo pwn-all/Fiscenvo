@@ -27,13 +27,16 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   allocations must add up to the line. Undoing the match removes those payments again.
 - **Matched to expenses** (money out): linked; the expense posts itself. An open bill brought over
   from another app ([MIGRATION.md](MIGRATION.md)) is paid by the match, in full: the line (or its
-  allocation) must equal what the bill owes, in its currency (`422 links: bill_amount_mismatch`). An
-  expense can be created from the line in one step (net and 5% VAT split from the amount paid,
+  allocation) must equal what the bill owes, in its currency (`422 links: bill_amount_mismatch`), and
+  the bills plus the other expenses matched with them (at what the supplier is paid: self-assessed
+  VAT is left out; supplier credit notes count negative) must add up to the line. Each document is
+  listed once (`422 links: duplicate`). An expense can be created from the line in one step (net and 5% VAT split from the amount paid,
   editable); the expense and the match commit together.
 
 A line is reconciled once: the match claims it before any payment is recorded, so a second attempt
 (another tab, automation, the assistant) gets `409 already_reconciled`, and a failure removes the
-payments it recorded. A payment left by an interrupted match is recognised by the line id in its
+payments it recorded. Matching and undoing one line never overlap: while either runs, the other gets
+the same 409. Undoing a match also clears the paid date of a settled bill that is in the trash. A payment left by an interrupted match is recognised by the line id in its
 reference: undoing the line removes it, and matching again reuses it instead of adding another.
 - **Categorised**: posted straight to a ledger account (bank charges, owner drawings or capital, VAT
   paid to or refunded by the FTA, Corporate Tax, other income, or another own bank account for
@@ -90,11 +93,11 @@ All under `/api/companies/:cid/bank`.
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
 | GET | `/transactions?account_id&status&limit` | – | `{ total, items }` |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
-| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount? }] }` | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| bill_amount_mismatch \| …`; `409 already_reconciled` |
+| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount? }] }` | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| bill_amount_mismatch \| duplicate \| …`; `409 already_reconciled` |
 | POST | `/transactions/:id/categorise` | `{ account, note? }` | line |
 | POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |
-| POST | `/transactions/:id/reset` | – | line (undoes payments) |
+| POST | `/transactions/:id/reset` | – | line (undoes payments); `409 already_reconciled` |
 | POST | `/transactions/:id/ai` | – | `{ kind, account, expense?, confidence, notes }` |
 | POST | `/accept-suggestions` | `{ account_id? }` | `{ matched }` |
 | GET / POST / DELETE | `/rules[/:id]` | `{ contains, direction, account? \| supplier, category, treatment, auto }` | rules |

@@ -973,12 +973,17 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
             id: e.id,
             supplier: e.data.supplier_name.clone(),
             number: e.data.document_number.clone(),
-            gross: e.data.net_amount + if e.data.treatment == "standard" { e.data.vat_amount } else { Decimal::ZERO },
+            gross: to_supplier(&e.data),
             currency: e.data.currency.clone(),
             date: v::parse_date(&e.data.date).unwrap_or(Date::MIN),
         })
         .collect();
     Ok(Book { invoices, expenses })
+}
+
+/// What the supplier is paid, in the expense's currency: self-assessed VAT is owed to the FTA instead.
+fn to_supplier(d: &ExpenseData) -> Decimal {
+    d.net_amount + if d.treatment == "standard" { d.vat_amount } else { Decimal::ZERO }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -1137,6 +1142,14 @@ fn require_open(t: &Tx) -> AppResult<()> {
     Ok(())
 }
 
+/// Match and reset of one line run one at a time: a reset during a match would undo documents the
+/// match is still writing, and the match's rollback could then undo those of the next match.
+async fn lock_line(st: &AppState, t: &Tx) -> AppResult<crate::Lease> {
+    crate::try_lock(&st.db, &format!("bank-line:{}", t.id))
+        .await?
+        .ok_or_else(|| AppError::conflict("already_reconciled", "This line is being reconciled right now; reload it"))
+}
+
 /// Matches a line to invoices (recording the payments) or expenses. All or nothing: the line is claimed
 /// with the planned links before any document changes, so a second match of it (another tab,
 /// automation, the assistant) gets a 409; a failure undoes what was recorded and releases the line.
@@ -1149,9 +1162,27 @@ async fn apply_match(
     by: Option<&str>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
+    let lease = lock_line(st, t).await?;
+    let done = match_locked(st, ctx, t, a, links, by).await;
+    lease.release().await;
+    done
+}
+
+async fn match_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    a: &AccountData,
+    links: Vec<LinkIn>,
+    by: Option<&str>,
+) -> AppResult<()> {
     require_open(t)?;
     if links.is_empty() || links.len() > 20 {
         return Err(AppError::field("links", "invalid"));
+    }
+    // Each document once: a bill listed twice would be counted twice but paid once.
+    if links.iter().map(|l| l.id).collect::<HashSet<_>>().len() != links.len() {
+        return Err(AppError::field("links", "duplicate"));
     }
     let incoming = t.data.amount > Decimal::ZERO;
     let mut out = Vec::new();
@@ -1216,7 +1247,7 @@ async fn apply_match(
                 }
                 settling += owed;
             } else if e.data.currency == a.currency {
-                let gross = round2(e.data.net_amount + e.data.vat_amount);
+                let gross = round2(to_supplier(&e.data));
                 ordinary += if e.data.credit_note { -gross } else { gross };
             }
             out.push(Link {
@@ -1229,8 +1260,9 @@ async fn apply_match(
             });
         }
         // Settling a bill pays it out of this line: the line must be fully accounted for, by the bills
-        // and the other expenses it is matched with, or part of the withdrawal would vanish from the books.
-        if settling > paid || (!settling.is_zero() && settling + ordinary != paid) {
+        // and the other expenses (less supplier credits) it is matched with, or part of the withdrawal
+        // would vanish from the books.
+        if !settling.is_zero() && settling + ordinary != paid {
             return Err(AppError::field("links", "allocations_must_equal_amount"));
         }
     }
@@ -1295,7 +1327,7 @@ fn recorded_by(p: &invoices::Payment, line: Uuid) -> bool {
 async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link]) -> AppResult<()> {
     for l in links.iter().filter(|l| l.kind == "expense" && l.settled) {
         match expenses::set_paid(st, ctx, l.id, None).await {
-            Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill moved to the trash is fine
+            Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill purged from the trash
             Err(e) => return Err(e),
         }
     }
@@ -1339,18 +1371,28 @@ async fn match_tx(
 
 async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
-    let from = t.data.status();
-    undo_links(st, ctx, t.id, &t.data.links).await?;
-    t.data = TxData {
-        links: Vec::new(),
-        account: None,
-        ignored: false,
-        by: None,
-        rule_id: None,
-        note: None,
-        ..t.data.clone()
-    };
-    save_tx(st, ctx, t, from).await?;
+    let lease = lock_line(st, t).await?;
+    let done: AppResult<()> = async {
+        // The undo is of the links as they are now: a match may have completed since the line was read.
+        if load_tx(st, ctx, t.id).await?.updated_at != t.updated_at {
+            return Err(AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it"));
+        }
+        let from = t.data.status();
+        undo_links(st, ctx, t.id, &t.data.links).await?;
+        t.data = TxData {
+            links: Vec::new(),
+            account: None,
+            ignored: false,
+            by: None,
+            rule_id: None,
+            note: None,
+            ..t.data.clone()
+        };
+        save_tx(st, ctx, t, from).await
+    }
+    .await;
+    lease.release().await;
+    done?;
     ctx.audit(&st.db, "bank.reset", json!({ "transaction_id": t.id })).await;
     Ok(())
 }

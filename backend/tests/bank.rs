@@ -426,3 +426,113 @@ async fn bank_match_is_exact_and_once() {
     let inv = ceo.ok("GET", &x_path, None).await;
     assert_eq!((paid(&inv), inv["payments"][0]["amount"].as_str()), (1, Some("1050.00")), "replaced: {inv}");
 }
+
+/// A withdrawal that settles an imported bill must add up exactly: each bill once, self-assessed VAT
+/// left out, supplier credits netted. A reset never races an in-flight match, and a bill in the trash
+/// loses the payment of a line that is reset, so restoring it does not bring the payment back.
+#[tokio::test]
+async fn bank_bill_settlement_allocations() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("settle-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, bank) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/bank"));
+    let path = format!("{base}/expenses");
+    let mut expense = async |body: Value| ceo.ok("POST", &path, Some(body)).await["id"].as_str().unwrap().to_string();
+    let bill = expense(
+        json!({ "date": "2026-11-20", "supplier_name": "Gulf Supplies", "description": "Stock", "category": "other",
+                               "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" }),
+    )
+    .await;
+    let credit = expense(json!({ "date": "2026-12-01", "supplier_name": "Gulf Supplies", "description": "Returned stock", "category": "other",
+                                 "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard", "credit_note": true }))
+    .await;
+    let cloud = expense(json!({ "date": "2026-12-01", "supplier_name": "Cloud Inc", "supplier_country": "US", "description": "Hosting",
+                                "category": "other", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "reverse_charge" }))
+    .await;
+    sqlx::query("UPDATE expenses SET imported_cutover = '2026-11-30' WHERE id = $1::uuid")
+        .bind(&bill)
+        .execute(&db)
+        .await
+        .unwrap();
+    let acc = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current" }))).await;
+    let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n05/12/2026;GULF SUPPLIES;P1;1,050.00;\n\
+                     06/12/2026;GULF SUPPLIES;P2;2,100.00;\n07/12/2026;GULF SUPPLIES;P3;945.00;\n\
+                     08/12/2026;GULF SUPPLIES;P4;1,150.00;\n";
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{}/import", acc["id"].as_str().unwrap()),
+        Some(json!({ "content": statement, "filename": "statement" })),
+    )
+    .await;
+    let tx = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions"), None).await);
+    let line = |r: &str| tx[r]["id"].as_str().unwrap().to_string();
+    let act = |r: &str, what: &str| format!("{bank}/transactions/{}/{what}", line(r));
+    let link = |id: &str, amount: Option<&str>| json!({ "kind": "expense", "id": id, "amount": amount });
+    let bill_path = format!("{base}/expenses/{bill}");
+
+    // The same bill twice would let AED 2,100 leave the bank while only AED 1,050 is paid in the books.
+    let twice = json!({ "links": [link(&bill, Some("1050")), link(&bill, Some("1050"))] });
+    let (status, err) = ceo.call("POST", &act("P2", "match"), Some(twice)).await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("duplicate")),
+        "{err}"
+    );
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null);
+
+    // A supplier credit of AED 105 nets against the bill: AED 945 leaves the bank.
+    let netted = json!({ "links": [link(&bill, Some("1050")), link(&credit, None)] });
+    assert_eq!(ceo.ok("POST", &act("P3", "match"), Some(netted)).await["status"], "matched");
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], "2026-12-07");
+    ceo.ok("POST", &act("P3", "reset"), None).await;
+
+    // Reverse-charge VAT goes to the FTA, not the supplier: AED 1,050 + AED 100 is the withdrawal.
+    let with_cloud = json!({ "links": [link(&bill, Some("1050")), link(&cloud, None)] });
+    assert_eq!(ceo.ok("POST", &act("P4", "match"), Some(with_cloud)).await["status"], "matched");
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], "2026-12-08");
+
+    // A match still writing its documents holds the line: a reset now would undo them under it.
+    let key = format!("bank-line:{}", line("P4"));
+    sqlx::query(
+        "INSERT INTO job_leases (key, until, owner) VALUES ($1, now() + interval '1 minute', gen_random_uuid())",
+    )
+    .bind(&key)
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, err) = ceo.call("POST", &act("P4", "reset"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("already_reconciled")), "{err}");
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], "2026-12-08", "the settlement stays");
+    sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(&key).execute(&db).await.unwrap();
+    ceo.ok("POST", &act("P4", "reset"), None).await;
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null);
+
+    // The bill goes to the trash, its line is reset, the bill comes back: unpaid.
+    assert_eq!(
+        ceo.ok("POST", &act("P1", "match"), Some(json!({ "links": [link(&bill, None)] }))).await["status"],
+        "matched"
+    );
+    let (status, _) = ceo.call("DELETE", &bill_path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    ceo.ok("POST", &act("P1", "reset"), None).await;
+    let (status, _) = ceo.call("POST", &format!("{base}/trash/expense/{bill}/restore"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null, "the old payment does not come back");
+}
