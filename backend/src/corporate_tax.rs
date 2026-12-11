@@ -122,14 +122,42 @@ pub struct BasisFigures {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PriorPeriod {
+    #[serde(with = "iso_date")]
     pub start: Date,
+    #[serde(with = "iso_date")]
     pub end: Date,
     pub revenue: Decimal,
+}
+
+/// Dates as `YYYY-MM-DD`, as the app sends them. Earlier versions stored `[year, day of year]` (the time
+/// crate's default), which is still read.
+mod iso_date {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use time::{Date, macros::format_description};
+
+    pub fn serialize<S: Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
+        let text = d.format(format_description!("[year]-[month]-[day]")).map_err(serde::ser::Error::custom)?;
+        s.serialize_str(&text)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Ordinal(i32, u16),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Text(t) => Date::parse(&t, format_description!("[year]-[month]-[day]")).map_err(D::Error::custom),
+            Raw::Ordinal(y, o) => Date::from_ordinal_date(y, o).map_err(D::Error::custom),
+        }
+    }
 }
 
 /// Unused tax losses carried forward, by the period they arose in.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LossBlock {
+    #[serde(with = "iso_date")]
     pub origin_end: Date,
     pub amount: Decimal,
 }
@@ -562,6 +590,14 @@ pub fn compute_basis(inp: &Input) -> Basis {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn profile_dates_are_iso_and_old_ones_still_read() {
+        let block: super::LossBlock = serde_json::from_str(r#"{"origin_end":"2025-12-31","amount":"1000"}"#).unwrap();
+        assert_eq!(serde_json::to_value(&block).unwrap()["origin_end"], "2025-12-31");
+        let old: super::LossBlock = serde_json::from_str(r#"{"origin_end":[2025,365],"amount":"1000"}"#).unwrap();
+        assert_eq!(old.origin_end, block.origin_end);
+    }
+
     use super::*;
 
     fn d(s: &str) -> Decimal {

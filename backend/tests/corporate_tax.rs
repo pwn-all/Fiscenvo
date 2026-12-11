@@ -144,6 +144,18 @@ async fn corporate_tax_from_the_books() {
     assert_eq!(c["sbr_elected"], false);
     assert!(c["sbr_blockers"].as_array().unwrap().contains(&json!("qualifying_free_zone_person")));
 
+    // Opening losses and revenue history are plain dates both ways.
+    let profile = json!({ "qualifying_free_zone": true,
+                          "opening_losses": [{ "origin_end": "2023-12-31", "amount": "1000" }],
+                          "history": [{ "start": "2023-01-01", "end": "2023-12-31", "revenue": "500000" }] });
+    ceo.ok("PUT", &format!("{base}/ct-profile"), Some(profile)).await;
+    let p = ceo.ok("GET", &format!("{base}/ct-profile"), None).await;
+    assert_eq!(
+        (p["opening_losses"][0]["origin_end"].as_str(), p["history"][0]["end"].as_str()),
+        (Some("2023-12-31"), Some("2023-12-31")),
+        "{p}"
+    );
+
     // The full backup carries the module data too (here the CT profile).
     let backup =
         ceo.ok("POST", &format!("{base}/export"), Some(json!({ "password": "correct horse battery staple" }))).await;
