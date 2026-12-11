@@ -15,3 +15,7 @@
 *.log
 .DS_Store
 /.claude/
+/integrations/zapier/node_modules/
+/integrations/zapier/build/
+/integrations/make/.secrets/
+/integrations/zapier/.zapierapprc

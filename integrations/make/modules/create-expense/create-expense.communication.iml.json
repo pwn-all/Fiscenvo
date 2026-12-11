@@ -1,0 +1,11 @@
+{
+  "url": "/expenses",
+  "method": "POST",
+  "body": {
+    "{{...}}": "{{omit(parameters, 'date')}}",
+    "date": "{{formatDate(parameters.date, 'YYYY-MM-DD')}}"
+  },
+  "response": {
+    "output": "{{body}}"
+  }
+}

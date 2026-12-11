@@ -27,6 +27,7 @@ Each module documents its own endpoints and behaviour:
 | Purchase orders and expense approvals | [PURCHASING.md](PURCHASING.md) |
 | Passkeys and email verification | [PASSKEYS.md](PASSKEYS.md) |
 | API tokens, OAuth 2.1, MCP | [INTEGRATIONS.md](INTEGRATIONS.md) |
+| Zapier and Make apps, REST hooks (`POST /hooks`, `DELETE /hooks/:id`) | [ZAPIER-MAKE.md](ZAPIER-MAKE.md) |
 | Voice | [VOICE.md](VOICE.md) |
 | Assistant in Telegram and WhatsApp (webhooks under `/api/messengers`) | [MESSENGERS.md](MESSENGERS.md) |
 | AI phone calls (Twilio media streams and callbacks under `/api/calls`) | [CALLS.md](CALLS.md) |
@@ -1284,6 +1285,20 @@ type WebhookDelivery = { id: string; event_id: string; type: string; state: "pen
 Errors: `409 webhooks_disabled`; `422` with `url`: `invalid_url`, `https_required`, `private_address`,
 `unresolved`, `residency_blocked`, `too_many` (20 endpoints per company); `events`: `required`, `invalid`.
 API tokens and messengers cannot reach these routes.
+
+### REST hooks (Zapier, Make)
+
+Subscriptions for automation tools ([ZAPIER-MAKE.md](ZAPIER-MAKE.md#rest-hooks-api)): an owner or admin,
+through an API token with the `full` scope or a browser session. A subscription is a webhook endpoint
+owned by the token that created it and deleted with it.
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| POST | `/api/companies/:cid/hooks` | `{target_url, event}` | `201 {id, target_url, event, secret}` |
+| DELETE | `/api/companies/:cid/hooks/:id` | – | `204` (a token removes only its own subscriptions) |
+
+Errors as above, with the fields named `target_url` and `event`; `403 insufficient_scope` for `read` and
+`write` tokens.
 
 ## Practice view
 

@@ -1,0 +1,21 @@
+{
+  "url": "{{parameters.server}}/api/companies/{{parameters.companyId}}",
+  "method": "GET",
+  "headers": {
+    "authorization": "Bearer {{parameters.apiToken}}"
+  },
+  "response": {
+    "error": {
+      "message": "[{{statusCode}}] {{ifempty(body.message, 'Fiscenvo refused the token or the company')}}"
+    },
+    "metadata": {
+      "type": "text",
+      "value": "{{ifempty(body.profile.trade_name, body.profile.legal_name)}}"
+    }
+  },
+  "log": {
+    "sanitize": [
+      "request.headers.authorization"
+    ]
+  }
+}

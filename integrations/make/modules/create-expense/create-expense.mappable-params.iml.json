@@ -1,0 +1,171 @@
+[
+  {
+    "name": "date",
+    "type": "date",
+    "label": "Tax invoice date",
+    "time": false,
+    "required": true
+  },
+  {
+    "name": "supplier_name",
+    "type": "text",
+    "label": "Supplier",
+    "required": true
+  },
+  {
+    "name": "supplier_trn",
+    "type": "text",
+    "label": "Supplier TRN",
+    "help": "Needed to recover standard-rated VAT."
+  },
+  {
+    "name": "supplier_country",
+    "type": "text",
+    "label": "Supplier country",
+    "default": "AE"
+  },
+  {
+    "name": "document_number",
+    "type": "text",
+    "label": "Supplier invoice number"
+  },
+  {
+    "name": "description",
+    "type": "text",
+    "label": "Description",
+    "required": true
+  },
+  {
+    "name": "category",
+    "type": "select",
+    "label": "Category",
+    "required": true,
+    "default": "other",
+    "options": [
+      {
+        "label": "Cost of sales",
+        "value": "cost_of_sales"
+      },
+      {
+        "label": "Rent",
+        "value": "rent"
+      },
+      {
+        "label": "Utilities",
+        "value": "utilities"
+      },
+      {
+        "label": "Salaries",
+        "value": "salaries"
+      },
+      {
+        "label": "Travel",
+        "value": "travel"
+      },
+      {
+        "label": "Entertainment",
+        "value": "entertainment"
+      },
+      {
+        "label": "Vehicles",
+        "value": "vehicles"
+      },
+      {
+        "label": "Professional fees",
+        "value": "professional_fees"
+      },
+      {
+        "label": "Software",
+        "value": "software"
+      },
+      {
+        "label": "Marketing",
+        "value": "marketing"
+      },
+      {
+        "label": "Office",
+        "value": "office"
+      },
+      {
+        "label": "Bank charges",
+        "value": "bank_charges"
+      },
+      {
+        "label": "Other",
+        "value": "other"
+      }
+    ]
+  },
+  {
+    "name": "currency",
+    "type": "text",
+    "label": "Currency",
+    "default": "AED"
+  },
+  {
+    "name": "exchange_rate",
+    "type": "text",
+    "label": "Exchange rate to AED",
+    "help": "Required when the currency is not AED."
+  },
+  {
+    "name": "net_amount",
+    "type": "text",
+    "label": "Net amount (excl. VAT)",
+    "required": true,
+    "help": "A decimal, e.g. 200.00"
+  },
+  {
+    "name": "vat_amount",
+    "type": "text",
+    "label": "VAT amount",
+    "required": true,
+    "default": "0"
+  },
+  {
+    "name": "treatment",
+    "type": "select",
+    "label": "VAT treatment",
+    "required": true,
+    "default": "standard",
+    "options": [
+      {
+        "label": "Standard 5% VAT on a UAE tax invoice",
+        "value": "standard"
+      },
+      {
+        "label": "Zero-rated",
+        "value": "zero"
+      },
+      {
+        "label": "Exempt",
+        "value": "exempt"
+      },
+      {
+        "label": "Out of scope",
+        "value": "out_of_scope"
+      },
+      {
+        "label": "Reverse charge (imported services)",
+        "value": "reverse_charge"
+      },
+      {
+        "label": "Imported goods (customs)",
+        "value": "import_goods"
+      }
+    ]
+  },
+  {
+    "name": "recoverable_percent",
+    "type": "text",
+    "label": "Recoverable VAT %",
+    "default": "100",
+    "help": "Use 0 for entertainment and most vehicle costs (blocked input tax)."
+  },
+  {
+    "name": "notes",
+    "type": "text",
+    "label": "Notes",
+    "multiline": true
+  }
+]

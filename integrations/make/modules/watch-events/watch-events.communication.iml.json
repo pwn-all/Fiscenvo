@@ -1,0 +1,7 @@
+{
+  "url": "/{{payload.data.object}}s/{{payload.data.id}}",
+  "method": "GET",
+  "response": {
+    "output": "{{body}}"
+  }
+}

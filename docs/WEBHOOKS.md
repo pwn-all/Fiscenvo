@@ -120,6 +120,9 @@ fn verify(secret: &str, header: &str, raw_body: &[u8], now: i64) -> bool {
 
 ## Recipes
 
+For Zapier and Make, the Fiscenvo apps in this repository subscribe and check everything for you:
+see [ZAPIER-MAKE.md](ZAPIER-MAKE.md). The recipes below use each tool's generic webhook instead.
+
 In each tool, create an API token in **Settings → Integrations → API tokens** (read scope, or write if
 the workflow writes back) and store it in the tool's credentials as a header
 `Authorization: Bearer <token>`.
@@ -231,7 +234,9 @@ follow n8n's current releases; adjust them if your n8n differs.
   stored in plaintext, like other metadata (see [SECURITY-MODEL.md](SECURITY-MODEL.md)). Events are
   deleted after 30 days.
 - **Who.** Owners and admins, in a browser session; API tokens and messengers cannot manage webhooks.
-  Creating, changing, pausing and deleting endpoints is audited.
+  The one exception is a REST hook: an owner's or admin's **full-scope** token may subscribe a URL to
+  one event (`POST /hooks`) and remove its own subscriptions; they show up here and die with the token
+  ([ZAPIER-MAKE.md](ZAPIER-MAKE.md)). Creating, changing, pausing and deleting endpoints is audited.
 
 ## Configuration
 

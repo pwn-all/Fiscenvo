@@ -1,0 +1,26 @@
+[
+  {
+    "name": "event",
+    "type": "select",
+    "label": "Event",
+    "required": true,
+    "options": [
+      {
+        "label": "Invoice issued",
+        "value": "invoice.issued"
+      },
+      {
+        "label": "Invoice paid",
+        "value": "invoice.paid"
+      },
+      {
+        "label": "Customer created",
+        "value": "customer.created"
+      },
+      {
+        "label": "Expense created",
+        "value": "expense.created"
+      }
+    ]
+  }
+]

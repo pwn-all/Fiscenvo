@@ -1,0 +1,19 @@
+{
+  "baseUrl": "{{connection.server}}/api/companies/{{connection.companyId}}",
+  "headers": {
+    "authorization": "Bearer {{connection.apiToken}}"
+  },
+  "response": {
+    "error": {
+      "message": "[{{statusCode}}] {{ifempty(body.message, body.error)}}",
+      "422": {
+        "message": "{{body.message}}: {{join(keys(body.fields), ', ')}}"
+      }
+    }
+  },
+  "log": {
+    "sanitize": [
+      "request.headers.authorization"
+    ]
+  }
+}

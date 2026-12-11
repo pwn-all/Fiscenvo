@@ -1,0 +1,15 @@
+{
+  "id": "01a2627c-0000-7000-8000-000000000001",
+  "kind": "business",
+  "name": "Oasis Retail",
+  "legal_name": "Oasis Retail LLC",
+  "trn": "100765432100003",
+  "email": "accounts@oasis.example",
+  "address": {
+    "street": "Khalifa St",
+    "city": "Abu Dhabi",
+    "emirate": "AUH",
+    "country": "AE"
+  },
+  "created_at": "2026-12-01T09:00:00Z"
+}

@@ -1,0 +1,157 @@
+[
+  {
+    "name": "customer_id",
+    "type": "select",
+    "label": "Customer",
+    "required": true,
+    "options": "rpc://listCustomers"
+  },
+  {
+    "name": "issue_date",
+    "type": "date",
+    "label": "Issue date",
+    "time": false,
+    "help": "Defaults to today."
+  },
+  {
+    "name": "due_date",
+    "type": "date",
+    "label": "Due date",
+    "time": false
+  },
+  {
+    "name": "currency",
+    "type": "text",
+    "label": "Currency",
+    "default": "AED"
+  },
+  {
+    "name": "exchange_rate",
+    "type": "text",
+    "label": "Exchange rate to AED",
+    "help": "Required when the currency is not AED."
+  },
+  {
+    "name": "purchase_order",
+    "type": "text",
+    "label": "Purchase order"
+  },
+  {
+    "name": "lines",
+    "type": "array",
+    "label": "Lines",
+    "required": true,
+    "spec": [
+      {
+        "name": "description",
+        "type": "text",
+        "label": "Description",
+        "required": true
+      },
+      {
+        "name": "quantity",
+        "type": "text",
+        "label": "Quantity",
+        "required": true,
+        "help": "A decimal, e.g. 2 or 1.5"
+      },
+      {
+        "name": "unit_price",
+        "type": "text",
+        "label": "Unit price (excl. VAT)",
+        "required": true,
+        "help": "A decimal, e.g. 500.00"
+      },
+      {
+        "name": "tax_category",
+        "type": "select",
+        "label": "VAT",
+        "required": true,
+        "default": "S",
+        "options": [
+          {
+            "label": "Standard rate 5%",
+            "value": "S"
+          },
+          {
+            "label": "Zero-rated",
+            "value": "Z"
+          },
+          {
+            "label": "Exempt",
+            "value": "E"
+          },
+          {
+            "label": "Out of scope",
+            "value": "O"
+          }
+        ]
+      },
+      {
+        "name": "exemption_code",
+        "type": "select",
+        "label": "Exemption code",
+        "help": "Required for exempt lines.",
+        "options": [
+          {
+            "label": "DL8.46.1",
+            "value": "DL8.46.1"
+          },
+          {
+            "label": "DL8.46.2",
+            "value": "DL8.46.2"
+          },
+          {
+            "label": "DL8.46.3",
+            "value": "DL8.46.3"
+          },
+          {
+            "label": "DL8.46.4",
+            "value": "DL8.46.4"
+          }
+        ]
+      },
+      {
+        "name": "item_type",
+        "type": "select",
+        "label": "Type",
+        "required": true,
+        "default": "S",
+        "options": [
+          {
+            "label": "Services",
+            "value": "S"
+          },
+          {
+            "label": "Goods",
+            "value": "G"
+          },
+          {
+            "label": "Both",
+            "value": "B"
+          }
+        ]
+      },
+      {
+        "name": "hs_code",
+        "type": "text",
+        "label": "HS code",
+        "help": "Required for goods."
+      },
+      {
+        "name": "unit_code",
+        "type": "text",
+        "label": "Unit",
+        "required": true,
+        "default": "C62",
+        "help": "UN/ECE code: C62 unit, H87 piece, HUR hour, DAY, KGM."
+      }
+    ]
+  },
+  {
+    "name": "notes",
+    "type": "text",
+    "label": "Notes",
+    "multiline": true
+  }
+]

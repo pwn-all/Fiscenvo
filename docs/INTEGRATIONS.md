@@ -44,7 +44,7 @@ afterwards. Audited as `ai.disabled`.
   | Scope | HTTP API | MCP tools |
   | ----- | -------- | --------- |
   | `read` | `GET` only | read tools |
-  | `write` | no `DELETE`, no POST to `…/issue`, `…/submit`, `…/email`, `…/approve`, `…/reopen`, `…/mark-filed`, `…/paid`, no settings `PUT` (company settings, the Corporate Tax profile and any `…/settings`), no `POST …/automation/run` or new inbox URL (`POST …/inbox`), no recurring schedule with `auto_issue` or `auto_send` (create, update or resume), no management pack with outside recipients (create or update, [REPORTS.md](REPORTS.md)) | read and write tools |
+  | `write` | no `DELETE`, no POST to `…/issue`, `…/submit`, `…/email`, `…/approve`, `…/reopen`, `…/mark-filed`, `…/paid`, no settings `PUT` (company settings, the Corporate Tax profile and any `…/settings`), no `POST …/automation/run`, new inbox URL (`POST …/inbox`) or event subscription (`POST …/hooks`, [ZAPIER-MAKE.md](ZAPIER-MAKE.md)), no recurring schedule with `auto_issue` or `auto_send` (create, update or resume), no management pack with outside recipients (create or update, [REPORTS.md](REPORTS.md)) | read and write tools |
   | `full` | everything the role allows | all tools, including critical ones |
 
 - **Never reachable with a token:** account endpoints (`/api/auth/*`), company creation, team and

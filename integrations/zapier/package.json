@@ -1,0 +1,20 @@
+{
+  "name": "fiscenvo-zapier",
+  "version": "1.0.0",
+  "description": "Zapier integration for Fiscenvo: instant triggers on Fiscenvo events, create customers, invoice drafts and expenses, find customers.",
+  "main": "index.js",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "zapier-platform-core": "19.4.0"
+  },
+  "devDependencies": {
+    "nock": "^15.0.7"
+  }
+}
