@@ -34,20 +34,41 @@ English & Arabic (interface also in Russian, Chinese, Hindi, Spanish) · install
 
 UAE businesses pay per tier, per user and now per e-invoice for tools that host their data abroad,
 handle Arabic badly or are not ready for the mandate ([market research](docs/MARKET-RESEARCH.md)).
-Fiscenvo is the opposite:
+Fiscenvo takes the other path. The table also shows where established products are ahead:
 
 |  | Fiscenvo | Zoho Books | QuickBooks | Xero | Odoo | Wafeq |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Open source, self-hostable | ✅ | – | – | – | Community edition | – |
-| Choose any ASP, no per-invoice markup | ✅ | Own ASP, packs of 100 | Not yet | Via Casim | Partners | Own ASP |
-| PINT AE output validated against the official Schematron | ✅ in CI | ✅ | – | ✅ | Partial | ✅ |
-| Arabic UI + bilingual invoices | ✅ | ✅ | – | – | ✅ | ✅ |
-| Data in your jurisdiction | ✅ anywhere | UAE | US* | ?* | KSA | KSA |
-| Unlimited users and currencies | ✅ | Tiered | Tiered | Tiered | Per user | ✅ |
-| Per-company encryption, cryptographic revocation | ✅ | – | – | – | – | – |
-| Device-bound sessions (stolen cookies are useless) | ✅ | – | – | – | – | – |
+| Open source, self-hostable | ✅ AGPL | – | – | – | Community¹ | – |
+| On the market since | 2026 (v0.1) | 2011 | 2000 | 2006 | 2005 | 2019 |
+| FTA tax accounting software register² | – | Expired (Nov 2026) | – | ✅ to Mar 2027 | Expired (Jun 2025) | Expired (Aug 2026) |
+| E-invoicing (PINT AE) | Any ASP, no markup³ | Own ASP, packs from AED 41 per 100 | Via Fonoa | Via Casim, in plan | Not for the UAE yet⁴ | Own ASP, in plan |
+| Arabic UI + bilingual invoices | ✅ | ✅ | UI ✅, invoices ? | English UI, invoices ? | ✅ | ✅ |
+| Where data is hosted | Where you choose | UAE?⁵ | AWS, region ? | US (AWS)⁵ | India or KSA⁵ | KSA |
+| Users and currencies | Unlimited | By plan | By plan | Currencies on Premium only | Per user | Unlimited⁶ |
+| Live UAE bank feeds | Through a separate bridge⁷ | Direct feeds + aggregator | 5 major UAE banks | 2 direct + partner | Enterprise; UAE ? | 1 direct |
+| Apps and integrations | 15 plugins, Zapier, Make | 2,000+ (all of Zoho) | 750+ | 1,000+ | 120k+ listings⁸ | 21 |
+| Payment providers | 14, incl. N-Genius, Telr, Tabby, Tamara | PayTabs, Stripe, PayPal; Telr add-on | ? | PayTabs (its plugin) | Paymob, Stripe, Adyen | Stripe |
+| Corporate Tax | ✅ groups, transfer pricing, QFZP | Return figures | – | – | CT report | Taxable income report |
+| Point of sale | ✅ offline, terminals, printers | Zoho POS (separate) | Apps only | Apps only | ✅ offline | – |
+| FTA Audit File (FAF) | ✅ VAT and excise | ✅ VAT and excise | ? | ✅ | ? | ? |
+| Per-company encryption, device-bound sessions | ✅⁹ | – | – | – | – | – |
 
-<sub>*Unverified. Sources and dates are in [docs/MARKET-RESEARCH.md](docs/MARKET-RESEARCH.md).</sub>
+<sub>✅ yes · – not offered or not found in official documentation · ? could not verify. Checked on
+11 December 2026 against vendor pages, help centres, app stores, the FTA register and the MoF ASP list;
+sources in [docs/MARKET-RESEARCH.md](docs/MARKET-RESEARCH.md).<br>
+¹ LGPL-3; full accounting and the UAE reports are Enterprise-only.<br>
+² Status on the register on the check date. Fiscenvo is new and not accredited yet; its official signed releases
+are prepared for accreditation ([RELEASES.md](docs/RELEASES.md)).<br>
+³ PINT AE checked against the official Schematron in CI, handed to the ASP you contract through a
+vendor-neutral bridge; you pay the ASP directly. Adapters for specific ASPs are still on the roadmap.<br>
+⁴ Odoo 19 has a PINT AE module, but Peppol stays hidden for UAE companies.<br>
+⁵ Zoho opened UAE data centres in January 2026 but does not say Books runs there; Xero's statement is on an
+older GDPR page; Odoo's Middle East region runs in India and Saudi Arabia.<br>
+⁶ Wafeq's pricing page says unlimited; one of its blog posts lists 2 and 5 users on the lower plans.<br>
+⁷ Statement files (CSV, MT940, CAMT.053) are built in; live feeds need a bank bridge deployed separately,
+with its adapters distributed under their own terms.<br>
+⁸ Every version of a module counts separately.<br>
+⁹ Not yet independently audited.</sub>
 
 **Scope.** Fiscenvo covers invoicing and e-invoicing, VAT and Corporate Tax, the books, bank, payroll,
 purchasing, projects and a CRM with AI outreach, for small and medium businesses. It is not an ERP: there is
@@ -576,7 +597,6 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
 - [ ] DBSC device-bound sessions
 - [ ] Margin scheme, disclosed agent and self-billing PINT AE scenarios
-- [ ] Native mobile apps; ready-made connectors for e-commerce and point of sale
 - [ ] An independent security audit
 
 ## Contributing
