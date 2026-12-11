@@ -32,8 +32,8 @@ Each module documents its own endpoints and behaviour:
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
-reminders and bank rules. The app calls it when a member opens it; an API token can call it from a
-scheduler. The server never holds a company key on its own, except for companies with linked messenger
+reminders and bank rules. The app calls it when a member opens it; an API token with the full scope can
+call it from a scheduler (it issues and emails due invoices). The server never holds a company key on its own, except for companies with linked messenger
 chats ([MESSENGERS.md](MESSENGERS.md)) or the autonomous assistant on ([OUTREACH.md](OUTREACH.md)).
 When an owner or admin opens a company whose messenger links or assistant grant were revoked because
 `MESSENGER_KEY` or `AGENT_KEY` was replaced, this call rotates the company key once instead and answers

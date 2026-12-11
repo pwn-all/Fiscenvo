@@ -108,6 +108,20 @@
 	const pricey = $derived(!!ai && ai.provider !== 'none' && catalogFor(ai.provider).find((m) => m.id === ai!.model)?.tier !== 'economy');
 	const keyFormatOk = (k: string) => !/\s/.test(k.trim()) && k.trim().length >= 20;
 
+	// The alert is about the saved key: check that one, whatever the form shows now.
+	async function checkSaved() {
+		if (!ai || !savedProvider || savedProvider === 'none') return;
+		busy = 'check';
+		try {
+			checked = await post<Check>(`${url}/check`, { provider: savedProvider });
+			if (checked.ok) ai.key_alert = null;
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+
 	async function checkKey(): Promise<Check | null> {
 		if (!ai || ai.provider === 'none') return null;
 		const key = aiKey.trim();
@@ -139,13 +153,15 @@
 			else if (aiKey.trim() && !keyFormatOk(aiKey)) errs.api_key = 'invalid';
 			if (!ai.consent) errs.consent = 'consent_required';
 		}
-		if (Object.keys(errs).length) return;
+		// Step 2's fields are saved from step 3 too: show their errors where they can be fixed.
+		if (Object.keys(errs).some((k) => k !== 'consent' || ai!.provider !== 'none')) return void (step = 2);
 		// A new key is checked first; a failed check needs a second, deliberate press.
 		if (ai.provider !== 'none' && aiKey.trim() && !saveAnyway) {
 			const c = await checkKey();
-			if (!c) return;
+			if (!c) return void (step = 2);
 			if (!c.ok) {
 				saveAnyway = true;
+				step = 2;
 				return;
 			}
 		}
@@ -168,7 +184,7 @@
 			if (goNext) step += 1;
 		} catch (err) {
 			errs = fieldErrors(err);
-			if (Object.keys(errs).some((k) => k.startsWith('voice.'))) step = 3;
+			step = Object.keys(errs).some((k) => k.startsWith('voice.')) || (errs.consent && ai.provider === 'none') ? 3 : 2;
 			toastError(err);
 		} finally {
 			busy = '';
@@ -197,8 +213,8 @@
 		{#if ai.key_alert}
 			<div class="alert {ai.key_alert.kind === 'no_credit' ? 'warn' : 'danger'} row alert-row" role="alert">
 				<Icon name="alert" size={18} />
-				<span class="grow">{tc('aiset.alert', ai.key_alert.kind, { date: dateTime(ai.key_alert.at), provider: tc('aiprov', ai.provider) })}</span>
-				{#if isAdmin()}<button type="button" class="btn sm" onclick={() => ((step = 2), checkKey())} disabled={!!busy}>{t('aiset.check_again')}</button>{/if}
+				<span class="grow">{tc('aiset.alert', ai.key_alert.kind, { date: dateTime(ai.key_alert.at), provider: tc('aiprov', savedProvider ?? ai.provider) })}</span>
+				{#if isAdmin()}<button type="button" class="btn sm" onclick={() => ((step = 2), checkSaved())} disabled={!!busy}>{t('aiset.check_again')}</button>{/if}
 			</div>
 		{/if}
 
@@ -288,6 +304,11 @@
 				}}
 			>
 				{#if ai.voice}<VoiceSettings bind:voice={ai.voice} bind:apiKey={voiceKey} aiProvider={ai.provider} errors={errs} disabled={!isAdmin()} />{/if}
+				{#if ai.provider === 'none' && ai.voice && (['openai', 'xai', 'google'].includes(ai.voice.input) || ai.voice.output !== 'browser')}
+					<!-- Cloud speech sends recordings to a provider: the same consent as for a provider of step 2. -->
+					<label class="check consent"><input type="checkbox" bind:checked={ai.consent} disabled={!isAdmin()} /><span>{t('ai.consent')}</span></label>
+					{#if errs.consent}<span class="err" role="alert">{t('ai.consent_required')}</span>{/if}
+				{/if}
 				<div class="row between actions">
 					<button type="button" class="btn" onclick={() => (step = 2)}>{t('common.back')}</button>
 					{#if isAdmin()}

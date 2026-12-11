@@ -1216,7 +1216,8 @@ async fn apply_match(
                 }
                 settling += owed;
             } else if e.data.currency == a.currency {
-                ordinary += round2(e.data.net_amount + e.data.vat_amount);
+                let gross = round2(e.data.net_amount + e.data.vat_amount);
+                ordinary += if e.data.credit_note { -gross } else { gross };
             }
             out.push(Link {
                 kind: "expense".into(),

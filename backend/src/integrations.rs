@@ -336,7 +336,8 @@ const SESSION_ONLY: &[&str] = &[
     "outreach",
 ];
 /// Settings, changed with PUT, need the full scope (so does any PUT to a path ending in `/settings`).
-const SETTINGS: &[&str] = &["", "logo", "einvoicing", "tax-settings", "filing-provider", "ai", "payment-settings"];
+const SETTINGS: &[&str] =
+    &["", "logo", "einvoicing", "tax-settings", "filing-provider", "ai", "payment-settings", "ct-profile"];
 /// Last path segments of critical POSTs (irreversible or with an external effect). `email` sends a
 /// document to a customer or supplier, `paid` books a payroll run as paid.
 const CRITICAL_VERBS: &[&str] = &["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid"];
@@ -379,8 +380,10 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
         return Err(denied());
     }
     let last = tail.rsplit('/').next().unwrap_or("");
+    // Automation issues and emails due invoices and syncs bank feeds; a new inbox URL breaks deliveries
+    // and reveals its secret: both need the full scope.
     let critical = *method == Method::DELETE
-        || (*method == Method::POST && CRITICAL_VERBS.contains(&last))
+        || (*method == Method::POST && (CRITICAL_VERBS.contains(&last) || tail == "automation/run" || tail == "inbox"))
         || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));
     match t.scope {
         Scope::Read if !read => Err(insufficient(t.scope)),
@@ -1306,6 +1309,11 @@ mod tests {
             assert!(ok(Scope::Full, Method::POST, &p(tail)), "{tail}");
         }
         assert!(!ok(Scope::Write, Method::PUT, &p("/sales/settings")), "reminder emails are a setting");
+        for (m, tail) in [(Method::PUT, "/ct-profile"), (Method::POST, "/automation/run"), (Method::POST, "/inbox")] {
+            assert!(!ok(Scope::Write, m.clone(), &p(tail)), "{tail}");
+            assert!(ok(Scope::Full, m, &p(tail)), "{tail}");
+        }
+        assert!(ok(Scope::Write, Method::GET, &p("/inbox")), "reading the inbox status stays allowed");
         assert!(ok(Scope::Write, Method::POST, &p("/invoices/x/payment-link")));
         assert!(!ok(Scope::Full, Method::POST, &p("/members/x/regrant")));
         assert!(!ok(Scope::Full, Method::GET, &p("/tokens")));

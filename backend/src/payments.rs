@@ -340,6 +340,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     let settings = load_settings(st, ctx).await?;
     let Ok(key) = require_stripe(&settings) else { return Ok(0) };
     let mut sessions = Vec::new();
+    let mut unread: HashSet<String> = HashSet::new();
     for link_id in links {
         let asked = [("payment_link", link_id.clone()), ("status", "complete".into()), ("limit", "100".into())];
         match stripe(st, key, reqwest::Method::GET, "/v1/checkout/sessions", &asked).await {
@@ -347,7 +348,10 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             // A retired link Stripe no longer knows (another account or mode since) must not block the
             // invoice forever; the active link's errors still count.
             Err(e) if link.active && link_id == link.link_id => return Err(e),
-            Err(e) => tracing::warn!("payments: retired link {link_id} of invoice {} not checked: {e:?}", s.id),
+            Err(e) => {
+                tracing::warn!("payments: retired link {link_id} of invoice {} not checked: {e:?}", s.id);
+                unread.insert(link_id);
+            }
         }
     }
     // A receipt is recorded once, whichever link it came through.
@@ -381,7 +385,8 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     }
     if let Some(l) = s.doc.online_payment.as_mut() {
         l.last_checked_at = Some(rfc3339(OffsetDateTime::now_utc()));
-        l.retired.retain(retired_recently);
+        // Forgotten only after a sync that could read it once its payment window had closed.
+        l.retired.retain(|r| retired_recently(r) || unread.contains(&r.link_id));
     }
     // The amount due changed (or the link was paid): switch off a link that no longer matches it.
     let stale = retire_stale_link(s);

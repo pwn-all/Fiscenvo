@@ -382,27 +382,26 @@ fn revenue_schedule(s: &Stored, issue: Date, net: Decimal) -> Option<Vec<(Date, 
 /// Money received on an invoice, or paid back on a credit note, in AED at the document rate; the
 /// payment that settles it takes the rounding.
 fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<(Date, Decimal, &'static str)> {
-    let (fx, n) = (s.doc.fx(), s.doc.payments.len());
-    let mut sum = Decimal::ZERO;
-    let mut out = Vec::new();
-    for (i, p) in s.doc.payments.iter().enumerate() {
-        let mut aed = round2(p.amount * fx);
-        // The last receipt of a settled invoice absorbs exchange rounding (cents per payment), never an
-        // overpayment: money received twice stays in the bank, the extra as a credit on the customer.
-        if i + 1 == n && settled && (gross_aed - sum - aed).abs() <= Decimal::new(n as i64, 2) {
-            aed = gross_aed - sum;
-        }
-        sum += aed;
+    let fx = s.doc.fx();
+    let mut aed: Vec<Decimal> = s.doc.payments.iter().map(|p| round2(p.amount * fx)).collect();
+    // Exchange rounding of a document paid exactly (payments add up to its total in its own currency) is
+    // absorbed by the last receipt that moved money; an overpayment is never trimmed: it stays in the
+    // bank, the extra as a credit on the customer.
+    let paid: Decimal = s.doc.payments.iter().map(|p| p.amount).sum();
+    let exact = settled && paid == s.doc.totals().tax_inclusive;
+    if let Some(last) = s.doc.payments.iter().rposition(|p| p.applied_with.is_none()).filter(|_| exact) {
+        let others: Decimal = aed.iter().enumerate().filter(|(i, _)| *i != last).map(|(_, a)| *a).sum();
+        aed[last] = gross_aed - others;
+    }
+    s.doc
+        .payments
+        .iter()
+        .zip(aed)
         // Credit applied between an invoice and a credit note moves no money: the credit note's own
         // entry already reduced the receivable (accrual) and neither side reached cash (cash basis).
-        if p.applied_with.is_some() {
-            continue;
-        }
-        if let Some(d) = v::parse_date(&p.date) {
-            out.push((d, aed, payment_account(&p.method)));
-        }
-    }
-    out
+        .filter(|(p, _)| p.applied_with.is_none())
+        .filter_map(|(p, a)| Some((v::parse_date(&p.date)?, a, payment_account(&p.method))))
+        .collect()
 }
 
 pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {

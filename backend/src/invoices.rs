@@ -308,10 +308,20 @@ pub async fn customer_map(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<
 /// Records the e-invoicing provider's answer. It is already true at the provider, so a write elsewhere in
 /// the meantime must not drop it: reload and write only this state again.
 async fn store_einvoice(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, state: EInvoiceState) -> AppResult<()> {
+    let from = s.doc.einvoice.status.clone();
     for _ in 0..3 {
         s.doc.einvoice = state.clone();
         match save(st, ctx, s).await {
-            Err(AppError::Api { code: "invoice_changed", .. }) => *s = load(st, ctx, s.id).await?,
+            Err(AppError::Api { code: "invoice_changed", .. }) => {
+                *s = load(st, ctx, s.id).await?;
+                // Another submit or refresh recorded a newer answer meanwhile: keep it.
+                if s.doc.einvoice.status != from {
+                    return Err(AppError::conflict(
+                        "invoice_changed",
+                        "The e-invoice status changed meanwhile; reload it",
+                    ));
+                }
+            }
             done => return done,
         }
     }
@@ -728,10 +738,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     // receivables, so it must use the invoice's rate (refused before anything is issued).
     if let Some(original) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
         let o = load(st, ctx, original).await?;
-        if o.doc.input.currency == s.doc.input.currency
-            && o.doc.fx() != s.doc.fx()
-            && o.doc.totals().due > Decimal::ZERO
-        {
+        if o.doc.input.currency == s.doc.input.currency && o.doc.fx() != s.doc.fx() {
             return Err(AppError::conflict(
                 "exchange_rate_mismatch",
                 format!("Use the exchange rate of the invoice it corrects ({})", o.doc.fx()),
