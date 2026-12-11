@@ -272,12 +272,8 @@ async fn with_switch(st: &AppState, ctx: &CompanyCtx, s: &AiSettings) -> AppResu
     if let (Some(o), Value::Object(sw)) = (out.as_object_mut(), switch_json(st, ctx.id).await?) {
         o.extend(sw);
     }
-    // A refusal of an earlier key (a request still running when it was replaced) is not this key's.
-    let current = key_fingerprint(s.api_key.as_deref());
-    out["key_alert"] = match key_event(&st.db, ctx.id).await? {
-        Some((action, at, key))
-            if action != "ai.key_ok" && action != "ai.key_replaced" && key.as_deref().is_none_or(|k| k == current) =>
-        {
+    out["key_alert"] = match key_event(&st.db, ctx.id, &key_fingerprint(s.api_key.as_deref())).await? {
+        Some((action, at, _)) if action != "ai.key_ok" && action != "ai.key_replaced" => {
             json!({ "kind": action.trim_start_matches("ai."), "at": rfc3339(at) })
         }
         _ => Value::Null,
@@ -285,19 +281,23 @@ async fn with_switch(st: &AppState, ctx: &CompanyCtx, s: &AiSettings) -> AppResu
     Ok(Json(out))
 }
 
-/// The latest event about the company's AI key: refused (`ai.key_rejected`, `ai.no_credit`), checked
-/// (`ai.key_ok`) or replaced (`ai.key_replaced`). A refusal stands until one of the latter two.
-/// The latest event about the company's AI key: `(action, when, key fingerprint)`.
+/// The latest event about the AI key with fingerprint `key`: refused (`ai.key_rejected`, `ai.no_credit`),
+/// checked (`ai.key_ok`) or saved (`ai.key_replaced`), or a later save of another key (then `key` is no
+/// longer the company's). A refusal stands until the key is checked or replaced. Events about other keys
+/// (a check of an earlier key that finished late) never hide this key's. `(action, when, key fingerprint)`.
 async fn key_event(
     db: &sqlx::PgPool,
     company: uuid::Uuid,
+    key: &str,
 ) -> AppResult<Option<(String, time::OffsetDateTime, Option<String>)>> {
-    // The literal list matches the partial index `audit_ai_key_idx`.
+    // The literal list matches the partial index `audit_ai_key_idx`; events without `key` predate fingerprints.
     Ok(sqlx::query_as(
         "SELECT action, created_at, details->>'key' FROM audit_log WHERE company_id = $1 \
-         AND action IN ('ai.key_rejected', 'ai.no_credit', 'ai.key_ok', 'ai.key_replaced') ORDER BY id DESC LIMIT 1",
+         AND action IN ('ai.key_rejected', 'ai.no_credit', 'ai.key_ok', 'ai.key_replaced') \
+         AND (coalesce(details->>'key', $2) = $2 OR action = 'ai.key_replaced') ORDER BY id DESC LIMIT 1",
     )
     .bind(company)
+    .bind(key)
     .fetch_optional(db)
     .await?)
 }
@@ -309,7 +309,8 @@ fn key_fingerprint(key: Option<&str>) -> String {
     crate::crypto::hex(&sha2::Sha256::digest(key.unwrap_or_default().as_bytes())[..6])
 }
 
-/// What a provider's refusal means for the company: `"no_credit"`, `"key_rejected"` or `None` (anything else,
+/// What a provider's refusal means for the company: `"no_credit"`, `"key_rejected"`, `"key_forbidden"` (no
+/// alert: the key works, not for this request) or `None` (anything else,
 /// such as a rate limit or a bad request). Matched on the provider's error code and specific phrases only,
 /// so a per-minute rate limit or a tool named `get_balance_sheet` in a schema error is not "no credit".
 fn classify(status: StatusCode, err: &Value) -> Option<&'static str> {
@@ -342,11 +343,11 @@ fn classify(status: StatusCode, err: &Value) -> Option<&'static str> {
     ];
     if status == StatusCode::PAYMENT_REQUIRED || has(&NO_CREDIT) {
         Some("no_credit")
-    } else if status == StatusCode::UNAUTHORIZED
-        || has(&BAD_KEY)
-        || (status == StatusCode::FORBIDDEN && has(&["api key", "api_key"]) && !has(&["permission"]))
-    {
+    } else if status == StatusCode::UNAUTHORIZED || has(&BAD_KEY) {
         Some("key_rejected")
+    } else if status == StatusCode::FORBIDDEN && has(&["api key", "api_key"]) {
+        // A key without permission for this request (a model, say) is not revoked.
+        Some(if has(&["permission"]) { "key_forbidden" } else { "key_rejected" })
     } else {
         None
     }
@@ -366,15 +367,23 @@ async fn refused(
     let message = err["message"].as_str().or(err.as_str()).unwrap_or("unknown");
     let (code, text) = match classify(status, err) {
         Some("no_credit") => ("ai_no_credit", "The AI provider refused: no credit or quota left on this key"),
-        Some(_) => ("ai_key_rejected", "The AI provider rejected the key: it may have expired or been revoked"),
+        Some("key_rejected") => {
+            ("ai_key_rejected", "The AI provider rejected the key: it may have expired or been revoked")
+        }
+        // Not the provider's words: they can quote part of the key.
+        Some(_) => {
+            return ai_error(format!(
+                "{provider} error {status}: this key has no permission for this request (check the model and the key's permissions)"
+            ));
+        }
         None => return ai_error(format!("{provider} error {status}: {message}")),
     };
     let action = if code == "ai_no_credit" { "ai.no_credit" } else { "ai.key_rejected" };
     if let Some(c) = company {
         let fp = key_fingerprint(key);
         let day_ago = time::OffsetDateTime::now_utc() - time::Duration::days(1);
-        match key_event(&st.db, c).await {
-            // The key was replaced (or checked) since this request started: the refusal is about the old one.
+        match key_event(&st.db, c, &fp).await {
+            // Another key was saved since this request started: the refusal is about the old one.
             Ok(Some((_, _, Some(last)))) if last != fp => {}
             Ok(Some((last, at, _))) if last == action && at > day_ago => {}
             _ => crate::audit(&st.db, Some(c), None, action, json!({ "provider": provider, "key": fp }), "").await,
@@ -615,7 +624,8 @@ pub struct CheckIn {
     provider: String,
     #[serde(default)]
     model: Option<String>,
-    /// A key typed but not saved yet; without one the stored key of the same provider is checked.
+    /// A key typed but not saved yet; without one the stored key of the same provider is checked (with the
+    /// stored model when `model` is not given).
     #[serde(default)]
     api_key: Option<String>,
 }
@@ -651,7 +661,8 @@ pub async fn check_key(
     st.guard.hit(&format!("ai-check:{}", ctx.id), 30, 3600).await?;
     let s = AiSettings {
         provider: req.provider,
-        model: req.model.filter(|m| !m.trim().is_empty()),
+        // The stored key is checked with the stored model unless the form names another one.
+        model: req.model.filter(|m| !m.trim().is_empty()).or(if stored_key { saved.model } else { None }),
         api_key: Some(key),
         consent: true,
         ..Default::default() // no company: a failed check raises no alert
@@ -1124,6 +1135,11 @@ mod refusal_tests {
                 &e("The model `gpt-6.2-sol` does not exist or you do not have access to it.")
             ),
             None
+        );
+        // A key that may not use a model: no alert, and the provider's text (which may quote the key) is withheld.
+        assert_eq!(
+            classify(StatusCode::FORBIDDEN, &e("API key sk-...a1b2 does not have permission to use model gpt-6.2-sol")),
+            Some("key_forbidden")
         );
     }
 }

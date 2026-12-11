@@ -446,23 +446,43 @@ async fn expenses_filings_email_and_ai() {
     assert_eq!(filings::send_reminders(&state).await.unwrap(), 0, "each stage is sent once");
 }
 
-/// A fake Anthropic API that answers only when the test releases it, so a review can be held mid-call.
+/// Idempotency keys the fake integrator received.
+static SUBMIT_KEYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A fake Anthropic API and tax integrator that answer only when the test releases them, so a review or a
+/// submission can be held mid-call.
 async fn held_ai() -> (String, Arc<Notify>, Arc<Notify>) {
     let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let (a, r) = (arrived.clone(), release.clone());
-    let router = axum::Router::new().route(
-        "/v1/messages",
-        axum::routing::post(move || {
-            let (a, r) = (a.clone(), r.clone());
-            async move {
-                a.notify_one();
-                r.notified().await;
-                let review = json!({ "findings": [{ "severity": "info", "title": "OK", "detail": "Nothing found." }] });
-                axum::Json(json!({ "model": "claude-haiku-5-5", "stop_reason": "end_turn",
-                                   "content": [{ "type": "text", "text": review.to_string() }] }))
-            }
-        }),
-    );
+    let (a2, r2) = (arrived.clone(), release.clone());
+    let router = axum::Router::new()
+        .route(
+            "/v1/messages",
+            axum::routing::post(move || {
+                let (a, r) = (a.clone(), r.clone());
+                async move {
+                    a.notify_one();
+                    r.notified().await;
+                    let review =
+                        json!({ "findings": [{ "severity": "info", "title": "OK", "detail": "Nothing found." }] });
+                    axum::Json(json!({ "model": "claude-haiku-5-5", "stop_reason": "end_turn",
+                                       "content": [{ "type": "text", "text": review.to_string() }] }))
+                }
+            }),
+        )
+        .route(
+            "/returns",
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let (a, r) = (a2.clone(), r2.clone());
+                let key = headers.get("idempotency-key").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                SUBMIT_KEYS.lock().unwrap().push(key);
+                async move {
+                    a.notify_one();
+                    r.notified().await;
+                    axum::Json(json!({ "id": "INT-1", "status": "submitted" }))
+                }
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -487,7 +507,8 @@ async fn stale_filing_writes_never_unlock_a_filed_period() {
     sqlx::migrate!().run(&db).await.unwrap();
     let (ai_url, arrived, release) = held_ai().await;
     let mut cfg = test_config(url);
-    cfg.ai_anthropic_url = ai_url;
+    cfg.ai_anthropic_url = ai_url.clone();
+    cfg.allow_insecure_asp = true;
     let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -557,6 +578,30 @@ async fn stale_filing_writes_never_unlock_a_filed_period() {
     let (status, err) = reopen.await.unwrap();
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("filing_changed")), "{err}");
     assert!(locked(time::macros::date!(2026 - 02 - 15)).await);
+
+    // The March return is reopened and approved again while the integrator answers: the answer is about
+    // figures that are no longer the approved ones, so it is reported, not recorded.
+    ceo.ok("PUT", &format!("{base}/filing-provider"), Some(json!({ "provider": "http", "endpoint_url": ai_url })))
+        .await;
+    let mar = format!("{base}/filings/vat/2026-03-01");
+    approve(&mut ceo, &mar).await;
+    let (mut tab, path) = (ceo.clone(), format!("{mar}/submit"));
+    let submit = tokio::spawn(async move { tab.call("POST", &path, None).await });
+    arrived.notified().await;
+    ceo.ok("POST", &format!("{mar}/reopen"), None).await;
+    ceo.ok("POST", &format!("{mar}/approve"), None).await;
+    release.notify_one();
+    let (status, err) = submit.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("filing_changed")), "{err}");
+    let f = ceo.ok("GET", &mar, None).await;
+    assert_eq!((f["status"].as_str(), &f["filing"]), (Some("approved"), &Value::Null), "{f}");
+
+    // Submitting the new approval is a new request to the integrator, not a retry of the old one.
+    release.notify_one();
+    ceo.ok("POST", &format!("{mar}/submit"), None).await;
+    let keys = SUBMIT_KEYS.lock().unwrap().clone();
+    let (old, new) = (&keys[keys.len() - 2], &keys[keys.len() - 1]);
+    assert!(old.contains(":vat:2026-03-01:") && old != new, "{keys:?}");
 }
 
 /// A 1×1 PNG.

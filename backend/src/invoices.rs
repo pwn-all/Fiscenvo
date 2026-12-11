@@ -124,7 +124,7 @@ pub struct Payment {
     pub applied_with: Option<Uuid>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct EInvoiceState {
     pub status: String,
@@ -308,14 +308,15 @@ pub async fn customer_map(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<
 /// Records the e-invoicing provider's answer. It is already true at the provider, so a write elsewhere in
 /// the meantime must not drop it: reload and write only this state again.
 async fn store_einvoice(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, state: EInvoiceState) -> AppResult<()> {
-    let from = s.doc.einvoice.status.clone();
+    let from = s.doc.einvoice.clone();
     for _ in 0..3 {
         s.doc.einvoice = state.clone();
         match save(st, ctx, s).await {
             Err(AppError::Api { code: "invoice_changed", .. }) => {
                 *s = load(st, ctx, s.id).await?;
-                // Another submit or refresh recorded a newer answer meanwhile: keep it.
-                if s.doc.einvoice.status != from {
+                // Another submit or refresh recorded a newer answer meanwhile (even with the same status,
+                // its reference may be newer): keep it.
+                if s.doc.einvoice != from {
                     return Err(AppError::conflict(
                         "invoice_changed",
                         "The e-invoice status changed meanwhile; reload it",

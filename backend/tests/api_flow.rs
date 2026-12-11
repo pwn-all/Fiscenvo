@@ -366,21 +366,42 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     // Fake e-invoicing provider: an HTML page with 200 first, then a proper answer.
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let keys = seen.clone();
-    let asp = axum::Router::new().route(
-        "/documents",
-        axum::routing::post(move |h: axum::http::HeaderMap| {
-            let keys = keys.clone();
-            async move {
-                let mut k = keys.lock().unwrap();
-                k.push(h["idempotency-key"].to_str().unwrap().to_string());
-                if k.len() == 1 {
-                    axum::response::Html("<html>Gateway login</html>").into_response()
-                } else {
-                    axum::Json(json!({ "id": "ASP-1", "status": "submitted" })).into_response()
+    // Status reads: the first is held until the test releases it and carries no id; later ones report a new id.
+    let (held, release) =
+        (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (h2, r2) = (held.clone(), release.clone());
+    let asp = axum::Router::new()
+        .route(
+            "/documents",
+            axum::routing::post(move |h: axum::http::HeaderMap| {
+                let keys = keys.clone();
+                async move {
+                    let mut k = keys.lock().unwrap();
+                    k.push(h["idempotency-key"].to_str().unwrap().to_string());
+                    if k.len() == 1 {
+                        axum::response::Html("<html>Gateway login</html>").into_response()
+                    } else {
+                        axum::Json(json!({ "id": "ASP-1", "status": "submitted" })).into_response()
+                    }
                 }
-            }
-        }),
-    );
+            }),
+        )
+        .route(
+            "/documents/{id}",
+            axum::routing::get(move || {
+                let (held, release, reads) = (h2.clone(), r2.clone(), reads.clone());
+                async move {
+                    if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        held.notify_one();
+                        release.notified().await;
+                        axum::Json(json!({ "status": "submitted" }))
+                    } else {
+                        axum::Json(json!({ "id": "ASP-2", "status": "submitted" }))
+                    }
+                }
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let asp_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, asp).await.unwrap() });
@@ -504,4 +525,17 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     );
     let keys = seen.lock().unwrap().clone();
     assert_eq!((keys.len(), &keys[0]), (2, &keys[1]));
+
+    // A slow status read (no id: it falls back to ASP-1) answers after a newer one recorded ASP-2 with the
+    // same status: the newer reference stays.
+    let (mut b, p) = (ceo.clone(), format!("{base}/invoices/{eur_id}/refresh"));
+    let slow = tokio::spawn(async move { b.call("POST", &p, None).await });
+    held.notified().await;
+    let fresh = ceo.ok("POST", &format!("{base}/invoices/{eur_id}/refresh"), None).await;
+    assert_eq!(fresh["einvoice"]["asp_ref"], "ASP-2");
+    release.notify_one();
+    let (status, err) = slow.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")), "{err}");
+    let now = ceo.ok("GET", &format!("{base}/invoices/{eur_id}"), None).await;
+    assert_eq!(now["einvoice"]["asp_ref"], "ASP-2");
 }

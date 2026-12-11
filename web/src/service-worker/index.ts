@@ -2,14 +2,27 @@
 import { self } from '$app/service-worker';
 import { assets, immutable } from '$app/manifest';
 import { version } from '$app/env';
+import onDemand from 'virtual:on-demand-chunks';
 
 const CACHE = `einv-shell-${version}`;
-// The on-device OCR engine and model (~7 MB) are cached on first use instead of at install time.
+// The on-device OCR engine and model (~7 MB) and the languages other than English and Arabic (~200 KB
+// each) are cached on first use instead of at install time.
 const OCR_CACHE = 'einv-ocr-tesseract-7';
+const ON_DEMAND = new Set(onDemand.map((p) => `/${p}`));
 const SHELL = ['/', ...immutable.map((f) => f.path), ...assets.map((f) => f.path)]
 	.map((p) => (p.startsWith('/') ? p : `/${p}`))
-	.filter((p) => !p.startsWith('/ocr/'));
+	.filter((p) => !p.startsWith('/ocr/') && !ON_DEMAND.has(p));
 const PRECACHED = new Set(SHELL);
+
+function cachedOnUse(name: string, req: Request, path: string): Promise<Response> {
+	return caches.open(name).then(async (cache) => {
+		const hit = await cache.match(path);
+		if (hit) return hit;
+		const res = await fetch(req);
+		if (res.ok) cache.put(path, res.clone());
+		return res;
+	});
+}
 
 self.addEventListener('install', (event) => {
 	event.waitUntil(
@@ -41,15 +54,12 @@ self.addEventListener('fetch', (event) => {
 	}
 
 	if (url.pathname.startsWith('/ocr/')) {
-		event.respondWith(
-			caches.open(OCR_CACHE).then(async (cache) => {
-				const hit = await cache.match(url.pathname);
-				if (hit) return hit;
-				const res = await fetch(req);
-				if (res.ok) cache.put(url.pathname, res.clone());
-				return res;
-			})
-		);
+		event.respondWith(cachedOnUse(OCR_CACHE, req, url.pathname));
+		return;
+	}
+	// Versioned like the shell: a new build's chunks have new names.
+	if (ON_DEMAND.has(url.pathname)) {
+		event.respondWith(cachedOnUse(CACHE, req, url.pathname));
 		return;
 	}
 

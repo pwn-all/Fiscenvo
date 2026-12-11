@@ -18,6 +18,7 @@ struct FakeStripe {
     requests: Vec<(String, String, String)>, // (path, authorization, body)
     paid: Vec<Value>,                        // sessions returned for any payment link
     links: usize,
+    broken: std::collections::HashMap<String, (u16, &'static str)>, // link → Stripe error status and code
 }
 
 async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
@@ -55,10 +56,16 @@ async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
         .route(
             "/v1/checkout/sessions",
             get(|AxState(s): S, Query(q): Query<std::collections::HashMap<String, String>>| async move {
-                let st = s.lock().unwrap();
-                let data: Vec<Value> =
-                    st.paid.iter().filter(|p| p["payment_link"] == q["payment_link"]).cloned().collect();
-                Json(json!({ "data": data }))
+                let mut st = s.lock().unwrap();
+                let link = q["payment_link"].clone();
+                st.requests.push(("/v1/checkout/sessions".into(), String::new(), link.clone()));
+                if let Some((status, code)) = st.broken.get(&link) {
+                    let error =
+                        json!({ "error": { "code": code, "message": format!("No such payment_link: '{link}'") } });
+                    return (StatusCode::from_u16(*status).unwrap(), Json(error));
+                }
+                let data: Vec<Value> = st.paid.iter().filter(|p| p["payment_link"] == link).cloned().collect();
+                (StatusCode::OK, Json(json!({ "data": data })))
             }),
         )
         .with_state(state.clone());
@@ -250,6 +257,34 @@ async fn payments_and_agent() {
         "the current link cannot take the money a second time"
     );
     assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 0);
+    // An earlier link Stripe cannot answer for right now may have been paid: no new link for the full amount.
+    let inv5_id = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    let link_path = format!("{base}/invoices/{inv5_id}/payment-link");
+    ceo.ok("POST", &link_path, None).await;
+    ceo.ok("DELETE", &link_path, None).await;
+    stripe.lock().unwrap().broken.insert("plink_6".into(), (500, "api_error"));
+    let (status, err) = ceo.call("POST", &link_path, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("payment_error")));
+    assert_eq!(stripe.lock().unwrap().links, 6, "no second link was created");
+    let inv5 = ceo.ok("GET", &format!("{base}/invoices/{inv5_id}"), None).await;
+    assert_eq!(inv5["online_payment"]["retired"][0]["link_id"], "plink_6", "still to be checked");
+    // Unknown to Stripe for good (another account or mode since): dropped and audited, no longer blocking.
+    stripe.lock().unwrap().broken.insert("plink_6".into(), (400, "resource_missing"));
+    let relinked = ceo.ok("POST", &link_path, None).await;
+    assert_eq!(relinked["online_payment"]["url"], "https://buy.stripe.com/test_7");
+    assert_eq!(relinked["online_payment"]["retired"], json!([]));
+    let unreadable: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action = 'payments.link_unreadable'",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(unreadable, 1);
+    let asked = || stripe.lock().unwrap().requests.iter().filter(|r| r.2 == "plink_6").count();
+    let before = asked();
+    ceo.ok("POST", &format!("{base}/payments/sync"), None).await;
+    assert_eq!(asked(), before, "never polled again");
     // The link-created audit entry carries no amount (audit details are plaintext).
     let amount: Option<String> = sqlx::query_scalar(
         "SELECT details->>'amount' FROM audit_log WHERE company_id = $1::uuid AND action = 'payments.link_created' LIMIT 1",

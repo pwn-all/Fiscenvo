@@ -29,6 +29,8 @@
 	let step = $state(1);
 	let busy = $state<'' | 'save' | 'check'>('');
 	let checked = $state<Check | null>(null);
+	// The saved key's check (with its saved model), shown with the alert: the form may hold other settings.
+	let savedCheck = $state<Check | null>(null);
 	let saveAnyway = $state(false);
 	// The provider the stored key belongs to (the form's provider differs until saved).
 	let savedProvider = $state<Provider | null>(null);
@@ -113,8 +115,12 @@
 		if (!ai || !savedProvider || savedProvider === 'none') return;
 		busy = 'check';
 		try {
-			checked = await post<Check>(`${url}/check`, { provider: savedProvider });
-			if (checked.ok) ai.key_alert = null;
+			// Without a model the server checks the saved one.
+			savedCheck = await post<Check>(`${url}/check`, { provider: savedProvider });
+			if (savedCheck.ok) {
+				ai.key_alert = null;
+				toast(t('aiset.key_ok', { model: savedCheck.model ?? '' }));
+			}
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -176,6 +182,7 @@
 				voice: v && { input: v.input, output: v.output, model: v.model?.trim() || undefined, voice: v.voice?.trim() || undefined, api_key: voiceKey || undefined }
 			});
 			savedProvider = ai.provider;
+			savedCheck = null;
 			syncModelSel();
 			aiKey = '';
 			voiceKey = '';
@@ -213,7 +220,12 @@
 		{#if ai.key_alert}
 			<div class="alert {ai.key_alert.kind === 'no_credit' ? 'warn' : 'danger'} row alert-row" role="alert">
 				<Icon name="alert" size={18} />
-				<span class="grow">{tc('aiset.alert', ai.key_alert.kind, { date: dateTime(ai.key_alert.at), provider: tc('aiprov', savedProvider ?? ai.provider) })}</span>
+				<span class="grow stack tight">
+					<span>{tc('aiset.alert', ai.key_alert.kind, { date: dateTime(ai.key_alert.at), provider: tc('aiprov', savedProvider ?? ai.provider) })}</span>
+					{#if savedCheck && !savedCheck.ok}
+						<span class="small">{tc('aiset.problem', savedCheck.problem ?? 'error')}{#if savedCheck.problem === 'error' && savedCheck.message}{' '}<span dir="auto">{savedCheck.message}</span>{/if}</span>
+					{/if}
+				</span>
 				{#if isAdmin()}<button type="button" class="btn sm" onclick={() => ((step = 2), checkSaved())} disabled={!!busy}>{t('aiset.check_again')}</button>{/if}
 			</div>
 		{/if}

@@ -23,10 +23,10 @@ basis), 8000 Corporate Tax. Admins add custom 4-digit accounts; the first digit 
 
 | | Accrual (default, IFRS / IFRS for SMEs) | Cash (Ministerial Decision No. 114 of 2023) |
 |---|---|---|
-| Revenue | On the invoice date, or spread by days over the invoice's service period (`period_start`–`period_end`), or on an earlier/later date of supply | When the payment is received |
+| Revenue | On the invoice date, or spread by days over the invoice's service period (`period_start`–`period_end`), or on an earlier/later date of supply | When the payment is received; money beyond the amount still due (e.g. two payment links both paid) is a credit on the customer (1100), not revenue or VAT, on both bases |
 | Costs | On the expense date, or spread by days over the expense's service period | On `paid_at` (default: the expense date) |
 | Capital purchases | Fixed asset (1500), depreciated monthly | Cost when paid (no depreciation) |
-| Payroll | Pay at the run's month end through 2200 Salaries payable; gratuity provision (2300) | Net pay when the run is paid; no provision |
+| Payroll | Pay at the run's month end through 2200 Salaries payable; gratuity provision (2300) | Net pay when the run is paid; no provision: gratuity is a cost when paid, also when a journal first moves it from 2300 to another liability (e.g. 2200) that is paid later |
 | Asset sales | Gain or loss on disposal | Proceeds when received (4100) |
 | Availability | Always | Revenue measured on the cash basis up to AED 3,000,000 |
 

@@ -581,8 +581,18 @@ pub(crate) async fn set_paid(
     id: Uuid,
     paid: Option<(String, String)>,
 ) -> AppResult<()> {
-    let mut e = load_one(st, ctx, id).await?;
-    (e.data.paid_at, e.data.payment_method) = match paid {
+    // Clearing reaches a bill in the trash too, or restoring it would bring the payment back.
+    let sealed: Vec<u8> = sqlx::query_scalar(
+        "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 AND (deleted_at IS NULL OR $3)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(paid.is_none())
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", id, &sealed)?;
+    (data.paid_at, data.payment_method) = match paid {
         Some((date, method)) => (Some(date), Some(method)),
         None => (None, None),
     };
@@ -590,7 +600,7 @@ pub(crate) async fn set_paid(
     sqlx::query("UPDATE expenses SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "expenses", id, &e.data))
+        .bind(seal_doc(&ctx.dek, "expenses", id, &data))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

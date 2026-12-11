@@ -470,8 +470,16 @@ pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
             // A credit note counts when the money goes back to the customer; credit applied to an
             // unpaid invoice never reaches cash or revenue on either side.
             let (kind, memo) = if credit_note { ("refund", "Refund paid") } else { ("payment", "Payment received") };
+            // Money beyond what the document still asks for (e.g. two payment links both paid) is no
+            // more sales or VAT: it stays a credit on the customer (receivables), as on the accrual basis.
+            let fx = s.doc.fx();
+            let applied: Decimal =
+                s.doc.payments.iter().filter(|p| p.applied_with.is_some()).map(|p| round2(p.amount * fx)).sum();
+            let mut open = gross - applied;
             for (d, aed, account) in payments_aed(s, gross, t.due.is_zero()) {
-                let sales = if gross.is_zero() { Decimal::ZERO } else { round2(aed * net / gross) };
+                let earned = aed.min(open);
+                open -= earned;
+                let sales = if gross.is_zero() { Decimal::ZERO } else { round2(earned * net / gross) };
                 let p = entry(
                     d,
                     kind,
@@ -481,7 +489,8 @@ pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                     vec![
                         PostLine::debit(account, aed),
                         PostLine::credit(acct::SALES, sales),
-                        PostLine::credit(acct::VAT_OUTPUT, aed - sales),
+                        PostLine::credit(acct::VAT_OUTPUT, earned - sales),
+                        PostLine::credit(acct::RECEIVABLES, aed - earned),
                     ],
                 );
                 out.push(if credit_note { flipped(p) } else { p });
@@ -968,19 +977,50 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     out.extend(assets(&src.assets, &src.expenses).iter().flat_map(|a| asset_postings(a, basis)));
     out.extend(src.journals.iter().filter_map(journal_posting));
     out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
+    out.sort_by_key(|p| p.date);
     if basis == Basis::Cash {
-        // No gratuity provision is built on the cash basis, so paying it out (booked against the
-        // provision, money leaving a cash or bank account, codes 10xx) is the cost itself, on the day it
-        // is paid. A journal that only moves the provision between liabilities stays as it is.
-        let pays = |p: &Posting| p.lines.iter().any(|l| l.account.starts_with("10") && l.credit > Decimal::ZERO);
-        for p in out.iter_mut().filter(|p| pays(p)) {
-            for l in p.lines.iter_mut().filter(|l| l.account == acct::GRATUITY_PROVISION && l.debit > Decimal::ZERO) {
-                l.account = acct::GRATUITY.into();
+        cash_gratuity(&mut out);
+    }
+    out
+}
+
+/// No gratuity provision is built on the cash basis, so gratuity is a cost on the day it is paid (money
+/// leaving a cash or bank account, codes 10xx): paid out of the provision, that debit is the cost itself;
+/// moved first from the provision to another liability (e.g. 2200 Salaries payable), it becomes the cost
+/// when that liability is paid. `out` is sorted by date.
+fn cash_gratuity(out: &mut [Posting]) {
+    let pays = |p: &Posting| p.lines.iter().any(|l| l.account.starts_with("10") && l.credit > Decimal::ZERO);
+    // shortcut: gratuity moved on again between liabilities before it is paid is not followed; trace the
+    // chain if such journals appear.
+    let mut moved: HashMap<String, Decimal> = HashMap::new();
+    for day in out.chunk_by_mut(|a, b| a.date == b.date) {
+        // A move dated the same day as its payment counts first, whatever the order of entry.
+        for p in day.iter().filter(|p| !pays(p)) {
+            let provision = |l: &PostLine| l.account == acct::GRATUITY_PROVISION;
+            let mut left: Decimal = p.lines.iter().filter(|l| provision(l)).map(|l| l.debit - l.credit).sum();
+            for l in p.lines.iter().filter(|l| l.account.starts_with('2') && !provision(l)) {
+                let x = l.credit.min(left).max(Decimal::ZERO);
+                *moved.entry(l.account.clone()).or_default() += x;
+                left -= x;
+            }
+        }
+        for p in day.iter_mut().filter(|p| pays(p)) {
+            let mut cost = Decimal::ZERO;
+            for l in p.lines.iter_mut() {
+                if l.account == acct::GRATUITY_PROVISION && l.debit > Decimal::ZERO {
+                    l.account = acct::GRATUITY.into();
+                } else if let Some(m) = moved.get_mut(&l.account) {
+                    let x = l.debit.min(*m);
+                    *m -= x;
+                    cost += x;
+                }
+            }
+            if cost > Decimal::ZERO {
+                p.lines
+                    .extend([PostLine::debit(acct::GRATUITY, cost), PostLine::credit(acct::GRATUITY_PROVISION, cost)]);
             }
         }
     }
-    out.sort_by_key(|p| p.date);
-    out
 }
 
 fn tags(src: &Sources) -> HashMap<Uuid, ExpenseTax> {
@@ -2196,12 +2236,27 @@ mod tests {
     fn money_received_twice_stays_in_the_bank() {
         // Two AED 1,050 receipts (old and new payment link both paid) on an AED 1,050 invoice.
         let inv = invoice("invoice", "2026-11-01", "1000", None, &[("2026-11-10", "1050"), ("2026-11-11", "1050")]);
-        let ps = invoice_postings(&inv, Basis::Accrual);
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let ps = invoice_postings(&inv, basis);
+            all_balanced(&ps);
+            let tb = trial_balance(&ps, &chart0(), day("2026-11-30"), basis);
+            let row =
+                |code: &str| tb.rows.iter().find(|r| r.code == code).map(|r| r.debit - r.credit).unwrap_or_default();
+            assert_eq!(row(acct::BANK), d("2100"), "both receipts reached the bank ({basis:?})");
+            assert_eq!(row(acct::RECEIVABLES), d("-1050"), "the extra is owed back to the customer ({basis:?})");
+            assert_eq!((row(acct::SALES), row(acct::VAT_OUTPUT)), (d("-1000"), d("-50")), "{basis:?}");
+        }
+        // AED 105 of credit applied first: of a full AED 1,050 receipt only 945 was still asked for.
+        let mut inv = invoice("invoice", "2026-11-01", "1000", None, &[("2026-11-05", "105"), ("2026-11-10", "1050")]);
+        inv.doc.payments[0].applied_with = Some(Uuid::now_v7());
+        let ps = invoice_postings(&inv, Basis::Cash);
         all_balanced(&ps);
-        let tb = trial_balance(&ps, &chart0(), day("2026-11-30"), Basis::Accrual);
+        let tb = trial_balance(&ps, &chart0(), day("2026-11-30"), Basis::Cash);
         let row = |code: &str| tb.rows.iter().find(|r| r.code == code).map(|r| r.debit - r.credit).unwrap_or_default();
-        assert_eq!(row(acct::BANK), d("2100"), "both receipts reached the bank");
-        assert_eq!(row(acct::RECEIVABLES), d("-1050"), "the extra is owed back to the customer");
+        assert_eq!(
+            [row(acct::BANK), row(acct::SALES), row(acct::VAT_OUTPUT), row(acct::RECEIVABLES)],
+            [d("1050"), d("-900"), d("-45"), d("-105")]
+        );
     }
 
     #[test]
@@ -2368,6 +2423,32 @@ mod tests {
         assert_eq!(
             pl_of(&cash, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Cash).account(acct::GRATUITY),
             d("5000")
+        );
+        // Paying salaries payable (with AED 3,000 of ordinary pay) is when that gratuity costs, on the cash basis.
+        src.journals.push(Journal {
+            id: Uuid::now_v7(),
+            data: JournalData {
+                date: "2026-11-05".into(),
+                memo: "Final settlement paid".into(),
+                lines: vec![line(acct::SALARIES_PAYABLE, "4000", "0"), line(acct::BANK, "0", "4000")],
+                ..Default::default()
+            },
+            created_at: time::OffsetDateTime::now_utc(),
+        });
+        let cash = derive(&src, Basis::Cash);
+        all_balanced(&cash);
+        let gratuity =
+            |from: &str, to: &str| pl_of(&cash, &ch, day(from), day(to), Basis::Cash).account(acct::GRATUITY);
+        assert_eq!(gratuity("2026-10-01", "2026-10-31"), Decimal::ZERO, "not when moved");
+        assert_eq!(gratuity("2026-11-01", "2026-11-30"), d("1000"), "when paid");
+        let tb = trial_balance(&cash, &ch, day("2026-11-30"), Basis::Cash);
+        let row = |code: &str| tb.rows.iter().find(|r| r.code == code).map(|r| r.debit - r.credit).unwrap_or_default();
+        assert_eq!(row(acct::GRATUITY_PROVISION), Decimal::ZERO, "no provision left on the cash basis");
+        let acc = derive(&src, Basis::Accrual);
+        assert_eq!(
+            pl_of(&acc, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual).account(acct::GRATUITY),
+            Decimal::ZERO,
+            "accrual still uses the provision"
         );
     }
 
