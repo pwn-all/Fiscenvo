@@ -326,3 +326,104 @@ async fn expense_claims_end_to_end() {
     let c3 = sara.ok("GET", &format!("{claims}/{c3_id}"), None).await;
     assert_eq!((c3["status"].as_str(), c3["payroll_run_id"].is_null()), (Some("approved"), true));
 }
+
+/// The `employee` role reaches the company's name and their own claims, nothing else.
+#[tokio::test]
+async fn employee_role_only_claims() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let ceo_email = format!("ceo-{run}@staff.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &ceo_email, pw).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let email = format!("eva-{run}@staff.ae");
+    let invite =
+        ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": "employee" }))).await;
+    assert_eq!(invite["invitation"]["role"], "employee");
+    let mut eva = Browser::new(&app);
+    eva.register("Eva", &email, pw).await;
+    verify_email(&mut eva, &inbox, &email).await;
+    eva.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+
+    // The company's name only: no address, bank or tax details.
+    let company = eva.ok("GET", &base, None).await;
+    assert_eq!(
+        (company["role"].as_str(), company["profile"]["legal_name"].as_str()),
+        (Some("employee"), Some("Falcon Trading LLC"))
+    );
+    assert!(company["profile"]["trn"].is_null() && company["profile"]["bank"]["iban"].is_null(), "{company}");
+    assert_eq!(eva.call("PUT", &base, Some(json!({ "profile": profile }))).await.0, StatusCode::FORBIDDEN);
+    for (method, path) in [
+        ("GET", "customers"),
+        ("GET", "invoices"),
+        ("GET", "expenses"),
+        ("GET", "ledger/reports/profit-and-loss"),
+        ("GET", "ledger/accounts"),
+        ("GET", "payroll/runs"),
+        ("GET", "employees"),
+        ("GET", "bank/accounts"),
+        ("GET", "custom-reports"),
+        ("GET", "documents"),
+        ("GET", "members"),
+        ("GET", "tokens"),
+        ("POST", "tokens"),
+        ("GET", "chats"),
+        ("POST", "chats"),
+        ("GET", "ai"),
+        ("GET", "projects"),
+        ("GET", "filings"),
+        ("GET", "expense-approvals/count"),
+        ("POST", "automation/run"),
+        ("POST", "export"),
+        ("POST", "invitations"),
+        ("POST", "claims/extract"),
+    ] {
+        let (status, _) = eva.call(method, &format!("{base}/{path}"), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    let practice = eva.ok("GET", "/api/practice", None).await;
+    let row = practice["companies"].as_array().unwrap().iter().find(|c| c["id"] == cid.as_str()).unwrap().clone();
+    assert_eq!((row["available"].as_bool(), row["receivable"].is_null()), (Some(false), true), "no figures: {row}");
+
+    // Their own claims, from photo to submission; the owner's claim stays invisible.
+    let theirs = ceo.ok("POST", &format!("{base}/claims"), Some(json!({ "title": "Owner's trip" }))).await;
+    assert_eq!(eva.call("GET", &format!("{base}/claims/{}", id(&theirs)), None).await.0, StatusCode::NOT_FOUND);
+    let c = eva.ok("POST", &format!("{base}/claims"), Some(json!({ "title": "Site visit" }))).await;
+    let mut r = receipt("ENOC", "210", "10", Some("100111222333003"), "simplified", "vehicles");
+    r["file"] = json!(format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(b"\xFF\xD8\xFFfuel receipt")
+    ));
+    eva.ok("POST", &format!("{base}/claims/{}/receipts", id(&c)), Some(r)).await;
+    let c = eva.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    assert_eq!(c["status"], "submitted");
+    let mine = eva.ok("GET", &format!("{base}/claims"), None).await;
+    assert_eq!(mine.as_array().unwrap().len(), 1);
+    assert_eq!(eva.ok("GET", &format!("{base}/claims/count"), None).await["to_decide"], 0);
+    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({}))).await;
+    assert_eq!(eva.ok("GET", &format!("{base}/claims/{}", id(&c)), None).await["status"], "approved");
+    // The booked expense stays out of reach.
+    let expense = ceo.ok("GET", &format!("{base}/expenses"), None).await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(eva.call("GET", &format!("{base}/expenses/{expense}"), None).await.0, StatusCode::FORBIDDEN);
+}

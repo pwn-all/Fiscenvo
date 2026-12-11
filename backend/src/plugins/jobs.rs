@@ -201,6 +201,9 @@ pub async fn plugin_ctx(st: &AppState, install: Uuid) -> AppResult<CompanyCtx> {
         &r.get::<Vec<u8>, _>("sealed_dek"),
     )?;
     let role = Role::parse(r.get("role")).ok_or_else(|| AppError::internal("unknown role"))?;
+    if role == Role::Employee {
+        return Err(AppError::unauthorized("invalid_token")); // the granting member became an employee
+    }
     Ok(CompanyCtx {
         id: company,
         role: role.min(Role::Accountant),

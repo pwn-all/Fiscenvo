@@ -478,7 +478,7 @@ async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<V
     .await?;
     let mut to: Vec<(String, Role)> = members
         .iter()
-        .filter(|(_, _, key)| *key)
+        .filter(|(_, r, key)| *key && r != "employee") // employees receive no reports
         .map(|(e, r, _)| (e.clone(), Role::parse(r).unwrap_or(Role::Viewer).min(Role::Admin)))
         .collect();
     for e in &p.emails {

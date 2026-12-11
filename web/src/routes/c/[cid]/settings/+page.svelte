@@ -4,7 +4,7 @@
 	import { del, forgetLogo, get, logoUrl, post, put } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { emptyProfile, normalizeProfile, profileErrors, validateStep } from '#lib/profile.ts';
-	import { allowed, app, errorText, fieldErrors, isAdmin, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
+	import { allowed, app, errorText, fieldErrors, isAdmin, isEmployee, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
 	import { applyLocale, i18n, intlLocale, LOCALES, t, tc, type Locale } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
@@ -35,7 +35,8 @@
 
 	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'plugins' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
-	let tab = $state<Tab>((page.url.searchParams.get('tab') as Tab) || 'company');
+	// An employee has only their own security settings and preferences here.
+	let tab = $state<Tab>(isEmployee() ? (page.url.searchParams.get('tab') === 'preferences' ? 'preferences' : 'security') : (page.url.searchParams.get('tab') as Tab) || 'company');
 	let tabBar = $state<HTMLElement>();
 	// The bar scrolls sideways on narrow screens: keep the open tab in sight.
 	$effect(() => {
@@ -295,7 +296,7 @@
 		if (tab === 'security' && !sessions) loadSessions();
 	});
 
-	const tabs = $derived<{ id: Tab; label: string }[]>([
+	const everyTab = $derived<{ id: Tab; label: string }[]>([
 		{ id: 'company', label: t('set.tab_company') },
 		{ id: 'einvoicing', label: t('set.tab_einvoicing') },
 		...(isAdmin() ? [{ id: 'email' as const, label: t('smtp.tab') }] : []),
@@ -309,6 +310,7 @@
 		{ id: 'security', label: t('set.tab_security') },
 		{ id: 'preferences', label: t('set.tab_preferences') }
 	]);
+	const tabs = $derived(isEmployee() ? everyTab.filter((x) => x.id === 'security' || x.id === 'preferences') : everyTab);
 	const providers = $derived((['none', 'sandbox', 'http'] as const).map((p) => ({ value: p, label: tc('prov', p) })));
 	const monthOpts = $derived(
 		Array.from({ length: 12 }, (_, i) => ({
@@ -334,7 +336,7 @@
 			<h1>{t('set.title')}</h1>
 			{#if residency.mode === 'ae'}<span class="badge ok" title={t('res.note')}><Icon name="globe" size={14} />{t('res.badge')}</span>{/if}
 		</div>
-		<a class="btn ghost" href="/c/{cid}/trash"><Icon name="trash" size={18} />{t('nav.trash')}</a>
+		{#if !isEmployee()}<a class="btn ghost" href="/c/{cid}/trash"><Icon name="trash" size={18} />{t('nav.trash')}</a>{/if}
 	</div>
 
 	<div class="tabs" role="tablist" bind:this={tabBar}>

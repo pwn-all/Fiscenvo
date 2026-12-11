@@ -33,3 +33,10 @@ CREATE TABLE expense_claim_receipts (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX expense_claim_receipts_claim_idx ON expense_claim_receipts(claim_id, created_at);
+
+-- The `employee` role, below viewer: members who only submit their own expense claims (the server
+-- refuses them every other company route; docs/SECURITY-MODEL.md). Owners and admins invite them.
+ALTER TABLE memberships DROP CONSTRAINT memberships_role_check,
+    ADD CONSTRAINT memberships_role_check CHECK (role IN ('owner', 'admin', 'accountant', 'viewer', 'employee'));
+ALTER TABLE invitations DROP CONSTRAINT invitations_role_check,
+    ADD CONSTRAINT invitations_role_check CHECK (role IN ('admin', 'accountant', 'viewer', 'employee'));

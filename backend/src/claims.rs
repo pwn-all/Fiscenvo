@@ -654,8 +654,9 @@ struct FileIn {
     file: Option<String>,
 }
 
-/// Reads a receipt with the company's AI provider (any member, as for their own claims).
+/// Reads a receipt with the company's AI provider (members from viewer up, as for their own claims).
 async fn extract(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<FileIn>) -> AppResult<Json<Value>> {
+    ctx.require(Role::Viewer)?; // employees read receipts on their device only
     let (bytes, mime) = expenses::parse_file(req.file.as_deref().ok_or_else(|| AppError::field("file", "required"))?)?;
     Ok(Json(expenses::suggest(&st, &ctx, bytes, mime).await?))
 }

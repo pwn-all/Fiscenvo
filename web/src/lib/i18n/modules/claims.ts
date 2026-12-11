@@ -1,6 +1,8 @@
 // Strings for employee expense claims. `ar` must cover every key of `en`.
 export const en = {
 	'nav.claims': 'Expense claims',
+	'role.employee': 'Employee',
+	'team.roles_help_employee': 'Employees only submit their own expense claims and see nothing else of the company.',
 	'ecl.title': 'Expense claims',
 	'ecl.intro': 'Paid for something for the company yourself? Photograph the receipts, submit them in a claim and get the money back.',
 	'ecl.new': 'New claim',
@@ -98,6 +100,8 @@ export const en = {
 
 export const ar: Record<keyof typeof en, string> = {
 	'nav.claims': 'مطالبات المصروفات',
+	'role.employee': 'موظف',
+	'team.roles_help_employee': 'يقدّم الموظفون مطالبات مصروفاتهم فقط، ولا يرون أي شيء آخر من بيانات الشركة.',
 	'ecl.title': 'مطالبات المصروفات',
 	'ecl.intro': 'دفعت شيئًا للشركة من مالك الخاص؟ صوّر الإيصالات وأرسلها في مطالبة واسترد المبلغ.',
 	'ecl.new': 'مطالبة جديدة',

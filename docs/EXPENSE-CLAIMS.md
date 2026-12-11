@@ -11,14 +11,18 @@ UI: **Purchases → Expense claims** (`/c/:cid/claims`). Code: `backend/src/clai
 
 | | Claimant | Approver |
 | - | - | - |
-| Role | Any member, viewers included | Admins and the owner |
+| Role | Any member, down to the **employee** role | Admins and the owner |
 | Sees | Their own claims only | Every claim |
 | Can | Create, fill, submit and delete their drafts; change and resubmit a rejected claim | Approve or reject (a reason is required to reject); pay a claim with a payroll run |
 
-- **Minimum role: viewer.** A claim changes no books until an approver approves it. Staff who only need
-  to claim expenses can therefore get the lowest role.
-  - Limitation: viewers can still read the rest of the company, as before. There is no "claims only"
-    role.
+- **The employee role** is for staff who only claim expenses. Owners and admins invite with it.
+  - An employee reaches the company's name, their own claims, and their own account security settings.
+    Nothing else: no customers, invoices, books, reports, payroll, bank, documents, exports, members, AI,
+    API tokens or messenger links.
+  - The app opens Claims for them; receipts are read on the device only (no cloud AI) and no project
+    is offered.
+  - Enforcement is described in [SECURITY-MODEL.md](SECURITY-MODEL.md#roles).
+  - Viewers and above can also claim; they still read the rest of the company as their role allows.
 - **Hidden from other members.** Another member's claim answers `404`, its receipts and photos
   included.
   - Accountants still see an approved claim in bank suggestions (number, claimant name, amount), because
@@ -180,7 +184,7 @@ All under `/api/companies/:cid/claims`. A claim not visible to the member answer
 | POST | `/claims/:id/receipts` | claimant | `ReceiptInput & { file?: dataUrl }` → `201 Claim` |
 | PUT / DELETE | `/claims/:id/receipts/:rid` | claimant | `ReceiptInput & { file? }` (without `file` the photo stays) → `Claim` |
 | GET | `/claims/:id/receipts/:rid/file` | any | The receipt photo or PDF (after approval, the expense's attachment) |
-| POST | `/claims/extract` | any | `{ file }` → the expense reader's `{ suggestion, confidence, notes }` (AI on) |
+| POST | `/claims/extract` | viewer | `{ file }` → the expense reader's `{ suggestion, confidence, notes }` (AI on) |
 | POST | `/claims/:id/submit` | claimant | draft or rejected → submitted |
 | POST | `/claims/:id/approve` | admin | `{ comment? }`; books the expenses |
 | POST | `/claims/:id/reject` | admin | `{ comment }` (required) |
@@ -243,8 +247,8 @@ may see. Deciding stays a human action in the app.
 - **Audit log** (identifiers only): `claim.created`, `claim.submitted`, `claim.approved`,
   `claim.rejected`, `claim.deleted`, `claim.payroll_set`, `claim.reimbursed`, plus `expense.created` per
   booked receipt.
-- **Migration:** `0055_expense_claims.sql` adds the two tables and `companies.claim_seq`. It is safe on
-  existing data.
+- **Migration:** `0055_expense_claims.sql` adds the two tables and `companies.claim_seq`, and allows the
+  `employee` role in `memberships` and `invitations`. It is safe on existing data.
 
 ## Not included
 

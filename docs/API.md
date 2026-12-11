@@ -238,13 +238,24 @@ re-grant by one of their admins.
 
 ## Roles
 
-| Capability | owner | admin | accountant | viewer |
-| ---------- | :---: | :---: | :--------: | :----: |
-| Read everything in the company | ✓ | ✓ | ✓ | ✓ |
-| Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | |
-| Edit company profile and e-invoicing settings, invite and revoke accountant/viewer, audit log | ✓ | ✓ | | |
-| Invite and revoke admins, rotate keys, new recovery key | ✓ | | | |
-| Submit own expense claims (seeing only their own); approve others' claims: admin and owner ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)) | ✓ | ✓ | ✓ | ✓ |
+| Capability | owner | admin | accountant | viewer | employee |
+| ---------- | :---: | :---: | :--------: | :----: | :------: |
+| Read everything in the company | ✓ | ✓ | ✓ | ✓ | |
+| Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | | |
+| Edit company profile and e-invoicing settings, invite and revoke accountant/viewer/employee, audit log | ✓ | ✓ | | | |
+| Invite and revoke admins, rotate keys, new recovery key | ✓ | | | | |
+| Submit own expense claims (seeing only their own); approve others' claims: admin and owner ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)) | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+**Employee** is the lowest role. Its members reach only `GET /api/companies/:cid` (the company's name;
+the rest of the profile is left out), `GET /logo` and `/claims/**` (except `/claims/extract`, which uses
+cloud AI). Every other company route answers `403`, whatever role check its handler makes, because
+`CompanyCtx` checks the path for employees before any handler runs. The same applies everywhere else:
+
+- Employees get no API tokens or MCP access: a token never opens a company where its owner is an employee.
+- They get no messenger links, assistant, AI chat or plugin grants.
+- They are left out of consolidation and the practice view's figures.
+- They receive no management packs, and cannot be assigned CRM tasks or project time.
+- Their own account (password, two-factor, passkeys, sessions) is under `/api/auth`, as for everyone.
 
 ## Companies
 
