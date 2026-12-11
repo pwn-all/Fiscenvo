@@ -71,7 +71,7 @@ Sales channels:
 There is no noon plugin: noon's public API cannot list a seller's orders. It only pushes the number of
 each order the partner ships itself (FBPI, not orders fulfilled by noon) to one webhook with no documented
 signature, and an order not acknowledged there is marked *Killed*; its login also needs an RS256 token
-dated within five minutes of noon's clock, which the sandbox (no clock) cannot make.
+dated within five minutes of noon's clock, which the sandbox (no clock) cannot make. noon sales are booked from its settlement reports instead ([MARKETPLACES.md](MARKETPLACES.md)).
 
 ## Official packages and licence
 
