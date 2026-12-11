@@ -220,4 +220,11 @@ describe('signature check', () => {
     assert.equal(verify('whsec_test', header, '{}', 1700000000), true);
     assert.equal(verify('whsec_test', header, '{} ', 1700000000), false);
   });
+
+  it('refuses a missing or empty secret', () => {
+    const forged = (key) => `t=1700000000,v1=${crypto.createHmac('sha256', key).update('1700000000.{}').digest('hex')}`;
+    assert.equal(verify(undefined, forged('undefined'), '{}', 1700000000), false);
+    assert.equal(verify(null, forged('null'), '{}', 1700000000), false);
+    assert.equal(verify('', forged(''), '{}', 1700000000), false);
+  });
 });

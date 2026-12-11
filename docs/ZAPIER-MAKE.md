@@ -41,15 +41,17 @@ so numbering, e-invoicing and VAT, stays a decision made in Fiscenvo.
   Fiscenvo. Give each tool a token of its own, keep it in that tool only, set an expiry, and revoke it
   when you stop using the tool. Every action through it is audited with `via_token: <token name>`.
 - **Subscriptions belong to the token that made them.** Revoking the token, cutting it off the company,
-  removing its member or switching AI off deletes them. An expired token's subscriptions stop
-  receiving events. Another token cannot remove them.
+  removing its member or switching AI off deletes them. An expired token's subscriptions (an OAuth
+  grant: once its last refresh token expired) stop receiving events, including ones queued before.
+  Another token cannot remove them.
 - Owners and admins see every subscription in **Settings → Integrations → Webhooks** as
   "REST hook (token: …)", with its deliveries, and can pause or delete it there.
 - **Thin, signed deliveries.** Events carry ids, numbers and statuses only, signed with a secret made for
   each subscription ([WEBHOOKS.md](WEBHOOKS.md)). The Zapier app checks the signature (and that it is at
   most an hour old) before reading the record. Make cannot check it (its custom webhooks do not expose
   the raw body), so the Make trigger only uses the delivery as a pointer and reads the record with your
-  token: a forged call cannot inject data. Keep Make's webhook address private.
+  token: a forged call cannot inject data. It reads only an invoice, customer or expense with a UUID id
+  and ignores anything else. Keep Make's webhook address private.
 - **Safe targets.** Subscription URLs must be https and resolve to public addresses (checked when
   subscribing and again on every delivery), and the
   [data residency](SECURITY-MODEL.md#data-residency) allow-list applies: an operator who restricts
@@ -98,7 +100,8 @@ the webhook is deleted.
   The apps offer `invoice.issued`, `invoice.paid`, `customer.created` and `expense.created`.
 - The subscription is an ordinary webhook endpoint: same thin payload, `Fiscenvo-Signature` with the
   returned `secret`, retries for about 2.7 days, pausing after 20 failures in a row, and the limit of 20
-  endpoints per company (shared with Settings).
+  endpoints per company (shared with Settings). A target that answers `410 Gone` has dropped the
+  subscription: it is deleted.
 - A token deletes only its own subscriptions (`404` for others); a session deletes any endpoint of the
   company.
 - Errors: `409 webhooks_disabled`; `422` with `target_url`: `invalid_url`, `https_required`,

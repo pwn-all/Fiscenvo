@@ -410,6 +410,17 @@ async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<()> {
             v
         }
     };
+    let Some(lease) = super::run_lock(st, install).await? else {
+        // Another run of the plugin is going on: this one waits its turn, without using up an attempt.
+        sqlx::query(
+            "UPDATE plugin_jobs SET state = 'pending', lease_until = NULL, attempts = attempts - 1, \
+                    run_at = now() + interval '30 seconds' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&st.db)
+        .await?;
+        return Ok(());
+    };
     let outcome: Result<(), String> = if !i.runnable(st) || !i.has(perm) {
         Err("not_permitted".into())
     } else {
@@ -422,6 +433,7 @@ async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<()> {
             },
         }
     };
+    lease.release().await;
     let details = json!({ "install_id": install, "plugin": i.plugin_id, "job": kind, "name": name,
                           "outcome": outcome.as_ref().err().map_or("ok", String::as_str) });
     audit(&st.db, Some(company), None, "plugin.job", details, "").await;

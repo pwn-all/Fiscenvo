@@ -23,6 +23,8 @@ const api = (z, bundle, path = '') => {
 
 /** Checks `Fiscenvo-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>` (docs/WEBHOOKS.md). */
 const verify = (secret, header, raw, now = Date.now() / 1000) => {
+  // No secret (a subscription without one) must not become the HMAC key "undefined".
+  if (typeof secret !== 'string' || !secret) return false;
   const parts = Object.fromEntries(
     String(header || '')
       .split(',')

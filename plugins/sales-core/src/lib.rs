@@ -437,9 +437,10 @@ impl Book {
     }
 
     /// Takes in what another run stored meanwhile (the Sync button during a background run), so that
-    /// neither run's work is lost and booked again later.
+    /// neither run's work is lost and booked again later. Orders below the floor stay forgotten.
     fn absorb(&mut self, other: Book) {
-        for (id, theirs) in other.orders {
+        self.floor = self.floor.clone().max(other.floor);
+        for (id, theirs) in other.orders.into_iter().filter(|(_, e)| e.c >= self.floor) {
             let e = self.orders.entry(id).or_insert_with(|| theirs.clone());
             if e.d.is_empty() {
                 e.d = theirs.d;
@@ -451,7 +452,6 @@ impl Book {
                 }
             }
         }
-        self.floor = self.floor.clone().max(other.floor);
         self.booked = self.booked.max(other.booked);
     }
 
@@ -473,9 +473,12 @@ impl Book {
         if self.ignores(o, cfg) {
             return Ok(());
         }
-        if !self.orders.contains_key(&o.id) && o.action == Action::Book {
-            // shortcut: two runs at the very same moment can still both book it (no compare-and-set in the
-            // host's storage); upgrade with a per-install lock in the host.
+        // Before any write, what another run stored meanwhile (should the host's per-install lock lapse).
+        let writes = match self.orders.get(&o.id) {
+            None => !matches!(o.action, Action::Wait | Action::Skip),
+            Some(e) => !e.ok || (!e.d.is_empty() && o.follow_ups.iter().any(|f| !e.r.contains(&f.key))),
+        };
+        if writes {
             self.absorb(Book::load(host)?);
         }
         // 1. First sight: a draft, a skip or a task asking the user to book it by hand.
@@ -1055,10 +1058,19 @@ mod tests {
         assert_eq!(ops(&host), ["create_invoice_draft", "create_invoice_draft"]);
         // Whichever saves last keeps the other's orders.
         button.finish(&mut host, &Tally::default(), Ok(()));
-        let stored = host.saved.unwrap();
+        let stored = host.saved.clone().unwrap();
         assert_eq!(stored.orders.keys().collect::<Vec<_>>(), ["1", "2"]);
         assert_eq!((stored.orders["1"].d.as_str(), stored.orders["2"].d.as_str()), ("d-1", "d-2"));
         assert_eq!(stored.booked, 2);
+
+        // A refund seen by both: one credit note, though the second run's book predates the first's.
+        let stale = host.saved.clone().unwrap();
+        let mut refunded = order("1", vec![sale(10500, 1)]);
+        refunded.follow_ups.push(FollowUp { key: "r1".into(), what: "refund".into(), amount: Some(5250) });
+        let (mut button, mut background) = (stale.clone(), stale);
+        button.post(&mut host, &cfg(), "c-1", &refunded, &mut t).unwrap();
+        background.post(&mut host, &cfg(), "c-1", &refunded, &mut t).unwrap();
+        assert_eq!(ops(&host), ["create_invoice_draft", "create_invoice_draft", "create_credit_note_draft"]);
     }
 
     #[test]
@@ -1079,5 +1091,14 @@ mod tests {
         let back: Book = serde_json::from_value(json!(book)).unwrap();
         assert_eq!(back.orders.len(), MAX_ORDERS);
         assert!(json!(book.orders["10"]).to_string().len() < 60);
+
+        // Saving takes in the stored book but not what pruning dropped: storage stays bounded.
+        let mut host =
+            Fake { saved: Some(Book { orders: back.orders.clone(), ..Default::default() }), ..Default::default() };
+        let mut grown = Book::load(&mut host).unwrap();
+        grown.orders.insert("new".into(), Entry { c: "2026-12-02T00:00:00Z".into(), ok: true, ..Default::default() });
+        grown.finish(&mut host, &Tally::default(), Ok(()));
+        let stored = host.saved.unwrap();
+        assert_eq!((stored.orders.len(), stored.floor.as_str()), (MAX_ORDERS, "2026-12-01T00:11:00Z"));
     }
 }

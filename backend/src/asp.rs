@@ -37,12 +37,14 @@ pub fn is_public(ip: IpAddr) -> bool {
                 || o[0] >= 224)
         }
         IpAddr::V6(v6) => {
-            let s0 = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s0 & 0xfe00) == 0xfc00
-                || (s0 & 0xffc0) == 0xfe80)
+            // Global unicast only (NAT64 64:ff9b::/96 and the like reach IPv4 hosts), minus 2001::/23 (Teredo…),
+            // documentation (2001:db8::/32, 3fff::/20) and 6to4 (2002::/16).
+            let [s0, s1, ..] = v6.segments();
+            (s0 & 0xe000) == 0x2000
+                && !((s0 == 0x2001 && s1 < 0x200)
+                    || (s0 == 0x2001 && s1 == 0xdb8)
+                    || s0 == 0x2002
+                    || (s0 == 0x3fff && s1 < 0x1000))
         }
     }
 }
@@ -190,6 +192,14 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a00:1",
+            "::a9fe:a9fe",
+            "2001::a9fe:a9fe",
+            "2001:db8::1",
+            "2002:a9fe:a9fe::1",
+            "3fff::1",
+            "ff02::1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} must be blocked");
         }

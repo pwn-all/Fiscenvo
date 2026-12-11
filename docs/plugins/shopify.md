@@ -70,10 +70,11 @@ from the bills and payout statements as expenses; booking them per order would c
 VAT treatment depends on the bill.
 
 **Once and only once.** The plugin keeps a map of Shopify order ids in its storage. Every step (draft,
-issue, each credit note or task) is saved before the next, so a run stopped anywhere continues where it was; a second
-run at the same time (the button during a background run) merges its map with the stored one and
-re-checks it before creating a draft. Each run asks Shopify for orders updated since the last one it
-handled (`updated_at`, sorted by update time), so refunds of booked orders are seen when they happen.
+issue, each credit note or task) is saved before the next, so a run stopped anywhere continues where it was.
+Runs never overlap: Fiscenvo runs one at a time per install (the button answers "already running" during a
+background run, which waits its turn), and the plugin still re-reads its map before each change. Each run
+asks Shopify for orders updated since the last one it handled (`updated_at`, sorted by update time), so
+refunds of booked orders are seen when they happen.
 
 ## Setup
 
