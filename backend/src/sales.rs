@@ -262,6 +262,20 @@ pub(crate) async fn invoice_pdf_bytes(st: &AppState, ctx: &CompanyCtx, s: &Store
 
 async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    // A quote saved for another customer leaves every other customer's portal in this transaction, so
+    // their open pages cannot answer it before those portals are rebuilt (portal rows are locked first,
+    // as `portal::public_answer` does).
+    let previous: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE portals SET open_quotes = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) \
+         FROM jsonb_array_elements(open_quotes) e WHERE e->>'id' <> $2) \
+         WHERE company_id = $1 AND customer_id IS DISTINCT FROM $3 \
+         AND open_quotes @> jsonb_build_array(jsonb_build_object('id', $2::text)) RETURNING customer_id",
+    )
+    .bind(ctx.id)
+    .bind(q.id.to_string())
+    .bind(q.doc.input.customer_id)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query(
         "UPDATE quotes SET status = $3, invoice_id = $4, data = $5, updated_at = now() WHERE id = $1 AND company_id = $2",
     )
@@ -273,7 +287,9 @@ async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<()>
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    crate::portal::touch(st, ctx, q.doc.input.customer_id).await;
+    for c in previous.into_iter().map(Some).chain([q.doc.input.customer_id]) {
+        crate::portal::touch(st, ctx, c).await;
+    }
     Ok(())
 }
 
@@ -579,6 +595,8 @@ pub(crate) async fn portal_quotes(st: &AppState, ctx: &CompanyCtx) -> AppResult<
         let row = json!({
             "id": q.id, "number": q.number, "status": q.state(today), "issue_date": q.doc.input.issue_date,
             "valid_until": q.doc.input.due_date, "currency": q.doc.input.currency, "total": q.totals().tax_inclusive,
+            // The page sends it back with an answer: any save since makes the answer ask for a reload.
+            "version": rfc3339(q.updated_at),
         });
         let buyer = q.doc.customer.clone().or_else(|| customers.get(&c).cloned());
         out.push((c, q.id, row, quote_doc(&q, seller.clone(), buyer)));

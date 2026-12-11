@@ -25,6 +25,8 @@ export type PortalQuote = {
 	valid_until: string | null;
 	currency: string;
 	total: string;
+	/** Sent back with an answer: the server refuses it (`changed`) when the quote was saved since. */
+	version: string;
 };
 /** A statement line: `amount` raises (+) or lowers (−) what the customer owes. */
 export type Entry = { date: string; kind: 'invoice' | 'credit_note' | 'payment' | 'refund'; number: string; currency: string; amount: string };
@@ -43,7 +45,7 @@ export type Portal = { page: PortalPage; refreshed_at: string; expires_at: strin
 export type Link = { id: string; key: Uint8Array<ArrayBuffer>; proof: string };
 
 export class PortalError extends Error {
-	constructor(public code: 'gone' | 'bad' | 'closed') {
+	constructor(public code: 'gone' | 'bad' | 'closed' | 'changed') {
 		super(code);
 	}
 }
@@ -73,7 +75,10 @@ async function call(l: Link, path: string, init: RequestInit = {}): Promise<Resp
 		headers: { 'X-Portal-Proof': l.proof, ...(init.body ? { 'Content-Type': 'application/json' } : {}) }
 	});
 	if (res.status === 410) throw new PortalError('gone');
-	if (res.status === 409) throw new PortalError('closed');
+	if (res.status === 409) {
+		const body = await res.json().catch(() => ({}));
+		throw new PortalError(body.error === 'quote_changed' ? 'changed' : 'closed');
+	}
 	if (!res.ok) throw new Error(`HTTP ${res.status}`);
 	return res;
 }
@@ -110,8 +115,9 @@ export async function pdfOf(l: Link, docId: string): Promise<Blob> {
 	return new Blob([await open(l, `portal-file:${l.id}:${docId}`, body)], { type: 'application/pdf' });
 }
 
-export async function answer(l: Link, quoteId: string, decision: 'accepted' | 'declined'): Promise<void> {
-	await call(l, `/quotes/${encodeURIComponent(quoteId)}`, { method: 'POST', body: JSON.stringify({ decision }) });
+export async function answer(l: Link, quote: PortalQuote, decision: 'accepted' | 'declined'): Promise<void> {
+	const body = JSON.stringify({ decision, version: quote.version });
+	await call(l, `/quotes/${encodeURIComponent(quote.id)}`, { method: 'POST', body });
 }
 
 export type StatementLine = Entry & { balance: string };

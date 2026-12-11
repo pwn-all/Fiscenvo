@@ -627,6 +627,9 @@ async fn public_file(
 #[derive(Deserialize)]
 struct AnswerIn {
     decision: String,
+    /// The quote's `version` on the page; a page opened before an edit (or without it) must reload.
+    #[serde(default)]
+    version: String,
 }
 
 #[derive(Deserialize)]
@@ -636,7 +639,7 @@ struct OpenQuote {
 }
 
 /// The customer accepts or declines a quote. Only a quote of this customer that was open at the last
-/// refresh, is still valid today and is still `sent` can be answered, once.
+/// refresh, is still valid today, is still `sent` and is the version the page shows can be answered, once.
 async fn public_answer(
     State(st): State<AppState>,
     meta: ReqMeta,
@@ -649,25 +652,41 @@ async fn public_answer(
         return Err(AppError::field("decision", "invalid"));
     }
     let company: Uuid = r.get("company_id");
-    let open: Vec<OpenQuote> = serde_json::from_value(r.get("open_quotes")).unwrap_or_default();
     let today = invoices::today();
     let closed = || AppError::conflict("quote_closed", "This quote can no longer be accepted or declined");
+    let mut tx = st.db.begin().await?;
+    // Read again under the row lock: a quote saved for another customer leaves this list in the same
+    // kind of transaction (`sales::save_quote`), so it is either gone here or that save waits for us.
+    let open: Value = sqlx::query_scalar("SELECT open_quotes FROM portals WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let open: Vec<OpenQuote> = serde_json::from_value(open).unwrap_or_default();
     if !open.iter().any(|q| q.id == quote && q.until.as_deref().and_then(v::parse_date).is_none_or(|d| d >= today)) {
         return Err(closed());
     }
-    let mut tx = st.db.begin().await?;
-    let done = sqlx::query(
-        "UPDATE quotes SET status = $3, updated_at = now() WHERE id = $1 AND company_id = $2 AND status = 'sent'",
-    )
-    .bind(quote)
-    .bind(company)
-    .bind(&req.decision)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if done == 0 {
+    let q = sqlx::query("SELECT status, updated_at FROM quotes WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(quote)
+        .bind(company)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(closed)?;
+    if q.get::<String, _>("status") != "sent" {
         return Err(closed());
     }
+    // Every save of a quote (price, lines, buyer) moves `updated_at`: the answer is for what the page shows.
+    if rfc3339(q.get("updated_at")) != req.version {
+        return Err(AppError::conflict(
+            "quote_changed",
+            "This quote changed after the page was opened; reload the page to see the new version",
+        ));
+    }
+    sqlx::query("UPDATE quotes SET status = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(quote)
+        .bind(company)
+        .bind(&req.decision)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO portal_answers (id, portal_id, company_id, quote_id, decision) VALUES ($1, $2, $3, $4, $5)",
     )

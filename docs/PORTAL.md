@@ -51,7 +51,13 @@ extended to the customer's whole account:
 - **No enumeration.** A snapshot is built only from documents whose buyer is that customer. PDFs are
   fetched by `(link, document)`; a quote can be answered only if it was an open quote of that customer at
   the last update, is still valid (its date, in Gulf time) and is still `sent` (`409 quote_closed`
-  otherwise, answered once).
+  otherwise, answered once). Saving a quote for another customer takes it off every other customer's
+  open quotes in the same transaction, and the answer reads that list under a row lock, so a customer
+  can never answer a quote that has moved to someone else.
+- **The customer answers what they see.** Each quote on the page carries a `version` (the quote's last
+  save) that the page sends back with the answer. If the quote was saved since (new price, lines or
+  buyer, or sent again), the answer is refused with `409 quote_changed`; the page then reloads and shows
+  the new version to answer again.
 - **Public endpoints** are rate-limited (300 requests per hour per IP), answer `Cache-Control: no-store`
   and `X-Robots-Tag: noindex`; the page sets `noindex, nofollow` and `no-referrer` and loads nothing from
   third parties (the logo is inside the snapshot, fonts and code come from the app's own origin under its
@@ -122,7 +128,7 @@ proof, `410 portal_gone` when revoked or expired):
 | ------ | ---- | ------- |
 | GET | `/api/portal/:id` | `{ nonce, data, expires_at, refreshed_at, answers: { quote_id, decision, at }[] }` |
 | GET | `/api/portal/:id/files/:doc` | `{ nonce, data }`: the encrypted PDF |
-| POST | `/api/portal/:id/quotes/:quote` | body `{ decision: "accepted" \| "declined" }` → `{ quote_id, decision }`; `409 quote_closed` |
+| POST | `/api/portal/:id/quotes/:quote` | body `{ decision: "accepted" \| "declined", version }` (the quote's `version` from the snapshot) → `{ quote_id, decision }`; `409 quote_closed`, `409 quote_changed` (reload) |
 
 The decrypted snapshot:
 
@@ -132,7 +138,7 @@ The decrypted snapshot:
   documents: { id; kind: "invoice" | "credit_note"; number; issue_date; due_date; currency; total; paid; due;
                status: "paid" | "partial" | "unpaid"; overdue: boolean; pay_url: string | null }[];
   quotes: { id; number; status: "sent" | "accepted" | "declined" | "expired" | "converted"; issue_date;
-            valid_until; currency; total }[];
+            valid_until; currency; total; version }[];
   statement: { date; kind: "invoice" | "credit_note" | "payment" | "refund"; number; currency; amount }[] }
 ```
 
