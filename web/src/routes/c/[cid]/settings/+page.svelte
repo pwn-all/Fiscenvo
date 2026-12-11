@@ -4,11 +4,11 @@
 	import { del, forgetLogo, get, logoUrl, post, put } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { emptyProfile, normalizeProfile, profileErrors, validateStep } from '#lib/profile.ts';
-	import { allowed, app, errorText, fieldErrors, isAdmin, isEmployee, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, errorText, fieldErrors, isAdmin, isEmployee, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
 	import { applyLocale, i18n, intlLocale, LOCALES, t, tc, type Locale } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
-	import { type Company, type CompanyProfile, type EinvoicingSettings, type FilingProvider, type PaymentSettings, type Session, type TaxSettings } from '#lib/types.ts';
+	import { type Company, type CompanyProfile, type FilingProvider, type Session, type TaxSettings } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 	import StepLegal from '#lib/components/StepLegal.svelte';
 	import StepTax from '#lib/components/StepTax.svelte';
@@ -37,6 +37,8 @@
 	import MessengerBots from '#lib/components/MessengerBots.svelte';
 	import MigrationApps from '#lib/components/MigrationApps.svelte';
 	import BridgeSettings from '#lib/components/BridgeSettings.svelte';
+	import EinvoicingSetup from '#lib/components/EinvoicingSetup.svelte';
+	import PaymentsSetup from '#lib/components/PaymentsSetup.svelte';
 
 	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
 	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'services' | 'plugins' | 'data' | 'security' | 'preferences';
@@ -90,70 +92,6 @@
 			toast(t('logo.saved'));
 		} catch (e) {
 			toastError(e);
-		}
-	}
-
-	// E-invoicing ----------------------------------------------------------------------
-	let einv = $state<EinvoicingSettings | null>(null);
-	let endpoint = $state('');
-	let apiKey = $state('');
-	let einvErrs = $state<Record<string, string>>({});
-
-	async function loadEinv() {
-		try {
-			einv = await get<EinvoicingSettings>(`/api/companies/${cid}/einvoicing`);
-			endpoint = einv.endpoint_url ?? '';
-		} catch (e) {
-			toastError(e);
-		}
-	}
-
-	async function saveEinv(e: SubmitEvent) {
-		e.preventDefault();
-		if (!einv) return;
-		einvErrs = einv.provider === 'http' && !/^https:\/\//.test(endpoint.trim()) ? { endpoint_url: 'invalid_url' } : {};
-		if (Object.keys(einvErrs).length) return;
-		try {
-			einv = await put<EinvoicingSettings>(`/api/companies/${cid}/einvoicing`, {
-				provider: einv.provider,
-				endpoint_url: einv.provider === 'http' ? endpoint.trim() : undefined,
-				api_key: apiKey ? apiKey : undefined
-			});
-			apiKey = '';
-			toast(t('einv.saved'));
-		} catch (err) {
-			einvErrs = fieldErrors(err);
-			toastError(err);
-		}
-	}
-
-	// Online payments (Stripe) ----------------------------------------------------------------
-	let paySet = $state<PaymentSettings | null>(null);
-	let stripeKey = $state('');
-	let payErrs = $state<Record<string, string>>({});
-
-	async function loadPayments() {
-		try {
-			paySet = await get<PaymentSettings>(`/api/companies/${cid}/payment-settings`);
-		} catch (e) {
-			toastError(e);
-		}
-	}
-
-	async function savePayments(e: SubmitEvent) {
-		e.preventDefault();
-		if (!paySet) return;
-		const key = stripeKey.trim();
-		payErrs = paySet.provider === 'stripe' && !paySet.has_secret_key && !key ? { secret_key: 'required' } : {};
-		if (key && !/^(sk|rk)_(test|live)_/.test(key)) payErrs = { secret_key: 'invalid' };
-		if (Object.keys(payErrs).length) return;
-		try {
-			paySet = await put<PaymentSettings>(`/api/companies/${cid}/payment-settings`, { provider: paySet.provider, secret_key: key || undefined });
-			stripeKey = '';
-			toast(t('paym.saved'));
-		} catch (err) {
-			payErrs = fieldErrors(err);
-			toastError(err);
 		}
 	}
 
@@ -296,8 +234,6 @@
 	}
 
 	$effect(() => {
-		if (tab === 'einvoicing' && !einv) loadEinv();
-		if (tab === 'payments' && !paySet) loadPayments();
 		if (tab === 'tax' && !tax) loadTax();
 		if (tab === 'security' && !sessions) loadSessions();
 	});
@@ -318,7 +254,6 @@
 		{ id: 'preferences', label: t('set.tab_preferences') }
 	]);
 	const tabs = $derived(isEmployee() ? everyTab.filter((x) => x.id === 'security' || x.id === 'preferences') : everyTab);
-	const providers = $derived((['none', 'sandbox', 'http'] as const).map((p) => ({ value: p, label: tc('prov', p) })));
 	const monthOpts = $derived(
 		Array.from({ length: 12 }, (_, i) => ({
 			value: i + 1,
@@ -329,7 +264,6 @@
 		{ value: 3, label: t('ts.quarterly') },
 		{ value: 1, label: t('ts.monthly') }
 	]);
-	const peppolId = $derived(app.company?.profile.tin ? `0235:${app.company.profile.tin}` : null);
 	// MFA is mandatory: the authenticator app cannot go while it is the only second factor.
 	const totpIsLast = $derived(!!app.me?.user.totp_enabled && (app.me?.user.passkeys ?? 0) === 0);
 	const groupedSecret = $derived(totpSetup?.secret.replace(/(.{4})/g, '$1 ').trim() ?? '');
@@ -372,77 +306,9 @@
 			<History {cid} kind="companies" id={cid} />
 		{/if}
 	{:else if tab === 'einvoicing'}
-		<section class="card stack">
-			<p class="muted">{t('einv.intro')}</p>
-			{#if peppolId}<p class="small">{t('einv.peppol_id', { id: peppolId })}</p>{/if}
-			{#if !einv}
-				<div class="skeleton" style="height: 120px"></div>
-			{:else}
-				<form class="stack" onsubmit={saveEinv} novalidate>
-					<fieldset class="stack tight" disabled={!isAdmin()}>
-						<legend class="label">{t('einv.provider')}</legend>
-						{#each providers as p (p.value)}
-							<label class="check"><input type="radio" name="provider" value={p.value} bind:group={einv.provider} /><span>{p.label}</span></label>
-						{/each}
-					</fieldset>
-					{#if einv.provider === 'http'}
-						<div class="grid c2">
-							<Field id="einv-endpoint" label={t('einv.endpoint')} type="url" bind:value={endpoint} dir="ltr" placeholder="https://" hint={residency.mode === 'ae' ? t('res.endpoint_hint') : undefined} error={einvErrs.endpoint_url} disabled={!isAdmin()} />
-							<Field
-								id="einv-key"
-								label={t('einv.api_key')}
-								type="password"
-								bind:value={apiKey}
-								autocomplete="off"
-								dir="ltr"
-								hint={einv.has_api_key ? t('einv.api_key_set') : undefined}
-								error={einvErrs.api_key}
-								disabled={!isAdmin()}
-							/>
-						</div>
-					{/if}
-					{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
-				</form>
-			{/if}
-		</section>
+		<EinvoicingSetup {cid} />
 	{:else if tab === 'payments'}
-		<section class="card stack">
-			<p class="muted">{t('paym.intro')}</p>
-			{#if !paySet}
-				<div class="skeleton" style="height: 120px"></div>
-			{:else}
-				<form class="stack" onsubmit={savePayments} novalidate>
-					<fieldset class="stack tight" disabled={!isAdmin()}>
-						<legend class="label">{t('paym.provider')}</legend>
-						{#each ['none', 'stripe'] as const as p (p)}
-							{@const off = p !== 'none' && !allowed(p)}
-							<label class="check"><input type="radio" name="pay-provider" value={p} bind:group={paySet.provider} disabled={off} /><span>{tc('payprov', p)}{#if off}<span class="muted">{` · ${t('res.blocked')}`}</span>{/if}</span></label>
-						{/each}
-						{#if !allowed('stripe')}<p class="small muted">{t('res.note')}</p>{/if}
-						{#if payErrs.provider}<span class="err" role="alert">{tc('v', payErrs.provider)}</span>{/if}
-					</fieldset>
-					{#if paySet.provider === 'stripe'}
-						<div class="row">
-							{#if paySet.mode}<span class="badge {paySet.mode === 'live' ? 'ok' : 'warn'}">{tc('paymode', paySet.mode)}</span>{/if}
-						</div>
-						<Field
-							id="pay-key"
-							label={t('paym.secret_key')}
-							type="password"
-							bind:value={stripeKey}
-							autocomplete="off"
-							dir="ltr"
-							placeholder="rk_live_…"
-							hint={paySet.has_secret_key ? t('einv.api_key_set') : t('paym.key_hint')}
-							error={payErrs.secret_key}
-							disabled={!isAdmin()}
-						/>
-						<p class="small muted">{t('paym.guidance')}</p>
-					{/if}
-					{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
-				</form>
-			{/if}
-		</section>
+		<PaymentsSetup {cid} />
 	{:else if tab === 'tax'}
 		{#if !tax || !fprov}
 			<div class="skeleton" style="height: 240px"></div>

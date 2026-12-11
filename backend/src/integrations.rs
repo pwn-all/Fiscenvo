@@ -321,7 +321,8 @@ pub(crate) async fn open_token(st: &AppState, id: Uuid, secret: &[u8], ip: &str,
 // ---------------------------------------------------------------------------
 
 /// Company paths a token never reaches: team, keys, tokens, the company's mail server, bank feeds, and
-/// the in-app chat (whose confirmations are meant for a person), phone calls and plugins.
+/// the in-app chat (whose confirmations are meant for a person), phone calls, plugins and the first-setup
+/// checklist.
 const SESSION_ONLY: &[&str] = &[
     "members",
     "invitations",
@@ -337,6 +338,7 @@ const SESSION_ONLY: &[&str] = &[
     "do-not-call",
     "outreach",
     "plugins",
+    "setup",
 ];
 /// Settings, changed with PUT, need the full scope (so does any PUT to a path ending in `/settings`).
 const SETTINGS: &[&str] =
@@ -1336,6 +1338,7 @@ mod tests {
         assert!(!ok(Scope::Full, Method::POST, &p("/members/x/regrant")));
         assert!(!ok(Scope::Full, Method::GET, &p("/tokens")));
         assert!(!ok(Scope::Full, Method::POST, &p("/chats")));
+        assert!(!ok(Scope::Full, Method::GET, &p("/setup")), "the first-setup checklist is a person's");
         assert!(!ok(Scope::Full, Method::POST, &p("/webhooks")), "REST hooks only, not Settings endpoints");
         assert!(!ok(Scope::Full, Method::GET, &format!("/api/companies/{}/invoices", Uuid::from_u128(8))));
         assert!(ok(Scope::Read, Method::GET, &format!("/api/companies/{}/invoices", Uuid::from_u128(9))));

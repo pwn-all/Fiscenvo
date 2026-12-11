@@ -561,6 +561,23 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 `provider` is `"none"`, `"sandbox"` (built-in simulator that accepts valid documents) or `"http"`
 (generic connector, see `docs/E-INVOICING.md`). `api_key` is write-only; omit it to keep the stored key.
 
+## First-setup checklist
+
+The "Set up services" step of the onboarding wizard and the dashboard's "Finish setting up" card
+(docs/OPERATIONS.md "First setup"). Owners and admins only (`403` otherwise); API tokens never reach it.
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/setup` | – | `{steps: {email, einvoicing, ai, payments, phone, messengers, bank, migrate, crm, team: "done" \| "skipped" \| "todo"}, dismissed}` |
+| PUT | `/api/companies/:cid/setup` | `{step, state: "done" \| "skipped" \| "todo"}` and/or `{dismissed: bool}` | same as GET. `422 step: required \| invalid`, `state: required \| invalid`; `todo` clears a mark |
+
+A step is `done` while its service is configured, whatever was marked: an SMTP server, an e-invoicing
+provider other than `none`, AI switched on, a Stripe key or an enabled plugin granted `payments.provider`,
+the company's own Twilio account, messengers on or the company's own bot, a bank account, records moved
+from Zoho Books, QuickBooks, Xero or Tally, a customer (not in the trash), an invitation or a second
+member. Otherwise it is what an owner or admin marked (`done` also covers services that need nothing set,
+such as calls on the server's Twilio account).
+
 ## Company email server (SMTP)
 
 Owners and admins only (403 otherwise); API tokens are refused. Rules: `docs/SECURITY-MODEL.md`.

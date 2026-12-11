@@ -58,6 +58,16 @@ their purpose:
 | `LOG_FORMAT`, `RUST_LOG` | Process logging. |
 | `SMTP_URL`, `MAIL_FROM` | The instance mailer for sign-in, verification and security mail; companies already set their own server in Settings → Email. |
 
+## First setup
+
+Right after a company is created (and its recovery key shown), the wizard's last step, **Set up services**,
+offers the panel settings above together with the bank, moving from another app, importing customers and
+team invites. Each one is set up in place, with the same component as in Settings, or skipped; nothing is
+required, and a company that skips a service keeps using the server's default for it, as above. Skipped
+and unfinished steps stay on the dashboard under **Finish setting up** until an owner or admin hides the
+card; the checklist itself (`companies.setup`, step names and states only, not sealed) is described in
+[API.md](API.md#first-setup-checklist). Members below admin never see it.
+
 ## High-availability topology
 
 ```mermaid

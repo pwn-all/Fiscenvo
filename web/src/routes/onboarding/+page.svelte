@@ -1,9 +1,11 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { post } from '#lib/api.ts';
+	import { page } from '$app/state';
+	import { get, post } from '#lib/api.ts';
 	import { emptyProfile, normalizeProfile, profileErrors, stepOf, validateStep } from '#lib/profile.ts';
-	import { errorText, fieldErrors, loadMe } from '#lib/state.svelte.ts';
+	import { app, errorText, fieldErrors, isAdmin, loadMe } from '#lib/state.svelte.ts';
+	import { isStep } from '#lib/setup.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import type { Company, CompanyProfile } from '#lib/types.ts';
 	import Mark from '#lib/components/Mark.svelte';
@@ -15,9 +17,18 @@
 	import RecoveryKit from '#lib/components/RecoveryKit.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Stepper from '#lib/components/Stepper.svelte';
+	import SetupServices from '#lib/components/SetupServices.svelte';
 
 	const DRAFT = 'wizard_draft';
-	const STEPS = ['wiz.step1', 'wiz.step2', 'wiz.step3', 'wiz.step4', 'wiz.step5'] as const;
+	// Steps 1–5 create the company; the last, "Set up services", follows the recovery key (owners and admins,
+	// also reached from the dashboard's "Finish setting up" card as /onboarding?company=…&step=…).
+	const STEPS = ['wiz.step1', 'wiz.step2', 'wiz.step3', 'wiz.step4', 'wiz.step5', 'onb.step'] as const;
+	const setupCid = $derived(page.url.searchParams.get('company'));
+	const focusStep = $derived.by(() => {
+		const s = page.url.searchParams.get('step');
+		return isStep(s) ? s : null;
+	});
+	let servicesReady = $state(false);
 
 	let profile = $state<CompanyProfile>(emptyProfile());
 	let logo = $state<string | null>(null);
@@ -30,6 +41,7 @@
 
 	onMount(() => {
 		loadMe().catch(() => {}); // 401 redirects to /login inside api()
+		if (setupCid) return;
 		try {
 			const saved = JSON.parse(sessionStorage.getItem(DRAFT) ?? 'null');
 			if (saved) {
@@ -44,8 +56,24 @@
 
 	// Draft survives reloads within this tab only (sessionStorage), never the recovery key.
 	$effect(() => {
-		if (!created) sessionStorage.setItem(DRAFT, JSON.stringify({ profile, logo, step }));
+		if (!created && !setupCid) sessionStorage.setItem(DRAFT, JSON.stringify({ profile, logo, step }));
 	});
+
+	$effect(() => {
+		const id = setupCid;
+		if (id) untrack(() => openServices(id));
+	});
+
+	async function openServices(id: string) {
+		servicesReady = false;
+		try {
+			if (app.company?.id !== id) app.company = await get<Company>(`/api/companies/${id}`);
+			if (!isAdmin()) return void goto(`/c/${id}`, { replaceState: true });
+			servicesReady = true;
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
 
 	// After a failed "Next", re-validate as the user types so fixed fields clear immediately.
 	let attempted = $state(false);
@@ -100,7 +128,8 @@
 
 	async function finish() {
 		await loadMe();
-		await goto(`/c/${created!.company.id}`, { replaceState: true });
+		app.company = created!.company;
+		await goto(`/onboarding?company=${created!.company.id}`, { replaceState: true });
 	}
 
 	type Row = [string, string | undefined];
@@ -165,7 +194,19 @@
 	</header>
 
 	<main class="page narrow">
-		{#if created}
+		{#if setupCid}
+			<div class="stack tight intro"><h1>{t('wiz.title')}</h1></div>
+			<div class="progress">
+				<Stepper steps={STEPS.map((key) => ({ label: t(key), done: true, disabled: true }))} current={STEPS.length} onpick={() => {}} />
+			</div>
+			{#if servicesReady}
+				<SetupServices cid={setupCid} focus={focusStep} onfinish={() => goto(`/c/${setupCid}`)} />
+			{:else if error}
+				<div class="alert danger" role="alert">{error}</div>
+			{:else}
+				<div class="skeleton" style="height: 320px"></div>
+			{/if}
+		{:else if created}
 			<div class="card">
 				<RecoveryKit recoveryKey={created.recovery_key} companyName={profile.legal_name} oncontinue={finish} />
 			</div>
