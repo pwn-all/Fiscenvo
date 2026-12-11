@@ -873,3 +873,114 @@ async fn refunds_add_up_to_the_sale_they_return() {
         (Some("0.09"), Some("0.12"))
     );
 }
+
+/// Foreign cash and other currencies at the drawer: change given in dirhams against foreign cash leaves the AED
+/// drawer even when a card paid the sale; a card-only sale in another currency opens no drawer; foreign cash
+/// takes a fresh rate; an offline sale sent later keeps its own day's rate (Decree-Law Art. 69).
+#[tokio::test]
+async fn foreign_cash_drawers_and_sale_day_rates() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pos5-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Gifts LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, pos) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/pos"));
+    let item = |name: &str, price: &str, currency: &str| json!({ "name": name, "item_type": "S", "unit_code": "C62", "price": price, "currency": currency, "tax_category": "S" });
+    let gift = ceo.ok("POST", &format!("{base}/items"), Some(item("Gift card", "100", "AED"))).await["id"].clone();
+    let tour = ceo.ok("POST", &format!("{base}/items"), Some(item("Tour", "10", "USD"))).await["id"].clone();
+    let today = fiscenvo::invoices::today();
+    let yesterday = (today - time::Duration::days(1)).to_string();
+    let settings = |rate: &str, date: &str| {
+        json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": false,
+                "currencies": [{ "code": "USD", "rate": rate, "date": date }, { "code": "EUR", "rate": "4.0", "date": "2020-01-01" }] })
+    };
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings("3.6700", &yesterday))).await;
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings("3.6725", &today.to_string()))).await;
+
+    // --- A card-only sale in dollars: nothing to count in dollars at closing ------------------------------
+    let s1 = ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "100" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(json!({ "currency": "USD", "lines": [{ "item_id": tour, "quantity": "1" }],
+            "payments": [{ "method": "card", "amount": "10.50" }] })),
+        )
+        .await;
+    assert_eq!(
+        (r["document"]["currency"].as_str(), r["document"]["exchange_rate"].as_str()),
+        (Some("USD"), Some("3.6725"))
+    );
+    let closed = ceo.ok("POST", &format!("{pos}/sessions/{s1}/close"), Some(json!({ "counted": "100" }))).await;
+    assert_eq!(closed["report"]["difference"], "0.00");
+
+    // --- Card for the sale, dollars exchanged: the change leaves the AED drawer ----------------------------
+    let s2 = ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "100" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let eur = json!({ "lines": [{ "item_id": gift, "quantity": "1" }],
+                      "payments": [{ "method": "cash", "amount": "50", "currency": "EUR" }, { "method": "card", "amount": "105" }] });
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(eur)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("rate_outdated")),
+        "a stale rate for foreign cash"
+    );
+    let r = ceo
+        .ok("POST", &format!("{pos}/sales"), Some(json!({ "lines": [{ "item_id": gift, "quantity": "1" }],
+            "payments": [{ "method": "card", "amount": "105" }, { "method": "cash", "amount": "20", "currency": "USD" }] })))
+        .await;
+    assert_eq!(r["change"], "73.45");
+    // 100 float − 73.45 change = 26.55 dirhams; 20 dollars.
+    let (status, body) =
+        ceo.call("POST", &format!("{pos}/sessions/{s2}/close"), Some(json!({ "counted": "26.55" }))).await;
+    assert_eq!(
+        (status, body["fields"]["counted_foreign.USD"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+
+    // --- An offline sale of yesterday, sent today, keeps yesterday's rate ------------------------------------
+    sqlx::query("UPDATE pos_sessions SET opened_at = now() - interval '2 days' WHERE id = $1::uuid")
+        .bind(&s2)
+        .execute(&db)
+        .await
+        .unwrap();
+    let sold_at = fiscenvo::rfc3339(time::OffsetDateTime::now_utc() - time::Duration::days(1));
+    let offline = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(json!({ "currency": "USD", "lines": [{ "item_id": tour, "quantity": "1", "unit_price": "10" }],
+            "payments": [{ "method": "cash", "amount": "10.50" }], "client_id": "00000000-0000-4000-8000-0000000000f1",
+            "offline": { "seq": 2, "sold_at": sold_at } })),
+        )
+        .await;
+    assert_eq!(
+        (offline["document"]["issue_date"].as_str(), offline["document"]["exchange_rate"].as_str()),
+        (Some(yesterday.as_str()), Some("3.6700"))
+    );
+    let closed = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sessions/{s2}/close"),
+            Some(json!({ "counted": "26.55", "counted_foreign": [{ "currency": "USD", "amount": "30.50" }] })),
+        )
+        .await;
+    assert_eq!(closed["report"]["difference"], "0.00", "no false shortage");
+}
