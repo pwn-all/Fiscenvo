@@ -1423,10 +1423,12 @@ async fn submit(
     }
     let body = export_json(&st, &ctx, &f).await?;
     let sent = f.data.approved.clone();
+    // Per approval: a return reopened and approved again is a new submission, not a retry of the old one.
+    let approved_at = sent.as_ref().map(|a| a.at.as_str()).unwrap_or_default();
     let mut req = st
         .asp_http
         .post(asp::checked_url(&st, provider.endpoint_url.as_deref(), "/returns")?)
-        .header("Idempotency-Key", format!("{}:{kind}:{start}", ctx.id))
+        .header("Idempotency-Key", format!("{}:{kind}:{start}:{approved_at}", ctx.id))
         .json(&body);
     if let Some(key) = &provider.api_key {
         req = req.bearer_auth(key);

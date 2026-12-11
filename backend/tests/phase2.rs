@@ -446,6 +446,9 @@ async fn expenses_filings_email_and_ai() {
     assert_eq!(filings::send_reminders(&state).await.unwrap(), 0, "each stage is sent once");
 }
 
+/// Idempotency keys the fake integrator received.
+static SUBMIT_KEYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// A fake Anthropic API and tax integrator that answer only when the test releases them, so a review or a
 /// submission can be held mid-call.
 async fn held_ai() -> (String, Arc<Notify>, Arc<Notify>) {
@@ -469,8 +472,10 @@ async fn held_ai() -> (String, Arc<Notify>, Arc<Notify>) {
         )
         .route(
             "/returns",
-            axum::routing::post(move || {
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
                 let (a, r) = (a2.clone(), r2.clone());
+                let key = headers.get("idempotency-key").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                SUBMIT_KEYS.lock().unwrap().push(key);
                 async move {
                     a.notify_one();
                     r.notified().await;
@@ -590,6 +595,13 @@ async fn stale_filing_writes_never_unlock_a_filed_period() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("filing_changed")), "{err}");
     let f = ceo.ok("GET", &mar, None).await;
     assert_eq!((f["status"].as_str(), &f["filing"]), (Some("approved"), &Value::Null), "{f}");
+
+    // Submitting the new approval is a new request to the integrator, not a retry of the old one.
+    release.notify_one();
+    ceo.ok("POST", &format!("{mar}/submit"), None).await;
+    let keys = SUBMIT_KEYS.lock().unwrap().clone();
+    let (old, new) = (&keys[keys.len() - 2], &keys[keys.len() - 1]);
+    assert!(old.contains(":vat:2026-03-01:") && old != new, "{keys:?}");
 }
 
 /// A 1×1 PNG.

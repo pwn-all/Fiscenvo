@@ -24,7 +24,7 @@ What the app does today:
 2. **Integrator bridge (prepared).** If you work with an FTA-approved tax integrator, set
    *Settings → Tax & filing → Integrator* to `http`. *Submit* then sends the approved figures to
    `POST {endpoint}/returns` with `Authorization: Bearer <key>` and
-   `Idempotency-Key: <company>:<kind>:<period start>`. The body is the same JSON as the export. The reply
+   `Idempotency-Key: <company>:<kind>:<period start>:<approval time>` (a return reopened and approved again is a new submission). The body is the same JSON as the export. The reply
    `{ "id", "status": "submitted" | "filed" | "rejected", "reference", "message" }` updates the filing.
    The same SSRF protections apply as for e-invoicing endpoints.
 
