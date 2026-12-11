@@ -11,7 +11,7 @@ import { formatDuration, parseDuration } from './projects.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
 import { byCode, cardDue, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
-import { Till, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
+import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
 import type { PosItem } from './pos.ts';
 import { readFileSync } from 'node:fs';
 import { en } from './i18n/dicts.ts';
@@ -693,9 +693,8 @@ test('offline queue: sealed at rest, sent in order, stops on the network or a re
 	await till.cache('items', [{ id: 'd' }]);
 	assert.deepEqual(await till.cache('items'), [{ id: 'd' }]);
 	assert.equal(JSON.stringify([...(await store.keys('cache'))]).includes('"d"'), false);
-	await till.enqueue({ seq: 11, body: { n: 11 }, receipt: {} }, 'POS-1-0011');
-	await till.enqueue({ seq: 9, body: { n: 9 }, receipt: {} }, 'POS-1-0009');
-	await till.enqueue({ seq: 10, body: { n: 10 }, receipt: {} }, 'POS-1-0010');
+	const sale = (seq: number) => Promise.resolve({ entry: { seq, body: { n: seq }, receipt: {} }, number: `POS-1-00${seq}` });
+	for (let i = 0; i < 3; i++) await till.enqueue(9, sale);
 	assert.deepEqual((await till.pending()).map((q) => q.seq), [9, 10, 11]);
 	const sent: number[] = [];
 	const net = new Error('network');
@@ -720,20 +719,46 @@ test('offline queue: sealed at rest, sent in order, stops on the network or a re
 	assert.deepEqual([await store.keys('queue'), await store.get('meta', 'key:s1')], [[], undefined]);
 });
 
-test('offline numbers: one counter for every tab, never a queued sale replaced or a dropped number reused', async () => {
+test('offline numbers: taken with their sale in one write, by one tab, never replaced, reused or lost', async () => {
 	const store = memoryStore();
 	const [tabA, tabB] = [await Till.open(store, 's2'), await Till.open(store, 's2')];
-	// Both tabs start from the server's next number 4; they never get the same one.
-	const got = await Promise.all([tabA.allocate(4), tabB.allocate(4), tabA.allocate(4), tabB.allocate(4)]);
-	assert.deepEqual([...got].sort(), [4, 5, 6, 7]);
-	assert.equal(await tabA.allocate(10), 10, 'never behind the server');
-	await tabA.enqueue({ seq: 4, body: { sale: 'a' }, receipt: {} }, 'POS-1-0004');
-	await assert.rejects(tabB.enqueue({ seq: 4, body: { sale: 'b' }, receipt: {} }, 'POS-1-0004'), 'a taken number is refused');
-	assert.deepEqual((await tabB.pending()).map((q) => q.body), [{ sale: 'a' }], 'the first sale is kept');
-	await tabA.drop(4, 'POS-1-0004', 'dropped');
-	assert.equal(await tabB.allocate(4), 11, 'a dropped number is not taken again');
+	const sale = (tab: string) => (seq: number) =>
+		new Promise<{ entry: Queued; number: string }>((ok) => setTimeout(() => ok({ entry: { seq, body: { tab }, receipt: {} }, number: `N${seq}` }), 1));
+	// Both tabs start from the server's next number 4 at once: every sale gets its own number, none is lost.
+	const got = await Promise.all([tabA.enqueue(4, sale('a')), tabB.enqueue(4, sale('b')), tabA.enqueue(4, sale('a')), tabB.enqueue(4, sale('b'))]);
+	assert.deepEqual(got.map((e) => e.seq).sort(), [4, 5, 6, 7]);
+	assert.deepEqual((await tabB.pending()).map((q) => q.seq), [4, 5, 6, 7], 'four sales queued, none replaced');
+	assert.equal((await tabA.enqueue(10, sale('a'))).seq, 10, 'never behind the server');
+	// A write that aborts (a full disk) takes no number: the next sale gets it, nothing is skipped.
+	store.abortNext();
+	await assert.rejects(tabA.enqueue(4, sale('a')));
+	assert.equal((await tabA.enqueue(4, sale('a'))).seq, 11);
+	await tabA.drop(11, 'N11', 'dropped');
+	assert.equal((await tabB.enqueue(4, sale('b'))).seq, 12, 'a dropped number is not taken again');
+	// Closing: refused while sales wait, in any tab; while one tab closes, no tab queues.
+	assert.equal(await tabA.beginClose(), false);
+	for (const q of await tabA.pending()) await tabA.drop(q.seq, `N${q.seq}`, 'sent');
+	assert.equal(await tabA.beginClose(), true);
+	await assert.rejects(tabB.enqueue(4, sale('b')), /closing/);
+	await tabA.endClose();
+	assert.equal((await tabB.enqueue(4, sale('b'))).seq, 13);
 	await tabA.shred();
-	assert.equal(await tabA.allocate(1), 1, 'a new session counts from the server again');
+	assert.equal((await tabA.enqueue(1, sale('a'))).seq, 1, 'a new session counts from the server again');
+});
+
+test('offline keys: two tabs opening a session at once share one key and one device id', async () => {
+	const store = memoryStore();
+	const keys = await Promise.all([sessionKey(store, 's3'), sessionKey(store, 's3')]);
+	assert.equal(keys[0], keys[1]);
+	const tabs = await Promise.all([Till.open(store, 's3'), Till.open(store, 's3')]);
+	await tabs[0].enqueue(1, (seq) => Promise.resolve({ entry: { seq, body: 'x', receipt: {} }, number: 'N1' }));
+	assert.equal((await tabs[1].pending()).length, 1, 'what one tab sealed the other opens');
+	const ids = await Promise.all([deviceId(store), deviceId(store)]);
+	assert.equal(ids[0], ids[1]);
+	// A write that aborts is not acknowledged.
+	store.abortNext();
+	await assert.rejects(store.put('meta', 'x', 1));
+	assert.equal(await store.get('meta', 'x'), undefined);
 });
 
 test('terminal: only the unpaid balance is charged, amounts compared as money', () => {

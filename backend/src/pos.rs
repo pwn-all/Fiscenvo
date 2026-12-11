@@ -1987,6 +1987,46 @@ pub struct RefundIn {
     pub reason: Option<String>,
     /// The till's id for this refund, the same on every retry (as a sale's `client_id`).
     pub client_id: Option<Uuid>,
+    /// Only work out the refund (its lines and total, what a terminal is asked to pay back); nothing is kept.
+    pub preview: bool,
+}
+
+/// Allocates the rounding of a sale's refunds so that they add up to the sale exactly. VAT is worked out per
+/// document and category (`calc::compute`), so returning two units of AED 0.10 one by one would pay back
+/// 0.11 twice for a sale of 0.21. Per VAT category: a refund that returns the rest of the category takes
+/// exactly the net that is left (`rest`), and so the VAT that is left; a partial one moves its net by a few
+/// fils at most, toward less, so that the rest still carries the VAT that is left (`tax_rest`). The fils go
+/// on the category's line with the largest net, stated as its net unit price.
+pub fn allocate_rounding(
+    lines: &mut [Line],
+    rest: impl Fn(&str) -> (Decimal, Decimal),
+    complete: impl Fn(&str) -> bool,
+) {
+    let cent = Decimal::new(1, 2);
+    let now = calc::compute(lines, &[], Decimal::ONE);
+    for b in &now.breakdown {
+        let cat = b.category.as_str();
+        let tax = |n: Decimal| round2(n * calc::charged_rate(cat) / Decimal::ONE_HUNDRED);
+        let (rest, tax_rest) = rest(cat);
+        let n = if complete(cat) {
+            rest
+        } else {
+            (0..=20i64)
+                .flat_map(|k| [b.taxable - cent * Decimal::from(k), b.taxable + cent * Decimal::from(k)])
+                .find(|n| *n > Decimal::ZERO && *n < rest && tax(*n) + tax(rest - *n) == tax_rest)
+                .unwrap_or(b.taxable.min(rest))
+        };
+        let shift = n - b.taxable;
+        let line = (0..lines.len()).filter(|i| lines[*i].tax_category == cat).max_by_key(|i| now.lines[*i].net);
+        let Some(i) = line.filter(|_| !shift.is_zero()) else { continue };
+        let (target, quantity) = (now.lines[i].net + shift, lines[i].quantity);
+        let price = (target / quantity).round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+        // shortcut: a quantity whose 4-decimal net price cannot give the exact net (over 100 units) keeps the
+        // engine's rounding; split such a return if it matters.
+        if target > Decimal::ZERO && round2(quantity * price) == target {
+            lines[i] = Line { unit_price: price, discount_percent: None, ..lines[i].clone() };
+        }
+    }
 }
 
 /// Returns goods of a POS sale: a credit note for the returned quantities at the sale's prices and
@@ -2004,7 +2044,7 @@ async fn refund(
     let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
     // The same refund sent again (an answer lost, a restart before it was issued) finds its credit note.
     let cn = req.client_id.map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
-    if let Some(done) = replay(&st, &ctx, &session, cn, None).await? {
+    if let Some(done) = replay(&st, &ctx, &session, cn, None).await?.filter(|_| !req.preview) {
         return Ok(Json(done).into_response());
     }
     let orig = invoices::load(&st, &ctx, id).await?;
@@ -2062,11 +2102,44 @@ async fn refund(
         lines.push(Line { quantity: r.quantity, ..sold.clone() });
     }
     e.finish()?;
+    // What the earlier refunds of the sale (issued or being issued) took, per VAT category.
+    let earlier = sqlx::query(
+        "SELECT i.id, i.data FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
+         WHERE p.refund_of = $1 AND p.company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut taken_before: Vec<calc::Totals> = Vec::new();
+    for r in &earlier {
+        let doc: InvoiceDoc = open_doc(&ctx.dek, "invoices", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
+        taken_before.push(doc.totals());
+    }
+    let sold = orig.doc.totals();
+    let of = |t: &calc::Totals, cat: &str| {
+        t.breakdown.iter().find(|b| b.category == cat).map_or((Decimal::ZERO, Decimal::ZERO), |b| (b.taxable, b.tax))
+    };
+    let rest = |cat: &str| {
+        let (n, t) = of(&sold, cat);
+        taken_before.iter().map(|x| of(x, cat)).fold((n, t), |(n, t), (a, b)| (n - a, t - b))
+    };
+    // A category is returned in full once every line of it is.
+    let complete = |cat: &str| {
+        orig.doc.input.lines.iter().enumerate().filter(|(_, l)| l.tax_category == cat).all(|(j, l)| {
+            let now: Decimal = taken.iter().filter(|(x, _)| *x == j).map(|(_, q)| *q).sum();
+            back.get(&j).copied().unwrap_or_default() + now == l.quantity
+        })
+    };
+    allocate_rounding(&mut lines, rest, complete);
     let mut input = invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.D".into()), req.reason);
     input.payment_means = means(&req.method).into();
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
     let total = calc::compute(&input.lines, &[], Decimal::ONE).tax_inclusive;
+    if req.preview {
+        return Ok(Json(json!({ "total": total, "lines": input.lines })).into_response());
+    }
     let card_back = req.terminal.clone().filter(|_| req.method == "card");
     let mut tenders: Vec<Tender> = (!total.is_zero())
         .then(|| Tender { method: req.method.clone(), amount: total, currency: None, terminal: card_back })
@@ -2541,6 +2614,45 @@ mod tests {
         assert_eq!(code(refund), "terminal_not_approved", "a sale's approval never pays a refund");
         release(&mut data, doc, None);
         assert!(data.terminal_ops.iter().all(|o| o.used_by.is_none()), "a document that failed frees its approvals");
+    }
+
+    #[test]
+    fn refunds_one_by_one_add_up_to_the_sale() {
+        // Refunds the sale's units one by one (each with what the earlier ones took), as `refund` does.
+        let one_by_one = |price: &str, units: u32| -> Vec<calc::Totals> {
+            let sold = vec![Line {
+                quantity: Decimal::from(units),
+                unit_price: d(price),
+                tax_category: "S".into(),
+                ..Default::default()
+            }];
+            let sale = calc::compute(&sold, &[], Decimal::ONE);
+            let mut done: Vec<calc::Totals> = Vec::new();
+            for k in 1..=units {
+                let mut lines = vec![Line { quantity: Decimal::ONE, ..sold[0].clone() }];
+                let rest = |_: &str| {
+                    let s = &sale.breakdown[0];
+                    done.iter()
+                        .fold((s.taxable, s.tax), |(n, t), x| (n - x.breakdown[0].taxable, t - x.breakdown[0].tax))
+                };
+                allocate_rounding(&mut lines, rest, |_| k == units);
+                done.push(calc::compute(&lines, &[], Decimal::ONE));
+            }
+            assert_eq!(done.iter().map(|t| t.tax_inclusive).sum::<Decimal>(), sale.tax_inclusive, "{units} × {price}");
+            assert_eq!(done.iter().map(|t| t.tax_total).sum::<Decimal>(), sale.tax_total, "{units} × {price}");
+            done
+        };
+        // 2 × 0.10: 0.20 + 0.01 VAT = 0.21, not 0.11 + 0.11.
+        let two = one_by_one("0.10", 2);
+        assert_eq!(two.iter().map(|t| t.tax_inclusive).collect::<Vec<_>>(), vec![d("0.09"), d("0.12")]);
+        one_by_one("0.3333", 3); // 1.00 + 0.05 VAT, though each unit rounds to 0.33
+        one_by_one("1.10", 2);
+        one_by_one("19.99", 7);
+        // A refund that needs no allocation is left alone.
+        let mut lines =
+            vec![Line { quantity: Decimal::ONE, unit_price: d("20"), tax_category: "S".into(), ..Default::default() }];
+        allocate_rounding(&mut lines, |_| (d("40"), d("2")), |_| false);
+        assert_eq!((lines[0].unit_price, lines[0].discount_percent), (d("20"), None));
     }
 
     #[test]

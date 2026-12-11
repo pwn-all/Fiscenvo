@@ -114,6 +114,13 @@ The limit applies to the **combined discount of each line**. Line and order disc
   `DL8.61.1.D` means goods returned (Decree-Law Art. 61(1)). A returned quantity can never exceed what was
   sold less earlier refunds. This is checked under a lock on the sale. Stock comes back and cost of sales
   reverses, as with any credit note ([ITEMS.md](ITEMS.md)).
+- **Refunds add up to the sale (rounding).** VAT is worked out per document and category, so returning a
+  sale's units one by one would round each time: two units of AED 0.10 sold for 0.21 (0.20 + 0.01 VAT) would
+  pay back 0.11 twice. So, per VAT category, a refund that returns the rest of the category takes exactly the
+  net that is left, and with it the VAT that is left; a partial refund moves its net by a few fils at most,
+  toward less, so that what is left still carries the VAT that is left (here 0.09, then 0.12). The fils go on
+  the category's line with the largest net, stated as its net unit price. The till asks for the amount first
+  (`preview: true` in `RefundIn`, nothing is kept) and pays back exactly that, by hand or on a terminal.
 
 ## Register sessions
 
@@ -181,10 +188,13 @@ recorded manually. A card terminal, a business buyer, refunds and closing need t
 - **Numbers.** The register's series makes this possible: the till knows its next number (`next_receipt`
   in the session) and keeps numbering in order. A register session belongs to the device that opened it
   (a random id the till keeps; a sale from any other device, or one that does not say which it is, gets
-  `409 other_device`), so two tills never use the same number. On the device, offline numbers come from one
-  counter per session taken in a single IndexedDB transaction, never behind the server's next number, so two
-  tabs never take the same one and a dropped sale's number is never taken again; a queued sale is never
-  replaced by another under the same number.
+  `409 other_device`), so two tills never use the same number. On the device, an offline sale's number and
+  the queued sale are written in one IndexedDB transaction (a counter per session, never behind the
+  server's next number): a number is never taken without its sale (a closed browser, a full disk), two tabs
+  never take the same one, a dropped sale's number is never taken again, and a queued sale is never replaced.
+  A write counts only once its transaction has committed, so a receipt is printed only for a sale that is
+  stored. Two tabs opening a session at once use the same key and device id (created if absent, in one
+  transaction).
 - **The sale** is priced from the till's copy of the catalogue, computed as the engine will compute it,
   printed at once with its number and time, and queued. The till's copy of the session, catalogue and
   company and the queue are kept in IndexedDB, **encrypted** (below).
@@ -204,10 +214,14 @@ recorded manually. A card terminal, a business buyer, refunds and closing need t
   period was filed, …) stops the queue, since later numbers depend on it; it is shown in the sync log and an
   accountant, admin or owner may drop it (it stays in the log). Dropping first voids its number on the
   server (`POST /pos/sessions/:id/void`, the register's next number only, listed in the Z report), so the
-  sales numbered after it still go through. The register cannot close while sales wait.
+  sales numbered after it still go through. The register cannot close while sales wait in any tab: closing
+  checks the device's queue and marks the register closing in the same transaction, and no tab queues a
+  sale while that mark stands (it lapses after two minutes, for a tab that closed mid-way).
 - **A sale interrupted after it took its number** (the server restarted, the connection broke) keeps its
   number, its card approvals and its draft together; sent again under its `client_id` it is issued under that
-  number. A refund carries a `client_id` the same way. One never sent again is dropped at closing and its number is reused (the last one) or listed as
+  number. A refund carries a `client_id` the same way. The till keeps these ids (and a terminal operation's)
+  after any answer that does not say the request was refused (a network error, a 5xx, a gateway's error), so
+  its retry replays the same sale or refund; only a 4xx with the server's error code starts a new one. One never sent again is dropped at closing and its number is reused (the last one) or listed as
   void. A sale that fails to issue gives its number and approvals back at once.
 - **Encryption at rest and the threat model.** Everything the till keeps for offline work is AES-256-GCM
   ciphertext, each record bound to its name, under a key made for the register session in WebCrypto as
@@ -398,7 +412,8 @@ type SaleIn = {
 };
 type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 'card'; reason?: string;
   terminal?: { operation: string };   // a card refund approved on a terminal (`/pos/terminal/refund`)
-  client_id?: string };               // the till's id for this refund, the same on every retry
+  client_id?: string;                 // the till's id for this refund, the same on every retry
+  preview?: boolean };                // only the refund's lines and total (`{ total, lines }`); nothing kept
 type Receipt = {
   document: Invoice & { seller: CompanyProfile };   // the issued document, seller as issued
   session_id: string; refund_of: string | null;

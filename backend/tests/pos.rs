@@ -814,3 +814,62 @@ async fn registers_sell_and_take_returns_at_their_location() {
     let item = ceo.ok("GET", &format!("{base}/items/{cigs}"), None).await;
     assert_eq!(at(&item, &zone), "49");
 }
+
+/// Refunds of a sale add up to it exactly: VAT is worked out per document, so two one-unit refunds of a
+/// two-unit sale at AED 0.10 would otherwise pay back 0.22 for 0.21 taken.
+#[tokio::test]
+async fn refunds_add_up_to_the_sale_they_return() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pos4-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Sweets LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, pos) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/pos"));
+    let item = json!({ "name": "Toffee", "item_type": "S", "unit_code": "C62", "price": "0.10", "currency": "AED",
+                       "tax_category": "S" });
+    let toffee = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0" }))).await;
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(json!({ "lines": [{ "item_id": toffee, "quantity": "2" }],
+            "payments": [{ "method": "cash", "amount": "0.21" }] })),
+        )
+        .await;
+    assert_eq!(sale["document"]["totals"]["tax_inclusive"], "0.21");
+    let sid = sale["document"]["id"].as_str().unwrap().to_string();
+    let one =
+        |preview: bool| json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "cash", "preview": preview });
+    let preview = ceo.ok("POST", &format!("{pos}/sales/{sid}/refund"), Some(one(true))).await;
+    assert_eq!(preview["total"], "0.09", "the rounding goes to the last refund");
+    assert!(
+        ceo.ok("GET", &format!("{pos}/sales/{sid}"), None).await["refunds"].as_array().unwrap().is_empty(),
+        "nothing kept"
+    );
+    let first = ceo.ok("POST", &format!("{pos}/sales/{sid}/refund"), Some(one(false))).await;
+    let second = ceo.ok("POST", &format!("{pos}/sales/{sid}/refund"), Some(one(false))).await;
+    let t = |r: &Value, k: &str| r["document"]["totals"][k].as_str().unwrap().to_string();
+    assert_eq!((t(&first, "tax_inclusive"), t(&second, "tax_inclusive")), ("0.09".into(), "0.12".into()));
+    assert_eq!(
+        (t(&first, "tax_total"), t(&second, "tax_total")),
+        ("0.00".into(), "0.01".into()),
+        "VAT 0.01 back, as taken"
+    );
+    assert_eq!(
+        (first["tenders"][0]["amount"].as_str(), second["tenders"][0]["amount"].as_str()),
+        (Some("0.09"), Some("0.12"))
+    );
+}
