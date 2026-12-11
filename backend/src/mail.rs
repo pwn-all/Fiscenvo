@@ -105,8 +105,24 @@ pub struct Outgoing {
 
 impl Mailer {
     pub async fn send_full(&self, m: &Outgoing) -> Result<(), String> {
+        self.send_with(m, None).await
+    }
+
+    /// One email of a conversation: its own Message-ID, and In-Reply-To / References pointing at the
+    /// previous one, so the customer's mail client threads it and their reply can be matched.
+    pub async fn send_threaded(&self, m: &Outgoing, message_id: &str, previous: Option<&str>) -> Result<(), String> {
+        self.send_with(m, Some((message_id, previous))).await
+    }
+
+    async fn send_with(&self, m: &Outgoing, thread: Option<(&str, Option<&str>)>) -> Result<(), String> {
         let bad = |e: String| format!("bad address: {e}");
         let mut b = Message::builder().from(self.sender(m.from_name.as_ref())).subject(&m.subject);
+        if let Some((id, previous)) = thread {
+            b = b.message_id(Some(id.to_string()));
+            if let Some(p) = previous {
+                b = b.in_reply_to(p.to_string()).references(p.to_string());
+            }
+        }
         for to in &m.to {
             b = b.to(to.parse().map_err(|e: lettre::address::AddressError| bad(e.to_string()))?);
         }

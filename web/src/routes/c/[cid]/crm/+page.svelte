@@ -239,6 +239,7 @@
 			<p class="muted small">{t('crm.sub')}</p>
 		</div>
 		<div class="row">
+			<a class="btn" href="/c/{cid}/crm/campaigns"><Icon name="send" size={18} />{t('out.open')}</a>
 			{#if isAdmin() && settings}<button class="btn" onclick={editStages}><Icon name="sliders" size={18} />{t('crm.stages')}</button>{/if}
 			{#if canWrite()}
 				{#if tab === 'tasks'}

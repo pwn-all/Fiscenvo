@@ -140,6 +140,30 @@ pub const ALERTS: &[Alert] = &[
         "تم ربط محادثة تيليجرام أو واتساب بحسابك.",
     ),
     alert(
+        "agent.enabled",
+        To::Admins,
+        "The autonomous assistant was switched on: AI outreach campaigns can now email and call customers.",
+        "تم تفعيل المساعد المستقل: يمكن لحملات التواصل بالذكاء الاصطناعي الآن مراسلة العملاء والاتصال بهم.",
+    ),
+    alert(
+        "agent.disabled",
+        To::Admins,
+        "The autonomous assistant was switched off; its access was revoked and the key rotated.",
+        "تم إيقاف المساعد المستقل، وأُلغي وصوله وتم تدوير المفتاح.",
+    ),
+    alert(
+        "outreach.failed",
+        To::Admins,
+        "An AI outreach campaign stopped contacting a customer after repeated errors. Open CRM → Campaigns.",
+        "توقفت حملة تواصل بالذكاء الاصطناعي عن التواصل مع أحد العملاء بعد أخطاء متكررة. افتح إدارة العملاء ← الحملات.",
+    ),
+    alert(
+        "outreach.escalated",
+        To::Admins,
+        "A customer's reply to an AI outreach campaign needs a person. Open CRM → Campaigns.",
+        "يحتاج رد أحد العملاء على حملة تواصل بالذكاء الاصطناعي إلى متابعة شخصية. افتح إدارة العملاء ← الحملات.",
+    ),
+    alert(
         "ai.disabled",
         To::Admins,
         "AI was switched off for the company; AI access was revoked and the key rotated.",

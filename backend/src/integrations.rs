@@ -333,6 +333,7 @@ const SESSION_ONLY: &[&str] = &[
     "webhooks",
     "calls",
     "do-not-call",
+    "outreach",
 ];
 /// Settings, changed with PUT, need the full scope.
 const SETTINGS: &[&str] = &["", "logo", "einvoicing", "tax-settings", "filing-provider", "ai", "payment-settings"];

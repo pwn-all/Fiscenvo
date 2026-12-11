@@ -6,7 +6,7 @@
 
 # Fiscenvo
 
-**Open-source invoicing and VAT for UAE businesses, ready for the e-invoicing mandate.**
+**Open-source accounting, tax compliance and CRM for UAE businesses, ready for the e-invoicing mandate.**
 
 PINT AE e-invoices validated against the official rules · per-company encryption with member-held keys ·
 English & Arabic · installable on phone, tablet and desktop
@@ -48,6 +48,10 @@ Fiscenvo is the opposite:
 | Device-bound sessions (stolen cookies are useless) | ✅ | – | – | – | – | – |
 
 <sub>*Unverified. Sources and dates are in [docs/MARKET-RESEARCH.md](docs/MARKET-RESEARCH.md).</sub>
+
+**Scope.** Fiscenvo covers invoicing and e-invoicing, VAT and Corporate Tax, the books, bank, payroll,
+purchasing, projects and a CRM with AI outreach, for small and medium businesses. It is not an ERP: there is
+no manufacturing, point of sale or HR beyond payroll. Those connect through the API, MCP and webhooks.
 
 ## Features
 
@@ -164,6 +168,38 @@ Fiscenvo is the opposite:
 - **The assistant in Telegram and WhatsApp** (optional, per company): text or voice notes, Confirm buttons
   for critical actions, one chat per company. It lets the server open a linked company's key without a
   signed-in member, so read [the trade-off](docs/MESSENGERS.md#security-trade-off) first.
+
+**CRM and AI outreach**
+
+- A **CRM** with a customer timeline (notes, calls, meetings and every quote, invoice and payment), deals
+  on a pipeline with your own stages (Kanban, also right-to-left), and tasks with reminders
+  ([details](docs/CRM.md)).
+- **Contracts** on customers and suppliers, encrypted, with terms read by AI on request, linked to
+  invoices and expenses, and expiry and notice reminders.
+- **"What was this payment for?"** in one click: a bank response pack with the invoice, the contract,
+  the customer's details and a cover letter in English and Arabic.
+- **AI campaigns** with a goal (collect overdue payments, book meetings, renew contracts, qualify leads):
+  the assistant writes from your books, reads the replies through your mailbox and understands paid,
+  promised, meeting, not interested or opt-out, then moves the deal or sets a task. Every message waits
+  for approval unless you allow it to act within limits ([details](docs/OUTREACH.md)).
+- **AI phone calls** through Twilio with OpenAI Realtime or Gemini Live: the assistant says it is an AI,
+  uses the facts in your books, records promises to pay and emails a payment link; transcripts are
+  encrypted. Calling hours, a do-not-call list and attempt limits follow UAE telemarketing rules. Try it
+  first as a test call in the browser ([details](docs/CALLS.md)).
+
+**Integrations**
+
+- **Move from Zoho Books, QuickBooks Online, Xero** (sign in with OAuth) **or Tally** (XML) at a cut-over
+  date: opening balances, customers, items, open documents with their original numbers and an archive
+  of settled ones ([details](docs/MIGRATION.md)).
+- **Webhooks** for Zapier, Make, n8n or your own systems: signed events (invoice issued or paid, payment,
+  expense, filing, bank import and more) with retries ([details](docs/WEBHOOKS.md)).
+- **A practice view** for accountants: every client company with its VAT and Corporate Tax deadlines,
+  filing status, receivables, approvals and drafts on one page.
+- **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS
+  file and the books ([details](docs/PAYROLL.md)).
+- **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance
+  ([details](docs/FAF.md)).
 
 **Payments**
 
@@ -284,6 +320,10 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_USERNAME` / `TELEGRAM_WEBHOOK_SECRET` | – (off) | A Telegram bot for the assistant ([setup](docs/MESSENGERS.md#telegram)). |
 | `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` / `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_NUMBER` | – (off) | A WhatsApp Cloud API number for the assistant ([setup](docs/MESSENGERS.md#whatsapp-meta-whatsapp-cloud-api)). |
 | `MESSENGER_KEY` | – | 32 bytes in hex (`openssl rand -hex 32`), required with Telegram or WhatsApp: encrypts linked chats' secrets. Keep it in a secret store. |
+| `WEBHOOK_KEY` / `ALLOW_PRIVATE_WEBHOOKS` | – (off) / `false` | 32 bytes in hex that encrypt webhook signing secrets; allow http and private addresses for a local n8n ([details](docs/WEBHOOKS.md)). |
+| `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET`, `QBO_CLIENT_ID` / `QBO_CLIENT_SECRET`, `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET` | – (off) | OAuth apps for moving from those apps; redirect URI `${PUBLIC_URL}/migrate/callback` ([details](docs/MIGRATION.md)). |
+| `AGENT_KEY` | – (off) | 32 bytes in hex for the autonomous assistant of AI campaigns ([trade-off](docs/OUTREACH.md)). |
+| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (off) | Phone calls by the AI; `CALL_HOURS` (default `9-18`, UAE time) and `CALL_MAX_MINUTES` (default `10`) limit them ([details](docs/CALLS.md)). |
 | `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (off) | The bank bridge for live bank feeds ([protocol](docs/BANK-CONNECTORS.md)). |
 | `RUST_LOG` | `info` | Log filter. |
 | `LOG_FORMAT` | text | `json`: one JSON object per line for a SIEM; security events use the `security` target. |
@@ -377,6 +417,12 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/pint_ae.rs                      PINT AE / UBL 2.1 generation and compliance check
   src/asp.rs                          e-invoicing provider connectors
   src/mail.rs, trash.rs, io.rs        email, 30-day trash, backup and imports
+  src/crm.rs, contracts.rs            CRM timeline, deals, tasks; contracts and bank response packs
+  src/outreach.rs, calls.rs           AI campaigns (email, replies); AI phone calls and the audio bridge
+  src/migrate.rs                      moving from Zoho Books, QuickBooks Online, Xero and Tally
+  src/bankfeeds.rs, webhooks.rs       bank bridge client; signed outbound webhooks
+  src/messengers.rs, practice.rs      Telegram and WhatsApp; the accountant's practice view
+  src/faf.rs, payroll/import.rs       FTA Audit File; payroll register import
   migrations/                         PostgreSQL schema
   tests/                              end-to-end API tests (real database)
 web/              SvelteKit PWA (Svelte 5, TypeScript, no UI framework)
@@ -426,11 +472,17 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Projects, time tracking and timesheets with invoicing of unbilled work and profitability
 - [x] Multiple instances (shared rate limits and replay protection), security alerts, JSON logs,
       dependency and code scanning
+- [x] Assistant in Telegram and WhatsApp
+- [x] Moving from Zoho Books, QuickBooks Online, Xero and Tally with opening balances and history
+- [x] Live bank feeds through a bank bridge (provider adapters are distributed separately)
+- [x] Webhooks for Zapier, Make and n8n; practice view for accountants; payroll register import; FAF
+- [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
 - [ ] Native adapters for popular ASPs
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
-- [ ] DBSC device-bound sessions; live bank feeds
+- [ ] DBSC device-bound sessions
 - [ ] Margin scheme, disclosed agent and self-billing PINT AE scenarios
-- [ ] Historical invoice import from other apps; Tally import
+- [ ] Native mobile apps; ready-made connectors for e-commerce and point of sale
+- [ ] An independent security audit
 
 ## Contributing
 

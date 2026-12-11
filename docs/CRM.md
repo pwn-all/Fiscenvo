@@ -8,6 +8,9 @@ line, an invoice payment or an invoice, the app assembles the answer to a bank's
 *"what was this payment for?"*: the invoice, the contract, the customer's details and a cover letter in
 English and Arabic, as one PDF or a ZIP of the originals.
 
+**Campaigns** (CRM → Campaigns) let the AI pursue a goal by email and calls, read the replies and
+update deals, tasks and the timeline: [OUTREACH.md](OUTREACH.md).
+
 Code: `backend/src/crm.rs`, `backend/src/contracts.rs` (contracts and justification), `pdf::bundle`
 (cover letter + embedded PDFs and images), migration `0028_crm.sql`. UI:
 `web/src/routes/c/[cid]/crm` (Sales → CRM), `web/src/routes/c/[cid]/customers/[id]` (customer page),

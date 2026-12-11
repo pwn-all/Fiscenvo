@@ -576,6 +576,27 @@ pub async fn set_stage(st: &AppState, ctx: &CompanyCtx, id: Uuid, stage: &str) -
     one_deal(st, ctx, id).await
 }
 
+/// The customer a deal belongs to (outreach reaches deals through their customers).
+pub async fn deal_customer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Uuid> {
+    load_deal(st, ctx, id).await?.data.customer_id.ok_or_else(|| AppError::field("deal_ids", "no_customer"))
+}
+
+/// After an outreach outcome: an open deal moves on to the next open stage (`forward`), or to lost.
+pub async fn move_after_outcome(st: &AppState, ctx: &CompanyCtx, id: Uuid, forward: bool) -> AppResult<()> {
+    let s = settings(st, ctx).await?;
+    let current = load_deal(st, ctx, id).await?.data.stage;
+    let Some(at) = s.stages.iter().position(|x| x.id == current && x.kind == "open") else { return Ok(()) };
+    let to = if forward {
+        s.stages[at + 1..].iter().find(|x| x.kind == "open")
+    } else {
+        s.stages.iter().find(|x| x.kind == "lost")
+    };
+    if let Some(to) = to {
+        set_stage(st, ctx, id, &to.id).await?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct StageIn {

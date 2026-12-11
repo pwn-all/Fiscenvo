@@ -32,6 +32,7 @@ pub mod ledger;
 pub mod mail;
 pub mod messengers;
 pub mod migrate;
+pub mod outreach;
 pub mod passkeys;
 pub mod payments;
 pub mod payroll;

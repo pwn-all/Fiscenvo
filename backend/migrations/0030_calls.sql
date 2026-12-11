@@ -37,4 +37,4 @@ CREATE INDEX do_not_call_company_idx ON do_not_call (company_id);
 
 -- A call token: its own key pair with the company key sealed to it, valid for one call only.
 ALTER TABLE api_tokens DROP CONSTRAINT api_tokens_kind_check;
-ALTER TABLE api_tokens ADD CONSTRAINT api_tokens_kind_check CHECK (kind IN ('api', 'messenger', 'call'));
+ALTER TABLE api_tokens ADD CONSTRAINT api_tokens_kind_check CHECK (kind IN ('api', 'messenger', 'agent', 'call'));

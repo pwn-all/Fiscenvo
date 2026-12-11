@@ -192,7 +192,7 @@ fn category(e: &lettre::transport::smtp::Error) -> &'static str {
     }
 }
 
-fn is_host(h: &str) -> bool {
+pub(crate) fn is_host(h: &str) -> bool {
     h.parse::<std::net::IpAddr>().is_ok()
         || (h.len() <= 253
             && h.split('.').all(|l| {

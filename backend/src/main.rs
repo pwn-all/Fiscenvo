@@ -36,6 +36,8 @@ async fn main() {
     tokio::spawn(alerts::worker(state.clone()));
     tokio::spawn(fiscenvo::messengers::on_start(state.clone()));
     tokio::spawn(fiscenvo::messengers::worker(state.clone()));
+    tokio::spawn(fiscenvo::outreach::on_start(state.clone()));
+    tokio::spawn(fiscenvo::outreach::worker(state.clone()));
     tokio::spawn(fiscenvo::webhooks::worker(state.clone()));
     axum::serve(listener, app(state).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {

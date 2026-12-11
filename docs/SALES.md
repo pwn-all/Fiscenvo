@@ -97,7 +97,8 @@ enabled.
 
 ## Automation without server-held keys
 
-The server never holds a company key on its own, so due work runs inside
+The server never holds a company key on its own (except for the opt-in messenger and outreach
+assistants: [MESSENGERS.md](MESSENGERS.md), [OUTREACH.md](OUTREACH.md)), so due work runs inside
 `POST /api/companies/:cid/automation/run`, which the app calls when an accountant, admin or owner opens
 the company (and which an API token or an external scheduler can call). Sales automation does:
 

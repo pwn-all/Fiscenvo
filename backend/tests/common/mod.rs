@@ -49,6 +49,7 @@ pub fn test_config(url: String) -> Config {
         messengers: Default::default(),
         // Any hour: tests that need calling hours set them.
         calls: fiscenvo::calls::CallsConfig { hours: (0, 24), ..Default::default() },
+        agent: Default::default(),
         bank_bridge: None,
         // Webhooks on (a fixed test key); delivering to the local fake needs allow_private.
         webhooks: fiscenvo::webhooks::WebhookConfig {

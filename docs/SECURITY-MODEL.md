@@ -203,7 +203,8 @@ whoever connects an assistant decides where that data goes.
 
 The assistant can answer in a Telegram or WhatsApp chat ([MESSENGERS.md](MESSENGERS.md)). A bot must
 reply when a message arrives, with nobody signed in, so **for a company that opts in, the server can
-open the company key on its own while a chat is linked.** This is the one exception to goal 2.
+open the company key on its own while a chat is linked.** This and the autonomous assistant below are
+the only exceptions to goal 2.
 
 - **Opt-in per company:** an owner or admin switches it on (AI must already be on) and accepts a consent
   that says so; who, when and the consent version are stored.
@@ -235,6 +236,26 @@ open the company key on its own while a chat is linked.** This is the one except
   autonomy setting. Every message re-checks the membership, role and both switches.
 - Messages to bots pass through Telegram's or Meta's servers without end-to-end encryption, and with
   `DATA_RESIDENCY=ae` the bots are blocked unless their hosts are explicitly allowed.
+
+## The autonomous assistant (AI outreach)
+
+AI outreach campaigns ([OUTREACH.md](OUTREACH.md)) email and call customers and read their replies with
+nobody signed in, so **for a company that opts in, the server can open the company key on its own while
+the assistant is on.**
+
+- **Opt-in per company:** an owner or admin switches it on (AI must already be on) and accepts a consent
+  that says so; who, when and the consent version are stored, and owners and admins are emailed.
+- **A token of kind `agent`:** its own X25519 key pair, the company key sealed to it for that company
+  only. Its secret is wrapped under HKDF(`AGENT_KEY`, token id) with a fingerprint of `AGENT_KEY`; the
+  database **plus** `AGENT_KEY` (or control of the running server) opens that company, a database dump
+  alone opens nothing. An agent token can never authenticate an HTTP API request.
+- **Bounded:** it acts with the role of the member who switched it on, capped at accountant; every round
+  re-checks the grant, the key fingerprint, the membership and both switches. Removing that member,
+  switching AI off or switching the assistant off revokes it; the switches rotate the company key.
+- **Replacing `AGENT_KEY`** revokes every grant at start-up and rotates each affected company's key the
+  next time an owner or admin opens it.
+- Mailbox credentials (IMAP) are sealed with the company key; replies are stored sealed; the audit log
+  records that a message went out, never its content.
 
 ## Email, AI and data export
 

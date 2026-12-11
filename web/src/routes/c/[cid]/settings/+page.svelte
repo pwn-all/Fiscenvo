@@ -31,6 +31,8 @@
 	import { paginate } from '#lib/paging.ts';
 
 	import SmtpSettings from '#lib/components/SmtpSettings.svelte';
+	import AgentSettings from '#lib/components/AgentSettings.svelte';
+	import MailboxSettings from '#lib/components/MailboxSettings.svelte';
 
 	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'integrations' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
@@ -626,7 +628,7 @@
 		{/if}
 		</div>
 	{:else if tab === 'email'}
-		{#if isAdmin()}<SmtpSettings {cid} />{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
+		{#if isAdmin()}<SmtpSettings {cid} /><MailboxSettings {cid} /><AgentSettings {cid} />{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
 	{:else if tab === 'integrations'}
 		<Integrations {cid} />
 		{#if isAdmin()}<Webhooks {cid} />{/if}

@@ -28,14 +28,16 @@ Each module documents its own endpoints and behaviour:
 | Voice | [VOICE.md](VOICE.md) |
 | Assistant in Telegram and WhatsApp (webhooks under `/api/messengers`) | [MESSENGERS.md](MESSENGERS.md) |
 | AI phone calls (Twilio media streams and callbacks under `/api/calls`) | [CALLS.md](CALLS.md) |
+| AI outreach campaigns (email, calls, replies) | [OUTREACH.md](OUTREACH.md) (endpoints below) |
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
 reminders and bank rules. The app calls it when a member opens it; an API token can call it from a
 scheduler. The server never holds a company key on its own, except for companies with linked messenger
-chats ([MESSENGERS.md](MESSENGERS.md)). When an owner or admin opens a company whose messenger links
-were revoked because `MESSENGER_KEY` was replaced, this call rotates the company key once instead and
-answers `{ "rotated": true }`; automation runs on the next call.
+chats ([MESSENGERS.md](MESSENGERS.md)) or the autonomous assistant on ([OUTREACH.md](OUTREACH.md)).
+When an owner or admin opens a company whose messenger links or assistant grant were revoked because
+`MESSENGER_KEY` or `AGENT_KEY` was replaced, this call rotates the company key once instead and answers
+`{ "rotated": true }`; automation runs on the next call.
 
 ### Bank feeds (session only; no API token reaches these)
 
@@ -125,6 +127,343 @@ Provider endpoints (no session; see [CALLS.md](CALLS.md#call-token-security)):
 Audit actions: `call.placed`, `call.ended` (ids, provider, status and outcome only),
 `call.do_not_call_added`, `call.do_not_call_removed`. Webhook event: `call.ended`
 (`{object: "call", id, status, outcome}`).
+
+## Errors
+
+Every non-2xx response has the same shape:
+
+```json
+{ "error": "validation_failed", "message": "Human readable text", "fields": { "profile.trn": "invalid_trn" } }
+```
+
+`fields` is present only for validation errors (HTTP 422). Field paths use dots and array
+indexes (`lines.0.quantity`). Error codes are stable and can be translated by the client.
+
+| Status | `error` codes |
+| ------ | ------------- |
+| 400 | `bad_request` |
+| 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
+| 403 | `forbidden`, `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
+| 404 | `not_found` |
+| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request) |
+| 422 | `validation_failed` |
+| 429 | `rate_limited` |
+| 424 | `asp_error`, `ai_error`, `payment_error`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason, e.g. "credit balance is too low"). Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
+
+## Session security (client obligations)
+
+Authentication uses an `HttpOnly; Secure; SameSite=Strict` cookie (`__Host-einv_sid`, or `einv_sid`
+when `COOKIE_SECURE=false` in development). A stolen cookie alone is useless because every request
+is also bound to the device:
+
+1. **Device key.** On register, login or recover, the browser generates a non-extractable
+   ECDSA P-256 key pair with WebCrypto, stores the `CryptoKeyPair` in IndexedDB and sends the
+   public key as `device_key`: base64url (no padding) of the 65-byte raw uncompressed point
+   (`crypto.subtle.exportKey("raw", publicKey)`).
+2. **Fingerprint.** `fingerprint` is a lowercase hex SHA-256 of stable browser traits
+   (user agent, languages, time zone, hardware concurrency, platform, colour depth).
+3. **Every authenticated request** carries:
+   - `X-Einv-Ts`: current Unix time in milliseconds.
+   - `X-Einv-Fp`: the same fingerprint hex.
+   - `X-Einv-Sig`: base64url (no padding) of the ECDSA-SHA256 signature in raw `r||s` form
+     (64 bytes, which is what WebCrypto produces) over the UTF-8 string
+     `"{ts}\n{METHOD}\n{path_and_query}\n{hex_sha256(body)}"`.
+     `path_and_query` is exactly what is sent, for example `/api/companies/…/invoices?kind=invoice`.
+     `body` is the exact request body bytes (empty string when there is no body).
+
+The server rejects requests whose timestamp is more than 60 s away from server time, signatures
+it has already seen (replay), a different fingerprint or `User-Agent`, or a client IP outside the
+bound network (`SESSION_IP_BINDING=strict|subnet|off`). A binding mismatch revokes the session.
+
+## Auth
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| POST | `/api/auth/register` | `{name, email, password, device_key, fingerprint}` | `201 {user}` + cookie |
+| POST | `/api/auth/login` | `{email, password, totp?, email_code?, device_key, fingerprint}` | `200 {user}` + cookie, or `401 totp_required` / `passkey_required` / `email_code_required` |
+| POST | `/api/auth/recover` | `{email, recovery_key, new_password, email_code?, device_key, fingerprint}` | `200 {user}` + cookie, or `401 email_code_required` |
+| POST | `/api/auth/logout` | – | `204` |
+| GET | `/api/me` | – | `{user, companies: [CompanyRef]}` (`companies` is empty while `user.mfa` is false) |
+| POST | `/api/auth/password` | `{current_password, new_password}` | `204` (other sessions revoked) |
+| GET | `/api/auth/sessions` | – | `[Session]`, the 100 most recently used |
+| DELETE | `/api/auth/sessions/:id` | – | `204` |
+| POST | `/api/auth/totp/setup` | – | `{secret, otpauth_url, qr_svg}` (nothing stored yet) |
+| POST | `/api/auth/totp/enable` | `{secret, code, password}` | `204`; a session without a second factor becomes a full one |
+| POST | `/api/auth/totp/disable` | `{code, password}` | `204`, or `422 last_factor` when no passkey is left |
+
+Passwords must be 12–256 characters.
+
+**Mandatory second factor.** Every account needs TOTP or a passkey (docs/SECURITY-MODEL.md,
+"Multi-factor authentication"). A session is *restricted* until one is proven or enrolled: only
+`GET /api/me`, `POST /api/auth/logout`, the TOTP setup/enable endpoints, the passkey options/register
+endpoints and `POST /api/auth/verify-email/resend` answer; everything else returns
+`403 mfa_setup_required`. Registration, recovery and password reset open restricted sessions; a
+password sign-in opens one only for an account without any factor. A restricted session of a user who
+already has a factor cannot enrol another (`403 mfa_reauth_required`): sign in again with it.
+
+- **Login:** TOTP accounts send `totp`. Passkey-only accounts get `401 passkey_required` and must use
+  the passkey sign-in. An account without a factor that already holds company keys gets
+  `401 email_code_required` and a 6-digit code by email; it repeats the request with `email_code`.
+- **Recover:** the first valid request (correct recovery key) emails a code and returns
+  `401 email_code_required`; repeat it with `email_code`.
+- Codes are valid for 10 minutes and 5 attempts; asking again sends a new one (5 per hour). Without
+  SMTP these steps return `403 email_code_unavailable`: there is no single-factor fallback.
+
+```ts
+type User = { id: string; name: string; email: string; totp_enabled: boolean; email_verified: boolean; passkeys: number; mfa: boolean };
+type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean; ai_enabled: boolean };
+type Role = "owner" | "admin" | "accountant" | "viewer";
+type Session = { id: string; created_at: string; last_seen_at: string; ip: string; user_agent: string; current: boolean };
+```
+
+`has_key: false` means the member's access is waiting to be re-granted by an owner or admin, for
+example after a password recovery. Company endpoints then return `403 no_key_access`.
+
+**Recovery.** `recovery_key` is the key shown once when a company is created. It restores the
+owner's access to that company after a forgotten password. Memberships in other companies need a
+re-grant by one of their admins.
+
+## Roles
+
+| Capability | owner | admin | accountant | viewer |
+| ---------- | :---: | :---: | :--------: | :----: |
+| Read everything in the company | ✓ | ✓ | ✓ | ✓ |
+| Customers, draft/issue invoices, payments, e-invoice submission | ✓ | ✓ | ✓ | |
+| Edit company profile and e-invoicing settings, invite and revoke accountant/viewer, audit log | ✓ | ✓ | | |
+| Invite and revoke admins, rotate keys, new recovery key | ✓ | | | |
+
+## Companies
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| POST | `/api/companies` | `{profile, logo?}` | `201 {company, recovery_key}` |
+| GET | `/api/companies/:cid` | – | `Company` |
+| PUT | `/api/companies/:cid` | `{profile}` | `Company` |
+| GET | `/api/companies/:cid/logo` | – | image bytes (`image/png`, `image/jpeg` or `image/webp`), 404 if none |
+| PUT | `/api/companies/:cid/logo` | `{logo: dataUrl \| null}` | `204` |
+| GET | `/api/lookup/lei/:lei` | – | `{lei, legal_name, status, country, registration_status}` (GLEIF) |
+
+`logo` is a `data:image/png|jpeg|webp;base64,…` URL of at most 512 KiB decoded. SVG is rejected.
+
+```ts
+type Emirate = "AUH" | "DXB" | "SHJ" | "AJM" | "UAQ" | "RAK" | "FUJ";
+type Address = {
+  street: string;          // required
+  building?: string; additional?: string;
+  city: string;            // required
+  emirate?: Emirate;       // required when country == "AE"
+  region?: string;         // state/province, required when country != "AE" (PINT AE needs a subdivision)
+  po_box?: string; postal_code?: string;
+  country: string;         // ISO 3166-1 alpha-2, default "AE"
+};
+type LegalIdType = "TL" | "EID" | "PAS" | "CD"; // trade licence, Emirates ID, passport, Cabinet decision
+
+type CompanyProfile = {
+  legal_name: string;              // 2..200, required
+  legal_name_ar?: string;
+  trade_name?: string;
+  legal_form: "llc" | "sole_establishment" | "civil_company" | "free_zone_company" |
+              "free_zone_establishment" | "branch" | "pjsc" | "private_jsc" | "partnership" | "other";
+  legal_id_type: LegalIdType;      // default "TL"
+  legal_id: string;                // trade licence number etc., required
+  legal_id_authority?: string;     // required when legal_id_type == "TL" (e.g. "Dubai DET", "DMCC")
+  passport_country?: string;       // ISO alpha-2, required when legal_id_type == "PAS"
+  licence_expiry?: string;         // date
+  vat_registered: boolean;
+  trn?: string;                    // 15 digits, ^1\d{12}03$ — required when vat_registered
+  tin?: string;                    // 10 digits ^1\d{9}$ — defaults to the first 10 digits of trn
+  ct_trn?: string;                 // corporate tax TRN, 15 digits
+  lei?: string;                    // ISO 17442, 20 chars, MOD 97-10 check
+  duns?: string;                   // 9 digits (format only, no checksum since 2006)
+  address: Address;
+  phone?: string;                  // E.164, e.g. +97143001234
+  email?: string;
+  website?: string;                // https URL
+  invoice_prefix: string;          // default "INV-"
+  credit_note_prefix: string;      // default "CN-"
+  payment_terms_days: number;      // 0..365, default 30
+  bank?: { bank_name?: string; account_name?: string; iban?: string; swift?: string }; // iban: ISO 13616 mod-97
+  invoice_footer?: string;
+  brand_color?: string;            // #rrggbb
+};
+
+type Company = { id: string; role: Role; key_version: number; created_at: string; profile: CompanyProfile };
+```
+
+## Validation codes
+
+Field errors use these codes: `required`, `too_short`, `too_long`, `invalid`, `invalid_email`,
+`invalid_phone`, `invalid_url`, `invalid_trn`, `invalid_tin`, `invalid_lei`, `invalid_duns`,
+`invalid_iban`, `invalid_date`, `invalid_decimal`, `out_of_range`, `invalid_image`, `image_too_large`.
+
+## Customers
+
+`GET|POST /api/companies/:cid/customers`, `GET|PUT|DELETE /api/companies/:cid/customers/:id`.
+
+```ts
+type Customer = {
+  id: string; created_at: string; updated_at: string;
+  kind: "business" | "government" | "individual";
+  name: string;                    // display / trade name, required
+  legal_name?: string;             // required for business and government
+  legal_name_ar?: string;
+  trn?: string;                    // ^1\d{12}03$
+  tin?: string;                    // ^1\d{9}$, defaults from trn
+  legal_id_type?: LegalIdType; legal_id?: string; legal_id_authority?: string; passport_country?: string;
+  peppol_endpoint?: string;        // override, e.g. "9900000099" (export, buyer not on Peppol). Defaults to tin.
+  email?: string; phone?: string;
+  address: Address;
+  notes?: string;
+};
+```
+
+## Invoices and credit notes
+
+```ts
+type TaxCategory = "S" | "Z" | "E" | "O" | "AE"; // standard 5%, zero, exempt, out of scope, reverse charge
+type ItemType = "G" | "S" | "B";                 // goods, services, both
+
+type Line = {
+  description: string;             // required
+  name?: string;                   // defaults to description
+  item_type: ItemType;
+  hs_code?: string;                // required for G and B
+  quantity: string;                // > 0, max 4 decimals
+  unit_code: string;               // UN/ECE Rec 20: H87 piece, C62 unit, HUR hour, DAY, MON, KGM, MTR, LTR, E48 service
+  unit_price: string;              // >= 0, max 4 decimals
+  discount_percent?: string;       // 0..100
+  tax_category: TaxCategory;       // rate is implied: S and AE → 5, Z → 0, E and O → none
+  exemption_code?: "DL8.46.1" | "DL8.46.2" | "DL8.46.3" | "DL8.46.4"; // required for E
+  rc_goods_type?: string;          // required for AE: DL8.48.3.1|DL8.48.3.2|DL8.48.3.3|DL8.48.8.1|DL8.48.8.2|DL8.48.8.3
+  gtin?: string;                   // required for AE (Peppol scheme 0160)
+};
+
+type Payment = { id: string; date: string; amount: string; method: string; reference?: string;
+                 online?: boolean;          // recorded from a Stripe payment link
+                 applied_with?: string };   // credit applied between an invoice and a credit note: the other document's id
+// On an invoice, entries are money received, or credit applied from a credit note.
+// On a credit note, entries are refunds paid back to the customer, or credit applied to an invoice;
+// `totals.due` is the credit left and `payment_status` is `unpaid` (open credit), `partial` or `paid` (used).
+
+type Totals = {
+  line_total: string; tax_exclusive: string; tax_total: string; tax_inclusive: string;
+  paid: string; due: string;
+  breakdown: { category: TaxCategory; rate: string | null; taxable: string; tax: string }[];
+  tax_total_aed: string; tax_inclusive_aed: string;     // equal to the above when currency == AED
+  lines: { net: string; tax: string; net_aed: string; tax_aed: string }[];
+};
+
+type Invoice = {
+  id: string;
+  kind: "invoice" | "credit_note";
+  status: "draft" | "issued";
+  payment_status: "unpaid" | "partial" | "paid";         // credit notes are always "paid"
+  number: string | null;          // assigned on issue
+  uuid: string | null;            // BTAE-07, assigned on issue
+  type_code: string | null;       // 380, 480, 381 or 81 — assigned on issue
+  customer_id: string;
+  customer: Customer | null;      // snapshot frozen on issue; live record for drafts
+  issue_date: string; due_date?: string; supply_date?: string; // supply_date must be before issue_date
+  currency: string;               // ISO 4217, default "AED"
+  exchange_rate?: string;         // to AED, max 6 decimals, required when currency != AED
+  transaction_flags: string;      // BTAE-02, 8 chars of 0/1, default "00000000"
+  purchase_order?: string; buyer_reference?: string;
+  period_start?: string; period_end?: string;            // required for summary invoices (flag 4)
+  payment_means: "10" | "30" | "42" | "48" | "49" | "54" | "55"; // cash, credit transfer, bank account, card, direct debit, credit card, debit card
+  credit_note?: { original_invoice_id?: string; original_number?: string; original_issue_date?: string;
+                  reason_code: "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E" | "VD";
+                  reason?: string };
+  lines: Line[];
+  notes?: string; terms?: string;
+  payments: Payment[];
+  totals: Totals;
+  einvoice: { status: "not_sent" | "submitted" | "accepted" | "rejected" | "failed";
+              asp_ref?: string; message?: string; updated_at?: string };
+  imported_cutover: string | null; // set only by a move from another app (MIGRATION.md): not e-invoiced, not in VAT
+  created_at: string; updated_at: string; issued_at?: string;
+};
+
+type InvoiceSummary = Pick<Invoice, "id" | "kind" | "status" | "payment_status" | "number" |
+  "issue_date" | "due_date" | "currency" | "customer_id"> & { customer_name: string; total: string; due: string;
+  total_aed: string; einvoice_status: string; overdue: boolean };
+```
+
+Credit-note reasons (Art. 61(1) of the VAT Decree-Law): `A` supply cancelled, `B` tax treatment
+changed, `C` consideration altered, `D` goods or services returned, `E` tax charged in error,
+`VD` volume discount (no original invoice needed).
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/invoices?kind=invoice\|credit_note` | – | `[InvoiceSummary]` newest first |
+| POST | `/api/companies/:cid/invoices` | `InvoiceInput` | `201 Invoice` (draft) |
+| GET | `/api/companies/:cid/invoices/:id` | – | `Invoice` |
+| PUT | `/api/companies/:cid/invoices/:id` | `InvoiceInput` | `Invoice` (drafts only) |
+| DELETE | `/api/companies/:cid/invoices/:id` | – | `204` (drafts only) |
+| POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice |
+| POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice) |
+| POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
+| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer and currency, no money moves. Defaults: the corrected invoice, the most both allow, today |
+| DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents) |
+| GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only) |
+| GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
+| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP); `409 imported` for documents brought over from another app |
+| POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (polls the ASP for status) |
+
+`InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
+currency, exchange_rate?, transaction_flags, purchase_order?, buyer_reference?, period_start?,
+period_end?, payment_means, credit_note?, lines, notes?, terms?`.
+
+### AI outreach (session only; no API token reaches these)
+
+Under `/api/companies/:cid/outreach` ([OUTREACH.md](OUTREACH.md)).
+
+```ts
+type Agent = { available: boolean /* AGENT_KEY set */; enabled: boolean; enabled_by: string | null; enabled_at: string | null;
+               ai_enabled: boolean; mailbox: boolean; consent_version: number };
+type CampaignIn = {
+  name: string; goal: "collect_overdue" | "book_meeting" | "renew_contract" | "qualify_lead" | "re_engage" | "custom";
+  goal_text: string | null; // required for "custom"
+  steps: { channel: "email" | "call"; delay_days: number /* 0–90 */ }[]; // 1–10
+  language: "auto" | "en" | "ar"; tone: string; signature: string | null;
+  max_touches: number /* 1–20 */; send_from: number; send_until: number /* UAE hours, from < until ≤ 24 */;
+  end_date: string | null; mode: "approve" | "auto"; overdue_days: number | null; // filter applied on start
+};
+type Campaign = CampaignIn & { id: string; status: "draft" | "active" | "paused" | "ended"; created_at: string;
+  results: { targets: number; states: Record<string, number>; outcomes: Record<string, number>; converted: number; conversion: number /* % */ };
+  targets?: Target[] }; // targets on GET of one campaign
+type Target = { id: string; customer_id: string; deal_id: string | null; customer_name: string | null;
+  state: "pending" | "contacted" | "replied" | "outcome" | "done"; outcome: string | null; step: number; touches: number;
+  next_at: string | null; last_error: string | null; promised_date: string | null; summary: string | null };
+type Message = { id: string; target_id: string; direction: "out" | "in"; channel: "email" | "call";
+  status: "draft" | "approved" | "sending" | "sent" | "skipped" | "failed" | "placed" | "completed" | "received" | "bounce" | "auto_reply";
+  step: number | null; created_at: string; to: string | null; from: string | null; subject: string | null; body: string;
+  outcome: string | null; detail: { summary?: string; date?: string | null; amount?: string | null } | null;
+  call_id: string | null; error: string | null };
+type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; email_opt_out: boolean; call_rejected: boolean };
+```
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/outreach/agent` | – | `Agent` |
+| PUT | `/outreach/agent` | `{enabled, consent}` | `Agent`. Owner/admin. On: `409 agent_unavailable` (no `AGENT_KEY`), `409 ai_disabled`, `consent: true` required. Off: deletes the grant and rotates the company key |
+| GET | `/outreach/mailbox` | – | `{configured, host, port, username, folder, has_password}`. Owner/admin |
+| PUT | `/outreach/mailbox` | `{host, port, username, password?, folder?}` | Same. Owner/admin. Port 993; `422 host: private_address \| unresolved \| residency_blocked`; an empty password keeps the stored one for the same host and login |
+| DELETE | `/outreach/mailbox` | – | `204`. Owner/admin |
+| POST | `/outreach/mailbox/test` | – | `{ok, messages}`; `502 imap_failed` (the reason in the message). Owner/admin, 10 per 10 minutes |
+| GET | `/outreach/campaigns` | – | `Campaign[]` |
+| POST | `/outreach/campaigns` | `CampaignIn` | `201 Campaign` (draft). Owner/admin |
+| GET | `/outreach/campaigns/:id` | – | `Campaign` with `targets` |
+| PUT | `/outreach/campaigns/:id` | `CampaignIn` | `Campaign`. Owner/admin; `409 campaign_ended` |
+| DELETE | `/outreach/campaigns/:id` | – | `204`. Owner/admin; `409 campaign_active` |
+| POST | `/outreach/campaigns/:id/targets` | `{customer_ids?, deal_ids?}` (up to 1000) | `{added, targets}`. Owner/admin; a customer is in a campaign once |
+| POST | `/outreach/campaigns/:id/status` | `{status: "active" \| "paused" \| "ended"}` | `Campaign`. Owner/admin; starting needs the assistant (`409 agent_disabled`) and adds the `overdue_days` filter's customers |
+| GET | `/outreach/targets/:id` | – | `Target` fields with `campaign_id`, `contact: Contact`, `messages: Message[]` (oldest first) |
+| GET | `/outreach/approvals` | – | Drafts waiting, `Message & {customer_name, campaign_id, campaign_name}` (up to 200) |
+| POST | `/outreach/messages/:id/approve` | `{subject?, body?}` (emails) | `{ok, target, status}`: `sent`, or `approved` until the sending or calling hours open. Accountant+; `409 already_decided \| campaign_inactive \| busy` |
+| POST | `/outreach/messages/:id/skip` | – | `{ok, target}`; the customer moves to the next step. Accountant+ |
+| GET | `/outreach/contacts/:customer` | – | `Contact` |
+| PUT | `/outreach/contacts/:customer` | `Contact` | `Contact`. Owner/admin |
+| POST | `/outreach/run` | – | `{replies, calls, steps}`: reads the mailbox now and runs due steps. Owner/admin; `409 busy` |
 
 ## Errors
 

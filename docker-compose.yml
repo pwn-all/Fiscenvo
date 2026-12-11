@@ -62,6 +62,8 @@ services:
       WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
       WHATSAPP_NUMBER: ${WHATSAPP_NUMBER:-}
       MESSENGER_KEY: ${MESSENGER_KEY:-}
+      # AI outreach campaigns (docs/OUTREACH.md); empty leaves the autonomous assistant off.
+      AGENT_KEY: ${AGENT_KEY:-}
       # Live bank feeds through a bank bridge (docs/BANK-CONNECTORS.md); empty leaves them off.
       BANK_BRIDGE_URL: ${BANK_BRIDGE_URL:-}
       BANK_BRIDGE_TOKEN: ${BANK_BRIDGE_TOKEN:-}

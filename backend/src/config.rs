@@ -55,6 +55,8 @@ pub struct Config {
     pub messengers: crate::messengers::MessengerConfig,
     /// AI phone calls: the Twilio account and calling rules (docs/CALLS.md).
     pub calls: crate::calls::CallsConfig,
+    /// `AGENT_KEY`: the autonomous assistant for AI outreach (docs/OUTREACH.md).
+    pub agent: crate::outreach::AgentConfig,
     /// `BANK_BRIDGE_URL` and `BANK_BRIDGE_TOKEN`: the bank feed bridge (docs/BANK-CONNECTORS.md).
     pub bank_bridge: Option<crate::bankfeeds::Bridge>,
     /// Outbound webhooks: `WEBHOOK_KEY` and `ALLOW_PRIVATE_WEBHOOKS` (docs/WEBHOOKS.md).
@@ -127,6 +129,7 @@ impl Config {
                 .collect(),
             messengers: crate::messengers::MessengerConfig::from_env(),
             calls: crate::calls::CallsConfig::from_env(),
+            agent: crate::outreach::AgentConfig::from_env(),
             bank_bridge: crate::bankfeeds::Bridge::from_env(),
             webhooks: crate::webhooks::WebhookConfig::from_env(),
             migrate: crate::migrate::MigrateConfig::from_env(),
@@ -268,6 +271,7 @@ mod tests {
             allow_insecure_smtp: false,
             messengers: Default::default(),
             calls: Default::default(),
+            agent: Default::default(),
             bank_bridge: None,
             webhooks: Default::default(),
             migrate: Default::default(),
