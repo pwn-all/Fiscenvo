@@ -1,0 +1,12 @@
+{
+  "url": "/customers",
+  "method": "GET",
+  "response": {
+    "iterate": {
+      "container": "{{body}}",
+      "condition": "{{contains(lower(item.name), lower(parameters.query)) || contains(lower(ifempty(item.legal_name, '')), lower(parameters.query)) || lower(ifempty(item.email, '')) == lower(parameters.query) || ifempty(item.trn, '') == parameters.query}}"
+    },
+    "output": "{{item}}",
+    "limit": "{{parameters.limit}}"
+  }
+}

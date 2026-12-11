@@ -1,0 +1,15 @@
+{
+  "url": "/invoices",
+  "method": "POST",
+  "body": {
+    "{{...}}": "{{omit(parameters, 'issue_date', 'due_date')}}",
+    "kind": "invoice",
+    "issue_date": "{{formatDate(ifempty(parameters.issue_date, now), 'YYYY-MM-DD')}}",
+    "due_date": "{{if(parameters.due_date, formatDate(parameters.due_date, 'YYYY-MM-DD'), '')}}",
+    "transaction_flags": "00000000",
+    "payment_means": "30"
+  },
+  "response": {
+    "output": "{{body}}"
+  }
+}

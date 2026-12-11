@@ -1,0 +1,26 @@
+[
+  {
+    "name": "server",
+    "type": "text",
+    "label": "Server URL",
+    "required": true,
+    "help": "Your Fiscenvo address with https and without a trailing slash, e.g. https://books.example.ae",
+    "validate": {
+      "pattern": "^https://[^/\\s]+$"
+    }
+  },
+  {
+    "name": "companyId",
+    "type": "uuid",
+    "label": "Company ID",
+    "required": true,
+    "help": "The id in the app address: /c/<company id>/..."
+  },
+  {
+    "name": "apiToken",
+    "type": "password",
+    "label": "API token",
+    "required": true,
+    "help": "Settings > Integrations > API tokens, full scope, made by an owner or admin. Full scope lets Make do anything your role allows: keep this token for Make only and revoke it when you stop."
+  }
+]

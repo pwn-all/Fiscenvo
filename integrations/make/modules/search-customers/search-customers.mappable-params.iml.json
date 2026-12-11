@@ -1,0 +1,15 @@
+[
+  {
+    "name": "query",
+    "type": "text",
+    "label": "Name, email or TRN",
+    "required": true
+  },
+  {
+    "name": "limit",
+    "type": "uinteger",
+    "label": "Limit",
+    "default": 10,
+    "help": "Most customers to return."
+  }
+]

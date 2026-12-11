@@ -383,9 +383,10 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
     }
     let last = tail.rsplit('/').next().unwrap_or("");
     // Automation issues and emails due invoices and syncs bank feeds; a new inbox URL breaks deliveries
-    // and reveals its secret: both need the full scope.
+    // and reveals its secret; a REST hook sends events out: all need the full scope.
     let critical = *method == Method::DELETE
-        || (*method == Method::POST && (CRITICAL_VERBS.contains(&last) || tail == "automation/run" || tail == "inbox"))
+        || (*method == Method::POST
+            && (CRITICAL_VERBS.contains(&last) || tail == "automation/run" || tail == "inbox" || tail == "hooks"))
         || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));
     match t.scope {
         Scope::Read if !read => Err(insufficient(t.scope)),
@@ -1311,7 +1312,12 @@ mod tests {
             assert!(ok(Scope::Full, Method::POST, &p(tail)), "{tail}");
         }
         assert!(!ok(Scope::Write, Method::PUT, &p("/sales/settings")), "reminder emails are a setting");
-        for (m, tail) in [(Method::PUT, "/ct-profile"), (Method::POST, "/automation/run"), (Method::POST, "/inbox")] {
+        for (m, tail) in [
+            (Method::PUT, "/ct-profile"),
+            (Method::POST, "/automation/run"),
+            (Method::POST, "/inbox"),
+            (Method::POST, "/hooks"),
+        ] {
             assert!(!ok(Scope::Write, m.clone(), &p(tail)), "{tail}");
             assert!(ok(Scope::Full, m, &p(tail)), "{tail}");
         }
@@ -1320,6 +1326,7 @@ mod tests {
         assert!(!ok(Scope::Full, Method::POST, &p("/members/x/regrant")));
         assert!(!ok(Scope::Full, Method::GET, &p("/tokens")));
         assert!(!ok(Scope::Full, Method::POST, &p("/chats")));
+        assert!(!ok(Scope::Full, Method::POST, &p("/webhooks")), "REST hooks only, not Settings endpoints");
         assert!(!ok(Scope::Full, Method::GET, &format!("/api/companies/{}/invoices", Uuid::from_u128(8))));
         assert!(ok(Scope::Read, Method::GET, &format!("/api/companies/{}/invoices", Uuid::from_u128(9))));
         assert!(!ok(Scope::Full, Method::PUT, &p("/ai/enabled")), "AI never switches itself on or off");

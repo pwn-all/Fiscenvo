@@ -1,0 +1,153 @@
+[
+  {
+    "name": "id",
+    "type": "text",
+    "label": "Invoice ID"
+  },
+  {
+    "name": "number",
+    "type": "text",
+    "label": "Number"
+  },
+  {
+    "name": "status",
+    "type": "text",
+    "label": "Status"
+  },
+  {
+    "name": "payment_status",
+    "type": "text",
+    "label": "Payment status"
+  },
+  {
+    "name": "customer_id",
+    "type": "text",
+    "label": "Customer ID"
+  },
+  {
+    "name": "customer",
+    "type": "collection",
+    "label": "Customer",
+    "spec": [
+      {
+        "name": "id",
+        "type": "text",
+        "label": "Customer ID"
+      },
+      {
+        "name": "kind",
+        "type": "text",
+        "label": "Kind"
+      },
+      {
+        "name": "name",
+        "type": "text",
+        "label": "Name"
+      },
+      {
+        "name": "legal_name",
+        "type": "text",
+        "label": "Legal name"
+      },
+      {
+        "name": "trn",
+        "type": "text",
+        "label": "TRN"
+      },
+      {
+        "name": "email",
+        "type": "email",
+        "label": "Email"
+      },
+      {
+        "name": "phone",
+        "type": "text",
+        "label": "Phone"
+      }
+    ]
+  },
+  {
+    "name": "issue_date",
+    "type": "date",
+    "label": "Issue date"
+  },
+  {
+    "name": "due_date",
+    "type": "date",
+    "label": "Due date"
+  },
+  {
+    "name": "currency",
+    "type": "text",
+    "label": "Currency"
+  },
+  {
+    "name": "lines",
+    "type": "array",
+    "label": "Lines",
+    "spec": [
+      {
+        "name": "description",
+        "type": "text",
+        "label": "Description"
+      },
+      {
+        "name": "quantity",
+        "type": "text",
+        "label": "Quantity"
+      },
+      {
+        "name": "unit_code",
+        "type": "text",
+        "label": "Unit"
+      },
+      {
+        "name": "unit_price",
+        "type": "text",
+        "label": "Unit price"
+      },
+      {
+        "name": "tax_category",
+        "type": "text",
+        "label": "VAT category"
+      }
+    ]
+  },
+  {
+    "name": "totals",
+    "type": "collection",
+    "label": "Totals",
+    "spec": [
+      {
+        "name": "tax_exclusive",
+        "type": "text",
+        "label": "Total excl. VAT"
+      },
+      {
+        "name": "tax_total",
+        "type": "text",
+        "label": "VAT"
+      },
+      {
+        "name": "tax_inclusive",
+        "type": "text",
+        "label": "Total incl. VAT"
+      },
+      {
+        "name": "paid",
+        "type": "text",
+        "label": "Paid"
+      },
+      {
+        "name": "due",
+        "type": "text",
+        "label": "Due"
+      }
+    ]
+  },
+  {
+    "name": "created_at",
+    "type": "date",
+    "label": "Created at"
+  }
+]

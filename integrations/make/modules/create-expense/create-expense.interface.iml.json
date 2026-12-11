@@ -1,0 +1,89 @@
+[
+  {
+    "name": "id",
+    "type": "text",
+    "label": "Expense ID"
+  },
+  {
+    "name": "date",
+    "type": "date",
+    "label": "Date"
+  },
+  {
+    "name": "supplier_name",
+    "type": "text",
+    "label": "Supplier"
+  },
+  {
+    "name": "supplier_trn",
+    "type": "text",
+    "label": "Supplier TRN"
+  },
+  {
+    "name": "document_number",
+    "type": "text",
+    "label": "Supplier invoice number"
+  },
+  {
+    "name": "description",
+    "type": "text",
+    "label": "Description"
+  },
+  {
+    "name": "category",
+    "type": "text",
+    "label": "Category"
+  },
+  {
+    "name": "currency",
+    "type": "text",
+    "label": "Currency"
+  },
+  {
+    "name": "net_amount",
+    "type": "text",
+    "label": "Net amount"
+  },
+  {
+    "name": "vat_amount",
+    "type": "text",
+    "label": "VAT amount"
+  },
+  {
+    "name": "treatment",
+    "type": "text",
+    "label": "VAT treatment"
+  },
+  {
+    "name": "totals",
+    "type": "collection",
+    "label": "Totals in AED",
+    "spec": [
+      {
+        "name": "net_aed",
+        "type": "text",
+        "label": "Net"
+      },
+      {
+        "name": "vat_aed",
+        "type": "text",
+        "label": "VAT"
+      },
+      {
+        "name": "recoverable_vat_aed",
+        "type": "text",
+        "label": "Recoverable VAT"
+      },
+      {
+        "name": "total_aed",
+        "type": "text",
+        "label": "Total"
+      }
+    ]
+  },
+  {
+    "name": "created_at",
+    "type": "date",
+    "label": "Created at"
+  }
+]

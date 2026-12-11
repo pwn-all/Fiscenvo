@@ -1,0 +1,84 @@
+[
+  {
+    "name": "id",
+    "type": "text",
+    "label": "Customer ID"
+  },
+  {
+    "name": "kind",
+    "type": "text",
+    "label": "Kind"
+  },
+  {
+    "name": "name",
+    "type": "text",
+    "label": "Name"
+  },
+  {
+    "name": "legal_name",
+    "type": "text",
+    "label": "Legal name"
+  },
+  {
+    "name": "trn",
+    "type": "text",
+    "label": "TRN"
+  },
+  {
+    "name": "email",
+    "type": "email",
+    "label": "Email"
+  },
+  {
+    "name": "phone",
+    "type": "text",
+    "label": "Phone"
+  },
+  {
+    "name": "address",
+    "type": "collection",
+    "label": "Address",
+    "spec": [
+      {
+        "name": "street",
+        "type": "text",
+        "label": "Street"
+      },
+      {
+        "name": "building",
+        "type": "text",
+        "label": "Building"
+      },
+      {
+        "name": "city",
+        "type": "text",
+        "label": "City"
+      },
+      {
+        "name": "emirate",
+        "type": "text",
+        "label": "Emirate"
+      },
+      {
+        "name": "region",
+        "type": "text",
+        "label": "Region"
+      },
+      {
+        "name": "country",
+        "type": "text",
+        "label": "Country"
+      }
+    ]
+  },
+  {
+    "name": "notes",
+    "type": "text",
+    "label": "Notes"
+  },
+  {
+    "name": "created_at",
+    "type": "date",
+    "label": "Created at"
+  }
+]

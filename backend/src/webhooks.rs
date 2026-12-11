@@ -14,6 +14,8 @@
 //! - **Safe targets.** https only, public addresses only (checked when saved and when dialled), and the
 //!   data residency allow-list; `ALLOW_PRIVATE_WEBHOOKS` allows http and private networks for an
 //!   automation tool running next to the server (e.g. self-hosted n8n).
+//! - **REST hooks.** Zapier and Make subscribe with an API token (`/hooks`, docs/ZAPIER-MAKE.md): the
+//!   subscription is an ordinary endpoint owned by that token, deleted with it.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::get, routing::post, routing::put};
+use axum::{Json, Router, routing::delete, routing::get, routing::post, routing::put};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -98,6 +100,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/webhooks/{id}/deliveries", get(deliveries))
         .route("/api/companies/{cid}/webhooks/{id}/test", post(test))
         .route("/api/companies/{cid}/webhooks/{id}/deliveries/{did}/redeliver", post(redeliver))
+        .route("/api/companies/{cid}/hooks", post(subscribe))
+        .route("/api/companies/{cid}/hooks/{id}", delete(unsubscribe))
 }
 
 fn secret_key(key: &Secret32, endpoint: Uuid) -> Secret32 {
@@ -128,7 +132,10 @@ pub async fn emit(st: &AppState, company: Uuid, kind: &str, data: Value) {
         return;
     }
     let res = sqlx::query(
-        "WITH targets AS (SELECT id FROM webhook_endpoints WHERE company_id = $2 AND active AND $3 = ANY(events)), \
+        // A token's subscriptions go quiet once it expires (revoking it deletes them).
+        "WITH targets AS (SELECT e.id FROM webhook_endpoints e LEFT JOIN api_tokens t ON t.id = e.token_id \
+                          WHERE e.company_id = $2 AND e.active AND $3 = ANY(e.events) AND (e.token_id IS NULL \
+                                OR (t.active AND COALESCE(t.refresh_until, t.expires_at, 'infinity') > now()))), \
               event AS (INSERT INTO webhook_events (id, company_id, type, data) \
                         SELECT $1, $2, $3, $4::jsonb WHERE EXISTS (SELECT 1 FROM targets) RETURNING id) \
          INSERT INTO webhook_deliveries (id, endpoint_id, event_id) \
@@ -410,10 +417,29 @@ async fn validate(st: &AppState, req: &EndpointIn, creating: bool) -> AppResult<
 
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<EndpointIn>) -> AppResult<Response> {
     admin_session(&ctx)?;
-    let Some(key) = st.cfg.webhooks.key.clone() else {
-        return Err(AppError::conflict("webhooks_disabled", "The server has no WEBHOOK_KEY: webhooks are off"));
-    };
+    let key = enabled_key(&st)?;
     validate(&st, &req, true).await?;
+    let (row, secret) = insert_endpoint(&st, &ctx, &key, req, None).await?;
+    // The secret is shown once.
+    Ok((StatusCode::CREATED, Json(json!({ "endpoint": endpoint_json(&row), "secret": secret }))).into_response())
+}
+
+fn enabled_key(st: &AppState) -> AppResult<Secret32> {
+    st.cfg
+        .webhooks
+        .key
+        .clone()
+        .ok_or_else(|| AppError::conflict("webhooks_disabled", "The server has no WEBHOOK_KEY: webhooks are off"))
+}
+
+/// Stores a validated endpoint (owned by `token` for a REST hook) with a new signing secret.
+async fn insert_endpoint(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    key: &Secret32,
+    req: EndpointIn,
+    token: Option<Uuid>,
+) -> AppResult<(sqlx::postgres::PgRow, String)> {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_endpoints WHERE company_id = $1")
         .bind(ctx.id)
         .fetch_one(&st.db)
@@ -427,8 +453,8 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<E
     events.sort();
     events.dedup();
     let row = sqlx::query(
-        "INSERT INTO webhook_endpoints (id, company_id, url, description, events, wrapped_secret, created_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+        "INSERT INTO webhook_endpoints (id, company_id, url, description, events, wrapped_secret, created_by, token_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          RETURNING id, url, description, events, active, paused_reason, failures, created_at",
     )
     .bind(id)
@@ -436,13 +462,13 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<E
     .bind(req.url.unwrap_or_default().trim())
     .bind(req.description.unwrap_or_default().trim())
     .bind(&events)
-    .bind(crypto::encrypt(&secret_key(&key, id), &aad(id), secret.as_bytes()))
+    .bind(crypto::encrypt(&secret_key(key, id), &aad(id), secret.as_bytes()))
     .bind(ctx.auth.user_id)
+    .bind(token)
     .fetch_one(&st.db)
     .await?;
     ctx.audit(&st.db, "webhook.created", json!({ "endpoint_id": id, "events": events })).await;
-    // The secret is shown once.
-    Ok((StatusCode::CREATED, Json(json!({ "endpoint": endpoint_json(&row), "secret": secret }))).into_response())
+    Ok((row, secret))
 }
 
 async fn update(
@@ -554,9 +580,7 @@ async fn test(
 ) -> AppResult<Json<Value>> {
     admin_session(&ctx)?;
     owned(&st, &ctx, id).await?;
-    let Some(key) = st.cfg.webhooks.key.clone() else {
-        return Err(AppError::conflict("webhooks_disabled", "The server has no WEBHOOK_KEY: webhooks are off"));
-    };
+    let key = enabled_key(&st)?;
     st.guard.hit(&format!("webhook-test:{id}"), 10, 600).await?;
     let (event, delivery) = (Uuid::now_v7(), Uuid::now_v7());
     let mut tx = st.db.begin().await?;
@@ -609,6 +633,74 @@ async fn redeliver(
         return Err(AppError::not_found());
     }
     Ok(StatusCode::ACCEPTED)
+}
+
+// ---------------------------------------------------------------------------
+// REST hooks for Zapier and Make (a full-scope token or an owner/admin session)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct HookIn {
+    target_url: Option<String>,
+    event: Option<String>,
+}
+
+/// Subscribes `target_url` to one event: an endpoint owned by the calling token, so it dies with it.
+async fn subscribe(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<HookIn>) -> AppResult<Response> {
+    crate::integrations::require_full_scope(&ctx.auth)?;
+    ctx.require(Role::Admin)?;
+    let key = enabled_key(&st)?;
+    let token = ctx.auth.token.as_ref();
+    let req = EndpointIn {
+        url: req.target_url,
+        description: Some(token.map_or("REST hook".into(), |t| format!("REST hook (token: {})", t.name))),
+        events: req.event.map(|e| vec![e]),
+        active: None,
+    };
+    // Same rules as Settings endpoints, reported under this body's field names.
+    let renamed = |e: AppError| match e {
+        AppError::Validation(f) => {
+            let name = |k: String| match k.as_str() {
+                "url" => "target_url".into(),
+                "events" => "event".into(),
+                _ => k,
+            };
+            AppError::Validation(f.into_iter().map(|(k, c)| (name(k), c)).collect())
+        }
+        e => e,
+    };
+    validate(&st, &req, true).await.map_err(renamed)?;
+    let (row, secret) = insert_endpoint(&st, &ctx, &key, req, token.map(|t| t.id)).await.map_err(renamed)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "id": row.get::<Uuid, _>("id"), "target_url": row.get::<String, _>("url"),
+                     "event": row.get::<Vec<String>, _>("events")[0], "secret": secret })),
+    )
+        .into_response())
+}
+
+/// A token removes only its own subscriptions; an owner or admin session any endpoint of the company.
+async fn unsubscribe(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    crate::integrations::require_full_scope(&ctx.auth)?;
+    ctx.require(Role::Admin)?;
+    let done = sqlx::query(
+        "DELETE FROM webhook_endpoints WHERE id = $1 AND company_id = $2 AND ($3::uuid IS NULL OR token_id = $3)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(ctx.auth.token.as_ref().map(|t| t.id))
+    .execute(&st.db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, "webhook.deleted", json!({ "endpoint_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

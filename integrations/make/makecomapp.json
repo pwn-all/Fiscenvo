@@ -1,0 +1,120 @@
+{
+  "fileVersion": 1,
+  "generalCodeFiles": {
+    "base": "general/base.iml.json",
+    "common": null,
+    "readme": null,
+    "groups": null
+  },
+  "components": {
+    "connection": {
+      "fiscenvo": {
+        "label": "Fiscenvo",
+        "connectionType": "basic",
+        "codeFiles": {
+          "communication": "connections/fiscenvo/fiscenvo.communication.iml.json",
+          "params": "connections/fiscenvo/fiscenvo.params.iml.json"
+        }
+      }
+    },
+    "webhook": {
+      "fiscenvoEvent": {
+        "label": "Fiscenvo event",
+        "webhookType": "web",
+        "connection": "fiscenvo",
+        "codeFiles": {
+          "communication": "webhooks/fiscenvo-event/fiscenvo-event.communication.iml.json",
+          "params": "webhooks/fiscenvo-event/fiscenvo-event.params.iml.json",
+          "attach": "webhooks/fiscenvo-event/fiscenvo-event.attach.iml.json",
+          "detach": "webhooks/fiscenvo-event/fiscenvo-event.detach.iml.json"
+        }
+      }
+    },
+    "module": {
+      "watchEvents": {
+        "label": "Watch Events",
+        "description": "Triggers when an invoice is issued or paid, or a customer or expense is created.",
+        "moduleType": "instant_trigger",
+        "connection": "fiscenvo",
+        "webhook": "fiscenvoEvent",
+        "codeFiles": {
+          "communication": "modules/watch-events/watch-events.communication.iml.json",
+          "interface": "modules/watch-events/watch-events.interface.iml.json",
+          "samples": "modules/watch-events/watch-events.samples.iml.json"
+        }
+      },
+      "createCustomer": {
+        "label": "Create a Customer",
+        "description": "Adds a customer.",
+        "moduleType": "action",
+        "connection": "fiscenvo",
+        "actionCrud": "create",
+        "codeFiles": {
+          "communication": "modules/create-customer/create-customer.communication.iml.json",
+          "mappableParams": "modules/create-customer/create-customer.mappable-params.iml.json",
+          "interface": "modules/create-customer/create-customer.interface.iml.json",
+          "samples": "modules/create-customer/create-customer.samples.iml.json"
+        }
+      },
+      "createInvoice": {
+        "label": "Create an Invoice Draft",
+        "description": "Creates a draft invoice. Issue it in Fiscenvo.",
+        "moduleType": "action",
+        "connection": "fiscenvo",
+        "actionCrud": "create",
+        "codeFiles": {
+          "communication": "modules/create-invoice/create-invoice.communication.iml.json",
+          "mappableParams": "modules/create-invoice/create-invoice.mappable-params.iml.json",
+          "interface": "modules/create-invoice/create-invoice.interface.iml.json",
+          "samples": "modules/create-invoice/create-invoice.samples.iml.json"
+        }
+      },
+      "createExpense": {
+        "label": "Create an Expense",
+        "description": "Records a purchase with its VAT.",
+        "moduleType": "action",
+        "connection": "fiscenvo",
+        "actionCrud": "create",
+        "codeFiles": {
+          "communication": "modules/create-expense/create-expense.communication.iml.json",
+          "mappableParams": "modules/create-expense/create-expense.mappable-params.iml.json",
+          "interface": "modules/create-expense/create-expense.interface.iml.json",
+          "samples": "modules/create-expense/create-expense.samples.iml.json"
+        }
+      },
+      "searchCustomers": {
+        "label": "Search Customers",
+        "description": "Finds customers by name, email or TRN.",
+        "moduleType": "search",
+        "connection": "fiscenvo",
+        "codeFiles": {
+          "communication": "modules/search-customers/search-customers.communication.iml.json",
+          "mappableParams": "modules/search-customers/search-customers.mappable-params.iml.json",
+          "interface": "modules/search-customers/search-customers.interface.iml.json",
+          "samples": "modules/search-customers/search-customers.samples.iml.json"
+        }
+      }
+    },
+    "rpc": {
+      "listCustomers": {
+        "label": "List customers",
+        "connection": "fiscenvo",
+        "codeFiles": {
+          "communication": "rpcs/list-customers/list-customers.communication.iml.json",
+          "params": "rpcs/list-customers/list-customers.params.iml.json"
+        }
+      }
+    },
+    "function": {},
+    "endpoint": {}
+  },
+  "origins": [
+    {
+      "label": "Make",
+      "baseUrl": "https://eu1.make.com/api",
+      "appId": "fiscenvo-change-me",
+      "appVersion": 1,
+      "apikeyFile": ".secrets/apikey"
+    }
+  ]
+}

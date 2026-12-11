@@ -204,6 +204,9 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   of settled ones ([details](docs/MIGRATION.md)).
 - **Webhooks** for Zapier, Make, n8n or your own systems: signed events (invoice issued or paid, payment,
   expense, filing, bank import and more) with retries ([details](docs/WEBHOOKS.md)).
+- **Zapier and Make apps**: instant triggers (invoice issued or paid, new customer, new expense) and actions
+  (create a customer, an invoice draft or an expense), connected with an API token and installed privately
+  from this repository ([details](docs/ZAPIER-MAKE.md)).
 - **Plugins**: signed WebAssembly packages that add a payment provider, a tax-filing integrator, buttons,
   dashboard widgets, assistant tools or background jobs, in a sandbox with one permission per box, owner
   consent for critical ones, an internet allow-list and a kill switch ([details](docs/PLUGINS.md)).
@@ -442,6 +445,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   migrations/                         PostgreSQL schema
   tests/                              end-to-end API tests (real database)
 web/              SvelteKit PWA (Svelte 5, TypeScript, no UI framework)
+integrations/     Zapier app (Node.js) and Make custom app (JSON)
 docs/             API, security model, e-invoicing, tax, module guides, market research
 scripts/          validation tooling
 ```
@@ -492,6 +496,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Moving from Zoho Books, QuickBooks Online, Xero and Tally with opening balances and history
 - [x] Live bank feeds through a bank bridge (provider adapters are distributed separately)
 - [x] Webhooks for Zapier, Make and n8n; practice view for accountants; payroll register import; FAF
+- [x] Zapier and Make apps with instant triggers (REST hooks) and actions
 - [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example
 - [ ] Native adapters for popular ASPs
