@@ -1,0 +1,21 @@
+{
+  "id": "ae.fiscenvo.ziina",
+  "name": "Ziina payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Card, Apple Pay and Google Pay payments through Ziina: Pay online on an invoice creates a Ziina payment page for the amount due, and the payment is recorded on the invoice once Ziina reports it complete.",
+    "ar": "مدفوعات البطاقات وApple Pay وGoogle Pay عبر Ziina: زر الدفع الإلكتروني في الفاتورة ينشئ صفحة دفع لدى Ziina بالمبلغ المستحق، وتُسجَّل الدفعة في الفاتورة عندما تؤكد Ziina اكتمالها."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates a Ziina payment page for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your Ziina API key, which only this plugin can read" },
+    { "id": "net:api-v2.ziina.com", "required": true, "reason": "Ziina's API: creates payment pages and reads whether they are paid" },
+    { "id": "net:pay.ziina.com", "required": true, "reason": "Ziina's payment page: the link your customers open (the plugin never calls it)" }
+  ],
+  "settings": [
+    { "key": "api_key", "type": "secret", "label": { "en": "API key", "ar": "مفتاح API" } },
+    { "key": "environment", "type": "select", "options": ["sandbox", "live"], "label": { "en": "Mode (sandbox: test payments, no real charges)", "ar": "الوضع (sandbox: مدفوعات تجريبية دون خصم فعلي)" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED", "USD", "EUR", "GBP", "SAR", "QAR", "INR"] } }
+}

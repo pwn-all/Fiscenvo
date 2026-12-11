@@ -244,6 +244,10 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - **Buy now, pay later with Tabby and Tamara**: instalment plugins on a lasting pay link; each click opens a
   fresh checkout for the amount due and the payment is recorded once captured ([Tabby](docs/plugins/tabby.md),
   [Tamara](docs/plugins/tamara.md)).
+- **PayTabs, Ziina and PayPal payments**: the same *Pay online* button through a PayTabs (UAE) invoice link, a
+  Ziina payment page (cards, Apple Pay, Google Pay) or a PayPal invoice link for invoices in USD, EUR, GBP and
+  other PayPal currencies ([PayTabs](docs/plugins/paytabs.md), [Ziina](docs/plugins/ziina.md),
+  [PayPal](docs/plugins/paypal.md)).
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install

@@ -1,0 +1,20 @@
+[package]
+name = "paypal"
+version = "1.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "PayPal invoice payments for Fiscenvo invoices"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fiscenvo-plugin-sdk = { path = "../sdk" }
+serde_json = "1"
+base64 = "0.22"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

@@ -1,0 +1,20 @@
+{
+  "id": "ae.fiscenvo.paytabs",
+  "name": "PayTabs payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Card payments through PayTabs (UAE): Pay online on an invoice creates a PayTabs invoice link for the amount due, valid until it is paid, and the payment is recorded on the invoice once PayTabs reports it paid.",
+    "ar": "مدفوعات البطاقات عبر PayTabs (الإمارات): زر الدفع الإلكتروني في الفاتورة ينشئ رابط فاتورة لدى PayTabs بالمبلغ المستحق يبقى صالحًا حتى السداد، وتُسجَّل الدفعة في الفاتورة عندما تؤكد PayTabs أنها مدفوعة."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates a PayTabs invoice link for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your PayTabs server key, which only this plugin can read" },
+    { "id": "net:secure.paytabs.com", "required": true, "reason": "PayTabs' UAE gateway: creates the invoice link, checks whether it is paid, and hosts the page your customers open" }
+  ],
+  "settings": [
+    { "key": "profile_id", "type": "string", "label": { "en": "Profile ID", "ar": "رقم الملف التعريفي (Profile ID)" } },
+    { "key": "server_key", "type": "secret", "label": { "en": "Server key", "ar": "مفتاح الخادم (Server key)" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED", "USD", "EUR", "GBP", "SAR"] } }
+}

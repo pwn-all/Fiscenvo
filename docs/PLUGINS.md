@@ -20,12 +20,22 @@ admin ticks when installing it.
   stays valid until it is paid.
 - [Adyen card terminals](plugins/adyen-terminal.md) (`ae.fiscenvo.adyen-terminal`): card payments and
   refunds on Adyen payment terminals at the till ([POS.md](POS.md)), through Adyen's cloud Terminal API.
-
+- [PayTabs payments](plugins/paytabs.md) (`ae.fiscenvo.paytabs`): card payments through a PayTabs (UAE)
+  invoice link that stays valid until it is paid or cancelled.
+- [Ziina payments](plugins/ziina.md) (`ae.fiscenvo.ziina`): card, Apple Pay and Google Pay payments through
+  a Ziina payment page.
+- [PayPal payments](plugins/paypal.md) (`ae.fiscenvo.paypal`): PayPal and card payments through a PayPal
+  invoice link, for invoices in a currency PayPal takes (not AED).
 - [Tabby](plugins/tabby.md) (`ae.fiscenvo.tabby`) and [Tamara](plugins/tamara.md) (`ae.fiscenvo.tamara`):
   buy now, pay later in instalments (UAE, AED). Their checkout sessions expire within minutes, so they are
   **on demand**: the invoice carries a lasting Fiscenvo link and each click opens a fresh session for the
   amount due; the payment is recorded once Fiscenvo has captured it. See
   [On-demand payment providers](#on-demand-payment-providers).
+
+Checkout.com Payment Links are not offered: each merchant's API is on its own subdomain
+(`<prefix>.api.checkout.com`), which a plugin could reach only through a host template that does not exist
+yet, Payment Links must be switched on by Checkout.com for the account, and a link expires after 24 hours
+unless set otherwise.
 
 Sales channels:
 
