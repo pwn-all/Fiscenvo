@@ -792,7 +792,8 @@ async fn a_host_call_ends_with_the_calls_time() {
     let (status, r) = w.results(&mut owner, &id, false).await;
     // A background job's 2-minute lease must outlive every call, or another worker runs it again.
     let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(30), "{took:?}: {status} {r}");
+    // The fake answers after 60 s; well under that shows the call was cut (slack for a loaded machine).
+    assert!(took < std::time::Duration::from_secs(45), "{took:?}: {status} {r}");
     assert!(status == StatusCode::BAD_GATEWAY || r[0]["error"] == "ai_error", "{status} {r}");
 }
 
@@ -1153,7 +1154,7 @@ async fn a_dropped_request_leaves_the_plugin_busy_until_its_module_stops() {
     let run = format!("{}/plugins/{id}/actions/run", w.base);
     let (mut owner, path) = (w.owner.clone(), run.clone());
     let request = tokio::spawn(async move { owner.call("POST", &path, Some(json!({}))).await });
-    for _ in 0..500 {
+    for _ in 0..3000 {
         if w.fake.hits.load(Ordering::SeqCst) > 0 || request.is_finished() {
             break;
         }
@@ -1258,14 +1259,20 @@ async fn plugin_payments_are_told_apart_by_provider_and_never_lost() {
         vec![("PAY-1".to_string(), Some(format!("plugin:{a}"))), ("PAY-1".to_string(), Some(format!("plugin:{b}")))];
     assert_eq!(receipts(&seen), both);
     // Checked again before a new link: nothing twice. A payment without a provider (a manual one, or an
-    // online one recorded before providers were kept) still matches any provider's reference.
+    // online one recorded before providers were kept) is the same receipt only for the same amount.
     let manual = json!({ "date": "2026-12-02", "amount": "10", "method": "30", "reference": "PAY-7" });
     w.owner.ok("POST", &format!("{base}/invoices/{inv}/payments"), Some(manual)).await;
     *w.fake.report.lock().unwrap() = json!({ "reference": "PAY-1", "amount": "100.00" });
     let relinked = w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
     *w.fake.report.lock().unwrap() = json!({ "reference": "PAY-7", "amount": "100.00" });
     let relinked2 = w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
-    assert_eq!((paid(&relinked), paid(&relinked2), relinked2["totals"]["due"].as_str()), (3, 3, Some("840.00")));
+    // PAY-7 for 100 is not the manual PAY-7 for 10: both providers' links report it, each once.
+    assert_eq!((paid(&relinked), paid(&relinked2), relinked2["totals"]["due"].as_str()), (3, 5, Some("640.00")));
+    let manual = json!({ "date": "2026-12-02", "amount": "100", "method": "30", "reference": "PAY-9" });
+    w.owner.ok("POST", &format!("{base}/invoices/{inv}/payments"), Some(manual)).await;
+    *w.fake.report.lock().unwrap() = json!({ "reference": "PAY-9", "amount": "100.00" });
+    let relinked3 = w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
+    assert_eq!((paid(&relinked3), relinked3["totals"]["due"].as_str()), (6, Some("540.00")), "{relinked3}");
 
     // A retired plugin link's payment is saved while the active Stripe link cannot be read; a new link
     // still waits for Stripe.

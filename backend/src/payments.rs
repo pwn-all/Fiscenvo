@@ -45,16 +45,16 @@ pub struct OnlinePayment {
 pub struct RetiredLink {
     pub link_id: String,
     pub at: String,
-    /// The provider it was made with (empty on links retired before it was kept: the current one's).
+    /// The provider it was made with (empty on links retired before it was kept: those were Stripe's).
     pub provider: String,
 }
 
 impl OnlinePayment {
-    /// Links retired before their provider was kept were made with the current one. It changes only with a
-    /// new link, which carries them on, so it is written down before that.
+    /// Links retired before their provider was kept were Stripe's: releases before payment plugins had no
+    /// other provider (the current link's provider may already be a plugin that replaced them).
     fn fill_providers(&mut self) {
         for r in self.retired.iter_mut().filter(|r| r.provider.is_empty()) {
-            r.provider = self.provider.clone();
+            r.provider = "stripe".into();
         }
     }
 
@@ -469,6 +469,15 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         .iter()
         .filter_map(|p| Some((p.provider.as_deref().map(canonical_provider), p.reference.clone()?)))
         .collect();
+    // Receipts stored without a provider (manual ones, online ones from before it was kept) are the same
+    // receipt only for the same amount: a smaller manual entry must not hide a larger collected payment.
+    let unattributed: HashSet<(String, Decimal)> = s
+        .doc
+        .payments
+        .iter()
+        .filter(|p| p.provider.is_none())
+        .filter_map(|p| Some((p.reference.clone()?, p.amount)))
+        .collect();
     let (mut added, mut over, mut misdated) = (Vec::new(), 0, 0);
     // A plugin reports dates itself: as for a manual payment, after any import cut-over (the opening
     // balance holds what came before), and from the issue date to today.
@@ -482,7 +491,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         let provider = canonical_provider(&provider);
         let plugin = provider.starts_with("plugin:");
         if reference.is_empty()
-            || known.contains(&(None, reference.clone()))
+            || unattributed.contains(&(reference.clone(), amount))
             || !known.insert((Some(provider.clone()), reference.clone()))
         {
             continue;
@@ -518,7 +527,10 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         added.push(id);
     }
     if let Some(l) = s.doc.online_payment.as_mut() {
-        l.last_checked_at = Some(rfc3339(OffsetDateTime::now_utc()));
+        // A failed read of the active link is not a check: the next open asks again at once.
+        if failed.is_none() {
+            l.last_checked_at = Some(rfc3339(OffsetDateTime::now_utc()));
+        }
         // Forgotten only after a read that started once its payment window had closed.
         l.retired.retain(|r| {
             let key = (r.provider.clone(), r.link_id.clone());
@@ -638,11 +650,11 @@ mod tests {
     }
 
     #[test]
-    fn links_retired_before_their_provider_was_kept_get_the_current_one() {
+    fn links_retired_before_their_provider_was_kept_are_stripes() {
         let retired =
             |provider: &str| RetiredLink { link_id: "l".into(), provider: provider.into(), ..Default::default() };
         let mut link = OnlinePayment {
-            provider: "stripe".into(),
+            provider: "plugin:b".into(),
             retired: vec![retired(""), retired("plugin:a")],
             ..Default::default()
         };
