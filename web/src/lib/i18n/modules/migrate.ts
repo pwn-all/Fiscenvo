@@ -97,7 +97,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'mig.src.xero': 'Xero',
 	'mig.src.tally': 'Tally (تصدير XML)',
 	'mig.not_configured': 'غير مُعدّ',
-	'mig.not_configured_hint': 'يمكن للمالك أو المسؤول تسجيل التطبيق من الإعدادات ← الخدمات، أو لمشغّل الخادم لكل الشركات (docs/MIGRATION.md).',
+	'mig.not_configured_hint': 'يمكن للمالك أو المسؤول تسجيل التطبيق في «الإعدادات» → «الخدمات»، أو يمكن لمشغل الخادم القيام بذلك لكل شركة (docs/MIGRATION.md).',
 	'mig.cutover': 'تاريخ الانتقال',
 	'mig.zoho_dc': 'مركز بيانات Zoho',
 	'mig.sandbox': 'شركة تجريبية في QuickBooks',
