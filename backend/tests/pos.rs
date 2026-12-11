@@ -576,3 +576,179 @@ async fn currencies_offline_sales_and_simplified_invoice_rules() {
     let item = ceo.ok("GET", &format!("{base}/items/{dates}"), None).await;
     assert_eq!(item["stock"]["on_hand"], "5");
 }
+
+#[tokio::test]
+async fn registers_sell_and_take_returns_at_their_location() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pos3-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Coffee LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let (pos, stock) = (format!("{base}/pos"), format!("{base}/stock"));
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let mall = ceo.ok("POST", &format!("{stock}/locations"), Some(json!({ "name": "Mall kiosk" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let beans = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Beans 1 kg", "item_type": "G", "unit_code": "H87", "price": "40", "currency": "AED",
+                         "tax_category": "S", "track_stock": true })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for loc in [&main, &mall] {
+        let receipt =
+            json!({ "kind": "receipt", "date": "2026-01-01", "quantity": "10", "unit_cost": "25", "location_id": loc });
+        ceo.ok("POST", &format!("{base}/items/{beans}/movements"), Some(receipt)).await;
+    }
+    let at = |item: &Value, loc: &str| item["stock"]["locations"][loc].as_str().unwrap_or("0").to_string();
+
+    // --- Registers: set up by an admin, each on an active location -----------------------------------
+    let settings = |registers: Value| json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": false, "registers": registers });
+    let (status, body) = ceo
+        .call(
+            "PUT",
+            &format!("{pos}/settings"),
+            Some(settings(json!([{ "name": "Front", "location_id": uuid::Uuid::now_v7() }, { "name": " front " }]))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (body["fields"]["registers.0.location_id"].as_str(), body["fields"]["registers.1.name"].as_str()),
+        (Some("invalid"), Some("duplicate"))
+    );
+    let saved = ceo
+        .ok(
+            "PUT",
+            &format!("{pos}/settings"),
+            Some(settings(json!([{ "name": "Front", "location_id": mall }, { "name": "Back" }]))),
+        )
+        .await;
+    assert_eq!(saved["settings"]["registers"][0]["location_id"], mall.as_str());
+    // Once there are registers, a session opens on one of them.
+    let (status, body) = ceo.call("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0" }))).await;
+    assert_eq!((status, body["fields"]["register"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let (status, body) =
+        ceo.call("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "register": "Side" }))).await;
+    assert_eq!((status, body["fields"]["register"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let session = ceo
+        .ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "register": " front", "device": "d1" })))
+        .await;
+    assert_eq!(
+        (session["register"].as_str(), session["location_id"].as_str(), session["location"].as_str()),
+        (Some("Front"), Some(mall.as_str()), Some("Mall kiosk"))
+    );
+    let sid = session["id"].as_str().unwrap().to_string();
+
+    // --- A sale leaves the register's location, its refund comes back to it, an offline sale too ------
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(json!({ "lines": [{ "item_id": beans, "quantity": "3" }], "payments": [{ "method": "cash", "amount": "126" }],
+                         "device": "d1" })),
+        )
+        .await;
+    assert_eq!(sale["document"]["location_id"], mall.as_str());
+    let item = ceo.ok("GET", &format!("{base}/items/{beans}"), None).await;
+    assert_eq!((at(&item, &mall), at(&item, &main)), ("7".into(), "10".into()), "{item}");
+    let sale_id = sale["document"]["id"].as_str().unwrap();
+    let refund = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales/{sale_id}/refund"),
+            Some(json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "cash" })),
+        )
+        .await;
+    assert_eq!(refund["document"]["location_id"], mall.as_str());
+    let sold_at = fiscenvo::rfc3339(time::OffsetDateTime::now_utc());
+    ceo.ok(
+        "POST",
+        &format!("{pos}/sales"),
+        Some(json!({ "lines": [{ "item_id": beans, "quantity": "2", "unit_price": "40" }],
+                     "payments": [{ "method": "cash", "amount": "84" }], "device": "d1",
+                     "offline": { "seq": 2, "sold_at": sold_at } })),
+    )
+    .await;
+    let item = ceo.ok("GET", &format!("{base}/items/{beans}"), None).await;
+    assert_eq!((at(&item, &mall), at(&item, &main)), ("6".into(), "10".into()), "7 + 1 returned − 2 offline");
+    ceo.ok("POST", &format!("{pos}/sessions/{sid}/close"), Some(json!({ "counted": "168" }))).await;
+
+    // --- A register in a designated zone: the excise stamp rule still holds at the till ---------------
+    let excise = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                         "activities": ["importer", "warehouse_keeper"] });
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(excise)).await;
+    let zone = ceo
+        .ok(
+            "POST",
+            &format!("{stock}/locations"),
+            Some(json!({ "name": "Jebel Ali bonded", "designated_zone": "DZ-0001" })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cigs = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Falcon Gold 20s", "item_type": "G", "unit_code": "H87", "price": "30", "currency": "AED",
+                         "tax_category": "S", "track_stock": true,
+                         "excise": { "category": "cigarettes", "retail_price": "24", "content": "20", "stamps": true } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let import = json!({ "kind": "receipt", "date": "2026-10-04", "quantity": "50", "unit_cost": "6",
+                         "excise": "import", "location_id": zone });
+    ceo.ok("POST", &format!("{base}/items/{cigs}/movements"), Some(import)).await;
+    ceo.ok(
+        "PUT",
+        &format!("{pos}/settings"),
+        Some(settings(json!([{ "name": "Front", "location_id": mall }, { "name": "Duty free", "location_id": zone }]))),
+    )
+    .await;
+    let session =
+        ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "register": "Duty free" }))).await;
+    assert_eq!(session["location_id"], zone.as_str());
+    let (status, body) = ceo
+        .call(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(json!({ "lines": [{ "item_id": cigs, "quantity": "1" }], "payments": [{ "method": "cash", "amount": "31.50" }] })),
+        )
+        .await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("stamps_missing")), "{body}");
+    let range = json!({ "item_id": cigs, "first": "AE000000001", "last": "AE000000010", "date": "2026-10-05" });
+    ceo.ok("POST", &format!("{base}/excise/stamps"), Some(range)).await;
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(json!({ "lines": [{ "item_id": cigs, "quantity": "1" }], "payments": [{ "method": "cash", "amount": "31.50" }] })),
+        )
+        .await;
+    assert_eq!(sale["document"]["location_id"], zone.as_str(), "released from the zone");
+    let item = ceo.ok("GET", &format!("{base}/items/{cigs}"), None).await;
+    assert_eq!(at(&item, &zone), "49");
+}

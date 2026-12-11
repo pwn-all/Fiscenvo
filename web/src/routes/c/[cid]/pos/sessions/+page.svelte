@@ -6,7 +6,8 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime, money } from '#lib/format.ts';
-	import { reportFile, zNumber, type PosCurrency, type PosState, type SessionSummary } from '#lib/pos.ts';
+	import { reportFile, zNumber, type PosCurrency, type PosRegister, type PosState, type SessionSummary } from '#lib/pos.ts';
+	import type { Locations } from '#lib/inventory.ts';
 	import { today } from '#lib/format.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -19,6 +20,8 @@
 	let maxDiscount = $state('');
 	let refunds = $state(false);
 	let currencies = $state<PosCurrency[]>([]);
+	let registers = $state<PosRegister[]>([]);
+	let locations = $state<Locations['locations']>([]);
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 
@@ -29,6 +32,9 @@
 			({ prefix, cashier_refunds: refunds } = pos.settings);
 			maxDiscount = pos.settings.cashier_max_discount;
 			currencies = (pos.settings.currencies ?? []).map((c) => ({ ...c }));
+			registers = (pos.settings.registers ?? []).map((r) => ({ name: r.name, location_id: r.location_id ?? '' }));
+			// A cashier cannot read the locations, nor see where registers sell from.
+			locations = (await get<Locations>(`/api/companies/${id}/stock/locations`).catch(() => null))?.locations.filter((l) => !l.archived) ?? [];
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -47,7 +53,8 @@
 				prefix: prefix.trim(),
 				cashier_max_discount: maxDiscount.trim() || '0',
 				cashier_refunds: refunds,
-				currencies: currencies.map((c) => ({ code: c.code.trim().toUpperCase(), rate: c.rate.trim(), date: c.date }))
+				currencies: currencies.map((c) => ({ code: c.code.trim().toUpperCase(), rate: c.rate.trim(), date: c.date })),
+				registers: registers.map((r) => ({ name: r.name.trim(), location_id: r.location_id || null }))
 			});
 			toast(t('pos.settings_saved'));
 		} catch (err) {
@@ -136,6 +143,23 @@
 						{/each}
 						<div><button type="button" class="btn sm" onclick={() => currencies.push({ code: '', rate: '', date: today() })}><Icon name="plus" size={16} />{t('pos.add_currency')}</button></div>
 					</div>
+					{#if locations.length}
+						<div class="stack tight">
+							<span class="label">{t('pos.registers')}</span>
+							<span class="hint">{t('pos.registers_hint')}</span>
+							{#each registers as r, i (i)}
+								<div class="row fx">
+									<input class="grow" bind:value={r.name} maxlength={60} placeholder={t('pos.register_hint')} aria-label={t('pos.register')} aria-invalid={!!errors[`registers.${i}.name`]} />
+									<select class="grow" bind:value={r.location_id} aria-label={t('pos.register_location')} aria-invalid={!!errors[`registers.${i}.location_id`]}>
+										<option value="">{t('pos.default_location')}</option>
+										{#each locations as l (l.id)}<option value={l.id}>{l.name || t('stk.main')}</option>{/each}
+									</select>
+									<button type="button" class="btn ghost sm icon" onclick={() => registers.splice(i, 1)} aria-label={t('pos.remove')}><Icon name="trash" size={16} /></button>
+								</div>
+							{/each}
+							<div><button type="button" class="btn sm" onclick={() => registers.push({ name: '', location_id: '' })}><Icon name="plus" size={16} />{t('pos.add_register')}</button></div>
+						</div>
+					{/if}
 				</fieldset>
 				{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit" disabled={busy}>{t('common.save')}</button></div>{/if}
 			</form>
@@ -162,6 +186,9 @@
 	}
 	.fx {
 		flex-wrap: nowrap;
+	}
+	.fx .grow {
+		min-width: 0;
 	}
 	.fx .code {
 		width: 76px;

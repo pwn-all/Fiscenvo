@@ -145,7 +145,8 @@ Inventory → Locations. Where each document takes its location:
 
 **For other modules (POS).** `inventory::location_for(st, ctx, explicit)` resolves the location of a
 sale or receipt for the signed-in member: a register passes its own location as `explicit` (it must be
-active), or `None` for the member's default. An invoice issued with `location_id` set takes stock from
+active), or `None` for the member's default. A POS session fixes its register's location when it opens
+([POS.md](POS.md) "Registers and stock locations"). An invoice issued with `location_id` set takes stock from
 there.
 
 | Method | Path | Role | |

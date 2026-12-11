@@ -542,7 +542,7 @@
 		<a class="btn ghost sm exit" href="/c/{cid}" aria-label={t('pos.exit')}><Icon name="chevron" size={16} /><span class="hide-sm">{t('pos.exit')}</span></a>
 		<div class="grow title">
 			<span class="strong">{t('pos.title')}</span>
-			{#if session}<span class="muted small">{zNumber(session.number)}{session.register ? ` · ${session.register}` : ''} · {session.cashier}</span>{/if}
+			{#if session}<span class="muted small">{zNumber(session.number)}{session.register ? ` · ${session.register}` : ''}{session.location != null ? ` · ${session.location || t('stk.main')}` : ''} · {session.cashier}</span>{/if}
 		</div>
 		{#if session && (offline || queued || syncFailed)}
 			<button class="badge {syncFailed ? 'danger' : offline ? 'warn' : 'info'} sync" onclick={showLog} aria-live="polite">
@@ -578,7 +578,11 @@
 					</div>
 				{/if}
 				<Field id="pos-float" label={t('pos.float')} bind:value={float} inputmode="decimal" dir="ltr" placeholder="0.00" error={openErrors.float} />
-				<Field id="pos-register" label={t('pos.register')} bind:value={register} optional maxlength={60} hint={t('pos.register_hint')} error={openErrors.register} />
+				{#if pos.settings.registers?.length}
+					<Field id="pos-register" label={t('pos.register')} bind:value={register} placeholder={t('pos.pick_register')} options={pos.settings.registers.map((r) => ({ value: r.name, label: r.name }))} error={openErrors.register} />
+				{:else}
+					<Field id="pos-register" label={t('pos.register')} bind:value={register} optional maxlength={60} hint={t('pos.register_hint')} error={openErrors.register} />
+				{/if}
 				<button class="btn primary block big" type="submit" disabled={busy}>{t('pos.open')}</button>
 			</form>
 		</div>

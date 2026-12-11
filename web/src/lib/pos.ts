@@ -45,7 +45,10 @@ export type PosSettings = {
 	cashier_refunds: boolean;
 	walk_in_customer_id?: string | null;
 	currencies: PosCurrency[];
+	/** The shop's registers and the stock location each sells from (none: the default location). */
+	registers: PosRegister[];
 };
+export type PosRegister = { name: string; location_id?: string | null };
 export type Drawer = {
 	currency: string;
 	rate: string;
@@ -88,6 +91,9 @@ export type Session = {
 	user_id: string | null;
 	cashier: string;
 	register?: string | null;
+	/** The stock location its sales leave from; `location` is its name ("" for the main location). */
+	location_id?: string | null;
+	location?: string | null;
 	float: string;
 	moves: CashMove[];
 	note?: string | null;

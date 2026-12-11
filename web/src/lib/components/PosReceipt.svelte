@@ -109,7 +109,7 @@
 	<div class="rc-row rc-total"><span>{@render L('p.total')} {d.currency}</span><span>{amt(d.totals.tax_inclusive)}</span></div>
 	{#if d.currency !== 'AED'}
 		<!-- Another currency: the VAT in AED and the rate (Executive Regulation Art. 59(1); Decree-Law Art. 69). -->
-		<div class="rc-row"><span>{@render L('p.vat_aed')}</span><span>{amt(d.totals.tax_total_aed)}</span></div>
+		<div class="rc-row"><span>{@render L('p.pos_vat_aed')}</span><span>{amt(d.totals.tax_total_aed)}</span></div>
 		<div class="rc-row"><span>{@render L('p.rate')}</span><span>{d.exchange_rate}</span></div>
 	{/if}
 	<hr />

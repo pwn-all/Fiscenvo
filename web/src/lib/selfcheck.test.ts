@@ -523,6 +523,29 @@ test('panel translations: real keys, the same placeholders, official labels left
 	}
 });
 
+import { readdirSync } from 'node:fs';
+import { en as coreEn } from './i18n/en.ts';
+import { ar as coreAr } from './i18n/ar.ts';
+
+// dicts.ts spreads the modules over the core: a module key equal to a core key (or another module's) silently
+// replaces that label everywhere.
+test('i18n modules: no key redefines a core key or another module\'s', async () => {
+	const owner = new Map([...Object.keys(coreEn), ...Object.keys(coreAr)].map((k) => [k, 'core']));
+	const clashes: string[] = [];
+	// The sources (the test runs compiled under .svelte-kit/selfcheck/, where dicts.ts brought every module).
+	for (const file of readdirSync(new URL('../../src/lib/i18n/modules/', import.meta.url)).sort()) {
+		const name = file.replace(/\.ts$/, '');
+		const m: { en?: object; ar?: object } = await import(`./i18n/modules/${name}.js`);
+		for (const k of new Set([...Object.keys(m.en ?? {}), ...Object.keys(m.ar ?? {})])) {
+			const first = owner.get(k);
+			if (first) clashes.push(`${name}: ${k} (also in ${first})`);
+			else owner.set(k, name);
+		}
+	}
+	assert.ok(owner.size > Object.keys(coreEn).length, 'modules found');
+	assert.deepEqual(clashes, []);
+});
+
 import { statement as portalStatement, type Entry } from './portal.ts';
 
 test('portal statement: opening before the period, running balance, closing, per currency', () => {

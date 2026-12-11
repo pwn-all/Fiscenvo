@@ -29,7 +29,7 @@ use crate::plugins::terminal::{self, Terminal, TerminalTx};
 use crate::registry::Rotated;
 use crate::sales::grouped;
 use crate::validate::{Errors, Input};
-use crate::{AppState, items, pdf, pint_ae, rfc3339};
+use crate::{AppState, inventory, items, pdf, pint_ae, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[
     Rotated {
@@ -78,6 +78,16 @@ pub struct PosSettings {
     pub walk_in_customer_id: Option<Uuid>,
     /// Other currencies the till takes, at the rate the admin enters: the Central Bank's for the day.
     pub currencies: Vec<PosCurrency>,
+    /// The shop's registers. Once there are any, a session opens on one of them and sells from its location.
+    pub registers: Vec<PosRegister>,
+}
+
+/// A register and the stock location it sells from (`None`: the default location, `inventory::location_for`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct PosRegister {
+    pub name: String,
+    pub location_id: Option<Uuid>,
 }
 
 /// A currency the till takes. A sale invoiced in it must use the Central Bank of the UAE's rate on the day
@@ -108,6 +118,7 @@ impl Default for PosSettings {
             cashier_refunds: false,
             walk_in_customer_id: None,
             currencies: Vec::new(),
+            registers: Vec::new(),
         }
     }
 }
@@ -334,6 +345,9 @@ pub struct SessionData {
     pub device: Option<String>,
     /// The register's receipt series (`POS-12-`), fixed when it opens.
     pub series: String,
+    /// The stock location its sales leave from, fixed when it opens (`None` in sessions opened before
+    /// registers had locations: the default location).
+    pub location_id: Option<Uuid>,
     /// Receipts issued (the last number of the series).
     pub receipts: u32,
     /// Numbers of the series given up (a sale that failed after a later number was taken).
@@ -704,13 +718,17 @@ fn session_json(s: &Session, report: &Report) -> Value {
         "id": s.id, "number": s.number, "status": s.status, "user_id": s.user_id, "cashier": s.cashier,
         "register": s.data.register, "float": round2(s.data.float), "moves": s.data.moves, "note": s.data.note,
         "opened_at": rfc3339(s.opened_at), "closed_at": s.closed_at.map(rfc3339), "report": report,
-        "series": s.data.series, "next_receipt": s.data.receipts + 1,
+        "series": s.data.series, "next_receipt": s.data.receipts + 1, "location_id": s.data.location_id,
     })
 }
 
 async fn detail(st: &AppState, ctx: &CompanyCtx, s: &Session) -> AppResult<Value> {
     let docs = session_docs(&mut *st.db.acquire().await?, ctx, s.id).await?;
     let mut out = session_json(s, &s.data.report.clone().unwrap_or_else(|| report(&s.data, &docs)));
+    if let Some(id) = s.data.location_id {
+        let list = inventory::load_locations(st, ctx).await?;
+        out["location"] = list.iter().find(|l| l.id == id).map(|l| l.data.name.clone()).into(); // "": the main one
+    }
     out["documents"] = docs
         .iter()
         .rev()
@@ -751,7 +769,7 @@ fn settings_json(ctx: &CompanyCtx, s: &PosSettings) -> Value {
     json!({
         "settings": { "prefix": s.prefix, "cashier_max_discount": s.cashier_max_discount,
                       "cashier_refunds": s.cashier_refunds, "walk_in_customer_id": s.walk_in_customer_id,
-                      "currencies": s.currencies },
+                      "currencies": s.currencies, "registers": s.registers },
         "max_discount": max_discount(ctx, s), "can_refund": can_refund(ctx, s),
     })
 }
@@ -774,6 +792,7 @@ struct SettingsIn {
     cashier_max_discount: Decimal,
     cashier_refunds: bool,
     currencies: Vec<PosCurrency>,
+    registers: Vec<PosRegister>,
 }
 
 async fn put_settings(
@@ -816,9 +835,27 @@ async fn put_settings(
             e.add(format!("currencies.{i}.code"), "duplicate");
         }
     }
+    if req.registers.len() > 50 {
+        e.add("registers", "too_long");
+    }
+    let locations = inventory::load_locations(&st, &ctx).await?;
+    let mut registers = req.registers;
+    for (i, r) in registers.iter_mut().enumerate() {
+        r.name = r.name.trim().to_string();
+        e.text(&format!("registers.{i}.name"), &r.name, 1, 60);
+        if r.location_id.is_some_and(|id| !locations.iter().any(|l| l.id == id && !l.data.archived)) {
+            e.add(format!("registers.{i}.location_id"), "invalid");
+        }
+    }
+    for (i, r) in registers.iter().enumerate() {
+        if registers[..i].iter().any(|x| x.name.to_lowercase() == r.name.to_lowercase()) {
+            e.add(format!("registers.{i}.name"), "duplicate");
+        }
+    }
     e.finish()?;
     let mut s = load_settings(&st, &ctx).await?;
     s.currencies = currencies;
+    s.registers = registers;
     s.prefix = req.prefix;
     s.cashier_max_discount = req.cashier_max_discount;
     s.cashier_refunds = req.cashier_refunds;
@@ -885,8 +922,15 @@ async fn open(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Ope
     e.decimal("float", req.float, Decimal::ZERO, Decimal::from(MAX), 2);
     e.opt_text("register", &req.register, 60);
     e.opt_text("device", &req.device, 64);
-    e.finish()?;
     let mut settings = load_settings(&st, &ctx).await?;
+    // With registers set up, the session opens on one of them, and its sales leave from its location.
+    let name = req.register.as_deref().map(str::trim).unwrap_or_default().to_lowercase();
+    let register = settings.registers.iter().find(|r| r.name.to_lowercase() == name).cloned();
+    if !settings.registers.is_empty() && register.is_none() {
+        e.add("register", if name.is_empty() { "required" } else { "invalid" });
+    }
+    e.finish()?;
+    let location_id = Some(inventory::location_for(&st, &ctx, register.as_ref().and_then(|r| r.location_id)).await?);
     // Made now, so the first sale finds it.
     walk_in(&st, &ctx, &mut settings).await?;
     let id = Uuid::now_v7();
@@ -898,7 +942,8 @@ async fn open(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Ope
     .fetch_one(&mut *tx)
     .await?;
     let data = SessionData {
-        register: req.register,
+        register: register.map(|r| r.name).or(req.register),
+        location_id,
         float: round2(req.float),
         device: req.device,
         series: format!("{}{number}-", settings.prefix),
@@ -1493,6 +1538,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         exchange_rate: rate,
         lines,
         notes: req.notes,
+        location_id: session.data.location_id, // the register's
         ..Default::default()
     };
     invoices::normalize(&mut input);

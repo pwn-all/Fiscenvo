@@ -145,7 +145,8 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   barcode scanners and the camera, VAT-inclusive prices, discounts within a cashier limit, cash with change,
   card (through a terminal plugin or recorded by hand) and split payments, other currencies at the Central
   Bank rate and foreign cash with change in dirhams, **offline sales** queued encrypted on the device in the
-  register's own receipt series, refunds as credit notes, register sessions with cash in/out, the count at
+  register's own receipt series, refunds as credit notes, registers that each sell from their own stock
+  location, register sessions with cash in/out, the count at
   closing (over/short to the ledger) and a Z report per currency; each sale is a numbered simplified tax
   invoice (or a full one to a business) with an 80 mm receipt in English and Arabic, printed through the
   dialog or straight to an ESC/POS printer (with the cash drawer), and a **cashier** role that sees no books

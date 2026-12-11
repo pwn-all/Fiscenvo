@@ -14,7 +14,9 @@ Code: `backend/src/pos.rs`, migration `0056_pos.sql`. UI: `web/src/routes/c/[cid
 
 ## How it works for the user
 
-1. **Open the register.** Count the float in the drawer and give the register a name (optional).
+1. **Open the register.** Count the float in the drawer and give the register a name (optional), or pick
+   one of the registers an admin set up. The till header shows the register and the stock location it
+   sells from.
 2. **Ring up items.** Tap a tile, choose a category, type a search, or scan. A keyboard-wedge scanner works
    anywhere on the screen. The camera button reads barcodes with the browser's own `BarcodeDetector` (no
    extra library). Where the browser has no detector or the camera is refused, the code is typed. Codes match
@@ -117,6 +119,15 @@ The limit applies to the **combined discount of each line**. Line and order disc
 
 - Each member has at most one open session (`409 session_open`). Sessions are numbered `Z-00001`, `Z-00002`
   and so on per company.
+- **Registers and stock locations.** An admin lists the shop's registers in the POS settings, each with the
+  active stock location it sells from ([ITEMS.md](ITEMS.md) "Locations"; none: the default location). Once
+  there are registers, a session opens on one of them (`422 register: required | invalid`); without any,
+  the register name is free text. The location is fixed when the session opens (`inventory::location_for`:
+  the register's, else the member's default, else the company's), and every sale of the session, offline
+  ones included, takes stock from there. A refund puts the goods back where the sale took them from
+  (`invoices::note_input`), whichever register refunds it. Excise rules follow the location as for any
+  invoice: a register in a designated zone releases the goods it sells and needs their tax stamps
+  ([EXCISE.md](EXCISE.md)).
 - **Cash in / out** moves cash between the drawer and places the books already count as 1000 Cash (the
   safe), or toward a deposit that the bank side records. So it **posts nothing**. It only changes the
   expected cash. Every move needs a reason.
@@ -296,8 +307,8 @@ settings, drawing), `web/src/lib/components/PrinterSettings.svelte`.
 
 | Table | Plaintext | Encrypted (company key, AAD `table:id`) |
 | ----- | --------- | --------------------------------------- |
-| `pos_settings` | company id, timestamp | prefix, cashier discount limit, cashier refunds, walk-in customer id |
-| `pos_sessions` | id, company, cashier (user id), number, status, opened/closed times | register name, float, cash moves, counted cash per currency, device id, receipt series and count, void numbers, note, frozen report |
+| `pos_settings` | company id, timestamp | prefix, cashier discount limit, cashier refunds, walk-in customer id, currencies, registers and their locations |
+| `pos_sessions` | id, company, cashier (user id), number, status, opened/closed times | register name, stock location, float, cash moves, counted cash per currency, device id, receipt series and count, void numbers, note, frozen report |
 | `pos_sales` | invoice id, company, session id, refunded sale id, time | tenders, change, foreign cash, returned lines, sale time, offline flag and conflicts |
 
 All three are re-encrypted on key rotation (`pos::ROTATED`). The documents themselves are invoices. Items
@@ -319,11 +330,11 @@ needs the `full` scope (it issues documents or moves the cash drawer), as does `
 | Method | Path | Role | Body | Returns |
 | ------ | ---- | ---- | ---- | ------- |
 | GET | `/pos` | any | – | `PosState`: settings, this member's limits and open session (with running X figures) |
-| PUT | `/pos/settings` | admin | `{ prefix, cashier_max_discount, cashier_refunds, currencies }` | `PosState` without `session`; `422 prefix: invalid \| taken`, `currencies.N.*` |
+| PUT | `/pos/settings` | admin | `{ prefix, cashier_max_discount, cashier_refunds, currencies, registers }` | `PosState` without `session`; `422 prefix: invalid \| taken`, `currencies.N.*`, `registers.N.name: required \| too_long \| duplicate`, `registers.N.location_id: invalid` (not an active location) |
 | GET | `/pos/items` | any | – | the till catalogue: active AED items with `id, name, description, sku, barcode, category, item_type, unit_code, price, currency, tax_category, on_hand` (no cost) |
 | GET | `/pos/customers?q=` | any | – | up to 20 `{ id, name, trn, consumer }` matching name, legal name or TRN (`q` of 2+ characters, else `[]`) |
 | GET | `/pos/sessions` | any | – | `SessionSummary[]`, newest first (200); a cashier gets its own only |
-| POST | `/pos/sessions` | cashier | `{ float, register?, device? }` | `201 Session`; `409 session_open` |
+| POST | `/pos/sessions` | cashier | `{ float, register?, device? }` | `201 Session`; `409 session_open`; `422 register: required \| invalid` once registers are set up |
 | GET | `/pos/sessions/:id` | any (a cashier: its own) | – | `Session` |
 | POST | `/pos/sessions/:id/cash` | its cashier, accountant+ | `{ kind: "in" \| "out", amount, reason }` | `Session`; `409 session_closed` |
 | POST | `/pos/sessions/:id/close` | its cashier, accountant+ | `{ counted, counted_foreign?: { currency, amount }[], note? }` | `Session` with the frozen `report`; `422 counted_foreign.<CUR>: required` |
@@ -374,9 +385,11 @@ type Report = { sales: number; refunds: number; gross_sales: string; refunded: s
 type Session = { id: string; number: number; status: 'open' | 'closed'; user_id: string | null; cashier: string; register: string | null;
   float: string; moves: { kind: 'in' | 'out'; amount: string; reason: string; at: string }[]; note: string | null;
   opened_at: string; closed_at: string | null; report: Report; series: string; next_receipt: number;
+  location_id: string | null; location?: string | null;   // where its sales take stock from; location: its name ("" = the main one)
   documents: { id: string; kind: 'invoice' | 'credit_note'; number: string; total: string; issued_at: string; tenders: Tender[] }[] };
 type PosSettings = { prefix: string; cashier_max_discount: string; cashier_refunds: boolean; walk_in_customer_id: string | null;
-  currencies: { code: string; rate: string; date: string }[] };  // rate: AED per unit, ≤ 6 decimals
+  currencies: { code: string; rate: string; date: string }[];  // rate: AED per unit, ≤ 6 decimals
+  registers: { name: string; location_id: string | null }[] };  // ≤ 50; location_id null: the default location
 ```
 
 Sale errors besides the invoice's own (`422 lines.N.*`, `customer.*`):
