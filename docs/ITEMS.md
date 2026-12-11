@@ -62,6 +62,7 @@ type ItemData = {
   reorder_quantity?: string;    // what to order there (default: the level)
   reorder?: { location_id: string; level: string; quantity?: string }[]; // per location; replace the overall point
   supplier?: Supplier;          // preferred supplier { name, trn?, email?, country, address? } (PURCHASING.md)
+  excise?: ExciseItem;          // excise goods: category, designated retail price… (EXCISE.md); needs track_stock
   archived: boolean;
 };
 type Item = ItemData & { id; created_at; updated_at;
@@ -71,8 +72,11 @@ type MovementData = { kind: 'opening' | 'receipt' | 'adjustment'; date: 'YYYY-MM
   unit_cost?: string;           // AED, required for opening and receipts
   expense_id?: string;          // receipts: the purchase it came with
   reason?: string;              // required for adjustments
-  location_id?: string };       // default: the member's default location
-type Movement = { date; kind: 'opening' | 'receipt' | 'transfer' | 'adjustment' | 'return' | 'sale';
+  location_id?: string;         // default: the member's default location
+  excise?: string;              // excise goods: 'import' | 'production' (receipts); 'input' | 'consumed' |
+                                // 'lost' | 'destroyed' (negative adjustments) — EXCISE.md "Taxable events"
+  permit_no?: string };         // customs declaration of an import (≤ 20)
+type Movement = { date; kind: 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale';
   quantity /* signed */; unit_cost; value /* signed AED change of stock */; on_hand; average;
   location_id; location_on_hand /* units at that location after it */; source_id; reference };
 ```
@@ -89,6 +93,9 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 - Derived movements: every **issued** invoice line with the item takes units out on the issue
   date; credit notes bring them back. Drafts never move stock.
 - Transfers move units between locations and change neither the company's stock nor its value.
+- Excise on goods that stay in stock and the cost of digital tax stamps are added to the value of the
+  units on hand (value-only `excise` and `stamps` movements, IAS 2.10–11; [EXCISE.md](EXCISE.md#ledger)).
+  With no units on hand they stay an expense.
 - Same-day order: opening, receipts, transfers, adjustments, returns, sales.
 - Selling or writing off the last units clears the value exactly, so no cents linger.
 - Before the first receipt, sales are valued at the catalogue `cost` (zero when absent).
@@ -104,6 +111,9 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Credit note return | 1200 Inventory | 5000 Cost of sales |
 | Adjustment up / down (also stock count differences) | 1200 / 5100 Stock adjustments | 5100 / 1200 |
+| Excise capitalised (import, production, release from a designated zone to an own location) | 1200 Inventory | 5150 Excise tax |
+| Excise deducted on duty-paid goods brought into a designated zone | 5150 Excise tax | 1200 Inventory |
+| Digital tax stamps capitalised | 1200 Inventory | 5160 Digital tax stamps |
 | Transfer | – | – |
 
 Every posting balances; the 1200 balance equals the stock valuation (unit-tested).
@@ -138,8 +148,11 @@ there.
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
 | GET | `/stock/locations` | viewer | `{ locations: Location[], default_location_id }` (this member's default), main first |
-| POST | `/stock/locations` | admin | `{ name, code?, address? }` → `201 Location` |
-| PUT | `/stock/locations/:id` | admin | `{ name, code?, address?, archived }`; `422 archived` for the main location |
+| POST | `/stock/locations` | admin | `{ name, code?, address?, designated_zone?, zone_customs? }` → `201 Location` |
+| PUT | `/stock/locations/:id` | admin | `{ name, code?, address?, designated_zone?, zone_customs?, archived }`; `422 archived` for the main location; `409 excise_filed` when the designated-zone status would change after an excise return was filed |
+
+A location with `designated_zone` (the FTA zone number, ≤ 20) is a designated zone for excise: goods held
+there are duty suspended ([EXCISE.md](EXCISE.md)). `zone_customs`: releases from it go through customs.
 | GET / PUT | `/stock/settings` | viewer / admin | `{ default_location_id?, member_locations: { [user_id]: location_id } }` |
 
 ## Transfers

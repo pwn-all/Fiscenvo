@@ -17,7 +17,7 @@
 	let members = $state<Member[]>([]);
 	let open = $state(false);
 	let editing = $state<Location | null>(null);
-	let f = $state({ name: '', code: '', address: '', archived: false });
+	let f = $state({ name: '', code: '', address: '', archived: false, zone: false, designated_zone: '', zone_customs: false });
 	let errs = $state<Record<string, string>>({});
 	let busy = $state(false);
 
@@ -34,7 +34,15 @@
 
 	function edit(l: Location | null) {
 		editing = l;
-		f = { name: l?.name ?? '', code: l?.code ?? '', address: l?.address ?? '', archived: l?.archived ?? false };
+		f = {
+			name: l?.name ?? '',
+			code: l?.code ?? '',
+			address: l?.address ?? '',
+			archived: l?.archived ?? false,
+			zone: !!l?.designated_zone,
+			designated_zone: l?.designated_zone ?? '',
+			zone_customs: !!l?.zone_customs
+		};
 		errs = {};
 		open = true;
 	}
@@ -43,7 +51,19 @@
 		e.preventDefault();
 		busy = true;
 		try {
-			const body = { name: f.name.trim(), code: f.code.trim() || undefined, address: f.address.trim() || undefined, archived: f.archived };
+			const zone = f.zone && f.designated_zone.trim();
+			if (f.zone && !zone) {
+				errs = { designated_zone: 'required' };
+				return;
+			}
+			const body = {
+				name: f.name.trim(),
+				code: f.code.trim() || undefined,
+				address: f.address.trim() || undefined,
+				archived: f.archived,
+				designated_zone: zone || undefined,
+				zone_customs: !!zone && f.zone_customs
+			};
 			const l = editing
 				? await put<Location>(`/api/companies/${cid}/stock/locations/${editing.id}`, body)
 				: await post<Location>(`/api/companies/${cid}/stock/locations`, body);
@@ -88,6 +108,7 @@
 							<span class="strong">{label(l)}{#if l.code} <span class="muted mono small">{l.code}</span>{/if}</span>
 							{#if l.address}<span class="small muted">{l.address}</span>{/if}
 						</span>
+						{#if l.designated_zone}<span class="badge accent" title={l.designated_zone}>{t('ex.zone_badge')}</span>{/if}
 						{#if l.main}<span class="badge info">{t('stk.main_badge')}</span>{/if}
 						{#if l.id === locs.default_location_id}<span class="badge ok">{t('stk.your_default')}</span>{/if}
 						{#if l.archived}<span class="badge">{t('stk.archived')}</span>{/if}
@@ -125,6 +146,16 @@
 		<Field id="loc-name" label={t('stk.location_name')} bind:value={f.name} maxlength={100} optional={editing?.main} placeholder={editing?.main ? t('stk.main') : t('stk.location_name_hint')} error={errs.name} />
 		<Field id="loc-code" label={t('stk.location_code')} bind:value={f.code} optional maxlength={20} dir="ltr" error={errs.code} />
 		<Field id="loc-address" label={t('stk.location_address')} type="textarea" rows={2} bind:value={f.address} optional maxlength={500} error={errs.address} />
+		<fieldset class="stack tight">
+			<label class="check">
+				<input type="checkbox" bind:checked={f.zone} />
+				<span class="stack tiny"><span>{t('ex.zone_is')}</span><span class="hint">{t('ex.zone_hint')}</span></span>
+			</label>
+			{#if f.zone}
+				<Field id="loc-zone" label={t('ex.zone_id')} bind:value={f.designated_zone} maxlength={20} dir="ltr" error={errs.designated_zone} />
+				<label class="check"><input type="checkbox" bind:checked={f.zone_customs} /><span>{t('ex.zone_customs')}</span></label>
+			{/if}
+		</fieldset>
 		{#if editing && !editing.main}
 			<label class="check"><input type="checkbox" bind:checked={f.archived} /><span class="stack tiny"><span>{t('stk.archive')}</span><span class="hint">{t('stk.archive_hint')}</span></span></label>
 		{/if}
@@ -161,5 +192,10 @@
 	}
 	.stack.tiny {
 		gap: 2px;
+	}
+	fieldset {
+		border: 0;
+		padding: 0;
+		margin: 0;
 	}
 </style>

@@ -64,6 +64,8 @@ pub struct ItemData {
     pub reorder: Vec<ReorderRule>,
     /// Preferred supplier: reorder suggestions become purchase orders to them.
     pub supplier: Option<Supplier>,
+    /// Excise goods: category and what the rate needs (docs/EXCISE.md); `None` for everything else.
+    pub excise: Option<crate::excise::ExciseItem>,
     pub archived: bool,
 }
 
@@ -96,6 +98,7 @@ impl Default for ItemData {
             reorder_quantity: None,
             reorder: Vec::new(),
             supplier: None,
+            excise: None,
             archived: false,
         }
     }
@@ -173,6 +176,12 @@ impl ItemData {
         }
         if self.track_stock && self.item_type == "S" {
             e.add("track_stock", "invalid"); // services carry no stock
+        }
+        if let Some(x) = &self.excise {
+            x.check(&mut e);
+            if !self.track_stock {
+                e.add("track_stock", "required"); // excise events are read from stock movements
+            }
         }
         e.0
     }
@@ -295,6 +304,10 @@ pub struct MovementData {
     pub reason: Option<String>,
     /// Where the units are; recorded before locations existed: the main location.
     pub location_id: Option<Uuid>,
+    /// Excise goods only: what the movement is for excise (`excise::MOVEMENT_EVENTS`), e.g. an import.
+    pub excise: Option<String>,
+    /// The customs declaration of an import (FAF PermitNo, String[20]).
+    pub permit_no: Option<String>,
 }
 
 impl MovementData {
@@ -331,6 +344,13 @@ impl MovementData {
                 self.expense_id = None;
             }
         }
+        self.permit_no = self.permit_no.take().map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+        e.opt_text("permit_no", &self.permit_no, 20);
+        if let Some(x) = &self.excise
+            && !crate::excise::movement_event_ok(&self.kind, self.quantity, x)
+        {
+            e.add("excise", "invalid");
+        }
         e.finish()
     }
 }
@@ -343,6 +363,10 @@ pub enum EventKind {
     Receipt,
     /// Units leaving (−) or reaching (+) a location on a transfer: no change of company stock or value.
     Transfer,
+    /// Excise on goods that stay in stock, capitalised (value only, `unit_cost` holds the AED amount).
+    Excise,
+    /// Cost of digital tax stamps applied to the goods, capitalised (value only, like `Excise`).
+    Stamps,
     Adjustment,
     Return,
     Sale,
@@ -420,6 +444,17 @@ pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
         let location_on_hand = *here;
         let (unit_cost, change) = match e.kind {
             EventKind::Transfer => (avg, Decimal::ZERO),
+            // Added to the value of the units on hand; with none on hand it stays an expense.
+            EventKind::Excise | EventKind::Stamps => {
+                let amount = e.unit_cost.unwrap_or_default();
+                if qty <= Decimal::ZERO {
+                    (amount, Decimal::ZERO)
+                } else {
+                    let change = round2(amount);
+                    avg = (val + change) / qty;
+                    (amount, change)
+                }
+            }
             EventKind::Opening | EventKind::Receipt => {
                 let c = e.unit_cost.unwrap_or(avg);
                 let change = round2(e.quantity * c);
@@ -452,13 +487,13 @@ pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
     Valuation { on_hand: qty, average: avg.round_dp(4), value: round2(val), locations, history }
 }
 
-struct StoredMovement {
-    id: Uuid,
-    item_id: Uuid,
-    data: MovementData,
+pub struct StoredMovement {
+    pub id: Uuid,
+    pub item_id: Uuid,
+    pub data: MovementData,
 }
 
-async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
+pub(crate) async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
     let rows = sqlx::query("SELECT id, item_id, data FROM stock_movements WHERE company_id = $1")
         .bind(ctx.id)
         .fetch_all(&st.db)
@@ -546,6 +581,9 @@ pub async fn valuations_at(
     for (item, e) in inventory::transfer_events(st, ctx).await? {
         push(item, e);
     }
+    for (item, e) in crate::excise::cost_events(st, ctx).await? {
+        push(item, e);
+    }
     Ok(events.into_iter().map(|(id, ev)| (id, value(ev, tracked[&id].data.cost.unwrap_or_default()))).collect())
 }
 
@@ -557,6 +595,12 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
         let amount = a.value.abs();
         let (debit, credit, source, memo) = match a.kind {
             EventKind::Transfer => continue, // moves units between locations: no value changes
+            EventKind::Excise if a.value > Decimal::ZERO => {
+                (acct::INVENTORY, acct::EXCISE_TAX, "excise", "Excise capitalised")
+            }
+            // Duty-paid goods moved into a designated zone: the deducted excise leaves their cost.
+            EventKind::Excise => (acct::EXCISE_TAX, acct::INVENTORY, "excise", "Excise deducted from cost"),
+            EventKind::Stamps => (acct::INVENTORY, acct::TAX_STAMPS, "stock", "Tax stamps capitalised"),
             EventKind::Opening => (acct::INVENTORY, acct::RETAINED_EARNINGS, "stock", "Opening stock"),
             EventKind::Receipt if a.expense_linked => (acct::INVENTORY, acct::COST_OF_SALES, "stock", "Stock received"),
             EventKind::Receipt => (acct::INVENTORY, acct::PAYABLES, "stock", "Stock received"),
@@ -631,6 +675,12 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, mut m
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
     }
     m.validate()?;
+    if m.excise.is_some() && item.data.excise.is_none() {
+        return Err(AppError::field("excise", "invalid")); // excise events are for excise goods
+    }
+    if let Some(d) = v::parse_date(&m.date) {
+        crate::excise::ensure_open(st, ctx, d, &[item.id]).await?;
+    }
     m.location_id = Some(inventory::location_for(st, ctx, m.location_id).await?);
     if let Some(eid) = m.expense_id {
         let exists: bool = sqlx::query_scalar(
@@ -949,6 +999,7 @@ async fn update(
     data.normalize();
     data.validate()?;
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
+    crate::excise::ensure_item_unchanged(&st, &ctx, id, &data.excise).await?;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE items SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING id")
         .bind(id)
@@ -1219,6 +1270,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                         Some(key) => Some(inventory::find_location(st, ctx, &key).await?),
                         None => None,
                     },
+                    ..Default::default()
                 };
                 let qty = m.quantity;
                 record_movement(st, ctx, &item, m).await?;
@@ -1281,6 +1333,24 @@ mod tests {
         assert_eq!(values, vec![d("1000.00"), d("-400.00"), d("720.00"), d("-1320.00")]);
         assert_eq!(v.history[2].average, d("110"));
         assert_eq!((v.on_hand, v.value), (Decimal::ZERO, d("0.00")));
+    }
+
+    #[test]
+    fn excise_and_stamps_are_capitalised_into_stock_on_hand() {
+        let v = value(
+            vec![
+                ev(1, EventKind::Excise, "0", Some("30")), // nothing on hand yet: stays an expense
+                ev(2, EventKind::Receipt, "10", Some("5")),
+                ev(2, EventKind::Excise, "0", Some("20")),
+                ev(3, EventKind::Stamps, "0", Some("0.84")),
+                ev(4, EventKind::Sale, "-10", None),
+            ],
+            Decimal::ZERO,
+        );
+        let values: Vec<Decimal> = v.history.iter().map(|a| a.value).collect();
+        assert_eq!(values, vec![d("0"), d("50.00"), d("20.00"), d("0.84"), d("-70.84")]);
+        assert_eq!(v.history[2].average, d("7"), "(50 + 20) / 10");
+        assert_eq!((v.on_hand, v.value, v.locations[&Uuid::nil()]), (Decimal::ZERO, d("0.00"), Decimal::ZERO));
     }
 
     #[test]

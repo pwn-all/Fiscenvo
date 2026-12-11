@@ -22,7 +22,8 @@ Each module documents its own endpoints and behaviour:
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
 | Bank accounts and reconciliation | [BANK.md](BANK.md) |
 | Payroll and WPS | [PAYROLL.md](PAYROLL.md) (register import: `POST /api/companies/:cid/payroll/import`, `PUT /api/companies/:cid/payroll/import-presets`) |
-| FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`) |
+| FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`; Excise: `GET …/faf/excise/check`, `GET …/faf/excise`) |
+| Excise Tax: registration, excise goods, designated zones, EX200 return, digital tax stamps | [EXCISE.md](EXCISE.md) (`GET/PUT /excise/settings`, `GET/POST /excise/stamps?q=&item_id=&format=csv\|xlsx\|pdf`, `POST /excise/stamps/override`; returns under `/filings/excise/:start`) |
 | Incoming e-invoices | [INBOUND.md](INBOUND.md) |
 | Purchase orders and expense approvals | [PURCHASING.md](PURCHASING.md) |
 | Passkeys and email verification | [PASSKEYS.md](PASSKEYS.md) |
@@ -695,21 +696,25 @@ Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/
 `docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md)):
 *Submit* calls its `filing_submit`; opening a `submitted` return asks its `filing_status`.
 
-## Filings (VAT returns and Corporate Tax)
+## Filings (VAT, Corporate Tax and Excise Tax returns)
 
-Periods are derived from the tax settings. `start` in URLs is the period start date `YYYY-MM-DD`.
+Periods are derived from the tax settings; excise periods are calendar months of an excise-registered
+company and need no tax settings ([EXCISE.md](EXCISE.md#return)). `start` in URLs is the period start
+date `YYYY-MM-DD`. `kind` is `vat`, `ct` or `excise` (`409 excise_not_registered` when the company is
+not registered for excise).
 
 ```ts
 type FilingStatus = "open" | "in_review" | "approved" | "submitted" | "filed";
 type FilingSummary = {
-  kind: "vat" | "ct"; period_start: string; period_end: string; due_date: string;
+  kind: "vat" | "ct" | "excise"; period_start: string; period_end: string; due_date: string;
   status: FilingStatus; days_left: number;      // negative when overdue
   state: "upcoming" | "current" | "due" | "overdue" | "done";
 };
 // GET /api/companies/:cid/filings
-type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSummary[];
+type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSummary[]; excise: FilingSummary[];
   notices: { code: "vat_credit_refund_deadline" | "einvoicing_asp_deadline" | "einvoicing_golive"; date: string }[] };
-// vat: the current period plus the previous 4; ct: the current financial year plus the previous 1. Newest first.
+// vat: the current period plus the previous 4; ct: the current financial year plus the previous 1;
+// excise: the current month plus the previous 3, not before the excise registration. Newest first.
 
 type ChecklistItem = { item: string; confirmed_by?: string; confirmed_at?: string; note?: string };
 type AiFinding = { severity: "info" | "warning" | "error"; title: string; detail: string };
@@ -717,13 +722,16 @@ type AiFinding = { severity: "info" | "warning" | "error"; title: string; detail
 type VatBox = { box: "1a"|"1b"|"1c"|"1d"|"1e"|"1f"|"1g"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"10"|"11"|"12"|"13"|"14";
                 amount: string | null; vat: string | null; adjustment: string | null };
 type Filing = {
-  kind: "vat" | "ct"; period_start: string; period_end: string; due_date: string; status: FilingStatus;
+  kind: "vat" | "ct" | "excise"; period_start: string; period_end: string; due_date: string; status: FilingStatus;
   checklist: ChecklistItem[];       // VAT items: sales_complete, purchases_complete, imports_reverse_charge,
                                     //   adjustments_reviewed, figures_reconciled
                                     // CT items: revenue_complete, expenses_complete, adjustments_reviewed,
                                     //   sbr_decision, financials_ready
+                                    // Excise items: movements_complete, zones_reconciled, deductions_evidenced,
+                                    //   stockpiling_reviewed, figures_reconciled
   checks: { code: string; severity: "info" | "warning" | "error"; count: number; refs: string[] }[]; // deterministic data checks
-  adjustments: Record<string, string>; // VAT: keys = box ids ("1b", "9", …); CT: see ct.adjustments
+  adjustments: Record<string, string>; // VAT: keys = box ids ("1b", "9", …); CT: see ct.adjustments;
+                                       // excise: "5_value", "5" (stockpiling) and "7" (other deductible), ≥ 0
   notes?: string;
   ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
   approved?: { by: string; at: string };
@@ -744,11 +752,20 @@ type Filing = {
     sbr_eligible: boolean; sbr_elected: boolean;  // Small Business Relief (revenue <= AED 3M)
     taxable_income: string; zero_rate_band: string; tax_due: string;
   };
+  excise?: {                           // EX200 layout (EXCISE.md "Return")
+    boxes: { box: "1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"; value: string; tax: string;
+             adjustment: string | null; value_adjustment: string | null }[];
+    payable: string;                   // box 8; negative: excess carried forward (carried_forward)
+    carried_forward: string | null; excise_trn: string | null;
+    declarations: { imports: ExciseLine[]; production: ExciseLine[]; releases: ExciseLine[];
+                    deductible: ExciseLine[]; zone_movements: ZoneMovement[] };
+  };
 };
 ```
 
 Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, `blocked_input_claimed`,
-`customer_missing_trn`, `einvoice_not_sent`, `foreign_currency_without_rate`.
+`customer_missing_trn`, `einvoice_not_sent`, `foreign_currency_without_rate`; excise: `excise_credit_notes`,
+`excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`.
 
 | Method | Path | Body | Who | Effect |
 | ------ | ---- | ---- | --- | ------ |
@@ -760,8 +777,8 @@ Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, 
 | POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed → freezes a snapshot, status `approved` |
 | POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`) |
 | POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http`) → `submitted`/`filed`; `manual` → `409` |
-| POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period |
-| GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download) |
+| POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock") |
+| GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download); excise also `xlsx` and `pdf`: the EX200 boxes and every declaration line |
 
 Every change is written only over the filing as the request read it: a request that raced another
 change (a reopen or AI review against marking the return filed) gets `409 filing_changed`; reload and retry.

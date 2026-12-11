@@ -20,6 +20,7 @@ pub mod crypto;
 pub mod customers;
 pub mod documents;
 pub mod error;
+pub mod excise;
 pub mod expenses;
 pub mod faf;
 pub mod filings;

@@ -1,0 +1,264 @@
+# Excise Tax
+
+UAE Excise Tax for companies that must register: importers, producers, stockpilers and warehouse keepers
+of designated zones. Fiscenvo reads the taxable events and deductions from the stock movements, transfers
+and invoices of excise goods, prepares the monthly EX200 return with the declarations behind it, posts
+excise to the ledger, keeps the digital tax stamp records, and produces the Excise FTA Audit File.
+
+A company that is **not registered** has no excise events. The excise a supplier charged is part of the
+price of the goods, booked as an ordinary purchase. Nothing more is needed.
+
+Code: `backend/src/excise.rs`; filing workflow in `backend/src/filings.rs`; Excise FAF in `backend/src/faf.rs`;
+migration `0060_excise.sql`. UI: Tax → Excise (registration and stamps), the item form (excise goods),
+Inventory → Locations (designated zones), the stock movement form (excise event), Tax → Excise Tax returns,
+and the FTA Audit File card.
+
+## Sources
+
+Official texts only, read on 11 December 2026. The English texts are translations published by the FTA
+or the Ministry of Finance; the Arabic originals prevail.
+
+| Source | Used for |
+| ------ | -------- |
+| Federal Decree-Law No. 7 of 2017 on Excise Tax, as amended by Federal Decree-Laws No. 19 of 2022, No. 7 of 2025 and No. 17 of 2025 (FTA consolidated text, 3 December 2025) | Taxable events (Art. 2), who pays (Art. 4), registration with no threshold (Art. 5), warehouse keepers (Art. 8), date of tax (Art. 10), exports (Art. 12), designated zones (Art. 13–14), payable and deductible tax (Art. 15–16), excess carried forward (Art. 20), records (Art. 24) |
+| Cabinet Decision No. 37 of 2017 on the Executive Regulation, as amended by No. 108 of 2023 and No. 198 of 2025 | Registration date (Art. 3), stockpiling (Art. 11), release for consumption (Art. 12), designated zones and the warehouse keeper's records (Art. 15), deductions (Art. 16), monthly tax period (Art. 17), return and payment by the 15th (Art. 18–19) |
+| Cabinet Decision No. 197 of 2025 on Excise Goods, Tax Rates and the Excise Price (in force 1 January 2026; repeals No. 52 of 2019) | Categories (Art. 2), rates and sugar bands (Art. 10), excise price (Art. 11), designated retail sales price (Art. 12), lab reports (Art. 13) |
+| Cabinet Decision No. 52 of 2019 (until 31 December 2025) | 50% on carbonated and sweetened drinks before 2026 |
+| Cabinet Decision No. 137 of 2026 on the Excise Price of Tobacco Products and E-liquids (in force 1 September 2026) | Minimum excise price |
+| FTA Decision No. 10 of 2025 (sugar and other sweeteners) and No. 11 of 2025 (additional deduction cases) | Sugar content; the 2026 transition deduction |
+| EmaraTax user manuals EX200, EX201, EX202A, EX202B, EX203, EX204; FTA *Excise Tax Returns User Guide* (2021); FTA *Taxable Person Guide for Excise Tax* (January and February 2026) | Return boxes, declarations, movement types, deadlines |
+| Cabinet Decision No. 42 of 2018 on Marking Tobacco and Tobacco Products; FTA Decisions No. 3 of 2018, No. 2 of 2019 and No. 3 of 2021 (as amended by No. 18 of 2026); Cabinet Resolution No. 33 of 2019 | Digital tax stamps |
+| FTA *Requirements Document for Tax Accounting Software* (2017), Appendices 2, 4, 6 and 8; *Certification Guidelines*, Appendix 6 test case 7 | Excise FAF ([FAF.md](FAF.md#excise-tax-faf)) |
+
+## Setting up
+
+1. **Registration** (Tax → Excise, owners and admins): registered or not, the excise TRN, the date the
+   registration takes effect (the first day of the month of the first excise activity, Executive
+   Regulation Art. 3), and the activities: importer, producer, stockpiler, warehouse keeper. Events before
+   the registration date are not counted.
+2. **Excise goods** (item form): the category, the designated retail sales price, and what the rate needs.
+   Excise goods must track stock.
+3. **Designated zones** (Inventory → Locations): tick "designated zone" and enter the FTA zone number. Tick
+   "releases go through customs" for a fenced free zone. Goods held in a zone are duty suspended.
+4. **Movements**: when you receive excise goods, say whether it is an import or production. When you
+   write goods off, say why (see [Taxable events](#taxable-events-and-deductions)).
+
+### Judgements the app asks for
+
+The law needs some decisions the software cannot make. Fiscenvo asks for them instead of guessing.
+
+| Question | Where | Why |
+| -------- | ----- | --- |
+| Do you keep proof of export? | Excise settings | Excise paid on exported goods is deductible only with the evidence the Executive Regulation (Art. 16) asks for. Off: exports are listed in the return checks, not deducted. |
+| Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a natural loss; destruction needs FTA approval (Executive Regulation Art. 12). |
+| Does the zone release through customs? | The location | EX200 box 4 (with customs clearance) or box 3 (without). |
+| How much was stockpiled? | Each return, box 5 | Tax on stockpiling is due only on excess stock: above the average monthly stock of the last 12 months, or above two months of average sales (Executive Regulation Art. 11, form EX203D). |
+| Sugar content | The item | From an accepted laboratory report. Without one the highest band applies (Cabinet Decision No. 197 of 2025, Art. 13). |
+
+## Rates
+
+Cabinet Decision No. 197 of 2025, Art. 10, from 1 January 2026:
+
+| Category | Rate |
+| -------- | ---- |
+| Cigarettes, other tobacco products (water-pipe and similar) | 100% of the excise price |
+| Liquids used in electronic smoking devices | 100% |
+| Electronic smoking devices and tools | 100% |
+| Energy drinks | 100% |
+| Sweetened drinks, 8 g or more of sugar and other sweeteners per 100 ml | AED 1.09 per litre |
+| Sweetened drinks, 5 g to under 8 g | AED 0.79 per litre |
+| Sweetened drinks, under 5 g, or artificial sweeteners only | AED 0 per litre |
+
+- Before 2026, carbonated and sweetened drinks paid 50% (Cabinet Decision No. 52 of 2019). Carbonated
+  drinks are no longer a category: since 1 January 2026 they are taxed only as sweetened drinks, by their
+  sugar. The `carbonated` category stays for earlier periods.
+- Drinks taxed at AED 0 are still excise goods and are still declared.
+- The volume is the ready-to-drink volume. For concentrates and powders it is the volume once prepared as
+  the producer instructs (Art. 10(2)). Without instructions, the FTA counts 20 ml per gram of sugar
+  (FTA Decision No. 10 of 2025); the user enters the result.
+- **Excise price** (ad valorem goods, Art. 11): the higher of the FTA standard price list price (when the
+  item is listed) and the designated retail sales price less the tax included in it. At 100% the tax is
+  half the designated retail sales price.
+- **Designated retail sales price** (Art. 12): the higher of the recommended retail price and the average
+  market retail price, both without VAT and with excise included. The invoice's sale price is not the
+  excise price. If you sell above the registered price, the market average may change it: update the item.
+- **Minimum excise price** from 1 September 2026 (Cabinet Decision No. 137 of 2026, Art. 2): AED 0.4 per
+  cigarette, AED 0.1 per gram of water-pipe and similar tobacco, AED 1 per ml of e-liquid. The item's
+  "content per unit" holds the number of cigarettes, grams or ml.
+- **Rounding** (Art. 10(4)): the tax of one unit is rounded to four decimals, then the total to the fils.
+
+## Taxable events and deductions
+
+The tax is due when goods are released for consumption (Executive Regulation Art. 12) or imported
+(Law Art. 10). Designated zones are treated as outside the State (Law Art. 13). Each event goes to a box
+of the EX200 return.
+
+| What happens | In Fiscenvo | Excise | Box |
+| ------------ | ----------- | ------ | --- |
+| Import into a duty-paid location | Receipt, event `import` (optional customs declaration number) | Due | 1 |
+| Import into a designated zone | Receipt, event `import`, at the zone | Suspended | – |
+| Production at a duty-paid location (goods ready for retail sale) | Receipt, event `production` | Due | 2 |
+| Production in a designated zone | Receipt, event `production`, at the zone | Suspended | – |
+| Goods leave a zone for a duty-paid location | Transfer zone → other location, on the sent date | Due | 3 or 4 |
+| Sale in the UAE from a zone | Invoice from the zone to a UAE customer | Due | 3 or 4 |
+| Consumption or an unexcused shortage in a zone | Adjustment, event `consumed` or `lost`, at the zone | Due | 3 or 4 |
+| Destroyed with approval, notified or natural shortage | Adjustment, event `destroyed` | None | – |
+| Transfer between zones | Transfer zone → zone | Suspended (Law Art. 14) | – |
+| Export from a zone | Invoice from the zone to a customer outside the UAE | Suspended | – |
+| Export of duty-paid goods | Invoice from a duty-paid location to a customer outside the UAE (proof of export on) | Deductible (Law Art. 16(1)(a)) | 7 |
+| Duty-paid goods used to make other excise goods | Adjustment, event `input`, at a duty-paid location | Deductible (Law Art. 16(1)(b)) | 7 |
+| Duty-paid goods brought into a zone | Transfer duty-paid location → zone, on the received date | Deductible (EX202A "Enter DZ") | 7 |
+| Purchase of duty-paid goods from a registered supplier | Receipt with no excise event | Nothing more; excise is in the price | – |
+| Stockpiling | Entered on the return | Due | 5 |
+| Other deductible tax: a rate fall (Law Art. 16(1)(c)), tax paid in error, the 2026 sugar transition (FTA Decision No. 11 of 2025) | Entered on the return | Deductible | 7 |
+
+Notes:
+
+- A customer outside the UAE makes an invoice an export; no customer is a UAE sale.
+- A deduction equals the tax previously paid (Executive Regulation Art. 16). Fiscenvo computes it at the
+  rate and price of the deduction date. **Limit:** when the rate or price changed between payment and
+  deduction, correct box 7 on the return.
+- Credit notes change no excise figure. A return of released goods is flagged by the check
+  `excise_credit_notes`; ask the FTA before you deduct anything.
+- The duty status of a location applies to its whole history. Once an excise return is filed, a location
+  cannot be turned into a zone or back (`409 excise_filed`); add a new location instead.
+- The excise data of an item that is in a filed return cannot change (`409 excise_filed`): a new
+  designated price is a new item, as on EmaraTax, where each item code carries its price. The stamp flag
+  stays editable.
+
+## Return
+
+The tax period is the calendar month (Executive Regulation Art. 17). The return and the payment are due by
+the 15th day after the month (Art. 18(2) and 19(2)), moved to the next working day when it falls on a
+weekend. Excise returns use the same workflow as VAT and Corporate Tax returns
+([TAX-FILING.md](TAX-FILING.md)): checklist, review request, AI review, admin approval (a frozen snapshot),
+mark as filed, exports.
+
+The figures follow the EmaraTax EX200 form. Each row has the value of the excise goods (at the designated
+retail sales price) and the excise tax:
+
+| Box | Row |
+| --- | --- |
+| 1 | Excise Tax due on the import of excise goods |
+| 2 | Excise Tax due on the production of excise goods |
+| 3 | Release from a designated zone, not requiring customs clearance |
+| 4 | Release from a designated zone, requiring customs clearance |
+| 5 | Stockpiling (entered: value and tax) |
+| 6 | Total due (1 to 5) |
+| 7 | Deductible Excise Tax (derived, plus what you enter) |
+| 8 | Payable (6 − 7). Below zero, the excess is carried forward (Law Art. 20). |
+
+On EmaraTax, boxes 1 to 5 and 7 are filled from the declarations the company submits during the month.
+The return page lists them so they can be declared and checked:
+
+| Tab | EmaraTax form |
+| --- | ------------- |
+| Imports | EX201 import declaration (box 1; releases through customs, box 4) |
+| Production | EX202B producer declaration (box 2) |
+| Releases | EX202A designated zone reporting (box 3) |
+| Deductible | EX203 deductible declaration (box 7) |
+| Zone movements | EX202A movement types for each zone: import to the zone, production in the zone, enter the zone, release to free circulation, transfer to another zone, transfer for export, consumption, losses |
+
+Each line has the item code (SKU), the designated price and the quantity, as the declarations ask.
+
+Checklist: `movements_complete`, `zones_reconciled`, `deductions_evidenced`, `stockpiling_reviewed`,
+`figures_reconciled`. Checks: `excise_credit_notes`, `excise_drafts`, `excise_exports_not_deducted`,
+`excise_stamp_overrides`.
+
+Exports: JSON (`form: "EX200"`, with the excise TRN), CSV, XLSX and PDF. The table exports have the
+boxes followed by every declaration line.
+
+### Period lock
+
+Once an excise return is filed, nothing about excise goods dated in that month can change. Stock
+movements, transfers sent, received or cancelled, stock count approvals and invoices are refused with
+`409 period_locked` when they touch excise goods. Documents without excise goods are not affected; they
+follow the VAT period lock.
+
+## Ledger
+
+| Event | Debit | Credit |
+| ----- | ----- | ------ |
+| Excise due (boxes 1 to 4) | 5150 Excise tax | 2150 Excise tax payable |
+| Excise deductible (box 7, derived) | 2150 Excise tax payable | 5150 Excise tax |
+| Excise on goods that stay in stock (import, production, release to an own location) | 1200 Inventory | 5150 Excise tax |
+| Duty-paid goods brought into a zone | 5150 Excise tax | 1200 Inventory |
+| Payment to the FTA | 2150 Excise tax payable (reconcile the bank line to it) | Bank |
+
+- IAS 2.10–11 counts non-recoverable taxes paid to acquire or produce inventories in their cost. So excise
+  on goods that stay in stock moves from 5150 into Inventory, through the stock valuation. The weighted
+  average then carries it into cost of sales when the goods are sold. With no units on hand, it stays in
+  5150. Excise due on a sale from a zone is a cost of that sale and stays in 5150.
+- **Limit:** stock has one average cost per item for the whole company ([ITEMS.md](ITEMS.md#valuation)). So
+  excise capitalised on duty-paid units is shared with the units still in a zone.
+- Stockpiling (box 5) and the extra deductions entered on the return are not posted. Record a journal for
+  them.
+
+## Digital tax stamps
+
+Cabinet Decision No. 42 of 2018 requires marking of the tobacco products the FTA designates. Today these are
+normal and heated cigarettes (FTA Decision No. 3 of 2018: no unmarked supply since 1 August 2019) and
+water-pipe tobacco (FTA Decision No. 2 of 2019: no unmarked supply, storage or possession since
+1 January 2021). Both are in the current definition (FTA Decision No. 3 of 2021, as amended by No. 18 of 2026).
+Electronic smoking devices and liquids are not designated. The producer applies the stamps, in the UAE
+factory or abroad before import (Cabinet Decision No. 42 of 2018, Art. 3). Handling unmarked goods costs
+AED 50,000 plus 50% of the tax (Cabinet Resolution No. 33 of 2019).
+
+What Fiscenvo does:
+
+- **Which goods**: the item's "needs digital tax stamps" flag. It is ticked by default for cigarettes; tick
+  it for water-pipe tobacco.
+- **Stamp ranges** (Tax → Excise → Digital tax stamps): first and last serial, which must have the same
+  prefix and a numeric tail of the same length. Also the stamp order, the date applied, the batch (the
+  receipt, production or opening stock they went on) and the cost. Ranges never overlap, and the stamps
+  on one batch never exceed its quantity. Ranges are sealed with the company key. Search finds the range
+  that holds a serial, or an order or note; the list downloads as CSV, XLSX or PDF. The FAF has no field
+  for stamps, so they are not in it.
+- **The rule**: goods that need stamps leave a designated zone (transfer sent) or are sold in the UAE
+  (invoice issued) only while the stamps recorded for the item cover every unit put on the market so far.
+  A unit counts once, whether it was released from a zone or sold from a duty-paid location. Otherwise:
+  `409 stamps_missing`, with the item and the number of units short.
+- **Override**: for an exceptional case, an owner or admin allows one draft invoice or transfer, with a
+  reason (5–500 characters). The reason is sealed with the company data. The audit log records
+  `excise.stamp_override` with the override and document ids only. The return lists overridden
+  documents (`excise_stamp_overrides`). API tokens need the `full` scope.
+- **Cost**: the FTA fee is AED 0.084 a stamp, falling to AED 0.036 from 1 January 2027 (FTA Decision No. 18
+  of 2026). Book the purchase under the expense category **Digital tax stamps** (account 5160). Enter its
+  cost on the stamp range: the cost then moves into the stock value of the item (Dr 1200 / Cr 5160).
+  Stamps are a cost of bringing the goods to a saleable condition (IAS 2.10). Without units on hand the
+  cost stays in 5160.
+- **Limit**: stamps are counted per item, not per unit or batch, because the inventory has no batch
+  tracking. A range records its batch for the audit trail.
+
+**Out of scope**: ordering stamps, and track-and-trace reporting. Orders go through the FTA's DTS Certify
+system and the authorised supplier. Track-and-trace means reporting goods entering, moving and leaving in
+the FTA system (Cabinet Decision No. 42 of 2018, Art. 4–6). That needs an accredited integration with the
+FTA and the stamp operator, and it scans the codes on the packs. There is no public API for it, so
+Fiscenvo keeps the bookkeeping only.
+
+## API
+
+All routes are under `/api/companies/:cid`.
+
+| Method | Path | Role | |
+| ------ | ---- | ---- | - |
+| GET | `/excise/settings` | viewer | `{ registered, trn, registered_from, activities[], export_evidence }` |
+| PUT | `/excise/settings` | admin | the same; `422` with `trn`, `registered_from`, `activities` required when registered |
+| GET | `/excise/stamps?q=&item_id=&format=csv\|xlsx\|pdf` | viewer | `{ ranges: StampRange[], overrides: StampOverride[] }` (overrides for admins), newest first |
+| POST | `/excise/stamps` | accountant | `{ item_id, movement_id?, first, last, order_ref?, date, cost?, expense_id?, notes? }` → `201 StampRange`; `422 first: overlaps`, `last: exceeds_batch`, `item_id: invalid` (no stamps needed) |
+| POST | `/excise/stamps/override` | admin | `{ source_id, reason }` (a draft invoice or transfer) → `201` |
+| GET … | `/filings/excise/:start` and the other filing routes | | see [API.md](API.md#filings-vat-corporate-tax-and-excise-tax-returns) |
+| GET | `/faf/excise/check?from=&to=`, `/faf/excise?from=&to=` | accountant | the Excise FAF ([FAF.md](FAF.md#excise-tax-faf)) |
+
+```ts
+type ExciseItem = { category: 'cigarettes' | 'tobacco' | 'e_liquid' | 'e_device' | 'energy' | 'sweetened' | 'carbonated';
+  retail_price: string;        // designated retail sales price per unit, AED, without VAT, excise included
+  standard_price?: string;     // FTA standard price list, when listed
+  content?: string;            // cigarettes, grams or ml per unit (minimum excise price)
+  volume_l?: string;           // ready-to-drink litres per unit (sweetened drinks: required)
+  sugar_g?: string;            // g of sugar and other sweeteners per 100 ml (sweetened drinks: required)
+  stamps: boolean };           // needs digital tax stamps
+// ItemData.excise?: ExciseItem (track_stock required); Location.designated_zone?: string (≤ 20),
+// Location.zone_customs: boolean; MovementData.excise?: 'import' | 'production' (receipts) |
+// 'input' | 'consumed' | 'lost' | 'destroyed' (negative adjustments); MovementData.permit_no?: string (≤ 20)
+```

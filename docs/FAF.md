@@ -2,7 +2,8 @@
 
 The FTA can ask a VAT-registered business for an FTA Audit File (FAF) during a tax audit. The FAF is
 one CSV file with the company details, the purchase and supply listings, and the general ledger for a
-period. Fiscenvo builds it from the same documents as the VAT return and from the ledger.
+period. Fiscenvo builds it from the same documents as the VAT return and from the ledger. Companies
+registered for excise can also download the [Excise Tax FAF](#excise-tax-faf).
 
 Go to **Tax → FTA Audit File (FAF)**, choose the period, and **Check**. When the summary reconciles,
 **Download** the file. Owners, admins and accountants can export; viewers cannot. Each download is
@@ -14,6 +15,8 @@ Checking without downloading is not recorded.
 | Source | Date | Used for |
 | ------ | ---- | -------- |
 | FTA, *Requirements Document for Tax Accounting Software*, section 4 and Appendix 5 "FTA VAT Audit File (FAF)" (pp. 28–34), published on tax.gov.ae | October 2017; read 10 December 2026 | Tables, field order, data types, default values, separators, version `FAFv1.0.0` |
+| The same document, Appendix 2 (key data elements of the Excise FAF), Appendix 4 (excisable activities, tax codes) and Appendix 6 "FTA Excise Tax Audit File" (pp. 35–43) | read 11 December 2026 | The Excise FAF |
+| FTA, *Certification Guidelines for Tax Accounting Software Providers*, Appendix 6, test cases 7, 10 and 11 | read 11 December 2026 | The 32 key data elements of the Excise FAF |
 | Oracle NetSuite help, "UAE Tax Audit File" (UAE localisation) | read 10 December 2026 | How another vendor reads the spec: header rows, extra columns |
 | GitHub `wahni-green/uae_compliance`, pull request #4 (FAF report for ERPNext) | read 10 December 2026 | How an open-source implementation reads the spec |
 
@@ -160,5 +163,105 @@ Checked against the sources above on 10–11 December 2026.
 8. **Payroll** postings are left out when an accountant exports, to keep salaries private. The
    ledger then reconciles with the trial balance that accountant sees. Owners and admins get a
    complete file.
-9. **Excise tax** (Appendix 6 of the FTA document) is not produced. Fiscenvo does not handle excise
-   goods.
+9. **Excise tax**: the Excise FAF (Appendix 6) is produced for excise-registered companies; see
+   [Excise Tax FAF](#excise-tax-faf) and its own open points below.
+
+## Excise Tax FAF
+
+Appendix 6 of the FTA document defines a separate audit file for Excise Tax. Fiscenvo produces it for
+companies registered for excise ([EXCISE.md](EXCISE.md)) under **Tax → FTA Audit File → Excise Tax**,
+with the same format rules as the VAT file (CSV, CRLF, no header row, commas replaced, `DD-MM-YYYY`,
+`31-12-9999`, two decimals, `FAFv1.0.0`). Each download is audited as `faf.exported` with `tax: "excise"`.
+The file is named `<excise TRN>_ExciseFAF_<from>_<to>.csv`.
+
+Five tables, in this order:
+
+1. **Company information** (`CompInfoStart` … `CompInfoEnd`): as in the VAT file, with the excise TRN
+   (the VAT TRN when the excise settings have none).
+2. **Purchase listing** (`PurcDataStart` … `PurcDataEnd,PurchaseTotalAED,ExciseTaxTotalAED,TransactionCountTotal`):
+   one row per receipt of excise goods in the period (imports and purchases; production is in the stock
+   file), by date. SupplierName, SupplierTIN/TRN and InvoiceNo come from the purchase linked to the
+   receipt; PermitNo is the customs declaration recorded on an import; PurchaseValueAED is quantity × unit
+   cost; ExciseTaxValueAED is the excise due on an import (box 1), else `0.00`.
+3. **Supply listing** (`SuppDataStart` … `SuppDataEnd,SupplyTotalAED,ExciseTaxTotalAED,TransactionCountTotal`):
+   every invoice and credit note line of excise goods issued in the period. SupplyValueAED is the line's net
+   AED value (credit notes negative). ExciseTaxValueAED is the excise due on a release from a designated
+   zone, or the deduction on an export (negative). Country is filled for exports.
+4. **General ledger**: the same table as in the VAT file, excise postings included (SourceType `Excise`).
+5. **Stock file** (`SFStart` … `SFEnd`): for each excise good and each location that held it, an
+   `Opening balance` row at the start of the period, then every movement in the period.
+
+   | Field | Value |
+   | ----- | ----- |
+   | WarehouseID | The FTA zone number of a designated zone, else the location's code or name |
+   | ProductCode | SKU, else the item id |
+   | ExciseRate | The rate on the movement date: percent for ad valorem goods, AED per litre for sweetened drinks |
+   | TransactionType | Opening balance, Import, Production, Purchase, Transfer in/out, Sale, Return, Incorporated into other excise goods, Consumed in designated zone, Loss, Destroyed, Stock adjustment |
+   | MovementDetails | Quantity, the location's balance after it, the document reference |
+   | TransferID | The transfer number (`TR-…`) |
+   | TransactionDate | The movement date |
+   | TaxPaymentDate | For a movement that made excise due: the payment date recorded when its excise return was marked filed; else `31-12-9999` |
+   | StockDutyStatus | `Duty suspended` in a designated zone, `Duty paid` elsewhere |
+   | StockAdjustment | The reason of an adjustment (write-off, loss, destruction) |
+   | GoodsLocation | The location's name and address |
+
+### Tax codes
+
+Appendix 4 gives the excise tax type `ET` with the example codes `T` (taxable) and `D` (deductible); the
+supply listing's TaxCode is `String[2]`.
+
+| Code | Meaning |
+| ---- | ------- |
+| `T` | Excise due: an import, a release from a zone |
+| `D` | Deductible: an export of duty-paid goods |
+| `S` | Duty suspended: imported into, or exported from, a designated zone (ours) |
+| `P` | Duty paid earlier: a purchase from a registered supplier or a UAE sale from a duty-paid location (ours) |
+
+### Validation summary
+
+| Part | Reconciles when |
+| ---- | --------------- |
+| Purchases | The excise on the listed imports equals the excise due on imports in the period |
+| Supplies | The excise on the listed lines equals the excise due and deducted on invoices in the period |
+| Stock | For every good and location, the opening balance plus the movements equals the stock at the end of the period |
+| Ledger | As in the VAT file |
+
+Warnings: `excise_trn_missing`, `exports_not_deducted` (proof of export is off), `payroll_not_included`.
+`409 excise_not_registered` when the company is not registered for excise.
+
+| Method | Path | Who | Result |
+| ------ | ---- | --- | ------ |
+| GET | `/api/companies/:cid/faf/excise/check?from=&to=` | accountant+ | the summary: `{ from, to, version, tax: "excise", purchases, supplies, stock, ledger, ok, warnings }` |
+| GET | `/api/companies/:cid/faf/excise?from=&to=` | accountant+ | `{ name, content, summary }`, and audits `faf.exported` |
+
+### Key data elements (Certification Guidelines, test case 7)
+
+| # | Element | Where |
+| - | ------- | ----- |
+| 1, 3, 4 | Company name, TRN, FAF version | Company information |
+| 2 | User ID | The audit log (`faf.exported` names the user) |
+| 5, 13, 18, 19 | GL/ID, transaction IDs, receivables, payables | General ledger (AccountID, TransactionID, SourceType AR/AP) |
+| 6, 8 | Locations of suppliers and customers | Supplier and customer country in the documents; Country on exports |
+| 7 | Reverse charges | Not applicable to excise (no reverse charge) |
+| 9 | Tax codes | TaxCode |
+| 10, 11, 12 | Invoice numbers, dates, permit numbers | Purchase and supply listings |
+| 14, 15 | Debit and credit amounts | General ledger |
+| 16, 17 | Excise amounts in actual currency and AED | ExciseTaxValueAED; ExciseTaxFCY (see open points) |
+| 20, 21, 24 | Product references, descriptions, codes | ProductDescription, ProductCode |
+| 22, 32 | Designated zone identifiers, physical location | WarehouseID, GoodsLocation |
+| 23 | Opening stock balances | `Opening balance` rows |
+| 25 | Excise rate per product | ExciseRate |
+| 26, 27, 28, 29, 30, 31 | Transaction types, movement details, dates, tax payment dates, duty status, adjustments | Stock file |
+
+### Excise open points
+
+1. **Codes `S` and `P`** are ours; the FTA document lists only `T` and `D` by example.
+2. **Foreign currency**: stock is valued in AED, so purchases show `XXX` and `0.00`. The supply listing
+   gives the foreign-currency value of the line; excise is always computed in AED (ExciseTaxFCY `0.00`).
+3. **Opening stock "when the Excise law was implemented"** (2017) predates most companies' use of
+   Fiscenvo. The file gives the balance at the start of the requested period instead; the opening
+   stock entered when the company started is in the stock file of its first period.
+4. **Stock file quantity**: the table has no quantity field, so the quantity is in MovementDetails.
+5. **Stock file scope**: Appendix 2 asks for records "for each designated zone (warehouse)". Fiscenvo
+   lists every location that held excise goods, with its duty status, so producers and importers outside
+   zones have a stock file too.

@@ -14,7 +14,7 @@ use crate::company::{CompanyCtx, Role};
 use crate::error::AppResult;
 use crate::ledger::{Basis, Posting};
 use crate::{
-    AppState, agent, bank, bankfeeds, budgets, consolidation, contracts, corporate_tax, crm, faf, inbound,
+    AppState, agent, bank, bankfeeds, budgets, consolidation, contracts, corporate_tax, crm, excise, faf, inbound,
     integrations, inventory, items, ledger, migrate, packs, passkeys, payroll, projects, purchasing, reports, sales,
     smtp, voice,
 };
@@ -209,6 +209,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     ledger::ROTATED,
     items::ROTATED,
     inventory::ROTATED,
+    excise::ROTATED,
     sales::ROTATED,
     bank::ROTATED,
     bankfeeds::ROTATED,
@@ -262,6 +263,7 @@ pub fn rotated_columns() -> Vec<String> {
 pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     let mut all: Vec<_> = items::postings(st, ctx).await?.into_iter().map(|p| (None, p)).collect();
     all.extend(bank::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
+    all.extend(excise::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     all.extend(payroll::postings(st, ctx).await?);
     Ok(all)
 }
@@ -307,6 +309,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(bankfeeds::routes())
         .merge(payroll::routes())
         .merge(faf::routes())
+        .merge(excise::routes())
         .merge(inbound::routes())
         .merge(passkeys::routes())
         .merge(integrations::routes())

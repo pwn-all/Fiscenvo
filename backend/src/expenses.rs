@@ -38,8 +38,10 @@ pub const DEDUCTIBILITY: [&str; 12] = [
     "pension",
 ];
 pub const TREATMENTS: [&str; 6] = ["standard", "zero", "exempt", "out_of_scope", "reverse_charge", "import_goods"];
-pub const CATEGORIES: [&str; 13] = [
+pub const CATEGORIES: [&str; 14] = [
     "cost_of_sales",
+    // Digital tax stamps for excise goods: capitalised into stock when a stamp range carries their cost.
+    "tax_stamps",
     "rent",
     "utilities",
     "salaries",

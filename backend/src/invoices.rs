@@ -781,6 +781,12 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     // Stock leaves the chosen location, else the issuer's default one (a POS register passes its own).
     if s.doc.input.lines.iter().any(|l| l.item_id.is_some()) {
         s.doc.input.location_id = Some(crate::inventory::location_for(st, ctx, s.doc.input.location_id).await?);
+        // Excise goods: not into a filed excise period, and not on the market without their tax stamps.
+        let ids: Vec<Uuid> = s.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
+        if let Some(d) = v::parse_date(&s.doc.input.issue_date) {
+            crate::excise::ensure_open(st, ctx, d, &ids).await?;
+        }
+        crate::excise::check_stamps(st, ctx, s.id, crate::excise::Pending::Invoice(&s)).await?;
     }
 
     let (next_number, prefix) = if s.kind == "invoice" {

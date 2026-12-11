@@ -74,6 +74,11 @@ pub struct LocationData {
     pub code: Option<String>,
     pub address: Option<String>,
     pub archived: bool,
+    /// The FTA identifier of the designated zone this location is (excise goods held here are duty
+    /// suspended, docs/EXCISE.md); `None` for an ordinary, duty-paid location.
+    pub designated_zone: Option<String>,
+    /// Releases from this designated zone go through customs (a fenced free zone): EX200 box 4, not 3.
+    pub zone_customs: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -192,6 +197,8 @@ impl LocationData {
         self.name = self.name.trim().to_string();
         self.code = self.code.take().map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
         self.address = self.address.take().map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+        self.designated_zone = self.designated_zone.take().map(|z| z.trim().to_string()).filter(|z| !z.is_empty());
+        self.zone_customs &= self.designated_zone.is_some();
     }
 
     fn validate(&self, main: bool) -> AppResult<()> {
@@ -199,6 +206,7 @@ impl LocationData {
         e.text("name", &self.name, if main { 0 } else { 1 }, 100);
         e.opt_text("code", &self.code, 20);
         e.opt_text("address", &self.address, 500);
+        e.opt_text("designated_zone", &self.designated_zone, 20); // FAF WarehouseID is String[20]
         if main && self.archived {
             e.add("archived", "invalid"); // everything without a location belongs to it
         }
@@ -245,9 +253,20 @@ async fn update_location(
     Input(mut d): Input<LocationData>,
 ) -> AppResult<Json<Location>> {
     ctx.require(Role::Admin)?;
-    let main = load_locations(&st, &ctx).await?.iter().find(|l| l.id == id).ok_or_else(AppError::not_found)?.main;
+    let list = load_locations(&st, &ctx).await?;
+    let old = list.iter().find(|l| l.id == id).ok_or_else(AppError::not_found)?;
+    let main = old.main;
     d.normalize();
     d.validate(main)?;
+    // Duty status is read from the flag for the whole history: it cannot flip once excise returns are filed.
+    if old.data.designated_zone.is_some() != d.designated_zone.is_some()
+        && !crate::excise::filed_periods(&st.db, ctx.id).await?.is_empty()
+    {
+        return Err(AppError::conflict(
+            "excise_filed",
+            "Excise returns are filed: add a new location for the designated zone instead of converting this one",
+        ));
+    }
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE stock_locations SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
@@ -256,7 +275,12 @@ async fn update_location(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "stock.location_updated", json!({ "location_id": id, "archived": d.archived })).await;
+    ctx.audit(
+        &st.db,
+        "stock.location_updated",
+        json!({ "location_id": id, "archived": d.archived, "designated_zone": d.designated_zone.is_some() }),
+    )
+    .await;
     Ok(Json(Location { id, main, data: d }))
 }
 
@@ -494,6 +518,11 @@ impl TransferInput {
     }
 }
 
+/// Every transfer (the excise module reads which leave a designated zone).
+pub async fn load_transfers(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored<TransferDoc>>> {
+    load_all(st, ctx, TRANSFERS).await
+}
+
 /// Transfer movements for the valuation: out of the source when sent, into the destination when received.
 pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Event)>> {
     let list: Vec<Stored<TransferDoc>> = load_all(st, ctx, TRANSFERS).await?;
@@ -583,6 +612,8 @@ async fn transfer_action(
     ctx.require(Role::Accountant)?;
     let mut t: Stored<TransferDoc> = load_one(&st, &ctx, TRANSFERS, id).await?;
     let from = t.status.clone();
+    // Undoing a sent transfer changes what left a designated zone on its sent date.
+    let was_sent = t.doc.sent_date.as_deref().and_then(v::parse_date);
     match (from.as_str(), action.as_str()) {
         ("draft", "send") => {
             t.doc.sent_date = Some(action_date(req.date)?.to_string());
@@ -599,6 +630,18 @@ async fn transfer_action(
         ("draft" | "sent", "cancel") => t.status = "cancelled".into(),
         (_, "send" | "receive" | "cancel") => return Err(not_allowed(&from)),
         _ => return Err(AppError::not_found()),
+    }
+    let ids: Vec<Uuid> = t.doc.input.lines.iter().map(|l| l.item_id).collect();
+    let day = match t.status.as_str() {
+        "sent" => t.doc.sent_date.as_deref().and_then(v::parse_date),
+        "received" => t.doc.received_date.as_deref().and_then(v::parse_date),
+        _ => was_sent.filter(|_| from == "sent"),
+    };
+    if let Some(d) = day {
+        crate::excise::ensure_open(&st, &ctx, d, &ids).await?;
+    }
+    if t.status == "sent" {
+        crate::excise::check_stamps(&st, &ctx, t.id, crate::excise::Pending::Transfer(&t.doc)).await?;
     }
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, TRANSFERS, &t, &from).await?;
@@ -856,6 +899,8 @@ async fn count_action(
             let date = v::parse_date(&c.doc.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
             // The adjustments reach the books on the count date.
             crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+            let ids: Vec<Uuid> = c.doc.lines.iter().map(|l| l.item_id).collect();
+            crate::excise::ensure_open(&st, &ctx, date, &ids).await?;
             let catalogue = items::load_items(&st, &ctx).await?;
             let book = book_at(&st, &ctx, &catalogue, c.doc.location_id, date).await?;
             let mut t = ctx.begin(&st.db).await?;

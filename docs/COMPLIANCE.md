@@ -157,6 +157,15 @@ Details: [OPERATIONS.md](OPERATIONS.md).
 - **Evidence:** `backend/tests/shared_state.rs` (two instances on one database), restore drill records
   kept by the operator.
 
+## 8. FTA Tax Accounting Software checklist
+
+The FTA's *Certification Guidelines for Tax Accounting Software Providers* (Appendix 2 self-review,
+Appendix 6 test cases) cover VAT and/or Excise Tax.
+
+| Item | How Fiscenvo meets it | Evidence |
+| --- | --- | --- |
+| Excise Tax FAF: the 32 key data elements, automatic production by a user, the FTA data types (test cases 7, 10, 11) | Tax → FTA Audit File → Excise Tax builds the Appendix 6 file (company, purchases, supplies, general ledger, stock file per designated zone) with a validation summary; excise returns (EX200) with designated-zone and producer declarations, period lock after filing | [FAF.md](FAF.md#excise-tax-faf), [EXCISE.md](EXCISE.md), `backend/tests/excise.rs` |
+
 ## Production configuration checklist
 
 | Setting | Value |

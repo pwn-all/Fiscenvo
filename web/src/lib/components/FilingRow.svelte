@@ -1,5 +1,5 @@
 <script lang="ts">
-	// One VAT/CT period as a list row linking to its filing workspace.
+	// One VAT, Corporate Tax or excise period as a list row linking to its filing workspace.
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
 	import type { FilingSummary } from '#lib/types.ts';
@@ -22,7 +22,7 @@
 <a class="list-item row" href="/c/{cid}/tax/{f.kind}/{f.period_start}">
 	<span class="grow stack tight">
 		<span class="strong">
-			{#if showKind}{f.kind === 'vat' ? t('tx.vat_return') : t('tx.ct_return')} · {/if}{t('tx.period', { from: date(f.period_start), to: date(f.period_end) })}
+			{#if showKind}{f.kind === 'vat' ? t('tx.vat_return') : f.kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return')} · {/if}{t('tx.period', { from: date(f.period_start), to: date(f.period_end) })}
 		</span>
 		<span class="small muted">{t('tx.due', { date: date(f.due_date) })}{#if left} · <span class:late={f.days_left < 0}>{left}</span>{/if}</span>
 	</span>

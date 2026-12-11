@@ -11,10 +11,11 @@ exchange rate. Code: `backend/src/ledger.rs`; UI: **Accounting** (`/c/:cid/accou
 
 Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Accrued income,
 1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1500 Property and equipment,
-1590 Accumulated depreciation, 2000 Payables, 2100 VAT payable, 2200 Salaries payable,
+1590 Accumulated depreciation, 2000 Payables, 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries payable,
 2300 Gratuity provision, 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
 2600 Corporate Tax payable, 3000 Share capital, 3100 Retained earnings, 3200 Owner drawings,
-4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 6100–7900 operating
+4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 5150 Excise tax, 5160 Digital
+tax stamps ([EXCISE.md](EXCISE.md#ledger)), 6100–7900 operating
 costs (one per expense category, 7200 Depreciation, 7250 Capital purchases expensed on the cash
 basis), 8000 Corporate Tax. Admins add custom 4-digit accounts; the first digit fixes the type
 (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).

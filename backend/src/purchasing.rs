@@ -824,6 +824,7 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
             expense_id: None,
             reason: Some(po.number.clone()),
             location_id: Some(location),
+            ..Default::default()
         };
         movements.push(items::record_movement(st, ctx, item, m).await?);
     }

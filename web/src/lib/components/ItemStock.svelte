@@ -9,14 +9,16 @@
 	import type { Expense } from '#lib/types.ts';
 	import type { ItemDetail } from '#lib/items.ts';
 	import { locName, type Locations } from '#lib/inventory.ts';
+	import { ADJUSTMENT_EVENTS, RECEIPT_EVENTS } from '#lib/excise.ts';
 	import Field from './Field.svelte';
+	import Picker from './Picker.svelte';
 	import Icon from './Icon.svelte';
 
 	let { cid, item, onchange }: { cid: string; item: ItemDetail; onchange: (i: ItemDetail) => void } = $props();
 
 	type Mode = 'receipt' | 'adjustment' | 'opening' | null;
 	let mode = $state<Mode>(null);
-	let f = $state({ date: today(), quantity: '', unit_cost: '', expense_id: '', reason: '', location_id: '' });
+	let f = $state({ date: today(), quantity: '', unit_cost: '', expense_id: '', reason: '', location_id: '', excise: '', permit_no: '' });
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -46,7 +48,16 @@
 		mode = m;
 		errors = {};
 		error = '';
-		f = { date: today(), quantity: '', unit_cost: item.cost ?? item.stock?.average ?? '', expense_id: '', reason: '', location_id: locs?.default_location_id ?? '' };
+		f = {
+			date: today(),
+			quantity: '',
+			unit_cost: item.cost ?? item.stock?.average ?? '',
+			expense_id: '',
+			reason: '',
+			location_id: locs?.default_location_id ?? '',
+			excise: '',
+			permit_no: ''
+		};
 		if (m === 'receipt' && !expenses.length) {
 			try {
 				expenses = (await get<Expense[]>(`/api/companies/${cid}/expenses`)).slice(0, 50);
@@ -62,7 +73,8 @@
 			date: isDate(f.date) ? null : 'invalid_date',
 			quantity: !f.quantity.trim() ? 'required' : isDecimal(f.quantity, 4, signed) && Number(f.quantity) !== 0 && (signed || Number(f.quantity) > 0) ? null : 'invalid_decimal',
 			unit_cost: signed ? null : !f.unit_cost.trim() ? 'required' : isDecimal(f.unit_cost, 4) ? null : 'invalid_decimal',
-			reason: signed ? length(f.reason, 1, 500) : null
+			reason: signed ? length(f.reason, 1, 500) : null,
+			excise: signed && f.excise && Number(f.quantity) >= 0 ? 'invalid' : null
 		});
 	}
 
@@ -80,7 +92,9 @@
 				unit_cost: mode === 'adjustment' ? undefined : f.unit_cost.trim(),
 				expense_id: mode === 'receipt' && f.expense_id ? f.expense_id : undefined,
 				reason: f.reason.trim() || undefined,
-				location_id: f.location_id || undefined
+				location_id: f.location_id || undefined,
+				excise: item.excise && mode !== 'opening' ? f.excise || undefined : undefined,
+				permit_no: item.excise && f.excise === 'import' ? f.permit_no.trim() || undefined : undefined
 			};
 			onchange(await post<ItemDetail>(`/api/companies/${cid}/items/${item.id}/movements`, body));
 			toast(t('items.recorded'));
@@ -92,6 +106,13 @@
 			busy = false;
 		}
 	}
+
+	// Excise goods: what the movement is for excise (docs/EXCISE.md "Taxable events").
+	const exciseOpts = $derived(
+		mode === 'receipt'
+			? [{ value: '', label: t('ex.ev.purchase'), hint: t('ex.evh.purchase') }, ...RECEIPT_EVENTS.map((e) => ({ value: e, label: tc('ex.ev', e), hint: tc('ex.evh', e) }))]
+			: [{ value: '', label: t('ex.ev.other'), hint: t('ex.evh.other') }, ...ADJUSTMENT_EVENTS.map((e) => ({ value: e, label: tc('ex.ev', e), hint: tc('ex.evh', e) }))]
+	);
 
 	const docLink = (m: ItemDetail['movements'][number]) =>
 		m.kind === 'sale' || m.kind === 'return'
@@ -169,6 +190,14 @@
 			{/if}
 			{#if mode === 'adjustment'}
 				<Field id="mv-reason" label={t('items.reason')} bind:value={f.reason} maxlength={500} error={errors.reason} />
+			{/if}
+			{#if item.excise && mode !== 'opening'}
+				<div class="grid c2">
+					<Picker id="mv-excise" label={t('ex.event')} bind:value={f.excise} options={exciseOpts} error={errors.excise} />
+					{#if f.excise === 'import'}
+						<Field id="mv-permit" label={t('ex.permit_no')} bind:value={f.permit_no} optional maxlength={20} dir="ltr" error={errors.permit_no} />
+					{/if}
+				</div>
 			{/if}
 			<div class="row end">
 				<button type="button" class="btn" onclick={() => (mode = null)}>{t('common.cancel')}</button>

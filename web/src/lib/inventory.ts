@@ -1,7 +1,17 @@
 // Inventory across locations (backend/src/inventory.rs, docs/ITEMS.md "Locations").
 import type { Supplier } from './purchasing.ts';
 
-export type Location = { id: string; main: boolean; name: string; code?: string | null; address?: string | null; archived: boolean };
+export type Location = {
+	id: string;
+	main: boolean;
+	name: string;
+	code?: string | null;
+	address?: string | null;
+	archived: boolean;
+	/** FTA number of the designated zone this location is (docs/EXCISE.md). */
+	designated_zone?: string | null;
+	zone_customs?: boolean;
+};
 /** `default_location_id`: this member's default, what new documents start with. */
 export type Locations = { locations: Location[]; default_location_id: string };
 export type InventorySettings = { default_location_id?: string | null; member_locations: Record<string, string> };

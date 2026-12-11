@@ -47,6 +47,7 @@ pub mod acct {
     pub const ACCUMULATED_DEPRECIATION: &str = "1590";
     pub const PAYABLES: &str = "2000";
     pub const VAT_OUTPUT: &str = "2100";
+    pub const EXCISE_PAYABLE: &str = "2150";
     pub const SALARIES_PAYABLE: &str = "2200";
     pub const GRATUITY_PROVISION: &str = "2300";
     pub const DEFERRED_REVENUE: &str = "2400";
@@ -59,6 +60,8 @@ pub mod acct {
     pub const OTHER_INCOME: &str = "4100";
     pub const COST_OF_SALES: &str = "5000";
     pub const STOCK_ADJUSTMENTS: &str = "5100";
+    pub const EXCISE_TAX: &str = "5150";
+    pub const TAX_STAMPS: &str = "5160";
     pub const RENT: &str = "6100";
     pub const UTILITIES: &str = "6200";
     pub const SALARIES: &str = "6300";
@@ -101,6 +104,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::ACCUMULATED_DEPRECIATION, "Accumulated depreciation", AccountType::Asset),
     (acct::PAYABLES, "Accounts payable", AccountType::Liability),
     (acct::VAT_OUTPUT, "VAT payable (output)", AccountType::Liability),
+    (acct::EXCISE_PAYABLE, "Excise tax payable", AccountType::Liability),
     (acct::SALARIES_PAYABLE, "Salaries payable", AccountType::Liability),
     (acct::GRATUITY_PROVISION, "End-of-service gratuity provision", AccountType::Liability),
     (acct::DEFERRED_REVENUE, "Deferred revenue and customer advances", AccountType::Liability),
@@ -113,6 +117,8 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::OTHER_INCOME, "Other income", AccountType::Income),
     (acct::COST_OF_SALES, "Cost of sales", AccountType::Expense),
     (acct::STOCK_ADJUSTMENTS, "Stock adjustments", AccountType::Expense),
+    (acct::EXCISE_TAX, "Excise tax", AccountType::Expense),
+    (acct::TAX_STAMPS, "Digital tax stamps", AccountType::Expense),
     (acct::RENT, "Rent", AccountType::Expense),
     (acct::UTILITIES, "Utilities", AccountType::Expense),
     (acct::SALARIES, "Salaries and wages", AccountType::Expense),
@@ -136,6 +142,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
 pub fn expense_account(category: &str) -> &'static str {
     match category {
         "cost_of_sales" => acct::COST_OF_SALES,
+        "tax_stamps" => acct::TAX_STAMPS,
         "rent" => acct::RENT,
         "utilities" => acct::UTILITIES,
         "salaries" => acct::SALARIES,
@@ -262,8 +269,10 @@ async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettings) -> A
 }
 
 pub fn chart(s: &LedgerSettings) -> Vec<Account> {
+    // A custom account keeps a code the default chart took later (2150, 5150, 5160 came with excise).
     let mut all: Vec<Account> = DEFAULT_ACCOUNTS
         .iter()
+        .filter(|(code, _, _)| !s.accounts.iter().any(|a| a.code == *code))
         .map(|(code, name, kind)| Account {
             code: code.to_string(),
             name: name.to_string(),

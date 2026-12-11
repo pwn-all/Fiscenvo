@@ -228,6 +228,11 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   file and the books ([details](docs/PAYROLL.md)).
 - **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance
   ([details](docs/FAF.md)).
+- **UAE Excise Tax** for importers, producers, stockpilers and designated-zone warehouse keepers: excise
+  goods with the 2026 rates (sugar bands for sweetened drinks, minimum prices for tobacco), duty-suspended
+  designated zones, imports, production, releases and deductions read from stock, the monthly EX200 return
+  with its EX201/EX202A/EX202B/EX203 lines, ledger postings, digital tax stamp records with a release rule,
+  and the Excise FAF ([details](docs/EXCISE.md)).
 
 **Payments**
 
@@ -454,7 +459,8 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/migrate.rs                      moving from Zoho Books, QuickBooks Online, Xero and Tally
   src/bankfeeds.rs, webhooks.rs       bank bridge client; signed outbound webhooks
   src/messengers.rs, practice.rs      Telegram and WhatsApp; the accountant's practice view
-  src/faf.rs, payroll/import.rs       FTA Audit File; payroll register import
+  src/faf.rs, payroll/import.rs       FTA Audit File (VAT and Excise); payroll register import
+  src/excise.rs                       Excise Tax: goods, events, EX200 return, digital tax stamps
   migrations/                         PostgreSQL schema
   tests/                              end-to-end API tests (real database)
 web/              SvelteKit PWA (Svelte 5, TypeScript, no UI framework)
@@ -511,6 +517,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Moving from Zoho Books, QuickBooks Online, Xero and Tally with opening balances and history
 - [x] Live bank feeds through a bank bridge (provider adapters are distributed separately)
 - [x] Webhooks for Zapier, Make and n8n; practice view for accountants; payroll register import; FAF
+- [x] Excise Tax: designated zones, EX200 return, digital tax stamp records, Excise FAF
 - [x] Zapier and Make apps with instant triggers (REST hooks) and actions
 - [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example

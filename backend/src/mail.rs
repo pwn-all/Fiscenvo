@@ -232,10 +232,10 @@ pub fn access_lost(user: &str, link: &str) -> (String, String) {
 }
 
 fn kind_label(kind: &str) -> (&'static str, &'static str) {
-    if kind == "vat" {
-        ("VAT return", "إقرار ضريبة القيمة المضافة")
-    } else {
-        ("Corporate Tax return", "إقرار ضريبة الشركات")
+    match kind {
+        "vat" => ("VAT return", "إقرار ضريبة القيمة المضافة"),
+        "excise" => ("Excise Tax return", "إقرار الضريبة الانتقائية"),
+        _ => ("Corporate Tax return", "إقرار ضريبة الشركات"),
     }
 }
 
