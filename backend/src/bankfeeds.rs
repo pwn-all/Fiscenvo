@@ -471,17 +471,23 @@ async fn accounts(
 ) -> AppResult<Json<Value>> {
     session_admin(&ctx)?;
     let lease = sync_lease(&st, id).await?;
-    let mut f = load(&st, &ctx, id).await?;
+    let res = load_accounts(&st, &ctx, id).await;
+    lease.release().await; // on errors too: the next edit may follow at once
+    let f = res?;
+    Ok(Json(out(&f, &bank::account_names(&st, &ctx).await?)))
+}
+
+async fn load_accounts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Feed> {
+    let mut f = load(st, ctx, id).await?;
     let body = json!({ "provider": f.provider, "connection": connected(&f)? });
-    let v = match call(&st, Method::POST, "/v1/accounts", Some(&body)).await {
+    let v = match call(st, Method::POST, "/v1/accounts", Some(&body)).await {
         Ok(v) => v,
-        Err(e) => return Err(failed(&st, &ctx, &mut f, e).await),
+        Err(e) => return Err(failed(st, ctx, &mut f, e).await),
     };
     refresh(&mut f.data, &v);
     f.data.accounts = serde_json::from_value(v["accounts"].clone()).unwrap_or_default();
-    save(&st, &ctx, &f).await?;
-    lease.release().await; // now, not in the background: the next edit may follow at once
-    Ok(Json(out(&f, &bank::account_names(&st, &ctx).await?)))
+    save(st, ctx, &f).await?;
+    Ok(f)
 }
 
 #[derive(Deserialize)]
@@ -498,8 +504,20 @@ async fn mapping(
 ) -> AppResult<Json<Value>> {
     session_admin(&ctx)?;
     let lease = sync_lease(&st, id).await?;
-    let mut f = load(&st, &ctx, id).await?;
-    let banks = bank::account_names(&st, &ctx).await?;
+    let res = save_mapping(&st, &ctx, id, req).await;
+    lease.release().await; // on errors too: the next edit may follow at once
+    let (f, banks) = res?;
+    Ok(Json(out(&f, &banks)))
+}
+
+async fn save_mapping(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    req: MappingIn,
+) -> AppResult<(Feed, Vec<(Uuid, String, String)>)> {
+    let mut f = load(st, ctx, id).await?;
+    let banks = bank::account_names(st, ctx).await?;
     let mut e = crate::validate::Errors::default();
     for (ext, app) in &req.mapping {
         let Some(account) = f.data.accounts.iter().find(|a| &a.id == ext) else {
@@ -528,7 +546,7 @@ async fn mapping(
         f.data.handover.remove(&ext);
         match app {
             Some(app) => {
-                if let Some(last) = bank::last_line_date(&st, &ctx, app).await? {
+                if let Some(last) = bank::last_line_date(st, ctx, app).await? {
                     f.data.handover.insert(ext.clone(), (last + time::Duration::days(1)).to_string());
                 }
                 f.data.mapping.insert(ext, app);
@@ -538,9 +556,8 @@ async fn mapping(
             }
         }
     }
-    save(&st, &ctx, &f).await?;
-    lease.release().await;
-    Ok(Json(out(&f, &banks)))
+    save(st, ctx, &f).await?;
+    Ok((f, banks))
 }
 
 /// Records a bridge failure on the connection: an expired consent or refused credentials need the
@@ -576,6 +593,12 @@ async fn sync_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value>
     let Some(lease) = crate::try_lock(&st.db, &format!("bankfeed:{id}")).await? else {
         return Ok(json!({ "skipped": "busy" }));
     };
+    let res = sync_locked(st, ctx, id).await;
+    lease.release().await; // on errors too: the next edit may follow at once
+    res
+}
+
+async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     let mut f = load(st, ctx, id).await?;
     connected(&f)?;
     let today = invoices::today();
@@ -652,7 +675,6 @@ async fn sync_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value>
     f.last_sync_at = Some(at);
     f.data.last = Some(json!({ "at": rfc3339(at), "accounts": results }));
     save(st, ctx, &f).await?;
-    lease.release().await;
     ctx.audit(
         &st.db,
         "bankfeed.synced",
