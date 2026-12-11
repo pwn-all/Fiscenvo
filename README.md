@@ -281,7 +281,9 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - **Online card payments through Stripe**: one click creates a payment link for the amount due (card,
   Apple Pay, Google Pay), printed on the invoice as *Pay online*. Payments are recorded automatically,
   without webhooks: the app checks Stripe when invoices are opened. A link accepts one payment and is
-  switched off when a manual payment (for example a bank transfer) changes the amount due.
+  switched off when a manual payment (for example a bank transfer) changes the amount due. A credit note
+  can refund an online payment back to the card it came from, through Stripe or the payment plugin that
+  took it; the refund is recorded once the provider confirms it.
 
 **Data management**
 

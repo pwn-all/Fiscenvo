@@ -1031,8 +1031,11 @@ pub async fn payment_create(
         json!({ "name": c.data.legal_name(), "email": c.data.email, "phone": c.data.phone,
                 "address": c.data.address, "since": c.created_at })
     });
+    // The due date, today (UAE) and the time: providers want an absolute link expiry, and plugins have no clock.
     let mut input = json!({ "invoice_id": inv.id, "number": inv.number, "amount": due.to_string(), "currency": currency,
-                            "description": format!("Invoice {}", inv.number.clone().unwrap_or_default()), "buyer": buyer });
+                            "description": format!("Invoice {}", inv.number.clone().unwrap_or_default()), "buyer": buyer,
+                            "due_date": inv.doc.input.due_date, "today": crate::invoices::today().to_string(),
+                            "now": rfc3339(OffsetDateTime::now_utc()) });
     let trigger = match &session {
         Some(s) => {
             input["return_url"] = json!(s.return_url);
@@ -1091,6 +1094,41 @@ pub async fn payment_capture(
                         "now": rfc3339(OffsetDateTime::now_utc()) });
     let out = runtime::call(st, ctx, &i, "payment_capture", &input, Trigger::View, None).await?;
     Ok(runtime::paid(&out.value, currency)?.filter(|p| !p.3 && p.0 == reference).map(|(r, a, d, _)| (r, a, d)))
+}
+
+/// A payment provider that may also refund through its provider (`payments.refund`).
+pub async fn refund_provider(st: &AppState, ctx: &CompanyCtx, install: &str) -> AppResult<Install> {
+    let i = provider(st, ctx, install, "payments.provider").await?;
+    if !i.has("payments.refund") {
+        return Err(AppError::conflict(
+            "refund_unavailable",
+            "This payment plugin may not refund (allow it in Settings → Plugins)",
+        ));
+    }
+    Ok(i)
+}
+
+/// `payment_refund`: `input` is `{ reference, amount, currency, reason?, refund_id, refund_reference? }`.
+/// Asked again with the same `refund_id` until it answers `refunded` or `failed` (`poll`: as showing,
+/// read-only), so the plugin must never refund twice for one `refund_id`. Answers `(status,
+/// refund_reference, message)`.
+pub async fn payment_refund(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    install: &str,
+    input: &Value,
+    poll: bool,
+) -> AppResult<(String, Option<String>, Option<String>)> {
+    let i = refund_provider(st, ctx, install).await?;
+    // The member asked for this refund, not for other critical changes the plugin might try meanwhile.
+    let trigger = if poll { Trigger::View } else { Trigger::Member { confirmed: false } };
+    let out = runtime::call(st, ctx, &i, "payment_refund", input, trigger, None).await?;
+    let v = &out.value;
+    let status = v["status"].as_str().filter(|s| ["refunded", "pending", "failed"].contains(s));
+    let status = status.ok_or_else(|| runtime_failed("The payment plugin returned no refund status"))?;
+    let reference = v["refund_reference"].as_str().map(str::trim).filter(|r| !r.is_empty() && r.chars().count() <= 200);
+    let message = v["message"].as_str().map(|m| m.chars().take(300).collect());
+    Ok((status.to_string(), reference.map(str::to_string), message))
 }
 
 /// Checks that an install can be the company's filing integrator (Settings → Tax).

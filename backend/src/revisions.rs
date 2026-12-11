@@ -114,7 +114,7 @@ pub async fn track<A: Serialize>(
     record(db, ctx, kind, id, before.as_ref(), after).await
 }
 
-/// Revisions go with their record when it is deleted for good (trash purge, an undone bank import).
+/// Revisions go with their record when it is deleted for good (trash purge).
 pub async fn forget(db: &sqlx::PgPool, ids: &[Uuid]) -> AppResult<()> {
     if !ids.is_empty() {
         sqlx::query("DELETE FROM revisions WHERE record_id = ANY($1)").bind(ids).execute(db).await?;
