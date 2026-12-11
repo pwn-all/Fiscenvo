@@ -4513,4 +4513,9 @@ export const es: Record<string, string> = {
   "plg.host_named": "Solo se permitirá {host}.",
   "v.host_invalid":
     "Solo un nombre: letras minúsculas, dígitos y guiones, que no aparezcan al principio ni al final.",
+  "plg.claims": "Afirma ser: {publisher} (sin verificar)",
+  "err.not_newer":
+    "Esta versión no es más reciente que la que tiene instalada. Para volver a una versión anterior, desinstale primero el complemento.",
+  "err.plugin_busy":
+    "Este complemento ya se está ejecutando. Inténtelo de nuevo dentro de un momento.",
 };

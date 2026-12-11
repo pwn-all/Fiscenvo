@@ -4143,4 +4143,8 @@ export const zh: Record<string, string> = {
   "plg.host_named": "仅允许使用{host}。",
   "v.host_invalid":
     "只能填写一个名称：小写字母、数字和连字符，连字符不能在开头或结尾。",
+  "plg.claims": "宣称：{publisher}（未经验证）",
+  "err.not_newer":
+    "此版本不比已安装的版本更新。若要恢复到旧版本，请先卸载该插件。",
+  "err.plugin_busy": "该插件正在运行。请稍后再试。",
 };
