@@ -1,7 +1,7 @@
 {
   "id": "ae.fiscenvo.paymennt",
   "name": "Paymennt payments",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
     "en": "Card payments through Paymennt: Pay online on an invoice creates a Paymennt payment link for the amount due, valid for 7 days, and the payment is recorded on the invoice once Paymennt reports it paid. A credit note can refund the payment to the card it came from.",

@@ -256,6 +256,24 @@ fn failed(message: String) -> RefundAnswer {
     RefundAnswer { status: RefundStatus::Failed, refund_reference: None, message: Some(message) }
 }
 
+/// What an earlier ask about this refund left in storage: Mamo's answer, or, sent with the answer lost or
+/// accepted without its refund showing (also a 1.1.0 marker), `pending` for an admin to check. A refund of
+/// the same amount listed since could be another one (another credit note's, or made in the dashboard),
+/// and Mamo forgets idempotency keys after about 7 days, so the refund is neither guessed nor sent again.
+/// `None`: never sent.
+fn earlier(marker: &Value, link: &str) -> Option<RefundAnswer> {
+    if marker.is_null() {
+        return None;
+    }
+    let kept = serde_json::from_value::<RefundAnswer>(marker["answer"].clone()).ok();
+    Some(kept.filter(|a| a.status != RefundStatus::Pending || a.refund_reference.is_some()).unwrap_or_else(|| {
+        let why = format!(
+            "Mamo's answer to this refund was lost or named no refund, so it is not known whether it was made: check payment link {link} in the Mamo dashboard"
+        );
+        RefundAnswer { status: RefundStatus::Pending, refund_reference: None, message: Some(why) }
+    }))
+}
+
 #[plugin_fn]
 pub fn payment_create(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     let body = link_body(&input).map_err(Error::msg)?;
@@ -286,6 +304,13 @@ pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundA
         Ok(minor) => minor,
         Err(why) => return Ok(Json(failed(why))),
     };
+    let slot = format!("refund_{}", input.refund_id);
+    let kept = earlier(&fiscenvo::storage_get(&slot)?, &input.reference);
+    // The refund's id (from Fiscenvo, or kept from an answer that never reached it) is read for its state.
+    let known = input.refund_reference.clone().or_else(|| kept.as_ref()?.refund_reference.clone());
+    if let (None, Some(kept)) = (&known, kept) {
+        return Ok(Json(kept));
+    }
     let link = call("GET", &format!("/links/{}", input.reference), None)?;
     // A refund leaves the payment captured: none means none was ever refunded.
     let Some(payment_id) = captured_payment(&link) else {
@@ -293,50 +318,45 @@ pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundA
     };
     let path = format!("/payments/{payment_id}");
     let payment = call("GET", &path, None)?;
-    // shortcut: markers are never pruned (about 100 bytes each in the 256 KiB storage), prune old ones
-    // when a company makes thousands of Mamo refunds.
-    let slot = format!("refund_{}", input.refund_id);
-    let marker = fiscenvo::storage_get(&slot)?;
-    let before: Option<Vec<String>> = serde_json::from_value(marker["before"].clone()).ok();
-    if let Some(id) = ours(&payment, input.refund_reference.as_deref(), before.as_deref(), minor) {
-        return Ok(Json(listed_answer(&payment, &id)));
-    }
-    if input.refund_reference.is_some() || marker["accepted"] == true {
-        let message = "Mamo accepted the refund and has not made it yet (it waits until your Mamo balance covers it)";
-        let refund_reference = input.refund_reference.clone();
-        return Ok(Json(RefundAnswer {
-            status: RefundStatus::Pending,
-            refund_reference,
-            message: Some(message.into()),
+    if let Some(known) = known {
+        return Ok(Json(match ours(&payment, Some(&known), None, minor) {
+            Some(id) => listed_answer(&payment, &id),
+            None => RefundAnswer {
+                status: RefundStatus::Pending,
+                refund_reference: Some(known),
+                message: Some(
+                    "Mamo accepted the refund and has not made it yet (it waits until your Mamo balance covers it)"
+                        .into(),
+                ),
+            },
         }));
     }
     if let Err(why) = refundable(&payment, minor, &input.currency) {
         return Ok(Json(failed(why)));
     }
-    fiscenvo::storage_set(&slot, json!({ "before": refund_ids(&payment), "accepted": false }))?;
+    // shortcut: markers are never pruned (about 100 bytes each in the 256 KiB storage), prune old ones
+    // when a company makes thousands of Mamo refunds. Written first: asked again, it is never sent twice.
+    fiscenvo::storage_set(&slot, json!({ "sent": true }))?;
     let r = send("POST", &format!("{path}/refunds"), Some(&refund_body(minor)), Some(&input.refund_id))?;
-    let accepted = || fiscenvo::storage_set(&slot, json!({ "before": refund_ids(&payment), "accepted": true }));
-    match r.status {
+    let answer = match r.status {
         200..=299 => {
             let mut answer = created_answer(&r.json()?);
-            if answer.status != RefundStatus::Failed {
-                accepted()?;
-                // Mamo's answer names no refund: its id is the new one on the payment, when listed yet.
-                if let Ok(after) = call("GET", &path, None) {
-                    answer.refund_reference = ours(&after, None, Some(&refund_ids(&payment)), minor);
-                }
+            // Mamo's answer names no refund: ours is the new one on the payment right after this very request
+            // (one refund of an invoice at a time), when listed yet.
+            if answer.status != RefundStatus::Failed
+                && let Ok(after) = call("GET", &path, None)
+            {
+                answer.refund_reference = ours(&after, None, Some(&refund_ids(&payment)), minor);
             }
-            Ok(Json(answer))
-        }
-        // The same key again: Mamo made the refund or is making it.
-        409 => {
-            accepted()?;
-            Ok(Json(RefundAnswer { status: RefundStatus::Pending, refund_reference: None, message: None }))
+            answer
         }
         // Mamo: "any other error: nothing was processed".
-        400 | 401 | 403 | 404 | 422 => Ok(Json(failed(api_error(r.status, &r.body)))),
-        _ => Err(Error::msg(api_error(r.status, &r.body)).into()),
-    }
+        400 | 401 | 403 | 404 | 422 => failed(api_error(r.status, &r.body)),
+        // 409 (the key used before) and anything else: not known whether Mamo refunded.
+        _ => return Err(Error::msg(api_error(r.status, &r.body)).into()),
+    };
+    fiscenvo::storage_set(&slot, json!({ "answer": answer }))?;
+    Ok(Json(answer))
 }
 
 #[cfg(test)]
@@ -583,6 +603,31 @@ mod tests {
         assert_eq!(created_answer(&json!({})).status, RefundStatus::Pending, "unknown is never failed");
         let blocked = r#"{"messages":["See errors"],"error_code":"VALIDATION_ERROR","errors":["Amount must be less than AED 0.00"]}"#;
         assert_eq!(api_error(422, blocked), "Mamo answered 422: Amount must be less than AED 0.00");
+    }
+
+    #[test]
+    fn asked_again_a_refund_is_never_sent_twice_nor_guessed() {
+        let link = "MB-LINK-7A8B9C0D1E";
+        assert!(earlier(&Value::Null, link).is_none(), "never sent: send it");
+        // Mamo's answer was kept: its refund id is read again, a refusal or a success repeated.
+        let mut named = created_answer(&json!({ "refund_status": "pending" }));
+        named.refund_reference = Some("REFUND-1A2B3C4D5E".into());
+        let kept = earlier(&json!({ "answer": named }), link).unwrap();
+        assert_eq!(kept.refund_reference.as_deref(), Some("REFUND-1A2B3C4D5E"));
+        for done in
+            [failed("Mamo answered 422: too much".into()), created_answer(&json!({ "refund_status": "success" }))]
+        {
+            let status = done.status;
+            assert_eq!(earlier(&json!({ "answer": done }), link).unwrap().status, status);
+        }
+        // Sent with its answer lost, accepted without its refund showing, or a 1.1.0 marker: pending for an
+        // admin, even with a new refund of the same amount on the payment now.
+        let unnamed = created_answer(&json!({ "refund_status": "initiated" }));
+        for lost in [json!({ "sent": true }), json!({ "answer": unnamed }), json!({ "before": [], "accepted": true })] {
+            let a = earlier(&lost, link).unwrap();
+            assert_eq!((a.status, a.refund_reference), (RefundStatus::Pending, None), "{lost}");
+            assert!(a.message.unwrap().contains(&format!("check payment link {link} in the Mamo dashboard")));
+        }
     }
 
     #[test]

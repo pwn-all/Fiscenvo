@@ -66,12 +66,17 @@ Mamo refunds that payment ([Refunds](../PLUGINS.md#refunds-to-the-original-payme
 - It calls [Refund payment](https://docs.mamopay.com/reference/post_payments-paymentid-refunds)
   (`POST /payments/{id}/refunds`) with the amount of this refund as a decimal number in major units
   (AED 10.50 → `10.5`). Mamo takes several partial refunds, up to what was captured.
-- **Never twice.** Before the call the plugin keeps, in its own storage, the refunds the payment already
-  has, and sends Fiscenvo's refund id as the
-  [`Idempotency-Key`](https://docs.mamopay.com/reference/idempotency). Asked again without Mamo's refund id
-  (an answer lost on the way), a new refund of that amount on the payment is taken as this one; a repeat
-  Mamo answers with `409` (it made the refund or is making it) is waited for; only a call that never
-  reached Mamo is made again, with the same key.
+- **Never twice.** The plugin sends Fiscenvo's refund id as the
+  [`Idempotency-Key`](https://docs.mamopay.com/reference/idempotency), marks it in its own storage before
+  the call and keeps Mamo's answer there: Mamo's answer names no refund, so right after the call the plugin
+  reads the payment and takes the new refund of this amount as ours (Fiscenvo makes one refund of an invoice
+  at a time); asked again, it reads that refund by its id and sends nothing. A refund whose answer never
+  came stays pending with a message to check it in the Mamo dashboard: there is no way to tell it from
+  another refund of the same payment (another credit note's, or one made by hand), so it is never guessed
+  and never sent again. Fiscenvo keeps its amount held meanwhile. The same goes for a refund Mamo
+  accepted that the payment did not list yet, and for a `409`. Mamo keeps an idempotency key only about 7
+  days, so the call is never repeated. (Changed in 1.1.1: 1.1.0 took a new refund of the same amount for
+  this one later, or repeated the call.)
 - Status: Mamo's `success` is refunded (recorded on the credit note); `pending` (Mamo waits until your Mamo
   balance covers the refund) and `initiated` are asked again when someone opens the credit note; `failed`
   and `empty` (the payment was not captured) record nothing. Other refusals of the call (`400`, `403`,
@@ -96,8 +101,5 @@ Mamo refunds that payment ([Refunds](../PLUGINS.md#refunds-to-the-original-payme
   keeps checking it for a day. Delete it in the Mamo dashboard if needed.
 - Refunds are not tested against Mamo either. Mamo reports one refund status per payment, not per
   refund: with several refunds on a payment, the plugin records ours on `success`, fails it only when it
-  is the payment's one refund, and otherwise leaves it pending (check it in the Mamo dashboard). Mamo keeps
-  an idempotency key about 7 days and shows a refund waiting for your balance as `No refund`; a refund
-  whose call ended without an answer and still waits for your balance after 7 days could be made again. A refund of the same
-  payment and amount made by hand in the Mamo dashboard while Fiscenvo's is unanswered could be taken for
-  Fiscenvo's.
+  is the payment's one refund, and otherwise leaves it pending (check it in the Mamo dashboard). Mamo
+  shows a refund waiting for your balance as `No refund`.

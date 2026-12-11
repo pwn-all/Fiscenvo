@@ -213,9 +213,11 @@ fn days_in(y: i64, m: i64) -> i64 {
 }
 
 // Refunds: Paymennt's refund (`POST /checkout/{id}/refund`) answers with the checkout and its
-// `totalRefunded`; a refund has no id of its own and no documented idempotency. So before asking, the
-// plugin keeps the checkout's refunded total under `refund_<refund_id>` in its storage: asked again, a
-// total grown by at least the amount since then means the refund was made.
+// `totalRefunded`; a refund has no id of its own and no documented idempotency. So the plugin marks
+// `refund_<refund_id>` in its storage before asking and keeps Paymennt's answer there once it has one:
+// asked again, it repeats that answer. When the answer never came, it is not known whether Paymennt
+// refunded, and a grown total proves nothing (another refund of the checkout, or one made by hand, grows
+// it too), so the refund stays pending for an admin to check in the Paymennt dashboard; never sent twice.
 
 /// Fiscenvo's refund id (a UUID).
 fn is_uuid(s: &str) -> bool {
@@ -225,15 +227,18 @@ fn is_uuid(s: &str) -> bool {
             .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
 }
 
-/// The checkout's refunded total in minor units (`None` when Paymennt does not say: nothing can be told).
-fn refunded_minor(checkout: &Value) -> Option<u64> {
-    let x = checkout["result"]["totalRefunded"].as_f64().filter(|x| x.is_finite() && *x >= 0.0)?;
-    Some((x * 100.0).round() as u64)
-}
-
-/// Whether this refund was made: the refunded total grew by at least its amount since the marker.
-fn made(before: Option<u64>, now: u64, amount: u64) -> bool {
-    before.is_some_and(|b| now >= b.saturating_add(amount))
+/// What an earlier ask about this refund left in storage: Paymennt's answer, or (sent, the answer lost,
+/// also a 1.1.0 marker) `pending` for an admin to check; `None` when it was never sent.
+fn earlier(marker: &Value, checkout: &str) -> Option<RefundAnswer> {
+    if marker.is_null() {
+        return None;
+    }
+    Some(serde_json::from_value(marker["answer"].clone()).unwrap_or_else(|_| {
+        let why = format!(
+            "Paymennt's answer to this refund was lost, so it is not known whether Paymennt made it: check checkout {checkout} in the Paymennt dashboard"
+        );
+        answer(RefundStatus::Pending, None, Some(why))
+    }))
 }
 
 /// Why a checkout cannot be refunded as asked, if so (statuses as `checkout_status` reads them).
@@ -350,16 +355,11 @@ pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundA
         return fail("Not a Paymennt checkout or refund");
     }
     let (checkout, slot) = (input.reference.as_str(), format!("refund_{}", input.refund_id));
+    if let Some(known) = earlier(&fiscenvo::storage_get(&slot)?, checkout) {
+        return Ok(Json(known));
+    }
     let api = Api::load()?;
     let (v, _) = api.call("GET", &format!("/checkout/{checkout}"), None)?;
-    let now =
-        refunded_minor(&v).ok_or_else(|| Error::msg("Paymennt did not say how much of the checkout is refunded"))?;
-    if made(fiscenvo::storage_get(&slot)?.as_u64(), now, amount) {
-        return Ok(Json(answer(RefundStatus::Refunded, Some(&input.refund_id), None)));
-    }
-    if input.refund_reference.is_some() {
-        return Err(Error::msg("Paymennt does not show this refund yet").into());
-    }
     if let Some(why) = not_refundable(&v, &input.currency) {
         return fail(&why);
     }
@@ -367,10 +367,12 @@ pub fn payment_refund(Json(input): Json<PaymentRefund>) -> FnResult<Json<RefundA
     let note: String = note.chars().take(200).collect();
     let (path, body) = refund_request(checkout, amount, &input.currency, &note, &input.refund_id);
     // shortcut: markers are never pruned (about 60 bytes each in the 256 KiB storage), prune by age once
-    // a company makes thousands of Paymennt refunds. Written first: an answer lost on the way is found again.
-    fiscenvo::storage_set(&slot, json!(now))?;
+    // a company makes thousands of Paymennt refunds. Written first: asked again, it is never sent twice.
+    fiscenvo::storage_set(&slot, json!({ "sent": true }))?;
     let (status, v, _) = api.send("POST", &path, Some(&body.to_string()))?;
-    Ok(Json(refund_reply(status, &v, &input.refund_id).map_err(Error::msg)?))
+    let reply = refund_reply(status, &v, &input.refund_id).map_err(Error::msg)?;
+    fiscenvo::storage_set(&slot, json!({ "answer": reply }))?;
+    Ok(Json(reply))
 }
 
 #[cfg(test)]
@@ -499,15 +501,27 @@ mod tests {
     const RID: &str = "0193b4f2-7c1e-7a7b-9f3e-2b1c4d5e6f70";
 
     #[test]
-    fn refunds_are_told_apart_by_the_refunded_total() {
+    fn refund_ids_are_uuids() {
         assert!(is_uuid(RID) && !is_uuid("0193b4f2-7c1e-7a7b-9f3e-2b1c4d5e6f7") && !is_uuid(&RID.replace('-', "x")));
-        let paid = checkout(json!({ "status": "Paid", "totalRefunded": 0.0 }));
-        assert_eq!(refunded_minor(&paid), Some(0));
-        assert_eq!(refunded_minor(&checkout(json!({ "totalRefunded": 250.5 }))), Some(25050));
-        assert_eq!(refunded_minor(&json!({ "result": {} })), None, "unknown total: nothing can be told");
-        assert!(!made(None, 25050, 25050), "no marker: never asked before");
-        assert!(made(Some(0), 25050, 25050) && made(Some(10000), 35050, 25050));
-        assert!(!made(Some(10000), 25050, 25050), "only an earlier refund since: ours never happened");
+    }
+
+    #[test]
+    fn asked_again_a_refund_is_never_sent_twice_nor_guessed_from_the_total() {
+        assert!(earlier(&Value::Null, REF).is_none(), "never sent: send it");
+        // Paymennt's answer was kept: repeated as it was.
+        let done = refund_reply(200, &checkout(json!({ "totalRefunded": 1500.5 })), RID).unwrap();
+        let kept = earlier(&json!({ "answer": done }), REF).unwrap();
+        assert_eq!((kept.status, kept.refund_reference.as_deref()), (RefundStatus::Refunded, Some(RID)));
+        let refused = json!({ "success": false, "error": "Amount exceeds the refundable amount" });
+        let no = refund_reply(400, &refused, RID).unwrap();
+        assert_eq!(earlier(&json!({ "answer": no }), REF).unwrap().status, RefundStatus::Failed);
+        // Sent with its answer lost (and 1.1.0's bare refunded total): pending for an admin, whatever the
+        // total says now, as another refund of the checkout would have grown it as well.
+        for lost in [json!({ "sent": true }), json!(10000)] {
+            let a = earlier(&lost, REF).unwrap();
+            assert_eq!((a.status, a.refund_reference), (RefundStatus::Pending, None), "{lost}");
+            assert!(a.message.unwrap().contains(&format!("check checkout {REF} in the Paymennt dashboard")));
+        }
     }
 
     #[test]

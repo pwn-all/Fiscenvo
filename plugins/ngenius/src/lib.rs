@@ -208,6 +208,22 @@ fn refund_note(status: fiscenvo::RefundStatus, message: impl Into<String>) -> fi
     fiscenvo::RefundAnswer { status, refund_reference: None, message: Some(message.into()) }
 }
 
+/// What an earlier ask about this refund left in storage: N-Genius' answer, or, sent with the answer lost
+/// (also a 1.1.0 marker), `pending` for an admin to check: a refund of the same amount listed since could
+/// be another one (another credit note's, or made in the portal), so none is ever taken for this one.
+/// `None`: never sent.
+fn earlier(marker: &Value, order: &str) -> Option<fiscenvo::RefundAnswer> {
+    if marker.is_null() {
+        return None;
+    }
+    Some(serde_json::from_value(marker["answer"].clone()).unwrap_or_else(|_| {
+        let why = format!(
+            "N-Genius' answer to this refund was lost, so it is not known whether it was made: check order {order} in the N-Genius portal"
+        );
+        refund_note(fiscenvo::RefundStatus::Pending, why)
+    }))
+}
+
 struct Api {
     host: &'static str,
     realm: &'static str,
@@ -304,19 +320,22 @@ pub fn payment_refund(Json(input): Json<fiscenvo::PaymentRefund>) -> FnResult<Js
         Ok(v) => v,
         Err(why) => return Ok(Json(refund_note(Failed, why))),
     };
+    let slot = format!("refund_{}", input.refund_id);
+    let kept = earlier(&fiscenvo::storage_get(&slot)?, &input.reference);
+    // The refund's id (from Fiscenvo, or kept from an answer that never reached it) is read for its state.
+    let known = input.refund_reference.clone().or_else(|| kept.as_ref()?.refund_reference.clone());
+    if let (None, Some(kept)) = (&known, kept) {
+        return Ok(Json(kept));
+    }
     let api = Api::load()?;
     let order = api.call("GET", &format!("/transactions/outlets/{}/orders/{}", api.outlet, input.reference), None)?;
     let Some(payment) = paid_payment(&order) else {
         return Ok(Json(refund_note(Failed, "N-Genius shows no paid payment on this order")));
     };
     let listed = refunds(payment);
-    if let Some(known) = &input.refund_reference {
+    if let Some(known) = &known {
         let r = listed.iter().find(|(id, ..)| id == known);
         return Ok(Json(refund_answer(r.ok_or_else(|| Error::msg(format!("N-Genius does not list refund {known}")))?)));
-    }
-    let slot = format!("refund_{}", input.refund_id);
-    if let Some(r) = fiscenvo::storage_get(&slot)?.as_array().and_then(|before| new_refund(&listed, before, value)) {
-        return Ok(Json(refund_answer(r)));
     }
     if payment["amount"]["currencyCode"] != input.currency.as_str() {
         return Ok(Json(refund_note(Failed, "The payment at N-Genius is in another currency")));
@@ -326,22 +345,32 @@ pub fn payment_refund(Json(input): Json<fiscenvo::PaymentRefund>) -> FnResult<Js
     };
     // shortcut: markers are never pruned (about 100 bytes each of the 256 KiB storage), prune old ones when a
     // company nears the cap.
-    let before: Vec<Value> = listed.iter().map(|(id, ..)| json!(id)).collect();
-    fiscenvo::storage_set(&slot, json!(before))?;
+    // Written first: asked again, it is never sent twice.
+    fiscenvo::storage_set(&slot, json!({ "sent": true }))?;
     let body = json!({ "amount": { "currencyCode": input.currency, "value": value } }).to_string();
     let r = api.send("POST", &path, Some(&body))?;
-    Ok(Json(match r.status {
+    let answer = match r.status {
         200..=299 => {
+            // Ours is the new refund in N-Genius' answer to this very request (one refund of an invoice at a time).
+            let before: Vec<Value> = listed.iter().map(|(id, ..)| json!(id)).collect();
             let after = r.json().map(|p| refunds(&p)).unwrap_or_default();
             match new_refund(&after, &before, value) {
                 Some(x) => refund_answer(x),
-                None => refund_note(Pending, "N-Genius accepted the refund; it is checked again"),
+                None => refund_note(
+                    Pending,
+                    format!(
+                        "N-Genius accepted the refund without showing it: check order {} in the N-Genius portal",
+                        input.reference
+                    ),
+                ),
             }
         }
         409 | 429 => return Err(Error::msg(api_error(r.status, &r.body)).into()),
         400..=499 => refund_note(Failed, api_error(r.status, &r.body)),
         _ => return Err(Error::msg(api_error(r.status, &r.body)).into()),
-    }))
+    };
+    fiscenvo::storage_set(&slot, json!({ "answer": answer }))?;
+    Ok(Json(answer))
 }
 
 #[cfg(test)]
@@ -578,6 +607,26 @@ mod tests {
         assert_eq!(new_refund(&listed, &[], 7654321).map(|r| r.0.as_str()), Some(id));
         assert_eq!(new_refund(&listed, &[json!(id)], 7654321), None, "it was there before: not ours");
         assert_eq!(new_refund(&listed, &[], 100), None, "another amount");
+    }
+
+    #[test]
+    fn asked_again_a_refund_is_never_sent_twice_nor_guessed() {
+        use fiscenvo::RefundStatus::*;
+        assert!(earlier(&Value::Null, REF).is_none(), "never sent: send it");
+        // N-Genius' answer was kept: its refund id is read again, a refusal repeated.
+        let payment: Value = serde_json::from_str(REFUNDED).unwrap();
+        let done = refund_answer(&refunds(&payment)[0]);
+        let kept = earlier(&json!({ "answer": done }), REF).unwrap();
+        assert_eq!(kept.refund_reference.as_deref(), Some("56515e58-1f91-4f50-91bf-2061e87767e0"));
+        let no = refund_note(Failed, "N-Genius answered 400: Invalid amount");
+        assert_eq!(earlier(&json!({ "answer": no }), REF).unwrap().status, Failed);
+        // Sent with its answer lost (and 1.1.0's list of earlier refunds): pending for an admin, even with a
+        // new refund of the same amount listed now, which could be another credit note's.
+        for lost in [json!({ "sent": true }), json!([]), json!(["56515e58-1f91-4f50-91bf-2061e87767e0"])] {
+            let a = earlier(&lost, REF).unwrap();
+            assert_eq!((a.status, a.refund_reference), (Pending, None), "{lost}");
+            assert!(a.message.unwrap().contains(&format!("check order {REF} in the N-Genius portal")));
+        }
     }
 
     #[test]
