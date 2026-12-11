@@ -245,6 +245,11 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 
 **Integrations**
 
+- **Service accounts in the panel**: owners and admins connect the company's own Twilio account (caller
+  numbers, calling hours, longest call), Telegram bot and WhatsApp number, OAuth apps for moving and bank
+  bridge in Settings → Services, with a connection test where the provider has one. Secrets are
+  write-only; the server's environment stays the default for companies that set nothing
+  ([what stays on the server](docs/OPERATIONS.md#set-in-the-panel-vs-set-on-the-server)).
 - **Move from Zoho Books, QuickBooks Online, Xero** (sign in with OAuth) **or Tally** (XML) at a cut-over
   date: opening balances, customers, items, open documents with their original numbers and an archive
   of settled ones ([details](docs/MIGRATION.md)).
@@ -409,6 +414,11 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 
 ## Configuration
 
+Owners and admins set each company's own Twilio account and calling rules, Telegram and WhatsApp bots,
+migration OAuth apps and bank bridge in **Settings → Services**; the variables below marked *default* are
+the instance-wide fallback for companies that set nothing. Keys, transport, residency and trust policy
+stay on the server ([why](docs/OPERATIONS.md#set-in-the-panel-vs-set-on-the-server)).
+
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
 | `DATABASE_URL` | – (required) | PostgreSQL connection string. Migrations run at start-up. In production it must use TLS (`?sslmode=require` or `verify-full`) unless PostgreSQL is on this machine. |
@@ -430,15 +440,15 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 | `STRIPE_API_URL` | `https://api.stripe.com` | Override only for testing; the Stripe key is configured per company in the app. |
 | `DATA_RESIDENCY` | `off` | `ae`: company data is only sent to the hosts in `RESIDENCY_ALLOWED_HOSTS`; other providers are blocked and switched off in the app. |
 | `RESIDENCY_ALLOWED_HOSTS` | – | Comma-separated in-country host names, e.g. an AI gateway, your ASP and your SMTP server. |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_USERNAME` / `TELEGRAM_WEBHOOK_SECRET` | – (off) | A Telegram bot for the assistant ([setup](docs/MESSENGERS.md#telegram)). |
-| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` / `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_NUMBER` | – (off) | A WhatsApp Cloud API number for the assistant ([setup](docs/MESSENGERS.md#whatsapp-meta-whatsapp-cloud-api)). |
-| `MESSENGER_KEY` | – | 32 bytes in hex (`openssl rand -hex 32`), required with Telegram or WhatsApp: encrypts linked chats' secrets. Keep it in a secret store. |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_USERNAME` / `TELEGRAM_WEBHOOK_SECRET` | – (off) | Default: a Telegram bot for the assistant ([setup](docs/MESSENGERS.md#telegram)); companies can add their own. |
+| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` / `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_NUMBER` | – (off) | Default: a WhatsApp Cloud API number for the assistant ([setup](docs/MESSENGERS.md#whatsapp-meta-whatsapp-cloud-api)); companies can add their own. |
+| `MESSENGER_KEY` | – | 32 bytes in hex (`openssl rand -hex 32`), required with Telegram or WhatsApp, the operator's or a company's own: encrypts linked chats' secrets and companies' bot credentials. Keep it in a secret store. |
 | `WEBHOOK_KEY` / `ALLOW_PRIVATE_WEBHOOKS` | – (off) / `false` | 32 bytes in hex that encrypt webhook signing secrets; allow http and private addresses for a local n8n ([details](docs/WEBHOOKS.md)). |
-| `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET`, `QBO_CLIENT_ID` / `QBO_CLIENT_SECRET`, `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET` | – (off) | OAuth apps for moving from those apps; redirect URI `${PUBLIC_URL}/migrate/callback` ([details](docs/MIGRATION.md)). |
+| `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET`, `QBO_CLIENT_ID` / `QBO_CLIENT_SECRET`, `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET` | – (off) | Default OAuth apps for moving from those apps; redirect URI `${PUBLIC_URL}/migrate/callback` ([details](docs/MIGRATION.md)); companies can register their own. |
 | `AGENT_KEY` | – (off) | 32 bytes in hex for the autonomous assistant of AI campaigns ([trade-off](docs/OUTREACH.md)). |
 | `PLUGINS` / `PLUGIN_TRUSTED_KEYS` / `PLUGIN_REVOKED` / `PLUGIN_KEY` | `any` / – / – / – (no background work) | Which plugins may install (`off`, `verified`, `any`), extra trusted publisher keys, revoked keys or packages, and 32 bytes in hex for plugins' background work ([details](docs/PLUGINS.md#configuration)). |
-| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (off) | Phone calls by the AI; `CALL_HOURS` (default `9-18`, UAE time) and `CALL_MAX_MINUTES` (default `10`) limit them ([details](docs/CALLS.md)). |
-| `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (off) | The bank bridge for live bank feeds ([protocol](docs/BANK-CONNECTORS.md)). |
+| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (off) | Default Twilio account for phone calls by the AI (several caller numbers comma-separated); `CALL_HOURS` (default `9-18`, UAE time) and `CALL_MAX_MINUTES` (default `10`, also the cap on this account) limit them ([details](docs/CALLS.md)). Companies can set their own account and rules. |
+| `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (off) | Default bank bridge for live bank feeds ([protocol](docs/BANK-CONNECTORS.md)); companies can set their own. |
 | `RUST_LOG` | `info` | Log filter. |
 | `LOG_FORMAT` | text | `json`: one JSON object per line for a SIEM; security events use the `security` target. |
 

@@ -22,7 +22,7 @@ export const en = {
 	'call.test_hint': 'You play the customer with your microphone. Same assistant, tools and transcript; nothing is dialled. Headphones avoid echo.',
 	'call.hang_up': 'Hang up',
 	'call.hours': 'Phone calls are placed between {start}:00 and {end}:00 UAE time, at most once a day per number, never to numbers on the do-not-call list.',
-	'call.no_phone': 'Phone calls are not set up on this server (the operator connects a Twilio account). You can still try a test call in the browser.',
+	'call.no_phone': 'Phone calls are not set up: an owner or admin can add a Twilio account in Settings → Services. You can still try a test call in the browser.',
 	'call.no_realtime': 'Calls need OpenAI, Google or xAI (Grok) as the AI provider, for their realtime voice models. Change it in Settings → AI assistant.',
 	'call.no_ai': 'Turn on the AI assistant in Settings to use calls.',
 	'call.live': 'Live',
@@ -73,7 +73,7 @@ export const en = {
 	'err.dncr': 'This customer’s number is on the national Do Not Call Registry.',
 	'err.call_rejected': 'This customer declined calls.',
 	'err.opted_out': 'This customer opted out of contact.',
-	'err.calls_not_configured': 'Phone calls are not set up on this server.',
+	'err.calls_not_configured': 'Phone calls are not set up: an owner or admin can add a Twilio account in Settings → Services.',
 	'err.realtime_unsupported': 'Calls need OpenAI, Google or xAI (Grok) as the AI provider.'
 };
 
@@ -100,7 +100,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'call.test_hint': 'تؤدي دور العميل عبر الميكروفون. المساعد والأدوات والنص نفسها، دون الاتصال بأي رقم. استخدم سماعات الرأس لتجنب الصدى.',
 	'call.hang_up': 'إنهاء المكالمة',
 	'call.hours': 'تُجرى المكالمات الهاتفية بين الساعة {start}:00 و{end}:00 بتوقيت الإمارات، مرة واحدة يوميًا على الأكثر لكل رقم، ولا تُجرى أبدًا إلى الأرقام المدرجة في قائمة عدم الاتصال.',
-	'call.no_phone': 'المكالمات الهاتفية غير مُعدّة على هذا الخادم (يربط المشغّل حساب Twilio). يمكنك تجربة مكالمة في المتصفح.',
+	'call.no_phone': 'المكالمات الهاتفية غير مُعدّة: يمكن للمالك أو المسؤول إضافة حساب Twilio من الإعدادات ← الخدمات. يمكنك تجربة مكالمة في المتصفح.',
 	'call.no_realtime': 'تحتاج المكالمات إلى OpenAI أو Google أو xAI ‏(Grok) كمزوّد للذكاء الاصطناعي لنماذج الصوت الفوري. غيّره من الإعدادات ← المساعد الذكي.',
 	'call.no_ai': 'فعّل المساعد الذكي من الإعدادات لاستخدام المكالمات.',
 	'call.live': 'مباشر',
@@ -151,6 +151,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.dncr': 'رقم هذا العميل مدرج في السجل الوطني لعدم الاتصال.',
 	'err.call_rejected': 'رفض هذا العميل المكالمات.',
 	'err.opted_out': 'ألغى هذا العميل الاشتراك في التواصل.',
-	'err.calls_not_configured': 'المكالمات الهاتفية غير مُعدّة على هذا الخادم.',
+	'err.calls_not_configured': 'المكالمات الهاتفية غير مُعدّة: يمكن للمالك أو المسؤول إضافة حساب Twilio من الإعدادات ← الخدمات.',
 	'err.realtime_unsupported': 'تحتاج المكالمات إلى OpenAI أو Google أو xAI ‏(Grok) كمزوّد للذكاء الاصطناعي.'
 };

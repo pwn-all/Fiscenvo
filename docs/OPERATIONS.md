@@ -27,6 +27,37 @@ After a database crash or a failover to a replica they start empty. That only re
 window and the 5-minute window in which a captured request could be replayed, and a replay still
 needs the victim's session cookie and a signature from their browser's device key.
 
+## Set in the panel vs set on the server
+
+Owners and admins configure the outside services a company uses in **Settings → Services**. The
+environment variables of the same services stay as the instance-wide default: a company that sets
+nothing uses them, so existing deployments keep working unchanged. Secrets entered in the panel are
+write-only (never returned, logged, audited or exported) and every change is audited with identifiers
+only.
+
+| Setting | Panel (per company, owners and admins) | Server environment (instance default) | How the panel copy is protected |
+| --- | --- | --- | --- |
+| Phone calls: Twilio account SID, auth token, caller numbers, calling hours, longest call | Settings → Services → Phone calls | `TWILIO_*`, `CALL_HOURS`, `CALL_MAX_MINUTES` (also the cap for calls on the operator's account) | Sealed with the company key; each call carries its own sealed copy for Twilio's callbacks ([CALLS.md](CALLS.md#operator-account-or-per-company)) |
+| Telegram bot, WhatsApp Cloud API number | Settings → Services → Telegram and WhatsApp bots | `TELEGRAM_*`, `WHATSAPP_*` | Wrapped under `MESSENGER_KEY`, like link secrets ([MESSENGERS.md](MESSENGERS.md#a-companys-own-bot)) |
+| OAuth apps for moving from Zoho Books, QuickBooks Online, Xero | Settings → Services → Apps for moving | `ZOHO_*`, `QBO_*`, `XERO_*` | Sealed with the company key ([MIGRATION.md](MIGRATION.md#server-setup-operator)) |
+| Bank bridge URL and token | Settings → Services → Bank bridge | `BANK_BRIDGE_URL`, `BANK_BRIDGE_TOKEN` | Sealed with the company key; public https addresses only ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#setup)) |
+| Company SMTP server, AI provider keys, ASP endpoint, payment providers | Settings → Email, AI assistant, E-invoicing, Payments | `SMTP_URL`/`MAIL_FROM` is the instance mailer only | Sealed with the company key |
+
+These stay on the server, because putting them in the database (or in a company's hands) would defeat
+their purpose:
+
+| Setting | Why it stays in the environment |
+| --- | --- |
+| `MESSENGER_KEY`, `WEBHOOK_KEY`, `AGENT_KEY`, `PLUGIN_KEY` | Wrapping keys: they protect secrets stored in the database. Stored next to them, a database dump alone would open what they protect. |
+| `DATABASE_URL`, `BIND_ADDR`, `PUBLIC_URL`, `WEB_DIR` | Needed before any company exists or the database is reachable; `PUBLIC_URL` is also part of every webhook signature and OAuth redirect. |
+| `COOKIE_SECURE`, `TRUST_PROXY`, `SESSION_*`, `ARGON2_*` | Security settings of every sign-in on the instance, not of one company. |
+| `DATA_RESIDENCY`, `RESIDENCY_ALLOWED_HOSTS` | The operator's compliance policy: it limits what every company's settings may reach (each host entered in the panel is checked against it). |
+| `PLUGINS`, `PLUGIN_TRUSTED_KEYS`, `PLUGIN_REVOKED` | The operator's trust policy for code that runs on the server. |
+| `AI_*_URL`, `STRIPE_API_URL`, `TWILIO_API_URL`, `TELEGRAM_API_URL`, `WHATSAPP_API_URL` | Gateway and test overrides of fixed provider hosts; a company-set URL would let any admin point the server at internal services. |
+| `ALLOW_*` switches | Development switches that relax transport and network checks for the whole instance. |
+| `LOG_FORMAT`, `RUST_LOG` | Process logging. |
+| `SMTP_URL`, `MAIL_FROM` | The instance mailer for sign-in, verification and security mail; companies already set their own server in Settings → Email. |
+
 ## High-availability topology
 
 ```mermaid

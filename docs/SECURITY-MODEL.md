@@ -397,6 +397,18 @@ in by the host, not trusted:
   - Errors come back as categories (`smtp_connect_failed`, `smtp_tls_failed`, `smtp_auth_failed`,
     `smtp_rejected`), never as the server's own text. Test messages are rate-limited, and changes are
     audited (`smtp.settings_updated`, `smtp.settings_removed`, `smtp.test_sent`) without secrets.
+- **Service accounts in the panel.** Owners and admins set the company's own Twilio account, Telegram
+  and WhatsApp bots, OAuth apps for moving and bank bridge in Settings → Services; the operator's
+  environment stays the default ([OPERATIONS.md](OPERATIONS.md#set-in-the-panel-vs-set-on-the-server)).
+  Secrets are write-only, session only (no API token), audited with identifiers only.
+  - Twilio, OAuth apps and the bridge are sealed with the company key (`companies.calls_enc`,
+    `migrate_enc`, `bridge_enc`) and re-encrypted on key rotation. Twilio's callbacks arrive with no
+    company key: a call on the company's account carries a copy encrypted under a per-call key that only
+    its callback URLs and its sealed data hold ([CALLS.md](CALLS.md#operator-account-or-per-company)).
+  - Bots must answer webhooks with nobody signed in, so their credentials are wrapped under
+    `MESSENGER_KEY` like link secrets (`messenger_bots`): the database alone opens nothing.
+  - A bridge URL is dialled only at public https addresses (like ASP endpoints); every host entered is
+    checked against data residency.
 - **Password reset by email cannot unlock company data.** The old private key is gone, so every
   membership of that user is paused until an owner or admin uses *Restore access*. Those owners and
   admins get an email telling them to verify the person out of band first: this human check is the

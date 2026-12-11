@@ -36,7 +36,7 @@ use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::integrations::{self, Scope};
 use crate::registry::Rotated;
-use crate::validate::Input;
+use crate::validate::{Errors, Input};
 use crate::{AppState, config, crm, crypto, customers, invoices, payments, rfc3339};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -185,6 +185,9 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(40);
 /// within 30 s (its default timeout, then `unknown`). Without any report by then, the call goes on.
 const AMD_WAIT: Duration = Duration::from_secs(32);
 const VOICEMAIL_AAD: &[u8] = b"calls-voicemail";
+/// The company's Twilio account, copied into a call under the call's own key (`calls.account_sealed`).
+const ACCOUNT_AAD: &[u8] = b"calls-account";
+const SETTINGS_AAD: &str = "companies-calls";
 
 pub const ROTATED: &[Rotated] = &[
     Rotated {
@@ -206,6 +209,12 @@ pub const ROTATED: &[Rotated] = &[
         update: "UPDATE calls SET summary_enc = $2 WHERE id = $1",
     },
     Rotated {
+        column: "companies.calls_enc",
+        aad: SETTINGS_AAD,
+        select: "SELECT id, calls_enc AS data FROM companies WHERE id = $1 AND calls_enc IS NOT NULL",
+        update: "UPDATE companies SET calls_enc = $2 WHERE id = $1",
+    },
+    Rotated {
         column: "do_not_call.data",
         aad: "do_not_call",
         select: "SELECT id, data FROM do_not_call WHERE company_id = $1",
@@ -214,14 +223,16 @@ pub const ROTATED: &[Rotated] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// Configuration (operator env)
+// Configuration: the operator's environment, overridden per company in Settings
 // ---------------------------------------------------------------------------
 
-/// Calls are configured by the operator: one telephony account for the server, so the provider's
-/// callbacks can be verified without any company key. Per-company accounts would plug in at `Twilio`.
+/// The instance-wide default (environment). A company can set its own Twilio account, calling hours and
+/// longest call in Settings (`PhoneSettings`); `Rules` is what applies to it.
 #[derive(Clone, Debug)]
 pub struct CallsConfig {
     pub twilio: Option<Twilio>,
+    /// `TWILIO_API_URL`: Twilio's REST base for every account (tests point it at a fake).
+    pub api: String,
     /// Hard limit of one call.
     pub max_seconds: u64,
     /// Calling hours in UAE time, `[start, end)` (Resolution 56 of 2024, Art. 5: 9:00 to 18:00).
@@ -233,17 +244,23 @@ pub struct CallsConfig {
 
 impl Default for CallsConfig {
     fn default() -> Self {
-        Self { twilio: None, max_seconds: 600, hours: (9, 18), per_day: 1, per_week: 2 }
+        Self {
+            twilio: None,
+            api: "https://api.twilio.com".into(),
+            max_seconds: 600,
+            hours: (9, 18),
+            per_day: 1,
+            per_week: 2,
+        }
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Twilio {
     pub sid: String,
     pub token: String,
-    pub from: String,
-    /// `https://api.twilio.com` (tests point it at a fake).
-    pub api: String,
+    /// Caller IDs of the account in E.164; a call uses `caller_id`.
+    pub from: Vec<String>,
 }
 
 impl fmt::Debug for Twilio {
@@ -256,16 +273,16 @@ impl CallsConfig {
     pub fn from_env() -> Self {
         let var = |n: &str| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let twilio = match (var("TWILIO_ACCOUNT_SID"), var("TWILIO_AUTH_TOKEN"), var("TWILIO_FROM_NUMBER")) {
-            (Some(sid), Some(token), Some(from)) => Some(Twilio {
-                sid,
-                token,
-                from,
-                api: var("TWILIO_API_URL").unwrap_or_else(|| "https://api.twilio.com".into()),
-            }),
+            (Some(sid), Some(token), Some(from)) => {
+                Some(Twilio { sid, token, from: from.split(',').map(|n| n.trim().to_string()).collect() })
+            }
             (None, None, None) => None,
             _ => panic!("TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER must be set together"),
         };
         let mut c = Self { twilio, ..Self::default() };
+        if let Some(api) = var("TWILIO_API_URL") {
+            c.api = api;
+        }
         if let Some(m) = var("CALL_MAX_MINUTES").and_then(|m| m.parse::<u64>().ok()) {
             c.max_seconds = m.clamp(1, 60) * 60;
         }
@@ -274,6 +291,51 @@ impl CallsConfig {
         }
         c
     }
+}
+
+/// A company's own calling setup (`companies.calls_enc`, sealed with the company key). Each part left
+/// out falls back to the operator's environment.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct PhoneSettings {
+    twilio: Option<Twilio>,
+    hours: Option<(u8, u8)>,
+    max_minutes: Option<u64>,
+}
+
+/// What applies to one company's calls.
+struct Rules {
+    twilio: Option<Twilio>,
+    /// The account is the company's own (not the operator's).
+    own: bool,
+    hours: (u8, u8),
+    max_seconds: u64,
+}
+
+async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<PhoneSettings> {
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT calls_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    Ok(enc.map(|d| open_doc(&ctx.dek, SETTINGS_AAD, ctx.id, &d)).transpose()?.unwrap_or_default())
+}
+
+fn resolve(st: &AppState, s: PhoneSettings) -> Rules {
+    let env = &st.cfg.calls;
+    let own = s.twilio.is_some();
+    // On the operator's account the operator's limit is a ceiling: it pays for the minutes.
+    let max_seconds =
+        s.max_minutes.map_or(env.max_seconds, |m| if own { m * 60 } else { (m * 60).min(env.max_seconds) });
+    Rules { twilio: s.twilio.or_else(|| env.twilio.clone()), own, hours: s.hours.unwrap_or(env.hours), max_seconds }
+}
+
+async fn rules_for(st: &AppState, ctx: &CompanyCtx) -> AppResult<Rules> {
+    Ok(resolve(st, load_settings(st, ctx).await?))
+}
+
+/// The caller ID for a call to `to`: the account's number sharing the longest prefix with it (a local
+/// number for a local call), else the first.
+fn caller_id<'a>(from: &'a [String], to: &str) -> &'a str {
+    let shared = |f: &&String| f.chars().zip(to.chars()).take_while(|(a, b)| a == b).count();
+    from.iter().rev().max_by_key(shared).map_or("", String::as_str)
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +447,9 @@ pub struct CallData {
     pub customer_name: String,
     /// The provider records the audio (announced at the start of the call).
     pub record: bool,
+    /// The call's own key (base64url) when it runs on the company's own Twilio account: it opens
+    /// `calls.account_sealed` for hanging up. The callbacks carry it in their URL.
+    pub key: Option<String>,
 }
 
 /// One line of a transcript.
@@ -444,10 +509,10 @@ async fn check_rules(
     st: &AppState,
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
+    (start, end): (u8, u8),
     customer: Uuid,
     phone: &str,
 ) -> AppResult<()> {
-    let (start, end) = st.cfg.calls.hours;
     let hour = uae_now().hour();
     if hour < start || hour >= end {
         return Err(AppError::conflict(
@@ -550,13 +615,15 @@ fn realtime(s: &AiSettings) -> AppResult<(&'static str, &'static str)> {
 
 /// Creates the call row and its call token. Returns the call id and the token (`<id>.<secret>`). A phone
 /// call checks the rules under a per-number lock held until the row is in, so two requests for one
-/// number cannot both pass the attempt limit.
+/// number cannot both pass the attempt limit. `key` (phone calls) seals the voicemail and, on the
+/// company's own account, a copy of the account for the callbacks.
 async fn open_call_row(
     st: &AppState,
     ctx: &CompanyCtx,
     provider: &str,
     req: &CallRequest,
-    voicemail: Option<Vec<u8>>,
+    rules: &Rules,
+    key: Option<&crypto::Secret32>,
 ) -> AppResult<(Uuid, String)> {
     let customer = customers::load(&st.db, ctx, req.customer_id).await?;
     let (engine, _) = realtime(&ai::load(st, ctx).await?)?;
@@ -570,7 +637,7 @@ async fn open_call_row(
             .bind(format!("call:{}:{}", ctx.id, req.phone))
             .execute(&mut *tx)
             .await?;
-        check_rules(st, &mut tx, ctx, req.customer_id, &req.phone).await?;
+        check_rules(st, &mut tx, ctx, rules.hours, req.customer_id, &req.phone).await?;
     }
     let (token_id, secret) = integrations::insert_token_tx(
         &mut tx,
@@ -588,7 +655,7 @@ async fn open_call_row(
     // Valid for the longest call plus 10 minutes; deleted as soon as the call ends.
     sqlx::query("UPDATE api_tokens SET expires_at = now() + make_interval(secs => $2) WHERE id = $1")
         .bind(token_id)
-        .bind((st.cfg.calls.max_seconds + 600) as f64)
+        .bind((rules.max_seconds + 600) as f64)
         .execute(&mut *tx)
         .await?;
     let id = Uuid::now_v7();
@@ -604,10 +671,17 @@ async fn open_call_row(
         },
         customer_name: customer.data.name.clone(),
         record: req.context["record"] == true && provider != "browser",
+        key: key.filter(|_| rules.own).map(|k| crypto::b64u(k.as_slice())),
     };
+    // The voicemail text (name, invoice, balance) is not kept in clear while the call runs.
+    let voicemail = req.context["voicemail"].as_str().map(|v| v.chars().take(400).collect::<String>());
+    let voicemail = key.zip(voicemail).map(|(k, v)| crypto::encrypt(k, VOICEMAIL_AAD, v.as_bytes()));
+    let account = key
+        .zip(rules.twilio.as_ref().filter(|_| rules.own))
+        .map(|(k, tw)| crypto::encrypt(k, ACCOUNT_AAD, &serde_json::to_vec(tw).expect("serialisable")));
     sqlx::query(
-        "INSERT INTO calls (id, company_id, customer_id, campaign_target, created_by, provider, token_id, voicemail, data, recording) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO calls (id, company_id, customer_id, campaign_target, created_by, provider, token_id, voicemail, data, recording, account_sealed) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(id)
     .bind(ctx.id)
@@ -619,6 +693,7 @@ async fn open_call_row(
     .bind(voicemail)
     .bind(seal_doc(&ctx.dek, "calls", id, &data))
     .bind(data.record)
+    .bind(account)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -629,40 +704,35 @@ async fn open_call_row(
 /// runs on its own call token, so it keeps working after the request that started it returns.
 pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
-    let tw = st
-        .cfg
-        .calls
-        .twilio
-        .clone()
-        .ok_or_else(|| AppError::conflict("calls_not_configured", "Phone calls are not set up on this server"))?;
+    let rules = rules_for(st, &ctx).await?;
+    let tw = rules.twilio.clone().ok_or_else(|| {
+        AppError::conflict("calls_not_configured", "Set up phone calls in Settings → Services (Twilio account)")
+    })?;
     realtime(&ai::load(st, &ctx).await?)?;
     let phone = e164(&req.phone).ok_or_else(|| AppError::field("phone", "invalid_phone"))?;
     if req.goal.trim().is_empty() {
         return Err(AppError::field("goal", "required"));
     }
     st.guard.hit(&format!("calls:{}", ctx.id), 60, 3600).await?;
-    // The voicemail is sealed with its own key, which only the AMD callback URL carries: the callback
-    // has no company key, and the text (name, invoice, balance) is not kept in clear meanwhile.
-    let voicemail = req.context["voicemail"].as_str().map(|v| v.chars().take(400).collect::<String>());
-    let vm_key = voicemail.as_ref().map(|_| crypto::random_key());
-    let sealed = voicemail.zip(vm_key.as_ref()).map(|(v, k)| crypto::encrypt(k, VOICEMAIL_AAD, v.as_bytes()));
+    // The call's own key, carried only by the callback URLs: the callbacks have no company key, and open
+    // the voicemail and the company's own account with it.
+    let key = crypto::random_key();
+    let k = crypto::b64u(key.as_slice());
+    let voicemail = req.context["voicemail"].is_string();
     let req = CallRequest { phone: phone.clone(), ..req };
-    let (id, token) = open_call_row(st, &ctx, "twilio", &req, sealed).await?;
+    let (id, token) = open_call_row(st, &ctx, "twilio", &req, &rules, Some(&key)).await?;
     let base = st.cfg.public_url.trim_end_matches('/');
     let stream =
         format!("{}/api/calls/stream/{id}", base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1));
     let twiml = format!(
         "<Response><Connect><Stream url=\"{stream}\"><Parameter name=\"t\" value=\"{token}\"/></Stream></Connect></Response>"
     );
-    let status_cb = format!("{base}/api/calls/status/{id}");
-    let amd_cb = match &vm_key {
-        Some(k) => format!("{base}/api/calls/amd/{id}?k={}", crypto::b64u(k.as_slice())),
-        None => format!("{base}/api/calls/amd/{id}"),
-    };
-    let max = st.cfg.calls.max_seconds.to_string();
+    let status_cb = format!("{base}/api/calls/status/{id}?k={k}");
+    let amd_cb = format!("{base}/api/calls/amd/{id}?k={k}");
+    let max = rules.max_seconds.to_string();
     let form: Vec<(&str, &str)> = vec![
         ("To", &phone),
-        ("From", &tw.from),
+        ("From", caller_id(&tw.from, &phone)),
         ("Twiml", &twiml),
         ("StatusCallback", &status_cb),
         ("StatusCallbackMethod", "POST"),
@@ -671,7 +741,7 @@ pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> App
         ("StatusCallbackEvent", "answered"),
         ("StatusCallbackEvent", "completed"),
         // With a voicemail to leave, wait for the greeting to end (the beep); otherwise hang up early.
-        ("MachineDetection", if vm_key.is_some() { "DetectMessageEnd" } else { "Enable" }),
+        ("MachineDetection", if voicemail { "DetectMessageEnd" } else { "Enable" }),
         ("AsyncAmd", "true"),
         ("AsyncAmdStatusCallback", &amd_cb),
         ("TimeLimit", &max),
@@ -758,6 +828,10 @@ pub async fn expire_stale(st: &AppState) -> AppResult<()> {
         let details = json!({ "call_id": id, "outcome": outcome, "status": "failed" });
         crate::audit(&st.db, Some(company), None, "call.ended", details, "").await;
     }
+    // The copy of a company's Twilio account outlives the call only for its late status callbacks.
+    sqlx::query("UPDATE calls SET account_sealed = NULL WHERE account_sealed IS NOT NULL AND ended_at < now() - interval '1 hour'")
+        .execute(&st.db)
+        .await?;
     Ok(())
 }
 
@@ -767,7 +841,7 @@ pub async fn expire_stale(st: &AppState) -> AppResult<()> {
 
 /// A Twilio REST call on the account (form-encoded, basic auth).
 async fn twilio(st: &AppState, tw: &Twilio, path: &str, form: &[(&str, &str)]) -> AppResult<Value> {
-    let url = format!("{}/2010-04-01/Accounts/{}/{path}", tw.api.trim_end_matches('/'), tw.sid);
+    let url = format!("{}/2010-04-01/Accounts/{}/{path}", st.cfg.calls.api.trim_end_matches('/'), tw.sid);
     let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
     let res = st
         .outbound(reqwest::Method::POST, &url)?
@@ -800,21 +874,59 @@ pub fn twilio_signature(token: &str, url: &str, params: &BTreeMap<String, String
     B64.encode(mac.finalize().into_bytes())
 }
 
-fn verified(st: &AppState, headers: &HeaderMap, path: &str, params: &BTreeMap<String, String>) -> Option<Twilio> {
-    let tw = st.cfg.calls.twilio.clone()?;
+/// The Twilio account a call runs on: the company's own, opened from the call's copy with the call's
+/// key (`k`), or the operator's. `None`: unknown call, or a copy the key does not open.
+async fn call_account(st: &AppState, id: Uuid, k: Option<&str>) -> Option<Twilio> {
+    let row: Option<Vec<u8>> = sqlx::query_scalar("SELECT account_sealed FROM calls WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await
+        .ok()??;
+    let Some(sealed) = row else { return st.cfg.calls.twilio.clone() };
+    let key = <[u8; 32]>::try_from(crypto::b64u_decode(k?)?).ok()?;
+    serde_json::from_slice(&crypto::decrypt(&key, ACCOUNT_AAD, &sealed).ok()?).ok()
+}
+
+/// Checks `X-Twilio-Signature` with the auth token of the call's account. `path` includes the query.
+async fn verified(
+    st: &AppState,
+    headers: &HeaderMap,
+    id: Uuid,
+    k: Option<&str>,
+    path: &str,
+    params: &BTreeMap<String, String>,
+) -> Option<Twilio> {
+    let tw = call_account(st, id, k).await?;
     let url = format!("{}{path}", st.cfg.public_url.trim_end_matches('/'));
     let given = headers.get("x-twilio-signature").and_then(|v| v.to_str().ok()).unwrap_or_default();
     crypto::ct_eq(given.as_bytes(), twilio_signature(&tw.token, &url, params).as_bytes()).then_some(tw)
+}
+
+#[derive(Deserialize)]
+struct CallbackQ {
+    /// The call's own key (base64url): opens the voicemail and the company's own account.
+    k: Option<String>,
+}
+
+impl CallbackQ {
+    fn path(&self, base: String) -> String {
+        match &self.k {
+            Some(k) => format!("{base}?k={k}"),
+            None => base,
+        }
+    }
 }
 
 /// Status callback: ringing, answered, completed, busy, no answer, failed.
 async fn status_hook(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
+    Query(q): Query<CallbackQ>,
     headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> StatusCode {
-    if verified(&st, &headers, &format!("/api/calls/status/{id}"), &params).is_none() {
+    let path = q.path(format!("/api/calls/status/{id}"));
+    if verified(&st, &headers, id, q.k.as_deref(), &path, &params).await.is_none() {
         return StatusCode::FORBIDDEN;
     }
     let status = match params.get("CallStatus").map(String::as_str) {
@@ -854,26 +966,17 @@ async fn status_hook(
     StatusCode::NO_CONTENT
 }
 
-#[derive(Deserialize)]
-struct AmdQ {
-    /// The voicemail key (base64url), when there is a voicemail to leave.
-    k: Option<String>,
-}
-
 /// Answering-machine detection: a person lets the assistant speak (`converse` waits for this); for a
 /// machine, leave the prepared voicemail, or hang up.
 async fn amd_hook(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-    Query(q): Query<AmdQ>,
+    Query(q): Query<CallbackQ>,
     headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> StatusCode {
-    let path = match &q.k {
-        Some(k) => format!("/api/calls/amd/{id}?k={k}"),
-        None => format!("/api/calls/amd/{id}"),
-    };
-    let Some(tw) = verified(&st, &headers, &path, &params) else {
+    let path = q.path(format!("/api/calls/amd/{id}"));
+    let Some(tw) = verified(&st, &headers, id, q.k.as_deref(), &path, &params).await else {
         return StatusCode::FORBIDDEN;
     };
     let answered = params.get("AnsweredBy").map(String::as_str).unwrap_or_default();
@@ -914,8 +1017,9 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-async fn hang_up(st: &AppState, sid: &str) -> AppResult<()> {
-    if let Some(tw) = st.cfg.calls.twilio.clone() {
+/// Ends a call at Twilio, on the account it was placed with (`key`: the call's own, from its data).
+async fn hang_up(st: &AppState, id: Uuid, key: Option<&str>, sid: &str) -> AppResult<()> {
+    if let Some(tw) = call_account(st, id, key).await {
         twilio(st, &tw, &format!("Calls/{sid}.json"), &[("Status", "completed")]).await?;
     }
     Ok(())
@@ -1289,7 +1393,7 @@ async fn run_stream(st: AppState, id: Uuid, mut socket: WebSocket) -> AppResult<
     if !live.browser
         && !matches!(result, Ok(true))
         && let Some(sid) = &live.provider_ref
-        && let Err(e) = hang_up(&st, sid).await
+        && let Err(e) = hang_up(&st, id, data.key.as_deref(), sid).await
     {
         tracing::warn!("call {id}: hanging up failed: {e:?}");
     }
@@ -1353,7 +1457,7 @@ async fn converse(
             .map_err(|e| ai_err(&format!("realtime send: {e}")))?;
     }
     let started = tokio::time::Instant::now();
-    let deadline = started + Duration::from_secs(st.cfg.calls.max_seconds);
+    let deadline = started + Duration::from_secs(rules_for(st, ctx).await?.max_seconds);
     let mut last_activity = started;
     let (mut ready, mut heard, mut greeted, mut responding) = (!gemini, false, false, false);
     // A phone call: nothing reaches the model, and it does not greet, until a person is known to have
@@ -1786,7 +1890,7 @@ async fn test_call(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inpu
         ui_language: req.ui_language.unwrap_or_else(|| "en".into()),
         campaign_target: None,
     };
-    let (id, token) = open_call_row(&st, &ctx, "browser", &call, None).await?;
+    let (id, token) = open_call_row(&st, &ctx, "browser", &call, &rules_for(&st, &ctx).await?, None).await?;
     ctx.audit(&st.db, "call.placed", json!({ "call_id": id, "provider": "browser" })).await;
     Ok((StatusCode::CREATED, Json(json!({ "id": id, "stream": format!("/api/calls/stream/{id}"), "token": token })))
         .into_response())
@@ -1860,15 +1964,16 @@ async fn hangup(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    let sid: Option<String> =
-        sqlx::query_scalar("SELECT provider_ref FROM calls WHERE id = $1 AND company_id = $2 AND ended_at IS NULL")
+    let (sid, data): (Option<String>, Vec<u8>) =
+        sqlx::query_as("SELECT provider_ref, data FROM calls WHERE id = $1 AND company_id = $2 AND ended_at IS NULL")
             .bind(id)
             .bind(ctx.id)
             .fetch_optional(&st.db)
             .await?
             .ok_or_else(AppError::not_found)?;
     if let Some(sid) = sid {
-        hang_up(&st, &sid).await?;
+        let data: CallData = open_doc(&ctx.dek, "calls", id, &data)?;
+        hang_up(&st, id, data.key.as_deref(), &sid).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1919,12 +2024,163 @@ async fn info(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Val
     let ai = ai::load(&st, &ctx).await.ok();
     let engine = ai.as_ref().and_then(|s| realtime(s).ok()).map(|(e, _)| e);
     let realtime_ok = engine.is_some();
-    let (start, end) = st.cfg.calls.hours;
+    let r = rules_for(&st, &ctx).await?;
+    let (start, end) = r.hours;
     Ok(Json(json!({
-        "ai": ctx.ai_enabled, "phone": st.cfg.calls.twilio.is_some(), "realtime": realtime_ok,
+        "ai": ctx.ai_enabled, "phone": r.twilio.is_some(), "realtime": realtime_ok,
         "languages": engine.map_or(&[][..], languages),
-        "hours": { "start": start, "end": end }, "max_minutes": st.cfg.calls.max_seconds / 60,
+        "hours": { "start": start, "end": end }, "max_minutes": r.max_seconds / 60,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Settings → Services → Phone calls (owners and admins, in the app)
+// ---------------------------------------------------------------------------
+
+fn settings_admin(ctx: &CompanyCtx) -> AppResult<()> {
+    ctx.require(Role::Admin)?;
+    if ctx.auth.token.is_some() { Err(AppError::forbidden()) } else { Ok(()) }
+}
+
+/// The company's settings and the operator's defaults; never the auth token.
+fn settings_json(st: &AppState, s: &PhoneSettings) -> Value {
+    let env = &st.cfg.calls;
+    let hours = |(start, end): (u8, u8)| json!({ "start": start, "end": end });
+    json!({
+        "own": s.twilio.is_some(),
+        "account_sid": s.twilio.as_ref().map(|t| &t.sid),
+        "has_token": s.twilio.is_some(),
+        "from_numbers": s.twilio.as_ref().map_or(&[][..], |t| &t.from[..]),
+        "hours": s.hours.map(hours),
+        "max_minutes": s.max_minutes,
+        "instance": { "phone": env.twilio.is_some(), "hours": hours(env.hours), "max_minutes": env.max_seconds / 60 },
+        "allowed": st.cfg.url_allowed(&env.api),
+    })
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    settings_admin(&ctx)?;
+    Ok(Json(settings_json(&st, &load_settings(&st, &ctx).await?)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct HoursIn {
+    start: u8,
+    end: u8,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PhoneIn {
+    /// Empty: no own account, calls use the operator's.
+    account_sid: String,
+    /// Write-only. Empty keeps the stored one for the same account.
+    auth_token: Option<String>,
+    from_numbers: Vec<String>,
+    /// `None`: the operator's default.
+    hours: Option<HoursIn>,
+    max_minutes: Option<u64>,
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<PhoneIn>,
+) -> AppResult<Json<Value>> {
+    settings_admin(&ctx)?;
+    let current = load_settings(&st, &ctx).await?;
+    let sid = req.account_sid.trim().to_string();
+    let token = req.auth_token.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    // Kept only for the same account: never send a token to an account it was not entered for.
+    let token = token.or_else(|| current.twilio.as_ref().filter(|t| t.sid == sid).map(|t| t.token.clone()));
+    let mut e = Errors::default();
+    let mut numbers = Vec::new();
+    if !sid.is_empty() {
+        if !(sid.len() == 34 && sid.starts_with("AC") && sid[2..].bytes().all(|b| b.is_ascii_hexdigit())) {
+            e.add("account_sid", "invalid");
+        }
+        match &token {
+            None => e.add("auth_token", "required"),
+            Some(t) if t.len() > 128 || !t.bytes().all(|b| b.is_ascii_alphanumeric()) => e.add("auth_token", "invalid"),
+            Some(_) => {}
+        }
+        let given: Vec<&str> = req.from_numbers.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect();
+        for n in &given {
+            match e164(n) {
+                Some(n) if !numbers.contains(&n) => numbers.push(n),
+                Some(_) => {}
+                None => e.add("from_numbers", "invalid_phone"),
+            }
+        }
+        if given.is_empty() {
+            e.add("from_numbers", "required");
+        } else if numbers.len() > 20 {
+            e.add("from_numbers", "too_many");
+        }
+    }
+    if req.hours.as_ref().is_some_and(|h| h.start >= h.end || h.end > 24) {
+        e.add("hours", "invalid");
+    }
+    if req.max_minutes.is_some_and(|m| !(1..=60).contains(&m)) {
+        e.add("max_minutes", "invalid");
+    }
+    e.finish()?;
+    let twilio = (!sid.is_empty()).then(|| Twilio { sid, token: token.unwrap_or_default(), from: numbers });
+    if twilio.is_some() {
+        st.cfg.residency_check(
+            url::Url::parse(&st.cfg.calls.api).ok().as_ref().and_then(|u| u.host_str()).unwrap_or_default(),
+        )?;
+    }
+    let s = PhoneSettings { twilio, hours: req.hours.map(|h| (h.start, h.end)), max_minutes: req.max_minutes };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE companies SET calls_enc = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, SETTINGS_AAD, ctx.id, &s))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let details = json!({ "own_account": s.twilio.is_some(), "numbers": s.twilio.as_ref().map_or(0, |t| t.from.len()),
+                          "hours": s.hours.is_some(), "max_minutes": s.max_minutes.is_some() });
+    ctx.audit(&st.db, "call.settings_updated", details).await;
+    Ok(Json(settings_json(&st, &s)))
+}
+
+async fn remove_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<StatusCode> {
+    settings_admin(&ctx)?;
+    sqlx::query("UPDATE companies SET calls_enc = NULL WHERE id = $1").bind(ctx.id).execute(&st.db).await?;
+    ctx.audit(&st.db, "call.settings_removed", json!({})).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Fetches the company's own Twilio account: the SID and auth token are accepted, and its status.
+async fn test_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    settings_admin(&ctx)?;
+    st.guard.hit(&format!("calls-settings-test:{}", ctx.id), 10, 600).await?;
+    let tw = load_settings(&st, &ctx)
+        .await?
+        .twilio
+        .ok_or_else(|| AppError::conflict("calls_not_configured", "Save the company's Twilio account first"))?;
+    let url = format!("{}/2010-04-01/Accounts/{}.json", st.cfg.calls.api.trim_end_matches('/'), tw.sid);
+    let res = st
+        .outbound(reqwest::Method::GET, &url)?
+        .basic_auth(&tw.sid, Some(&tw.token))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::new(StatusCode::BAD_GATEWAY, "telephony_unavailable", format!("Twilio: {}", e.without_url()))
+        })?;
+    if !res.status().is_success() {
+        let msg = if res.status() == StatusCode::UNAUTHORIZED {
+            "the SID or auth token was refused"
+        } else {
+            "request refused"
+        };
+        return Err(AppError::new(StatusCode::BAD_GATEWAY, "telephony_failed", format!("Twilio: {msg}")));
+    }
+    let v: Value = res.json().await.unwrap_or_default();
+    Ok(Json(json!({ "ok": true, "status": v["status"].as_str() })))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -1932,6 +2188,8 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route(&format!("{p}/calls"), get(list).post(place))
         .route(&format!("{p}/calls/info"), get(info))
+        .route(&format!("{p}/calls/settings"), get(get_settings).put(put_settings).delete(remove_settings))
+        .route(&format!("{p}/calls/settings/test"), post(test_settings))
         .route(&format!("{p}/calls/test"), post(test_call))
         .route(&format!("{p}/calls/{{id}}"), get(detail))
         .route(&format!("{p}/calls/{{id}}/hangup"), post(hangup))
@@ -1961,6 +2219,15 @@ mod tests {
         for v in ["machine_start", "machine_end_beep", "machine_end_other", "fax"] {
             assert!(!conversation_open(Some(v), late), "{v}");
         }
+    }
+
+    #[test]
+    fn the_caller_id_shares_the_longest_prefix() {
+        let from = ["+14155550100".to_string(), "+97143000000".into(), "+97145000000".into()];
+        assert_eq!(caller_id(&from, "+971501234567"), "+97143000000", "a UAE number, the first of equals");
+        assert_eq!(caller_id(&from, "+971451234567"), "+97145000000");
+        assert_eq!(caller_id(&from, "+447700900000"), "+14155550100", "no match: the first");
+        assert_eq!(caller_id(&[], "+971501234567"), "");
     }
 
     #[test]

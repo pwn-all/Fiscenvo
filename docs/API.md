@@ -77,6 +77,10 @@ type Feed = {
 | PUT | `/api/companies/:cid/bank-feeds/:id/mapping` | `{mapping: {<bank account id>: <app bank account id> \| null}}` | `Feed`. Owner/admin; `422 mapping.<id>: invalid \| other_currency`; `409 sync_running` |
 | POST | `/api/companies/:cid/bank-feeds/:id/sync` | – | `{imported, accounts, automation}` (`accounts[].incomplete`: the page cap or the 8-minute limit was hit, the next sync resumes). Accountant+; `409 not_connected \| bank_consent_expired` |
 | DELETE | `/api/companies/:cid/bank-feeds/:id` | – | `204`; revoked at the bridge when possible, removed in any case. Owner/admin |
+| GET | `/api/companies/:cid/bank-feeds/bridge` | – | `{own, url, has_token, instance, allowed}`: the company's own bridge (never the token). Owner/admin |
+| PUT | `/api/companies/:cid/bank-feeds/bridge` | `{url, token?}` | Same. `token` write-only: empty keeps it for the same URL. `422 url: required \| public_https \| residency_blocked \| invalid`, `token: required \| invalid`; `409 bank_feeds_connected` (the bridge would change under existing connections). Owner/admin |
+| DELETE | `/api/companies/:cid/bank-feeds/bridge` | – | `204`; back to the operator's bridge. `409 bank_feeds_connected`. Owner/admin |
+| POST | `/api/companies/:cid/bank-feeds/bridge/test` | – | `{ok, providers}` (the bridge's providers with the company's token); `409 bridge_not_configured`, `bank_*` errors. Owner/admin |
 
 Automation (`POST /automation/run`) also syncs connections not synced for six hours.
 
@@ -86,7 +90,8 @@ Automation (`POST /automation/run`) also syncs connections not synced for six ho
 type Messengers = {
   enabled: boolean; enabled_by: string | null; enabled_at: string | null; ai_enabled: boolean;
   can_manage: boolean; // owner or admin
-  platforms: { id: "telegram" | "whatsapp"; configured: boolean; allowed: boolean /* data residency */ }[];
+  platforms: { id: "telegram" | "whatsapp"; configured: boolean; own: boolean /* the company's own bot */;
+               allowed: boolean /* data residency */ }[];
   links: { id: string; platform: "telegram" | "whatsapp"; user_name: string; mine: boolean; linked_at: string | null }[];
 };
 ```
@@ -97,6 +102,11 @@ type Messengers = {
 | PUT | `/api/companies/:cid/messengers/enabled` | `{enabled, consent}` | `Messengers`. Owner/admin. On: AI must be on (`409 ai_disabled`), `consent: true` required. Off: deletes every link and rotates the company key |
 | POST | `/api/companies/:cid/messengers/links` | `{platform}` | `{id, platform, url, code, qr_svg, expires_in_minutes}`: a pending link, valid 10 minutes (`409 messenger_disabled`, `403 residency_blocked`) |
 | DELETE | `/api/companies/:cid/messengers/links/:id` | – | `204` (own link, or any link for owners and admins) |
+| GET | `/api/companies/:cid/messengers/bots` | – | `{server_key, instance: {telegram, whatsapp}, telegram: {id, usable, username, webhook_url} \| null, whatsapp: {id, usable, phone_number_id, number, verify_token, webhook_url} \| null}`: the company's own bots, never a token or secret (`usable: false`: wrapped under another `MESSENGER_KEY`). Owner/admin |
+| PUT | `/api/companies/:cid/messengers/bots/telegram` | `{token}` | Same: checked with `getMe`, webhook registered at `webhook_url`. `422 token: required \| invalid \| rejected`; `409 messenger_key_missing`; `403 residency_blocked`. Owner/admin |
+| PUT | `/api/companies/:cid/messengers/bots/whatsapp` | `{phone_number_id, access_token?, app_secret?}` | Same: the number read from Meta. Secrets write-only, kept for the same phone number ID. `422 phone_number_id \| access_token \| app_secret: required \| invalid`, `access_token: rejected`; `409 messenger_key_missing`. Owner/admin |
+| DELETE | `/api/companies/:cid/messengers/bots/:platform` | – | `204`; the chats linked through it are disconnected. Owner/admin |
+| POST | `/api/companies/:cid/messengers/bots/:platform/test` | – | `{ok}`; Telegram's webhook is registered again. `409 bot_not_configured \| messenger_key_missing`, `502 messenger_rejected`. Owner/admin |
 
 ### Calls (session only; no API token reaches these)
 
@@ -104,7 +114,7 @@ AI phone calls and browser test calls ([CALLS.md](CALLS.md)). Placing and readin
 or higher; removing a number from the do-not-call list needs owner or admin.
 
 ```ts
-type CallInfo = { ai: boolean; phone: boolean /* Twilio configured */; realtime: boolean /* OpenAI, Google or xAI */;
+type CallInfo = { ai: boolean; phone: boolean /* a Twilio account: the company's or the server's */; realtime: boolean /* OpenAI, Google or xAI */;
                   languages: string[] /* ISO 639 codes the company's realtime model can hold a call in */;
                   hours: { start: number; end: number } /* UAE time */; max_minutes: number };
 type CallRow = { id: string; customer_id: string | null; provider: "twilio" | "browser";
@@ -124,6 +134,10 @@ type CallDetail = CallRow & { phone: string; goal: string; language: string /* t
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/calls/info` | – | `CallInfo` |
+| GET | `/api/companies/:cid/calls/settings` | – | `{own, account_sid, has_token, from_numbers, hours: {start, end} \| null, max_minutes \| null, instance: {phone, hours, max_minutes}, allowed}`: the company's own Twilio account and rules (`null`: the server's default), never the auth token. Owner/admin |
+| PUT | `/api/companies/:cid/calls/settings` | `{account_sid?, auth_token?, from_numbers?, hours?: {start, end} \| null, max_minutes? \| null}` | Same. Empty `account_sid`: the server's account. `auth_token` write-only, kept for the same SID. `422 account_sid: invalid`, `auth_token: required \| invalid`, `from_numbers: required \| invalid_phone \| too_many`, `hours: invalid`, `max_minutes: invalid`; `403 residency_blocked`. Owner/admin |
+| DELETE | `/api/companies/:cid/calls/settings` | – | `204`; back to the server's account and rules. Owner/admin |
+| POST | `/api/companies/:cid/calls/settings/test` | – | `{ok, status}` (Twilio's account status); `409 calls_not_configured` (no own account), `502 telephony_failed \| telephony_unavailable`. Owner/admin |
 | GET | `/api/companies/:cid/calls?customer_id=` | – | `CallRow[]`, newest first (200) |
 | POST | `/api/companies/:cid/calls` | `{customer_id, goal, phone?, language?, ui_language?, voicemail?, record?}` | `201 {id}`: dialling. `language`: one of `CallInfo.languages` (default `en`); `ui_language`: `en`, `ar`, `ru`, `zh`, `hi` or `es` (default `en`). `phone` defaults to the customer's. `422 phone: invalid_phone \| required`, `goal: required`, `language: unsupported`; `409 calls_not_configured \| realtime_unsupported \| ai_not_configured \| quiet_hours \| do_not_contact \| dncr \| call_rejected \| opted_out \| do_not_call \| attempt_limit`; `502 telephony_failed \| telephony_unavailable` |
 | POST | `/api/companies/:cid/calls/test` | `{customer_id, goal, language?, ui_language?}` | `201 {id, stream, token}`: a browser test call. Open a WebSocket to `stream` and speak the Media Streams protocol below |
@@ -138,8 +152,8 @@ Provider endpoints (no session; see [CALLS.md](CALLS.md#call-token-security)):
 | Method | Path | Notes |
 | ------ | ---- | ----- |
 | GET (WebSocket) | `/api/calls/stream/:call` | Twilio Media Streams JSON: `connected`, `start` (with `customParameters.t` = the call token), `media` (base64 8 kHz µ-law, 20 ms), `stop`. The server sends `media`, `clear`, and to browser test calls also `{event: "transcript", who, text}` and `{event: "tool", name}`. One stream per call |
-| POST | `/api/calls/status/:call` | Twilio status callback, form-encoded, `X-Twilio-Signature` required (`403` otherwise) |
-| POST | `/api/calls/amd/:call` | Twilio asynchronous answering machine detection callback (with `?k=` when a voicemail is waiting: its key), signed the same way |
+| POST | `/api/calls/status/:call?k=` | Twilio status callback, form-encoded, `X-Twilio-Signature` required (`403` otherwise), keyed with the auth token of the call's account. `k`: the call's own key, which opens the copy of a company's own account ([CALLS.md](CALLS.md#operator-account-or-per-company)) |
+| POST | `/api/calls/amd/:call?k=` | Twilio asynchronous answering machine detection callback (`k` also opens the waiting voicemail), signed the same way |
 
 Audit actions: `call.placed`, `call.ended` (ids, provider, status and outcome only),
 `call.do_not_call_added`, `call.do_not_call_removed`. Webhook event: `call.ended`
@@ -1004,6 +1018,9 @@ sessions get `403`.
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/migrate` | – | `{sources: {zoho, qbo, xero, tally}: boolean, zoho_dcs: string[], redirect_uri, current: {id, source, status} \| null, archived: number}` |
+| GET | `/api/companies/:cid/migrate/apps` | – | `{redirect_uri, apps: {zoho, qbo, xero}: {own, client_id, has_secret, instance}}`: the company's own OAuth apps, never a secret |
+| PUT | `/api/companies/:cid/migrate/apps/:source` | `{client_id, client_secret?}` | Same. `client_secret` write-only, kept for the same client ID. `422 client_id \| client_secret: required \| invalid`; `404` for another source |
+| DELETE | `/api/companies/:cid/migrate/apps/:source` | – | `204`; back to the operator's app |
 | POST | `/api/companies/:cid/migrate` | `{source: "zoho"\|"qbo"\|"xero"\|"tally", cutover, zoho_dc?, sandbox?}` | `{id, authorize_url}` (`null` for Tally). Replaces an earlier unfinished move. `422` `source: not_configured`, `cutover: in_future`; 20 per company per hour |
 | POST | `…/migrate/:id/callback` | `{state, code?, error?, realm_id?, accounts_server?}` | `{id, status: "fetching"}`; reading continues in the background. `409 invalid_state` (wrong, used or expired state, another user), `409 access_denied`, `502 source_error` |
 | POST | `…/migrate/:id/tally` | `{xml}` | `MoveStatus`; `422 xml: invalid` |

@@ -10,8 +10,8 @@ export const en = {
 	'mig.src.qbo': 'QuickBooks Online',
 	'mig.src.xero': 'Xero',
 	'mig.src.tally': 'Tally (XML export)',
-	'mig.not_configured': 'Not set up on this server',
-	'mig.not_configured_hint': 'The server operator connects each app once (docs/MIGRATION.md).',
+	'mig.not_configured': 'Not set up',
+	'mig.not_configured_hint': 'An owner or admin can register the app in Settings → Services, or the server operator for every company (docs/MIGRATION.md).',
 	'mig.cutover': 'Cut-over date',
 	'mig.zoho_dc': 'Zoho data centre',
 	'mig.sandbox': 'QuickBooks sandbox company',
@@ -82,7 +82,7 @@ export const en = {
 	'v.not_restorable': 'Brought over from another app: not restored from a backup',
 	'err.opening_settlement': 'This was settled before you moved over and is part of the opening balance.',
 	'err.busy': 'Another import is running for this company. Try again in a moment.',
-	'v.not_configured': 'Not set up on this server'
+	'v.not_configured': 'Not set up'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -96,8 +96,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'mig.src.qbo': 'QuickBooks Online',
 	'mig.src.xero': 'Xero',
 	'mig.src.tally': 'Tally (تصدير XML)',
-	'mig.not_configured': 'غير مُعدّ على هذا الخادم',
-	'mig.not_configured_hint': 'يربط مشغّل الخادم كل برنامج مرة واحدة (docs/MIGRATION.md).',
+	'mig.not_configured': 'غير مُعدّ',
+	'mig.not_configured_hint': 'يمكن للمالك أو المسؤول تسجيل التطبيق من الإعدادات ← الخدمات، أو لمشغّل الخادم لكل الشركات (docs/MIGRATION.md).',
 	'mig.cutover': 'تاريخ الانتقال',
 	'mig.zoho_dc': 'مركز بيانات Zoho',
 	'mig.sandbox': 'شركة تجريبية في QuickBooks',
@@ -168,5 +168,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.not_restorable': 'منقول من تطبيق آخر: لا يُستعاد من نسخة احتياطية',
 	'err.opening_settlement': 'سُدّد هذا قبل الانتقال وهو جزء من الرصيد الافتتاحي.',
 	'err.busy': 'يجري استيراد آخر لهذه الشركة. حاول مرة أخرى بعد قليل.',
-	'v.not_configured': 'غير مُعدّ على هذا الخادم'
+	'v.not_configured': 'غير مُعدّ'
 };

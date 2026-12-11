@@ -33,9 +33,13 @@
 	import ReportPacks from '#lib/components/ReportPacks.svelte';
 	import PluginsSettings from '#lib/components/PluginsSettings.svelte';
 	import History from '#lib/components/History.svelte';
+	import PhoneSettings from '#lib/components/PhoneSettings.svelte';
+	import MessengerBots from '#lib/components/MessengerBots.svelte';
+	import MigrationApps from '#lib/components/MigrationApps.svelte';
+	import BridgeSettings from '#lib/components/BridgeSettings.svelte';
 
 	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
-	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'plugins' | 'data' | 'security' | 'preferences';
+	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'services' | 'plugins' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
 	// An employee has only their own security settings and preferences here.
 	let tab = $state<Tab>(isEmployee() ? (page.url.searchParams.get('tab') === 'preferences' ? 'preferences' : 'security') : (page.url.searchParams.get('tab') as Tab) || 'company');
@@ -307,6 +311,7 @@
 		{ id: 'ai', label: t('set.tab_ai') },
 		...(isAdmin() ? [{ id: 'packs' as const, label: t('mp.tab') }] : []),
 		{ id: 'integrations', label: t('intg.tab') },
+		...(isAdmin() ? [{ id: 'services' as const, label: t('svc.tab') }] : []),
 		...(isAdmin() ? [{ id: 'plugins' as const, label: t('plg.tab') }] : []),
 		{ id: 'data', label: t('set.tab_data') },
 		{ id: 'security', label: t('set.tab_security') },
@@ -519,6 +524,16 @@
 			<Integrations {cid} />
 			{#if isAdmin()}<Webhooks {cid} />{/if}
 		</div>
+	{:else if tab === 'services'}
+		{#if isAdmin()}
+			<div class="stack loose">
+				<p class="muted">{t('svc.intro')}</p>
+				<PhoneSettings {cid} />
+				<MessengerBots {cid} />
+				<MigrationApps {cid} />
+				<BridgeSettings {cid} />
+			</div>
+		{:else}<div class="alert">{t('svc.admin_only')}</div>{/if}
 	{:else if tab === 'plugins'}
 		{#if isAdmin()}<PluginsSettings {cid} />{:else}<div class="alert">{t('plg.admin_only')}</div>{/if}
 	{:else if tab === 'security'}

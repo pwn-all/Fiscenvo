@@ -21,6 +21,8 @@ use tower::ServiceExt;
 type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 const SECRET: &str = "tg-webhook-secret";
 const APP_SECRET: &str = "wa-app-secret";
+/// A company's own Telegram bot (the operator's is `TESTTOKEN`).
+const OWN_TG: &str = "4242:own-token_ABC";
 
 /// The text of the last user turn, or `None` when the last message carries a tool result.
 fn last_user_text(body: &Value) -> Option<String> {
@@ -67,12 +69,15 @@ async fn fakes() -> (String, Seen) {
             }),
         )
         .route(
-            "/tg/botTESTTOKEN/{method}",
-            post(move |axum::extract::Path(method): axum::extract::Path<String>, Json(body): Json<Value>| {
-                rec(&s3, &format!("tg:{method}"), body);
+            "/tg/{bot}/{method}",
+            post(move |axum::extract::Path((bot, method)): axum::extract::Path<(String, String)>, Json(body): Json<Value>| {
+                // The operator's bot records as `tg:`, a company's own as `own:`.
+                let who = if bot == "botTESTTOKEN" { "tg" } else { "own" };
+                rec(&s3, &format!("{who}:{method}"), body);
                 async move {
                     Json(match method.as_str() {
                         "getFile" => json!({ "ok": true, "result": { "file_id": "F1", "file_size": 12, "file_path": "voice/f1.oga" } }),
+                        "getMe" => json!({ "ok": true, "result": { "id": 4242, "is_bot": true, "username": "falcon_books_bot" } }),
                         _ => json!({ "ok": true, "result": { "message_id": 1 } }),
                     })
                 }
@@ -86,9 +91,9 @@ async fn fakes() -> (String, Seen) {
             }),
         )
         .route(
-            "/wa/PHONEID/messages",
-            post(move |Json(body): Json<Value>| {
-                rec(&s5, "wa:messages", body);
+            "/wa/{phone}/messages",
+            post(move |axum::extract::Path(phone): axum::extract::Path<String>, Json(body): Json<Value>| {
+                rec(&s5, if phone == "PHONEID" { "wa:messages" } else { "own-wa:messages" }, body);
                 async { Json(json!({ "messages": [{ "id": "wamid.out" }] })) }
             }),
         )
@@ -107,7 +112,10 @@ async fn fakes() -> (String, Seen) {
         "/wa/{media}",
         get(move || {
             let media = media.clone();
-            async move { Json(json!({ "url": media, "mime_type": "audio/ogg", "file_size": 14 })) }
+            // A media lookup, or a phone number ID's details (`fields=display_phone_number`).
+            async move {
+                Json(json!({ "url": media, "mime_type": "audio/ogg", "file_size": 14, "display_phone_number": "+971 50 999 0000" }))
+            }
         }),
     );
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -132,7 +140,11 @@ async fn after(seen: &Seen, route: &str, before: usize) -> Vec<Value> {
 }
 
 async fn telegram(app: &Router, secret: &str, update: Value) -> StatusCode {
-    let req = Request::post("/api/messengers/telegram")
+    telegram_at(app, "/api/messengers/telegram", secret, update).await
+}
+
+async fn telegram_at(app: &Router, path: &str, secret: &str, update: Value) -> StatusCode {
+    let req = Request::post(path)
         .header("content-type", "application/json")
         .header("x-telegram-bot-api-secret-token", secret)
         .body(Body::from(update.to_string()))
@@ -157,11 +169,15 @@ fn texts(msgs: &[Value]) -> String {
 }
 
 async fn whatsapp(app: &Router, body: &Value, secret: &str) -> StatusCode {
+    whatsapp_at(app, "/api/messengers/whatsapp", body, secret).await
+}
+
+async fn whatsapp_at(app: &Router, path: &str, body: &Value, secret: &str) -> StatusCode {
     let raw = body.to_string();
     let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(raw.as_bytes());
     let sig = format!("sha256={}", fiscenvo::crypto::hex(&mac.finalize().into_bytes()));
-    let req = Request::post("/api/messengers/whatsapp")
+    let req = Request::post(path)
         .header("content-type", "application/json")
         .header("x-hub-signature-256", sig)
         .body(Body::from(raw))
@@ -230,6 +246,8 @@ async fn messenger_assistant() {
             number: "971500000000".into(),
             api: format!("{fake}/wa"),
         }),
+        telegram_api: format!("{fake}/tg"),
+        whatsapp_api: format!("{fake}/wa"),
     };
     let state = AppState::new(db.clone(), cfg);
     let app = app(state.clone());
@@ -280,7 +298,7 @@ async fn messenger_assistant() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("messenger_disabled")));
     let on = ceo.ok("PUT", &switch, Some(json!({ "enabled": true, "consent": true }))).await;
     assert_eq!((on["enabled"].as_bool(), on["enabled_by"].as_str()), (Some(true), Some("Aisha")));
-    assert_eq!(on["platforms"][0], json!({ "id": "telegram", "configured": true, "allowed": true }));
+    assert_eq!(on["platforms"][0], json!({ "id": "telegram", "configured": true, "own": false, "allowed": true }));
 
     // --- Webhook checks ------------------------------------------------------------------------------
     assert_eq!(telegram(&app, "wrong", tg_text(upd(1), chat(1), "hi")).await, StatusCode::UNAUTHORIZED);
@@ -439,14 +457,14 @@ async fn messenger_assistant() {
     use fiscenvo::messengers::{accept, work_round};
     let queued = upd(31).to_string();
     let update = tg_text(upd(31), chat(1), "from the queue");
-    assert!(accept(&state, "telegram", &queued, &chat(1).to_string(), &update).await.unwrap());
-    assert!(!accept(&state, "telegram", &queued, &chat(1).to_string(), &update).await.unwrap(), "stored once");
+    assert!(accept(&state, "telegram", None, &queued, &chat(1).to_string(), &update).await.unwrap());
+    assert!(!accept(&state, "telegram", None, &queued, &chat(1).to_string(), &update).await.unwrap(), "stored once");
     let before = calls(&seen, "tg:sendMessage").len();
     work_round(&state).await.unwrap();
     assert_eq!(texts(&after(&seen, "tg:sendMessage", before).await), "You said: from the queue");
     let stale = upd(32).to_string();
     assert!(
-        accept(&state, "telegram", &stale, &chat(1).to_string(), &tg_text(upd(32), chat(1), "half done"))
+        accept(&state, "telegram", None, &stale, &chat(1).to_string(), &tg_text(upd(32), chat(1), "half done"))
             .await
             .unwrap()
     );
@@ -542,6 +560,95 @@ async fn messenger_assistant() {
         .unwrap();
     assert_eq!(stored, 0);
 
+    // --- A company's own bots: owners and admins set them in the panel; wrapped under MESSENGER_KEY;
+    // each has its own webhook URL and secret, and its chats are other chats than the operator bot's ---
+    let bots = format!("{base}/messengers/bots");
+    let clerk_email = format!("msg-clerk-{run}@falcon.ae");
+    let invite = ceo
+        .ok("POST", &format!("{base}/invitations"), Some(json!({ "email": clerk_email, "role": "accountant" })))
+        .await;
+    let mut clerk = Browser::new(&app);
+    clerk.register("Sara", &clerk_email, pw).await;
+    clerk.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    assert_eq!(clerk.call("GET", &bots, None).await.0, StatusCode::FORBIDDEN);
+    let (status, _) = clerk.call("PUT", &format!("{bots}/telegram"), Some(json!({ "token": OWN_TG }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "owners and admins only");
+    let (status, err) = ceo.call("PUT", &format!("{bots}/telegram"), Some(json!({ "token": "no token" }))).await;
+    assert_eq!((status, err["fields"]["token"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let saved = ceo.ok("PUT", &format!("{bots}/telegram"), Some(json!({ "token": OWN_TG }))).await;
+    let own = &saved["telegram"];
+    let hook = format!("/api/messengers/telegram/{}", own["id"].as_str().unwrap());
+    assert_eq!((own["username"].as_str(), own["usable"].as_bool()), (Some("falcon_books_bot"), Some(true)));
+    assert_eq!(own["webhook_url"], format!("https://books.test{hook}"));
+    let registered = calls(&seen, "own:setWebhook").pop().unwrap();
+    assert_eq!(registered["url"], own["webhook_url"]);
+    let own_secret = registered["secret_token"].as_str().unwrap().to_string();
+    let shown = ceo.ok("GET", &bots, None).await.to_string();
+    assert!(!shown.contains(OWN_TG) && !shown.contains(&own_secret), "secrets are never returned: {shown}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/messengers"), None).await["platforms"][0]["own"], true);
+    let l = ceo.ok("POST", &format!("{base}/messengers/links"), Some(json!({ "platform": "telegram" }))).await;
+    assert!(l["url"].as_str().unwrap().starts_with("https://t.me/falcon_books_bot?start="), "{l}");
+    let code = l["code"].as_str().unwrap().to_string();
+    let sent = tg_say(&app, &seen, tg_text(upd(40), chat(6), &format!("/start {code}"))).await;
+    assert!(texts(&sent).contains("invalid or has expired"), "a code works only on its own bot: {sent:?}");
+    let own_say = async |update: Value| {
+        let before = calls(&seen, "own:sendMessage").len();
+        assert_eq!(telegram_at(&app, &hook, &own_secret, update).await, StatusCode::OK);
+        after(&seen, "own:sendMessage", before).await
+    };
+    let sent = own_say(tg_text(upd(41), chat(6), &format!("/start {code}"))).await;
+    assert!(texts(&sent).contains("Connected to"), "{sent:?}");
+    let status = telegram_at(&app, &hook, SECRET, tg_text(upd(42), chat(6), "hi")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the operator bot's secret does not open a company bot");
+    assert_eq!(texts(&own_say(tg_text(upd(43), chat(6), "hello own bot")).await), "You said: hello own bot");
+    let sent = tg_say(&app, &seen, tg_text(upd(44), chat(6), "hello")).await;
+    assert!(texts(&sent).contains("not linked"), "the operator's bot is another chat: {sent:?}");
+    // Test connection: checks the token and points the webhook here again.
+    let before = calls(&seen, "own:setWebhook").len();
+    assert_eq!(ceo.ok("POST", &format!("{bots}/telegram/test"), None).await["ok"], true);
+    assert_eq!(calls(&seen, "own:setWebhook").len(), before + 1);
+    // WhatsApp: the number comes from Meta; the access token and app secret are kept for the same number.
+    let wa_in = json!({ "phone_number_id": "5550002", "access_token": "OWN-WA-TOKEN", "app_secret": "own-wa-secret" });
+    let wa = ceo.ok("PUT", &format!("{bots}/whatsapp"), Some(wa_in)).await["whatsapp"].clone();
+    assert_eq!(wa["number"], "971509990000");
+    let verify = wa["verify_token"].as_str().unwrap().to_string();
+    let wa_hook = format!("/api/messengers/whatsapp/{}", wa["id"].as_str().unwrap());
+    let kept = ceo.ok("PUT", &format!("{bots}/whatsapp"), Some(json!({ "phone_number_id": "5550002" }))).await;
+    assert_eq!(kept["whatsapp"]["verify_token"].as_str(), Some(verify.as_str()));
+    assert!(!kept.to_string().contains("OWN-WA-TOKEN") && !kept.to_string().contains("own-wa-secret"));
+    let (status, err) =
+        ceo.call("PUT", &format!("{bots}/whatsapp"), Some(json!({ "phone_number_id": "5550003" }))).await;
+    assert_eq!((status, err["fields"]["access_token"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let check = Request::get(format!("{wa_hook}?hub.mode=subscribe&hub.verify_token={verify}&hub.challenge=c0ffee"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(check).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "Meta's subscription check at the company's URL");
+    let to_own = wa_to(
+        "5550002",
+        json!({ "from": "971500000077", "id": format!("wamid.{run}.own"), "type": "text", "text": { "body": "hi" } }),
+    );
+    assert_eq!(whatsapp_at(&app, &wa_hook, &to_own, APP_SECRET).await, StatusCode::UNAUTHORIZED);
+    let before = calls(&seen, "own-wa:messages").len();
+    assert_eq!(whatsapp_at(&app, &wa_hook, &to_own, "own-wa-secret").await, StatusCode::OK);
+    let sent = after(&seen, "own-wa:messages", before).await;
+    assert!(sent[0]["text"]["body"].as_str().unwrap().contains("not linked"), "{sent:?}");
+    // Removing the bot disconnects its chats; its webhook is gone.
+    assert_eq!(clerk.call("DELETE", &format!("{bots}/telegram"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(links(&db, &cid).await, 3);
+    assert_eq!(ceo.call("DELETE", &format!("{bots}/telegram"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(calls(&seen, "own:deleteWebhook").len(), 1);
+    assert_eq!(telegram_at(&app, &hook, &own_secret, tg_text(upd(45), chat(6), "hi")).await, StatusCode::NOT_FOUND);
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT details::text FROM audit_log WHERE company_id = $1 AND action IN ('messenger.bot_saved', 'messenger.bot_removed')",
+    )
+    .bind(uuid::Uuid::parse_str(&cid).unwrap())
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited.len(), 4);
+    assert!(audited.iter().all(|d| !d.contains("own-token") && !d.contains("OWN-WA")), "{audited:?}");
+
     // --- Switching the messenger assistant off, or AI off, disconnects every chat and rotates ----------
     assert_eq!(links(&db, &cid).await, 2, "Telegram chat 1 and the WhatsApp number");
     let waiting = link_code(&mut ceo, &base, "telegram").await;
@@ -579,11 +686,21 @@ async fn messenger_assistant() {
     let code = link_code(&mut ceo, &base, "telegram").await;
     tg_say(&app, &seen, tg_text(upd(34), chat(1), &format!("/start {code}"))).await;
     assert_eq!(links(&db, &cid).await, 1);
+    // Without MESSENGER_KEY a company cannot add its own bot: the panel says the operator must set it.
+    let mut keyless = ceo.clone();
+    keyless.app = fiscenvo::app(AppState::new(db.clone(), test_config(url.clone())));
+    assert_eq!(keyless.ok("GET", &bots, None).await["server_key"], false);
+    let (status, err) = keyless.call("PUT", &format!("{bots}/telegram"), Some(json!({ "token": OWN_TG }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("messenger_key_missing")));
     let mut replaced = test_config(url);
     replaced.messengers = MessengerConfig { key: Some(zeroize::Zeroizing::new([8u8; 32])), ..Default::default() };
     let restarted = AppState::new(db.clone(), replaced);
     assert!(fiscenvo::messengers::revoke_stale_links(&restarted).await.unwrap() >= 1);
     assert_eq!(links(&db, &cid).await, 0, "links of the old key are gone");
+    let mut after_restart = ceo.clone();
+    after_restart.app = fiscenvo::app(restarted.clone());
+    let shown = after_restart.ok("GET", &bots, None).await;
+    assert_eq!(shown["whatsapp"]["usable"], false, "a bot of the old key must be entered again: {shown}");
     let flagged = async || -> bool {
         sqlx::query_scalar("SELECT rotate_requested FROM companies WHERE id = $1")
             .bind(uuid::Uuid::parse_str(&cid).unwrap())

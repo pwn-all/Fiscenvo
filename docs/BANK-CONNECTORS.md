@@ -11,6 +11,18 @@ the feature is hidden and statement files remain the way to bring lines in.
 
 ## Setup
 
+**The company's own bridge (panel).** An owner or admin enters the bridge URL and its token in
+**Settings → Services → Bank bridge**; **Test connection** lists the bridge's providers with that token
+(`GET /v1/providers`). The URL must be a public https address (checked when saved and on every call,
+like e-invoicing endpoints: no private, loopback or link-local addresses, no redirects, unless the
+development switch `ALLOW_INSECURE_ASP` is set) and is checked against data residency. The setting is
+sealed with the company key (`companies.bridge_enc`, re-sealed by key rotation); the token is
+write-only, kept when not entered again only for the same URL. A connection belongs to the bridge that
+made it, so the bridge cannot change while the company has connections (`409 bank_feeds_connected`):
+disconnect them first. Changes are audited as `bankfeed.bridge_saved` / `bankfeed.bridge_removed`.
+
+**The operator's bridge (environment)**, the default for companies without their own:
+
 | Variable | Description |
 | --- | --- |
 | `BANK_BRIDGE_URL` | Base URL of the bridge, e.g. `https://bank-bridge.example.ae`. https unless it runs on this machine. |

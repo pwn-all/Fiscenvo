@@ -12,7 +12,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::Path;
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
@@ -31,6 +31,9 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 /// "END!": the fake model's last audio chunk. The fake phone line hangs up when it arrives.
 const END: &str = "RU5EIQ==";
 const PHONE: &str = "+971501234567";
+/// A company's own Twilio account, set in Settings (the operator's is AC0001).
+const OWN_SID: &str = concat!("AC", "0123456789abcdef0123456789abcdef");
+const OWN_TOKEN: &str = "f00dfeedf00dfeedf00dfeedf00dfeed";
 type Seen = Arc<Mutex<Vec<Value>>>;
 
 struct Fakes {
@@ -176,9 +179,22 @@ async fn fakes() -> Fakes {
         )
         .route(
             "/2010-04-01/Accounts/{sid}/Calls/{call}",
-            post(move |Path((_, call)): Path<(String, String)>, body: String| {
-                t2.lock().unwrap().push(json!({ "update": call, "form": form(&body) }));
+            post(move |Path((sid, call)): Path<(String, String)>, body: String| {
+                t2.lock().unwrap().push(json!({ "update": call, "account": sid, "form": form(&body) }));
                 async { Json(json!({ "sid": "CA0001" })) }
+            }),
+        )
+        .route(
+            "/2010-04-01/Accounts/{sid}",
+            get(|Path(sid): Path<String>, h: HeaderMap| async move {
+                let sid = sid.trim_end_matches(".json").to_string();
+                let auth = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                let basic = |t: &str| format!("Basic {}", B64.encode(format!("{sid}:{t}")));
+                if auth == basic(OWN_TOKEN) || auth == basic("twilio-auth-token") {
+                    (StatusCode::OK, Json(json!({ "sid": sid, "status": "active" })))
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Authenticate" })))
+                }
             }),
         )
         .route(
@@ -368,9 +384,9 @@ async fn setup(tweak: impl FnOnce(&mut Config)) -> Option<Setup> {
     cfg.calls.twilio = Some(fiscenvo::calls::Twilio {
         sid: "AC0001".into(),
         token: "twilio-auth-token".into(),
-        from: "+97140000000".into(),
-        api: fakes.url.clone(),
+        from: vec!["+97140000000".into()],
     });
+    cfg.calls.api = fakes.url.clone();
     tweak(&mut cfg);
     let app = app(AppState::new(db.clone(), cfg.clone()));
     let addr = serve(&app).await;
@@ -448,7 +464,8 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
     assert_eq!(created["create"], "AC0001");
     let f = &created["form"];
     assert_eq!((field(f, "To"), field(f, "From")), (vec![PHONE.to_string()], vec!["+97140000000".to_string()]));
-    assert_eq!(field(f, "StatusCallback"), vec![format!("https://books.test/api/calls/status/{id}")]);
+    let status_cb = &field(f, "StatusCallback")[0];
+    assert!(status_cb.starts_with(&format!("https://books.test/api/calls/status/{id}?k=")), "{status_cb}");
     assert_eq!(field(f, "MachineDetection"), vec!["Enable"]);
     assert_eq!(field(f, "StatusCallbackEvent").len(), 4);
     let twiml = &field(f, "Twiml")[0];
@@ -566,10 +583,12 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
     assert_eq!(status, StatusCode::FORBIDDEN, "transcripts are for accountants and up");
     let mut accountant = member(&s.app, &mut s.ceo, &base, &s.inbox, "accountant").await;
     let second = accountant.ok("POST", &format!("{base}/calls"), Some(other)).await["id"].as_str().unwrap().to_string();
-    let (_, token2) = stream_of(&field(&take(&s.fakes.twilio)[0]["form"], "Twiml")[0]);
+    let placed2 = take(&s.fakes.twilio).remove(0);
+    let (_, token2) = stream_of(&field(&placed2["form"], "Twiml")[0]);
 
     // Signed status callbacks: unsigned or wrongly signed ones are refused; no answer ends the call.
-    let status_path = format!("/api/calls/status/{second}");
+    let status_path = field(&placed2["form"], "StatusCallback")[0].replace("https://books.test", "");
+    assert!(status_path.starts_with(&format!("/api/calls/status/{second}?k=")));
     let params = [("CallSid", "CA0001"), ("CallStatus", "no-answer"), ("AccountSid", "AC0001")];
     assert_eq!(callback(&s.app, &status_path, &params, None).await, StatusCode::FORBIDDEN);
     assert_eq!(callback(&s.app, &status_path, &params, Some("wrong-token")).await, StatusCode::FORBIDDEN);
@@ -1058,4 +1077,114 @@ async fn live_simulated_call() {
         all_ok &= ok;
     }
     assert!(all_ok, "a live call failed");
+}
+
+#[tokio::test]
+async fn a_company_twilio_account_set_in_the_panel() {
+    let Some(mut s) = setup(|_| {}).await else { return };
+    let (base, customer) = (s.base.clone(), s.customer.clone());
+    let settings = format!("{base}/calls/settings");
+    let info = format!("{base}/calls/info");
+
+    // Owners and admins only; without settings the operator's account and limits apply.
+    let mut accountant = member(&s.app, &mut s.ceo, &base, &s.inbox, "accountant").await;
+    let own = json!({ "account_sid": OWN_SID, "auth_token": OWN_TOKEN,
+                      "from_numbers": ["+1 415 555 0100", "+97143000000"], "max_minutes": 30 });
+    assert_eq!(accountant.call("GET", &settings, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(accountant.call("PUT", &settings, Some(own.clone())).await.0, StatusCode::FORBIDDEN);
+    let start = s.ceo.ok("GET", &settings, None).await;
+    assert_eq!((start["own"].as_bool(), start["instance"]["phone"].as_bool()), (Some(false), Some(true)));
+    // On the operator's account the operator's limit is a ceiling.
+    s.ceo.ok("PUT", &settings, Some(json!({ "max_minutes": 30 }))).await;
+    assert_eq!(s.ceo.ok("GET", &info, None).await["max_minutes"], 10);
+    let bad = json!({ "account_sid": "AC1", "from_numbers": ["050 123 4567"], "hours": { "start": 18, "end": 9 } });
+    let (status, err) = s.ceo.call("PUT", &settings, Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (
+            &err["fields"]["account_sid"],
+            &err["fields"]["auth_token"],
+            &err["fields"]["from_numbers"],
+            &err["fields"]["hours"]
+        ),
+        (&json!("invalid"), &json!("required"), &json!("invalid_phone"), &json!("invalid"))
+    );
+
+    // The company's own account. The auth token is write-only, and kept when not entered again.
+    let saved = s.ceo.ok("PUT", &settings, Some(own)).await;
+    assert_eq!((saved["own"].as_bool(), saved["has_token"].as_bool()), (Some(true), Some(true)));
+    assert_eq!(saved["from_numbers"], json!(["+14155550100", "+97143000000"]));
+    assert!(!s.ceo.ok("GET", &settings, None).await.to_string().contains(OWN_TOKEN));
+    s.ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_eq!(s.ceo.ok("GET", &settings, None).await["account_sid"], OWN_SID, "re-sealed by key rotation");
+    assert_eq!(s.ceo.ok("GET", &info, None).await["max_minutes"], 30, "its own account, its own limit");
+    assert_eq!(s.ceo.ok("POST", &format!("{settings}/test"), None).await["status"], "active");
+    let keep = json!({ "account_sid": OWN_SID, "from_numbers": ["+14155550100", "+97143000000"], "max_minutes": 30 });
+    s.ceo.ok("PUT", &settings, Some(keep)).await;
+    assert_eq!(s.ceo.ok("POST", &format!("{settings}/test"), None).await["status"], "active", "the token was kept");
+
+    // A call goes out on the company's account, from its number sharing the destination's prefix.
+    let call = json!({ "customer_id": customer, "goal": "Remind them", "voicemail": "Please call Falcon back." });
+    let id = s.ceo.ok("POST", &format!("{base}/calls"), Some(call)).await["id"].as_str().unwrap().to_string();
+    let created = take(&s.fakes.twilio).pop().unwrap();
+    assert_eq!(created["create"], OWN_SID);
+    let f = &created["form"];
+    assert_eq!((field(f, "From"), field(f, "TimeLimit")), (vec!["+97143000000".to_string()], vec!["1800".to_string()]));
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT account_sealed FROM calls WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains(OWN_TOKEN), "the call's copy is sealed");
+
+    // Callbacks arrive with no company key: the call's copy, opened with the key in their URL, verifies them
+    // with the company's token.
+    let status_path = field(f, "StatusCallback")[0].replace("https://books.test", "");
+    let ringing = [("CallSid", "CA0001"), ("CallStatus", "ringing"), ("AccountSid", OWN_SID)];
+    let refused = callback(&s.app, &status_path, &ringing, Some("twilio-auth-token")).await;
+    assert_eq!(refused, StatusCode::FORBIDDEN, "the operator's token does not sign for the company's account");
+    let keyless = callback(&s.app, &format!("/api/calls/status/{id}"), &ringing, Some(OWN_TOKEN)).await;
+    assert_eq!(keyless, StatusCode::FORBIDDEN, "without the call's key the copy does not open");
+    assert_eq!(callback(&s.app, &status_path, &ringing, Some(OWN_TOKEN)).await, StatusCode::NO_CONTENT);
+    let amd_path = field(f, "AsyncAmdStatusCallback")[0].replace("https://books.test", "");
+    let machine = [("CallSid", "CA0001"), ("AnsweredBy", "machine_end_beep")];
+    assert_eq!(callback(&s.app, &amd_path, &machine, Some(OWN_TOKEN)).await, StatusCode::NO_CONTENT);
+    let voicemail = take(&s.fakes.twilio).pop().unwrap();
+    assert_eq!(voicemail["account"], OWN_SID, "the voicemail goes through the company's account");
+    s.ceo.ok("POST", &format!("{base}/calls/{id}/hangup"), None).await;
+    assert_eq!(take(&s.fakes.twilio).pop().unwrap()["account"], OWN_SID, "and so does hanging up");
+    let completed = [("CallSid", "CA0001"), ("CallStatus", "completed"), ("AccountSid", OWN_SID)];
+    assert_eq!(callback(&s.app, &status_path, &completed, Some(OWN_TOKEN)).await, StatusCode::NO_CONTENT);
+
+    // A wrong token fails the test; removing the settings brings the operator's account back.
+    let wrong = json!({ "account_sid": OWN_SID, "auth_token": "ffffffffffffffffffffffffffffffff", "from_numbers": ["+97143000000"] });
+    s.ceo.ok("PUT", &settings, Some(wrong)).await;
+    let (status, err) = s.ceo.call("POST", &format!("{settings}/test"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("telephony_failed")));
+    s.ceo.ok("DELETE", &settings, None).await;
+    let other = json!({ "customer_id": customer, "goal": "Remind them", "phone": "+971 50 777 8888" });
+    let second = s.ceo.ok("POST", &format!("{base}/calls"), Some(other)).await["id"].as_str().unwrap().to_string();
+    let created = take(&s.fakes.twilio).pop().unwrap();
+    assert_eq!(
+        (created["create"].as_str(), field(&created["form"], "From")),
+        (Some("AC0001"), vec!["+97140000000".to_string()])
+    );
+    let copy: Option<Vec<u8>> = sqlx::query_scalar("SELECT account_sealed FROM calls WHERE id = $1::uuid")
+        .bind(&second)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert!(copy.is_none(), "the operator's token is never copied into a call");
+
+    // Audited with identifiers only.
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT details::text FROM audit_log WHERE company_id = (SELECT company_id FROM calls WHERE id = $1::uuid) \
+         AND action LIKE 'call.settings_%'",
+    )
+    .bind(&id)
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(audited.len(), 5);
+    assert!(audited.iter().all(|d| !d.contains(OWN_TOKEN) && !d.contains(OWN_SID)), "{audited:?}");
 }
