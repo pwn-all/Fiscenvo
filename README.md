@@ -207,6 +207,9 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 - **Plugins**: signed WebAssembly packages that add a payment provider, a tax-filing integrator, buttons,
   dashboard widgets, assistant tools or background jobs, in a sandbox with one permission per box, owner
   consent for critical ones, an internet allow-list and a kill switch ([details](docs/PLUGINS.md)).
+- **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
+  VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
+  become credit-note tasks ([Shopify](docs/plugins/shopify.md), [Amazon.ae](docs/plugins/amazon.md)).
 - **A practice view** for accountants: every client company with its VAT and Corporate Tax deadlines,
   filing status, receivables, approvals and drafts on one page.
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS

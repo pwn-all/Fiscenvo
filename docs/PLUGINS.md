@@ -51,6 +51,18 @@ queued work and webhook addresses are dropped, the grant is deleted and the comp
 Every install, update, consent, run of an action and background job is written to the audit log with the
 plugin's id; installs, updates and new permissions are emailed to owners and admins.
 
+## Published plugins
+
+| Plugin | What it does |
+| --- | --- |
+| [Shopify](plugins/shopify.md) | Paid orders of a shop become draft invoices with the 5% VAT split from VAT-inclusive prices, once each; refunds become credit-note tasks; optional issuing |
+| [Amazon.ae](plugins/amazon.md) | Shipped Amazon.ae orders (SP-API, the seller's private app) become draft invoices the same way; cancellations become credit-note tasks; optional issuing |
+
+There is no noon plugin: noon's public API cannot list a seller's orders. It only pushes the number of
+each order the partner ships itself (FBPI, not orders fulfilled by noon) to one webhook with no documented
+signature, and an order not acknowledged there is marked *Killed*; its login also needs an RS256 token
+dated within five minutes of noon's clock, which the sandbox (no clock) cannot make.
+
 ## Permissions
 
 | Permission | Group | Risk | What it allows |
