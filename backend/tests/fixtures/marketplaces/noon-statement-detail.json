@@ -1,0 +1,70 @@
+{
+	"reference": "ST-AE-2027-0005",
+	"payouts": [],
+	"rows": [
+		{
+			"date": "2027-01-28",
+			"order": "NAEH1001",
+			"kind": "sale",
+			"amount": "210.00"
+		},
+		{
+			"date": "2027-01-28",
+			"order": "NAEH1001",
+			"kind": "fee",
+			"amount": "-29.00"
+		},
+		{
+			"date": "2027-01-30",
+			"order": "NAEH1002",
+			"kind": "sale",
+			"amount": "115.50"
+		},
+		{
+			"date": "2027-01-30",
+			"order": "NAEH1002",
+			"kind": "fee",
+			"amount": "-19.55"
+		},
+		{
+			"date": "2027-02-01",
+			"order": "NAEH1003",
+			"kind": "sale",
+			"amount": "525.00"
+		},
+		{
+			"date": "2027-02-01",
+			"order": "NAEH1003",
+			"kind": "fee",
+			"amount": "-69.50"
+		},
+		{
+			"date": "2027-02-02",
+			"order": "NAEH0950",
+			"kind": "sale",
+			"amount": "-84.00"
+		},
+		{
+			"date": "2027-02-02",
+			"order": "NAEH0950",
+			"kind": "fee",
+			"amount": "8.40"
+		},
+		{
+			"date": "2027-02-03",
+			"order": "NAEH0950",
+			"kind": "fee",
+			"amount": "-1.68"
+		},
+		{
+			"date": "2027-02-03",
+			"kind": "fee",
+			"amount": "-50.00"
+		},
+		{
+			"date": "2027-02-03",
+			"kind": "fee_vat",
+			"amount": "-8.07"
+		}
+	]
+}

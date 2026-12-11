@@ -1,0 +1,1153 @@
+//! Marketplace settlements (docs/MARKETPLACES.md).
+//!
+//! A seller's settlement or statement report from noon, Amazon.ae or another marketplace is mapped in the
+//! browser to rows of one kind each (customer money, fees, VAT on fees, other) plus the payouts, and
+//! booked once:
+//! - **summary mode** (the marketplace invoiced the customers on the seller's behalf, or the seller did
+//!   outside Fiscenvo): per calendar month one simplified tax invoice for the sales and one credit note for
+//!   the refunds, to a consumer customer, so the output VAT reaches the return in the month of supply;
+//! - **orders mode** (each order is already an invoice here, e.g. from the Amazon.ae plugin): no sales are
+//!   booked; the order money pays those invoices, found by order number;
+//! - always one expense from the marketplace for its fees, input VAT recoverable only with its tax invoice.
+//!
+//! Everything is paid through 1160 Marketplace clearing; the payout empties it once its bank line is
+//! matched in reconciliation (`bank.rs`, kind `payout`). What the report holds back or does not explain
+//! (reserves, unclassified lines, rounding) stays in 1160 for the accountant to see.
+use std::collections::{BTreeMap, HashMap};
+
+use axum::extract::State;
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row as _;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::calc::{self, round2};
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::customers::{self, CustomerData};
+use crate::error::{AppError, AppResult};
+use crate::expenses::{self, ExpenseData};
+use crate::invoices::{self, CreditNoteRef, InvoiceInput, Line, PaymentIn};
+use crate::registry::Rotated;
+use crate::validate::{self as v, Input};
+use crate::{AppState, crypto, rfc3339};
+
+pub const MARKETPLACES: [&str; 3] = ["noon", "amazon", "other"];
+/// Row kinds, amounts signed from the seller's side (positive: money to the seller). `sale`: what customers
+/// paid, VAT included (refunds negative); `fee`: the marketplace's fees without VAT; `fee_vat`: the VAT on
+/// them; `other`: anything else (reserves, compensation, balance transfers), left in 1160.
+const KINDS: [&str; 4] = ["sale", "fee", "fee_vat", "other"];
+/// The payment method of everything a marketplace collects or keeps: posts to 1160 (`ledger`).
+const METHOD: &str = "marketplace";
+const AMAZON_PLUGIN: &str = "ae.fiscenvo.amazon";
+const MAX_ROWS: usize = 50_000;
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "marketplace_settings.data",
+        aad: "marketplace_settings",
+        select: "SELECT company_id AS id, data FROM marketplace_settings WHERE company_id = $1",
+        update: "UPDATE marketplace_settings SET data = $2 WHERE company_id = $1",
+    },
+    Rotated {
+        column: "marketplace_settlements.data",
+        aad: "marketplace_settlements",
+        select: "SELECT id, data FROM marketplace_settlements WHERE company_id = $1",
+        update: "UPDATE marketplace_settlements SET data = $2 WHERE id = $1",
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Settings {
+    /// Salt of the report fingerprints, so the plaintext fingerprint reveals nothing about the report.
+    salt: String,
+    profiles: BTreeMap<String, Profile>,
+}
+
+/// What is remembered per marketplace for the next report.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Profile {
+    supplier_name: Option<String>,
+    supplier_trn: Option<String>,
+    /// The consumer customer the summaries are billed to (created on the first import).
+    customer_id: Option<Uuid>,
+    /// Orders mode: each order is already an invoice in Fiscenvo.
+    orders_invoiced: bool,
+    /// The browser's column mapping, kept as it was sent.
+    mapping: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Row {
+    date: String,
+    order: Option<String>,
+    kind: String,
+    amount: Decimal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Payout {
+    pub id: Uuid,
+    pub date: String,
+    pub amount: Decimal,
+    pub reference: Option<String>,
+}
+
+/// One document (or payment) the import books, saved with its id as soon as it exists so an interrupted
+/// import resumes where it stopped and never books anything twice.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Step {
+    /// `invoice`, `credit_note`, `expense`, or `payment` (orders mode: the order money paid on an invoice).
+    kind: String,
+    date: String,
+    /// VAT-inclusive for documents to customers and payments, net for the fee expense.
+    amount: Decimal,
+    vat: Decimal,
+    /// What the document totals (customers' documents with the engine's VAT; the expense with its VAT).
+    total: Decimal,
+    month: Option<String>,
+    from: Option<String>,
+    order: Option<String>,
+    /// Credit note: the earlier summary invoice it corrects (`None`: this settlement's invoice of its month).
+    original: Option<Uuid>,
+    id: Option<Uuid>,
+    number: Option<String>,
+    done: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Settlement {
+    marketplace: String,
+    reference: Option<String>,
+    start: String,
+    end: String,
+    orders_mode: bool,
+    sales: Decimal,
+    refunds: Decimal,
+    fees: Decimal,
+    fee_vat: Decimal,
+    other: Decimal,
+    recoverable: bool,
+    fee_invoice: Option<String>,
+    supplier_name: String,
+    supplier_trn: Option<String>,
+    payouts: Vec<Payout>,
+    steps: Vec<Step>,
+    rows: usize,
+    orders: usize,
+    /// Orders mode: money of orders with no open invoice here, and refunds; left in 1160.
+    unbooked: Decimal,
+    /// What stays in 1160 once every payout is matched.
+    left: Decimal,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ImportIn {
+    marketplace: String,
+    reference: Option<String>,
+    rows: Vec<Row>,
+    payouts: Vec<Payout>,
+    /// The marketplace's tax invoice for the fees: its number makes the input VAT recoverable.
+    fee_invoice: Option<String>,
+    supplier_name: Option<String>,
+    supplier_trn: Option<String>,
+    orders_invoiced: bool,
+    /// Book a report whose period overlaps an earlier one of the same marketplace.
+    overlap_ok: bool,
+    mapping: Option<Value>,
+}
+
+fn label(marketplace: &str) -> &'static str {
+    match marketplace {
+        "noon" => "noon",
+        "amazon" => "Amazon.ae",
+        _ => "Marketplace",
+    }
+}
+
+/// Who bills the fees. noon: the site operator named in its seller terms; Amazon.ae: the contracting party
+/// of its Business Solutions Agreement. Both editable: the fee invoice names the entity that counts.
+fn default_supplier(marketplace: &str) -> Option<&'static str> {
+    match marketplace {
+        "noon" => Some("noon E Commerce (Noon AD Holdings One Person Company LLC)"),
+        "amazon" => Some("Souq.com FZ LLC (Amazon.ae)"),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure planning
+// ---------------------------------------------------------------------------
+
+/// The report's sums. Customer money is netted per order and month: an order whose money in the report is
+/// negative was refunded, so a promotion inside an order lowers its sale instead of becoming a refund.
+#[derive(Debug, Default, PartialEq)]
+struct Sums {
+    start: Option<Date>,
+    end: Option<Date>,
+    /// Per month (`YYYY-MM`): first and last day with customer money, sales and refunds (VAT included).
+    months: BTreeMap<String, (Date, Date, Decimal, Decimal)>,
+    /// Per order (any month), for orders mode.
+    by_order: BTreeMap<String, Decimal>,
+    fees: Decimal,
+    fee_vat: Decimal,
+    other: Decimal,
+}
+
+fn validate_rows(rows: &[Row]) -> AppResult<Vec<Date>> {
+    if rows.is_empty() {
+        return Err(AppError::field("rows", "required"));
+    }
+    if rows.len() > MAX_ROWS {
+        return Err(AppError::field("rows", "too_long"));
+    }
+    let max = Decimal::from(1_000_000_000);
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let date =
+                v::parse_date(&r.date).ok_or_else(|| AppError::field(format!("rows.{i}.date"), "invalid_date"))?;
+            if !KINDS.contains(&r.kind.as_str()) {
+                return Err(AppError::field(format!("rows.{i}.kind"), "invalid"));
+            }
+            if r.amount.abs() > max || r.amount.scale() > 4 {
+                return Err(AppError::field(format!("rows.{i}.amount"), "out_of_range"));
+            }
+            if r.order.as_ref().is_some_and(|o| o.chars().count() > 100) {
+                return Err(AppError::field(format!("rows.{i}.order"), "too_long"));
+            }
+            Ok(date)
+        })
+        .collect()
+}
+
+fn sums(rows: &[Row], dates: &[Date]) -> Sums {
+    let mut s = Sums::default();
+    let mut nets: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+    for (r, d) in rows.iter().zip(dates) {
+        s.start = Some(s.start.map_or(*d, |x| x.min(*d)));
+        s.end = Some(s.end.map_or(*d, |x| x.max(*d)));
+        match r.kind.as_str() {
+            "fee" => s.fees -= r.amount,
+            "fee_vat" => s.fee_vat -= r.amount,
+            "other" => s.other += r.amount,
+            _ => {
+                let month = format!("{:04}-{:02}", d.year(), u8::from(d.month()));
+                let order = r.order.clone().unwrap_or_default();
+                *nets.entry((month.clone(), order.clone())).or_default() += r.amount;
+                if !order.is_empty() {
+                    *s.by_order.entry(order).or_default() += r.amount;
+                }
+                let m = s.months.entry(month).or_insert((*d, *d, Decimal::ZERO, Decimal::ZERO));
+                m.0 = m.0.min(*d);
+                m.1 = m.1.max(*d);
+            }
+        }
+    }
+    for ((month, _), net) in nets {
+        let m = s.months.get_mut(&month).expect("month seen");
+        if net > Decimal::ZERO {
+            m.2 += net;
+        } else {
+            m.3 -= net;
+        }
+    }
+    let r2 = |d: &mut Decimal| *d = round2(*d);
+    for m in s.months.values_mut() {
+        r2(&mut m.2);
+        r2(&mut m.3);
+    }
+    for v in s.by_order.values_mut() {
+        r2(v);
+    }
+    r2(&mut s.fees);
+    r2(&mut s.fee_vat);
+    r2(&mut s.other);
+    s
+}
+
+/// The net of a VAT-inclusive amount on one standard-rated line, such that the engine's net + round(5% × net)
+/// gives the amount back; one in 21 amounts cannot be reached and ends one fil above or below.
+fn net_of(gross: Decimal, standard: bool) -> Decimal {
+    if !standard {
+        return gross;
+    }
+    let vat = |n: Decimal| round2(n * Decimal::from(5) / Decimal::ONE_HUNDRED);
+    let n = round2(gross * Decimal::ONE_HUNDRED / Decimal::from(105));
+    let fil = Decimal::new(1, 2);
+    [n, n - fil, n + fil].into_iter().find(|x| *x + vat(*x) == gross).unwrap_or(n)
+}
+
+fn summary_line(description: String, gross: Decimal, standard: bool) -> Line {
+    Line {
+        description,
+        item_type: "G".into(),
+        quantity: Decimal::ONE,
+        unit_code: "C62".into(),
+        unit_price: net_of(gross, standard),
+        tax_category: if standard { "S" } else { "O" }.into(),
+        ..Default::default()
+    }
+}
+
+fn total_of(line: &Line) -> Decimal {
+    calc::compute(std::slice::from_ref(line), &[], Decimal::ONE).tax_inclusive
+}
+
+/// Salted, order-independent fingerprint of a report: its settlement id when it has one, else its rows.
+fn fingerprint(salt: &str, marketplace: &str, reference: Option<&str>, rows: &[Row]) -> Vec<u8> {
+    let body = match reference {
+        Some(r) => format!("ref|{}", r.trim().to_uppercase()),
+        None => {
+            let mut lines: Vec<String> = rows
+                .iter()
+                .map(|r| format!("{}|{}|{}|{}", r.date, r.order.as_deref().unwrap_or(""), r.kind, r.amount.normalize()))
+                .collect();
+            lines.sort();
+            lines.join("\n")
+        }
+    };
+    crypto::sha256(format!("{salt}|{marketplace}|{body}").as_bytes()).to_vec()
+}
+
+/// Periods overlap when they share more than a boundary day (consecutive reports often end and start on
+/// the same day).
+fn overlaps(a: (&str, &str), b: (&str, &str)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+/// Words of a document's notes and references, to find an order's invoice by its number.
+fn order_tokens(i: &InvoiceInput) -> Vec<String> {
+    let text = [i.notes.as_deref(), i.purchase_order.as_deref(), i.buyer_reference.as_deref()];
+    text.into_iter()
+        .flatten()
+        .flat_map(|t| t.split_whitespace())
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_uppercase())
+        .filter(|w| w.len() >= 3)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Settings, bool)> {
+    let row: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM marketplace_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    match row {
+        Some(d) => Ok((open_doc(&ctx.dek, "marketplace_settings", ctx.id, &d)?, true)),
+        None => Ok((Settings { salt: crypto::hex(&crypto::random_bytes::<16>()), ..Default::default() }, false)),
+    }
+}
+
+async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: &Settings) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO marketplace_settings (company_id, data) VALUES ($1, $2) \
+         ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "marketplace_settings", ctx.id, s))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+struct StoredSettlement {
+    id: Uuid,
+    status: String,
+    created_at: OffsetDateTime,
+    data: Settlement,
+}
+
+async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredSettlement>> {
+    let rows = sqlx::query(
+        "SELECT id, status, data, created_at FROM marketplace_settlements WHERE company_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(StoredSettlement {
+                id,
+                status: r.get("status"),
+                created_at: r.get("created_at"),
+                data: open_doc(&ctx.dek, "marketplace_settlements", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+            })
+        })
+        .collect()
+}
+
+async fn save(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid, s: &Settlement, status: &str) -> AppResult<()> {
+    sqlx::query("UPDATE marketplace_settlements SET data = $3, status = $4 WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "marketplace_settlements", id, s))
+        .bind(status)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn save_step(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &Settlement) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, ctx, id, s, "importing").await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Building a settlement from a report
+// ---------------------------------------------------------------------------
+
+struct Built {
+    data: Settlement,
+    fingerprint: Vec<u8>,
+    duplicate: Option<StoredSettlement>,
+    overlaps: Vec<StoredSettlement>,
+    warnings: Vec<String>,
+    settings: Settings,
+}
+
+async fn amazon_plugin(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM plugin_installs WHERE company_id = $1 AND plugin_id = $2)")
+        .bind(ctx.id)
+        .bind(AMAZON_PLUGIN)
+        .fetch_one(&st.db)
+        .await?)
+}
+
+async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Built> {
+    if !MARKETPLACES.contains(&req.marketplace.as_str()) {
+        return Err(AppError::field("marketplace", "invalid"));
+    }
+    let clean = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let reference = clean(&req.reference);
+    let fee_invoice = clean(&req.fee_invoice);
+    let mut e = v::Errors::default();
+    e.opt_text("reference", &reference, 100);
+    e.opt_text("fee_invoice", &fee_invoice, 100);
+    e.opt_text("supplier_name", &req.supplier_name, 200);
+    let trn = clean(&req.supplier_trn).map(|t| v::compact_upper(&t));
+    e.opt("supplier_trn", &trn, v::is_trn, "invalid_trn");
+    if req.payouts.len() > 100 {
+        e.add("payouts", "too_long");
+    }
+    for (i, p) in req.payouts.iter().enumerate() {
+        if v::parse_date(&p.date).is_none() {
+            e.add(format!("payouts.{i}.date"), "invalid_date");
+        }
+        if p.amount.is_zero() || p.amount.abs() > Decimal::from(1_000_000_000) || p.amount.scale() > 2 {
+            e.add(format!("payouts.{i}.amount"), "out_of_range");
+        }
+        e.opt_text(&format!("payouts.{i}.reference"), &p.reference, 100);
+    }
+    if req.mapping.as_ref().is_some_and(|m| m.to_string().len() > 20_000) {
+        e.add("mapping", "too_long");
+    }
+    e.finish()?;
+    let rows: Vec<Row> =
+        req.rows.iter().map(|r| Row { order: clean(&r.order), kind: r.kind.trim().to_string(), ..r.clone() }).collect();
+    let dates = validate_rows(&rows)?;
+    let sums = sums(&rows, &dates);
+    let (settings, settings_saved) = load_settings(st, ctx).await?;
+    let profile = settings.profiles.get(&req.marketplace).cloned().unwrap_or_default();
+    let supplier_name = clean(&req.supplier_name)
+        .or(profile.supplier_name.clone())
+        .or_else(|| default_supplier(&req.marketplace).map(str::to_string))
+        .ok_or_else(|| AppError::field("supplier_name", "required"))?;
+    let company = ctx.profile(&st.db).await?;
+    let registered = company.vat_registered;
+    let plugin = req.marketplace == "amazon" && amazon_plugin(st, ctx).await?;
+    let orders_mode = req.orders_invoiced || plugin;
+    let mut warnings: Vec<String> = Vec::new();
+    if plugin {
+        warnings.push("plugin".into());
+    }
+    if !registered {
+        warnings.push("not_vat_registered".into());
+    }
+    let (start, end) = (sums.start.expect("rows").to_string(), sums.end.expect("rows").to_string());
+    let name = label(&req.marketplace);
+    let mut steps = Vec::new();
+    let mut unbooked = Decimal::ZERO;
+    let customer_docs: Vec<invoices::Stored> = invoices::load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none())
+        .collect();
+    let sales: Decimal = sums.months.values().map(|m| m.2).sum();
+    let refunds: Decimal = sums.months.values().map(|m| m.3).sum();
+    if orders_mode {
+        // The order money pays each order's invoice, found by its number in the notes or references; the
+        // rest (orders without an open invoice here, refunds, money without an order number) stays in 1160.
+        let mut by_token: HashMap<String, &invoices::Stored> = HashMap::new();
+        for s in &customer_docs {
+            for t in order_tokens(&s.doc.input) {
+                by_token.entry(t).or_insert(s);
+            }
+        }
+        let mut paid_total = Decimal::ZERO;
+        for (order, net) in sums.by_order.iter().filter(|(_, n)| **n > Decimal::ZERO) {
+            let Some(inv) = by_token.get(&order.to_uppercase()) else { continue };
+            let paid = (*net).min(inv.doc.totals().due);
+            if paid > Decimal::ZERO {
+                paid_total += paid;
+                steps.push(Step {
+                    kind: "payment".into(),
+                    date: end.clone(),
+                    amount: paid,
+                    total: paid,
+                    order: Some(order.clone()),
+                    id: Some(inv.id),
+                    number: inv.number.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+        let money: Decimal = rows.iter().filter(|r| r.kind == "sale").map(|r| r.amount).sum();
+        unbooked = round2(money) - paid_total;
+        if !unbooked.is_zero() {
+            warnings.push("orders_unbooked".into());
+        }
+    } else {
+        let customer = profile.customer_id;
+        for (month, (from, to, gross_sales, gross_refunds)) in &sums.months {
+            let period = format!("{name} sales {from} – {to}");
+            if *gross_sales > Decimal::ZERO {
+                let total = total_of(&summary_line(period.clone(), *gross_sales, registered));
+                steps.push(Step {
+                    kind: "invoice".into(),
+                    date: to.to_string(),
+                    amount: *gross_sales,
+                    total,
+                    month: Some(month.clone()),
+                    from: Some(from.to_string()),
+                    ..Default::default()
+                });
+            }
+            if *gross_refunds > Decimal::ZERO {
+                // A refund corrects a sale of the month, else the latest earlier summary of these customers.
+                let original = if *gross_sales > Decimal::ZERO {
+                    None
+                } else {
+                    customer_docs
+                        .iter()
+                        .filter(|s| customer.is_some() && s.doc.input.customer_id == customer)
+                        .filter(|s| s.doc.input.issue_date.as_str() <= to.to_string().as_str())
+                        .max_by(|a, b| a.doc.input.issue_date.cmp(&b.doc.input.issue_date))
+                        .map(|s| s.id)
+                };
+                if *gross_sales > Decimal::ZERO || original.is_some() {
+                    let total = total_of(&summary_line(period, *gross_refunds, registered));
+                    steps.push(Step {
+                        kind: "credit_note".into(),
+                        date: to.to_string(),
+                        amount: *gross_refunds,
+                        total,
+                        month: Some(month.clone()),
+                        from: Some(from.to_string()),
+                        original,
+                        ..Default::default()
+                    });
+                } else {
+                    unbooked += *gross_refunds;
+                    warnings.push("refunds_without_invoice".into());
+                }
+            }
+        }
+    }
+    // The fees: one expense (a supplier credit note when the report gives more back than it charges).
+    let recoverable = registered && fee_invoice.is_some() && (trn.is_some() || profile.supplier_trn.is_some());
+    if !sums.fees.is_zero() || !sums.fee_vat.is_zero() {
+        let credit = sums.fees < Decimal::ZERO || (sums.fees.is_zero() && sums.fee_vat < Decimal::ZERO);
+        let sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+        let (net, vat) = (sums.fees * sign, sums.fee_vat * sign);
+        if vat < Decimal::ZERO {
+            return Err(AppError::field("rows", "fee_vat_sign"));
+        }
+        if vat.is_zero() {
+            warnings.push("no_fee_vat".into());
+        } else if !recoverable {
+            warnings.push("fee_vat_not_recoverable".into());
+        }
+        steps.push(Step {
+            kind: if credit { "expense_credit" } else { "expense" }.into(),
+            date: end.clone(),
+            amount: net,
+            vat,
+            total: (net + vat) * sign,
+            ..Default::default()
+        });
+    }
+    if req.payouts.is_empty() {
+        warnings.push("no_payout".into());
+    }
+    let payouts: Vec<Payout> =
+        req.payouts.iter().map(|p| Payout { id: Uuid::now_v7(), amount: round2(p.amount), ..p.clone() }).collect();
+    // 1160: debited by what the customers' documents (or payments) bring in, credited by refunds and fees,
+    // and by the payouts once matched.
+    let flow: Decimal = steps
+        .iter()
+        .map(|s| match s.kind.as_str() {
+            "invoice" | "payment" => s.total,
+            _ => -s.total,
+        })
+        .sum();
+    let left = flow - payouts.iter().map(|p| p.amount).sum::<Decimal>();
+    // Nothing may land in a filed VAT period: checked before anything is booked.
+    for s in &steps {
+        if s.kind != "payment" {
+            if let Some(d) = v::parse_date(&s.date) {
+                if crate::filings::is_locked(&st.db, ctx.id, Some(d)).await? {
+                    warnings.push(format!("period_locked:{d}"));
+                }
+            }
+        }
+    }
+    let data = Settlement {
+        marketplace: req.marketplace.clone(),
+        reference: reference.clone(),
+        start,
+        end,
+        orders_mode,
+        sales: round2(sales),
+        refunds: round2(refunds),
+        fees: sums.fees,
+        fee_vat: sums.fee_vat,
+        other: sums.other,
+        recoverable: recoverable && !sums.fee_vat.is_zero(),
+        fee_invoice,
+        supplier_name,
+        supplier_trn: trn.or(profile.supplier_trn.clone()),
+        payouts,
+        steps,
+        rows: rows.len(),
+        orders: rows.iter().filter_map(|r| r.order.as_deref()).collect::<std::collections::HashSet<_>>().len(),
+        unbooked: round2(unbooked),
+        left: round2(left),
+    };
+    let fingerprint = fingerprint(&settings.salt, &req.marketplace, reference.as_deref(), &rows);
+    let mut duplicate = None;
+    let mut overlapping = Vec::new();
+    if settings_saved {
+        let fp: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM marketplace_settlements WHERE company_id = $1 AND fingerprint = $2")
+                .bind(ctx.id)
+                .bind(&fingerprint)
+                .fetch_optional(&st.db)
+                .await?;
+        for s in load_all(st, ctx).await? {
+            if Some(s.id) == fp {
+                duplicate = Some(s);
+            } else if s.data.marketplace == data.marketplace
+                && overlaps((&s.data.start, &s.data.end), (&data.start, &data.end))
+            {
+                overlapping.push(s);
+            }
+        }
+    }
+    Ok(Built { data, fingerprint, duplicate, overlaps: overlapping, warnings, settings })
+}
+
+// ---------------------------------------------------------------------------
+// Booking
+// ---------------------------------------------------------------------------
+
+/// The consumer customer of a marketplace's summaries, created on the first import with the company's own
+/// address (a simplified tax invoice needs none of the buyer's, Executive Regulation Art. 59(2)).
+async fn customer_for(st: &AppState, ctx: &CompanyCtx, marketplace: &str, profile: &mut Profile) -> AppResult<Uuid> {
+    if let Some(id) = profile.customer_id {
+        if customers::load(&st.db, ctx, id).await.is_ok() {
+            return Ok(id);
+        }
+    }
+    let address = ctx.profile(&st.db).await?.address;
+    let data = CustomerData {
+        kind: "individual".into(),
+        name: format!("{} customers", label(marketplace)),
+        address,
+        notes: Some(format!(
+            "Consumers buying through {}: marketplace settlements are billed here.",
+            label(marketplace)
+        )),
+        ..Default::default()
+    };
+    let c = customers::insert(st, ctx, data).await?;
+    profile.customer_id = Some(c.id);
+    Ok(c.id)
+}
+
+/// The reference every payment of this settlement carries: recognises a payment an interrupted import made.
+fn payment_reference(s: &Settlement, id: Uuid) -> String {
+    let short = id.simple().to_string();
+    let r = s.reference.clone().unwrap_or_else(|| format!("{}–{}", s.start, s.end));
+    format!(
+        "{} settlement {} #{}",
+        label(&s.marketplace),
+        r.chars().take(60).collect::<String>(),
+        &short[short.len() - 8..]
+    )
+}
+
+fn document_input(s: &Settlement, step: &Step, customer: Uuid, registered: bool) -> InvoiceInput {
+    let name = label(&s.marketplace);
+    let from = step.from.clone().unwrap_or_else(|| step.date.clone());
+    let what = if step.kind == "credit_note" { "refunds" } else { "sales" };
+    let description = format!("{name} {what} {from} – {}", step.date);
+    let reference = s.reference.as_deref().map(|r| format!(", settlement {r}")).unwrap_or_default();
+    InvoiceInput {
+        kind: step.kind.clone(),
+        customer_id: Some(customer),
+        issue_date: step.date.clone(),
+        due_date: (step.kind == "invoice").then(|| step.date.clone()),
+        period_start: Some(from.clone()),
+        period_end: Some(step.date.clone()),
+        lines: vec![summary_line(description, step.amount, registered)],
+        notes: Some(format!(
+            "Summary of the {what} to consumers through {name} from {from} to {}{reference}, invoiced to the customers by the \
+             marketplace on the seller's behalf or outside Fiscenvo. Collected by the marketplace (1160 Marketplace clearing).",
+            step.date
+        )),
+        ..Default::default()
+    }
+}
+
+async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, customer: Option<Uuid>) -> AppResult<()> {
+    let registered = ctx.profile(&st.db).await?.vat_registered;
+    let reference = payment_reference(s, id);
+    let ours = |p: &invoices::Payment| p.method == METHOD && p.reference.as_deref() == Some(reference.as_str());
+    for i in 0..s.steps.len() {
+        if s.steps[i].done {
+            continue;
+        }
+        let step = s.steps[i].clone();
+        match step.kind.as_str() {
+            "invoice" | "credit_note" => {
+                let customer = customer.ok_or_else(|| AppError::internal("marketplace customer missing"))?;
+                if step.id.is_none() {
+                    let mut input = document_input(s, &step, customer, registered);
+                    if step.kind == "credit_note" {
+                        let original = match step.original {
+                            Some(o) => o,
+                            None => s
+                                .steps
+                                .iter()
+                                .find(|x| x.kind == "invoice" && x.month == step.month)
+                                .and_then(|x| x.id)
+                                .ok_or_else(|| AppError::internal("refund without its invoice"))?,
+                        };
+                        let o = invoices::load(st, ctx, original).await?;
+                        input.credit_note = Some(CreditNoteRef {
+                            original_invoice_id: Some(o.id),
+                            original_number: o.number.clone(),
+                            original_issue_date: Some(o.doc.input.issue_date.clone()),
+                            // Goods returned or the supply cancelled: Federal Decree-Law 8/2017 Art. 61(1).
+                            reason_code: "DL8.61.1.D".into(),
+                            reason: Some(format!("Refunds to {} customers", label(&s.marketplace))),
+                        });
+                    }
+                    let mut tx = ctx.begin(&st.db).await?;
+                    let doc = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+                    s.steps[i].id = Some(doc);
+                    save(&mut tx, ctx, id, s, "importing").await?;
+                    tx.commit().await?;
+                }
+                let doc = s.steps[i].id.expect("saved");
+                let mut d = invoices::load(st, ctx, doc).await?;
+                if !d.issued() {
+                    d = Box::pin(invoices::issue_one(st, ctx, doc)).await?;
+                }
+                s.steps[i].number = d.number.clone();
+                // An invoice is paid, a credit note refunded, by the marketplace.
+                let due = d.doc.totals().due;
+                if due > Decimal::ZERO && !d.doc.payments.iter().any(ours) {
+                    let pay = PaymentIn {
+                        date: d.doc.input.issue_date.clone(),
+                        amount: due,
+                        method: METHOD.into(),
+                        reference: Some(reference.clone()),
+                    };
+                    invoices::record_payment(st, ctx, doc, pay).await?;
+                }
+            }
+            "payment" => {
+                let doc = step.id.expect("planned with its invoice");
+                let d = invoices::load(st, ctx, doc).await?;
+                let amount = step.amount.min(d.doc.totals().due);
+                if d.issued() && amount > Decimal::ZERO && !d.doc.payments.iter().any(ours) {
+                    let pay = PaymentIn {
+                        date: step.date.clone(),
+                        amount,
+                        method: METHOD.into(),
+                        reference: Some(reference.clone()),
+                    };
+                    invoices::record_payment(st, ctx, doc, pay).await?;
+                }
+            }
+            _ if step.id.is_none() => {
+                // The fees, paid by the marketplace keeping them. Input VAT only with the marketplace's tax
+                // invoice (Federal Decree-Law 8/2017 Art. 55(1)(a)); without it the VAT is part of the cost.
+                let date = v::parse_date(&step.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
+                let credit = step.kind == "expense_credit";
+                let what = if credit { "fee credits" } else { "fees" };
+                let reference = s.reference.as_deref().map(|r| format!(", settlement {r}")).unwrap_or_default();
+                let data = ExpenseData {
+                    date: step.date.clone(),
+                    supplier_name: s.supplier_name.clone(),
+                    supplier_trn: s.supplier_trn.clone(),
+                    document_number: s.fee_invoice.clone(),
+                    description: format!("{} {what} {} – {}{reference}", label(&s.marketplace), s.start, s.end),
+                    net_amount: step.amount,
+                    vat_amount: step.vat,
+                    treatment: if step.vat.is_zero() { "out_of_scope" } else { "standard" }.into(),
+                    recoverable_percent: if s.recoverable { Decimal::ONE_HUNDRED } else { Decimal::ZERO },
+                    payment_method: Some(METHOD.into()),
+                    credit_note: credit,
+                    ..Default::default()
+                };
+                let mut data = data;
+                data.normalize();
+                data.validate()?;
+                let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None).await?;
+                s.steps[i].id = Some(e.id);
+                save(&mut tx, ctx, id, s, "importing").await?;
+                tx.commit().await?;
+                expenses::inserted(st, ctx, &e).await;
+            }
+            _ => {}
+        }
+        s.steps[i].done = true;
+        save_step(st, ctx, id, s).await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/marketplaces", get(list))
+        .route("/api/companies/{cid}/marketplaces/preview", post(preview))
+        .route("/api/companies/{cid}/marketplaces/import", post(import))
+}
+
+fn settlement_json(s: &StoredSettlement, lines: &HashMap<Uuid, (Uuid, Date)>) -> Value {
+    let d = &s.data;
+    let payouts: Vec<Value> = d
+        .payouts
+        .iter()
+        .map(|p| {
+            let line = lines.get(&p.id).map(|(id, date)| json!({ "id": id, "date": date.to_string() }));
+            json!({ "id": p.id, "date": p.date, "amount": p.amount, "reference": p.reference, "bank_line": line })
+        })
+        .collect();
+    json!({
+        "id": s.id, "status": s.status, "created_at": rfc3339(s.created_at),
+        "marketplace": d.marketplace, "reference": d.reference, "start": d.start, "end": d.end,
+        "orders_mode": d.orders_mode, "rows": d.rows, "orders": d.orders,
+        "sales": d.sales, "refunds": d.refunds, "fees": d.fees, "fee_vat": d.fee_vat, "other": d.other,
+        "recoverable": d.recoverable, "fee_invoice": d.fee_invoice, "supplier_name": d.supplier_name,
+        "unbooked": d.unbooked, "left": d.left, "payouts": payouts,
+        "documents": d.steps.iter().filter(|x| x.kind != "payment").map(step_json).collect::<Vec<_>>(),
+        "payments": d.steps.iter().filter(|x| x.kind == "payment").count(),
+    })
+}
+
+fn step_json(x: &Step) -> Value {
+    json!({ "kind": x.kind, "date": x.date, "month": x.month, "amount": x.amount, "vat": x.vat, "total": x.total,
+            "id": x.id, "number": x.number, "done": x.done, "original": x.original })
+}
+
+fn plan_json(b: &Built) -> Value {
+    let d = &b.data;
+    let brief = |s: &StoredSettlement| json!({ "id": s.id, "reference": s.data.reference, "start": s.data.start, "end": s.data.end, "status": s.status });
+    json!({
+        "marketplace": d.marketplace, "reference": d.reference, "start": d.start, "end": d.end,
+        "orders_mode": d.orders_mode, "rows": d.rows, "orders": d.orders,
+        "sales": d.sales, "refunds": d.refunds, "fees": d.fees, "fee_vat": d.fee_vat, "other": d.other,
+        "recoverable": d.recoverable, "supplier_name": d.supplier_name, "supplier_trn": d.supplier_trn,
+        "unbooked": d.unbooked, "left": d.left, "payouts": d.payouts,
+        "documents": d.steps.iter().filter(|x| x.kind != "payment").map(step_json).collect::<Vec<_>>(),
+        "payments": d.steps.iter().filter(|x| x.kind == "payment").map(|x| json!({ "order": x.order, "amount": x.amount, "invoice": x.number })).collect::<Vec<_>>(),
+        "warnings": b.warnings,
+        "duplicate": b.duplicate.as_ref().map(brief),
+        "overlaps": b.overlaps.iter().map(brief).collect::<Vec<_>>(),
+    })
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Viewer)?;
+    let (settings, _) = load_settings(&st, &ctx).await?;
+    let lines = crate::bank::payout_lines(&st, &ctx).await?;
+    let settlements: Vec<Value> = load_all(&st, &ctx).await?.iter().map(|s| settlement_json(s, &lines)).collect();
+    let profiles: BTreeMap<&str, Value> = MARKETPLACES
+        .iter()
+        .map(|m| {
+            let p = settings.profiles.get(*m).cloned().unwrap_or_default();
+            let supplier = p.supplier_name.or_else(|| default_supplier(m).map(str::to_string));
+            (
+                *m,
+                json!({ "supplier_name": supplier, "supplier_trn": p.supplier_trn, "orders_invoiced": p.orders_invoiced,
+                         "customer_id": p.customer_id, "mapping": p.mapping }),
+            )
+        })
+        .collect();
+    let plugin = amazon_plugin(&st, &ctx).await?;
+    Ok(Json(json!({ "settlements": settlements, "profiles": profiles, "amazon_plugin": plugin })))
+}
+
+async fn preview(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<ImportIn>) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    Ok(Json(plan_json(&build(&st, &ctx, &req).await?)))
+}
+
+async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<ImportIn>) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    // One import at a time per company: two tabs sending the same report must not both book it.
+    let lease = crate::try_lock(&st.db, &format!("marketplace-import:{}", ctx.id))
+        .await?
+        .ok_or_else(|| AppError::conflict("busy", "Another settlement is being imported; try again in a moment"))?;
+    let done = import_locked(&st, &ctx, req).await;
+    lease.release().await;
+    done.map(Json)
+}
+
+async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppResult<Value> {
+    let mut b = build(st, ctx, &req).await?;
+    let lines = crate::bank::payout_lines(st, ctx).await?;
+    // The same report again changes nothing; one interrupted halfway continues where it stopped.
+    let (id, mut data, resume) = match b.duplicate.take() {
+        Some(s) if s.status == "booked" => {
+            return Ok(json!({ "duplicate": true, "settlement": settlement_json(&s, &lines) }));
+        }
+        Some(s) => (s.id, s.data, true),
+        None => (Uuid::now_v7(), b.data.clone(), false),
+    };
+    if !resume {
+        if !b.overlaps.is_empty() && !req.overlap_ok {
+            return Err(AppError::conflict(
+                "overlap",
+                "This report's period overlaps a settlement already imported for this marketplace",
+            ));
+        }
+        if let Some(w) = b.warnings.iter().find(|w| w.starts_with("period_locked:")) {
+            let day = w.trim_start_matches("period_locked:");
+            return Err(AppError::conflict("period_locked", format!("{day} is in a VAT period that is already filed")));
+        }
+    }
+    let mut profile = b.settings.profiles.get(&req.marketplace).cloned().unwrap_or_default();
+    let customer = if data.steps.iter().any(|s| matches!(s.kind.as_str(), "invoice" | "credit_note")) {
+        Some(customer_for(st, ctx, &req.marketplace, &mut profile).await?)
+    } else {
+        profile.customer_id
+    };
+    profile.supplier_name = Some(data.supplier_name.clone());
+    profile.supplier_trn = data.supplier_trn.clone();
+    profile.orders_invoiced = req.orders_invoiced;
+    if req.mapping.is_some() {
+        profile.mapping = req.mapping.clone();
+    }
+    b.settings.profiles.insert(req.marketplace.clone(), profile);
+    // Saved before the settlement: its fingerprint is salted with the salt kept here.
+    save_settings(st, ctx, &b.settings).await?;
+    if !resume {
+        let mut tx = ctx.begin(&st.db).await?;
+        let inserted = sqlx::query(
+            "INSERT INTO marketplace_settlements (id, company_id, fingerprint, status, data) \
+             VALUES ($1, $2, $3, 'importing', $4) ON CONFLICT (company_id, fingerprint) DO NOTHING",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(&b.fingerprint)
+        .bind(seal_doc(&ctx.dek, "marketplace_settlements", id, &data))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        if inserted == 0 {
+            return Err(AppError::conflict("busy", "This report is being imported right now; reload in a moment"));
+        }
+    }
+    run(st, ctx, id, &mut data, customer).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, ctx, id, &data, "booked").await?;
+    tx.commit().await?;
+    let documents = data.steps.iter().filter(|s| s.kind != "payment").count();
+    let payments = data.steps.len() - documents;
+    ctx.audit(
+        &st.db,
+        "marketplace.settlement_imported",
+        json!({ "settlement_id": id, "marketplace": data.marketplace, "documents": documents, "payments": payments }),
+    )
+    .await;
+    let stored = StoredSettlement { id, status: "booked".into(), created_at: OffsetDateTime::now_utc(), data };
+    Ok(json!({ "duplicate": false, "settlement": settlement_json(&stored, &lines) }))
+}
+
+// ---------------------------------------------------------------------------
+// Bank reconciliation
+// ---------------------------------------------------------------------------
+
+/// A payout to match with a bank line: its settlement's marketplace and period as the label.
+pub struct PayoutRef {
+    pub id: Uuid,
+    pub label: String,
+    pub marketplace: &'static str,
+    pub reference: Option<String>,
+    pub amount: Decimal,
+    pub date: Date,
+}
+
+/// Every payout of a booked settlement (the bank leaves out those a line already matched).
+pub async fn payouts(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<PayoutRef>> {
+    let rows = sqlx::query("SELECT id, data FROM marketplace_settlements WHERE company_id = $1 AND status = 'booked'")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let id: Uuid = r.get("id");
+        let s: Settlement = open_doc(&ctx.dek, "marketplace_settlements", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        for p in &s.payouts {
+            out.push(PayoutRef {
+                id: p.id,
+                label: format!("{} payout {} – {}", label(&s.marketplace), s.start, s.end),
+                marketplace: label(&s.marketplace),
+                reference: p.reference.clone().or(s.reference.clone()),
+                amount: p.amount,
+                date: v::parse_date(&p.date).unwrap_or(Date::MIN),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn row(date: &str, order: Option<&str>, kind: &str, amount: &str) -> Row {
+        Row { date: date.into(), order: order.map(str::to_string), kind: kind.into(), amount: d(amount) }
+    }
+
+    fn sums_of(rows: &[Row]) -> Sums {
+        let dates = validate_rows(rows).unwrap();
+        sums(rows, &dates)
+    }
+
+    #[test]
+    fn customer_money_is_netted_per_order_and_month() {
+        let rows = [
+            // An order with a promotion inside it: one sale of 95.
+            row("2027-01-03", Some("A1"), "sale", "100"),
+            row("2027-01-03", Some("A1"), "sale", "-5"),
+            // A refund of an order sold earlier: a refund of 52.50.
+            row("2027-01-10", Some("B7"), "sale", "-52.50"),
+            // An order sold and fully refunded in the same report: nothing.
+            row("2027-01-12", Some("C3"), "sale", "21"),
+            row("2027-01-14", Some("C3"), "sale", "-21"),
+            // The next month: a sale of its own.
+            row("2027-02-01", Some("D4"), "sale", "210"),
+            row("2027-01-31", None, "fee", "-30"),
+            row("2027-01-31", None, "fee_vat", "-1.50"),
+            row("2027-01-31", None, "other", "-40"),
+        ];
+        let s = sums_of(&rows);
+        assert_eq!(s.start.unwrap().to_string(), "2027-01-03");
+        assert_eq!(s.end.unwrap().to_string(), "2027-02-01");
+        let jan = &s.months["2027-01"];
+        assert_eq!(
+            (jan.0.to_string(), jan.1.to_string(), jan.2, jan.3),
+            ("2027-01-03".into(), "2027-01-14".into(), d("95.00"), d("52.50"))
+        );
+        assert_eq!((s.months["2027-02"].2, s.months["2027-02"].3), (d("210.00"), d("0.00")));
+        assert_eq!((s.fees, s.fee_vat, s.other), (d("30.00"), d("1.50"), d("-40.00")));
+        assert_eq!(s.by_order["A1"], d("95.00"));
+        assert_eq!(s.by_order["C3"], d("0.00"));
+    }
+
+    #[test]
+    fn rows_are_validated() {
+        assert!(validate_rows(&[]).is_err());
+        assert!(validate_rows(&[row("2027-02-30", None, "sale", "1")]).is_err());
+        assert!(validate_rows(&[row("2027-02-01", None, "payout", "1")]).is_err());
+        assert!(validate_rows(&[row("2027-02-01", None, "sale", "1.00001")]).is_err());
+        assert!(validate_rows(&[row("2027-02-01", Some("A"), "other", "-1.5")]).is_ok());
+    }
+
+    #[test]
+    fn vat_inclusive_amounts_split_back_exactly() {
+        for gross in ["105.00", "95.00", "1234.56", "0.21", "52.50", "99999.99"] {
+            let g = d(gross);
+            let line = summary_line("x".into(), g, true);
+            let total = total_of(&line);
+            assert!((total - g).abs() <= d("0.01"), "{gross} → {total}");
+        }
+        assert_eq!(net_of(d("105.00"), true), d("100.00"));
+        assert_eq!(total_of(&summary_line("x".into(), d("95.00"), true)), d("95.00"));
+        // Not registered: out of scope, the amount as it is.
+        let line = summary_line("x".into(), d("95.00"), false);
+        assert_eq!((line.unit_price, line.tax_category.as_str(), total_of(&line)), (d("95.00"), "O", d("95.00")));
+        // Most amounts are reached exactly.
+        let exact = (1..=2100).filter(|c| {
+            let g = Decimal::new(*c, 2);
+            total_of(&summary_line("x".into(), g, true)) == g
+        });
+        assert!(exact.count() >= 1990);
+    }
+
+    #[test]
+    fn fingerprints_ignore_row_order_and_use_the_settlement_id() {
+        let a = [row("2027-01-03", Some("A1"), "sale", "100"), row("2027-01-04", None, "fee", "-5")];
+        let b = [a[1].clone(), a[0].clone()];
+        assert_eq!(fingerprint("s", "noon", None, &a), fingerprint("s", "noon", None, &b));
+        assert_ne!(fingerprint("s", "noon", None, &a), fingerprint("t", "noon", None, &a));
+        assert_ne!(fingerprint("s", "noon", None, &a), fingerprint("s", "amazon", None, &a));
+        assert_eq!(fingerprint("s", "amazon", Some("123 "), &a), fingerprint("s", "amazon", Some("123"), &b[..1]));
+    }
+
+    #[test]
+    fn consecutive_periods_do_not_overlap() {
+        assert!(!overlaps(("2027-01-01", "2027-01-15"), ("2027-01-15", "2027-01-29")));
+        assert!(!overlaps(("2027-01-01", "2027-01-15"), ("2027-01-16", "2027-01-31")));
+        assert!(overlaps(("2027-01-01", "2027-01-15"), ("2027-01-10", "2027-01-20")));
+        assert!(overlaps(("2027-01-01", "2027-01-31"), ("2027-01-01", "2027-01-31")));
+    }
+
+    #[test]
+    fn order_numbers_are_found_in_notes() {
+        let i = InvoiceInput {
+            notes: Some("Amazon.ae order 171-1234567-7654321 (id 171-1234567-7654321).".into()),
+            purchase_order: Some("NAEH4001".into()),
+            ..Default::default()
+        };
+        let t = order_tokens(&i);
+        assert!(t.contains(&"171-1234567-7654321".to_string()));
+        assert!(t.contains(&"NAEH4001".to_string()));
+    }
+}

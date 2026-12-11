@@ -1,0 +1,119 @@
+// Marketplace settlement API types (backend/src/marketplaces.rs) and the mapping kept per marketplace.
+import { SETTLEMENT_PRESETS, settlementMapping, type DateFormat, type Marketplace, type RowKind, type SettlementKind, type SettlementMapping, type SettlementPayout, type SettlementRow } from './importers.ts';
+
+export const MARKETPLACES: Marketplace[] = ['noon', 'amazon', 'other'];
+export const MARKETPLACE_NAME: Record<Marketplace, string> = { noon: 'noon', amazon: 'Amazon.ae', other: '' };
+
+export type SettlementDoc = {
+	kind: 'invoice' | 'credit_note' | 'expense' | 'expense_credit';
+	date: string;
+	month?: string | null;
+	amount: string;
+	vat: string;
+	total: string;
+	id?: string | null;
+	number?: string | null;
+	done: boolean;
+	original?: string | null;
+};
+export type Payout = SettlementPayout & { id?: string; bank_line?: { id: string; date: string } | null };
+type Sums = {
+	marketplace: Marketplace;
+	reference?: string | null;
+	start: string;
+	end: string;
+	orders_mode: boolean;
+	rows: number;
+	orders: number;
+	sales: string;
+	refunds: string;
+	fees: string;
+	fee_vat: string;
+	other: string;
+	recoverable: boolean;
+	supplier_name: string;
+	unbooked: string;
+	left: string;
+	payouts: Payout[];
+	documents: SettlementDoc[];
+};
+export type Settlement = Sums & { id: string; status: 'importing' | 'booked'; created_at: string; fee_invoice?: string | null; payments: number };
+type Brief = { id: string; reference?: string | null; start: string; end: string; status: string };
+export type SettlementPlan = Sums & {
+	supplier_trn?: string | null;
+	payments: { order: string; amount: string; invoice?: string | null }[];
+	warnings: string[];
+	duplicate: Brief | null;
+	overlaps: Brief[];
+};
+export type SavedMapping = {
+	preset: string;
+	date: string[];
+	order?: string;
+	reference?: string;
+	currency?: string;
+	payout?: string;
+	payout_date?: string;
+	type: string[];
+	amounts: { column: string; kind: SettlementKind | 'type' }[];
+	kinds: Record<string, RowKind>;
+	fees_positive: boolean;
+	date_format: DateFormat;
+};
+export type Profile = { supplier_name?: string | null; supplier_trn?: string | null; orders_invoiced: boolean; mapping?: SavedMapping | null };
+export type Overview = { settlements: Settlement[]; profiles: Record<Marketplace, Profile>; amazon_plugin: boolean };
+export type ImportBody = {
+	marketplace: Marketplace;
+	reference?: string;
+	rows: SettlementRow[];
+	payouts: SettlementPayout[];
+	fee_invoice?: string;
+	supplier_name?: string;
+	supplier_trn?: string;
+	orders_invoiced: boolean;
+	overlap_ok?: boolean;
+	mapping?: SavedMapping;
+};
+
+/** Report formats offered for a marketplace (the empty preset: columns chosen by hand). */
+export const presetsFor = (m: Marketplace) => [...Object.entries(SETTLEMENT_PRESETS).filter(([, p]) => p.marketplace === m).map(([k]) => k), ''];
+
+/** A mapping by column names, so the next report of the same layout maps itself. */
+export function saveMapping(m: SettlementMapping, headers: string[], preset: string): SavedMapping {
+	const name = (i: number) => (i >= 0 ? headers[i] : undefined);
+	return {
+		preset,
+		date: m.date.map((i) => headers[i]!),
+		order: name(m.order),
+		reference: name(m.reference),
+		currency: name(m.currency),
+		payout: name(m.payout),
+		payout_date: name(m.payout_date),
+		type: m.type.map((i) => headers[i]!),
+		amounts: m.amounts.map((a) => ({ column: headers[a.col]!, kind: a.kind })),
+		kinds: m.kinds,
+		fees_positive: m.fees_positive,
+		date_format: m.date_format
+	};
+}
+
+/** A saved mapping applied to a file: only when every column it names is there; otherwise `null`. */
+export function restoreMapping(s: SavedMapping, headers: string[]): SettlementMapping | null {
+	const at = (h?: string) => (h === undefined ? -1 : headers.indexOf(h));
+	const named = [...s.date, ...s.type, ...s.amounts.map((a) => a.column), s.order, s.reference, s.currency, s.payout, s.payout_date];
+	if (named.some((h) => h !== undefined && !headers.includes(h))) return null;
+	return {
+		...settlementMapping(headers, ''),
+		date: s.date.map(at),
+		order: at(s.order),
+		reference: at(s.reference),
+		currency: at(s.currency),
+		payout: at(s.payout),
+		payout_date: at(s.payout_date),
+		type: s.type.map(at),
+		amounts: s.amounts.map((a) => ({ col: at(a.column), kind: a.kind })),
+		kinds: s.kinds ?? {},
+		fees_positive: !!s.fees_positive,
+		date_format: s.date_format
+	};
+}

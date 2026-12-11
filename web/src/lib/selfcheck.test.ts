@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { computeTotals, lineNet, fmtCents, percentOf, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl } from './validators.ts';
-import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, normDate, normDecimal, parseCsv, readXlsx } from './importers.ts';
+import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, licenceNotice, lowStockNotice } from './notices.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
@@ -745,4 +745,45 @@ test('terminal: only the unpaid balance is charged, amounts compared as money', 
 	assert.ok(sameAmount('10', '10.00'));
 	assert.ok(!sameAmount('10', '10.01'));
 	assert.ok(!sameAmount('', 'x'));
+});
+
+// The same synthetic reports the server's integration test books (backend/tests/marketplaces.rs): what the
+// browser sends for each must be exactly the committed JSON.
+const fixture = (name: string) => readFileSync(new URL(`../../../backend/tests/fixtures/marketplaces/${name}`, import.meta.url), 'utf8');
+
+test('marketplace presets map the synthetic noon and Amazon reports', () => {
+	for (const [file, preset] of [['noon-statement-detail.csv', 'noon_statement'], ['amazon-v2-settlement.tsv', 'amazon_v2']] as const) {
+		const csv = parseCsv(fixture(file));
+		const out = mapSettlement(csv, settlementMapping(csv.headers, preset), preset);
+		assert.deepEqual(out.problems, [], file);
+		const { reference, payouts, rows } = out;
+		assert.deepEqual(JSON.parse(JSON.stringify({ reference, payouts, rows })), JSON.parse(fixture(file.replace(/\.\w+$/, '.json'))), file);
+	}
+});
+
+test('settlement mapping: types, fee signs, payout rows, currencies and dates', () => {
+	assert.equal(parseCsv('a\tb\n1\t2\n').headers[1], 'b', 'tab-separated');
+	assert.equal(presetKind('Order / ItemPrice / Tax', 'amazon_v2'), 'sale');
+	assert.equal(presetKind('ServiceFee / other-transaction / Subscription Fee Tax', 'amazon_v2'), 'fee_vat');
+	assert.equal(presetKind('other-transaction / Previous Reserve Amount Balance', 'amazon_v2'), 'other');
+	assert.equal(presetKind('Payment', 'noon_transactions'), 'payout');
+	const csv = parseCsv(
+		'Transaction Date,Order Number,Transaction Type,Currency,Net Proceeds,Referral Fee,Total\n' +
+			'2027-03-01,N1,Order,AED,105.00,10.00,95.00\n' +
+			'2027-03-02,,Payment,AED,,,-95.00\n' +
+			'2027-03-03,N2,Order,SAR,50.00,5.00,45.00\n' +
+			',N3,Order,AED,10.00,,10.00\n' +
+			'2027-03-04,N4,Subtotal,AED,1.00,,1.00\n'
+	);
+	const m = settlementMapping(csv.headers, 'noon_transactions');
+	m.fees_positive = true;
+	m.kinds = { Subtotal: 'ignore' };
+	const out = mapSettlement(csv, m, 'noon_transactions');
+	assert.deepEqual(out.rows, [
+		{ date: '2027-03-01', order: 'N1', kind: 'sale', amount: '105.00' },
+		{ date: '2027-03-01', order: 'N1', kind: 'fee', amount: '-10.00' }
+	]);
+	assert.deepEqual(out.payouts, [{ date: '2027-03-02', amount: '95.00', reference: undefined }]);
+	assert.deepEqual(out.problems, [{ line: 4, error: 'currency' }, { line: 5, error: 'date' }]);
+	assert.deepEqual(out.types.map((t) => t.key), ['Order', 'Payment', 'Subtotal']);
 });

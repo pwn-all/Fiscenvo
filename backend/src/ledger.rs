@@ -40,6 +40,8 @@ pub mod acct {
     pub const BANK: &str = "1010";
     pub const RECEIVABLES: &str = "1100";
     pub const ACCRUED_INCOME: &str = "1150";
+    /// Money a marketplace collected for the company and has not paid out yet (docs/MARKETPLACES.md).
+    pub const MARKETPLACE: &str = "1160";
     pub const INVENTORY: &str = "1200";
     pub const VAT_INPUT: &str = "1300";
     pub const PREPAID: &str = "1400";
@@ -100,6 +102,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::BANK, "Bank", AccountType::Asset),
     (acct::RECEIVABLES, "Accounts receivable", AccountType::Asset),
     (acct::ACCRUED_INCOME, "Accrued income", AccountType::Asset),
+    (acct::MARKETPLACE, "Marketplace clearing", AccountType::Asset),
     (acct::INVENTORY, "Inventory", AccountType::Asset),
     (acct::VAT_INPUT, "VAT recoverable (input)", AccountType::Asset),
     (acct::PREPAID, "Prepaid expenses", AccountType::Asset),
@@ -378,9 +381,15 @@ fn flipped(mut p: Posting) -> Posting {
     p
 }
 
-/// Cash for payment means code 10 (or "cash"), the bank for every other means.
+/// Cash for payment means code 10 (or "cash"), 1160 for money a marketplace collected, the bank for every
+/// other means.
 fn payment_account(method: &str) -> &'static str {
-    if method == "10" || method.eq_ignore_ascii_case("cash") { acct::CASH } else { acct::BANK }
+    match method {
+        "10" => acct::CASH,
+        m if m.eq_ignore_ascii_case("cash") => acct::CASH,
+        "marketplace" => acct::MARKETPLACE,
+        _ => acct::BANK,
+    }
 }
 
 /// When the net revenue of an invoice is earned, if not simply on its issue date: over its service
@@ -544,11 +553,13 @@ fn imported_invoice_postings(s: &Stored, cutover: Date) -> Vec<Posting> {
         .collect()
 }
 
-/// The account an expense's payment leaves: cash, 2210 owed to the employee who paid it, else the bank.
+/// The account an expense's payment leaves: cash, 2210 owed to the employee who paid it, 1160 for fees a
+/// marketplace kept from its payout, else the bank.
 fn paid_from(method: Option<&str>) -> &'static str {
     match method {
         Some("cash") => acct::CASH,
         Some("employee") => acct::EMPLOYEE_CLAIMS,
+        Some("marketplace") => acct::MARKETPLACE,
         _ => acct::BANK,
     }
 }

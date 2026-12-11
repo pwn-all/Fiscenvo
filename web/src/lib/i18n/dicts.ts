@@ -40,6 +40,7 @@ import * as history from './modules/history.ts';
 import * as taxdocs from './modules/taxdocs.ts';
 import * as portal from './modules/portal.ts';
 import * as claims from './modules/claims.ts';
+import * as marketplaces from './modules/marketplaces.ts';
 import * as excise from './modules/excise.ts';
 import * as pos from './modules/pos.ts';
 import * as printer from './modules/printer.ts';
@@ -86,6 +87,7 @@ export const en = {
 	...excise.en,
 	...pos.en,
 	...printer.en,
+	...marketplaces.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -134,4 +136,5 @@ export const ar: Record<Key, string> = {
 	...excise.ar,
 	...pos.ar,
 	...printer.ar,
+	...marketplaces.ar,
 };

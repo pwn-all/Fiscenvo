@@ -37,7 +37,8 @@ export type BankTx = {
 	note?: string | null;
 };
 export type BankSuggestion = {
-	kind: 'invoice' | 'expense' | 'claim';
+	/** `payout`: a marketplace settlement's payout; accepting it categorises the line to 1160. */
+	kind: 'invoice' | 'expense' | 'claim' | 'payout';
 	id: string;
 	label: string;
 	detail: string;
