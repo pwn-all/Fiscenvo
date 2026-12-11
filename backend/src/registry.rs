@@ -307,6 +307,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(reports::routes())
         .merge(packs::routes())
         .merge(consolidation::routes())
+        .merge(crate::tax_group::routes())
         .merge(crate::messengers::routes())
         .merge(crate::outreach::routes())
         .merge(smtp::routes())

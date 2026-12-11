@@ -1208,8 +1208,6 @@ export const es: Record<string, string> = {
     "Por debajo del umbral de volumen de negocio de 1 M AED para personas físicas",
   "chk.ct_connected_persons_review":
     "Pagos a personas vinculadas: confirme que se realizan a valor de mercado",
-  "chk.ct_connected_persons_disclosure":
-    "Personas vinculadas por encima de 500.000 AED: la declaración debe incluir un anexo informativo",
   "chk.ct_pension_review":
     "Aportaciones a pensiones: deducibles hasta el 15 % del salario y solo cuando se pagan",
   "ts.ct_first_start": "Primer periodo del impuesto sobre sociedades: inicio",

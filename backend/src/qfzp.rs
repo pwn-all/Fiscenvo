@@ -1,0 +1,376 @@
+//! Qualifying Free Zone Person: revenue classified as Qualifying Income or not, the de minimis test,
+//! and 0% / 9% on the two parts. Rules: docs/CORPORATE-TAX.md, "Qualifying Free Zone Persons".
+//!
+//! - Rates (CT Law Art. 3(2)): 0% on Qualifying Income, 9% on the rest of Taxable Income. The
+//!   AED 375,000 band does not apply (Cabinet Decision 116/2022 Art. 2(1) covers Art. 3(1) only;
+//!   FTA guide CTGFZP1 §3.3).
+//! - De minimis (Cabinet Decision 100/2023 Art. 4; Ministerial Decision 229/2025 Art. 3):
+//!   non-qualifying revenue at most the lower of 5% of total revenue and AED 5,000,000. Revenue from
+//!   Free Zone immovable property (as defined there), from a Domestic or Foreign Permanent
+//!   Establishment and from IP other than qualifying IP is left out of both sides ("excluded"); it
+//!   is still taxed at 9% (CD 100/2023 Arts. 5-7).
+//! - Failing it ends the status from the start of the Tax Period and for the next four (CT Law
+//!   Art. 18(2); MD 229/2025 Art. 5(2)): the period is then taxed like any other.
+//!
+//! Nothing is assumed: revenue no rule or choice covers stays "unclassified", counts as
+//! non-qualifying and is reported until the user classifies it.
+use std::collections::{BTreeMap, HashMap};
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use time::Date;
+use uuid::Uuid;
+
+use crate::calc::round2;
+use crate::invoices::Stored;
+use crate::ledger::Posting;
+use crate::validate::Errors;
+
+pub const DE_MINIMIS_PERCENT: i64 = 5;
+pub const DE_MINIMIS_AMOUNT: i64 = 5_000_000;
+pub const CLASSES: [&str; 3] = ["qualifying", "non_qualifying", "excluded"];
+/// What a rule matches, strongest first after a choice on the document itself.
+pub const RULE_KINDS: [&str; 4] = ["item", "customer", "item_type", "account"];
+
+/// Revenue matching `by` = `key` (an item id, a customer id, an item type G/S/B, an income account
+/// code) belongs to `class`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Rule {
+    pub by: String,
+    pub key: String,
+    pub class: String,
+}
+
+pub fn validate(rules: &[Rule], e: &mut Errors) {
+    if rules.len() > 500 {
+        e.add("rules", "too_many");
+    }
+    for (i, r) in rules.iter().enumerate() {
+        if !RULE_KINDS.contains(&r.by.as_str()) {
+            e.add(format!("rules.{i}.by"), "invalid");
+        }
+        e.text(&format!("rules.{i}.key"), &r.key, 1, 64);
+        if !CLASSES.contains(&r.class.as_str()) {
+            e.add(format!("rules.{i}.class"), "invalid");
+        }
+        if rules[..i].iter().any(|o| o.by == r.by && o.key == r.key) {
+            e.add(format!("rules.{i}.key"), "duplicate");
+        }
+    }
+}
+
+/// Revenue of one document in the period with one class, and what decided it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Line {
+    /// The source document (the key for a choice on the document), when the posting has one.
+    pub id: Option<Uuid>,
+    pub source: &'static str,
+    pub reference: String,
+    pub customer: Option<String>,
+    /// `None`: unclassified.
+    pub class: Option<String>,
+    /// "document", "item", "customer", "item_type", "account" or "none".
+    pub by: &'static str,
+    pub amount: Decimal,
+}
+
+fn rule(rules: &[Rule], by: &'static str, key: &str) -> Option<(Option<String>, &'static str)> {
+    rules.iter().find(|r| r.by == by && r.key == key).map(|r| (Some(r.class.clone()), by))
+}
+
+/// Class of each invoice line, as shares of the invoice's net amount.
+fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<((Option<String>, &'static str), Decimal)> {
+    let customer = s.doc.customer.as_ref().map(|c| c.id.to_string());
+    let mut out: Vec<((Option<String>, &'static str), Decimal)> = Vec::new();
+    for (l, t) in s.doc.input.lines.iter().zip(s.doc.totals().lines) {
+        let class = l
+            .item_id
+            .and_then(|id| rule(rules, "item", &id.to_string()))
+            .or_else(|| customer.as_deref().and_then(|c| rule(rules, "customer", c)))
+            .or_else(|| rule(rules, "item_type", &l.item_type))
+            .or_else(|| rule(rules, "account", account))
+            .unwrap_or((None, "none"));
+        match out.iter_mut().find(|(c, _)| *c == class) {
+            Some((_, n)) => *n += t.net_aed,
+            None => out.push((class, t.net_aed)),
+        }
+    }
+    out
+}
+
+/// Classifies every income posting line dated in `[from, to]`. Invoice revenue (also when spread
+/// over a service period or counted when paid) is split in the proportion of the invoice's lines.
+pub fn classify(
+    postings: &[Posting],
+    invoices: &[Stored],
+    is_income: impl Fn(&str) -> bool,
+    from: Date,
+    to: Date,
+    rules: &[Rule],
+    overrides: &BTreeMap<Uuid, String>,
+) -> Vec<Line> {
+    let by_id: HashMap<Uuid, &Stored> = invoices.iter().map(|s| (s.id, s)).collect();
+    let mut out: BTreeMap<(String, Option<String>, &'static str), Line> = BTreeMap::new();
+    for p in postings.iter().filter(|p| p.date >= from && p.date <= to) {
+        let invoice = p.source_id.and_then(|id| by_id.get(&id).copied());
+        for l in p.lines.iter().filter(|l| is_income(&l.account)) {
+            let amount = l.credit - l.debit;
+            if amount.is_zero() {
+                continue;
+            }
+            let shares = match (p.source_id.and_then(|id| overrides.get(&id)), invoice) {
+                (Some(class), _) => vec![((Some(class.clone()), "document"), Decimal::ONE)],
+                (None, Some(s)) => invoice_shares(s, rules, &l.account),
+                (None, None) => vec![(rule(rules, "account", &l.account).unwrap_or((None, "none")), Decimal::ONE)],
+            };
+            let weight: Decimal = shares.iter().map(|s| s.1).sum();
+            let mut left = amount;
+            for (i, ((class, by), w)) in shares.iter().enumerate() {
+                let part = if i + 1 == shares.len() || weight.is_zero() { left } else { round2(amount * w / weight) };
+                left -= part;
+                let (source, reference, customer) = match invoice {
+                    Some(s) => (
+                        if s.kind == "credit_note" { "credit_note" } else { "invoice" },
+                        s.number.clone().unwrap_or_default(),
+                        s.doc.customer.as_ref().map(|c| c.data.name.clone()),
+                    ),
+                    None => (p.source, p.reference.clone(), None),
+                };
+                let key =
+                    p.source_id.map(|id| id.to_string()).unwrap_or_else(|| format!("{}:{}", p.source, p.reference));
+                let line = out.entry((key, class.clone(), by)).or_insert_with(|| Line {
+                    id: p.source_id,
+                    source,
+                    reference,
+                    customer,
+                    class: class.clone(),
+                    by,
+                    amount: Decimal::ZERO,
+                });
+                line.amount += part;
+                if weight.is_zero() {
+                    break;
+                }
+            }
+        }
+    }
+    out.into_values().filter(|l| !l.amount.is_zero()).collect()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Result {
+    pub qualifying: Decimal,
+    pub non_qualifying: Decimal,
+    pub excluded: Decimal,
+    pub unclassified: Decimal,
+    /// Revenue the de minimis test divides by: everything but the excluded revenue.
+    pub total_revenue: Decimal,
+    /// Non-qualifying revenue for the test (unclassified included).
+    pub de_minimis_revenue: Decimal,
+    pub de_minimis_limit: Decimal,
+    pub de_minimis_met: bool,
+    /// Taxable income of the period after losses, before the split.
+    pub taxable_income: Decimal,
+    /// Part of the revenue taxed at 9% (non-qualifying, unclassified and excluded), in percent.
+    pub non_qualifying_share: Decimal,
+    pub taxable_non_qualifying: Decimal,
+    /// "revenue_share" (default) or "manual" (the adviser's own allocation of costs).
+    pub allocation: String,
+    /// 9% of `taxable_non_qualifying`; `None` when the status is lost and the period is taxed in full.
+    pub tax: Option<Decimal>,
+    /// Last day of the fourth Tax Period after this one, when the status is lost.
+    pub status_lost_until: Option<String>,
+}
+
+/// Splits the taxable income: the share of revenue taxed at 9% unless `manual` gives the adviser's
+/// own figure (costs are rarely spread evenly; CD 100/2023 leaves the method to the taxpayer).
+pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>, period_end: Date) -> Result {
+    let sum = |class: Option<&str>| {
+        round2(lines.iter().filter(|l| l.class.as_deref() == class).map(|l| l.amount).sum::<Decimal>())
+    };
+    let (q, nq, ex, unc) = (sum(Some("qualifying")), sum(Some("non_qualifying")), sum(Some("excluded")), sum(None));
+    let total = q + nq + unc;
+    let numerator = nq + unc;
+    let limit = round2((total * Decimal::from(DE_MINIMIS_PERCENT) / Decimal::ONE_HUNDRED).max(Decimal::ZERO))
+        .min(round2(Decimal::from(DE_MINIMIS_AMOUNT)));
+    let met = numerator <= limit;
+    let all = total + ex;
+    let taxed = numerator + ex;
+    let share = if all.is_zero() { Decimal::ZERO } else { taxed / all };
+    let ti = taxable_income.max(Decimal::ZERO);
+    let taxable_nq = round2(match manual {
+        Some(m) => m.max(Decimal::ZERO).min(ti),
+        None => ti * share,
+    });
+    let end_year = period_end.year() + 4;
+    Result {
+        qualifying: q,
+        non_qualifying: nq,
+        excluded: ex,
+        unclassified: unc,
+        total_revenue: total,
+        de_minimis_revenue: numerator,
+        de_minimis_limit: limit,
+        de_minimis_met: met,
+        taxable_income: round2(taxable_income),
+        non_qualifying_share: round2(share * Decimal::ONE_HUNDRED),
+        taxable_non_qualifying: taxable_nq,
+        allocation: if manual.is_some() { "manual" } else { "revenue_share" }.into(),
+        tax: met.then(|| round2(taxable_nq * Decimal::new(9, 2))),
+        status_lost_until: (!met).then(|| period_end.replace_year(end_year).unwrap_or(period_end).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::PostLine;
+    use time::macros::date;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn line(class: Option<&str>, amount: &str) -> Line {
+        Line {
+            id: None,
+            source: "journal",
+            reference: String::new(),
+            customer: None,
+            class: class.map(String::from),
+            by: "account",
+            amount: d(amount),
+        }
+    }
+
+    /// Worked example: AED 100m of revenue, the limit is the lower of 5m (5%) and AED 5m. Exactly
+    /// 5m of non-qualifying revenue passes, one fils more fails; excluded revenue does not count.
+    #[test]
+    fn de_minimis_at_the_edges() {
+        let end = date!(2026 - 12 - 31);
+        let pass = [
+            line(Some("qualifying"), "95000000"),
+            line(Some("non_qualifying"), "5000000"),
+            line(Some("excluded"), "7000000"),
+        ];
+        let r = compute(&pass, d("10700000"), None, end);
+        assert_eq!((r.total_revenue, r.de_minimis_limit, r.de_minimis_met), (d("100000000.00"), d("5000000.00"), true));
+        // 9% on the share of revenue that is not qualifying: (5m + 7m) / 107m of 10.7m = 1.2m.
+        assert_eq!(
+            (r.non_qualifying_share, r.taxable_non_qualifying, r.tax),
+            (d("11.21"), d("1200000.00"), Some(d("108000.00")))
+        );
+        assert_eq!(r.status_lost_until, None);
+
+        let fail = [line(Some("qualifying"), "94999999.99"), line(Some("non_qualifying"), "5000000.01")];
+        let r = compute(&fail, d("1000000"), None, end);
+        assert!(!r.de_minimis_met && r.tax.is_none());
+        assert_eq!(r.status_lost_until, Some("2030-12-31".into()), "this period and the next four");
+
+        // AED 40m of revenue: 5% = 2m is the lower limit. Unclassified revenue counts as non-qualifying.
+        let small =
+            [line(Some("qualifying"), "38000000"), line(Some("non_qualifying"), "1500000"), line(None, "500000")];
+        let r = compute(&small, d("0"), None, end);
+        assert_eq!(
+            (r.de_minimis_limit, r.de_minimis_revenue, r.de_minimis_met),
+            (d("2000000.00"), d("2000000.00"), true)
+        );
+        let r = compute(&[line(Some("qualifying"), "38000000"), line(None, "2000000.01")], d("0"), None, end);
+        assert!(!r.de_minimis_met);
+    }
+
+    #[test]
+    fn no_band_and_the_advisers_allocation_wins() {
+        let lines = [line(Some("qualifying"), "980000"), line(Some("non_qualifying"), "20000")];
+        // 2% of 300k = 6k taxed at 9% from the first dirham: no AED 375,000 band for a QFZP.
+        let r = compute(&lines, d("300000"), None, date!(2026 - 12 - 31));
+        assert_eq!((r.taxable_non_qualifying, r.tax), (d("6000.00"), Some(d("540.00"))));
+        let r = compute(&lines, d("300000"), Some(d("50000")), date!(2026 - 12 - 31));
+        assert_eq!((r.allocation.as_str(), r.tax), ("manual", Some(d("4500.00"))));
+        // A loss leaves nothing to tax.
+        assert_eq!(compute(&lines, d("-5000"), None, date!(2026 - 12 - 31)).tax, Some(d("0.00")));
+    }
+
+    #[test]
+    fn rules_in_order_and_document_choice_first() {
+        use crate::customers::{Customer, CustomerData};
+        use crate::invoices::{InvoiceDoc, InvoiceInput, Line as InvLine};
+        let (item, cust) = (Uuid::now_v7(), Uuid::now_v7());
+        let line = |price: &str, item_id: Option<Uuid>, item_type: &str| InvLine {
+            description: "x".into(),
+            name: None,
+            item_type: item_type.into(),
+            hs_code: None,
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: d(price),
+            discount_percent: None,
+            tax_category: "S".into(),
+            exemption_code: None,
+            rc_goods_type: None,
+            gtin: None,
+            item_id,
+            project_id: None,
+        };
+        let doc = InvoiceDoc {
+            input: InvoiceInput {
+                lines: vec![line("600", Some(item), "G"), line("300", None, "S"), line("100", None, "G")],
+                ..Default::default()
+            },
+            customer: Some(Customer {
+                id: cust,
+                data: CustomerData { name: "FZ Co".into(), ..Default::default() },
+                created_at: String::new(),
+                updated_at: String::new(),
+            }),
+            ..Default::default()
+        };
+        let inv = Stored {
+            id: Uuid::now_v7(),
+            kind: "invoice".into(),
+            status: "issued".into(),
+            number: Some("INV-1".into()),
+            doc,
+            imported: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let day = date!(2026 - 03 - 01);
+        let postings = vec![
+            Posting {
+                date: day,
+                source: "invoice",
+                source_id: Some(inv.id),
+                reference: "INV-1".into(),
+                memo: String::new(),
+                lines: vec![PostLine::debit("1100", d("1000")), PostLine::credit("4000", d("1000"))],
+            },
+            Posting {
+                date: day,
+                source: "journal",
+                source_id: Some(Uuid::now_v7()),
+                reference: "J-1".into(),
+                memo: String::new(),
+                lines: vec![PostLine::debit("1010", d("70")), PostLine::credit("4100", d("70"))],
+            },
+        ];
+        let rules = vec![
+            Rule { by: "item".into(), key: item.to_string(), class: "qualifying".into() },
+            Rule { by: "customer".into(), key: cust.to_string(), class: "non_qualifying".into() },
+        ];
+        let income = |a: &str| a.starts_with('4');
+        let ls = classify(&postings, std::slice::from_ref(&inv), income, day, day, &rules, &BTreeMap::new());
+        let got: Vec<(Option<&str>, &str, Decimal)> = ls.iter().map(|l| (l.class.as_deref(), l.by, l.amount)).collect();
+        // The item rule beats the customer rule; the journal's other income has no rule.
+        assert!(got.contains(&(Some("qualifying"), "item", d("600"))), "{got:?}");
+        assert!(got.contains(&(Some("non_qualifying"), "customer", d("400"))));
+        assert!(got.contains(&(None, "none", d("70"))));
+        // A choice on the document covers all of it.
+        let overrides = BTreeMap::from([(inv.id, "excluded".to_string())]);
+        let ls = classify(&postings, std::slice::from_ref(&inv), income, day, day, &rules, &overrides);
+        assert!(
+            ls.iter().any(|l| l.class.as_deref() == Some("excluded") && l.by == "document" && l.amount == d("1000"))
+        );
+    }
+}

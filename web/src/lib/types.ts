@@ -1,4 +1,5 @@
 // Mirrors docs/API.md. Keep in sync with the backend contract.
+import type { Party, QfzpResult, QfzpRule, TpSchedule } from './ct.ts';
 
 export type Role = 'owner' | 'admin' | 'accountant' | 'viewer';
 export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
@@ -392,7 +393,7 @@ export const NON_POSITIVE_ADJUSTMENT_BOXES: VatBoxId[] = ['1a', '1b', '1c', '1d'
 /** Boxes that take an adjustment (the server's list); 8 and 11 only show the computed totals. */
 export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXES, '7', '9', '10'];
 export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null; adjustment: string | null };
-export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'foreign_tax_credit'] as const;
+export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'foreign_tax_credit', 'qfzp_non_qualifying_income'] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 
 export type Filing = {
@@ -465,15 +466,21 @@ export type CtFigures = {
 	payable: string;
 	warnings: string[];
 	inputs: CtInputs;
+	transfer_pricing?: TpSchedule;
+	/** Present for a Qualifying Free Zone Person. */
+	qfzp?: QfzpResult | null;
 };
 export type CtProfile = {
 	entity: 'juridical' | 'natural_person';
 	resident: boolean;
 	qualifying_free_zone: boolean;
 	mne_member: boolean;
+	exempt: boolean;
 	basis: CtBasis;
 	opening_losses: { origin_end: string; amount: string }[];
 	history: { start: string; end: string; revenue: string }[];
+	related_parties: Party[];
+	qfzp_rules: QfzpRule[];
 };
 
 export const AI_PROVIDERS = ['none', 'anthropic', 'openai', 'xai', 'google', 'qwen', 'deepseek'] as const;

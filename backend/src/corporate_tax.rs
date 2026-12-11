@@ -18,7 +18,10 @@
 use std::collections::BTreeMap;
 
 use axum::extract::State;
-use axum::{Json, Router, routing::get};
+use axum::{
+    Json, Router,
+    routing::{get, put},
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -31,6 +34,7 @@ use crate::error::AppResult;
 use crate::ledger::{self, ProfitAndLoss};
 use crate::registry::Rotated;
 use crate::validate::{Errors, Input as Body};
+use crate::{qfzp, transfer_pricing};
 
 pub const ZERO_RATE_BAND: i64 = 375_000;
 pub const SMALL_BUSINESS_LIMIT: i64 = 3_000_000;
@@ -188,6 +192,10 @@ pub struct Input {
     /// At least 50% of ownership unchanged, or the same or a similar business carried on (Art. 39).
     pub loss_continuity: bool,
     pub foreign_tax_credit: Decimal,
+    /// Tax Group: members' pre-grouping losses usable this period, already limited to the income
+    /// attributable to each member (CT Law Art. 42(3); MD 301/2024 Art. 7). Used before the pool;
+    /// what is not used stays with the members, outside the pool.
+    pub pre_grouping: Decimal,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -206,7 +214,10 @@ pub struct Result {
     /// Codes explaining why SBR is not available.
     pub sbr_blockers: Vec<String>,
     pub losses_available: Decimal,
+    /// Losses used this period, pre-grouping losses included.
     pub losses_used: Decimal,
+    #[serde(default)]
+    pub pre_grouping_used: Decimal,
     pub loss_created: Decimal,
     pub losses_forfeited: Decimal,
     /// Pool to carry into the next period.
@@ -333,7 +344,7 @@ pub fn compute(inp: &Input) -> Result {
     let tax_on = |ti: Decimal| round2((ti - band).max(Decimal::ZERO) * Decimal::new(9, 2));
 
     // 5. Losses and tax.
-    let (taxable, used, created, forfeited, after) = apply_losses(inp, before);
+    let (taxable, used, created, forfeited, after, pre) = apply_losses(inp, before);
     if out.sbr_applied {
         // Deemed nil taxable income; losses neither used nor created (MD 73/2023 Art. 4).
         out.tax_without_sbr = Some(tax_on(taxable));
@@ -349,6 +360,7 @@ pub fn compute(inp: &Input) -> Result {
     } else {
         out.taxable_income = taxable;
         out.losses_used = used;
+        out.pre_grouping_used = pre;
         out.loss_created = created;
         out.losses_forfeited = forfeited;
         out.losses_after = after;
@@ -366,9 +378,10 @@ pub fn compute(inp: &Input) -> Result {
 }
 
 /// Art. 37-39: a loss joins the pool; otherwise the pool must be used (oldest first) up to 75% of
-/// taxable income, provided continuity holds (natural persons are not tested).
-/// Returns (taxable income, used, created, forfeited, pool after).
-fn apply_losses(inp: &Input, before: Decimal) -> (Decimal, Decimal, Decimal, Decimal, Vec<LossBlock>) {
+/// taxable income, provided continuity holds (natural persons are not tested). A Tax Group's
+/// pre-grouping losses go first (MD 301/2024 Art. 7(2)).
+/// Returns (taxable income, used, created, forfeited, pool after, pre-grouping used).
+fn apply_losses(inp: &Input, before: Decimal) -> (Decimal, Decimal, Decimal, Decimal, Vec<LossBlock>, Decimal) {
     let zero = round2(Decimal::ZERO);
     let mut pool = inp.losses.clone();
     pool.sort_by_key(|l| l.origin_end);
@@ -382,10 +395,12 @@ fn apply_losses(inp: &Input, before: Decimal) -> (Decimal, Decimal, Decimal, Dec
         if created > Decimal::ZERO {
             pool.push(LossBlock { origin_end: inp.end, amount: created });
         }
-        return (zero, zero, created, forfeited, pool);
+        return (zero, zero, created, forfeited, pool, zero);
     }
     let mut room = round2(before * Decimal::new(75, 2));
-    let mut used = zero;
+    let pre = if continuity { round2(inp.pre_grouping.max(Decimal::ZERO).min(room)) } else { zero };
+    room -= pre;
+    let mut used = pre;
     for block in pool.iter_mut() {
         let take = block.amount.min(room);
         block.amount -= take;
@@ -393,7 +408,7 @@ fn apply_losses(inp: &Input, before: Decimal) -> (Decimal, Decimal, Decimal, Dec
         used += take;
     }
     pool.retain(|l| l.amount > Decimal::ZERO);
-    (round2(before - used), round2(used), zero, forfeited, pool)
+    (round2(before - used), round2(used), zero, forfeited, pool, pre)
 }
 
 // ---------------------------------------------------------------------------
@@ -408,12 +423,18 @@ pub struct Profile {
     pub resident: bool,
     pub qualifying_free_zone: bool,
     pub mne_member: bool,
+    /// Exempt Person (Art. 4): cannot be a member of a Tax Group (Art. 40(1)(e)).
+    pub exempt: bool,
     /// Basis used unless a period chooses otherwise.
     pub basis: Basis,
     /// Unused tax losses from before the books in this app.
     pub opening_losses: Vec<LossBlock>,
     /// Revenue of earlier Tax Periods not kept in this app (for the relief test).
     pub history: Vec<PriorPeriod>,
+    /// Counterparties tagged as Related Parties or Connected Persons (own endpoint).
+    pub related_parties: Vec<transfer_pricing::Party>,
+    /// How revenue is classified while a Qualifying Free Zone Person (own endpoint).
+    pub qfzp_rules: Vec<qfzp::Rule>,
 }
 
 impl Default for Profile {
@@ -423,9 +444,12 @@ impl Default for Profile {
             resident: true,
             qualifying_free_zone: false,
             mne_member: false,
+            exempt: false,
             basis: Basis::Accrual,
             opening_losses: vec![],
             history: vec![],
+            related_parties: vec![],
+            qfzp_rules: vec![],
         }
     }
 }
@@ -442,9 +466,17 @@ pub struct PeriodInputs {
     pub turnover: Option<Decimal>,
 }
 
-/// Manual adjustments a CT return accepts (all positive AED).
-pub const ADJUSTMENTS: [&str; 6] =
-    ["exempt_income", "other_addbacks", "other_deductions", "connected_excess", "pension_excess", "foreign_tax_credit"];
+/// Manual adjustments a CT return accepts (all positive AED). `qfzp_non_qualifying_income` is a
+/// Qualifying Free Zone Person's own figure for the taxable income of its non-qualifying revenue.
+pub const ADJUSTMENTS: [&str; 7] = [
+    "exempt_income",
+    "other_addbacks",
+    "other_deductions",
+    "connected_excess",
+    "pension_excess",
+    "foreign_tax_credit",
+    "qfzp_non_qualifying_income",
+];
 
 pub const ROTATED: &[Rotated] = &[Rotated {
     column: "ct_profiles.data",
@@ -462,15 +494,25 @@ pub async fn load_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile>
 }
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/companies/{cid}/ct-profile", get(get_profile).put(put_profile))
+    Router::new()
+        .route("/api/companies/{cid}/ct-profile", get(get_profile).put(put_profile))
+        .route("/api/companies/{cid}/ct-profile/related-parties", put(put_related_parties))
+        .route("/api/companies/{cid}/ct-profile/qfzp-rules", put(put_qfzp_rules))
 }
 
 async fn get_profile(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Profile>> {
     Ok(Json(load_profile(&st, &ctx).await?))
 }
 
-async fn put_profile(State(st): State<AppState>, ctx: CompanyCtx, Body(p): Body<Profile>) -> AppResult<Json<Profile>> {
+async fn put_profile(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Body(mut p): Body<Profile>,
+) -> AppResult<Json<Profile>> {
     ctx.require(Role::Admin)?;
+    // The tags and classification rules have their own endpoints (and role).
+    let old = load_profile(&st, &ctx).await?;
+    (p.related_parties, p.qfzp_rules) = (old.related_parties, old.qfzp_rules);
     let mut e = Errors::default();
     let max = Decimal::from(1_000_000_000_000i64);
     if p.opening_losses.len() > 20 {
@@ -489,7 +531,13 @@ async fn put_profile(State(st): State<AppState>, ctx: CompanyCtx, Body(p): Body<
         e.decimal(&format!("history.{i}.revenue"), h.revenue, Decimal::ZERO, max, 2);
     }
     e.finish()?;
-    let enc = seal_doc(&ctx.dek, "ct-profiles", ctx.id, &p);
+    store_profile(&st, &ctx, &p).await?;
+    ctx.audit(&st.db, "tax.ct_profile_updated", json!({})).await;
+    Ok(Json(p))
+}
+
+async fn store_profile(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResult<()> {
+    let enc = seal_doc(&ctx.dek, "ct-profiles", ctx.id, p);
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "INSERT INTO ct_profiles (company_id, data) VALUES ($1, $2)          ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
@@ -499,7 +547,51 @@ async fn put_profile(State(st): State<AppState>, ctx: CompanyCtx, Body(p): Body<
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "tax.ct_profile_updated", json!({})).await;
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PartiesIn {
+    parties: Vec<transfer_pricing::Party>,
+}
+
+/// Tagging counterparties is bookkeeping: accountants may do it.
+async fn put_related_parties(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Body(mut req): Body<PartiesIn>,
+) -> AppResult<Json<Profile>> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    transfer_pricing::validate(&mut req.parties, &mut e);
+    e.finish()?;
+    let mut p = load_profile(&st, &ctx).await?;
+    p.related_parties = req.parties;
+    store_profile(&st, &ctx, &p).await?;
+    ctx.audit(&st.db, "tax.related_parties_updated", json!({ "count": p.related_parties.len() })).await;
+    Ok(Json(p))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RulesIn {
+    rules: Vec<qfzp::Rule>,
+}
+
+async fn put_qfzp_rules(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Body(req): Body<RulesIn>,
+) -> AppResult<Json<Profile>> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    qfzp::validate(&req.rules, &mut e);
+    e.finish()?;
+    let mut p = load_profile(&st, &ctx).await?;
+    p.qfzp_rules = req.rules;
+    store_profile(&st, &ctx, &p).await?;
+    ctx.audit(&st.db, "tax.qfzp_rules_updated", json!({ "count": p.qfzp_rules.len() })).await;
     Ok(Json(p))
 }
 
@@ -576,6 +668,7 @@ pub fn period_input(
         losses,
         loss_continuity: period.loss_continuity.unwrap_or(true),
         foreign_tax_credit: adj.get("foreign_tax_credit").copied().unwrap_or_default(),
+        pre_grouping: Decimal::ZERO,
     };
     let shown = if compute_basis(&input) == Basis::Cash { cash } else { accrual };
     (input, shown)
@@ -623,6 +716,7 @@ mod tests {
             losses: vec![],
             loss_continuity: true,
             foreign_tax_credit: Decimal::ZERO,
+            pre_grouping: Decimal::ZERO,
         }
     }
 

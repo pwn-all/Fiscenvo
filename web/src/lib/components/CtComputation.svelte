@@ -89,7 +89,7 @@
 		<p class="small muted">{t('ct.connected_paid', { amount: money(ct.connected_persons_paid) })}</p>
 	{/if}
 	<div class="grid c2">
-		{#each CT_ADJUSTMENTS as k (k)}
+		{#each CT_ADJUSTMENTS.filter((k) => k !== 'qfzp_non_qualifying_income' || ct.qfzp) as k (k)}
 			{#if editable}
 				<Field id="ct-{k}" label={tc('ct.adj', k)} bind:value={adj[k]} inputmode="decimal" dir="ltr" error={adjErrors[k]} optional />
 			{:else if Number(adj[k] ?? 0) !== 0}
@@ -134,8 +134,8 @@
 
 	<dl class="ct result">
 		<dt>{t('ct.taxable_income')}</dt><dd class="num">{money(ct.taxable_income)}</dd>
-		<dt>{t('ct.zero_rate_band')}</dt><dd class="num">{money(ct.zero_rate_band)}</dd>
-		<dt>{t('ct.tax_due')}</dt><dd class="num">{money(ct.tax_due)}</dd>
+		{#if ct.qfzp?.tax == null}<dt>{t('ct.zero_rate_band')}</dt><dd class="num">{money(ct.zero_rate_band)}</dd>{/if}
+		<dt>{ct.qfzp?.tax != null ? t('qz.tax') : t('ct.tax_due')}</dt><dd class="num">{money(ct.tax_due)}</dd>
 		{#if Number(ct.foreign_tax_credit)}<dt>{t('ct.ftc')}</dt><dd class="num">− {money(ct.foreign_tax_credit)}</dd>{/if}
 		<dt class="strong">{t('ct.payable')}</dt><dd class="num big">{money(ct.payable)}</dd>
 	</dl>

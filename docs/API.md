@@ -15,6 +15,7 @@ Each module documents its own endpoints and behaviour:
 | Custom reports and scheduled management packs | [REPORTS.md](REPORTS.md) (`/custom-reports`, `/custom-reports/:id/run`, `/custom-reports/:id/export?format=csv\|xlsx\|pdf`, `/report-packs`, `/report-packs/:id/email`) |
 | Group consolidation (account-level `/api/groups`) | [CONSOLIDATION.md](CONSOLIDATION.md) |
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover }`) |
+| Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `GET/PUT /filings/ct/:start/classification`, `GET /filings/ct/:start/transfer-pricing`, `PUT/DELETE /api/groups/:id/tax-group`, `GET /api/groups/:id/corporate-tax`) |
 | Items and inventory | [ITEMS.md](ITEMS.md) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
 | CRM (deals, pipeline, tasks, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |

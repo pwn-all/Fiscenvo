@@ -71,6 +71,7 @@
 					<label class="check"><input type="checkbox" bind:checked={p.resident} /><span>{t('ctp.resident')}</span></label>
 					<label class="check"><input type="checkbox" bind:checked={p.qualifying_free_zone} /><span>{t('ctp.qfzp')}</span></label>
 					<label class="check"><input type="checkbox" bind:checked={p.mne_member} /><span>{t('ctp.mne')}</span></label>
+					<label class="check"><input type="checkbox" bind:checked={p.exempt} /><span>{t('ctp.exempt')}</span></label>
 				</div>
 
 				<span class="section-title">{t('ctp.opening_losses')}</span>

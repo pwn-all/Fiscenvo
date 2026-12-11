@@ -877,6 +877,60 @@ async fn import_backup(
     })))
 }
 
+// ---------------------------------------------------------------------------
+// Report tables (tax schedules) as CSV, XLSX or PDF
+// ---------------------------------------------------------------------------
+
+/// A report table as a download in `format` ("csv", "xlsx" or "pdf"); `name` is the file name
+/// without extension. PDF rendering runs off the async threads.
+pub async fn table(
+    format: &str,
+    name: &str,
+    title: &str,
+    notes: Vec<String>,
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+) -> AppResult<Response> {
+    let name = name.replace(['"', '\\', '/'], "");
+    let (mime, body) = match format {
+        "csv" => {
+            let head: Vec<&str> = header.iter().map(String::as_str).collect();
+            let text = csv(&head, rows.iter().map(|r| r.iter().map(|c| json!(c)).collect()));
+            ("text/csv; charset=utf-8", text.into_bytes())
+        }
+        "xlsx" => {
+            // A column is numeric when every filled cell is a decimal.
+            let numeric = (0..header.len())
+                .map(|c| {
+                    rows.iter()
+                        .filter_map(|r| r.get(c))
+                        .filter(|v| !v.is_empty())
+                        .all(|v| v.parse::<rust_decimal::Decimal>().is_ok())
+                })
+                .collect();
+            let sheet = Sheet { title: title.into(), note: notes.join(" · "), header, numeric, rows, strong: vec![] };
+            (XLSX_TYPE, xlsx(&[sheet]))
+        }
+        "pdf" => {
+            let title = title.to_string();
+            let pdf = tokio::task::spawn_blocking(move || crate::pdf::table(&title, &notes, &header, &rows))
+                .await
+                .map_err(|e| AppError::internal(e.to_string()))?
+                .map_err(AppError::internal)?;
+            ("application/pdf", pdf)
+        }
+        _ => return Err(AppError::field("format", "invalid")),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.{format}\"")),
+        ],
+        body,
+    )
+        .into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

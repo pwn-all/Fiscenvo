@@ -106,6 +106,12 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   - Small Business Relief: checks this and every earlier period, the exclusions and the window to
     31 Dec 2029, and shows the tax without the relief for comparison.
   - The 0%/9% bands, a first Tax Period of 6–18 months, and natural persons above AED 1M.
+  - **Tax Groups**: a parent and its 95% subsidiaries computed as one return, intra-group trade
+    removed, one 0% band, group and pre-grouping losses, with a per-member breakdown.
+  - **Transfer pricing disclosure**: tag related parties and connected persons, aggregate their
+    transactions by type and see whether the AED 40M / 4M / 500K schedules are required; CSV, XLSX, PDF.
+  - **Qualifying Free Zone Persons**: revenue classified by rule or per document, the de minimis test
+    (5% / AED 5M) and 0% / 9% on qualifying and other income.
 - **Email reminders** before VAT and CT deadlines, plus notices for e-invoicing and VAT-refund
   deadlines.
 - An **automatic EmaraTax submission bridge** for FTA-approved integrators. There is no public FTA API, so the
@@ -415,6 +421,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/budgets.rs, consolidation.rs    budgets, group consolidation
   src/filings.rs                      tax calendar, VAT 201 prefill, review workflow, reminders
   src/corporate_tax.rs                Corporate Tax computation
+  src/tax_group.rs, transfer_pricing.rs, qfzp.rs   Tax Groups, TP disclosure, Free Zone Persons
   src/ai.rs, agent.rs, voice.rs       AI providers, chat agent, voice
   src/integrations.rs                 MCP server, OAuth 2.1, API tokens
   src/payments.rs                     Stripe payment links and automatic payment sync

@@ -967,7 +967,7 @@ async fn bundle_zip(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
 }
 
 /// A ZIP archive of stored (uncompressed) files: PDFs and photos are already compressed.
-fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = !0u32;
         for &b in data {

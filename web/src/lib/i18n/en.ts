@@ -1219,7 +1219,6 @@ export const en = {
 	'chk.ct_period_before_ct': 'Not a Tax Period (starts before 1 June 2023)',
 	'chk.ct_natural_person_below_threshold': 'Below the AED 1M turnover threshold for natural persons',
 	'chk.ct_connected_persons_review': 'Payments to connected persons: confirm they are at market value',
-	'chk.ct_connected_persons_disclosure': 'Connected persons above AED 500,000: a disclosure schedule is required in the return',
 	'chk.ct_pension_review': 'Pension contributions: deductible up to 15% of salary and only when paid',
 	'ts.ct_first_start': 'First Corporate Tax period: start',
 	'ts.ct_first_end': 'First Corporate Tax period: end',

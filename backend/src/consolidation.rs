@@ -22,6 +22,7 @@ use crate::company::{CompanyCtx, Role};
 use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
 use crate::ledger::{self, AccountType, Basis, Books, Posting, acct};
+use crate::tax_group::{self, TaxGroup};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, invoices};
 
@@ -32,6 +33,8 @@ pub struct GroupData {
     pub companies: Vec<Uuid>,
     /// Month the group's financial year ends (1–12), for current-year earnings on the balance sheet.
     pub year_end_month: u8,
+    /// The group files Corporate Tax as one Tax Group (docs/CORPORATE-TAX.md, "Tax Groups").
+    pub tax_group: Option<TaxGroup>,
 }
 
 fn group_key(auth: &Auth) -> Secret32 {
@@ -43,7 +46,7 @@ fn aad(id: Uuid) -> Vec<u8> {
 }
 
 /// Groups belong to a browser session: an API token only ever reaches its own company.
-fn session_only(auth: &Auth) -> AppResult<()> {
+pub(crate) fn session_only(auth: &Auth) -> AppResult<()> {
     if auth.token.is_some() { Err(AppError::forbidden()) } else { Ok(()) }
 }
 
@@ -64,12 +67,13 @@ async fn load_groups(st: &AppState, auth: &Auth) -> AppResult<Vec<(Uuid, GroupDa
         .collect())
 }
 
-async fn load_group(st: &AppState, auth: &Auth, id: Uuid) -> AppResult<GroupData> {
+pub(crate) async fn load_group(st: &AppState, auth: &Auth, id: Uuid) -> AppResult<GroupData> {
     load_groups(st, auth).await?.into_iter().find(|g| g.0 == id).map(|g| g.1).ok_or_else(AppError::not_found)
 }
 
-fn group_json(id: Uuid, g: &GroupData) -> Value {
-    json!({ "id": id, "name": g.name, "companies": g.companies, "year_end_month": g.year_end_month })
+pub(crate) fn group_json(id: Uuid, g: &GroupData) -> Value {
+    json!({ "id": id, "name": g.name, "companies": g.companies, "year_end_month": g.year_end_month,
+            "tax_group": g.tax_group })
 }
 
 #[derive(Deserialize, Default)]
@@ -80,7 +84,9 @@ struct GroupIn {
     year_end_month: Option<u8>,
 }
 
-async fn validate(st: &AppState, auth: &Auth, req: GroupIn) -> AppResult<GroupData> {
+/// `tax_group` is the group's current Tax Group (set through its own endpoint): it must stay valid
+/// for the new members.
+async fn validate(st: &AppState, auth: &Auth, req: GroupIn, tax_group: Option<TaxGroup>) -> AppResult<GroupData> {
     let mut e = Errors::default();
     let name = req.name.trim().to_string();
     e.text("name", &name, 1, 100);
@@ -99,11 +105,15 @@ async fn validate(st: &AppState, auth: &Auth, req: GroupIn) -> AppResult<GroupDa
     if !(1..=12).contains(&year_end_month) {
         e.add("year_end_month", "out_of_range");
     }
+    let mut tax_group = tax_group;
+    if let Some(tg) = tax_group.as_mut() {
+        tax_group::validate(st, auth, &companies, tg, &mut e).await;
+    }
     e.finish()?;
-    Ok(GroupData { name, companies, year_end_month })
+    Ok(GroupData { name, companies, year_end_month, tax_group })
 }
 
-async fn store(st: &AppState, auth: &Auth, id: Uuid, g: &GroupData) -> AppResult<()> {
+pub(crate) async fn store(st: &AppState, auth: &Auth, id: Uuid, g: &GroupData) -> AppResult<()> {
     let sealed = crypto::encrypt(&group_key(auth), &aad(id), &serde_json::to_vec(g).expect("group serialises"));
     sqlx::query(
         "INSERT INTO consolidation_groups (id, user_id, sealed) VALUES ($1, $2, $3) \
@@ -125,7 +135,7 @@ async fn list(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Valu
 
 async fn create(State(st): State<AppState>, auth: Auth, Input(req): Input<GroupIn>) -> AppResult<Response> {
     session_only(&auth)?;
-    let g = validate(&st, &auth, req).await?;
+    let g = validate(&st, &auth, req, None).await?;
     let id = Uuid::now_v7();
     store(&st, &auth, id, &g).await?;
     Ok((StatusCode::CREATED, Json(group_json(id, &g))).into_response())
@@ -138,8 +148,8 @@ async fn update(
     Input(req): Input<GroupIn>,
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
-    load_group(&st, &auth, id).await?;
-    let g = validate(&st, &auth, req).await?;
+    let old = load_group(&st, &auth, id).await?;
+    let g = validate(&st, &auth, req, old.tax_group).await?;
     store(&st, &auth, id, &g).await?;
     Ok(Json(group_json(id, &g)))
 }
@@ -250,9 +260,38 @@ pub fn matrix(
     (m, mismatches)
 }
 
+/// Per member: the income and the costs of its intercompany documents dated in `[from, to]`, both
+/// positive, which a Tax Group removes from its taxable income (CT Law Art. 42(1)).
+pub fn eliminated_pl(
+    sides: &[Side],
+    kind: impl Fn(&str) -> AccountType,
+    from: Date,
+    to: Date,
+) -> Vec<(Decimal, Decimal)> {
+    sides
+        .iter()
+        .map(|side| {
+            let mut out = (Decimal::ZERO, Decimal::ZERO);
+            for p in side.postings.iter().filter(|p| p.date >= from && p.date <= to) {
+                if !p.source_id.is_some_and(|id| side.intercompany.contains_key(&id)) {
+                    continue;
+                }
+                for l in &p.lines {
+                    match kind(&l.account) {
+                        AccountType::Income => out.0 += l.credit - l.debit,
+                        AccountType::Expense => out.1 += l.debit - l.credit,
+                        _ => {}
+                    }
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 /// Intercompany documents of member `i`: sales to a customer, and costs from a supplier, whose TRN
 /// is another member's.
-fn intercompany(books: &Books, i: usize, trns: &[Option<String>]) -> HashMap<Uuid, (usize, bool)> {
+pub(crate) fn intercompany(books: &Books, i: usize, trns: &[Option<String>]) -> HashMap<Uuid, (usize, bool)> {
     let member = |trn: Option<&str>| {
         let trn = trn.map(str::trim).filter(|t| !t.is_empty())?;
         trns.iter().enumerate().position(|(j, t)| j != i && t.as_deref() == Some(trn))
@@ -605,5 +644,9 @@ mod tests {
         );
         let balance: Decimal = m.rows.values().map(|r| r.0.iter().sum::<Decimal>() + r.1).sum();
         assert!(balance.is_zero(), "the consolidated trial balance balances");
+
+        // A Tax Group removes A's intercompany sale and B's matching cost, not the outside sale.
+        let sides = [Side { postings: &a, intercompany: &ica }, Side { postings: &b, intercompany: &icb }];
+        assert_eq!(eliminated_pl(&sides, kind, day, day), [(d("100"), d("0")), (d("0"), d("100"))]);
     }
 }

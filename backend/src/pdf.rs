@@ -801,6 +801,63 @@ pub fn bundle(c: &Cover, attachments: &[Attachment]) -> Result<Vec<u8>, String> 
     doc.finish().map_err(|e| format!("PDF: {e:?}"))
 }
 
+/// A report as a table on A4: title, notes, then rows. The first column is text
+/// (wrapped), the others are right-aligned; empty rows leave a gap and a row whose other cells are
+/// all empty is a bold section heading. Used for tax schedules (transfer pricing, tax groups).
+pub fn table(title: &str, notes: &[String], header: &[String], rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
+    let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+    let content = W - 2.0 * M;
+    let n = header.len().max(1);
+    // The text column takes what the figure columns leave (at least a third of the page).
+    let figure = if n > 1 { (content * 0.66 / (n - 1) as f32).min(95.0) } else { 0.0 };
+    let first = content - figure * (n - 1) as f32;
+    let top = M + 14.0;
+    let mut y = top;
+    l.text(M, y, 14.0, true, INK, title);
+    y += 22.0;
+    for note in notes {
+        y = l.para(y, content, 8.5, false, MUTED, note);
+    }
+    y += 6.0;
+    let head = |l: &mut Layout, y: f32| {
+        l.rect(M, y - 10.0, content, 15.0, SHADE);
+        for (i, h) in header.iter().enumerate() {
+            if i == 0 {
+                l.text(M + 3.0, y, 7.5, true, INK, h);
+            } else {
+                l.right(M + first + figure * i as f32 - 3.0, y, 7.5, true, INK, h);
+            }
+        }
+        y + 16.0
+    };
+    y = head(&mut l, y);
+    for row in rows {
+        let heading = row.iter().skip(1).all(|c| c.is_empty());
+        let lines = l.sh.wrap(row.first().map(String::as_str).unwrap_or(""), 8.0, heading, first - 6.0);
+        let height = 11.0 * lines.len() as f32 + 3.0;
+        if y + height > BOTTOM {
+            l.pages.push(Vec::new());
+            y = head(&mut l, top);
+        }
+        for (k, line) in lines.iter().enumerate() {
+            l.text(M + 3.0, y + 11.0 * k as f32, 8.0, heading, INK, line);
+        }
+        for (i, cell) in row.iter().enumerate().skip(1).take(n - 1) {
+            l.right(M + first + figure * i as f32 - 3.0, y, 8.0, false, INK, cell);
+        }
+        y += height;
+        l.rect(M, y - 9.0, content, 0.4, RULE);
+    }
+    let pages = l.pages.len();
+    for (p, page) in l.pages.iter_mut().enumerate() {
+        let mut footer = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+        footer.text(M, H - 26.0, 7.5, false, MUTED, title);
+        footer.right(W - M, H - 26.0, 7.5, false, MUTED, &format!("{} / {pages}", p + 1));
+        page.extend(footer.pages.pop().unwrap_or_default());
+    }
+    finish(&l, title)
+}
+
 /// Draws a layout's pages into a document.
 fn draw(doc: &mut Document, l: &Layout) {
     let fonts = [REGULAR, BOLD].map(|data| Font::new(data.into(), 0).expect("embedded font parses"));
@@ -953,5 +1010,17 @@ mod tests {
         assert!(sh.width("Total", 10.0, true) > 0.0);
         assert_eq!(sh.wrap("a b c", 10.0, false, 1000.0), vec!["a b c"]);
         assert!(sh.wrap(&"x".repeat(200), 10.0, false, 100.0).len() > 1);
+    }
+
+    #[test]
+    fn report_table_spans_pages_with_arabic_names() {
+        let header: Vec<String> = ["Party", "Income", "Expenditure"].map(String::from).to_vec();
+        let mut rows: Vec<Vec<String>> =
+            (0..90).map(|i| vec![format!("شركة الصقر {i} LLC"), "1250.00".into(), String::new()]).collect();
+        rows.push(vec!["Totals".into(), String::new(), String::new()]);
+        let pdf = table("Transfer Pricing Disclosure", &["Tax Period 2026".into()], &header, &rows).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(pdf.starts_with(b"%PDF"));
+        assert!(text.matches("/Type/Page").count() - text.matches("/Type/Pages").count() > 1);
     }
 }

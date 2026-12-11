@@ -2,17 +2,20 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
-	import { canWrite, errorText } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { FilingsOverview } from '#lib/types.ts';
 	import FilingRow from '#lib/components/FilingRow.svelte';
 	import Notices from '#lib/components/Notices.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import FafExport from '#lib/components/FafExport.svelte';
+	import RelatedParties from '#lib/components/RelatedParties.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let data = $state<FilingsOverview | null>(null);
 	let error = $state('');
+	let tab = $state<'returns' | 'related'>(page.url.searchParams.get('tab') === 'related' ? 'related' : 'returns');
+	const multi = $derived((app.me?.companies.filter((c) => c.role === 'owner').length ?? 0) >= 2);
 
 	$effect(() => {
 		const id = cid;
@@ -36,7 +39,10 @@
 			<h1>{t('tx.title')}</h1>
 			<p class="muted small">{t('tx.sub')}</p>
 		</div>
-		<a class="btn" href="/c/{cid}/reports/vat"><Icon name="chart" size={18} />{t('tx.vat_summary')}</a>
+		<div class="row">
+			{#if multi}<a class="btn" href="/c/{cid}/tax/group"><Icon name="building" size={18} />{t('tx.tax_group')}</a>{/if}
+			<a class="btn" href="/c/{cid}/reports/vat"><Icon name="chart" size={18} />{t('tx.vat_summary')}</a>
+		</div>
 	</div>
 
 	{#if error}
@@ -53,6 +59,14 @@
 					<div><a class="btn primary" href="/c/{cid}/settings?tab=tax">{t('tx.setup_cta')}</a></div>
 				</section>
 			{:else}
+				<div class="tabs seg" role="tablist" aria-label={t('tx.title')}>
+					<button role="tab" aria-selected={tab === 'returns'} onclick={() => (tab = 'returns')}>{t('tx.tab_returns')}</button>
+					<button role="tab" aria-selected={tab === 'related'} onclick={() => (tab = 'related')}>{t('tx.tab_related')}</button>
+				</div>
+			{/if}
+			{#if data.configured && tab === 'related'}
+				<RelatedParties {cid} periods={data.ct} />
+			{:else if data.configured}
 				{#each [{ title: t('tx.vat_returns'), items: data.vat }, { title: t('tx.ct_returns'), items: data.ct }] as s (s.title)}
 					<section class="card flush">
 						<div class="card-title pad"><h2>{s.title}</h2></div>

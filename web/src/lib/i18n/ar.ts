@@ -1221,7 +1221,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'chk.ct_period_before_ct': 'ليست فترة ضريبية (تبدأ قبل 1 يونيو 2023)',
 	'chk.ct_natural_person_below_threshold': 'أقل من حد مليون درهم للأشخاص الطبيعيين',
 	'chk.ct_connected_persons_review': 'مدفوعات لأشخاص مرتبطين: تأكد أنها بالقيمة السوقية',
-	'chk.ct_connected_persons_disclosure': 'أشخاص مرتبطون فوق 500,000 درهم: يلزم جدول إفصاح في الإقرار',
 	'chk.ct_pension_review': 'اشتراكات التقاعد: قابلة للخصم حتى 15% من الراتب وعند دفعها فقط',
 	'ts.ct_first_start': 'الفترة الضريبية الأولى لضريبة الشركات: البداية',
 	'ts.ct_first_end': 'الفترة الضريبية الأولى لضريبة الشركات: النهاية',

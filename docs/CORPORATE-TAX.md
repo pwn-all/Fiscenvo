@@ -23,6 +23,18 @@ for your accountant to review; it is not tax advice.** See the [disclaimer](../R
 | CTGSBR1 | [FTA guide: Small Business Relief](https://tax.gov.ae/Datafolder/Files/Guides/CT/Small%20Business%20Relief%20Guide%20-%20EN%20-%2029%2008%202023.pdf) |
 | CTGTXR1 | [FTA guide: Corporate Tax Returns](https://www.tax.gov.ae/Datafolder/Files/Guides/CT/CT-Returns-EN-11-11-2024.pdf) |
 | CTP003 | [FTA public clarification: first Tax Period](https://tax.gov.ae/DataFolder/Files/Pdf/2024/CTP003%20-%20First%20Tax%20Period%20of%20juridical%20person.pdf) |
+| CTL-2026 | [CT Law consolidated with its amendments to FDL 28/2025](https://mof.gov.ae/wp-content/uploads/2026/01/Federal-Decree-Law-No.-47-of-2022-and-its-amendments-en-v13.1.26.pdf) (MoF, Jan 2026; "not an official translation") |
+| MD301 | [Ministerial Decision No. 301 of 2024 on Tax Groups](https://mof.gov.ae/wp-content/uploads/2024/12/1-Ministerial-Decision-No.-301-of-2024-on-Tax-Group-for-the-Purposes-of-Federal-Decree-Law-No.-47-of-2022-on-the-Taxation-of-Corporations-and-Businesses-for-publishing.pdf) (Tax Periods from 1 Jan 2025; MD 125/2023 before) |
+| CTGTGR1 | [FTA guide: Tax Groups](https://tax.gov.ae/DataFolder/Files/Guides/CT/Tax%20Group%20Guide%20EN.pdf) (Nov 2026) |
+| CD100 | [Cabinet Decision No. 100 of 2023 on Qualifying Income](https://mof.gov.ae/wp-content/uploads/2023/11/Cabinet-Decision-No.-100-of-2023-on-Determining-Qualifying-Income-for-the-Qualifying-Free-Zone-Person.pdf) |
+| MD229 | [Ministerial Decision No. 229 of 2025 on Qualifying and Excluded Activities](https://mof.gov.ae/wp-content/uploads/2025/09/EN-Ministerial-Decision-No.-229-of-2025-Regarding-Qualifying-Activities-and-Excluded-Activities.pdf) (replaces MD 265/2023, effective from 1 June 2023) |
+| CTGFZP1 | [FTA guide: Free Zone Persons](https://tax.gov.ae/Datafolder/Files/Guides/CT/Free%20Zone%20Persons%20-%2020%2005%202024%20final%20for%20GCD.pdf) (May 2024; still cites MD 265/2023) |
+| FTAD6 | [FTA Decision No. 6 of 2026](https://tax.gov.ae/Datafolder/Files/Legislation/2026/FTA%20Decision%20No.%206%20of%202026%20on%20Determining%20the%20Additional%20Procedures%20for%20the%20Compliance%20of%20QFZP%20-%20for%20publishing%20-%2007%202026.pdf) (QFZP compliance procedures, Tax Periods from 1 Jan 2026) |
+| CTGTP1 | [FTA guide: Transfer Pricing](https://tax.gov.ae/Datafolder/Files/Pdf/2023/Transfer%20Pricing%20Guide%20-%20EN%20-%2023%2010%202023.pdf) (Oct 2023) |
+| MD97 | [Ministerial Decision No. 97 of 2023 on TP documentation](https://www.mof.gov.ae/wp-content/uploads/2023/05/Ministerial-Decision-No.-97-of-2023-for-the-Purposes-of-Federal-Decree-Law-No.-47-of-2022.pdf) |
+
+The Tax Group, Free Zone and transfer pricing rules below were checked on 11 December 2026 against
+these sources.
 
 ## Prepayments ("advance payments")
 
@@ -131,6 +143,152 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - Relief that would save tax.
    - A lost loss pool.
 
+## Tax Groups
+
+A Parent and its Subsidiaries can file one return as a Tax Group (CTL Art. 40–42; MD301; CTGTGR1).
+Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
+
+**Where it lives.**
+- A Tax Group is defined on one of your consolidation groups ([CONSOLIDATION.md](CONSOLIDATION.md)):
+  its members are the group's companies. It is sealed with the group, with your own key.
+- Defining it and computing its tax need the **Owner** role in every member. Each computation writes
+  `tax_group.computed` to every member's audit log (`tax_group.updated` / `tax_group.removed` when
+  it changes).
+- Each member keeps its own CT return and computation.
+
+**Conditions (Art. 40(1); MD301 Art. 2–3).** The app checks, when you save and on every computation:
+
+| Condition | How the app knows |
+| --------- | ----------------- |
+| Every member is a resident juridical person | Each member's CT profile (resident, entity) |
+| No member is a Qualifying Free Zone Person or an Exempt Person | CT profile flags ("Exempt Person" is a profile setting) |
+| Same financial year | Each member's tax calendar (year-end month) |
+| The Parent holds at least 95% of share capital, voting rights and profits / net assets, directly or indirectly | **You declare** the lowest of the three per Subsidiary |
+| Group starts at a Tax Period | The first day must be a Tax Period start of the Parent (Art. 41(1)) |
+
+You confirm the rest yourself: the same accounting standards (Art. 40(1)(h)), and no member being
+tax resident elsewhere under a treaty (MD301 Art. 3).
+
+**Computation (Art. 42; MD301 Art. 6–7).**
+1. Each member's figures come from its own books on the **accrual basis**, with the manual
+   adjustments of its own CT return for the period (add-backs from expense tags included).
+2. Intra-group transactions are removed using the consolidation eliminations: income and costs of
+   invoices and expenses between members, matched by TRN. When only one side booked a document, its
+   side is still removed and the difference is listed for you to reconcile.
+3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
+4. Losses are pooled at group level and replayed from the group's first period (up to 8 earlier
+   periods; older losses must be entered as pre-grouping losses).
+5. **Pre-grouping losses** you declare per member are used first (MD301 Art. 7(2)), each only up to
+   that member's own taxable income before losses, and all together within the 75% cap of the
+   group's income (MD301 Art. 7(1); the FTA's example 36). Unused amounts stay with the member.
+   *Judgement:* MD301 Art. 8 wants the member's income at arm's length; the app uses its income as
+   booked.
+6. Revenue for the thresholds is the members' aggregate, intra-group sales included (our cautious
+   reading of "aggregated Revenue", CTGTGR1 §8.4.1). Small Business Relief is not applied on the group
+   page; it says when the relief may be available.
+
+Worked example (unit test `tax_group::one_band_and_intercompany_removed`): the Parent earns 600k of
+which 100k from the Subsidiary, which books that 100k as a cost and earns 300k. The group is taxed on
+900k: 9% × (900k − 375k) = AED 47,250. Two standalone returns would pay 20,250.
+
+## Transfer pricing disclosure
+
+The return asks for transactions with Related Parties and payments to Connected Persons (Art. 55(1)).
+Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
+
+- **Tags.** In the CT profile, tag counterparties as Related Party (Art. 35) and/or Connected Person
+  (Art. 36), with the reason (family, 50% ownership, control, permanent establishment, partnership,
+  trust; owner, director, related to an owner or director), country of tax residence and TRN or TIN.
+  - A party is matched to invoices by customer or customer TRN, and to expenses by supplier TRN or,
+    without one, the exact supplier name.
+  - Accountants can tag; the rest of the profile stays admin-only.
+- **Aggregation.** Invoices, credit notes and expenses of the Tax Period (the same documents as the
+  return), in AED net of VAT, by party and type, income and expenditure apart.
+  - Types (CTGTXR1 field 16.1.2): goods, services, intellectual property, interest, assets,
+    liabilities, other. Dividends are kept apart: neither disclosed nor counted.
+  - Default type: goods for goods invoice lines and purchases booked as cost of sales, assets for
+    capitalised purchases, services otherwise. Change it per document (for interest, royalties,
+    recharges or assets).
+  - Loans, interest or benefits booked by journal have no counterparty: enter them as manual lines.
+- **Thresholds** (CTGTXR1 §9.3 and §16, Nov 2024):
+
+  | Schedule | Required when | Then disclosed |
+  | -------- | ------------- | -------------- |
+  | Related Parties (16.1) | all Related Party transactions **exceed AED 40,000,000** | each type above **AED 4,000,000** with all Related Parties |
+  | Connected Persons (16.2) | one Connected Person received payments or benefits **above AED 500,000** | that person |
+
+  These numbers are published only in the FTA guide; CTGTP1 announces an FTA Decision that had not
+  been published on 11 Dec 2026. Values are gross: income and expenditure add up.
+- **Export.** CSV, XLSX or PDF of the schedule (from the approved snapshot once approved). The TP
+  method, arm's length value and market value columns are left for your adviser.
+- **Consistency with the market value add-back.** The add-back for payments to Connected Persons
+  above market value (Art. 36) stays a manual adjustment. The return warns when expenses flagged
+  "connected person" come from an untagged supplier, or expenses from a tagged Connected Person are
+  not flagged, and asks for the market value review when either has payments.
+
+## Qualifying Free Zone Persons
+
+For a company whose CT profile says Qualifying Free Zone Person (QFZP). Code: `backend/src/qfzp.rs`;
+UI: the QFZP card in the CT return.
+
+- **Rates.** 0% on Qualifying Income, 9% on the rest of taxable income, with **no AED 375,000 band**
+  (Art. 3(2); CD116 Art. 2(1); CTGFZP1 §3.3).
+- **Classification.** Every income posting of the period is classified:
+  - classes: *qualifying*; *non-qualifying*; *excluded* (Free Zone immovable property as defined in
+    CD100 Art. 4(3)(a), Domestic or Foreign Permanent Establishment, IP other than qualifying IP);
+  - order: your choice on the document, then a rule for the item, the customer, the item type
+    (goods / services) or the income account;
+  - invoice revenue is split in the proportion of its lines (also when it is spread over a service
+    period or counted when paid);
+  - revenue nothing covers stays **unclassified**, counts as non-qualifying and is flagged until you
+    classify it. Nothing is assumed.
+- **De minimis** (CD100 Art. 4; MD229 Art. 3). Non-qualifying revenue (unclassified included) must be
+  at most the lower of **5% of total revenue** and **AED 5,000,000**. Excluded revenue is left out of
+  both sides. Exactly the limit passes.
+- **Tax.** When met, taxable income (after losses) is split in proportion to revenue: the share of
+  non-qualifying, unclassified and excluded revenue is taxed at 9%. Costs are rarely spread evenly,
+  so you can enter your adviser's own figure (*Taxable income of non-qualifying revenue*), which
+  replaces the split.
+- **Breach.** The status is lost from the start of that Tax Period and for the next four (Art. 18(2);
+  MD229 Art. 5(2)). The app taxes the period at the normal rates, shows until when, and asks you to
+  update the profile. It does not change the profile itself.
+- **Not checked by the app:** adequate substance, audited financial statements (MD 84/2025), the
+  Qualifying and Excluded Activities themselves (MD229 Art. 2), and FTA Decision 6/2026's
+  agreed-upon procedures report for Designated Zone distribution.
+
+Worked examples (unit tests in `qfzp.rs`): with AED 100m of revenue, 5m of non-qualifying revenue
+passes and 5,000,000.01 fails; with 980k qualifying and 20k non-qualifying revenue and 300k taxable
+income, 2% (6k) is taxed at 9% = AED 540 from the first dirham.
+
+## API
+
+| Method | Path | Role | Body / answer |
+| ------ | ---- | ---- | ------------- |
+| GET / PUT | `/api/companies/:cid/ct-profile` | read / admin | `Profile` (`exempt` added; PUT keeps the tags and rules) |
+| PUT | `/api/companies/:cid/ct-profile/related-parties` | accountant | `{ parties: Party[] }` → `Profile` |
+| PUT | `/api/companies/:cid/ct-profile/qfzp-rules` | accountant | `{ rules: { by: "item"\|"customer"\|"item_type"\|"account", key, class: "qualifying"\|"non_qualifying"\|"excluded" }[] }` → `Profile` |
+| GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_manual, status, … }` |
+| PUT | `/api/companies/:cid/filings/ct/:start/classification` | accountant, open return | `{ qfzp?: { <doc id>: class \| null }, tp?: { <doc id>: type \| null }, tp_manual?: Manual[] }` |
+| GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file |
+| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }` |
+| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods, members[], result, conditions[], mismatches[], no_trn[] }` or the file |
+
+```ts
+type Party = { id?: string; name: string; customer_id?: string; trn?: string; tin?: string; country: string;
+               related_party: boolean; connected_person: boolean; basis: string };
+type Manual = { party: string; type: string; income: boolean; amount: string; description?: string };
+```
+
+The CT return (`GET /filings/ct/:start`) now also carries `ct.transfer_pricing` (the schedule) and
+`ct.qfzp` (the split, the de minimis test and `status_lost_until`), and the checks
+`ct_tp_disclosure_required`, `ct_connected_disclosure_required`, `ct_connected_untagged`,
+`ct_connected_unflagged`, `ct_qfzp_unclassified` and `ct_qfzp_de_minimis_breached`.
+Errors (422 `fields`): `parties.<i>.*`, `rules.<i>.*`, `qfzp.<id>`, `tp.<id>`, `tp_manual.<i>.*`;
+for Tax Groups `tax_group.parent`, `tax_group.ownership.<id>` (`ownership_below_95`),
+`tax_group.effective_from` (`not_period_start`), `tax_group.effective_to` (`not_period_end`) and
+`companies.<i>` (`owner_required`, `not_resident`, `not_juridical`, `qualifying_free_zone_person`,
+`exempt_person`, `financial_year_differs`, `tax_settings_missing`).
+
 ## Penalties to avoid (CD75)
 
 - **Late registration:** AED 10,000. It is waived when the first return is filed within seven months of
@@ -151,3 +309,11 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
 - How EmaraTax rounds the tax line was not confirmed; return inputs are whole dirhams.
 - Some decisions were read only through FTA guide footnotes: MD 82, 115, 120, 126 and 134 of 2023, and
   Cabinet Decision 49 of 2023.
+- The transfer pricing thresholds (AED 40m, 4m, 500k) are in the FTA returns guide only; the FTA
+  Decision announced for them was not found. Whether payments exempt under Art. 36(6) count was not
+  confirmed. The drop-down values of form field 16.2.3 (payment or benefit) are not published.
+- Connected Persons are tested one tagged party at a time; the guide adds "together with its Related
+  Parties", which the app cannot know: add those amounts yourself.
+- The Free Zone Persons guide (CTGFZP1) still cites MD 265/2023; MD229 replaced it.
+- The Qualifying IP nexus formula of MD229 Art. 4 is an image in the published text and was not
+  extracted: classify IP income yourself.

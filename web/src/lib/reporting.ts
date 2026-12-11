@@ -1,5 +1,6 @@
 // Budgets (docs/BUDGETS.md) and group consolidation (docs/CONSOLIDATION.md) API types.
 import type { Basis, PlGroup } from '#lib/ledger.ts';
+import type { TaxGroupDef } from '#lib/ct.ts';
 
 export type Budget = {
 	id: string;
@@ -41,6 +42,7 @@ export type Group = {
 	name: string;
 	companies: string[];
 	year_end_month: number;
+	tax_group?: TaxGroupDef | null;
 };
 export type Cells = { amounts: string[]; elimination: string; total: string };
 export type GroupSectionKey = PlGroup | 'assets' | 'liabilities' | 'equity' | 'accounts';

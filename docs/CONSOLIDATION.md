@@ -82,9 +82,13 @@ Account-level routes (no company in the path).
 | DELETE | `/api/groups/:id` | – | `204` |
 | GET | `/api/groups/:id/report?kind=pl\|bs\|tb&from=&to=&basis=` | – | `GroupReport` |
 
+A group can also be a Corporate Tax **Tax Group** (`tax_group`, set with `PUT /api/groups/:id/tax-group`
+by an owner of every member; see [CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)). Editing the group
+keeps it, and a change of members must leave it valid (else 422 on `companies.<i>` / `tax_group.*`).
+
 ```ts
 type GroupIn = { name: string; companies: string[]; year_end_month?: number }; // 2–20 companies
-type Group = GroupIn & { id: string; year_end_month: number };
+type Group = GroupIn & { id: string; year_end_month: number; tax_group: TaxGroup | null };
 type Cells = { amounts: string[]; elimination: string; total: string }; // amounts per member column
 type GroupReport = {
   group: Group; kind: 'pl' | 'bs' | 'tb'; basis: 'accrual' | 'cash';

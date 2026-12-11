@@ -1110,8 +1110,6 @@ export const zh: Record<string, string> = {
   "chk.ct_period_before_ct": "不属于纳税期间（开始于 2023 年 6 月 1 日之前）",
   "chk.ct_natural_person_below_threshold": "低于自然人 AED 100 万营业额门槛",
   "chk.ct_connected_persons_review": "向关联人的付款：请确认其符合市场价值",
-  "chk.ct_connected_persons_disclosure":
-    "关联人交易超过 AED 500,000：申报表中须附披露明细表",
   "chk.ct_pension_review":
     "养老金缴款：最多可扣除工资的 15%，且仅限已实际缴付的部分",
   "ts.ct_first_start": "首个企业所得税期间：开始",

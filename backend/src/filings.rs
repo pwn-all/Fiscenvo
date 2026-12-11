@@ -24,7 +24,7 @@ use crate::error::{AppError, AppResult};
 use crate::expenses::{self, StoredExpense};
 use crate::invoices::{self, Stored};
 use crate::validate::{self as v, Errors, Input};
-use crate::{AppState, asp, corporate_tax, ledger, mail, rfc3339};
+use crate::{AppState, asp, corporate_tax, ledger, mail, qfzp, rfc3339, transfer_pricing};
 
 // ---------------------------------------------------------------------------
 // Calendar
@@ -517,7 +517,27 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         losses,
         prior,
     );
-    let r = corporate_tax::compute(&input);
+    let mut r = corporate_tax::compute(&input);
+
+    // Transfer pricing disclosure from the tagged counterparties (docs/CORPORATE-TAX.md).
+    let parties = &profile.related_parties;
+    let txns =
+        transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
+    let tp = transfer_pricing::schedule(parties, &txns);
+    let (untagged, unflagged) = transfer_pricing::flag_mismatches(parties, &inp.expenses);
+
+    // A Qualifying Free Zone Person: 0% on qualifying income, 9% on the rest, unless de minimis fails.
+    let q = (profile.qualifying_free_zone && r.taxable_person).then(|| {
+        let lines = qfzp_lines(&books, r.basis, &f.period, &profile, &f.data.qfzp_overrides);
+        let manual = f.data.adjustments.get("qfzp_non_qualifying_income").copied();
+        (qfzp::compute(&lines, r.taxable_income, manual, f.period.end), lines)
+    });
+    if let Some(tax) = q.as_ref().and_then(|(q, _)| q.tax) {
+        r.tax = tax;
+        r.zero_rate_band = zero();
+        r.foreign_tax_credit = r.foreign_tax_credit.min(tax);
+        r.payable = r.tax - r.foreign_tax_credit;
+    }
     let figures_on = if r.basis == corporate_tax::Basis::Cash {
         input.cash.as_ref().unwrap_or(&input.accrual)
     } else {
@@ -537,11 +557,29 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         };
         check(&mut checks, &format!("ct_{w}"), severity, vec![w.clone()]);
     }
-    if pl.tax.connected_persons > Decimal::ZERO && !f.data.adjustments.contains_key("connected_excess") {
-        check(&mut checks, "ct_connected_persons_review", "warning", vec![pl.tax.connected_persons.to_string()]);
+    let connected_paid: Decimal = tp.connected.iter().map(|c| c.value).sum();
+    let connected_paid = pl.tax.connected_persons.max(connected_paid);
+    if connected_paid > Decimal::ZERO && !f.data.adjustments.contains_key("connected_excess") {
+        check(&mut checks, "ct_connected_persons_review", "warning", vec![connected_paid.to_string()]);
     }
-    if pl.tax.connected_persons > Decimal::from(500_000) {
-        check(&mut checks, "ct_connected_persons_disclosure", "info", vec![pl.tax.connected_persons.to_string()]);
+    check(&mut checks, "ct_connected_untagged", "warning", untagged.iter().map(Uuid::to_string).collect());
+    check(&mut checks, "ct_connected_unflagged", "warning", unflagged.iter().map(Uuid::to_string).collect());
+    if tp.related_required {
+        check(&mut checks, "ct_tp_disclosure_required", "info", vec![tp.related_total.to_string()]);
+    }
+    if tp.connected_required {
+        check(&mut checks, "ct_connected_disclosure_required", "info", vec!["connected".into()]);
+    }
+    if let Some((q, lines)) = &q {
+        let unclassified: Vec<String> = lines
+            .iter()
+            .filter(|l| l.class.is_none())
+            .map(|l| l.id.map(|i| i.to_string()).unwrap_or_default())
+            .collect();
+        check(&mut checks, "ct_qfzp_unclassified", "warning", unclassified);
+        if !q.de_minimis_met {
+            check(&mut checks, "ct_qfzp_de_minimis_breached", "error", vec![q.de_minimis_revenue.to_string()]);
+        }
     }
     if pl.tax.by_deductibility.get("pension").is_some_and(|v| *v > Decimal::ZERO) {
         check(&mut checks, "ct_pension_review", "info", vec!["pension".into()]);
@@ -573,7 +611,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             "connected_excess": round2(ab.connected_excess), "pension_excess": round2(ab.pension_excess),
             "other": round2(ab.other), "total": r.add_backs,
         },
-        "connected_persons_paid": round2(pl.tax.connected_persons),
+        "connected_persons_paid": round2(connected_paid),
+        "transfer_pricing": tp,
+        "qfzp": q.as_ref().map(|(q, _)| q),
         "exempt_income": r.exempt_income,
         "other_deductions": r.other_deductions,
         "income_before_losses": r.income_before_losses,
@@ -640,6 +680,12 @@ struct FilingData {
     ai_review: Option<Value>,
     approved: Option<Approved>,
     filing: Option<FilingRecord>,
+    /// CT: a Qualifying Free Zone Person's class for a whole document (`qfzp::CLASSES`).
+    qfzp_overrides: BTreeMap<Uuid, String>,
+    /// CT: the transfer pricing type of a whole document (`transfer_pricing::TYPES`).
+    tp_overrides: BTreeMap<Uuid, String>,
+    /// CT: related-party transactions that have no document (loans, interest, benefits).
+    tp_manual: Vec<transfer_pricing::Manual>,
 }
 
 struct Ctx {
@@ -746,6 +792,31 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
     Ok((fig, checks, inp))
 }
 
+/// The period's revenue, classified for a Qualifying Free Zone Person, on the basis the return uses.
+fn qfzp_lines(
+    books: &ledger::Books,
+    basis: corporate_tax::Basis,
+    p: &Period,
+    profile: &corporate_tax::Profile,
+    overrides: &BTreeMap<Uuid, String>,
+) -> Vec<qfzp::Line> {
+    let basis = if basis == corporate_tax::Basis::Cash { ledger::Basis::Cash } else { ledger::Basis::Accrual };
+    let income = |code: &str| books.account(code).kind == ledger::AccountType::Income;
+    qfzp::classify(&books.postings(basis), books.invoices(), income, p.start, p.end, &profile.qfzp_rules, overrides)
+}
+
+/// A Corporate Tax return's own choices (manual adjustments and period inputs) for the period that
+/// contains `day`, for a Tax Group computing its members.
+pub(crate) async fn ct_choices(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    day: Date,
+) -> AppResult<(BTreeMap<String, Decimal>, corporate_tax::PeriodInputs)> {
+    let s = require_settings(st, ctx).await?;
+    let f = load(st, ctx, "ct", ct_period(&s, day)).await?;
+    Ok((f.data.adjustments, f.data.ct))
+}
+
 fn checklist_items(kind: &str) -> &'static [&'static str] {
     if kind == "vat" { &VAT_CHECKLIST } else { &CT_CHECKLIST }
 }
@@ -796,6 +867,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/filings/{kind}/{start}/submit", post(submit))
         .route("/api/companies/{cid}/filings/{kind}/{start}/mark-filed", post(mark_filed))
         .route("/api/companies/{cid}/filings/{kind}/{start}/export", get(export))
+        .route(
+            "/api/companies/{cid}/filings/ct/{start}/classification",
+            get(get_classification).put(put_classification),
+        )
+        .route("/api/companies/{cid}/filings/ct/{start}/transfer-pricing", get(export_tp))
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -1259,6 +1335,149 @@ struct FiledIn {
     reference: String,
     filed_at: String,
     paid_at: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Corporate Tax classification: QFZP revenue classes and transfer pricing types per document
+// ---------------------------------------------------------------------------
+
+/// Every document behind the QFZP revenue split and the transfer pricing schedule, with its class or
+/// type and what decided it, so each can be checked and changed.
+async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
+    let profile = corporate_tax::load_profile(st, ctx).await?;
+    let inp = inputs(st, ctx, &f.period).await?;
+    let related = transfer_pricing::collect(
+        &profile.related_parties,
+        &inp.invoices,
+        &inp.expenses,
+        &f.data.tp_overrides,
+        &f.data.tp_manual,
+    );
+    let revenue = if profile.qualifying_free_zone {
+        let books = ledger::Books::load(st, ctx).await?;
+        let (input, _) = corporate_tax::period_input(
+            &books,
+            &profile,
+            f.period.start,
+            f.period.end,
+            false,
+            &f.data.ct,
+            &f.data.adjustments,
+            false,
+            vec![],
+            vec![],
+        );
+        qfzp_lines(&books, corporate_tax::compute_basis(&input), &f.period, &profile, &f.data.qfzp_overrides)
+    } else {
+        vec![]
+    };
+    Ok(json!({
+        "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(), "status": f.status,
+        "qualifying_free_zone": profile.qualifying_free_zone, "revenue": revenue,
+        "related": related, "tp_manual": f.data.tp_manual,
+    }))
+}
+
+async fn get_classification(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, start)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    let (_, p) = resolve(&st, &ctx, "ct", &start).await?;
+    let f = load(&st, &ctx, "ct", p).await?;
+    Ok(Json(classification(&st, &ctx, &f).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ClassifyIn {
+    /// Document id → class; `null` goes back to the rules.
+    qfzp: BTreeMap<Uuid, Option<String>>,
+    /// Document id → transfer pricing type; `null` goes back to the default.
+    tp: BTreeMap<Uuid, Option<String>>,
+    /// Replaces the manual transactions when given.
+    tp_manual: Option<Vec<transfer_pricing::Manual>>,
+}
+
+async fn put_classification(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, start)): Path<(Uuid, String)>,
+    Input(req): Input<ClassifyIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let (_, p) = resolve(&st, &ctx, "ct", &start).await?;
+    let mut f = load(&st, &ctx, "ct", p).await?;
+    editable(&f)?;
+    let mut e = Errors::default();
+    for (id, class) in &req.qfzp {
+        if class.as_deref().is_some_and(|c| !qfzp::CLASSES.contains(&c)) {
+            e.add(format!("qfzp.{id}"), "invalid");
+        }
+    }
+    for (id, kind) in &req.tp {
+        if kind.as_deref().is_some_and(|k| !transfer_pricing::TYPES.contains(&k)) {
+            e.add(format!("tp.{id}"), "invalid");
+        }
+    }
+    if let Some(lines) = &req.tp_manual {
+        let profile = corporate_tax::load_profile(&st, &ctx).await?;
+        transfer_pricing::validate_manual(lines, &profile.related_parties, &mut e);
+    }
+    let apply = |map: &mut BTreeMap<Uuid, String>, changes: BTreeMap<Uuid, Option<String>>| {
+        for (id, value) in changes {
+            match value {
+                Some(v) => map.insert(id, v),
+                None => map.remove(&id),
+            };
+        }
+    };
+    apply(&mut f.data.qfzp_overrides, req.qfzp);
+    apply(&mut f.data.tp_overrides, req.tp);
+    if f.data.qfzp_overrides.len() + f.data.tp_overrides.len() > 20_000 {
+        e.add("qfzp", "too_many");
+    }
+    e.finish()?;
+    if let Some(lines) = req.tp_manual {
+        f.data.tp_manual =
+            lines.into_iter().map(|l| transfer_pricing::Manual { amount: round2(l.amount), ..l }).collect();
+    }
+    save(&st, &ctx, &f).await?;
+    ctx.audit(&st.db, "filing.classified", json!({ "kind": "ct", "period_start": start })).await;
+    Ok(Json(classification(&st, &ctx, &f).await?))
+}
+
+/// The transfer pricing disclosure schedule as CSV, XLSX or PDF, from the figures the return shows
+/// (the approved snapshot once approved).
+async fn export_tp(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, start)): Path<(Uuid, String)>,
+    Query(q): Query<ExportQuery>,
+) -> AppResult<Response> {
+    let (_, p) = resolve(&st, &ctx, "ct", &start).await?;
+    let f = load(&st, &ctx, "ct", p).await?;
+    let shown = render(&st, &ctx, &f).await?;
+    let schedule: transfer_pricing::Schedule = serde_json::from_value(shown["ct"]["transfer_pricing"].clone())
+        .map_err(|_| AppError::conflict("conflict", "Reopen and approve the return again to include the schedule"))?;
+    let profile = corporate_tax::load_profile(&st, &ctx).await?;
+    let company = ctx.profile(&st.db).await?;
+    let (header, rows) = transfer_pricing::table(&profile.related_parties, &schedule, p.start, p.end);
+    let title = format!("Transfer Pricing Disclosure - {}", company.display_name());
+    let notes = vec![
+        format!("Tax Period {} to {} · status {}", p.start, p.end, f.status),
+        "Thresholds: FTA guide CTGTXR1 (Nov 2024) §9.3 and §16. TP method, arm's length and market values are for your adviser.".into(),
+    ];
+    let format = q.format.as_deref().unwrap_or("csv");
+    let res =
+        crate::io::table(format, &format!("TP-disclosure-{}-{}", p.start, p.end), &title, notes, header, rows).await?;
+    ctx.audit(
+        &st.db,
+        "filing.exported",
+        json!({ "kind": "ct", "period_start": start, "schedule": "transfer_pricing", "format": format }),
+    )
+    .await;
+    Ok(res)
 }
 
 async fn mark_filed(

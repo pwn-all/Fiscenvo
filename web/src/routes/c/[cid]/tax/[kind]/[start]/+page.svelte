@@ -8,6 +8,7 @@
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
+	import QfzpSection from '#lib/components/QfzpSection.svelte';
 	import {
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
@@ -305,6 +306,9 @@
 
 			{#if f.ct}
 				<CtComputation {cid} ct={f.ct} {editable} bind:adj {adjErrors} bind:inputs={ctIn} bind:sbr onchange={save} />
+				{#if f.ct.qfzp}
+					<QfzpSection {cid} {start} q={f.ct.qfzp} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} />
+				{/if}
 			{/if}
 
 			{#if editable || notes}
