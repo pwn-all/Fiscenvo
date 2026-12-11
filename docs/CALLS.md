@@ -43,10 +43,13 @@ Twilio refuses or does not answer, the app says so (`502 telephony_failed` / `te
 and the call goes on, so try again.
 
 **Answering machines:** Twilio's asynchronous answering machine detection runs on every call, and the
-assistant stays silent until it reports a person. When a machine answers, the call hangs up, or, if you
-wrote a voicemail message, Twilio waits for the beep and reads it (`<Say>`), then hangs up. The outcome
-is `voicemail`. The message is sealed with a key of its own that only the detection callback URL given
-to Twilio carries (the callback arrives with no company key), and it is deleted when the call ends.
+assistant stays silent until it reports a person. A machine or fax verdict never opens the conversation;
+only when no verdict arrives within 32 seconds does the call go on as answered. When a machine answers,
+the call hangs up, or, if you wrote a voicemail message, Twilio waits for the beep and reads it
+(`<Say>`), then hangs up. The outcome is `voicemail`. The message is sealed with a key of its own that
+only the detection callback URL given to Twilio carries (`?k=`; the callback arrives with no company
+key), and the text is deleted when the call ends. Like the call token in the media stream URL, that key
+is a secret in a URL: do not log query strings on `/api/calls/*` at a reverse proxy or load balancer.
 
 **Barge-in:** when the person speaks over the assistant, the queued audio is cleared on the phone line
 (Media Streams `clear`) and the model's response is cancelled (OpenAI `response.cancel`; Gemini Live

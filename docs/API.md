@@ -101,7 +101,8 @@ type CallRow = { id: string; customer_id: string | null; provider: "twilio" | "b
                  duration: number | null /* seconds */ };
 type CallDetail = CallRow & { phone: string; goal: string; language: "en" | "ar"; customer_name: string;
                               transcript: { who: "customer" | "assistant"; text: string }[];
-                              summary: string; next_step: string | null };
+                              summary: string; next_step: string | null;
+                              promised_date: string | null /* a promise to pay the assistant recorded */ };
 ```
 
 | Method | Path | Body | Response |

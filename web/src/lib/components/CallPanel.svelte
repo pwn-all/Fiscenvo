@@ -100,7 +100,10 @@
 		);
 		try {
 			await call.openMic();
+			// The page was left while the microphone prompt was open: release the mic, create nothing.
+			if (destroyed) return call.hangUp();
 			const r = await post<{ id: string; stream: string; token: string }>(`${base}/test`, { customer_id: customer.id, goal, language });
+			if (destroyed) return call.hangUp();
 			live = { id: r.id, provider: 'browser', status: 'in_progress', lines: [], tools: [], connecting: true };
 			browserCall = call;
 			call.start(r.stream, r.token);
@@ -131,7 +134,9 @@
 		}
 	}
 
+	let destroyed = false;
 	onDestroy(() => {
+		destroyed = true;
 		clearInterval(timer);
 		browserCall?.hangUp();
 	});

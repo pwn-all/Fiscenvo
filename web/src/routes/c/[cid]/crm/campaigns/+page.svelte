@@ -4,7 +4,7 @@
 	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { get, post } from '#lib/api.ts';
+	import { ApiError, get, post } from '#lib/api.ts';
 	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
@@ -69,6 +69,8 @@
 			await load();
 		} catch (e) {
 			toastError(e);
+			// Out of date or decided elsewhere (409): the queue on screen is stale.
+			if (e instanceof ApiError && e.status === 409) await load();
 		} finally {
 			deciding = '';
 		}

@@ -276,6 +276,8 @@ pub struct Said {
 pub struct Summary {
     pub summary: String,
     pub next_step: Option<String>,
+    /// The date of a promise to pay the assistant recorded (YYYY-MM-DD).
+    pub promised_date: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -311,7 +313,13 @@ fn uae_now() -> OffsetDateTime {
 
 /// The UAE rules for a real call: calling hours, the customer's contact restrictions (docs/OUTREACH.md),
 /// the do-not-call list, attempts per number. Run under the number's lock (`open_call_row`).
-async fn check_rules(st: &AppState, ctx: &CompanyCtx, customer: Uuid, phone: &str) -> AppResult<()> {
+async fn check_rules(
+    st: &AppState,
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    customer: Uuid,
+    phone: &str,
+) -> AppResult<()> {
     let (start, end) = st.cfg.calls.hours;
     let hour = uae_now().hour();
     if hour < start || hour >= end {
@@ -326,7 +334,7 @@ async fn check_rules(st: &AppState, ctx: &CompanyCtx, customer: Uuid, phone: &st
     )
     .bind(ctx.id)
     .bind(customer)
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *db)
     .await?;
     if let Some(f) = flags {
         // Every channel stops on do-not-contact and an opt-out; calls also on the DNCR and a refusal.
@@ -342,7 +350,7 @@ async fn check_rules(st: &AppState, ctx: &CompanyCtx, customer: Uuid, phone: &st
             return Err(AppError::conflict(if code == "email_opt_out" { "opted_out" } else { code }, message));
         }
     }
-    if do_not_call_list(st, ctx).await?.iter().any(|(_, d)| d.phone == phone) {
+    if do_not_call_list(&mut *db, ctx).await?.iter().any(|(_, d)| d.phone == phone) {
         return Err(AppError::conflict("do_not_call", "This number is on the do-not-call list"));
     }
     let rows = sqlx::query(
@@ -350,7 +358,7 @@ async fn check_rules(st: &AppState, ctx: &CompanyCtx, customer: Uuid, phone: &st
          AND created_at > now() - interval '7 days'",
     )
     .bind(ctx.id)
-    .fetch_all(&st.db)
+    .fetch_all(&mut *db)
     .await?;
     let today = uae_now().date();
     let (mut day, mut week) = (0, 0);
@@ -368,9 +376,8 @@ async fn check_rules(st: &AppState, ctx: &CompanyCtx, customer: Uuid, phone: &st
     Ok(())
 }
 
-async fn do_not_call_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, DncData)>> {
-    let rows =
-        sqlx::query("SELECT id, data FROM do_not_call WHERE company_id = $1").bind(ctx.id).fetch_all(&st.db).await?;
+async fn do_not_call_list<'e>(db: impl sqlx::PgExecutor<'e>, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, DncData)>> {
+    let rows = sqlx::query("SELECT id, data FROM do_not_call WHERE company_id = $1").bind(ctx.id).fetch_all(db).await?;
     rows.iter()
         .map(|r| {
             let id: Uuid = r.get("id");
@@ -380,7 +387,7 @@ async fn do_not_call_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uui
 }
 
 async fn add_do_not_call(st: &AppState, ctx: &CompanyCtx, phone: &str, reason: &str) -> AppResult<()> {
-    if do_not_call_list(st, ctx).await?.iter().any(|(_, d)| d.phone == phone) {
+    if do_not_call_list(&st.db, ctx).await?.iter().any(|(_, d)| d.phone == phone) {
         return Ok(());
     }
     let id = Uuid::now_v7();
@@ -430,7 +437,7 @@ async fn open_call_row(
             .bind(format!("call:{}:{}", ctx.id, req.phone))
             .execute(&mut *tx)
             .await?;
-        check_rules(st, ctx, req.customer_id, &req.phone).await?;
+        check_rules(st, &mut tx, ctx, req.customer_id, &req.phone).await?;
     }
     let (token_id, secret) = integrations::insert_token_tx(
         &mut tx,
@@ -554,7 +561,7 @@ pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> App
 }
 
 /// The outcome and summary of a finished call: `None` while it is running.
-pub async fn outcome(st: &AppState, ctx: &CompanyCtx, call_id: Uuid) -> AppResult<Option<(String, String)>> {
+pub async fn outcome(st: &AppState, ctx: &CompanyCtx, call_id: Uuid) -> AppResult<Option<(String, Summary)>> {
     let r = sqlx::query("SELECT outcome, summary_enc, ended_at FROM calls WHERE id = $1 AND company_id = $2")
         .bind(call_id)
         .bind(ctx.id)
@@ -565,8 +572,8 @@ pub async fn outcome(st: &AppState, ctx: &CompanyCtx, call_id: Uuid) -> AppResul
         return Ok(None);
     }
     let summary = match r.get::<Option<Vec<u8>>, _>("summary_enc") {
-        Some(b) => open_doc::<Summary>(&ctx.dek, "calls-summary", call_id, &b)?.summary,
-        None => String::new(),
+        Some(b) => open_doc::<Summary>(&ctx.dek, "calls-summary", call_id, &b)?,
+        None => Summary::default(),
     };
     Ok(Some((r.get::<Option<String>, _>("outcome").unwrap_or_else(|| "other".into()), summary)))
 }
@@ -827,6 +834,7 @@ async fn open_call(st: &AppState, id: Uuid, token: &str) -> AppResult<(CompanyCt
         transcript: Vec::new(),
         outcome: None,
         notes: Vec::new(),
+        promised_date: None,
     };
     Ok((ctx, data, live))
 }
@@ -841,6 +849,7 @@ struct Live {
     transcript: Vec<Said>,
     outcome: Option<String>,
     notes: Vec<String>,
+    promised_date: Option<String>,
 }
 
 type ModelWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -1034,6 +1043,7 @@ async fn call_tool(
             };
             crm::insert_task(st, ctx, task).await?;
             live.outcome = Some("promise_to_pay".into());
+            live.promised_date = crate::validate::parse_date(&date).map(|d| d.to_string());
             Ok(json!({ "recorded": { "amount": amount, "date": date } }))
         }
         "send_payment_link" => {
@@ -1324,7 +1334,7 @@ async fn converse(
                         .fetch_one(&st.db)
                         .await
                         .unwrap_or_default();
-                    answered = matches!(by.as_deref(), Some("human" | "unknown")) || now - started >= AMD_WAIT;
+                    answered = conversation_open(by.as_deref(), now - started);
                     if answered { last_activity = now; }
                 }
                 if ready && answered && !heard && !greeted && now - started >= GREETING_AFTER {
@@ -1345,6 +1355,15 @@ async fn converse(
     flush(live, socket, "assistant", &mut said_out).await;
     let _ = tx.close().await;
     Ok(line_ended)
+}
+
+/// Whether the model may hear and speak: a person (or Twilio's "unknown") answered, or no verdict came
+/// within `AMD_WAIT`. A machine or fax verdict never opens the conversation.
+fn conversation_open(answered_by: Option<&str>, waited: Duration) -> bool {
+    match answered_by.filter(|b| !b.is_empty()) {
+        Some(b) => matches!(b, "human" | "unknown"),
+        None => waited >= AMD_WAIT,
+    }
 }
 
 /// Shows a browser test call which tool the assistant used.
@@ -1403,6 +1422,7 @@ async fn finish(
     if !live.notes.is_empty() {
         summary.summary = format!("{} {}", summary.summary, live.notes.join(" ")).trim().to_string();
     }
+    summary.promised_date = live.promised_date.clone();
     let outcome = outcome.unwrap_or_else(|| if text.is_empty() { "no_conversation".into() } else { "reached".into() });
     // The company key may have been rotated during the call: the token's grant follows it, so reopen.
     let ctx = &CompanyCtx::load(st, ctx.auth.clone(), ctx.id).await.unwrap_or_else(|_| ctx.clone());
@@ -1604,6 +1624,7 @@ async fn detail(
         "ended_at": r.get::<Option<OffsetDateTime>, _>("ended_at").map(rfc3339), "duration": r.get::<Option<i32>, _>("duration"),
         "phone": data.phone, "goal": data.goal, "language": data.language, "customer_name": data.customer_name,
         "transcript": transcript, "summary": summary.summary, "next_step": summary.next_step,
+        "promised_date": summary.promised_date,
     })))
 }
 
@@ -1634,7 +1655,7 @@ struct DncIn {
 async fn dnc_list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     ctx.require(Role::Accountant)?;
     Ok(Json(
-        do_not_call_list(&st, &ctx)
+        do_not_call_list(&st.db, &ctx)
             .await?
             .into_iter()
             .map(|(id, d)| json!({ "id": id, "phone": d.phone, "reason": d.reason }))
@@ -1701,6 +1722,18 @@ pub fn public_routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machines_never_open_the_conversation() {
+        let late = AMD_WAIT + Duration::from_secs(5);
+        assert!(conversation_open(Some("human"), Duration::ZERO));
+        assert!(conversation_open(Some("unknown"), Duration::ZERO));
+        assert!(!conversation_open(None, Duration::from_secs(5)));
+        assert!(conversation_open(None, late) && conversation_open(Some(""), late));
+        for v in ["machine_start", "machine_end_beep", "machine_end_other", "fax"] {
+            assert!(!conversation_open(Some(v), late), "{v}");
+        }
+    }
 
     #[test]
     fn phone_numbers_normalise_to_e164() {

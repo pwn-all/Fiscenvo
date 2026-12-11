@@ -398,6 +398,11 @@ async fn mailbox_load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Mailb
     enc.map(|d| open_doc(&ctx.dek, IMAP_AAD, ctx.id, &d)).transpose()
 }
 
+/// The same account and folder, so a remembered UID still applies.
+fn same_mailbox(a: &MailboxSettings, b: &MailboxSettings) -> bool {
+    (&a.host, &a.username, &a.folder) == (&b.host, &b.username, &b.folder)
+}
+
 fn mailbox_json(m: Option<&MailboxSettings>) -> Value {
     match m {
         None => json!({ "configured": false }),
@@ -457,10 +462,7 @@ async fn mailbox_put(
         .execute(&mut *tx)
         .await?;
     // Another account or folder: the remembered UID belongs to the old one.
-    let same = |c: &MailboxSettings| {
-        (&c.host, &c.username, &c.folder) == (&settings.host, &settings.username, &settings.folder)
-    };
-    if !current.as_ref().is_some_and(same) {
+    if !current.as_ref().is_some_and(|c| same_mailbox(c, &settings)) {
         sqlx::query("DELETE FROM outreach_mailbox_state WHERE company_id = $1").bind(ctx.id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -1302,10 +1304,16 @@ async fn approve(
     .bind(seal_doc(&ctx.dek, "outreach_messages", id, &d))
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     if claimed.rows_affected() == 0 {
         return Err(AppError::conflict("already_decided", "This draft was already approved or skipped"));
     }
+    // Due again with the approval: if the dispatch below defers (the assistant was switched off
+    // meanwhile), the worker sends the approved message later instead of losing it.
+    sqlx::query("UPDATE outreach_targets SET next_at = COALESCE(next_at, now()), updated_at = now() WHERE id = $1")
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "outreach.approved", json!({ "message": id, "channel": channel })).await;
     let now = OffsetDateTime::now_utc();
     if let Err(e) = dispatch(&st, &ctx, &c, &t, Pending { id, channel, data: d }, now).await {
@@ -1687,7 +1695,7 @@ async fn step(st: &AppState, ctx: &CompanyCtx, c: &Campaign, t: &Target, now: Of
     if !allowed(st, ctx, c, t, &s.channel, to.as_deref(), now).await? {
         return Ok(());
     }
-    let facts = facts(st, ctx, &c.data, &customer).await?;
+    let facts = facts(st, ctx, &c.data, &customer, true).await?;
     // Collecting: nothing left to pay means the goal is reached (no reminder to a customer who paid).
     if c.data.goal == "collect_overdue" && facts["open_invoices"].as_array().is_none_or(|a| a.is_empty()) {
         return finish(st, t, Some("paid"), "done").await;
@@ -1719,10 +1727,11 @@ async fn step(st: &AppState, ctx: &CompanyCtx, c: &Campaign, t: &Target, now: Of
     dispatch(st, ctx, c, t, Pending { id, channel: s.channel.clone(), data: d }, now).await
 }
 
-/// What a collection email was written for: its open invoices, by number and amount due.
+/// What a collection email was written for: its open invoices, by number, amount due and payment link
+/// (a link switched off or replaced since makes the draft out of date).
 fn basis(facts: &Value) -> String {
     let open = facts["open_invoices"].as_array().into_iter().flatten();
-    open.map(|i| format!("{}={}", i["number"], i["amount_due"])).collect::<Vec<_>>().join(",")
+    open.map(|i| format!("{}={}@{}", i["number"], i["amount_due"], i["payment_link"])).collect::<Vec<_>>().join(",")
 }
 
 /// The guardrails for a touch now. When they say no, the target is rescheduled (outside the hours),
@@ -1796,7 +1805,7 @@ async fn dispatch(
         Err(e) => return Err(e),
     };
     let facts = match &customer {
-        Some(cu) if c.data.goal == "collect_overdue" => Some(facts(st, ctx, &c.data, cu).await?),
+        Some(cu) if c.data.goal == "collect_overdue" => Some(facts(st, ctx, &c.data, cu, false).await?),
         _ => None,
     };
     let stale = match (&customer, &facts) {
@@ -2094,7 +2103,7 @@ async fn place(
 ) -> AppResult<()> {
     let facts = match facts {
         Some(f) => f,
-        None => self::facts(st, ctx, &c.data, customer).await?,
+        None => self::facts(st, ctx, &c.data, customer, false).await?,
     };
     let company = ctx.profile(&st.db).await?.display_name().to_string();
     let req = calls::CallRequest {
@@ -2140,9 +2149,11 @@ async fn collect_calls(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
         let id: Uuid = r.get("id");
         let mut d: MessageData = open_doc(&ctx.dek, "outreach_messages", id, &r.get::<Vec<u8>, _>("data"))?;
         let Some(call) = d.call_id else { continue };
-        let Some((outcome, summary)) = calls::outcome(st, ctx, call).await? else { continue };
+        let Some((outcome, s)) = calls::outcome(st, ctx, call).await? else { continue };
+        // The date the person agreed on the call, so the follow-up waits for it.
+        let detail = json!({ "summary": s.summary, "date": s.promised_date });
         d.outcome = Some(outcome.clone());
-        d.detail = Some(json!({ "summary": summary }));
+        d.detail = Some(detail.clone());
         update_message(st, ctx, id, "completed", None, &d).await?;
         n += 1;
         // Nobody reached (no answer, busy, voicemail, …): the sequence goes on as scheduled.
@@ -2154,7 +2165,7 @@ async fn collect_calls(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
             let no_calls = ContactPatch { call_rejected: Some(true), ..Default::default() };
             save_contact(st, ctx.id, t.customer, &no_calls).await?;
         }
-        apply_outcome(st, ctx, &c, &t, mapped, &json!({ "summary": summary }), "call").await?;
+        apply_outcome(st, ctx, &c, &t, mapped, &detail, "call").await?;
     }
     Ok(n)
 }
@@ -2203,7 +2214,15 @@ fn call_brief(c: &CampaignData) -> String {
 
 /// Facts the assistant may use, and nothing else: the customer, their open invoices (with payment
 /// links) and their last invoice date. Internal notes never reach a draft.
-async fn facts(st: &AppState, ctx: &CompanyCtx, c: &CampaignData, customer: &customers::Customer) -> AppResult<Value> {
+/// The books' facts for a draft. `links`: create missing payment links (drafting); a send-time check
+/// reads only, so it never replaces a link the draft already quotes.
+async fn facts(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    c: &CampaignData,
+    customer: &customers::Customer,
+    links: bool,
+) -> AppResult<Value> {
     let today = invoices::today();
     let mut open = Vec::new();
     let mut last: Option<String> = None;
@@ -2217,7 +2236,7 @@ async fn facts(st: &AppState, ctx: &CompanyCtx, c: &CampaignData, customer: &cus
             continue;
         }
         // A payment link for an overdue invoice, when online payments are set up (best effort).
-        if c.goal == "collect_overdue" && s.doc.online_payment.as_ref().is_none_or(|p| !p.active) {
+        if links && c.goal == "collect_overdue" && s.doc.online_payment.as_ref().is_none_or(|p| !p.active) {
             if let Ok(updated) = crate::payments::create_for(st, ctx, s.id).await {
                 s = updated;
             }
@@ -2428,16 +2447,30 @@ async fn poll_mailbox(st: &AppState, ctx: &CompanyCtx, now: OffsetDateTime, forc
             handled += 1;
         }
     }
-    sqlx::query(
-        "INSERT INTO outreach_mailbox_state (company_id, uid_validity, last_uid, checked_at) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (company_id) DO UPDATE SET uid_validity = $2, last_uid = $3, checked_at = $4",
-    )
-    .bind(ctx.id)
-    .bind(fetched.uid_validity as i64)
-    .bind(highest as i64)
-    .bind(now)
-    .execute(&st.db)
-    .await?;
+    // Saved only while the mailbox is still the one read: settings changed meanwhile reset the
+    // position (mailbox_put), and an old poll must not write the old folder's UID back. The row lock
+    // orders this against that change.
+    let mut tx = st.db.begin().await?;
+    let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT imap_enc FROM companies WHERE id = $1 FOR SHARE")
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let still = enc
+        .and_then(|d| open_doc::<MailboxSettings>(&ctx.dek, IMAP_AAD, ctx.id, &d).ok())
+        .is_some_and(|c| same_mailbox(&c, &m));
+    if still {
+        sqlx::query(
+            "INSERT INTO outreach_mailbox_state (company_id, uid_validity, last_uid, checked_at) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (company_id) DO UPDATE SET uid_validity = $2, last_uid = $3, checked_at = $4",
+        )
+        .bind(ctx.id)
+        .bind(fetched.uid_validity as i64)
+        .bind(highest as i64)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(handled)
 }
 
@@ -2485,6 +2518,11 @@ pub async fn handle_reply(st: &AppState, ctx: &CompanyCtx, raw: &[u8]) -> AppRes
         ("auto_reply", None, json!({}))
     } else if is_opt_out(&text) {
         ("received", Some("opt_out".to_string()), json!({ "summary": "Asked not to be contacted." }))
+    } else if raw.len() >= FETCH_MAX {
+        // Only its first part was fetched (a large attachment may come before the text): a person
+        // reads it, so a request not to be contacted further on is never missed.
+        let summary = "The reply is too large to read automatically; read it in the mailbox.";
+        ("received", Some("escalate_to_human".to_string()), json!({ "summary": summary }))
     } else {
         // A reply the model cannot read goes to a person (not retried forever).
         let v = classify(st, ctx, &c.data, &text).await.unwrap_or_else(|e| {

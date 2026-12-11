@@ -65,6 +65,10 @@ export const en = {
 	'err.quiet_hours': 'Calls are only allowed during the UAE calling hours.',
 	'err.do_not_call': 'This number is on the do-not-call list.',
 	'err.attempt_limit': 'This number was already called as often as allowed today or this week.',
+	'err.do_not_contact': 'This customer is on the do-not-contact list.',
+	'err.dncr': 'This customer’s number is on the national Do Not Call Registry.',
+	'err.call_rejected': 'This customer declined calls.',
+	'err.opted_out': 'This customer opted out of contact.',
 	'err.calls_not_configured': 'Phone calls are not set up on this server.',
 	'err.realtime_unsupported': 'Calls need OpenAI or Google as the AI provider.'
 };
@@ -135,6 +139,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.quiet_hours': 'المكالمات مسموحة فقط خلال ساعات الاتصال في الإمارات.',
 	'err.do_not_call': 'هذا الرقم مدرج في قائمة عدم الاتصال.',
 	'err.attempt_limit': 'تم الاتصال بهذا الرقم بالحد المسموح اليوم أو هذا الأسبوع.',
+	'err.do_not_contact': 'هذا العميل مدرج في قائمة عدم التواصل.',
+	'err.dncr': 'رقم هذا العميل مدرج في السجل الوطني لعدم الاتصال.',
+	'err.call_rejected': 'رفض هذا العميل المكالمات.',
+	'err.opted_out': 'ألغى هذا العميل الاشتراك في التواصل.',
 	'err.calls_not_configured': 'المكالمات الهاتفية غير مُعدّة على هذا الخادم.',
 	'err.realtime_unsupported': 'تحتاج المكالمات إلى OpenAI أو Google كمزوّد للذكاء الاصطناعي.'
 };

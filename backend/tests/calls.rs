@@ -333,6 +333,7 @@ struct Setup {
     base: String,
     customer: String,
     inbox: Inbox,
+    cfg: Config,
 }
 
 async fn setup(tweak: impl FnOnce(&mut Config)) -> Option<Setup> {
@@ -355,7 +356,7 @@ async fn setup(tweak: impl FnOnce(&mut Config)) -> Option<Setup> {
         api: fakes.url.clone(),
     });
     tweak(&mut cfg);
-    let app = app(AppState::new(db.clone(), cfg));
+    let app = app(AppState::new(db.clone(), cfg.clone()));
     let addr = serve(&app).await;
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -396,7 +397,7 @@ async fn setup(tweak: impl FnOnce(&mut Config)) -> Option<Setup> {
     ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
     ceo.ok("PUT", &format!("{base}/ai"), Some(json!({ "provider": "openai", "api_key": "sk-test", "consent": true })))
         .await;
-    Some(Setup { db, app, addr, fakes, ceo, base, customer, inbox })
+    Some(Setup { db, app, addr, fakes, ceo, base, customer, inbox, cfg })
 }
 
 fn take(seen: &Seen) -> Vec<Value> {
@@ -484,6 +485,7 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
     assert_eq!(detail["transcript"][0], json!({ "who": "customer", "text": "How much do I owe?" }));
     assert_eq!(detail["transcript"][1]["who"], "assistant");
     assert!(detail["summary"].as_str().unwrap().contains("promised to pay"), "{detail}");
+    assert_eq!(detail["promised_date"], "2026-12-20", "the agreed date, for the campaign's follow-up");
     assert_eq!((detail["phone"].as_str(), detail["outcome"].as_str()), (Some(PHONE), Some("promise_to_pay")));
     let timeline = s.ceo.ok("GET", &format!("{base}/customers/{customer}/timeline"), None).await;
     let notes: Vec<String> = timeline
@@ -719,6 +721,24 @@ async fn contact_restrictions_and_one_attempt_at_a_time() {
     codes.sort();
     assert_eq!(codes, [201, 409], "{one:?} {two:?}");
     assert_eq!(take(&s.fakes.twilio).len(), 1, "one call dialled");
+
+    // The rules run on the locked transaction, not on a second connection: one connection is enough.
+    let small = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect(&std::env::var("DATABASE_URL_TEST").unwrap())
+        .await
+        .unwrap();
+    let small = app(AppState::new(small, s.cfg.clone()));
+    let (mut a, mut b) = (s.ceo.clone(), s.ceo.clone());
+    (a.app, b.app) = (small.clone(), small);
+    let (one, two) = tokio::join!(
+        a.call("POST", &path, Some(call("+971 50 999 0000"))),
+        b.call("POST", &path, Some(call("+971509990000")))
+    );
+    let mut codes = [one.0.as_u16(), two.0.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [201, 409], "{one:?} {two:?}");
 }
 
 #[tokio::test]

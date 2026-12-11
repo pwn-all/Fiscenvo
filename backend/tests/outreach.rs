@@ -7,6 +7,7 @@
 //! shared database, which would break a parallel test of the same kind.
 mod common;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -31,16 +32,20 @@ const PW: &str = "correct horse battery staple";
 /// Raw messages in the fake mailbox; a message's UID is its position + 1.
 type Mails = Arc<Mutex<Vec<Vec<u8>>>>;
 
-/// A minimal IMAP server on loopback: LOGIN (checked), SELECT, UID SEARCH, UID FETCH, LOGOUT.
-async fn fake_imap(user: &'static str, pass: &'static str) -> (u16, Mails) {
+/// A minimal IMAP server on loopback: LOGIN (checked), SELECT, UID SEARCH, UID FETCH, LOGOUT. SELECT
+/// waits the returned number of milliseconds (a slow server).
+async fn fake_imap(user: &'static str, pass: &'static str) -> (u16, Mails, Arc<AtomicU64>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mails: Mails = Arc::default();
     let store = mails.clone();
+    let slow = Arc::new(AtomicU64::new(0));
+    let delay = slow.clone();
     tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = listener.accept().await else { return };
             let store = store.clone();
+            let delay = delay.clone();
             tokio::spawn(async move {
                 let (r, mut w) = sock.into_split();
                 let mut lines = BufReader::new(r).lines();
@@ -53,6 +58,7 @@ async fn fake_imap(user: &'static str, pass: &'static str) -> (u16, Mails) {
                         let ok = cmd.contains(&format!("\"{user}\"")) && cmd.contains(&format!("\"{pass}\""));
                         out.extend(format!("{tag} {}\r\n", if ok { "OK LOGIN done" } else { "NO bad login" }).bytes());
                     } else if upper.starts_with("SELECT") {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay.load(Ordering::SeqCst))).await;
                         let n = store.lock().unwrap().len();
                         out.extend(
                             format!("* {n} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n{tag} OK SELECT done\r\n").bytes(),
@@ -81,7 +87,7 @@ async fn fake_imap(user: &'static str, pass: &'static str) -> (u16, Mails) {
             });
         }
     });
-    (port, mails)
+    (port, mails, slow)
 }
 
 type Seen = Arc<Mutex<Vec<Value>>>;
@@ -201,7 +207,7 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
     sqlx::migrate!().run(&db).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let (ai_url, seen) = fake_ai().await;
-    let (imap_port, mails) = fake_imap("billing@falcon.ae", "imap-pass-123").await;
+    let (imap_port, mails, slow_imap) = fake_imap("billing@falcon.ae", "imap-pass-123").await;
     let mut cfg = test_config(url.clone());
     cfg.smtp_url = Some(smtp);
     cfg.ai_anthropic_url = ai_url;
@@ -626,6 +632,19 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
     archive["folder"] = json!("Archive");
     ceo.ok("PUT", &format!("{out}/mailbox"), Some(archive)).await;
     assert_eq!(cursor().await, 0);
+    ceo.ok("PUT", &format!("{out}/mailbox"), Some(mailbox.clone())).await;
+    assert_eq!(ceo.ok("POST", &format!("{out}/run"), None).await["replies"], 0, "read again, handled once");
+    // A poll that began before a folder change does not write the old folder's place back.
+    slow_imap.store(1500, Ordering::SeqCst);
+    let (mut runner, run_path) = (ceo.clone(), format!("{out}/run"));
+    let run = tokio::spawn(async move { runner.ok("POST", &run_path, None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let mut archive = mailbox.clone();
+    archive["folder"] = json!("Archive");
+    ceo.ok("PUT", &format!("{out}/mailbox"), Some(archive)).await;
+    run.await.unwrap();
+    slow_imap.store(0, Ordering::SeqCst);
+    assert_eq!(cursor().await, 0, "the old folder's place is not restored");
     ceo.ok("PUT", &format!("{out}/mailbox"), Some(mailbox.clone())).await;
     assert_eq!(ceo.ok("POST", &format!("{out}/run"), None).await["replies"], 0, "read again, handled once");
 
