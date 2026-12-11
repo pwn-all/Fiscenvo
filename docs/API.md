@@ -152,8 +152,8 @@ Provider endpoints (no session; see [CALLS.md](CALLS.md#call-token-security)):
 | Method | Path | Notes |
 | ------ | ---- | ----- |
 | GET (WebSocket) | `/api/calls/stream/:call` | Twilio Media Streams JSON: `connected`, `start` (with `customParameters.t` = the call token), `media` (base64 8 kHz µ-law, 20 ms), `stop`. The server sends `media`, `clear`, and to browser test calls also `{event: "transcript", who, text}` and `{event: "tool", name}`. One stream per call |
-| POST | `/api/calls/status/:call?k=` | Twilio status callback, form-encoded, `X-Twilio-Signature` required (`403` otherwise), keyed with the auth token of the call's account. `k`: the call's own key, which opens the copy of a company's own account ([CALLS.md](CALLS.md#operator-account-or-per-company)) |
-| POST | `/api/calls/amd/:call?k=` | Twilio asynchronous answering machine detection callback (`k` also opens the waiting voicemail), signed the same way |
+| POST | `/api/calls/status/:call` | Twilio status callback, form-encoded, `X-Twilio-Signature` required (`403` otherwise), keyed with the auth token of the call's account over the URL without credentials (and without a port over https). The call's own key comes as HTTP Basic credentials (`calls:<key>`), which open the copy of a company's own account: without them, a call that has something sealed under its key answers `401` with `WWW-Authenticate: Basic realm="fiscenvo-calls"`, and Twilio repeats the request with them ([CALLS.md](CALLS.md#operator-account-or-per-company)). Calls placed before carry `?k=` instead (accepted until they end) |
+| POST | `/api/calls/amd/:call` | Twilio asynchronous answering machine detection callback (the key also opens the waiting voicemail), checked the same way |
 
 Audit actions: `call.placed`, `call.ended` (ids, provider, status and outcome only),
 `call.do_not_call_added`, `call.do_not_call_removed`. Webhook event: `call.ended`

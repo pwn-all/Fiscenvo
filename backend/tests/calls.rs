@@ -322,8 +322,16 @@ async fn token_exists(db: &sqlx::PgPool, token: &str) -> bool {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM api_tokens WHERE id = $1)").bind(id).fetch_one(db).await.unwrap()
 }
 
-/// A Twilio callback, signed with `token` (None: unsigned).
-async fn callback(app: &Router, path: &str, params: &[(&str, &str)], token: Option<&str>) -> StatusCode {
+/// A Twilio callback, signed with `token` (None: unsigned) over `signed` (default: Twilio's form, the URL
+/// without credentials), with Basic `auth` (`user:key`). Returns the status and any `WWW-Authenticate`.
+async fn callback_as(
+    app: &Router,
+    path: &str,
+    params: &[(&str, &str)],
+    token: Option<&str>,
+    auth: Option<&str>,
+    signed: Option<&str>,
+) -> (StatusCode, Option<String>) {
     let map: BTreeMap<String, String> = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(params).finish();
     let mut req = Request::builder()
@@ -332,16 +340,35 @@ async fn callback(app: &Router, path: &str, params: &[(&str, &str)], token: Opti
         .header("content-type", "application/x-www-form-urlencoded")
         .header("x-forwarded-for", common::random_ip());
     if let Some(t) = token {
-        req = req.header("x-twilio-signature", twilio_signature(t, &format!("https://books.test{path}"), &map));
+        let url = signed.map_or_else(|| format!("https://books.test{path}"), str::to_string);
+        req = req.header("x-twilio-signature", twilio_signature(t, &url, &map));
     }
-    app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap().status()
+    if let Some(a) = auth {
+        req = req.header("authorization", format!("Basic {}", B64.encode(a)));
+    }
+    let res = app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+    let challenge = res.headers().get("www-authenticate").map(|v| v.to_str().unwrap().to_string());
+    (res.status(), challenge)
 }
 
-/// Twilio's answering-machine verdict for a placed call (`form`: what was sent to Twilio), signed.
+async fn callback(app: &Router, path: &str, params: &[(&str, &str)], token: Option<&str>) -> StatusCode {
+    callback_as(app, path, params, token, None, None).await.0
+}
+
+/// A callback URL Twilio was given: its path and its Basic credentials (`user:key`), which Twilio sends
+/// in `Authorization` after a 401.
+fn callback_parts(url: &str) -> (String, String) {
+    let u = url::Url::parse(url).unwrap();
+    assert_eq!(u.query(), None, "no secret in the request line: {url}");
+    (u.path().to_string(), format!("{}:{}", u.username(), u.password().unwrap()))
+}
+
+/// Twilio's answering-machine verdict for a placed call (`form`: what was sent to Twilio), signed, with
+/// the URL's credentials.
 async fn amd(app: &Router, form: &Value, answered_by: &str) -> StatusCode {
-    let url = &field(form, "AsyncAmdStatusCallback")[0];
-    let path = url.strip_prefix("https://books.test").unwrap();
-    callback(app, path, &[("CallSid", "CA0001"), ("AnsweredBy", answered_by)], Some("twilio-auth-token")).await
+    let (path, auth) = callback_parts(&field(form, "AsyncAmdStatusCallback")[0]);
+    let params = [("CallSid", "CA0001"), ("AnsweredBy", answered_by)];
+    callback_as(app, &path, &params, Some("twilio-auth-token"), Some(&auth), None).await.0
 }
 
 async fn member(app: &Router, owner: &mut Browser, base: &str, inbox: &Inbox, role: &str) -> Browser {
@@ -464,8 +491,9 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
     assert_eq!(created["create"], "AC0001");
     let f = &created["form"];
     assert_eq!((field(f, "To"), field(f, "From")), (vec![PHONE.to_string()], vec!["+97140000000".to_string()]));
-    let status_cb = &field(f, "StatusCallback")[0];
-    assert!(status_cb.starts_with(&format!("https://books.test/api/calls/status/{id}?k=")), "{status_cb}");
+    let (status_cb, auth) = callback_parts(&field(f, "StatusCallback")[0]);
+    assert_eq!(status_cb, format!("/api/calls/status/{id}"));
+    assert!(auth.starts_with("calls:") && auth.len() == 6 + 64, "the call's key as the Basic password: {auth}");
     assert_eq!(field(f, "MachineDetection"), vec!["Enable"]);
     assert_eq!(field(f, "StatusCallbackEvent").len(), 4);
     let twiml = &field(f, "Twiml")[0];
@@ -587,8 +615,9 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
     let (_, token2) = stream_of(&field(&placed2["form"], "Twiml")[0]);
 
     // Signed status callbacks: unsigned or wrongly signed ones are refused; no answer ends the call.
-    let status_path = field(&placed2["form"], "StatusCallback")[0].replace("https://books.test", "");
-    assert!(status_path.starts_with(&format!("/api/calls/status/{second}?k=")));
+    // On the operator's account with no voicemail nothing is sealed under the call's key: the signature
+    // alone checks the callback.
+    let (status_path, _) = callback_parts(&field(&placed2["form"], "StatusCallback")[0]);
     let params = [("CallSid", "CA0001"), ("CallStatus", "no-answer"), ("AccountSid", "AC0001")];
     assert_eq!(callback(&s.app, &status_path, &params, None).await, StatusCode::FORBIDDEN);
     assert_eq!(callback(&s.app, &status_path, &params, Some("wrong-token")).await, StatusCode::FORBIDDEN);
@@ -640,7 +669,11 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&stored).contains("INV-00001"), "the voicemail is sealed");
     let machine = [("CallSid", "CA0001"), ("AnsweredBy", "machine_end_beep")];
-    assert_eq!(callback(&s.app, &format!("/api/calls/amd/{third}"), &machine, None).await, StatusCode::FORBIDDEN);
+    let (amd_path, amd_auth) = callback_parts(&field(&placed["form"], "AsyncAmdStatusCallback")[0]);
+    let asked = callback_as(&s.app, &amd_path, &machine, Some("twilio-auth-token"), None, None).await;
+    assert_eq!(asked.0, StatusCode::UNAUTHORIZED, "a voicemail waits: Twilio is asked for the URL's credentials");
+    let unsigned = callback_as(&s.app, &amd_path, &machine, None, Some(&amd_auth), None).await;
+    assert_eq!(unsigned.0, StatusCode::FORBIDDEN);
     assert!(take(&s.fakes.twilio).is_empty());
     assert_eq!(amd(&s.app, &placed["form"], "machine_end_beep").await, StatusCode::NO_CONTENT);
     let update = take(&s.fakes.twilio).pop().unwrap();
@@ -1139,22 +1172,40 @@ async fn a_company_twilio_account_set_in_the_panel() {
 
     // Callbacks arrive with no company key: the call's copy, opened with the key in their URL, verifies them
     // with the company's token.
-    let status_path = field(f, "StatusCallback")[0].replace("https://books.test", "");
+    // The key is the Basic password of the callback URLs: Twilio calls without it first, gets a 401
+    // challenge, then sends it in `Authorization`. The signature is over the URL without credentials.
+    let (status_path, auth) = callback_parts(&field(f, "StatusCallback")[0]);
     let ringing = [("CallSid", "CA0001"), ("CallStatus", "ringing"), ("AccountSid", OWN_SID)];
-    let refused = callback(&s.app, &status_path, &ringing, Some("twilio-auth-token")).await;
-    assert_eq!(refused, StatusCode::FORBIDDEN, "the operator's token does not sign for the company's account");
-    let keyless = callback(&s.app, &format!("/api/calls/status/{id}"), &ringing, Some(OWN_TOKEN)).await;
-    assert_eq!(keyless, StatusCode::FORBIDDEN, "without the call's key the copy does not open");
-    assert_eq!(callback(&s.app, &status_path, &ringing, Some(OWN_TOKEN)).await, StatusCode::NO_CONTENT);
-    let amd_path = field(f, "AsyncAmdStatusCallback")[0].replace("https://books.test", "");
+    let first = callback_as(&s.app, &status_path, &ringing, Some(OWN_TOKEN), None, None).await;
+    assert_eq!(first, (StatusCode::UNAUTHORIZED, Some("Basic realm=\"fiscenvo-calls\"".to_string())));
+    let as_operator = callback_as(&s.app, &status_path, &ringing, Some("twilio-auth-token"), Some(&auth), None).await;
+    assert_eq!(as_operator.0, StatusCode::FORBIDDEN, "the operator's token does not sign for the company's account");
+    let wrong_key = format!("calls:{}", fiscenvo::crypto::hex(&[7u8; 32]));
+    let wrong = callback_as(&s.app, &status_path, &ringing, Some(OWN_TOKEN), Some(&wrong_key), None).await;
+    assert_eq!(wrong.0, StatusCode::FORBIDDEN, "another key does not open the copy");
+    let with_userinfo = format!("https://{auth}@books.test{status_path}");
+    let undocumented =
+        callback_as(&s.app, &status_path, &ringing, Some(OWN_TOKEN), Some(&auth), Some(&with_userinfo)).await;
+    assert_eq!(undocumented.0, StatusCode::FORBIDDEN, "Twilio signs the URL without its credentials");
+    assert_eq!(callback_as(&s.app, &status_path, &ringing, None, Some(&auth), None).await.0, StatusCode::FORBIDDEN);
+    let ok = callback_as(&s.app, &status_path, &ringing, Some(OWN_TOKEN), Some(&auth), None).await;
+    assert_eq!(ok.0, StatusCode::NO_CONTENT);
+    // Transition: calls placed before Basic auth carry the key (base64url) in `?k=`, signed with it.
+    let key = data_encoding::HEXLOWER_PERMISSIVE.decode(&auth.as_bytes()["calls:".len()..]).unwrap();
+    let old = format!("{status_path}?k={}", fiscenvo::crypto::b64u(&key));
+    assert_eq!(callback(&s.app, &old, &ringing, Some(OWN_TOKEN)).await, StatusCode::NO_CONTENT);
+    let (amd_path, amd_auth) = callback_parts(&field(f, "AsyncAmdStatusCallback")[0]);
+    assert_eq!(amd_auth, auth, "one key per call");
     let machine = [("CallSid", "CA0001"), ("AnsweredBy", "machine_end_beep")];
-    assert_eq!(callback(&s.app, &amd_path, &machine, Some(OWN_TOKEN)).await, StatusCode::NO_CONTENT);
+    let left = callback_as(&s.app, &amd_path, &machine, Some(OWN_TOKEN), Some(&auth), None).await;
+    assert_eq!(left.0, StatusCode::NO_CONTENT);
     let voicemail = take(&s.fakes.twilio).pop().unwrap();
     assert_eq!(voicemail["account"], OWN_SID, "the voicemail goes through the company's account");
     s.ceo.ok("POST", &format!("{base}/calls/{id}/hangup"), None).await;
     assert_eq!(take(&s.fakes.twilio).pop().unwrap()["account"], OWN_SID, "and so does hanging up");
     let completed = [("CallSid", "CA0001"), ("CallStatus", "completed"), ("AccountSid", OWN_SID)];
-    assert_eq!(callback(&s.app, &status_path, &completed, Some(OWN_TOKEN)).await, StatusCode::NO_CONTENT);
+    let done = callback_as(&s.app, &status_path, &completed, Some(OWN_TOKEN), Some(&auth), None).await;
+    assert_eq!(done.0, StatusCode::NO_CONTENT);
 
     // A wrong token fails the test; removing the settings brings the operator's account back.
     let wrong = json!({ "account_sid": OWN_SID, "auth_token": "ffffffffffffffffffffffffffffffff", "from_numbers": ["+97143000000"] });
