@@ -71,12 +71,15 @@ On a credit note for an invoice paid through N-Genius: *Record refund* → *Refu
   [Cancel a refund request](https://docs.ngenius-payments.com/reference/cancel-a-refund-request)) or `FAILED`
   refunded nothing; anything else is asked again. A refusal of the request (4xx) refunds nothing and shows
   N-Genius' reason.
-- **Never twice.** N-Genius takes no idempotency key and a refund carries no reference of ours, so before
-  the request the plugin notes in its storage which refunds the payment already had. Asked again about the
-  same refund without N-Genius' id (an answer lost on the way), a refund of the same amount that was not
-  there before is this one; none means the request never reached N-Genius and it is sent again. Fiscenvo
-  makes one refund of an invoice at a time, but a refund of the same amount made by hand in the N-Genius
-  portal in that moment would be taken for this one.
+- **Never twice.** N-Genius takes no idempotency key and a refund carries no reference of ours. Before the
+  request the plugin marks the refund id in its storage; N-Genius' answer names the new refund (the one of
+  this amount the payment did not have just before: Fiscenvo makes one refund of an invoice at a time), and
+  the plugin keeps that answer, so asked again it reads that refund by its id and sends nothing. A refund
+  whose answer never came stays pending with a message to check it in the N-Genius portal: there is no way
+  to tell it from another refund of the same payment (another credit note's, or one made by hand), so it is
+  never guessed and never sent again. Fiscenvo keeps its amount held meanwhile. An answer that accepts
+  the refund without listing it is treated the same way. (Changed in 1.1.1: 1.1.0 took a new refund of the
+  same amount for this one, or sent the request again.)
 
 ## Limitations
 

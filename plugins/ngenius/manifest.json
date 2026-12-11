@@ -1,7 +1,7 @@
 {
   "id": "ae.fiscenvo.ngenius",
   "name": "N-Genius payments",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
     "en": "Card payments through Network International's N-Genius Online: Pay online on an invoice opens an N-Genius payment page for the amount due, and the payment is recorded on the invoice once N-Genius reports it paid. A credit note can refund the payment to the card it came from.",

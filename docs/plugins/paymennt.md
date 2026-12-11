@@ -69,13 +69,15 @@ Paymennt refunds that payment ([Refunds to the original payment](../PLUGINS.md#r
 - A success is `refunded` at once (Paymennt sends it to the card network immediately; it reaches the card
   in 1–5 working days); Fiscenvo's refund id is the refund's reference, as Paymennt gives a refund no id of
   its own. A refusal (400, 401, 403, 404: insufficient balance, too old, more than is left) fails it with
-  Paymennt's reason; any other answer leaves it pending and Fiscenvo asks again.
+  Paymennt's reason; any other answer leaves it pending (see below).
 - **Never twice.** Paymennt documents no idempotency key and its checkout lists no refunds, only
-  `totalRefunded`. Before asking, the plugin stores the checkout's refunded total under the refund id in
-  its own storage; asked again about the same refund, a total grown by at least the amount since then
-  means it was made (answered `refunded`, nothing sent), otherwise it was not and it is asked once more.
-  A refund of the same checkout made by hand in Paymennt's dashboard in between could be taken for
-  Fiscenvo's: refund through Fiscenvo or through the dashboard, not both at once.
+  `totalRefunded`. Before asking, the plugin marks the refund id in its own storage, and keeps Paymennt's
+  answer there once it has one: asked again, it repeats that answer and sends nothing. A grown
+  `totalRefunded` proves nothing (another refund of the checkout grows it too). A refund whose answer never
+  came stays pending with a message to check it in the Paymennt dashboard (the checkout's refunds): there is
+  no way to tell it from another refund of the same payment (another credit note's, or one made by hand), so
+  it is never guessed and never sent again. Fiscenvo keeps its amount held meanwhile. (Changed in 1.1.1:
+  1.1.0 took a grown total for this refund.)
 
 **No webhook.** Paymennt's webhooks are signed (HMAC-SHA256) and carry `paidOn`, but using them would
 need three more permissions (`webhooks.receive`, `jobs.background` and the critical `payments.record`) only

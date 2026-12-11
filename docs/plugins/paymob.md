@@ -69,12 +69,13 @@ On a credit note for an invoice paid through Paymob: *Record refund* → *Refund
 - **Status.** The answer is the refund transaction: `success` is refunded (recorded on the credit note
   with the refund's transaction id), `pending` is asked again later
   (`GET /api/acceptance/transactions/{id}`), otherwise failed with Paymob's message.
-- **Never twice.** Paymob has no idempotency key and no merchant reference on refunds. Before its first
-  request the plugin notes in its own storage the payment's `refunded_amount_cents` and the order's last
-  transaction. Asked again without the refund's id (an answer lost on the way), it takes a new last
-  transaction refunding the same payment by the same amount as ours, or a refunded total grown by at least
-  our amount (refunded, its id unknown); only when neither shows does it ask Paymob again. A refund made by
-  hand in Paymob's dashboard for the same payment and amount meanwhile would be taken for ours.
+- **Never twice.** Paymob has no idempotency key and no merchant reference on refunds. Before the request
+  the plugin marks the refund id in its own storage and keeps Paymob's answer (the refund transaction) there
+  once it has one: asked again, it reads that transaction by its id and sends nothing. A refund whose answer
+  never came stays pending with a message to check it in the Paymob dashboard: there is no way to tell it
+  from another refund of the same payment (another credit note's, or one made by hand), so it is never
+  guessed and never sent again. Fiscenvo keeps its amount held meanwhile. (Changed in 1.1.1: 1.1.0 took
+  a new refund transaction or a grown `refunded_amount_cents` for this one.)
 
 **No webhook.** Paymob's transaction callback is signed (HMAC-SHA512 over a list of fields), but using it
 would need three more permissions (`webhooks.receive`, `jobs.background` and the critical
