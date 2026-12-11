@@ -123,7 +123,9 @@ day and paid by the marketplace keeping them (payment method `marketplace`, from
 - Amazon.ae: *Souq.com FZ LLC (Amazon.ae)*, the contracting party of the Business Solutions Agreement.
 
 Both names can be changed: the fee invoice names the entity that counts. When the report gives more
-back than it charges, the expense is a supplier credit note.
+back than it charges, the expense is a supplier credit note. The fee expense is booked at once, also when
+[expense approvals](PURCHASING.md#expense-approvals) are on: the marketplace already kept the money from
+the payout, so it is not a member's purchase to approve, and waiting would leave 1160 overstated.
 
 Both marketplaces publish their fees without VAT and add 5%. noon says so for every seller, registered or
 not, and issues a weekly "noon fee" tax invoice; Amazon.ae lists its fees "excluding applicable VAT". The
@@ -138,7 +140,14 @@ So the expense's VAT is recoverable (100%) only when three things hold:
 
 Otherwise the VAT is part of the cost (0% recoverable). When the invoice arrives, add its number and set
 100% on the expense; that is allowed until the VAT period is filed, and Art. 55(2) allows the claim in a
-later period. A report without any VAT on its fees gets a warning: the expense is then *out of scope*,
+later period.
+
+A **fee credit** (a supplier credit note) reverses input VAT only as far as the fees it gives back
+recovered it (Decree-Law Art. 61-62): it takes the recovery of the latest fees booked from the same
+marketplace's settlements, as that expense stands now, with or without a credit note number. Without
+earlier fees in Fiscenvo it follows the rule above.
+
+A report without any VAT on its fees gets a warning: the expense is then *out of scope*,
 and the VAT is probably on a line the mapping missed.
 
 Penalties, damaged-return and dispute claims arrive from noon as separate claim notes, outside the fee
