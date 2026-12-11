@@ -171,7 +171,8 @@ pub const TOOLS: &[Tool] = &[
                     "kind": { "type": "string", "enum": ["business", "government", "individual"] },
                     "name": { "type": "string" }, "legal_name": { "type": "string" }, "trn": { "type": "string" },
                     "email": { "type": "string" }, "phone": { "type": "string", "description": "E.164, e.g. +97141234567" },
-                    "street": { "type": "string" }, "city": { "type": "string" }, "emirate": { "type": "string" },
+                    "street": { "type": "string" }, "city": { "type": "string" },
+                    "emirate": { "type": "string", "enum": ["AUH", "DXB", "SHJ", "AJM", "UAQ", "RAK", "FUJ"] },
                     "region": { "type": "string" }, "country": { "type": "string", "description": "ISO alpha-2, default AE" }
                 }),
                 &["name", "street", "city"],
@@ -485,6 +486,10 @@ fn one_payment<'a>(inv: &'a invoices::Stored, id: Option<&str>) -> Result<&'a in
 /// Checks a critical action before it is offered for confirmation: fills in what is unambiguous and
 /// returns a question for the model when the user must choose or something is missing.
 async fn before_confirm(st: &AppState, ctx: &CompanyCtx, name: &str, input: &mut Value) -> Result<(), Value> {
+    // Models often pass the customer's name where a tool asks for its id.
+    if let Some(key) = input["customer_id"].as_str().filter(|k| k.parse::<Uuid>().is_err()).map(str::to_string) {
+        input["customer_id"] = json!(crate::crm::find_customer(st, ctx, &key).await.map_err(failure)?);
+    }
     match name {
         "delete_payment" => {
             let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await.map_err(failure)?;
@@ -569,11 +574,30 @@ fn s(input: &Value, key: &str) -> Option<String> {
 pub fn failure(e: AppError) -> Value {
     match e {
         AppError::Validation(fields) => {
-            json!({ "error": "validation_failed", "fields": fields.into_iter().map(|(k, c)| (k, json!(c))).collect::<serde_json::Map<_, _>>() })
+            // Tools take address fields flat ("emirate", not "address.emirate").
+            let fields: serde_json::Map<_, _> =
+                fields.into_iter().map(|(k, c)| (k.trim_start_matches("address.").to_string(), json!(c))).collect();
+            json!({ "error": "validation_failed", "fields": fields,
+                    "hint": "Fix these fields (look ids up with the search and list tools) or ask the user; do not repeat the same call unchanged." })
         }
         AppError::Api { message, .. } => json!({ "error": message }),
         AppError::Internal(_) => json!({ "error": "internal error" }),
     }
+}
+
+/// The emirate whose capital a city is, in English or Arabic.
+fn emirate_of_city(city: &str) -> Option<&'static str> {
+    const CITIES: [(&str, &str, &str); 7] = [
+        ("abu dhabi", "أبوظبي", "AUH"),
+        ("dubai", "دبي", "DXB"),
+        ("sharjah", "الشارقة", "SHJ"),
+        ("ajman", "عجمان", "AJM"),
+        ("umm al quwain", "أم القيوين", "UAQ"),
+        ("ras al khaimah", "رأس الخيمة", "RAK"),
+        ("fujairah", "الفجيرة", "FUJ"),
+    ];
+    let c = city.trim().to_lowercase().replace('-', " ");
+    CITIES.iter().find(|(en, ar, _)| c == *en || c == *ar).map(|(_, _, code)| *code)
 }
 
 async fn find_invoice(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<invoices::Stored> {
@@ -693,7 +717,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 };
                 data.address.street = s(&input, "street").unwrap_or_default();
                 data.address.city = s(&input, "city").unwrap_or_default();
-                data.address.emirate = s(&input, "emirate");
+                // A UAE city that is its emirate's capital names the emirate ("Dubai" → DXB).
+                data.address.emirate = s(&input, "emirate").or_else(|| emirate_of_city(&data.address.city).map(str::to_string));
                 data.address.region = s(&input, "region");
                 data.address.country = s(&input, "country").unwrap_or_else(|| "AE".into());
                 let c = customers::insert(st, ctx, data).await?;
@@ -723,6 +748,10 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "create_expense" => {
                 stringify_numbers(&mut input);
+                // Input VAT on entertainment and passenger vehicles is blocked unless said otherwise, as for receipts.
+                if matches!(input["category"].as_str(), Some("entertainment" | "vehicles")) && input.get("recoverable_percent").is_none() {
+                    input["recoverable_percent"] = json!("0");
+                }
                 let mut data: ExpenseData = serde_json::from_value(input.clone()).map_err(|_| AppError::field("_", "invalid"))?;
                 if data.currency.is_empty() {
                     data.currency = "AED".into();
@@ -895,7 +924,43 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
 
 /// Runs one tool for the chat: the JSON for the model, an action card for a change, or — for a
 /// critical action that needs the user's confirmation — the prepared action instead of running it.
+/// Identical calls that keep failing: a model that repeats one is stopped instead of using up every step.
+#[derive(Default)]
+struct Repeats {
+    failed: std::collections::HashMap<String, (u8, String)>,
+}
+
+impl Repeats {
+    fn note(&mut self, name: &str, input: &Value, result: &Value) {
+        if let Some(err) = result.get("error") {
+            let e = self.failed.entry(format!("{name} {input}")).or_insert((0, String::new()));
+            e.0 += 1;
+            e.1 = format!("{name}: {}", result.get("fields").unwrap_or(err));
+        }
+    }
+    /// What to tell the user once one call has failed three times in a row.
+    fn stuck(&self) -> Option<String> {
+        self.failed.values().find(|(n, _)| *n >= 3).map(|(_, why)| {
+            format!("I could not finish this: {why}. Please give me the missing details and I will try again.")
+        })
+    }
+}
+
 async fn execute(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    input: Value,
+    autonomy: &str,
+    repeats: &mut Repeats,
+) -> (Value, Option<ChatAction>, Option<PendingAction>) {
+    let asked = input.clone();
+    let out = execute_once(st, ctx, name, input, autonomy).await;
+    repeats.note(name, &asked, &out.0);
+    out
+}
+
+async fn execute_once(
     st: &AppState,
     ctx: &CompanyCtx,
     name: &str,
@@ -1022,6 +1087,7 @@ async fn run(
     let mut actions = Vec::new();
     let mut pending = Vec::new();
     let mut used = Vec::new();
+    let mut repeats = Repeats::default();
     // Earlier turns are replayed as plain text; tool internals stay within the turn that produced them.
     let mut turns: Vec<(String, String)> = history
         .iter()
@@ -1056,6 +1122,9 @@ async fn run(
             .collect();
         let mut messages: Vec<Value> = turns.iter().map(|(r, t)| json!({ "role": r, "content": t })).collect();
         for _ in 0..MAX_STEPS {
+            if let Some(text) = repeats.stuck() {
+                return Ok(Outcome { text, actions, pending, tools_used: used });
+            }
             let body = json!({ "max_tokens": 8000, "system": system, "tools": tool_defs, "messages": messages });
             let v = ai::anthropic_post(st, settings, body, "medium").await?;
             let content = v["content"].clone();
@@ -1066,7 +1135,8 @@ async fn run(
                     let mut results = Vec::new();
                     for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
                         let name = block["name"].as_str().unwrap_or_default();
-                        let (result, card, prepared) = execute(st, ctx, name, block["input"].clone(), autonomy).await;
+                        let (result, card, prepared) =
+                            execute(st, ctx, name, block["input"].clone(), autonomy, &mut repeats).await;
                         used.push(name.to_string());
                         actions.extend(card);
                         pending.extend(prepared);
@@ -1104,6 +1174,9 @@ async fn run(
             .collect();
         let (key, model) = (settings.api_key.as_deref().unwrap_or_default(), settings.model());
         for _ in 0..MAX_STEPS {
+            if let Some(text) = repeats.stuck() {
+                return Ok(Outcome { text, actions, pending, tools_used: used });
+            }
             let mut body = json!({
                 "systemInstruction": { "parts": [{ "text": system }] },
                 "contents": contents,
@@ -1134,7 +1207,7 @@ async fn run(
             for call in calls {
                 let name = call["name"].as_str().unwrap_or_default().to_string();
                 let input = if call["args"].is_object() { call["args"].clone() } else { json!({}) };
-                let (result, card, prepared) = execute(st, ctx, &name, input, autonomy).await;
+                let (result, card, prepared) = execute(st, ctx, &name, input, autonomy, &mut repeats).await;
                 used.push(name.clone());
                 actions.extend(card);
                 pending.extend(prepared);
@@ -1150,6 +1223,9 @@ async fn run(
             .collect();
         let mut input: Vec<Value> = turns.iter().map(|(r, t)| json!({ "role": r, "content": t })).collect();
         for _ in 0..MAX_STEPS {
+            if let Some(text) = repeats.stuck() {
+                return Ok(Outcome { text, actions, pending, tools_used: used });
+            }
             let body = json!({ "instructions": system, "input": input, "tools": tool_defs,
                                "include": ["reasoning.encrypted_content"] });
             let v = ai::openai_responses(st, settings, body).await?;
@@ -1181,7 +1257,7 @@ async fn run(
             for call in calls {
                 let name = call["name"].as_str().unwrap_or_default().to_string();
                 let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-                let (result, card, prepared) = execute(st, ctx, &name, args, autonomy).await;
+                let (result, card, prepared) = execute(st, ctx, &name, args, autonomy, &mut repeats).await;
                 used.push(name);
                 actions.extend(card);
                 pending.extend(prepared);
@@ -1199,7 +1275,15 @@ async fn run(
         let mut messages = vec![json!({ "role": "system", "content": system })];
         messages.extend(turns.iter().map(|(r, t)| json!({ "role": r, "content": t })));
         for _ in 0..MAX_STEPS {
-            let v = ai::openai_post(st, settings, json!({ "messages": messages, "tools": tool_defs })).await?;
+            if let Some(text) = repeats.stuck() {
+                return Ok(Outcome { text, actions, pending, tools_used: used });
+            }
+            let mut body = json!({ "messages": messages, "tools": tool_defs });
+            if settings.provider == "xai" {
+                // Grok sends the same call several times in one turn (duplicate expenses); one at a time.
+                body["parallel_tool_calls"] = json!(false);
+            }
+            let v = ai::openai_post(st, settings, body).await?;
             let msg = v["choices"][0]["message"].clone();
             let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
             if calls.is_empty() {
@@ -1218,7 +1302,7 @@ async fn run(
                 let name = call["function"]["name"].as_str().unwrap_or_default().to_string();
                 let input: Value =
                     serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-                let (result, card, prepared) = execute(st, ctx, &name, input, autonomy).await;
+                let (result, card, prepared) = execute(st, ctx, &name, input, autonomy, &mut repeats).await;
                 used.push(name);
                 actions.extend(card);
                 pending.extend(prepared);
@@ -1545,6 +1629,29 @@ pub async fn purge(db: &sqlx::PgPool) -> AppResult<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_call_that_keeps_failing_stops_the_turn() {
+        let mut r = super::Repeats::default();
+        let (input, err) = (
+            serde_json::json!({ "name": "X" }),
+            serde_json::json!({ "error": "validation_failed", "fields": { "customer_id": "required" } }),
+        );
+        r.note("create_project", &input, &err);
+        r.note("create_project", &serde_json::json!({ "name": "Y" }), &err);
+        r.note("create_project", &input, &serde_json::json!({ "created": {} }));
+        assert!(r.stuck().is_none(), "different inputs and successes do not count");
+        r.note("create_project", &input, &err);
+        r.note("create_project", &input, &err);
+        assert!(r.stuck().unwrap().contains("customer_id"));
+    }
+
+    #[test]
+    fn a_capital_names_its_emirate() {
+        let e = super::emirate_of_city;
+        assert_eq!((e("Dubai"), e(" abu-dhabi "), e("رأس الخيمة")), (Some("DXB"), Some("AUH"), Some("RAK")));
+        assert_eq!((e("Jebel Ali"), e("")), (None, None), "other towns leave the emirate to the caller");
+    }
+
     #[test]
     fn document_numbers_match_loosely() {
         let k = super::number_key;

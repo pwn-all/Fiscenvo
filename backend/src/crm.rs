@@ -1138,7 +1138,7 @@ pub const TOOLS: &[Tool] = &[
 ];
 
 /// A customer by id or (unique) name.
-async fn find_customer(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid> {
+pub(crate) async fn find_customer(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid> {
     if let Ok(id) = key.parse::<Uuid>() {
         return Ok(customers::load(&st.db, ctx, id).await?.id);
     }
