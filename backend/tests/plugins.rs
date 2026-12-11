@@ -1,6 +1,6 @@
 //! Plugins (docs/PLUGINS.md): signed packages and the trust policy, consent rules, permission checks in
-//! the host functions, the internet allow-list, actions and confirmations, widgets, a payment provider,
-//! background work, the kill switch and uninstalling.
+//! the host functions, the internet allow-list, actions and confirmations, widgets, a payment provider
+//! (also on demand, with captures), background work, the kill switch and uninstalling.
 //!
 //! Fixtures: `fixtures/hello.wasm` is `plugins/examples/hello`; `fixtures/probe.wasm` is
 //! `fixtures/probe` (it runs the host calls in its `script` setting). Rebuild either with
@@ -37,6 +37,10 @@ const STRANGER: [u8; 32] = [22u8; 32];
 struct Fake {
     links: Mutex<Vec<Value>>,
     paid: AtomicBool,
+    /// Every link reports `authorized` (until captured) instead of `pending`.
+    authorized: AtomicBool,
+    /// What `payment_capture` sent, per capture.
+    captures: Mutex<Vec<Value>>,
     /// The date `payment_status` reports (2026-12-05 when empty).
     date: Mutex<String>,
     hits: AtomicUsize,
@@ -45,7 +49,7 @@ struct Fake {
 
 async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
     let f = Arc::new(Fake::default());
-    let (a, b, c, d, e) = (f.clone(), f.clone(), f.clone(), f.clone(), f.clone());
+    let (a, b, c, d, e, g) = (f.clone(), f.clone(), f.clone(), f.clone(), f.clone(), f.clone());
     let router = Router::new()
         .route(
             "/api/time/current/zone",
@@ -61,7 +65,8 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
                 async move {
                     let mut links = f.links.lock().unwrap();
                     let id = format!("L-{}", links.len() + 1);
-                    links.push(json!({ "id": id, "amount": body["amount"], "currency": body["currency"], "buyer": body["buyer"] }));
+                    links.push(json!({ "id": id, "amount": body["amount"], "currency": body["currency"], "buyer": body["buyer"],
+                                       "return_url": body["return_url"], "lang": body["lang"] }));
                     axum::Json(json!({ "id": id, "url": format!("https://pay.probe.test/l/{id}") }))
                 }
             }),
@@ -72,10 +77,28 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
                 let f = c.clone();
                 async move {
                     let link = f.links.lock().unwrap().iter().find(|l| l["id"] == id).cloned().unwrap_or_default();
-                    let status = if f.paid.load(Ordering::SeqCst) { "paid" } else { "pending" };
+                    let captured = f.captures.lock().unwrap().iter().any(|c| c["reference"] == format!("PAY-{id}"));
+                    let status = if f.paid.load(Ordering::SeqCst) || captured {
+                        "paid"
+                    } else if f.authorized.load(Ordering::SeqCst) {
+                        "authorized"
+                    } else {
+                        "pending"
+                    };
                     let date = Some(f.date.lock().unwrap().clone()).filter(|d| !d.is_empty());
                     axum::Json(json!({ "status": status, "amount": link["amount"], "currency": link["currency"],
                                        "date": date.as_deref().unwrap_or("2026-12-05"), "reference": format!("PAY-{id}") }))
+                }
+            }),
+        )
+        .route(
+            "/captures/{reference}",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let f = g.clone();
+                async move {
+                    f.captures.lock().unwrap().push(body.clone());
+                    axum::Json(json!({ "status": "paid", "amount": body["amount"], "currency": body["currency"],
+                                       "date": "2026-12-05", "reference": body["reference"] }))
                 }
             }),
         )
@@ -268,6 +291,16 @@ impl World {
         }
         let message: Value = serde_json::from_str(out["message"].as_str().unwrap()).unwrap();
         (status, message["results"].clone())
+    }
+
+    /// Host audit entries (no `plugin` detail).
+    async fn audit_has_plain(&self, action: &str) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = $2)")
+            .bind(self.cid.parse::<Uuid>().unwrap())
+            .bind(action)
+            .fetch_one(&self.db)
+            .await
+            .unwrap()
     }
 
     async fn audit_has(&self, action: &str) -> bool {
@@ -657,11 +690,13 @@ async fn actions_widgets_and_a_payment_provider() {
     assert_eq!(link["online_payment"]["provider"], format!("plugin:{id}"));
     assert_eq!(link["online_payment"]["url"], "https://pay.probe.test/l/L-1");
     assert_eq!(w.fake.links.lock().unwrap()[0]["amount"], "950.00");
+    let buyer = w.fake.links.lock().unwrap()[0]["buyer"].clone();
     assert_eq!(
-        w.fake.links.lock().unwrap()[0]["buyer"],
-        json!({ "name": "Oasis Retail LLC", "email": "accounts@oasis.example" }),
+        (&buyer["name"], &buyer["email"], &buyer["phone"], &buyer["address"]["city"]),
+        (&json!("Oasis Retail LLC"), &json!("accounts@oasis.example"), &Value::Null, &json!("Abu Dhabi")),
         "the payer as frozen on the invoice"
     );
+    assert!(buyer["since"].is_string() && w.fake.links.lock().unwrap()[0]["return_url"].is_null());
     w.fake.paid.store(true, Ordering::SeqCst);
     let done = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
     assert_eq!((paid(&done), done["payment_status"].as_str()), (2, Some("paid")));
@@ -735,6 +770,150 @@ async fn each_payment_link_is_checked_with_its_own_provider() {
     w.owner.ok("PUT", &format!("{base}/plugins/{a}/enabled"), Some(json!({ "enabled": false }))).await;
     let replaced = w.owner.ok("POST", &path, Some(json!({ "provider": b }))).await;
     assert_eq!(replaced["online_payment"]["url"], "https://pay.probe.test/l/L-4");
+}
+
+/// A public request to the pay page from `ip`.
+async fn public(app: &Router, method: &str, path: &str, ip: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-forwarded-for", ip)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_on_demand_provider_opens_a_session_per_click_for_what_is_due() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let cid: Uuid = w.cid.parse().unwrap();
+    let perms = ["payments.provider", "net:pay.probe.test", "jobs.background", "customers.write", "email.send"];
+    let mut m = probe("1.0.0", &perms);
+    m["provides"]["payment"]["on_demand"] = json!(true);
+    let seen = w
+        .owner
+        .ok("POST", &format!("{base}/plugins/inspect"), Some(json!({ "package": package(&m, PROBE, &TRUSTED) })))
+        .await;
+    assert!(seen["combos"].as_array().unwrap().iter().any(|c| c["code"] == "payment_on_demand"), "{seen}");
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&m, PROBE, &TRUSTED, &granted).await;
+    // A customer's click runs on the background grant and may change nothing in the books.
+    let walk_in =
+        json!({ "kind": "individual", "name": "Walk-in", "street": "SZR", "city": "Dubai", "emirate": "DXB" });
+    w.script(
+        &id,
+        json!([{ "fn": "write", "arg": { "op": "create_customer", "input": walk_in } },
+                         { "fn": "notify", "arg": { "subject": "Hi", "message": "Clicked" } }]),
+    )
+    .await;
+    let customer = w.customer().await;
+    let inv = w.invoice(&customer).await;
+    let ip = format!("10.{}.{}.{}", rand_octet(), rand_octet(), rand_octet());
+
+    // --- The invoice keeps a stable link of ours; no session exists before a click ---------------------
+    let link =
+        w.owner.ok("POST", &format!("{base}/invoices/{inv}/payment-link"), Some(json!({ "provider": id }))).await;
+    let o = &link["online_payment"];
+    let url = o["url"].as_str().unwrap().to_string();
+    let prefix = format!("https://books.test/pay/{id}/{inv}/");
+    let token = url.strip_prefix(&prefix).unwrap_or_else(|| panic!("{url}")).to_string();
+    assert!(token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()), "{token}");
+    assert_eq!((o["on_demand"].as_bool(), o["link_id"].as_str()), (Some(true), Some("")));
+    assert!(w.fake.links.lock().unwrap().is_empty());
+    let api = format!("/api/pay/{id}/{inv}/{token}");
+    let (status, page) = public(&w.app, "GET", &api, &ip, None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        (page["due"].as_str(), page["provider"].as_str(), page["seller"].as_str()),
+        (Some("1050.00"), Some("Probe"), Some("Falcon Trading LLC"))
+    );
+    for wrong in
+        [format!("/api/pay/{id}/{inv}/{}", "0".repeat(32)), format!("/api/pay/{id}/{}/{token}", Uuid::now_v7())]
+    {
+        assert_eq!(public(&w.app, "GET", &wrong, &ip, None).await.0, StatusCode::NOT_FOUND);
+    }
+
+    // --- A click: a session for the amount due, computed here; a second click soon after reuses it ---
+    let (status, out) = public(&w.app, "POST", &api, &ip, Some(json!({ "lang": "ar", "amount": "1" }))).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["url"], "https://pay.probe.test/l/L-1");
+    let first = w.fake.links.lock().unwrap()[0].clone();
+    assert_eq!((first["amount"].as_str(), first["lang"].as_str()), (Some("1050.00"), Some("ar")));
+    assert_eq!(first["return_url"], url, "back to our pay page");
+    let (_, again) = public(&w.app, "POST", &api, &ip, None).await;
+    assert_eq!((again["url"].as_str(), w.fake.links.lock().unwrap().len()), (Some("https://pay.probe.test/l/L-1"), 1));
+    let changed: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM customers WHERE company_id = $1), \
+                (SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'plugin.notified')",
+    )
+    .bind(cid)
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert_eq!(changed, (1, 0), "a customer's click writes and emails nothing");
+
+    // --- The amount due changed: the next clicks make one new session between them --------------------
+    let pay = json!({ "date": "2026-12-02", "amount": "50", "method": "10" });
+    w.owner.ok("POST", &format!("{base}/invoices/{inv}/payments"), Some(pay)).await;
+    let (a, b) = tokio::join!(public(&w.app, "POST", &api, &ip, None), public(&w.app, "POST", &api, &ip, None));
+    let made: Vec<Value> = w.fake.links.lock().unwrap().clone();
+    assert_eq!((made.len(), made[1]["amount"].as_str()), (2, Some("1000.00")), "{a:?} {b:?}");
+    for (status, out) in [a, b] {
+        assert!(
+            (status == StatusCode::OK && out["url"] == "https://pay.probe.test/l/L-2")
+                || (status == StatusCode::CONFLICT && out["error"] == "busy"),
+            "{status} {out}"
+        );
+    }
+
+    // --- Authorised: captured for no more than is due, recorded once ----------------------------------
+    w.fake.authorized.store(true, Ordering::SeqCst);
+    let (_, back) = public(&w.app, "GET", &api, &ip, None).await;
+    assert_eq!(back["due"], "0.00", "the customer back from the provider sees it paid: {back}");
+    let captures = w.fake.captures.lock().unwrap().clone();
+    assert_eq!(captures.len(), 1, "the old session's 1,050 is above what is due: never captured");
+    assert_eq!((captures[0]["reference"].as_str(), captures[0]["amount"].as_str()), (Some("PAY-L-2"), Some("1000.00")));
+    assert!(captures[0]["now"].as_str().is_some_and(|t| t.ends_with('Z')), "the plugin has no clock");
+    let paid = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    let online: Vec<&Value> = paid["payments"].as_array().unwrap().iter().filter(|p| p["online"] == true).collect();
+    assert_eq!((online.len(), online[0]["reference"].as_str()), (1, Some("PAY-L-2")));
+    assert_eq!(paid["payment_status"], "paid");
+    w.owner.ok("POST", &format!("{base}/payments/sync"), None).await;
+    assert_eq!(
+        w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await["payments"].as_array().unwrap().len(),
+        2
+    );
+    let (status, err) = public(&w.app, "POST", &api, &ip, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_due")));
+    assert!(
+        w.audit_has_plain("payments.session_created").await && w.audit_has_plain("payments.overpayment_skipped").await
+    );
+
+    // --- Without the background grant the link is gone, and no new one is made -----------------------
+    let inv2 = w.invoice(&customer).await;
+    let without: Vec<&str> = granted.iter().copied().filter(|g| *g != "jobs.background").collect();
+    w.owner.ok("PUT", &format!("{base}/plugins/{id}/permissions"), Some(json!({ "granted": without }))).await;
+    assert_eq!(public(&w.app, "GET", &api, &ip, None).await.0, StatusCode::NOT_FOUND);
+    let (status, err) =
+        w.owner.call("POST", &format!("{base}/invoices/{inv2}/payment-link"), Some(json!({ "provider": id }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("background_required")));
+
+    // --- The pay page is rate limited per address -----------------------------------------------------
+    let busy = format!("10.{}.{}.{}", rand_octet(), rand_octet(), rand_octet());
+    for _ in 0..60 {
+        assert_eq!(public(&w.app, "GET", &api, &busy, None).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(public(&w.app, "GET", &api, &busy, None).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+fn rand_octet() -> u8 {
+    fiscenvo::crypto::random_bytes::<1>()[0].max(1)
 }
 
 #[tokio::test(flavor = "multi_thread")]

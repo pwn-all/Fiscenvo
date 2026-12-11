@@ -1,6 +1,6 @@
 //! Test plugin: every extension point, and an action that runs the host calls in its `script` setting
-//! (a JSON array of `{ "fn": "read", "arg": {…} }`) and returns their answers. Widgets, background work
-//! and `payment_status` run the script too.
+//! (a JSON array of `{ "fn": "read", "arg": {…} }`) and returns their answers. Widgets, background work,
+//! `payment_status` and a customer's on-demand `payment_create` run the script too.
 
 use extism_pdk::*;
 use serde_json::{Value, json};
@@ -84,9 +84,13 @@ pub fn on_webhook(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     remember("webhooks", input)
 }
 
-/// A payment link at the fake provider (`net:pay.probe.test`).
+/// A payment link at the fake provider (`net:pay.probe.test`). A customer's session (on-demand, with a
+/// `return_url`) runs the script too.
 #[plugin_fn]
 pub fn payment_create(Json(input): Json<Value>) -> FnResult<Json<Value>> {
+    if input.get("return_url").is_some() {
+        run_script();
+    }
     let res = host(
         "http",
         &json!({ "method": "POST", "url": "https://pay.probe.test/links", "body": input.to_string(),
@@ -101,6 +105,17 @@ pub fn payment_status(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     let url = format!("https://pay.probe.test/links/{}", input["reference"].as_str().unwrap_or_default());
     let res = host("http", &json!({ "url": url }));
     run_script();
+    Ok(Json(res["ok"]["body"].as_str().and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default()))
+}
+
+/// Captures an authorised payment at the fake provider; answers as `payment_status`.
+#[plugin_fn]
+pub fn payment_capture(Json(input): Json<Value>) -> FnResult<Json<Value>> {
+    let url = format!("https://pay.probe.test/captures/{}", input["reference"].as_str().unwrap_or_default());
+    let res = host(
+        "http",
+        &json!({ "method": "POST", "url": url, "body": input.to_string(), "headers": { "content-type": "application/json" } }),
+    );
     Ok(Json(res["ok"]["body"].as_str().and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default()))
 }
 

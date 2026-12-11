@@ -455,9 +455,13 @@ async fn inspect(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
         ),
         None => (Vec::new(), Vec::new()),
     };
+    let mut combos = manifest::combos(&requested);
+    if m.provides.payment.as_ref().is_some_and(|p| p.on_demand) {
+        combos.push(json!({ "code": "payment_on_demand", "permissions": ["payments.provider", "jobs.background"] }));
+    }
     Ok(Json(json!({
         "manifest": m, "verified": verified, "publisher": m.publisher, "package_hash": pkg.hash,
-        "permissions": permissions_json(&st, m), "hosts": m.hosts(), "combos": manifest::combos(&requested),
+        "permissions": permissions_json(&st, m), "hosts": m.hosts(), "combos": combos,
         "installed": existing.as_ref().map(|i| json!({ "id": i.id, "version": i.version, "granted": i.granted })),
         "added": added, "removed": removed,
     })))
@@ -969,25 +973,65 @@ async fn provider(st: &AppState, ctx: &CompanyCtx, install: &str, perm: &str) ->
     Ok(i)
 }
 
+/// A payment provider that may take this invoice currency (or any, with `None`). For an on-demand one
+/// (`provides.payment.on_demand`), also its background grant: the customer's click runs on it.
+pub async fn payment_provider(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    install: &str,
+    currency: Option<&str>,
+) -> AppResult<Install> {
+    let i = provider(st, ctx, install, "payments.provider").await?;
+    let pay = i.manifest.provides.payment.as_ref();
+    if currency.is_some_and(|c| !pay.is_some_and(|p| p.currencies.iter().any(|x| x == c))) {
+        return Err(AppError::conflict("conflict", "This payment provider does not take this currency"));
+    }
+    if pay.is_some_and(|p| p.on_demand) && !(i.background && i.has("jobs.background")) {
+        return Err(AppError::conflict(
+            "background_required",
+            "Allow this plugin to run in the background (Settings → Plugins): it opens a payment page when your customer clicks Pay",
+        ));
+    }
+    Ok(i)
+}
+
+/// A session a customer starts from an on-demand provider's pay link: where the provider sends them
+/// back, and the page's language (`en` or `ar`).
+pub struct Session<'a> {
+    pub return_url: &'a str,
+    pub lang: &'a str,
+}
+
 /// `payment_create`: a payment link at the plugin's provider for what is due on an invoice. Returns the
-/// provider's reference and the link (https, on a host the plugin was granted).
+/// provider's reference and the link (https, on a host the plugin was granted). With `session`, a
+/// customer started it on the public pay link: it runs on the background grant, changing nothing.
 pub async fn payment_create(
     st: &AppState,
     ctx: &CompanyCtx,
     install: &str,
     inv: &crate::invoices::Stored,
     due: rust_decimal::Decimal,
+    session: Option<Session<'_>>,
 ) -> AppResult<(String, String)> {
-    let i = provider(st, ctx, install, "payments.provider").await?;
     let currency = &inv.doc.input.currency;
-    if !i.manifest.provides.payment.as_ref().is_some_and(|p| p.currencies.contains(currency)) {
-        return Err(AppError::conflict("conflict", "This payment provider does not take this currency"));
-    }
-    // The payer as frozen on the invoice: providers ask for it on their payment page (Telr, N-Genius).
-    let buyer = inv.doc.customer.as_ref().map(|c| json!({ "name": c.data.legal_name(), "email": c.data.email }));
-    let input = json!({ "invoice_id": inv.id, "number": inv.number, "amount": due.to_string(), "currency": currency,
-                        "description": format!("Invoice {}", inv.number.clone().unwrap_or_default()), "buyer": buyer });
-    let out = runtime::call(st, ctx, &i, "payment_create", &input, Trigger::Member { confirmed: false }).await?;
+    let i = payment_provider(st, ctx, install, Some(currency)).await?;
+    // The payer as frozen on the invoice: providers ask for it on their payment page (Telr, N-Genius),
+    // instalment providers also for a phone number, an address and since when the customer is known.
+    let buyer = inv.doc.customer.as_ref().map(|c| {
+        json!({ "name": c.data.legal_name(), "email": c.data.email, "phone": c.data.phone,
+                "address": c.data.address, "since": c.created_at })
+    });
+    let mut input = json!({ "invoice_id": inv.id, "number": inv.number, "amount": due.to_string(), "currency": currency,
+                            "description": format!("Invoice {}", inv.number.clone().unwrap_or_default()), "buyer": buyer });
+    let trigger = match &session {
+        Some(s) => {
+            input["return_url"] = json!(s.return_url);
+            input["lang"] = json!(s.lang);
+            Trigger::Public
+        }
+        None => Trigger::Member { confirmed: false },
+    };
+    let out = runtime::call(st, ctx, &i, "payment_create", &input, trigger).await?;
     let (reference, url) =
         (out.value["reference"].as_str().unwrap_or_default(), out.value["url"].as_str().unwrap_or_default());
     let host_ok = reqwest::Url::parse(url)
@@ -1003,18 +1047,38 @@ fn runtime_failed(message: &str) -> AppError {
     AppError::new(StatusCode::BAD_GATEWAY, "plugin_failed", message)
 }
 
-/// `payment_status` of one provider reference: `(reference, amount, date)` once it is paid.
+/// `payment_status` of one provider reference: `(reference, amount, date, authorized)` once it is paid
+/// or authorised (waiting for [`payment_capture`]).
 pub async fn payment_status(
     st: &AppState,
     ctx: &CompanyCtx,
     install: &str,
     reference: &str,
     currency: &str,
-) -> AppResult<Option<(String, rust_decimal::Decimal, String)>> {
+) -> AppResult<Option<(String, rust_decimal::Decimal, String, bool)>> {
     let i = provider(st, ctx, install, "payments.provider").await?;
     // Read-only: the payment it reports is recorded by `payments::sync_one`, after its checks.
     let out = runtime::call(st, ctx, &i, "payment_status", &json!({ "reference": reference }), Trigger::View).await?;
     Ok(runtime::paid(&out.value, currency))
+}
+
+/// `payment_capture` of an authorised payment, asked by `payments::sync_one` only once it passed the
+/// checks for recording it (never above the amount due). `now` is given: plugins have no clock. Answers
+/// `(reference, amount, date)` once the provider reports the same payment `paid`. It changes nothing in
+/// the books (as `payment_status`).
+pub async fn payment_capture(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    install: &str,
+    reference: &str,
+    amount: rust_decimal::Decimal,
+    currency: &str,
+) -> AppResult<Option<(String, rust_decimal::Decimal, String)>> {
+    let i = provider(st, ctx, install, "payments.provider").await?;
+    let input = json!({ "reference": reference, "amount": amount.to_string(), "currency": currency,
+                        "now": rfc3339(OffsetDateTime::now_utc()) });
+    let out = runtime::call(st, ctx, &i, "payment_capture", &input, Trigger::View).await?;
+    Ok(runtime::paid(&out.value, currency).filter(|p| !p.3 && p.0 == reference).map(|(r, a, d, _)| (r, a, d)))
 }
 
 /// Checks that an install can be the company's filing integrator (Settings → Tax).

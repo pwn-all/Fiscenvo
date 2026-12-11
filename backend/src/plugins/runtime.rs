@@ -103,6 +103,9 @@ pub enum Trigger {
     View,
     /// Events, schedules and webhooks, with the plugin's background grant (accountant at most).
     Background,
+    /// A customer on an invoice's public pay link (an on-demand payment provider): the background grant,
+    /// and nothing may be changed (as `View`).
+    Public,
 }
 
 /// What a call returned, or the critical operation it stopped at for want of a confirmation.
@@ -297,12 +300,12 @@ async fn dispatch(h: &Host, name: &str, arg: Value) -> AppResult<Value> {
     .fetch_optional(&h.st.db)
     .await?;
     let Some((granted, enabled, background)) = row else { return Err(denied("run: it was uninstalled")) };
-    if !enabled || (h.trigger == Trigger::Background && !background) {
+    if !enabled || (matches!(h.trigger, Trigger::Background | Trigger::Public) && !background) {
         return Err(denied("run: it was switched off"));
     }
     let need =
         |perm: &str| if granted.iter().any(|g| g == perm) { Ok(()) } else { Err(denied(&format!("use {perm}"))) };
-    if h.trigger == Trigger::View && matches!(name, "write" | "notify") {
+    if matches!(h.trigger, Trigger::View | Trigger::Public) && matches!(name, "write" | "notify") {
         return Err(denied("change anything while it is only shown"));
     }
     // Like `read` and `write`, these act for the member (or the background grant's role): not a viewer.
@@ -531,7 +534,7 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
     let critical = write && (manifest::is_critical(perm) || access == Access::Critical);
     if critical {
         match h.trigger {
-            Trigger::Member { confirmed: false } | Trigger::View => {
+            Trigger::Member { confirmed: false } | Trigger::View | Trigger::Public => {
                 let summary = format!("{}: {}", h.name, crate::agent::describe(&h.st, ctx, name, &input).await);
                 *h.confirm.lock().expect("confirm") = Some(summary);
                 return Err(AppError::conflict("confirmation_required", "A member must confirm this action"));
@@ -654,11 +657,14 @@ pub fn widget_output(v: &Value) -> Value {
     }
 }
 
-/// A payment the provider reports, checked before it is recorded.
-pub fn paid(v: &Value, currency: &str) -> Option<(String, Decimal, String)> {
-    if v["status"] != "paid" {
-        return None;
-    }
+/// A payment the provider reports, checked before it is recorded: `(reference, amount, date, authorized)`.
+/// An `authorized` one waits for `payment_capture` and is recorded only once that reports it `paid`.
+pub fn paid(v: &Value, currency: &str) -> Option<(String, Decimal, String, bool)> {
+    let authorized = match v["status"].as_str() {
+        Some("paid") => false,
+        Some("authorized") => true,
+        _ => return None,
+    };
     let amount: Decimal = match &v["amount"] {
         Value::String(s) => s.parse().ok()?,
         Value::Number(n) => n.to_string().parse().ok()?,
@@ -667,7 +673,8 @@ pub fn paid(v: &Value, currency: &str) -> Option<(String, Decimal, String)> {
     let date = v["date"].as_str().filter(|d| crate::validate::parse_date(d).is_some())?.to_string();
     let reference = short(&v["reference"], 100).filter(|r| !r.trim().is_empty())?;
     let currency_ok = v["currency"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(currency));
-    (amount > Decimal::ZERO && amount.normalize().scale() <= 2 && currency_ok).then_some((reference, amount, date))
+    (amount > Decimal::ZERO && amount.normalize().scale() <= 2 && currency_ok)
+        .then_some((reference, amount, date, authorized))
 }
 
 #[cfg(test)]
@@ -699,7 +706,10 @@ mod tests {
         );
         assert_eq!(widget_output(&json!(["a", { "k": [1] }])), json!(["a", { "k": "[1]" }]));
         let v = json!({ "status": "paid", "amount": "105.50", "date": "2026-12-02", "reference": "T-1", "currency": "aed" });
-        assert_eq!(paid(&v, "AED").map(|p| p.1.to_string()), Some("105.50".into()));
+        assert_eq!(paid(&v, "AED").map(|p| (p.1.to_string(), p.3)), Some(("105.50".into(), false)));
+        let mut held = v.clone();
+        held["status"] = json!("authorized");
+        assert_eq!(paid(&held, "AED").map(|p| p.3), Some(true), "waits for a capture");
         let mut other = v.clone();
         other["currency"] = json!("USD");
         assert_eq!(paid(&other, "AED"), None);

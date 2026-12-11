@@ -181,6 +181,10 @@ pub struct Setting {
 #[serde(default)]
 pub struct PaymentProvides {
     pub currencies: Vec<String>,
+    /// Its sessions are short-lived: the invoice keeps a stable Fiscenvo pay link, and each click on it
+    /// asks `payment_create` for a fresh session for what is due then (needs `jobs.background`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_demand: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -383,6 +387,10 @@ pub fn validate(m: &Manifest) -> Vec<(String, &'static str)> {
         }
         if !needs("payments.provider") {
             add("provides.payment".into(), "permission_missing");
+        }
+        // The customer's click comes while nobody is signed in: it runs on the background grant.
+        if pay.on_demand && !needs("jobs.background") {
+            add("provides.payment.on_demand".into(), "permission_missing");
         }
     }
     if m.provides.filing.is_some() && !needs("tax.file") {
@@ -686,5 +694,10 @@ mod tests {
         assert!(fields.contains(&"manifest.events:permission_missing".into()), "{fields:?}");
         assert!(fields.contains(&"manifest.schedules.0:invalid".into()), "{fields:?}");
         assert!(fields.contains(&"manifest.permissions.4.id:invalid".into()), "{fields:?}");
+        let mut m: Manifest = serde_json::from_value(manifest("k")).unwrap();
+        m.permissions.retain(|p| p.id != "jobs.background");
+        m.provides.payment.as_mut().unwrap().on_demand = true;
+        let fields: Vec<String> = validate(&m).into_iter().map(|(f, c)| format!("{f}:{c}")).collect();
+        assert_eq!(fields, ["manifest.provides.payment.on_demand:permission_missing"]);
     }
 }
