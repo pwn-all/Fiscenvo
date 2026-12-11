@@ -477,4 +477,30 @@ async fn marketplace_fees_skip_approvals_and_credits_mirror_recovery() {
     assert_eq!(num(&c["recoverable_percent"]), Decimal::ZERO, "{c}");
     let t = acc.ok("GET", &tb("2027-03-31"), None).await;
     assert_eq!((balance(&t, "1160"), balance(&t, "1300")), (Decimal::ZERO, Decimal::ZERO), "{t}");
+
+    // Fees recovered in part: their credit reverses exactly that share.
+    let s = acc.ok("POST", &format!("{mk}/import"), Some(fees("ST-3", "2027-04-10", "-100", "-5", Some("NF-3")))).await;
+    let fee3 = docs(&s["settlement"], "expense")[0]["id"].as_str().unwrap().to_string();
+    let mut e = ceo.ok("GET", &format!("{base}/expenses/{fee3}"), None).await;
+    e["recoverable_percent"] = json!("40");
+    ceo.ok("PUT", &format!("{base}/expenses/{fee3}"), Some(e)).await;
+    let s = acc.ok("POST", &format!("{mk}/import"), Some(fees("ST-4", "2027-04-20", "100", "5", None))).await;
+    let credit = docs(&s["settlement"], "expense_credit")[0]["id"].as_str().unwrap().to_string();
+    let c = acc.ok("GET", &format!("{base}/expenses/{credit}"), None).await;
+    assert_eq!(
+        (num(&c["recoverable_percent"]), num(&c["totals"]["recoverable_vat_aed"])),
+        (d("40"), d("-2.00")),
+        "{c}"
+    );
+    let t = acc.ok("GET", &tb("2027-04-30"), None).await;
+    assert_eq!(balance(&t, "1300"), Decimal::ZERO, "2.00 recovered, 2.00 reversed: {t}");
+
+    // Fees not in the books (an import left waiting for approval) are not what a credit mirrors.
+    let s = acc.ok("POST", &format!("{mk}/import"), Some(fees("ST-5", "2027-05-05", "-60", "-3", Some("NF-5")))).await;
+    let fee5: uuid::Uuid = docs(&s["settlement"], "expense")[0]["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE expenses SET approval = 'pending' WHERE id = $1").bind(fee5).execute(&db).await.unwrap();
+    let s = acc.ok("POST", &format!("{mk}/import"), Some(fees("ST-6", "2027-05-20", "60", "3", None))).await;
+    let credit = docs(&s["settlement"], "expense_credit")[0]["id"].as_str().unwrap().to_string();
+    let c = acc.ok("GET", &format!("{base}/expenses/{credit}"), None).await;
+    assert_eq!(num(&c["recoverable_percent"]), d("40"), "the latest booked fees: {c}");
 }

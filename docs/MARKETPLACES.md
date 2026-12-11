@@ -143,8 +143,10 @@ Otherwise the VAT is part of the cost (0% recoverable). When the invoice arrives
 later period.
 
 A **fee credit** (a supplier credit note) reverses input VAT only as far as the fees it gives back
-recovered it (Decree-Law Art. 61-62): it takes the recovery of the latest fees booked from the same
-marketplace's settlements, as that expense stands now, with or without a credit note number. Without
+recovered it (Decree-Law Art. 61-62): it takes the recoverable share (a percentage, partial ones
+included) of the latest fees booked from the same marketplace's settlements, as that expense stands now,
+with or without a credit note number. Fees waiting for approval or rejected are not in the books and are
+skipped. Without
 earlier fees in Fiscenvo it follows the rule above.
 
 A report without any VAT on its fees gets a warning: the expense is then *out of scope*,

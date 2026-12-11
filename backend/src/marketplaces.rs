@@ -143,6 +143,8 @@ struct Settlement {
     fee_vat: Decimal,
     other: Decimal,
     recoverable: bool,
+    /// A fee credit's recoverable share, mirrored from the latest booked fees (`None`: 100 or 0 by `recoverable`).
+    recoverable_percent: Option<Decimal>,
     fee_invoice: Option<String>,
     supplier_name: String,
     supplier_trn: Option<String>,
@@ -593,13 +595,15 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     }
     // The fees: one expense (a supplier credit note when the report gives more back than it charges).
     let mut recoverable = registered && fee_invoice.is_some() && (trn.is_some() || profile.supplier_trn.is_some());
+    let mut percent = None;
     if !sums.fees.is_zero() || !sums.fee_vat.is_zero() {
         let credit = sums.fees < Decimal::ZERO || (sums.fees.is_zero() && sums.fee_vat < Decimal::ZERO);
         if credit {
             // Fees given back reverse the input VAT their charge recovered (Decree-Law Art. 61-62), no more:
             // as the latest fees of this marketplace were treated; without any, as their document allows.
-            if let Some(recovered) = last_fee_recovered(st, ctx, &req.marketplace).await? {
-                recoverable = registered && recovered;
+            if let Some(p) = last_fee_recovered(st, ctx, &req.marketplace).await? {
+                let p = if registered { p } else { Decimal::ZERO };
+                (recoverable, percent) = (p > Decimal::ZERO, Some(p));
             }
         }
         let sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
@@ -658,6 +662,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         fee_vat: sums.fee_vat,
         other: sums.other,
         recoverable: recoverable && !sums.fee_vat.is_zero(),
+        recoverable_percent: percent,
         fee_invoice,
         supplier_name,
         supplier_trn: trn.or(profile.supplier_trn.clone()),
@@ -691,16 +696,20 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     Ok(Built { data, fingerprint, duplicate, overlaps: overlapping, warnings, settings })
 }
 
-/// Whether the latest fees booked from this marketplace's settlements recovered their input VAT, as the
-/// expense says now (its tax invoice may have been added since); `None` when there are none.
-async fn last_fee_recovered(st: &AppState, ctx: &CompanyCtx, marketplace: &str) -> AppResult<Option<bool>> {
+/// The share of input VAT the latest fees booked from this marketplace's settlements recovered, as the
+/// expense says now (its tax invoice may have been added since); `None` when there are none in the books.
+async fn last_fee_recovered(st: &AppState, ctx: &CompanyCtx, marketplace: &str) -> AppResult<Option<Decimal>> {
     let mut earlier: Vec<StoredSettlement> =
         load_all(st, ctx).await?.into_iter().filter(|s| s.data.marketplace == marketplace).collect();
     earlier.sort_by(|a, b| b.data.end.cmp(&a.data.end));
     for s in earlier {
         for id in s.data.steps.iter().filter(|x| x.kind == "expense" && x.vat > Decimal::ZERO).filter_map(|x| x.id) {
             match expenses::load_one(st, ctx, id).await {
-                Ok(e) => return Ok(Some(e.data.totals().recoverable_vat_aed > Decimal::ZERO)),
+                // Waiting for approval or rejected: not in the books, so nothing it recovered to reverse.
+                Ok(e) if e.approval.is_some() => continue,
+                Ok(e) => {
+                    return Ok(Some(if e.data.claims_vat() { e.data.recoverable_percent } else { Decimal::ZERO }));
+                }
                 Err(AppError::Api { code: "not_found", .. }) => continue,
                 Err(e) => return Err(e),
             }
@@ -862,7 +871,11 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                     net_amount: step.amount,
                     vat_amount: step.vat,
                     treatment: if step.vat.is_zero() { "out_of_scope" } else { "standard" }.into(),
-                    recoverable_percent: if s.recoverable { Decimal::ONE_HUNDRED } else { Decimal::ZERO },
+                    recoverable_percent: s.recoverable_percent.unwrap_or(if s.recoverable {
+                        Decimal::ONE_HUNDRED
+                    } else {
+                        Decimal::ZERO
+                    }),
                     payment_method: Some(METHOD.into()),
                     credit_note: credit,
                     ..Default::default()
