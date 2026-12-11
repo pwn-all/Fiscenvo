@@ -1708,7 +1708,7 @@ async fn submit(
             (v["status"].as_str().unwrap_or("submitted").to_string(), v, provider.provider.clone())
         }
         None => {
-            let (outcome, v) = submit_http(&st, &ctx, &provider, &idempotency, &body).await?;
+            let (outcome, v) = submit_http(&st, &provider, &idempotency, &body).await?;
             (outcome, v, "integrator".to_string())
         }
     };
@@ -1758,7 +1758,6 @@ async fn submit(
 /// Sends the return to the HTTP integrator bridge: its outcome (`submitted`, `filed`, `rejected`) and reply.
 async fn submit_http(
     st: &AppState,
-    ctx: &CompanyCtx,
     provider: &crate::company::AspSettings,
     idempotency: &str,
     body: &Value,
