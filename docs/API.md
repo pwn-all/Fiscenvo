@@ -93,7 +93,7 @@ AI phone calls and browser test calls ([CALLS.md](CALLS.md)). Placing and readin
 or higher; removing a number from the do-not-call list needs owner or admin.
 
 ```ts
-type CallInfo = { ai: boolean; phone: boolean /* Twilio configured */; realtime: boolean /* OpenAI or Google */;
+type CallInfo = { ai: boolean; phone: boolean /* Twilio configured */; realtime: boolean /* OpenAI, Google or xAI */;
                   hours: { start: number; end: number } /* UAE time */; max_minutes: number };
 type CallRow = { id: string; customer_id: string | null; provider: "twilio" | "browser";
                  status: "queued" | "ringing" | "in_progress" | "completed" | "busy" | "no_answer" | "failed" | "canceled";

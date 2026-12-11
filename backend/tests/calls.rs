@@ -109,8 +109,15 @@ async fn openai(mut ws: WebSocket, seen: Seen) {
             _ => {}
         }
         for o in out {
-            if ws.send(text(o)).await.is_err() {
-                return;
+            // Real APIs announce a function call twice: arguments done, then the output item.
+            let again = (o["type"] == "response.function_call_arguments.done").then(|| {
+                json!({ "type": "response.output_item.done", "item": { "type": "function_call",
+                        "name": o["name"], "call_id": o["call_id"], "arguments": o["arguments"] } })
+            });
+            for m in std::iter::once(o).chain(again) {
+                if ws.send(text(m)).await.is_err() {
+                    return;
+                }
             }
         }
     }
@@ -157,8 +164,8 @@ const SUMMARY: &str = r#"{"outcome":"promise_to_pay","summary":"The customer pro
 
 async fn fakes() -> Fakes {
     let (twilio, model): (Seen, Seen) = Default::default();
-    let (t1, t2, m1, m2, m3, m4) =
-        (twilio.clone(), twilio.clone(), model.clone(), model.clone(), model.clone(), model.clone());
+    let (t1, t2, m1, m2, m3, m4, m5) =
+        (twilio.clone(), twilio.clone(), model.clone(), model.clone(), model.clone(), model.clone(), model.clone());
     let router = Router::new()
         .route(
             "/2010-04-01/Accounts/{sid}/Calls.json",
@@ -186,6 +193,13 @@ async fn fakes() -> Fakes {
                     Json(json!({ "status": "completed", "output": [{ "type": "message", "role": "assistant",
                                  "content": [{ "type": "output_text", "text": SUMMARY }] }] }))
                 }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(_): Json<Value>| {
+                m5.lock().unwrap().push(json!({ "summary": "chat" }));
+                async { Json(json!({ "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": SUMMARY } }] })) }
             }),
         )
         .route(
@@ -349,6 +363,7 @@ async fn setup(tweak: impl FnOnce(&mut Config)) -> Option<Setup> {
     cfg.smtp_url = Some(smtp);
     cfg.ai_openai_url = fakes.url.clone();
     cfg.ai_google_url = fakes.url.clone();
+    cfg.ai_xai_url = fakes.url.clone();
     cfg.calls.twilio = Some(fiscenvo::calls::Twilio {
         sid: "AC0001".into(),
         token: "twilio-auth-token".into(),
@@ -615,7 +630,11 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
 
     // Providers without a realtime voice model are refused.
     s.ceo
-        .ok("PUT", &format!("{base}/ai"), Some(json!({ "provider": "xai", "api_key": "xai-test", "consent": true })))
+        .ok(
+            "PUT",
+            &format!("{base}/ai"),
+            Some(json!({ "provider": "anthropic", "api_key": "sk-ant-test", "consent": true })),
+        )
         .await;
     let (status, err) = s
         .ceo
@@ -807,6 +826,50 @@ async fn a_browser_test_call_with_gemini_live() {
     assert!(!timeline.to_string().contains("AI call"), "a test call stays off the customer's timeline");
 }
 
+#[tokio::test]
+async fn a_browser_test_call_with_grok_voice() {
+    let Some(mut s) = setup(|c| c.calls.twilio = None).await else { return };
+    let base = s.base.clone();
+    s.ceo
+        .ok("PUT", &format!("{base}/ai"), Some(json!({ "provider": "xai", "api_key": "xai-key", "consent": true })))
+        .await;
+    assert_eq!(s.ceo.ok("GET", &format!("{base}/calls/info"), None).await["realtime"], true);
+    let test = s
+        .ceo
+        .ok(
+            "POST",
+            &format!("{base}/calls/test"),
+            Some(json!({ "customer_id": s.customer, "goal": "Ask about the balance" })),
+        )
+        .await;
+    let (id, token) =
+        (test["id"].as_str().unwrap().parse::<Uuid>().unwrap(), test["token"].as_str().unwrap().to_string());
+    let got = phone_line(s.addr, test["stream"].as_str().unwrap(), &token, true).await;
+    // µ-law passes through unchanged, as with OpenAI.
+    assert!(got.iter().any(|v| v["event"] == "media" && v["media"]["payload"] == B64.encode([0x7fu8; 160])), "{got:?}");
+    assert!(got.iter().any(|v| v["event"] == "tool" && v["name"] == "get_account"));
+    wait_ended(&s.db, id).await;
+
+    let model = take(&s.fakes.model);
+    let session = &model[0]["session"];
+    assert_eq!(
+        (session["voice"].as_str(), session["turn_detection"]["type"].as_str()),
+        (Some("eve"), Some("server_vad"))
+    );
+    assert_eq!(session["audio"]["input"]["format"]["type"], "audio/pcmu");
+    assert_eq!(session["audio"]["output"]["format"]["type"], "audio/pcmu");
+    assert_eq!(session["audio"]["input"]["transcription"]["model"], "grok-transcribe");
+    assert!(session["tools"].as_array().unwrap().iter().any(|t| t["name"] == "get_account"));
+    // The call was announced twice and ran once.
+    let outputs =
+        model.iter().filter(|v| v["item"]["type"] == "function_call_output" && v["item"]["call_id"] == "c1").count();
+    assert_eq!(outputs, 1, "{model:?}");
+    assert!(model.iter().any(|v| v["summary"] == "chat"), "the summary uses xAI chat completions");
+    let d = s.ceo.ok("GET", &format!("{base}/calls/{id}"), None).await;
+    assert_eq!((d["provider"].as_str(), d["status"].as_str()), (Some("browser"), Some("completed")));
+    assert!(d["summary"].as_str().unwrap().contains("promised"));
+}
+
 // ---------------------------------------------------------------------------
 // Live: the real realtime models, with a synthesised customer voice
 // ---------------------------------------------------------------------------
@@ -817,12 +880,12 @@ fn says_amount(t: &str) -> bool {
     t.contains("1,050") || t.contains("1050") || t.contains("thousand") || t.contains("ألف")
 }
 
-/// A simulated phone call against the real OpenAI Realtime and Gemini Live models. The customer's
+/// A simulated phone call against the real OpenAI Realtime, Grok Voice and Gemini Live models. The customer's
 /// question is synthesised with Gemini TTS, converted to 8 kHz µ-law and played into the media stream;
 /// the test checks that the model read the account (a tool call), spoke, and left a transcript.
 ///
 /// ```sh
-/// LIVE_OPENAI_KEY=… LIVE_GOOGLE_KEY=… DATABASE_URL_TEST=… cargo test --test calls live_ -- --ignored --nocapture
+/// LIVE_OPENAI_KEY=… LIVE_XAI_KEY=… LIVE_GOOGLE_KEY=… DATABASE_URL_TEST=… cargo test --test calls live_ -- --ignored --nocapture
 /// ```
 #[tokio::test]
 #[ignore = "calls real realtime models: set LIVE_OPENAI_KEY and/or LIVE_GOOGLE_KEY (and LIVE_GOOGLE_KEY for the voice)"]
@@ -836,6 +899,7 @@ async fn live_simulated_call() {
     let Some(mut s) = setup(|c| {
         c.ai_openai_url = "https://api.openai.com".into();
         c.ai_google_url = "https://generativelanguage.googleapis.com".into();
+        c.ai_xai_url = "https://api.x.ai".into();
     })
     .await
     else {
@@ -865,6 +929,9 @@ async fn live_simulated_call() {
     let mut engines = vec![("google", google.clone())];
     if let Some(k) = openai {
         engines.insert(0, ("openai", k));
+    }
+    if let Ok(k) = std::env::var("LIVE_XAI_KEY") {
+        engines.insert(0, ("xai", k));
     }
     let mut all_ok = true;
     for (provider, key) in engines {

@@ -52,24 +52,25 @@ key), and the text is deleted when the call ends. Like the call token in the med
 is a secret in a URL: do not log query strings on `/api/calls/*` at a reverse proxy or load balancer.
 
 **Barge-in:** when the person speaks over the assistant, the queued audio is cleared on the phone line
-(Media Streams `clear`) and the model's response is cancelled (OpenAI `response.cancel`; Gemini Live
-interrupts itself and the server clears the line).
+(Media Streams `clear`) and the model's response is cancelled (OpenAI and xAI `response.cancel`; Gemini
+Live interrupts itself and the server clears the line).
 
 ## Setup
 
 Calls need two things: a realtime-capable AI provider for the company, and a telephony account for the
 server.
 
-**AI provider.** Settings → AI assistant must be **OpenAI** or **Google**. Other providers have no
-realtime voice model and are refused (`409 realtime_unsupported`).
+**AI provider.** Settings → AI assistant must be **OpenAI**, **Google** or **xAI**. Other providers have
+no realtime voice model and are refused (`409 realtime_unsupported`).
 
 | Provider | Model | Audio |
 | --- | --- | --- |
 | OpenAI | `gpt-realtime-2.1-mini` (Realtime API, WebSocket) | `audio/pcmu` both ways: the phone's µ-law passes through unchanged |
 | Google | `models/gemini-3.8-live` (Live API, WebSocket) | µ-law 8 kHz → PCM16 16 kHz in; PCM16 24 kHz → µ-law 8 kHz out, converted on the server |
+| xAI | `grok-voice-3.0` (Grok Voice, OpenAI Realtime event schema at `wss://api.x.ai/v1/realtime`) | `audio/pcmu` both ways, unchanged; voice `eve` |
 
 Transcription of the caller uses the provider's own (OpenAI `gpt-4o-mini-transcribe`, Gemini input
-transcription). The summary afterwards uses the company's normal text model.
+transcription, xAI `grok-transcribe`). The summary afterwards uses the company's normal text model.
 
 **Twilio Programmable Voice** (operator environment):
 

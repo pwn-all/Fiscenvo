@@ -182,7 +182,7 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   the assistant writes from your books, reads the replies through your mailbox and understands paid,
   promised, meeting, not interested or opt-out, then moves the deal or sets a task. Every message waits
   for approval unless you allow it to act within limits ([details](docs/OUTREACH.md)).
-- **AI phone calls** through Twilio with OpenAI Realtime or Gemini Live: the assistant says it is an AI,
+- **AI phone calls** through Twilio with OpenAI Realtime, Gemini Live or Grok Voice: the assistant says it is an AI,
   uses the facts in your books, records promises to pay and emails a payment link; transcripts are
   encrypted. Calling hours, a do-not-call list and attempt limits follow UAE telemarketing rules. Try it
   first as a test call in the browser ([details](docs/CALLS.md)).

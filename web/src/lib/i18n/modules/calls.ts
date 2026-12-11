@@ -19,7 +19,7 @@ export const en = {
 	'call.hang_up': 'Hang up',
 	'call.hours': 'Phone calls are placed between {start}:00 and {end}:00 UAE time, at most once a day per number, never to numbers on the do-not-call list.',
 	'call.no_phone': 'Phone calls are not set up on this server (the operator connects a Twilio account). You can still try a test call in the browser.',
-	'call.no_realtime': 'Calls need OpenAI or Google as the AI provider, for their realtime voice models. Change it in Settings → AI assistant.',
+	'call.no_realtime': 'Calls need OpenAI, Google or xAI (Grok) as the AI provider, for their realtime voice models. Change it in Settings → AI assistant.',
 	'call.no_ai': 'Turn on the AI assistant in Settings to use calls.',
 	'call.live': 'Live',
 	'call.connecting': 'Connecting…',
@@ -70,7 +70,7 @@ export const en = {
 	'err.call_rejected': 'This customer declined calls.',
 	'err.opted_out': 'This customer opted out of contact.',
 	'err.calls_not_configured': 'Phone calls are not set up on this server.',
-	'err.realtime_unsupported': 'Calls need OpenAI or Google as the AI provider.'
+	'err.realtime_unsupported': 'Calls need OpenAI, Google or xAI (Grok) as the AI provider.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -93,7 +93,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'call.hang_up': 'إنهاء المكالمة',
 	'call.hours': 'تُجرى المكالمات الهاتفية بين الساعة {start}:00 و{end}:00 بتوقيت الإمارات، مرة واحدة يوميًا على الأكثر لكل رقم، ولا تُجرى أبدًا إلى الأرقام المدرجة في قائمة عدم الاتصال.',
 	'call.no_phone': 'المكالمات الهاتفية غير مُعدّة على هذا الخادم (يربط المشغّل حساب Twilio). يمكنك تجربة مكالمة في المتصفح.',
-	'call.no_realtime': 'تحتاج المكالمات إلى OpenAI أو Google كمزوّد للذكاء الاصطناعي لنماذج الصوت الفوري. غيّره من الإعدادات ← المساعد الذكي.',
+	'call.no_realtime': 'تحتاج المكالمات إلى OpenAI أو Google أو xAI ‏(Grok) كمزوّد للذكاء الاصطناعي لنماذج الصوت الفوري. غيّره من الإعدادات ← المساعد الذكي.',
 	'call.no_ai': 'فعّل المساعد الذكي من الإعدادات لاستخدام المكالمات.',
 	'call.live': 'مباشر',
 	'call.connecting': 'جارٍ الاتصال…',
@@ -144,5 +144,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.call_rejected': 'رفض هذا العميل المكالمات.',
 	'err.opted_out': 'ألغى هذا العميل الاشتراك في التواصل.',
 	'err.calls_not_configured': 'المكالمات الهاتفية غير مُعدّة على هذا الخادم.',
-	'err.realtime_unsupported': 'تحتاج المكالمات إلى OpenAI أو Google كمزوّد للذكاء الاصطناعي.'
+	'err.realtime_unsupported': 'تحتاج المكالمات إلى OpenAI أو Google أو xAI ‏(Grok) كمزوّد للذكاء الاصطناعي.'
 };

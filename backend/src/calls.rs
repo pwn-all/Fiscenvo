@@ -43,6 +43,8 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 /// Realtime models, per AI provider. The text model of the same provider writes the summary.
 const OPENAI_REALTIME: &str = "gpt-realtime-2.1-mini";
 const GEMINI_LIVE: &str = "models/gemini-3.8-live";
+/// Grok Voice 3.0: the OpenAI Realtime event schema at `wss://api.x.ai/v1/realtime` (checked 11 Dec 2026).
+const XAI_REALTIME: &str = "grok-voice-3.0";
 /// What a call can end with (the model reports it with `log_outcome`).
 const OUTCOMES: &[&str] = &[
     "reached",
@@ -413,9 +415,10 @@ fn realtime(s: &AiSettings) -> AppResult<(&'static str, &'static str)> {
     match s.provider.as_str() {
         "openai" => Ok(("openai", OPENAI_REALTIME)),
         "google" => Ok(("google", GEMINI_LIVE)),
+        "xai" => Ok(("xai", XAI_REALTIME)),
         _ => Err(AppError::conflict(
             "realtime_unsupported",
-            "AI calls need OpenAI or Google as the AI provider (realtime voice)",
+            "AI calls need OpenAI, Google or xAI as the AI provider (realtime voice)",
         )),
     }
 }
@@ -856,7 +859,11 @@ type ModelWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStr
 
 async fn connect_model(st: &AppState, s: &AiSettings, engine: &str, model: &str) -> AppResult<ModelWs> {
     use tungstenite::client::IntoClientRequest;
-    let base = if engine == "openai" { &st.cfg.ai_openai_url } else { &st.cfg.ai_google_url };
+    let base = match engine {
+        "openai" => &st.cfg.ai_openai_url,
+        "xai" => &st.cfg.ai_xai_url,
+        _ => &st.cfg.ai_google_url,
+    };
     let url = reqwest::Url::parse(base).map_err(|_| AppError::internal("bad AI URL"))?;
     let host = url.host_str().unwrap_or_default().to_string();
     if url.scheme() != "https" && !(url.scheme() == "http" && config::is_local(&host)) {
@@ -865,14 +872,14 @@ async fn connect_model(st: &AppState, s: &AiSettings, engine: &str, model: &str)
     st.cfg.residency_check(&host)?;
     let ws_base = base.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
     let key = s.api_key.clone().unwrap_or_default();
-    let target = if engine == "openai" {
-        format!("{ws_base}/v1/realtime?model={model}")
-    } else {
+    let target = if engine == "google" {
         format!("{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+    } else {
+        format!("{ws_base}/v1/realtime?model={model}")
     };
     let mut req = target.into_client_request().map_err(|e| AppError::internal(format!("realtime request: {e}")))?;
     let (name, value) =
-        if engine == "openai" { ("authorization", format!("Bearer {key}")) } else { ("x-goog-api-key", key.clone()) };
+        if engine == "google" { ("x-goog-api-key", key.clone()) } else { ("authorization", format!("Bearer {key}")) };
     req.headers_mut().insert(name, value.parse().map_err(|_| AppError::internal("bad key header"))?);
     let (ws, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(req))
         .await
@@ -1191,16 +1198,23 @@ async fn converse(
             .iter()
             .map(|(n, d, p)| json!({ "type": "function", "name": n, "description": d, "parameters": p }))
             .collect();
-        tx.send(model_msg(json!({ "type": "session.update", "session": {
-            "type": "realtime", "instructions": rules, "tools": tools,
-            "audio": {
-                "input": { "format": { "type": "audio/pcmu" }, "turn_detection": { "type": "server_vad" },
-                           "transcription": { "model": "gpt-4o-mini-transcribe" } },
-                "output": { "format": { "type": "audio/pcmu" }, "voice": "marin" },
-            },
-        } })))
-        .await
-        .map_err(|e| ai_err(&format!("realtime send: {e}")))?;
+        // The phone's µ-law passes through unchanged both ways. xAI takes the voice and turn detection
+        // at the top of the session (its cookbook phone agent), OpenAI under `audio`.
+        let session = if engine == "xai" {
+            json!({ "instructions": rules, "tools": tools, "voice": "eve", "turn_detection": { "type": "server_vad" },
+                    "audio": { "input": { "format": { "type": "audio/pcmu" }, "transcription": { "model": "grok-transcribe" } },
+                               "output": { "format": { "type": "audio/pcmu" } } } })
+        } else {
+            json!({ "type": "realtime", "instructions": rules, "tools": tools,
+                    "audio": {
+                        "input": { "format": { "type": "audio/pcmu" }, "turn_detection": { "type": "server_vad" },
+                                   "transcription": { "model": "gpt-4o-mini-transcribe" } },
+                        "output": { "format": { "type": "audio/pcmu" }, "voice": "marin" },
+                    } })
+        };
+        tx.send(model_msg(json!({ "type": "session.update", "session": session })))
+            .await
+            .map_err(|e| ai_err(&format!("realtime send: {e}")))?;
     }
     let started = tokio::time::Instant::now();
     let deadline = started + Duration::from_secs(st.cfg.calls.max_seconds);
@@ -1212,6 +1226,8 @@ async fn converse(
     let (mut said_in, mut said_out) = (String::new(), String::new());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut line_ended = false;
+    // A function call is announced twice (arguments done, output item done); it runs once.
+    let mut calls_run: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         tokio::select! {
             msg = socket.recv() => {
@@ -1278,7 +1294,22 @@ async fn converse(
                     }
                     if e.get("goAway").is_some() { break; }
                 } else {
-                    match e["type"].as_str().unwrap_or_default() {
+                    let kind = e["type"].as_str().unwrap_or_default();
+                    let function_call = match kind {
+                        "response.function_call_arguments.done" => Some(&e),
+                        "response.output_item.done" if e["item"]["type"] == "function_call" => Some(&e["item"]),
+                        _ => None,
+                    };
+                    if let Some(c) = function_call.filter(|c| calls_run.insert(c["call_id"].as_str().unwrap_or_default().to_string())) {
+                        let name = c["name"].as_str().unwrap_or_default();
+                        let args: Value = serde_json::from_str(c["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+                        let out = run_tool(st, ctx, data, live, name, &args).await;
+                        tool_event(live, socket, name).await;
+                        to_model.push(json!({ "type": "conversation.item.create", "item": {
+                            "type": "function_call_output", "call_id": c["call_id"], "output": out.to_string() } }));
+                        to_model.push(json!({ "type": "response.create" }));
+                    }
+                    match kind {
                         "session.updated" => ready = true,
                         "input_audio_buffer.speech_started" => {
                             heard = true;
@@ -1307,15 +1338,6 @@ async fn converse(
                         "conversation.item.input_audio_transcription.completed" => {
                             let mut t = e["transcript"].as_str().unwrap_or_default().to_string();
                             flush(live, socket, "customer", &mut t).await;
-                        }
-                        "response.function_call_arguments.done" => {
-                            let name = e["name"].as_str().unwrap_or_default();
-                            let args: Value = serde_json::from_str(e["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-                            let out = run_tool(st, ctx, data, live, name, &args).await;
-                            tool_event(live, socket, name).await;
-                            to_model.push(json!({ "type": "conversation.item.create", "item": {
-                                "type": "function_call_output", "call_id": e["call_id"], "output": out.to_string() } }));
-                            to_model.push(json!({ "type": "response.create" }));
                         }
                         "error" => tracing::warn!("realtime model error on call {}: {}", live.id, e["error"]["message"]),
                         _ => {}
