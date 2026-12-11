@@ -3,22 +3,31 @@
 The catalogue holds what a company sells. Invoice lines can pick an item, which fills the
 description, unit, price, VAT category, item type and HS code. Goods can track stock: issued
 invoices take units out at weighted average cost and post cost of goods sold to the ledger.
+Stock is kept per location (warehouses, shops), moves between them with transfers, is checked
+with stock counts, and is reordered from reorder points through purchase orders.
 
-Code: `backend/src/items.rs`, migration `0006_items.sql`, UI `web/src/routes/c/[cid]/items`,
-`web/src/lib/components/Item*.svelte`, picker in `InvoiceEditor.svelte`.
+Code: `backend/src/items.rs` (catalogue, movements, valuation), `backend/src/inventory.rs`
+(locations, transfers, counts, reorder, valuation report), migrations `0006_items.sql` and
+`0057_inventory.sql`, UI `web/src/routes/c/[cid]/items`, `web/src/routes/c/[cid]/inventory`,
+`web/src/lib/components/Item*.svelte` and `Stock*.svelte`, pickers in `InvoiceEditor.svelte` and `PoForm.svelte`.
 
 ## Data and encryption
 
 | Table | Plaintext | Encrypted (`data`, company key, AAD `table:id`) |
 | ----- | --------- | ----------------------------------------------- |
-| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, HS code, cost, stock flags, archived |
-| `stock_movements` | id, company, item id, timestamp | kind, date, quantity, unit cost, linked expense, reason |
+| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, HS code, cost, stock flags, reorder points, preferred supplier, archived |
+| `stock_movements` | id, company, item id, timestamp | kind, date, quantity, unit cost, linked expense, reason, location |
+| `stock_locations` | id, company, `main` flag, timestamps | name, code, address, archived |
+| `stock_transfers` | id, company, number (`TR-00001`), status, timestamps | locations, lines, dates, notes, creator |
+| `stock_counts` | id, company, number (`SC-00001`), status, timestamps | location, date, lines (book and counted quantities), notes, who submitted and approved, adjustments |
+| `inventory_settings` | company | default location of the company and per member |
 
-Both columns are re-encrypted on key rotation (`items::ROTATED`). Items are archived, never
-deleted, so past invoices and stock history stay explainable.
+All `data` columns are re-encrypted on key rotation (`items::ROTATED`, `inventory::ROTATED`). Items and
+locations are archived, never deleted, so past invoices and stock history stay explainable.
 
 Invoice lines gained an optional `item_id`. Free-text lines keep working; an unknown or
-untracked `item_id` is ignored by inventory.
+untracked `item_id` is ignored by inventory. Invoices and credit notes carry an optional `location_id`
+(encrypted in the document; see [Locations](#locations)).
 
 ## API
 
@@ -33,7 +42,8 @@ All routes are under `/api/companies/:cid`. Reading needs any role; changes need
 | GET | `/items/:id` | – | `Item & { movements: Movement[] }` (newest first) |
 | PUT | `/items/:id` | `ItemData` | the item with movements |
 | POST | `/items/:id/movements` | `MovementData` | `201`, the item with movements |
-| GET | `/stock` | – | `{ items, low_stock, total_value }` for stock-tracked items |
+| GET | `/items/:id/movements?location=&format=` | – | `Movement[]` newest first, at one location when given; `format=csv\|xlsx\|pdf` downloads it |
+| GET | `/stock` | – | `{ items, low_stock, total_value }` for stock-tracked items (each with `locations` and `in_transit`) |
 
 ```ts
 type ItemData = {
@@ -48,30 +58,45 @@ type ItemData = {
   hs_code?: string;             // 4–12 digits (dots and spaces are stripped)
   cost?: string;                // AED per unit: default for receipts, average before the first receipt
   track_stock: boolean;         // goods only
-  reorder_level?: string;
+  reorder_level?: string;       // overall reorder point on all stock
+  reorder_quantity?: string;    // what to order there (default: the level)
+  reorder?: { location_id: string; level: string; quantity?: string }[]; // per location; replace the overall point
+  supplier?: Supplier;          // preferred supplier { name, trn?, email?, country, address? } (PURCHASING.md)
+  excise?: ExciseItem;          // excise goods: category, designated retail price… (EXCISE.md); needs track_stock
   archived: boolean;
 };
 type Item = ItemData & { id; created_at; updated_at;
-  stock: { on_hand: string; average: string; value: string; low: boolean } | null };
+  stock: { on_hand: string; average: string; value: string; low: boolean;
+           locations: Record<string, string>; in_transit: string } | null };   // units per location id
 type MovementData = { kind: 'opening' | 'receipt' | 'adjustment'; date: 'YYYY-MM-DD'; quantity: string;
   unit_cost?: string;           // AED, required for opening and receipts
   expense_id?: string;          // receipts: the purchase it came with
-  reason?: string };            // required for adjustments
-type Movement = { date; kind: 'opening' | 'receipt' | 'adjustment' | 'return' | 'sale'; quantity /* signed */;
-  unit_cost; value /* signed AED change of stock */; on_hand; average; source_id; reference };
+  reason?: string;              // required for adjustments
+  location_id?: string;         // default: the member's default location
+  excise?: string;              // excise goods: 'import' | 'production' (receipts); 'input' | 'consumed' |
+                                // 'lost' | 'destroyed' (negative adjustments) — EXCISE.md "Taxable events"
+  permit_no?: string };         // customs declaration of an import (≤ 20)
+type Movement = { date; kind: 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale';
+  quantity /* signed */; unit_cost; value /* signed AED change of stock */; on_hand; average;
+  location_id; location_on_hand /* units at that location after it */; source_id; reference };
 ```
 
 `409 stock_not_tracked` when recording a movement for an item without stock tracking.
 
 ## Valuation
 
-Weighted moving average, in AED, per item:
+Weighted moving average, in AED, per item, for the whole company (IAS 2.25 allows a weighted average
+cost formula; one average per item keeps the Inventory account equal to the valuation):
 
 - Stored movements: opening stock and receipts (in, at their unit cost) and adjustments (signed,
   at the current average).
 - Derived movements: every **issued** invoice line with the item takes units out on the issue
   date; credit notes bring them back. Drafts never move stock.
-- Same-day order: opening, receipts, adjustments, returns, sales.
+- Transfers move units between locations and change neither the company's stock nor its value.
+- Excise on goods that stay in stock and the cost of digital tax stamps are added to the value of the
+  units on hand (value-only `excise` and `stamps` movements, IAS 2.10–11; [EXCISE.md](EXCISE.md#ledger)).
+  With no units on hand they stay an expense.
+- Same-day order: opening, receipts, transfers, adjustments, returns, sales.
 - Selling or writing off the last units clears the value exactly, so no cents linger.
 - Before the first receipt, sales are valued at the catalogue `cost` (zero when absent).
 - Negative stock is allowed (invoices can precede receipts); the next receipt resets the average.
@@ -85,9 +110,116 @@ Weighted moving average, in AED, per item:
 | Receipt without an expense | 1200 Inventory | 2000 Payables |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Credit note return | 1200 Inventory | 5000 Cost of sales |
-| Adjustment up / down | 1200 / 5100 Stock adjustments | 5100 / 1200 |
+| Adjustment up / down (also stock count differences) | 1200 / 5100 Stock adjustments | 5100 / 1200 |
+| Excise capitalised (import, production, release from a designated zone to an own location) | 1200 Inventory | 5150 Excise tax |
+| Excise deducted on duty-paid goods brought into a designated zone | 5150 Excise tax | 1200 Inventory |
+| Digital tax stamps capitalised | 1200 Inventory | 5160 Digital tax stamps |
+| Transfer | – | – |
 
 Every posting balances; the 1200 balance equals the stock valuation (unit-tested).
+
+## Locations
+
+Every company has a **main location**, created on first use. Everything recorded before locations
+existed (opening stock, receipts, adjustments, issued invoices without a location) belongs to it, so
+existing data stays valid. It can be renamed (unnamed, the app shows "Main location") but not archived.
+Admins add more locations (name, short code, address) and archive ones no longer used; archived
+locations keep their stock and history but are not offered for new documents.
+
+Units are kept per location; cost is not: a location's value is its quantity × the item's average,
+and the valuation report gives the rounding rest to the largest part so the parts add up exactly.
+
+**Default location.** A document that names no location uses, in order: the member's own default,
+the company default, the main location (archived defaults are skipped). Admins set them under
+Inventory → Locations. Where each document takes its location:
+
+| Document | Location |
+| -------- | -------- |
+| Invoice, credit note | `location_id` on the document ("Ships from" / "Returned to" in the editor when there are several locations and a stock item); set on issue when a line has an item: the given one if active (else `422 location_id`), otherwise the issuer's default. A credit note made from an invoice starts with the invoice's location. |
+| Receipt, opening, adjustment | `location_id` on the movement, else the member's default |
+| Purchase order | `location_id` ("Deliver to"); receiving may override it, else the receiver's default |
+| Stock count | its location |
+
+**For other modules (POS).** `inventory::location_for(st, ctx, explicit)` resolves the location of a
+sale or receipt for the signed-in member: a register passes its own location as `explicit` (it must be
+active), or `None` for the member's default. An invoice issued with `location_id` set takes stock from
+there.
+
+| Method | Path | Role | |
+| ------ | ---- | ---- | - |
+| GET | `/stock/locations` | viewer | `{ locations: Location[], default_location_id }` (this member's default), main first |
+| POST | `/stock/locations` | admin | `{ name, code?, address?, designated_zone?, zone_customs? }` → `201 Location` |
+| PUT | `/stock/locations/:id` | admin | `{ name, code?, address?, designated_zone?, zone_customs?, archived }`; `422 archived` for the main location; `409 excise_filed` when the designated-zone status would change after an excise return was filed |
+
+A location with `designated_zone` (the FTA zone number, ≤ 20) is a designated zone for excise: goods held
+there are duty suspended ([EXCISE.md](EXCISE.md)). `zone_customs`: releases from it go through customs.
+| GET / PUT | `/stock/settings` | viewer / admin | `{ default_location_id?, member_locations: { [user_id]: location_id } }` |
+
+## Transfers
+
+Draft → sent → received, or cancelled (from draft or sent). Only drafts are edited. Sending takes the
+units out of the source on the sent date; receiving puts them into the destination on the received
+date (not before the sent date). In between they are **in transit**: still the company's stock and
+value, at no location. Transfers have no ledger effect. Negative stock is allowed, as for invoices.
+
+| Method | Path | Role | |
+| ------ | ---- | ---- | - |
+| GET / POST | `/stock/transfers` | viewer / accountant | List (newest first); create a draft `{ from_location_id, to_location_id, lines: [{ item_id, quantity }], notes? }` (1–200 lines, stock items, two different active locations) |
+| GET / PUT | `/stock/transfers/:id` | viewer / accountant | Read; edit a draft |
+| POST | `/stock/transfers/:id/send` · `/receive` · `/cancel` | accountant | `{ date? }` (default today); `409 status` when not possible |
+
+## Stock counts
+
+A count sheet for one location, full (every active stock item plus anything still held there) or for
+chosen items. Book quantities are as at the end of the count date and refresh until approval, so
+sales issued meanwhile are taken into account. Counters enter what they found (empty = not counted,
+no change), submit, and an **admin or the owner approves**: each difference becomes a stock
+adjustment at the location on the count date, valued at the average cost and posted Dr/Cr 1200
+Inventory against 5100 Stock adjustments. Approval is refused for a date in a filed VAT period
+(`409 period_locked`) and happens once (`409 status`). Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
+given away rather than lost can be a deemed supply (Federal Decree-Law No. 8 of 2017, Art. 11), so invoice
+those instead of writing them off.
+
+| Method | Path | Role | |
+| ------ | ---- | ---- | - |
+| GET / POST | `/stock/counts` | viewer / accountant | Summaries; create `{ location_id, date? (≤ today), item_ids?: [] (empty: full count), notes? }` |
+| GET / PUT | `/stock/counts/:id` | viewer / accountant | The count with `lines[]: { item_id, name, sku, unit_code, expected, counted, variance, variance_value }` and `variance_value`; a draft takes `{ lines: [{ item_id, counted }], notes? }` |
+| POST | `/stock/counts/:id/submit` · `/cancel` | accountant | Draft → submitted (something counted); draft or submitted → cancelled |
+| POST | `/stock/counts/:id/approve` · `/reject` | admin | Submitted → approved (adjustments recorded) or back to draft |
+| GET | `/stock/counts/:id/sheet?format=csv\|xlsx\|pdf` | viewer | The count sheet: item, SKU, unit, book quantity, counted, difference |
+
+## Reorder points
+
+An item has an overall reorder point (`reorder_level`, on all its stock including transit) or points per
+location (`reorder`), which replace the overall one. An item is **low** when stock at the point's scope is
+at or below the level. The quantity to suggest is the point's quantity (default: the level itself), and at
+least what brings stock plus open orders back to the level; nothing when open purchase orders (drafts,
+sent, partly received: what is still to arrive, at their delivery location) already do. Low items show on
+the dashboard and under Inventory → Reorder, grouped by preferred supplier.
+
+"Create purchase orders" makes **draft** purchase orders through the purchasing module: one per supplier
+and delivery location, in AED at the catalogue cost (else the average), VAT category S unless the item is
+Z, E or O. Every order is validated before any is saved. They are then reviewed, sent and received as
+usual ([PURCHASING.md](PURCHASING.md)).
+
+| Method | Path | Role | |
+| ------ | ---- | ---- | - |
+| GET | `/stock/reorder` | viewer | `{ suggestions: [{ item_id, name, sku, unit_code, location_id (null: overall), on_hand, on_order, level, quantity, unit_cost, supplier }] }` |
+| POST | `/stock/reorder/orders` | accountant | `{ lines: [{ item_id, location_id?, quantity, supplier? }] }` (supplier default: the item's preferred one, else `422 lines.<i>.supplier`) → `201 { purchase_orders: PoSummary[] }` |
+
+## Valuation report
+
+`GET /stock/valuation?date=&location=&format=` (viewer): every stock item's quantity, average cost and
+value per location **as at the end of a date** (default today), units in transit as their own rows,
+totals per location and overall. With `format=csv|xlsx|pdf` it downloads the same table (with a total
+row) through the shared report export. The movement history of one item downloads the same way from
+`/items/:id/movements`.
+
+```ts
+{ date; location_id: string | null;
+  rows: { item_id; name; sku; unit_code; location_id: string | null /* null: in transit */; quantity; average; value }[];
+  locations: { id; name; value }[]; in_transit: string; total_value: string }
+```
 
 ## AI-assisted entry
 
@@ -109,13 +241,20 @@ table and saves them (`/items/bulk`).
 | `get_stock` | read | viewer |
 | `create_item` | write | accountant |
 | `suggest_items` (no save) | write | accountant |
-| `record_stock_receipt` | write | accountant |
-| `adjust_stock` | write | accountant |
+| `record_stock_receipt` (optional `location`) | write | accountant |
+| `adjust_stock` (optional `location`) | write | accountant |
+| `get_stock_valuation` (date, location) | read | viewer |
+| `get_reorder_suggestions` | read | viewer |
+| `create_stock_transfer` (a draft; sending and receiving stay in the app) | write | accountant |
+
+Stock counts are approved by people in the app only.
 
 Items can be referred to by id, exact name or SKU. Action cards link to `/c/:cid/items?open=:id`.
 
 ## Limits
 
 - Stock is valued in AED only; receipts in foreign currency must be converted by the user.
-- No per-warehouse locations, batches or serial numbers.
+- One average cost per item for the whole company, not per location (landed cost differences between
+  locations are not tracked).
+- No batches, expiry dates or serial numbers; no bins inside a location.
 - Stock does not post from purchase lines automatically: record a receipt and link the expense.

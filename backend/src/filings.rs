@@ -24,7 +24,7 @@ use crate::error::{AppError, AppResult};
 use crate::expenses::{self, StoredExpense};
 use crate::invoices::{self, Stored};
 use crate::validate::{self as v, Errors, Input};
-use crate::{AppState, asp, corporate_tax, ledger, mail, qfzp, rfc3339, transfer_pricing};
+use crate::{AppState, asp, corporate_tax, excise, ledger, mail, qfzp, rfc3339, transfer_pricing};
 
 // ---------------------------------------------------------------------------
 // Calendar
@@ -45,7 +45,7 @@ fn last_of(index: i32) -> Date {
 
 /// FTA deadlines falling on the UAE weekend (Saturday, Sunday) move to Monday.
 // shortcut: public holidays are not shifted; add the official holiday calendar when it is published as data.
-fn business_day(d: Date) -> Date {
+pub(crate) fn business_day(d: Date) -> Date {
     match d.weekday() {
         Weekday::Saturday => d + Duration::days(2),
         Weekday::Sunday => d + Duration::days(1),
@@ -711,24 +711,50 @@ pub fn aad_for(company: Uuid, kind: &str, start: Date) -> String {
     filing_aad(company, kind, start)
 }
 
+/// `(start, end, paid on)` of the filed returns of `kind` with a payment date (the Excise FAF's TaxPaymentDate).
+pub(crate) async fn paid_periods(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<(Date, Date, Date)>> {
+    let rows = sqlx::query(
+        "SELECT period_start, period_end, data FROM filings WHERE company_id = $1 AND kind = $2 AND status = 'filed'",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let start: Date = r.get("period_start");
+        let aad = filing_aad(ctx.id, kind, start);
+        let plain = crate::crypto::decrypt(&ctx.dek, aad.as_bytes(), &r.get::<Vec<u8>, _>("data"))
+            .map_err(|_| AppError::internal(format!("cannot decrypt {aad} (wrong key or tampered data)")))?;
+        let data: FilingData =
+            serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
+        if let Some(paid) = data.filing.and_then(|f| f.paid_at).as_deref().and_then(v::parse_date) {
+            out.push((start, r.get("period_end"), paid));
+        }
+    }
+    Ok(out)
+}
+
 async fn require_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
     settings(&st.db, ctx.id)
         .await?
         .ok_or_else(|| AppError::conflict("tax_settings_missing", "Set up the tax calendar first"))
 }
 
-/// Resolves `kind` and `start` from the URL into a real period of this company.
-async fn resolve(st: &AppState, ctx: &CompanyCtx, kind: &str, start: &str) -> AppResult<(Settings, Period)> {
-    if kind != "vat" && kind != "ct" {
-        return Err(AppError::not_found());
-    }
-    let s = require_settings(st, ctx).await?;
+/// Resolves `kind` and `start` from the URL into a real period of this company. Excise periods are
+/// calendar months of an excise-registered company and need no tax calendar.
+async fn resolve(st: &AppState, ctx: &CompanyCtx, kind: &str, start: &str) -> AppResult<Period> {
     let date = v::parse_date(start).ok_or_else(AppError::not_found)?;
-    let p = period_of(kind, &s, date);
+    let p = match kind {
+        "vat" | "ct" => period_of(kind, &require_settings(st, ctx).await?, date),
+        "excise" if excise::load_profile(st, ctx).await?.registered => excise::period(date),
+        "excise" => return Err(AppError::conflict("excise_not_registered", "Set up the excise registration first")),
+        _ => return Err(AppError::not_found()),
+    };
     if p.start != date {
         return Err(AppError::not_found());
     }
-    Ok((s, p))
+    Ok(p)
 }
 
 async fn load(st: &AppState, ctx: &CompanyCtx, kind: &str, p: Period) -> AppResult<Ctx> {
@@ -790,10 +816,10 @@ async fn save(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
 
 async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, Vec<Check>, Inputs)> {
     let inp = inputs(st, ctx, &f.period).await?;
-    let (fig, checks) = if f.kind == "vat" {
-        vat_figures(&ctx.profile(&st.db).await?, &inp, &f.data.adjustments, f.data.refund_requested)
-    } else {
-        ct_figures(st, ctx, f, &inp).await?
+    let (fig, checks) = match f.kind.as_str() {
+        "vat" => vat_figures(&ctx.profile(&st.db).await?, &inp, &f.data.adjustments, f.data.refund_requested),
+        "excise" => excise::figures(st, ctx, &f.period, &f.data.adjustments).await?,
+        _ => ct_figures(st, ctx, f, &inp).await?,
     };
     Ok((fig, checks, inp))
 }
@@ -824,7 +850,11 @@ pub(crate) async fn ct_choices(
 }
 
 fn checklist_items(kind: &str) -> &'static [&'static str] {
-    if kind == "vat" { &VAT_CHECKLIST } else { &CT_CHECKLIST }
+    match kind {
+        "vat" => &VAT_CHECKLIST,
+        "excise" => &excise::CHECKLIST,
+        _ => &CT_CHECKLIST,
+    }
 }
 
 /// Approved figures as this version writes them, to compare with live ones: CT snapshots approved before
@@ -1117,8 +1147,9 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         notices.push(json!({ "code": "einvoicing_golive", "date": golive.to_string() }));
     }
 
+    let excise_list = excise_periods(st, ctx, today).await?;
     let Some(s) = settings(&st.db, ctx.id).await? else {
-        return Ok(json!({ "configured": false, "vat": [], "ct": [], "notices": notices }));
+        return Ok(json!({ "configured": false, "vat": [], "ct": [], "excise": excise_list, "notices": notices }));
     };
     let statuses: BTreeMap<(String, Date), String> =
         sqlx::query("SELECT kind, period_start, status FROM filings WHERE company_id = $1")
@@ -1146,7 +1177,36 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         }
         out
     };
-    Ok(json!({ "configured": true, "vat": list("vat", 5), "ct": list("ct", 2), "notices": notices }))
+    Ok(
+        json!({ "configured": true, "vat": list("vat", 5), "ct": list("ct", 2), "excise": excise_list, "notices": notices }),
+    )
+}
+
+/// The last excise months (the current one first) of a registered company, from its registration on.
+async fn excise_periods(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<Vec<Value>> {
+    let profile = excise::load_profile(st, ctx).await?;
+    let Some(from) = profile.registered_from.as_deref().and_then(v::parse_date).filter(|_| profile.registered) else {
+        return Ok(Vec::new());
+    };
+    let statuses: BTreeMap<Date, String> =
+        sqlx::query("SELECT period_start, status FROM filings WHERE company_id = $1 AND kind = 'excise'")
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?
+            .iter()
+            .map(|r| (r.get("period_start"), r.get("status")))
+            .collect();
+    let mut out = Vec::new();
+    let mut cursor = today;
+    for _ in 0..4 {
+        let p = excise::period(cursor);
+        if p.end < from {
+            break;
+        }
+        out.push(summary("excise", &p, statuses.get(&p.start).map_or("open", String::as_str), today));
+        cursor = p.start - Duration::days(1);
+    }
+    Ok(out)
 }
 
 async fn read(
@@ -1154,7 +1214,7 @@ async fn read(
     ctx: CompanyCtx,
     Path((_, kind, start)): Path<(Uuid, String, String)>,
 ) -> AppResult<Json<Value>> {
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     plugin_status(&st, &ctx, &mut f).await;
     Ok(Json(render(&st, &ctx, &f).await?))
@@ -1207,7 +1267,7 @@ pub async fn filing_data(st: &AppState, ctx: &CompanyCtx, kind: &str, start: Opt
             period_of(kind, &s, period_of(kind, &s, today()).start - Duration::days(1)).start.to_string()
         }
     };
-    let (_, p) = resolve(st, ctx, kind, &start).await?;
+    let p = resolve(st, ctx, kind, &start).await?;
     let f = load(st, ctx, kind, p).await?;
     render(st, ctx, &f).await
 }
@@ -1241,14 +1301,20 @@ async fn update(
     Input(req): Input<UpdateIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
     let mut e = Errors::default();
     let max = Decimal::from(1_000_000_000_000i64);
     for (k, val) in &req.adjustments {
         let field = format!("adjustments.{k}");
-        if kind == "vat" {
+        if kind == "excise" {
+            if !excise::ADJUSTABLE.contains(&k.as_str()) {
+                e.add(field, "invalid");
+            } else {
+                e.decimal(&field, *val, Decimal::ZERO, max, 2); // stockpiling and extra deductions are amounts
+            }
+        } else if kind == "vat" {
             if !VAT_ADJUSTABLE.contains(&k.as_str()) {
                 e.add(field, "invalid");
             } else if EMIRATE_BOXES.iter().any(|(b, _)| b == k) && *val > Decimal::ZERO {
@@ -1299,7 +1365,7 @@ pub async fn request_review(
     Path((_, kind, start)): Path<(Uuid, String, String)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
     f.status = "in_review".into();
@@ -1328,7 +1394,7 @@ async fn confirm(
     Input(req): Input<ConfirmIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
     if !checklist_items(&kind).contains(&req.item.as_str()) {
@@ -1363,7 +1429,7 @@ pub async fn approve(
     Path((_, kind, start)): Path<(Uuid, String, String)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
     let missing: Vec<&&str> =
@@ -1392,7 +1458,7 @@ async fn reopen(
     Path((_, kind, start)): Path<(Uuid, String, String)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     if f.status == "filed" {
         return Err(AppError::conflict(
@@ -1462,7 +1528,7 @@ async fn get_classification(
     ctx: CompanyCtx,
     Path((_, start)): Path<(Uuid, String)>,
 ) -> AppResult<Json<Value>> {
-    let (_, p) = resolve(&st, &ctx, "ct", &start).await?;
+    let p = resolve(&st, &ctx, "ct", &start).await?;
     let f = load(&st, &ctx, "ct", p).await?;
     Ok(Json(classification(&st, &ctx, &f).await?))
 }
@@ -1486,7 +1552,7 @@ async fn put_classification(
     Json(req): Json<ClassifyIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let (_, p) = resolve(&st, &ctx, "ct", &start).await?;
+    let p = resolve(&st, &ctx, "ct", &start).await?;
     let mut f = load(&st, &ctx, "ct", p).await?;
     editable(&f)?;
     let mut e = Errors::default();
@@ -1541,7 +1607,7 @@ async fn export_tp(
     Path((_, start)): Path<(Uuid, String)>,
     Query(q): Query<ExportQuery>,
 ) -> AppResult<Response> {
-    let (_, p) = resolve(&st, &ctx, "ct", &start).await?;
+    let p = resolve(&st, &ctx, "ct", &start).await?;
     let f = load(&st, &ctx, "ct", p).await?;
     let shown = render(&st, &ctx, &f).await?;
     let schedule: transfer_pricing::Schedule = serde_json::from_value(shown["ct"]["transfer_pricing"].clone())
@@ -1573,7 +1639,7 @@ async fn mark_filed(
     Input(req): Input<FiledIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     if f.status != "approved" && f.status != "submitted" {
         return Err(AppError::conflict("conflict", "Approve the filing first"));
@@ -1603,6 +1669,14 @@ async fn mark_filed(
     Ok(Json(render(&st, &ctx, &f).await?))
 }
 
+fn form_name(kind: &str) -> &'static str {
+    match kind {
+        "vat" => "VAT201",
+        "excise" => "EX200",
+        _ => "CT",
+    }
+}
+
 fn vat_label(b: &str) -> &'static str {
     VAT_LABELS.iter().find(|(id, _)| *id == b).map(|(_, l)| *l).unwrap_or("")
 }
@@ -1614,15 +1688,21 @@ async fn export_json(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Valu
     let mut figures = rendered[f.kind.as_str()].clone();
     if let Some(boxes) = figures.get_mut("boxes").and_then(Value::as_array_mut) {
         for b in boxes {
-            let label = vat_label(b["box"].as_str().unwrap_or_default());
+            let id = b["box"].as_str().unwrap_or_default();
+            let label = if f.kind == "excise" {
+                excise::BOX_LABELS.iter().find(|(k, _)| *k == id).map_or("", |(_, l)| *l)
+            } else {
+                vat_label(id)
+            };
             b["label"] = json!(label);
         }
     }
     Ok(json!({
-        "form": if f.kind == "vat" { "VAT201" } else { "CT" },
+        "form": form_name(&f.kind),
         "generator": crate::version::product(),
         "generated_at": rfc3339(OffsetDateTime::now_utc()),
-        "taxpayer": { "legal_name": profile.legal_name, "trn": profile.trn, "ct_trn": profile.ct_trn, "tin": profile.tin },
+        "taxpayer": { "legal_name": profile.legal_name, "trn": profile.trn, "ct_trn": profile.ct_trn, "tin": profile.tin,
+                      "excise_trn": if f.kind == "excise" { excise::load_profile(st, ctx).await?.trn } else { None } },
         "period": { "start": rendered["period_start"], "end": rendered["period_end"], "due": rendered["due_date"] },
         "currency": "AED",
         "status": rendered["status"],
@@ -1653,11 +1733,14 @@ async fn export(
     Path((_, kind, start)): Path<(Uuid, String, String)>,
     Query(q): Query<ExportQuery>,
 ) -> AppResult<Response> {
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let f = load(&st, &ctx, &kind, p).await?;
     let doc = export_json(&st, &ctx, &f).await?;
-    let name = format!("{}-{}-{}", if kind == "vat" { "VAT201" } else { "CT" }, p.start, p.end);
+    let name = format!("{}-{}-{}", form_name(&kind), p.start, p.end);
     ctx.audit(&st.db, "filing.exported", json!({ "kind": kind, "period_start": start })).await;
+    if kind == "excise" && q.format.as_deref().is_some_and(|x| x != "json") {
+        return excise::export_table(q.format.as_deref().unwrap_or_default(), &name, &p, &doc["figures"]).await;
+    }
     if q.format.as_deref() == Some("csv") {
         let mut out = String::new();
         if kind == "vat" {
@@ -1704,7 +1787,7 @@ async fn submit(
     Path((_, kind, start)): Path<(Uuid, String, String)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     if f.status != "approved" {
         return Err(AppError::conflict("conflict", "Approve the filing first"));
@@ -1838,7 +1921,7 @@ async fn ai_review(
     Path((_, kind, start)): Path<(Uuid, String, String)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let (_, p) = resolve(&st, &ctx, &kind, &start).await?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
     let f = load(&st, &ctx, &kind, p).await?;
     not_filed(&f)?;
     let settings = ai::load(&st, &ctx).await?;
@@ -1882,7 +1965,11 @@ async fn ai_review(
         docs.truncate(300);
     }
     let payload = json!({
-        "filing": if kind == "vat" { "UAE VAT return (VAT 201)" } else { "UAE Corporate Tax computation" },
+        "filing": match kind.as_str() {
+            "vat" => "UAE VAT return (VAT 201)",
+            "excise" => "UAE Excise Tax return (EX200) with its declarations",
+            _ => "UAE Corporate Tax computation",
+        },
         "period": { "start": p.start.to_string(), "end": p.end.to_string() },
         "figures": fig, "automatic_checks": checks, "sales_documents": docs_inv, "purchase_documents": docs_exp,
     });

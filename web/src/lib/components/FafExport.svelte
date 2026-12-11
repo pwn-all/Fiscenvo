@@ -10,9 +10,13 @@
 	type Part = { lines: number; ok: boolean } & Record<string, string | number | boolean>;
 	type Problem = { line: number; field: string; error: string };
 	type FileCheck = { ok: boolean; problems: number; errors: Problem[] };
-	type Summary = { supplies: Part; purchases: Part; ledger: Part; file: FileCheck; ok: boolean; warnings: string[] };
+	// `file`: the VAT FAF read back against Appendix 5; `stock`: the Excise FAF's Stock File.
+	type Summary = { supplies: Part; purchases: Part; ledger: Part; file?: FileCheck; stock?: Part; ok: boolean; warnings: string[] };
 
-	let { cid }: { cid: string } = $props();
+	// `excise`: the company is registered for excise and can also export the Excise Tax FAF (Appendix 6).
+	let { cid, excise = false }: { cid: string; excise?: boolean } = $props();
+	let tax = $state<'vat' | 'excise'>('vat');
+	const path = $derived(tax === 'excise' ? 'faf/excise' : 'faf');
 
 	// Default to the last full calendar quarter.
 	const [y, m] = today().split('-').map(Number) as [number, number];
@@ -29,7 +33,7 @@
 	async function check() {
 		busy = true;
 		try {
-			summary = await get<Summary>(`/api/companies/${cid}/faf/check${query}`);
+			summary = await get<Summary>(`/api/companies/${cid}/${path}/check${query}`);
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -40,7 +44,7 @@
 	async function download() {
 		busy = true;
 		try {
-			const res = await get<{ name: string; content: string; summary: Summary }>(`/api/companies/${cid}/faf${query}`);
+			const res = await get<{ name: string; content: string; summary: Summary }>(`/api/companies/${cid}/${path}${query}`);
 			summary = res.summary;
 			downloadBlob(new Blob([res.content], { type: 'text/csv;charset=utf-8' }), res.name);
 		} catch (e) {
@@ -51,7 +55,14 @@
 	}
 
 	const rows = $derived(
-		summary
+		summary && tax === 'excise'
+			? [
+					{ key: 'purchases', part: summary.purchases, figures: [['faf.excise_in_file', summary.purchases.excise], ['faf.return_excise', summary.purchases.return_excise]] },
+					{ key: 'supplies', part: summary.supplies, figures: [['faf.excise_in_file', summary.supplies.excise], ['faf.return_excise', summary.supplies.return_excise]] },
+					{ key: 'stock', part: summary.stock!, figures: [] },
+					{ key: 'ledger', part: summary.ledger, figures: [['faf.debit', summary.ledger.debit], ['faf.credit', summary.ledger.credit]] }
+				]
+			: summary
 			? [
 					{ key: 'supplies', part: summary.supplies, figures: [['faf.vat', summary.supplies.vat], ['faf.return_vat', summary.supplies.return_vat]] },
 					{ key: 'purchases', part: summary.purchases, figures: [['faf.recoverable', summary.purchases.recoverable_vat], ['faf.return_recoverable', summary.purchases.return_recoverable_vat]] },
@@ -64,8 +75,15 @@
 <section class="card stack">
 	<div class="stack tight">
 		<div class="row"><Icon name="file" size={22} /><h2>{t('faf.title')}</h2></div>
-		<p class="small muted">{t('faf.sub')}</p>
+		<p class="small muted">{tax === 'excise' ? t('faf.sub_excise') : t('faf.sub')}</p>
 	</div>
+	{#if excise}
+		<div class="tabs seg" role="tablist" aria-label={t('faf.title')}>
+			{#each ['vat', 'excise'] as const as k (k)}
+				<button role="tab" aria-selected={tax === k} onclick={() => ((tax = k), (summary = null))}>{t(`faf.tax_${k}`)}</button>
+			{/each}
+		</div>
+	{/if}
 	<div class="row end-items">
 		<div class="grow"><Field id="faf-from" label={t('faf.from')} type="date" bind:value={from} oninput={() => (summary = null)} /></div>
 		<div class="grow"><Field id="faf-to" label={t('faf.to')} type="date" bind:value={to} oninput={() => (summary = null)} /></div>
@@ -74,10 +92,10 @@
 	</div>
 	{#if summary}
 		<div class="stack tight" role="status" aria-live="polite">
-			{#if !summary.file.ok}
+			{#if summary.file && !summary.file.ok}
 				<div class="alert danger" role="alert">{t('faf.invalid')}</div>
 			{:else}
-				<div class="alert {summary.ok ? 'ok' : 'warn'}">{summary.ok ? t('faf.reconciles') : t('faf.mismatch')}</div>
+				<div class="alert {summary.ok ? 'ok' : 'warn'}">{summary.ok ? (tax === 'excise' ? t('faf.reconciles_excise') : t('faf.reconciles')) : t('faf.mismatch')}</div>
 			{/if}
 			<ul class="parts">
 				{#each rows as r (r.key)}
@@ -92,15 +110,17 @@
 						<span class="badge {r.part.ok ? 'ok' : 'danger'}">{r.part.ok ? t('faf.ok') : t('faf.differs')}</span>
 					</li>
 				{/each}
-				<li>
-					<span class="stack tight">
-						<span class="strong">{t('faf.file')}</span>
-						<span class="small muted">{t('faf.file_hint')}</span>
-					</span>
-					<span class="badge {summary.file.ok ? 'ok' : 'danger'}">{summary.file.ok ? t('faf.ok') : t('faf.differs')}</span>
-				</li>
+				{#if summary.file}
+					<li>
+						<span class="stack tight">
+							<span class="strong">{t('faf.file')}</span>
+							<span class="small muted">{t('faf.file_hint')}</span>
+						</span>
+						<span class="badge {summary.file.ok ? 'ok' : 'danger'}">{summary.file.ok ? t('faf.ok') : t('faf.differs')}</span>
+					</li>
+				{/if}
 			</ul>
-			{#if summary.file.errors.length}
+			{#if summary.file?.errors.length}
 				<ul class="problems small">
 					{#each summary.file.errors as p (`${p.line}-${p.field}`)}
 						<li><span class="muted">{t('faf.line', { n: p.line })}</span> · <code dir="ltr">{p.field}</code>: {tc('faf.err', p.error)}</li>

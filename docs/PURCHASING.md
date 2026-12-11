@@ -19,7 +19,9 @@ the order is billed (turned into a purchase).
   PDF (`{number}.pdf`, the same renderer as invoices, without our bank details), the company as sender name
   and its email as reply-to. Orders can also be marked as sent when they went out another way.
 - **Receiving goods** (full or partial; a quantity can never exceed what is outstanding):
-  - stock-tracked catalogue items get a stock receipt at the order price in AED;
+  - stock-tracked catalogue items get a stock receipt at the order price in AED, at the order's
+    delivery location (`location_id`, "Deliver to"), unless the receipt names another; without one,
+    at the receiver's default location ([ITEMS.md](ITEMS.md#locations));
   - until the order is billed, the receipt is owed to the supplier (Dr Inventory, Cr Accounts payable).
 - **Billing** creates the purchase (an expense):
   - it covers what was received, or the whole order when nothing was received;
@@ -43,12 +45,13 @@ the order is billed (turned into a purchase).
 | POST | `/api/companies/:cid/purchase-orders/:id/email` | accountant | `{ to?, cc?, message? }`; draft → sent |
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |
-| POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }] }`; empty lines = everything outstanding |
+| POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding |
 | POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category? }` → `{ purchase_order, expense }` |
 | POST | `/api/companies/:cid/purchase-orders/:id/cancel` | accountant | Only while nothing was received |
 
 `PoInput`: `{ supplier: { name, trn?, email?, country, address? }, issue_date, expected_date?, currency,
-exchange_rate?, lines: [{ item_id?, description, quantity, unit_code, unit_price, tax_category }], notes? }`.
+exchange_rate?, lines: [{ item_id?, description, quantity, unit_code, unit_price, tax_category }], notes?,
+location_id? }`. Reorder suggestions create draft orders from low stock ([ITEMS.md](ITEMS.md#reorder-points)).
 
 `POST /api/companies/:cid/inbound/:id/convert` accepts `purchase_order_id`. `GET /inbound/:id` returns a
 suggested `purchase_order` (`{ id, number, total, status }`) for invoices that are ready to convert.

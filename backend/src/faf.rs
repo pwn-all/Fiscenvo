@@ -20,11 +20,16 @@ use crate::error::{AppError, AppResult};
 use crate::filings::{self, VatSnapshot};
 use crate::ledger::{self, Books};
 use crate::validate as v;
+use crate::{excise, invoices, items};
 
 pub const FAF_VERSION: &str = "FAFv1.0.0";
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/companies/{cid}/faf/check", get(check)).route("/api/companies/{cid}/faf", get(export))
+    Router::new()
+        .route("/api/companies/{cid}/faf/check", get(check))
+        .route("/api/companies/{cid}/faf", get(export))
+        .route("/api/companies/{cid}/faf/excise/check", get(excise_check))
+        .route("/api/companies/{cid}/faf/excise", get(excise_export))
 }
 
 #[derive(Deserialize)]
@@ -79,6 +84,7 @@ fn source_type(source: &str, supplier_credit: bool) -> &'static str {
         ("expense", true) => "AP Credit Note",
         ("expense", false) => "AP",
         ("stock", _) => "Inventory",
+        ("excise", _) => "Excise",
         ("bank", _) => "Cash Book",
         ("payroll", _) => "Payroll",
         ("depreciation" | "disposal" | "fixed_asset", _) => "Fixed Assets",
@@ -306,34 +312,22 @@ fn row(cells: Vec<String>) -> String {
     cells.join(",") + "\r\n"
 }
 
-async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built> {
-    ctx.require(Role::Accountant)?;
+/// The period of a request: both dates valid, `to` not before `from`, at most five years.
+fn range(q: &RangeIn) -> AppResult<(Date, Date)> {
     let from = v::parse_date(&q.from).ok_or_else(|| AppError::field("from", "invalid_date"))?;
     let to = v::parse_date(&q.to).ok_or_else(|| AppError::field("to", "invalid_date"))?;
     if to < from || (to - from).whole_days() > 5 * 366 {
         return Err(AppError::field("to", "out_of_range"));
     }
+    Ok((from, to))
+}
+
+async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built> {
+    ctx.require(Role::Accountant)?;
+    let (from, to) = range(q)?;
     let profile = ctx.profile(&st.db).await?;
     let snap: VatSnapshot = filings::vat_snapshot(st, ctx, from, to).await?;
-    let mut out = String::new();
-
-    // 1. Company information.
-    out += "CompInfoStart\r\n";
-    out += &row(vec![
-        text(&profile.legal_name, 100),
-        text(profile.legal_name_ar.as_deref().unwrap_or(""), 100),
-        text(profile.trn.as_deref().unwrap_or(""), 15),
-        text(profile.tax_agency_name.as_deref().unwrap_or(""), 100),
-        text(profile.tan.as_deref().unwrap_or(""), 20),
-        text(profile.tax_agent_name.as_deref().unwrap_or(""), 100),
-        text(profile.taan.as_deref().unwrap_or(""), 20),
-        date(from),
-        date(to),
-        date(filings::today()),
-        text(&crate::version::product(), 100),
-        FAF_VERSION.into(),
-    ]);
-    out += "CompInfoEnd\r\n";
+    let mut out = company_table(&profile, profile.trn.as_deref(), from, to);
 
     // 2. Purchase listing: one line per purchase document, by invoice date.
     let mut expenses: Vec<_> = snap.expenses.iter().collect();
@@ -424,8 +418,93 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     }
     out += &row(vec!["SuppDataEnd".into(), money(s_net), money(s_vat), s_count.to_string()]);
 
-    // 4. General ledger: every posting line dated in the period, with the running balance of its
-    // account (debit minus credit, opening balance included). A posting is one transaction.
+    // 4. General ledger.
+    let (gl, ledger) = gl_table(st, ctx, from, to).await?;
+    out += &gl;
+
+    // Reconciliation with the VAT return of the same dates and with the trial balance.
+    let boxes = snap.figures["boxes"].as_array().cloned().unwrap_or_default();
+    let box_sum = |pick: &dyn Fn(&str) -> bool, field: &str| -> Decimal {
+        boxes
+            .iter()
+            .filter(|b| b["box"].as_str().is_some_and(pick))
+            .filter_map(|b| b[field].as_str().and_then(|x| x.parse::<Decimal>().ok()))
+            .sum()
+    };
+    let output_box = |b: &str| b.len() == 2 && b.starts_with('1') && b.ends_with(|c: char| c.is_ascii_lowercase()); // 1a–1g
+    let return_net = box_sum(&|b| output_box(b) || b == "4" || b == "5", "amount");
+    let return_vat = box_sum(&output_box, "vat");
+    let return_recoverable = box_sum(&|b| b == "9" || b == "10", "vat");
+    let mut warnings = Vec::new();
+    if payroll_hidden(st, ctx).await? {
+        warnings.push("payroll_not_included");
+    }
+    if snap.drafts > 0 {
+        warnings.push("drafts_in_period");
+    }
+    if snap.pending > 0 {
+        warnings.push("expenses_pending_approval");
+    }
+    if profile.trn.is_none() {
+        warnings.push("company_trn_missing");
+    }
+    let file_errors = verify(&out);
+    let file_ok = file_errors.is_empty();
+    let supplies_ok = round2(reported_net) == round2(return_net) && round2(reported_vat) == round2(return_vat);
+    let purchases_ok = round2(p_recoverable) == round2(return_recoverable);
+    let ledger_ok = ledger["ok"] == true;
+    let summary = json!({
+        "from": from.to_string(), "to": to.to_string(), "version": FAF_VERSION,
+        "supplies": { "lines": s_count, "net": round2(s_net), "vat": round2(s_vat),
+                      "reported_net": round2(reported_net), "reported_vat": round2(reported_vat),
+                      "return_net": round2(return_net), "return_vat": round2(return_vat), "ok": supplies_ok },
+        "purchases": { "lines": expenses.len(), "net": round2(p_net), "vat": round2(p_vat),
+                       "recoverable_vat": round2(p_recoverable), "return_recoverable_vat": round2(return_recoverable),
+                       "ok": purchases_ok },
+        "ledger": ledger,
+        "file": { "ok": file_ok, "problems": file_errors.len(),
+                  "errors": file_errors.into_iter().take(50).collect::<Vec<_>>() },
+        "ok": supplies_ok && purchases_ok && ledger_ok && file_ok,
+        "warnings": warnings,
+    });
+    Ok(Built { csv: out, summary })
+}
+
+/// Table 1, Company Information, the same in the VAT and the Excise file (`trn`: the TRN of that tax).
+fn company_table(profile: &crate::company::CompanyProfile, trn: Option<&str>, from: Date, to: Date) -> String {
+    let mut out = "CompInfoStart\r\n".to_string();
+    out += &row(vec![
+        text(&profile.legal_name, 100),
+        text(profile.legal_name_ar.as_deref().unwrap_or(""), 100),
+        text(trn.unwrap_or(""), 15),
+        text(profile.tax_agency_name.as_deref().unwrap_or(""), 100),
+        text(profile.tan.as_deref().unwrap_or(""), 20),
+        text(profile.tax_agent_name.as_deref().unwrap_or(""), 100),
+        text(profile.taan.as_deref().unwrap_or(""), 20),
+        date(from),
+        date(to),
+        date(filings::today()),
+        text(&crate::version::product(), 100),
+        FAF_VERSION.into(),
+    ]);
+    out + "CompInfoEnd\r\n"
+}
+
+/// Payroll postings are hidden from an accountant (docs/FAF.md, open point 8).
+async fn payroll_hidden(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    Ok(ctx.role < Role::Admin
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM payroll_runs WHERE company_id = $1 AND status <> 'draft')",
+        )
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?)
+}
+
+/// The General Ledger table: every posting line dated in the period, with the running balance of its
+/// account (debit minus credit, opening balance included); a posting is one transaction. Returns the
+/// table and its check: debits equal credits and every closing balance equals the trial balance.
+async fn gl_table(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<(String, Value)> {
     let books = Books::load(st, ctx).await?;
     let basis = ledger::settings(st, ctx).await?.basis;
     let postings = books.postings(basis);
@@ -470,70 +549,18 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         }
     }
     gl.sort_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
-    out += "GLDataStart\r\n";
+    let mut out = "GLDataStart\r\n".to_string();
     for (_, _, _, r) in &gl {
         out += r;
     }
     out += &row(vec!["GLDataEnd".into(), money(g_debit), money(g_credit), g_count.to_string(), "AED".into()]);
-
-    // Reconciliation with the VAT return of the same dates and with the trial balance.
-    let boxes = snap.figures["boxes"].as_array().cloned().unwrap_or_default();
-    let box_sum = |pick: &dyn Fn(&str) -> bool, field: &str| -> Decimal {
-        boxes
-            .iter()
-            .filter(|b| b["box"].as_str().is_some_and(pick))
-            .filter_map(|b| b[field].as_str().and_then(|x| x.parse::<Decimal>().ok()))
-            .sum()
-    };
-    let output_box = |b: &str| b.len() == 2 && b.starts_with('1') && b.ends_with(|c: char| c.is_ascii_lowercase()); // 1a–1g
-    let return_net = box_sum(&|b| output_box(b) || b == "4" || b == "5", "amount");
-    let return_vat = box_sum(&output_box, "vat");
-    let return_recoverable = box_sum(&|b| b == "9" || b == "10", "vat");
     let trial: BTreeMap<String, Decimal> =
         postings.iter().filter(|p| p.date <= to).flat_map(|p| p.lines.iter()).fold(BTreeMap::new(), |mut m, l| {
             *m.entry(l.account.clone()).or_default() += l.debit - l.credit;
             m
         });
-    let payroll_hidden = ctx.role < Role::Admin
-        && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM payroll_runs WHERE company_id = $1 AND status <> 'draft')",
-        )
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?;
-    let mut warnings = Vec::new();
-    if payroll_hidden {
-        warnings.push("payroll_not_included");
-    }
-    if snap.drafts > 0 {
-        warnings.push("drafts_in_period");
-    }
-    if snap.pending > 0 {
-        warnings.push("expenses_pending_approval");
-    }
-    if profile.trn.is_none() {
-        warnings.push("company_trn_missing");
-    }
-    let file_errors = verify(&out);
-    let file_ok = file_errors.is_empty();
-    let supplies_ok = round2(reported_net) == round2(return_net) && round2(reported_vat) == round2(return_vat);
-    let purchases_ok = round2(p_recoverable) == round2(return_recoverable);
-    let ledger_ok = g_debit == g_credit && balance == trial;
-    let summary = json!({
-        "from": from.to_string(), "to": to.to_string(), "version": FAF_VERSION,
-        "supplies": { "lines": s_count, "net": round2(s_net), "vat": round2(s_vat),
-                      "reported_net": round2(reported_net), "reported_vat": round2(reported_vat),
-                      "return_net": round2(return_net), "return_vat": round2(return_vat), "ok": supplies_ok },
-        "purchases": { "lines": expenses.len(), "net": round2(p_net), "vat": round2(p_vat),
-                       "recoverable_vat": round2(p_recoverable), "return_recoverable_vat": round2(return_recoverable),
-                       "ok": purchases_ok },
-        "ledger": { "lines": g_count, "debit": round2(g_debit), "credit": round2(g_credit), "ok": ledger_ok },
-        "file": { "ok": file_ok, "problems": file_errors.len(),
-                  "errors": file_errors.into_iter().take(50).collect::<Vec<_>>() },
-        "ok": supplies_ok && purchases_ok && ledger_ok && file_ok,
-        "warnings": warnings,
-    });
-    Ok(Built { csv: out, summary })
+    let ok = g_debit == g_credit && balance == trial;
+    Ok((out, json!({ "lines": g_count, "debit": round2(g_debit), "credit": round2(g_credit), "ok": ok })))
 }
 
 /// The validation summary only (nothing is exported).
@@ -547,6 +574,275 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
     let trn = ctx.profile(&st.db).await?.trn.unwrap_or_else(|| "FAF".into());
     let name = format!("{trn}_FAF_{}_{}.csv", q.from.trim(), q.to.trim());
     ctx.audit(&st.db, "faf.exported", json!({ "from": q.from, "to": q.to, "ok": b.summary["ok"] })).await;
+    Ok(Json(json!({ "name": name, "content": b.csv, "summary": b.summary })))
+}
+
+// ---------------------------------------------------------------------------
+// Excise Tax FAF (Appendix 6)
+// ---------------------------------------------------------------------------
+
+/// Excise tax codes, after Appendix 4 ("ET" tax type, "T" taxable, "D" deductible). `S` (suspended: in or
+/// out of a designated zone) and `P` (duty paid earlier: nothing due now) are ours, see docs/FAF.md.
+fn excise_code(kind: Option<&str>, zone: bool) -> &'static str {
+    match kind {
+        Some("export" | "input" | "enter_zone") => "D",
+        Some(_) => "T",
+        None if zone => "S",
+        None => "P",
+    }
+}
+
+/// The movement types of the Stock File (TransactionType).
+fn stock_type(kind: items::EventKind, tag: Option<&str>, qty: Decimal) -> &'static str {
+    use items::EventKind as K;
+    match (kind, tag) {
+        (K::Opening, _) => "Opening stock",
+        (K::Receipt, Some("import")) => "Import",
+        (K::Receipt, Some("production")) => "Production",
+        (K::Receipt, _) => "Purchase",
+        (K::Transfer, _) if qty < Decimal::ZERO => "Transfer out",
+        (K::Transfer, _) => "Transfer in",
+        (K::Adjustment, Some("input")) => "Incorporated into other excise goods",
+        (K::Adjustment, Some("consumed")) => "Consumed in designated zone",
+        (K::Adjustment, Some("lost")) => "Loss",
+        (K::Adjustment, Some("destroyed")) => "Destroyed",
+        (K::Adjustment, _) => "Stock adjustment",
+        (K::Sale, _) => "Sale",
+        (K::Return, _) => "Return",
+        (K::Excise | K::Stamps, _) => "",
+    }
+}
+
+async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built> {
+    ctx.require(Role::Accountant)?;
+    let (from, to) = range(q)?;
+    let b = excise::Books::load(st, ctx, true)
+        .await?
+        .ok_or_else(|| AppError::conflict("excise_not_registered", "Set up the excise registration first"))?;
+    let profile = ctx.profile(&st.db).await?;
+    let trn = b.profile.trn.clone().or(profile.trn.clone());
+    let events = excise::derive(&b);
+    let within = |d: Date| from <= d && d <= to;
+    let event = |source: Uuid, item: Uuid| events.iter().find(|e| e.source_id == source && e.item_id == item);
+    let mut out = company_table(&profile, trn.as_deref(), from, to);
+
+    // 2. Purchases: receipts of excise goods (imports and duty-paid purchases), with the excise due on
+    // imports. Production is not a purchase: it is in the Stock File.
+    let expenses: HashMap<Uuid, crate::expenses::StoredExpense> =
+        crate::expenses::load_range(st, ctx, None, None).await?.into_iter().map(|e| (e.id, e)).collect();
+    let main = b.main();
+    let mut receipts: Vec<_> = b
+        .movements
+        .iter()
+        .filter(|m| m.data.kind == "receipt" && m.data.excise.as_deref() != Some("production"))
+        .filter_map(|m| Some((v::parse_date(&m.data.date)?, m, b.excise(m.item_id)?)))
+        .filter(|(d, _, _)| within(*d))
+        .collect();
+    receipts.sort_by_key(|(d, m, _)| (*d, m.id));
+    let (mut p_value, mut p_tax) = (Decimal::ZERO, Decimal::ZERO);
+    let mut imports_tax = Decimal::ZERO;
+    out += "PurcDataStart\r\n";
+    for (d, m, (item, _)) in &receipts {
+        let e = event(m.id, m.item_id);
+        let expense = m.data.expense_id.and_then(|id| expenses.get(&id)).map(|x| &x.data);
+        let value = round2(m.data.quantity * m.data.unit_cost.unwrap_or_default());
+        let tax = e.map_or(Decimal::ZERO, |e| e.tax);
+        (p_value, p_tax) = (p_value + value, p_tax + tax);
+        imports_tax += tax;
+        let zone = b.zone(m.data.location_id.unwrap_or(main)).is_some();
+        out += &row(vec![
+            text(expense.map_or("", |x| x.supplier_name.as_str()), 100),
+            text(expense.and_then(|x| x.supplier_trn.as_deref()).unwrap_or(""), 15),
+            date(*d),
+            text(expense.and_then(|x| x.document_number.as_deref()).or(m.data.reason.as_deref()).unwrap_or(""), 50),
+            text(m.data.permit_no.as_deref().unwrap_or(""), 20),
+            "1".into(),
+            text(&item.data.name, 250),
+            money(value),
+            money(tax),
+            excise_code(e.map(|e| e.kind), zone).into(),
+            "XXX".into(), // stock is recorded in AED
+            money(Decimal::ZERO),
+            money(Decimal::ZERO),
+        ]);
+    }
+    out += &row(vec!["PurcDataEnd".into(), money(p_value), money(p_tax), receipts.len().to_string()]);
+    let return_imports: Decimal = events.iter().filter(|e| within(e.date) && e.kind == "import").map(|e| e.tax).sum();
+
+    // 3. Supplies: invoice and credit note lines of excise goods, with the excise due on releases from a
+    // designated zone (T) and the excise deducted on exports (D, negative).
+    let mut docs: Vec<&invoices::Stored> = b
+        .invoices
+        .iter()
+        .filter(|s| v::parse_date(&s.doc.input.issue_date).is_some_and(within))
+        .filter(|s| s.doc.input.lines.iter().any(|l| l.item_id.is_some_and(|i| b.excise(i).is_some())))
+        .collect();
+    docs.sort_by_key(|s| (s.doc.input.issue_date.clone(), s.number.clone()));
+    let (mut s_value, mut s_tax, mut s_count) = (Decimal::ZERO, Decimal::ZERO, 0usize);
+    out += "SuppDataStart\r\n";
+    for s in &docs {
+        let t = s.doc.totals();
+        let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+        let kind = excise::invoice_kind(&b, s);
+        let zone = b.zone(s.doc.input.location_id.unwrap_or(main)).is_some();
+        let customer = s.doc.customer.as_ref().map(|c| &c.data);
+        let foreign = s.doc.input.currency != "AED";
+        let day = v::parse_date(&s.doc.input.issue_date).expect("filtered");
+        for (i, l) in s.doc.input.lines.iter().enumerate() {
+            let Some((item, x)) = l.item_id.and_then(|id| b.excise(id)) else { continue };
+            let tax = match kind {
+                Some(k) => {
+                    let t = excise::tax(x, day, l.quantity).1;
+                    if k == "export" { -t } else { t }
+                }
+                None => Decimal::ZERO,
+            };
+            let value = sign * t.lines[i].net_aed;
+            (s_value, s_tax, s_count) = (s_value + value, s_tax + tax, s_count + 1);
+            out += &row(vec![
+                text(customer.map_or("", |c| c.legal_name.as_deref().unwrap_or(&c.name)), 100),
+                text(customer.and_then(|c| c.trn.as_deref()).unwrap_or(""), 15),
+                date(day),
+                text(s.number.as_deref().unwrap_or(""), 50),
+                (i + 1).to_string(),
+                text(&item.data.name, 250),
+                money(value),
+                money(tax),
+                excise_code(kind, zone).into(),
+                if excise::exported(s) {
+                    text(customer.map_or("", |c| c.address.country.as_str()), 50)
+                } else {
+                    String::new()
+                },
+                if foreign { text(&s.doc.input.currency, 3) } else { "XXX".into() },
+                money(if foreign { sign * t.lines[i].net } else { Decimal::ZERO }),
+                money(Decimal::ZERO), // excise is computed in AED
+            ]);
+        }
+    }
+    out += &row(vec!["SuppDataEnd".into(), money(s_value), money(s_tax), s_count.to_string()]);
+    let return_supplies: Decimal =
+        events.iter().filter(|e| within(e.date) && e.source == "invoice").map(|e| e.tax).sum();
+
+    // 4. General ledger.
+    let (gl, ledger) = gl_table(st, ctx, from, to).await?;
+    out += &gl;
+
+    // 5. Stock File: per excise good and location, the balance at the start of the period, then every
+    // movement in it. Duty is suspended in designated zones and paid everywhere else.
+    let catalogue: Vec<items::Item> = b.items.values().cloned().collect();
+    let vals = items::valuations_at(st, ctx, &catalogue, Some(to)).await?;
+    let tags: HashMap<Uuid, &items::MovementData> = b.movements.iter().map(|m| (m.id, &m.data)).collect();
+    let numbers: HashMap<Uuid, &str> = b.transfers.iter().map(|t| (t.id, t.number.as_str())).collect();
+    let paid = filings::paid_periods(st, ctx, "excise").await?;
+    let paid_on = |d: Date| paid.iter().find(|(s, e, _)| *s <= d && d <= *e).map(|(_, _, p)| *p);
+    let mut sorted: Vec<&items::Item> = catalogue.iter().collect();
+    sorted.sort_by(|a, b| a.data.name.cmp(&b.data.name));
+    let (mut sf_count, mut stock_ok) = (0usize, true);
+    out += "SFStart\r\n";
+    for item in sorted {
+        let (Some(val), Some(x)) = (vals.get(&item.id), item.data.excise.as_ref()) else { continue };
+        let product = text(item.data.sku.as_deref().unwrap_or(&item.id.simple().to_string()), 20);
+        for l in &b.locations {
+            let here: Vec<&items::Applied> =
+                val.history.iter().filter(|a| a.location_id == l.id && a.quantity != Decimal::ZERO).collect();
+            if here.is_empty() {
+                continue;
+            }
+            let zone = l.data.designated_zone.as_deref();
+            let warehouse = text(zone.or(l.data.code.as_deref()).unwrap_or(&l.label()), 20);
+            let status = if zone.is_some() { "Duty suspended" } else { "Duty paid" };
+            let place = text([l.label(), l.data.address.clone().unwrap_or_default()].join(" ").trim(), 50);
+            let opening = here.iter().rev().find(|a| a.date < from).map_or(Decimal::ZERO, |a| a.location_on_hand);
+            let mut balance = opening;
+            let mut line =
+                |kind: &str, details: String, transfer: &str, day: Date, tax_paid: Option<Date>, adjustment: &str| {
+                    sf_count += 1;
+                    row(vec![
+                        warehouse.clone(),
+                        product.clone(),
+                        money(excise::rate(x, day).figure()),
+                        text(kind, 250),
+                        text(&details, 250),
+                        text(transfer, 50),
+                        date(day),
+                        tax_paid.map(date).unwrap_or_else(|| "31-12-9999".into()),
+                        status.into(),
+                        text(adjustment, 250),
+                        place.clone(),
+                    ])
+                };
+            out += &line("Opening balance", format!("Quantity {}", opening.normalize()), "", from, None, "");
+            for a in here.iter().filter(|a| within(a.date)) {
+                let tag = tags.get(&a.source_id).and_then(|m| m.excise.as_deref());
+                let taxed =
+                    events.iter().any(|e| e.source_id == a.source_id && e.item_id == item.id && e.tax > Decimal::ZERO);
+                let adjustment = if a.kind == items::EventKind::Adjustment {
+                    tags.get(&a.source_id).and_then(|m| m.reason.clone()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                balance += a.quantity;
+                let details = format!(
+                    "Quantity {} · balance {} · {}",
+                    a.quantity.normalize(),
+                    a.location_on_hand.normalize(),
+                    a.reference
+                );
+                out += &line(
+                    stock_type(a.kind, tag, a.quantity),
+                    details,
+                    numbers.get(&a.source_id).copied().unwrap_or(""),
+                    a.date,
+                    if taxed { paid_on(a.date) } else { None },
+                    &adjustment,
+                );
+            }
+            stock_ok &= balance == val.at(l.id);
+        }
+    }
+    out += "SFEnd\r\n";
+
+    let mut warnings = Vec::new();
+    if payroll_hidden(st, ctx).await? {
+        warnings.push("payroll_not_included");
+    }
+    if trn.is_none() {
+        warnings.push("excise_trn_missing");
+    }
+    if !b.profile.export_evidence {
+        warnings.push("exports_not_deducted");
+    }
+    let purchases_ok = round2(imports_tax) == round2(return_imports);
+    let supplies_ok = round2(s_tax) == round2(return_supplies);
+    let summary = json!({
+        "from": from.to_string(), "to": to.to_string(), "version": FAF_VERSION, "tax": "excise",
+        "purchases": { "lines": receipts.len(), "value": round2(p_value), "excise": round2(p_tax),
+                       "return_excise": round2(return_imports), "ok": purchases_ok },
+        "supplies": { "lines": s_count, "value": round2(s_value), "excise": round2(s_tax),
+                      "return_excise": round2(return_supplies), "ok": supplies_ok },
+        "stock": { "lines": sf_count, "ok": stock_ok },
+        "ledger": ledger,
+        "ok": purchases_ok && supplies_ok && stock_ok && ledger["ok"] == true,
+        "warnings": warnings,
+    });
+    Ok(Built { csv: out, summary })
+}
+
+async fn excise_check(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<RangeIn>) -> AppResult<Json<Value>> {
+    Ok(Json(build_excise(&st, &ctx, &q).await?.summary))
+}
+
+async fn excise_export(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<RangeIn>,
+) -> AppResult<Json<Value>> {
+    let b = build_excise(&st, &ctx, &q).await?;
+    let trn = excise::load_profile(&st, &ctx).await?.trn.unwrap_or_else(|| "EXCISE".into());
+    let name = format!("{trn}_ExciseFAF_{}_{}.csv", q.from.trim(), q.to.trim());
+    ctx.audit(&st.db, "faf.exported", json!({ "tax": "excise", "from": q.from, "to": q.to, "ok": b.summary["ok"] }))
+        .await;
     Ok(Json(json!({ "name": name, "content": b.csv, "summary": b.summary })))
 }
 
@@ -578,6 +874,7 @@ mod tests {
             "journal",
             "bank",
             "stock",
+            "excise",
             "payroll",
         ] {
             for credit in [false, true] {

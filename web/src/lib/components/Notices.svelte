@@ -34,8 +34,8 @@
 		{#each shown as n (id(n))}
 			<li class="notice {tone(n)}" role="status" out:fade={{ duration: 180 }}>
 				<Icon name={tone(n) === 'info' ? 'check' : 'alert'} size={16} />
-				<span class="grow">{tc('notice', n.code, { date: date(n.date) })}</span>
-				{#if n.href}<a class="btn sm" href={n.href}>{t('notice.update_date')}</a>{/if}
+				<span class="grow">{tc('notice', n.code, { date: date(n.date), n: n.n ?? 0 })}</span>
+				{#if n.href}<a class="btn sm" href={n.href}>{n.cta ?? t('notice.update_date')}</a>{/if}
 				<button type="button" class="close" aria-label={t('notice.dismiss')} title={t('notice.dismiss')} onclick={() => dismiss(n)}><Icon name="x" size={16} /></button>
 			</li>
 		{/each}

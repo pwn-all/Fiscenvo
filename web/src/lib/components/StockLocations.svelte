@@ -1,0 +1,201 @@
+<script lang="ts">
+	// Warehouses and shops, and where each member's sales and receipts go by default (admins edit).
+	import { onMount } from 'svelte';
+	import { get, post, put } from '#lib/api.ts';
+	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { t } from '#lib/i18n/index.svelte.ts';
+	import type { Member } from '#lib/types.ts';
+	import type { InventorySettings, Location, Locations } from '#lib/inventory.ts';
+	import Field from './Field.svelte';
+	import Modal from './Modal.svelte';
+	import Picker from './Picker.svelte';
+	import Icon from './Icon.svelte';
+
+	let { cid, locs = $bindable() }: { cid: string; locs: Locations } = $props();
+
+	let settings = $state<InventorySettings>({ member_locations: {} });
+	let members = $state<Member[]>([]);
+	let open = $state(false);
+	let editing = $state<Location | null>(null);
+	let f = $state({ name: '', code: '', address: '', archived: false, zone: false, designated_zone: '', zone_customs: false });
+	let errs = $state<Record<string, string>>({});
+	let busy = $state(false);
+
+	onMount(async () => {
+		get<InventorySettings>(`/api/companies/${cid}/stock/settings`).then((s) => (settings = s), () => {});
+		if (isAdmin()) get<{ members: Member[] }>(`/api/companies/${cid}/members`).then((r) => (members = r.members), () => {});
+	});
+
+	const label = (l: Location) => l.name || t('stk.main');
+	const choices = $derived([
+		{ value: '', label: t('stk.no_default'), hint: t('stk.no_default_hint') },
+		...locs.locations.filter((l) => !l.archived).map((l) => ({ value: l.id, label: label(l), hint: l.code ?? undefined }))
+	]);
+
+	function edit(l: Location | null) {
+		editing = l;
+		f = {
+			name: l?.name ?? '',
+			code: l?.code ?? '',
+			address: l?.address ?? '',
+			archived: l?.archived ?? false,
+			zone: !!l?.designated_zone,
+			designated_zone: l?.designated_zone ?? '',
+			zone_customs: !!l?.zone_customs
+		};
+		errs = {};
+		open = true;
+	}
+
+	async function save(e: SubmitEvent) {
+		e.preventDefault();
+		busy = true;
+		try {
+			const zone = f.zone && f.designated_zone.trim();
+			if (f.zone && !zone) {
+				errs = { designated_zone: 'required' };
+				return;
+			}
+			const body = {
+				name: f.name.trim(),
+				code: f.code.trim() || undefined,
+				address: f.address.trim() || undefined,
+				archived: f.archived,
+				designated_zone: zone || undefined,
+				zone_customs: !!zone && f.zone_customs
+			};
+			const l = editing
+				? await put<Location>(`/api/companies/${cid}/stock/locations/${editing.id}`, body)
+				: await post<Location>(`/api/companies/${cid}/stock/locations`, body);
+			const at = locs.locations.findIndex((x) => x.id === l.id);
+			locs.locations = at >= 0 ? locs.locations.with(at, l) : [...locs.locations, l];
+			open = false;
+			toast(t('stk.saved'));
+		} catch (err) {
+			errs = fieldErrors(err);
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function saveSettings() {
+		try {
+			const body: InventorySettings = {
+				default_location_id: settings.default_location_id || null,
+				member_locations: Object.fromEntries(Object.entries(settings.member_locations).filter(([, v]) => v))
+			};
+			settings = await put<InventorySettings>(`/api/companies/${cid}/stock/settings`, body);
+			locs = await get<Locations>(`/api/companies/${cid}/stock/locations`);
+			toast(t('stk.saved'));
+		} catch (e) {
+			toastError(e);
+		}
+	}
+</script>
+
+<div class="stack loose">
+	<section class="card flush">
+		<div class="row between head">
+			<h2 class="h3">{t('stk.locations')}</h2>
+			{#if isAdmin()}<button type="button" class="btn sm" onclick={() => edit(null)}><Icon name="plus" size={16} />{t('stk.new_location')}</button>{/if}
+		</div>
+		<ul class="list">
+			{#each locs.locations as l (l.id)}
+				<li>
+					<button type="button" class="list-item row-btn" disabled={!isAdmin()} onclick={() => edit(l)}>
+						<span class="grow stack tiny">
+							<span class="strong">{label(l)}{#if l.code} <span class="muted mono small">{l.code}</span>{/if}</span>
+							{#if l.address}<span class="small muted">{l.address}</span>{/if}
+						</span>
+						{#if l.designated_zone}<span class="badge accent" title={l.designated_zone}>{t('ex.zone_badge')}</span>{/if}
+						{#if l.main}<span class="badge info">{t('stk.main_badge')}</span>{/if}
+						{#if l.id === locs.default_location_id}<span class="badge ok">{t('stk.your_default')}</span>{/if}
+						{#if l.archived}<span class="badge">{t('stk.archived')}</span>{/if}
+					</button>
+				</li>
+			{/each}
+		</ul>
+	</section>
+	<p class="muted small">{t('stk.main_note')}</p>
+
+	{#if isAdmin()}
+		<section class="card stack">
+			<div class="stack tight">
+				<h2 class="h3">{t('stk.defaults')}</h2>
+				<p class="muted small">{t('stk.defaults_sub')}</p>
+			</div>
+			<Picker id="stk-default" label={t('stk.company_default')} value={settings.default_location_id ?? ''} options={choices} onchange={(v) => (settings.default_location_id = v || null)} />
+			{#each members as m (m.user_id)}
+				<Picker
+					id="stk-m-{m.user_id}"
+					label={m.name}
+					hint={m.email}
+					value={settings.member_locations[m.user_id] ?? ''}
+					options={choices}
+					onchange={(v) => (settings.member_locations[m.user_id] = v)}
+				/>
+			{/each}
+			<div class="row end"><button type="button" class="btn primary" onclick={saveSettings}>{t('common.save')}</button></div>
+		</section>
+	{/if}
+</div>
+
+<Modal bind:open title={editing ? label(editing) : t('stk.new_location')}>
+	<form class="stack loose" onsubmit={save} novalidate>
+		<Field id="loc-name" label={t('stk.location_name')} bind:value={f.name} maxlength={100} optional={editing?.main} placeholder={editing?.main ? t('stk.main') : t('stk.location_name_hint')} error={errs.name} />
+		<Field id="loc-code" label={t('stk.location_code')} bind:value={f.code} optional maxlength={20} dir="ltr" error={errs.code} />
+		<Field id="loc-address" label={t('stk.location_address')} type="textarea" rows={2} bind:value={f.address} optional maxlength={500} error={errs.address} />
+		<fieldset class="stack tight">
+			<label class="check">
+				<input type="checkbox" bind:checked={f.zone} />
+				<span class="stack tiny"><span>{t('ex.zone_is')}</span><span class="hint">{t('ex.zone_hint')}</span></span>
+			</label>
+			{#if f.zone}
+				<Field id="loc-zone" label={t('ex.zone_id')} bind:value={f.designated_zone} maxlength={20} dir="ltr" error={errs.designated_zone} />
+				<label class="check"><input type="checkbox" bind:checked={f.zone_customs} /><span>{t('ex.zone_customs')}</span></label>
+			{/if}
+		</fieldset>
+		{#if editing && !editing.main}
+			<label class="check"><input type="checkbox" bind:checked={f.archived} /><span class="stack tiny"><span>{t('stk.archive')}</span><span class="hint">{t('stk.archive_hint')}</span></span></label>
+		{/if}
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (open = false)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={busy}>{t('common.save')}</button>
+		</div>
+	</form>
+</Modal>
+
+<style>
+	.head {
+		padding: var(--s2) var(--s2) 0;
+	}
+	.h3 {
+		font-size: 1rem;
+		margin: 0;
+	}
+	.row-btn {
+		width: 100%;
+		border: 0;
+		background: none;
+		font: inherit;
+		color: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.row-btn:not(:disabled):hover {
+		background: var(--surface-2);
+	}
+	.row-btn:disabled {
+		cursor: default;
+		opacity: 1;
+	}
+	.stack.tiny {
+		gap: 2px;
+	}
+	fieldset {
+		border: 0;
+		padding: 0;
+		margin: 0;
+	}
+</style>

@@ -9,6 +9,7 @@
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
+	import ExciseReturn from '#lib/components/ExciseReturn.svelte';
 	import {
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
@@ -26,7 +27,9 @@
 	import Icon from '#lib/components/Icon.svelte';
 
 	const cid = $derived(page.params.cid!);
-	const kind = $derived(page.params.kind === 'ct' ? 'ct' : 'vat');
+	const kind = $derived(page.params.kind === 'ct' ? 'ct' : page.params.kind === 'excise' ? 'excise' : 'vat');
+	/** Excise return rows the user enters (docs/EXCISE.md "Return"). */
+	const EXCISE_ADJUSTABLE = ['5_value', '5', '7'];
 	const start = $derived(page.params.start!);
 	const base = $derived(`/api/companies/${cid}/filings/${kind}/${start}`);
 
@@ -111,6 +114,7 @@
 		for (const [k, v] of Object.entries(adj)) {
 			if (!v?.trim()) continue;
 			if (!isDecimal(v, 2, kind === 'vat')) errs[k] = 'invalid_decimal';
+			else if (kind === 'excise' && Number(v) < 0) errs[k] = 'invalid_decimal';
 			else if (NON_POSITIVE_ADJUSTMENT_BOXES.includes(k as VatBoxId) && Number(v) > 0) errs[k] = 'max_zero';
 		}
 		return errs;
@@ -119,7 +123,9 @@
 	async function save() {
 		adjErrors = validateAdj();
 		if (Object.keys(adjErrors).length) return toast(t('common.fix_errors'), 'err');
-		const sent = Object.entries(adj).filter(([k]) => kind === 'ct' || VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId));
+		const sent = Object.entries(adj).filter(([k]) =>
+			kind === 'ct' ? true : kind === 'excise' ? EXCISE_ADJUSTABLE.includes(k) : VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId)
+		);
 		const adjustments = Object.fromEntries(sent.map(([k, v]) => [k, v?.trim() || '0']));
 		const body: Record<string, unknown> = { adjustments, notes: notes.trim() || undefined };
 		if (kind === 'ct') {
@@ -174,7 +180,7 @@
 		filedOpen = false;
 	}
 
-	async function exportAs(format: 'json' | 'csv') {
+	async function exportAs(format: 'json' | 'csv' | 'xlsx' | 'pdf') {
 		try {
 			downloadBlob(await getBlob(`${base}/export?format=${format}`), `${kind}-${start}.${format}`);
 		} catch (e) {
@@ -185,11 +191,12 @@
 	// Check references point at expenses or invoices depending on the check.
 	const refHref = (code: string, id: string) =>
 		code.startsWith('expense_') || code === 'blocked_input_claimed' ? `/c/${cid}/expenses?open=${id}` : `/c/${cid}/invoices/${id}`;
+	const title = $derived(kind === 'vat' ? t('tx.vat_return') : kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const sevTone = { info: 'info', warning: 'warn', error: 'danger' } as const;
 	const show = (v: string | null | undefined) => (v === null || v === undefined ? '—' : money(v));
 </script>
 
-<svelte:head><title>{kind === 'vat' ? t('tx.vat_return') : t('tx.ct_return')} · {t('app.name')}</title></svelte:head>
+<svelte:head><title>{title} · {t('app.name')}</title></svelte:head>
 
 <div class="page">
 	<a class="small back" href="/c/{cid}/tax">← {t('nav.tax')}</a>
@@ -202,7 +209,7 @@
 		<div class="stack loose">
 			<div class="page-head">
 				<div class="stack tight">
-					<h1>{kind === 'vat' ? t('tx.vat_return') : t('tx.ct_return')}</h1>
+					<h1>{title}</h1>
 					<p class="muted">
 						{t('tx.period', { from: date(f.period_start), to: date(f.period_end) })} · {t('tx.due', { date: date(f.due_date) })}
 					</p>
@@ -306,6 +313,10 @@
 						</table>
 					</div>
 				</section>
+			{/if}
+
+			{#if f.excise}
+				<ExciseReturn {cid} ex={f.excise} {editable} bind:adj {adjErrors} />
 			{/if}
 
 			{#if f.ct}
@@ -425,6 +436,10 @@
 					{/if}
 					<button class="btn ghost" onclick={() => exportAs('json')}><Icon name="download" size={18} />{t('fw.export_json')}</button>
 					<button class="btn ghost" onclick={() => exportAs('csv')}><Icon name="download" size={18} />{t('fw.export_csv')}</button>
+					{#if kind === 'excise'}
+						<button class="btn ghost" onclick={() => exportAs('xlsx')}><Icon name="download" size={18} />XLSX</button>
+						<button class="btn ghost" onclick={() => exportAs('pdf')}><Icon name="download" size={18} />PDF</button>
+					{/if}
 				</div>
 				{#if isAdmin() && (f.status === 'open' || f.status === 'in_review') && !allConfirmed}
 					<p class="hint" id="approve-hint">{t('fw.approve_hint')}</p>

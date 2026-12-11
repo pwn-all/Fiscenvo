@@ -28,6 +28,7 @@
 	import CustomerForm from './CustomerForm.svelte';
 	import Icon from './Icon.svelte';
 	import type { Item } from '#lib/items.ts';
+	import type { Locations } from '#lib/inventory.ts';
 	import type { ProjectList } from '#lib/projects.ts';
 
 	// `mode`: the same editor writes quotes and recurring-invoice templates; `onsave` then replaces
@@ -62,7 +63,7 @@
 			const keys: (keyof InvoiceInput)[] = [
 				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
-				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms'
+				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
 			return $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as InvoiceInput;
@@ -85,6 +86,7 @@
 	let inv = $state<InvoiceInput>(initial());
 	let customers = $state<Customer[]>([]);
 	let catalogue = $state<Item[]>([]);
+	let locs = $state<Locations | null>(null);
 	let projects = $state<{ id: string; name: string; active: boolean }[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
@@ -96,6 +98,11 @@
 
 	onMount(async () => {
 		get<Item[]>(`/api/companies/${cid}/items`).then((list) => (catalogue = list), () => {}); // the picker is optional
+		// Templates and quotes keep it too, so a recurring invoice issued by automation takes stock from there.
+		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => {
+			locs = l;
+			inv.location_id ||= l.default_location_id;
+		}, () => {});
 		get<ProjectList>(`/api/companies/${cid}/projects`).then(
 			(r) => (projects = r.projects.map((p) => ({ id: p.id, name: p.name, active: p.status === 'active' }))),
 			() => {}
@@ -126,6 +133,10 @@
 	}
 
 	const totals = $derived(computeTotals(inv.lines, [], inv.exchange_rate, inv.currency));
+	// Where stock leaves from (returns come back to): asked only with several locations and stock items.
+	const askLocation = $derived(
+		(locs?.locations.filter((l) => !l.archived).length ?? 0) > 1 && inv.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock)
+	);
 	const flags = $derived(inv.transaction_flags.split('').map((c) => c === '1'));
 
 	function setFlag(i: number, on: boolean) {
@@ -290,6 +301,15 @@
 					<Field id="inv-fx" label={t('ed.exchange_rate')} bind:value={inv.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: inv.currency })} error={errors.exchange_rate} />
 				{/if}
 				<Field id="inv-pm" label={t('ed.payment_means')} bind:value={inv.payment_means} options={opts(PAYMENT_MEANS, 'pm')} />
+				{#if askLocation}
+					<Field
+						id="inv-loc"
+						label={isCredit ? t('stk.return_location') : t('stk.sale_location')}
+						bind:value={inv.location_id}
+						options={locs!.locations.filter((l) => !l.archived || l.id === inv.location_id).map((l) => ({ value: l.id, label: l.name || t('stk.main') }))}
+						error={errors.location_id}
+					/>
+				{/if}
 			</div>
 		</section>
 

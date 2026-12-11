@@ -10,11 +10,16 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import FafExport from '#lib/components/FafExport.svelte';
 	import RelatedParties from '#lib/components/RelatedParties.svelte';
+	import ExciseSettings from '#lib/components/ExciseSettings.svelte';
+	import ExciseStamps from '#lib/components/ExciseStamps.svelte';
+	import type { ExciseProfile } from '#lib/excise.ts';
 
 	const cid = $derived(page.params.cid!);
 	let data = $state<FilingsOverview | null>(null);
 	let error = $state('');
-	let tab = $state<'returns' | 'related'>(page.url.searchParams.get('tab') === 'related' ? 'related' : 'returns');
+	const TABS = ['returns', 'related', 'excise'] as const;
+	let tab = $state<(typeof TABS)[number]>(TABS.find((x) => x === page.url.searchParams.get('tab')) ?? 'returns');
+	let excise = $state<ExciseProfile | null>(null);
 	const multi = $derived((app.me?.companies.filter((c) => c.role === 'owner').length ?? 0) >= 2);
 
 	$effect(() => {
@@ -24,6 +29,7 @@
 			error = '';
 			try {
 				data = await get<FilingsOverview>(`/api/companies/${id}/filings`);
+				excise = await get<ExciseProfile>(`/api/companies/${id}/excise/settings`).catch(() => null);
 			} catch (e) {
 				error = errorText(e);
 			}
@@ -52,21 +58,26 @@
 	{:else}
 		<div class="stack loose">
 			<Notices notices={data.notices ?? []} {cid} />
-			{#if !data.configured}
+			<div class="tabs seg" role="tablist" aria-label={t('tx.title')}>
+				<button role="tab" aria-selected={tab === 'returns'} onclick={() => (tab = 'returns')}>{t('tx.tab_returns')}</button>
+				{#if data.configured}<button role="tab" aria-selected={tab === 'related'} onclick={() => (tab = 'related')}>{t('tx.tab_related')}</button>{/if}
+				<button role="tab" aria-selected={tab === 'excise'} onclick={() => (tab = 'excise')}>{t('tx.tab_excise')}</button>
+			</div>
+			{#if tab === 'excise'}
+				{#if excise}
+					<ExciseSettings {cid} bind:profile={excise} />
+					{#if excise.registered}<ExciseStamps {cid} />{/if}
+				{/if}
+			{:else if !data.configured}
 				<section class="card stack">
 					<div class="row"><Icon name="settings" size={22} /><h2>{t('tx.setup_title')}</h2></div>
 					<p>{t('tx.setup_body')}</p>
 					<div><a class="btn primary" href="/c/{cid}/settings?tab=tax">{t('tx.setup_cta')}</a></div>
 				</section>
-			{:else}
-				<div class="tabs seg" role="tablist" aria-label={t('tx.title')}>
-					<button role="tab" aria-selected={tab === 'returns'} onclick={() => (tab = 'returns')}>{t('tx.tab_returns')}</button>
-					<button role="tab" aria-selected={tab === 'related'} onclick={() => (tab = 'related')}>{t('tx.tab_related')}</button>
-				</div>
-			{/if}
-			{#if data.configured && tab === 'related'}
+				{@render exciseReturns()}
+			{:else if tab === 'related'}
 				<RelatedParties {cid} periods={data.ct} />
-			{:else if data.configured}
+			{:else}
 				{#each [{ title: t('tx.vat_returns'), items: data.vat }, { title: t('tx.ct_returns'), items: data.ct }] as s (s.title)}
 					<section class="card flush">
 						<div class="card-title pad"><h2>{s.title}</h2></div>
@@ -79,11 +90,23 @@
 						{/if}
 					</section>
 				{/each}
-				{#if canWrite()}<FafExport {cid} />{/if}
+				{@render exciseReturns()}
+				{#if canWrite()}<FafExport {cid} excise={!!excise?.registered} />{/if}
 			{/if}
 		</div>
 	{/if}
 </div>
+
+{#snippet exciseReturns()}
+	{#if data?.excise?.length}
+		<section class="card flush">
+			<div class="card-title pad"><h2>{t('tx.excise_returns')}</h2></div>
+			<ul class="list">
+				{#each data.excise as f (f.kind + f.period_start)}<li><FilingRow {cid} {f} /></li>{/each}
+			</ul>
+		</section>
+	{/if}
+{/snippet}
 
 <style>
 	.pad {

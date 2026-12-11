@@ -5,6 +5,7 @@ import { ar as coreAr } from './ar.ts';
 // Each feature keeps its strings in its own file.
 import * as ledger from './modules/ledger.ts';
 import * as items from './modules/items.ts';
+import * as inventory from './modules/inventory.ts';
 import * as sales from './modules/sales.ts';
 import * as bank from './modules/bank.ts';
 import * as payroll from './modules/payroll.ts';
@@ -39,11 +40,13 @@ import * as history from './modules/history.ts';
 import * as taxdocs from './modules/taxdocs.ts';
 import * as portal from './modules/portal.ts';
 import * as claims from './modules/claims.ts';
+import * as excise from './modules/excise.ts';
 
 export const en = {
 	...coreEn,
 	...ledger.en,
 	...items.en,
+	...inventory.en,
 	...sales.en,
 	...bank.en,
 	...payroll.en,
@@ -78,6 +81,7 @@ export const en = {
 	...taxdocs.en,
 	...portal.en,
 	...claims.en,
+	...excise.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -88,6 +92,7 @@ export const ar: Record<Key, string> = {
 	...coreAr,
 	...ledger.ar,
 	...items.ar,
+	...inventory.ar,
 	...sales.ar,
 	...bank.ar,
 	...payroll.ar,
@@ -122,4 +127,5 @@ export const ar: Record<Key, string> = {
 	...taxdocs.ar,
 	...portal.ar,
 	...claims.ar,
+	...excise.ar,
 };

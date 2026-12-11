@@ -1,5 +1,6 @@
 // Mirrors docs/API.md. Keep in sync with the backend contract.
 import type { Party, QfzpResult, QfzpRule, TpSchedule } from './ct.ts';
+import type { ExciseFigures } from './excise.ts';
 
 export type Role = 'owner' | 'admin' | 'accountant' | 'viewer' | 'employee';
 export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
@@ -214,6 +215,8 @@ export type InvoiceInput = {
 	lines: Line[];
 	notes?: string;
 	terms?: string;
+	/** Stock location goods leave from (catalogue items); set on issue when empty. */
+	location_id?: string;
 };
 
 export type Invoice = InvoiceInput & {
@@ -281,6 +284,8 @@ export type Dashboard = {
 	top_customers: { id: string; name: string; revenue: string }[];
 	recent: InvoiceSummary[];
 	recent_expenses: { id: string; date: string; supplier_name: string; category: string; total: string }[];
+	/** Items at or below a reorder point. */
+	low_stock: number;
 };
 
 export type VatReport = {
@@ -306,6 +311,7 @@ export const EXPENSE_TREATMENTS = ['standard', 'zero', 'exempt', 'out_of_scope',
 export type ExpenseTreatment = (typeof EXPENSE_TREATMENTS)[number];
 export const EXPENSE_CATEGORIES = [
 	'cost_of_sales',
+	'tax_stamps',
 	'rent',
 	'utilities',
 	'salaries',
@@ -385,7 +391,7 @@ export type TaxSettings = {
 };
 export type FilingProvider = { provider: 'manual' | 'http'; endpoint_url?: string; has_api_key: boolean };
 
-export type FilingKind = 'vat' | 'ct';
+export type FilingKind = 'vat' | 'ct' | 'excise';
 export type FilingStatus = 'open' | 'in_review' | 'approved' | 'submitted' | 'filed';
 export type FilingState = 'upcoming' | 'current' | 'due' | 'overdue' | 'done';
 export type FilingSummary = {
@@ -398,7 +404,7 @@ export type FilingSummary = {
 	state: FilingState;
 };
 export type FilingNotice = { code: string; date: string };
-export type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSummary[]; notices: FilingNotice[] };
+export type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSummary[]; excise?: FilingSummary[]; notices: FilingNotice[] };
 
 export type ChecklistItem = { item: string; confirmed_by?: string; confirmed_at?: string; note?: string };
 export type AiFinding = { severity: 'info' | 'warning' | 'error'; title: string; detail: string };
@@ -437,6 +443,7 @@ export type Filing = {
 		refund_requested?: boolean; // box 15, only meaningful when payable < 0
 	};
 	ct?: CtFigures;
+	excise?: ExciseFigures;
 };
 
 export type CtBasis = 'accrual' | 'cash';

@@ -123,7 +123,7 @@
 
 	{#if stock && stock.items.length}
 		<div class="row summary">
-			<span class="chip">{t('items.total_value', { amount: money(stock.total_value) })}</span>
+			<a class="chip" href="/c/{cid}/inventory">{t('items.total_value', { amount: money(stock.total_value) })} · {t('stk.title')}</a>
 			{#if stock.low_stock.length}
 				<button type="button" class="chip warn" onclick={() => open(stock!.low_stock[0]!.id, 'stock')}>
 					<Icon name="alert" size={14} />{t('items.low_n', { n: stock.low_stock.length })} · {stock.low_stock.map((l) => l.name).slice(0, 3).join(', ')}

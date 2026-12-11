@@ -1,7 +1,8 @@
 # VAT returns, Corporate Tax and the filing workflow
 
 Fiscenvo prepares your **VAT 201** return and a **Corporate Tax filing pack** from the
-invoices and expenses you record. It asks your accountants to confirm that everything is in place,
+invoices and expenses you record, and the monthly **Excise Tax return (EX200)** for excise-registered
+companies ([EXCISE.md](EXCISE.md)). It asks your accountants to confirm that everything is in place,
 reminds the team by email before deadlines, and keeps an approved, immutable snapshot of what was
 filed.
 
@@ -101,6 +102,8 @@ stateDiagram-v2
     reviewed, figures reconciled.
   - CT items: revenue complete, expenses complete, adjustments reviewed, Small Business Relief decision,
     financial statements ready.
+  - Excise items: movements complete, designated zones reconciled, deductions evidenced, stockpiling
+    reviewed, figures reconciled ([EXCISE.md](EXCISE.md#return)).
 - **Approval** (owner or admin) freezes a snapshot of the figures. If data changes afterwards, the
   filing shows *changed since approval*, so you can reopen before filing.
 - **AI review (optional).** The configured assistant reads the figures, the checks and an anonymised
@@ -113,7 +116,8 @@ stateDiagram-v2
 ## Reminders
 
 Emails are sent at most once per stage. Nothing is sent for filed periods or for periods more than
-60 days overdue.
+60 days overdue. Excise returns get no reminder emails: the reminder job runs without the company key,
+and whether a company is registered for excise is sealed with it. The Tax page shows their due dates.
 
 | VAT | Corporate Tax |
 | --- | ------------- |

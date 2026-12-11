@@ -89,6 +89,8 @@ pub struct InvoiceInput {
     pub lines: Vec<Line>,
     pub notes: Option<String>,
     pub terms: Option<String>,
+    /// Stock location the goods leave from (or return to); set on issue when a line has a catalogue item.
+    pub location_id: Option<Uuid>,
 }
 
 impl Default for InvoiceInput {
@@ -112,6 +114,7 @@ impl Default for InvoiceInput {
             lines: Vec::new(),
             notes: None,
             terms: None,
+            location_id: None,
         }
     }
 }
@@ -826,6 +829,16 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     s.doc.seller = Some(seller);
     s.doc.customer = Some(customer);
     pint_ae::check(&s.doc)?;
+    // Stock leaves the chosen location, else the issuer's default one (a POS register passes its own).
+    if s.doc.input.lines.iter().any(|l| l.item_id.is_some()) {
+        s.doc.input.location_id = Some(crate::inventory::location_for(st, ctx, s.doc.input.location_id).await?);
+        // Excise goods: not into a filed excise period, and not on the market without their tax stamps.
+        let ids: Vec<Uuid> = s.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
+        if let Some(d) = v::parse_date(&s.doc.input.issue_date) {
+            crate::excise::ensure_open(st, ctx, d, &ids).await?;
+        }
+        crate::excise::check_stamps(st, ctx, s.id, crate::excise::Pending::Invoice(&s)).await?;
+    }
 
     let (next_number, prefix) = if s.kind == "invoice" {
         (
@@ -967,6 +980,7 @@ async fn note_draft(
         period_start: o.period_start.clone(),
         period_end: o.period_end.clone(),
         payment_means: o.payment_means.clone(),
+        location_id: o.location_id, // returned goods go back where they left from
         lines: lines.unwrap_or_else(|| o.lines.clone()),
         credit_note,
         debit_note,
@@ -1389,6 +1403,7 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
         "top_customers": top_customers,
         "recent": recent,
         "recent_expenses": recent_expenses,
+        "low_stock": crate::inventory::low_stock_count(st, ctx).await?,
     }))
 }
 

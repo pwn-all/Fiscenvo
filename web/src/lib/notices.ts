@@ -2,7 +2,7 @@
 import type { FilingNotice } from './types.ts';
 
 /** A notice the user can dismiss; `key` identifies it for dismissal (defaults to code + date). */
-export type Notice = FilingNotice & { href?: string; key?: string; tone?: 'warn' | 'danger' | 'info' };
+export type Notice = FilingNotice & { href?: string; key?: string; tone?: 'warn' | 'danger' | 'info'; n?: number; cta?: string };
 
 /** Calendar date `months` after `ymd`, clamped to the month's last day (31 Mar + 3 months = 30 Jun). */
 export function addMonths(ymd: string, months: number): string {
@@ -27,4 +27,10 @@ export function licenceNotice(expiry: string | undefined, today: string, href?: 
 		key: `licence:${expiry}:${stage}`,
 		tone: expired ? 'danger' : 'warn'
 	};
+}
+
+/** Items at or below a reorder point (dashboard); dismissed for the day, back tomorrow while still low. */
+export function lowStockNotice(count: number | undefined, today: string, href: string, cta: string): Notice | null {
+	if (!count) return null;
+	return { code: 'low_stock', date: today, n: count, href, cta, key: `low_stock:${today}`, tone: 'warn' };
 }

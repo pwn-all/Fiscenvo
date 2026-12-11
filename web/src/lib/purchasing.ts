@@ -31,6 +31,8 @@ export type PoInput = {
 	exchange_rate?: string | null;
 	lines: PoLine[];
 	notes?: string | null;
+	/** Stock location the goods are received into. */
+	location_id?: string | null;
 };
 export type PoReceipt = { date: string; lines: { line: number; quantity: string }[]; movements: string[]; by: string; at: string };
 export type PurchaseOrder = PoInput & {

@@ -1,0 +1,264 @@
+<script lang="ts">
+	// Transfers between locations: draft → sent (in transit) → received, or cancelled. No ledger effect.
+	import { onMount } from 'svelte';
+	import { page } from '$app/state';
+	import { get, post, put } from '#lib/api.ts';
+	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, num, today } from '#lib/format.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { isDate, isDecimal } from '#lib/validators.ts';
+	import { locName, TRANSFER_TONE, type Location, type Transfer, type TransferLine } from '#lib/inventory.ts';
+	import type { Item } from '#lib/items.ts';
+	import Field from './Field.svelte';
+	import Modal from './Modal.svelte';
+	import Icon from './Icon.svelte';
+
+	let { cid, locations, items }: { cid: string; locations: Location[]; items: Item[] } = $props();
+
+	let list = $state<Transfer[] | null>(null);
+	let error = $state('');
+	let open = $state(false);
+	let current = $state<Transfer | null>(null);
+	let editing = $state(false);
+	let f = $state({ from_location_id: '', to_location_id: '', lines: [] as TransferLine[], notes: '' });
+	let errs = $state<Record<string, string>>({});
+	let busy = $state(false);
+	let when = $state(today());
+
+	const active = $derived(locations.filter((l) => !l.archived));
+	const name = (id: string) => locName(locations, id, t('stk.main'));
+	const itemName = (id: string) => items.find((i) => i.id === id)?.name ?? '—';
+
+	async function load() {
+		try {
+			list = await get<Transfer[]>(`/api/companies/${cid}/stock/transfers`);
+			const want = page.url.searchParams.get('open'); // links from the assistant
+			const hit = want && list.find((x) => x.id === want);
+			if (hit) show(hit);
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+	onMount(load);
+
+	function start() {
+		current = null;
+		f = { from_location_id: active[0]?.id ?? '', to_location_id: active[1]?.id ?? '', lines: [{ item_id: '', quantity: '' }], notes: '' };
+		errs = {};
+		editing = true;
+		open = true;
+	}
+
+	function show(x: Transfer) {
+		current = x;
+		editing = false;
+		when = today();
+		open = true;
+	}
+
+	function edit() {
+		const x = current!;
+		f = { from_location_id: x.from_location_id, to_location_id: x.to_location_id, lines: x.lines.map((l) => ({ ...l })), notes: x.notes ?? '' };
+		errs = {};
+		editing = true;
+	}
+
+	function upsert(x: Transfer) {
+		const at = (list ?? []).findIndex((y) => y.id === x.id);
+		list = at >= 0 ? list!.with(at, x) : [x, ...(list ?? [])];
+		current = x;
+	}
+
+	async function save(e: SubmitEvent) {
+		e.preventDefault();
+		const local: Record<string, string> = {};
+		f.lines.forEach((l, i) => {
+			if (!l.item_id) local[`lines.${i}.item_id`] = 'required';
+			if (!(isDecimal(l.quantity, 4) && Number(l.quantity) > 0)) local[`lines.${i}.quantity`] = 'invalid_decimal';
+		});
+		errs = local;
+		if (Object.keys(local).length) return;
+		busy = true;
+		try {
+			const body = { ...f, lines: f.lines.map((l) => ({ item_id: l.item_id, quantity: l.quantity.trim() })), notes: f.notes.trim() || undefined };
+			const x = current
+				? await put<Transfer>(`/api/companies/${cid}/stock/transfers/${current.id}`, body)
+				: await post<Transfer>(`/api/companies/${cid}/stock/transfers`, body);
+			upsert(x);
+			editing = false;
+			toast(t('stk.saved'));
+		} catch (err) {
+			errs = fieldErrors(err);
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function act(action: 'send' | 'receive' | 'cancel') {
+		if (action === 'cancel' && !(await ask({ title: t('stk.cancel_transfer'), body: t('stk.cancel_transfer_body'), danger: true }))) return;
+		if (action !== 'cancel' && !isDate(when)) return;
+		busy = true;
+		try {
+			upsert(await post<Transfer>(`/api/companies/${cid}/stock/transfers/${current!.id}/${action}`, action === 'cancel' ? {} : { date: when }));
+			toast(t(`stk.done_${action}`));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<div class="stack loose">
+	{#if canWrite()}
+		<div class="row end">
+			<button type="button" class="btn primary" onclick={start} disabled={active.length < 2}><Icon name="plus" size={18} />{t('stk.new_transfer')}</button>
+		</div>
+		{#if active.length < 2}<p class="muted small">{t('stk.transfer_needs_two')}</p>{/if}
+	{/if}
+
+	<section class="card flush" aria-live="polite">
+		{#if error}
+			<div class="alert danger" role="alert">{error}</div>
+		{:else if !list}
+			<div class="stack" style="padding: 16px">{#each [1, 2] as i (i)}<div class="skeleton" style="height: 44px"></div>{/each}</div>
+		{:else if !list.length}
+			<div class="empty"><h3>{t('stk.no_transfers')}</h3><p>{t('stk.no_transfers_sub')}</p></div>
+		{:else}
+			<ul class="list">
+				{#each list as x (x.id)}
+					<li>
+						<button type="button" class="list-item row-btn" onclick={() => show(x)}>
+							<span class="grow stack tiny">
+								<span class="strong">{name(x.from_location_id)} <span class="dir" aria-hidden="true">→</span> {name(x.to_location_id)}</span>
+								<span class="small muted"><span class="mono">{x.number}</span> · {t('stk.n_lines', { n: x.lines.length })}{#if x.sent_date} · {date(x.sent_date)}{/if}</span>
+							</span>
+							<span class="badge {TRANSFER_TONE[x.status]}">{tc('stk.ts', x.status)}</span>
+						</button>
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	</section>
+</div>
+
+<Modal bind:open title={current ? current.number : t('stk.new_transfer')} wide>
+	{#if editing}
+		<form class="stack loose" onsubmit={save} novalidate>
+			<div class="grid c2">
+				<Field id="tr-from" label={t('stk.from')} bind:value={f.from_location_id} options={active.map((l) => ({ value: l.id, label: l.name || t('stk.main') }))} error={errs.from_location_id} />
+				<Field id="tr-to" label={t('stk.to')} bind:value={f.to_location_id} options={active.map((l) => ({ value: l.id, label: l.name || t('stk.main') }))} error={errs.to_location_id} />
+			</div>
+			<fieldset class="stack tight">
+				<legend class="small muted">{t('stk.lines')}</legend>
+				{#each f.lines as l, i (i)}
+					<div class="row line">
+						<div class="grow">
+							<Field id="tr-item-{i}" label={t('stk.item')} bind:value={l.item_id} options={[{ value: '', label: '—' }, ...items.map((it) => ({ value: it.id, label: it.sku ? `${it.name} · ${it.sku}` : it.name }))]} error={errs[`lines.${i}.item_id`]} />
+						</div>
+						<div class="qty"><Field id="tr-qty-{i}" label={t('stk.quantity')} bind:value={l.quantity} inputmode="decimal" dir="ltr" error={errs[`lines.${i}.quantity`]} /></div>
+						{#if f.lines.length > 1}
+							<button type="button" class="btn ghost sm icon" aria-label={t('stk.remove_line')} onclick={() => f.lines.splice(i, 1)}><Icon name="trash" size={16} /></button>
+						{/if}
+					</div>
+				{/each}
+				<div><button type="button" class="btn sm" onclick={() => f.lines.push({ item_id: '', quantity: '' })}><Icon name="plus" size={16} />{t('stk.add_line')}</button></div>
+			</fieldset>
+			<Field id="tr-notes" label={t('stk.notes')} type="textarea" rows={2} bind:value={f.notes} optional maxlength={1000} error={errs.notes} />
+			<div class="row end">
+				<button type="button" class="btn" onclick={() => (current ? (editing = false) : (open = false))}>{t('common.cancel')}</button>
+				<button type="submit" class="btn primary" disabled={busy}>{busy ? t('common.loading') : t('common.save')}</button>
+			</div>
+		</form>
+	{:else if current}
+		<div class="stack loose">
+			<div class="row between">
+				<span class="strong">{name(current.from_location_id)} <span class="dir" aria-hidden="true">→</span> {name(current.to_location_id)}</span>
+				<span class="badge {TRANSFER_TONE[current.status]}">{tc('stk.ts', current.status)}</span>
+			</div>
+			<dl class="facts small">
+				{#if current.sent_date}<dt>{t('stk.sent_on')}</dt><dd>{date(current.sent_date)}</dd>{/if}
+				{#if current.received_date}<dt>{t('stk.received_on')}</dt><dd>{date(current.received_date)}</dd>{/if}
+				{#if current.created_by}<dt>{t('stk.created_by')}</dt><dd>{current.created_by}</dd>{/if}
+				{#if current.notes}<dt>{t('stk.notes')}</dt><dd>{current.notes}</dd>{/if}
+			</dl>
+			<div class="table-wrap">
+				<table class="table">
+					<thead><tr><th>{t('stk.item')}</th><th class="num">{t('stk.quantity')}</th></tr></thead>
+					<tbody>
+						{#each current.lines as l, i (l.item_id + i)}<tr><td>{itemName(l.item_id)}</td><td class="num">{num(l.quantity)}</td></tr>{/each}
+					</tbody>
+				</table>
+			</div>
+			{#if canWrite() && (current.status === 'draft' || current.status === 'sent')}
+				<div class="row end actions">
+					<button type="button" class="btn ghost" disabled={busy} onclick={() => act('cancel')}>{t('stk.cancel')}</button>
+					{#if current.status === 'draft'}<button type="button" class="btn" onclick={edit}><Icon name="edit" size={16} />{t('stk.edit')}</button>{/if}
+					<div class="when"><Field id="tr-when" label={current.status === 'draft' ? t('stk.send_date') : t('stk.receive_date')} type="date" bind:value={when} /></div>
+					{#if current.status === 'draft'}
+						<button type="button" class="btn primary" disabled={busy} onclick={() => act('send')}><Icon name="send" size={16} />{t('stk.send')}</button>
+					{:else}
+						<button type="button" class="btn primary" disabled={busy} onclick={() => act('receive')}><Icon name="check" size={16} />{t('stk.receive')}</button>
+					{/if}
+				</div>
+			{/if}
+		</div>
+	{/if}
+</Modal>
+
+<style>
+	.row-btn {
+		width: 100%;
+		border: 0;
+		background: none;
+		font: inherit;
+		color: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.row-btn:hover {
+		background: var(--surface-2);
+	}
+	.stack.tiny {
+		gap: 2px;
+	}
+	.dir {
+		display: inline-block;
+	}
+	:global([dir='rtl']) .dir {
+		transform: scaleX(-1);
+	}
+	.line {
+		align-items: flex-end;
+		gap: var(--s1);
+	}
+	.qty {
+		width: 8rem;
+	}
+	.actions {
+		align-items: flex-end;
+		flex-wrap: wrap;
+	}
+	.when {
+		width: 11rem;
+	}
+	fieldset {
+		border: 0;
+		padding: 0;
+		margin: 0;
+	}
+	.facts {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 6px 16px;
+		margin: 0;
+	}
+	.facts dt {
+		color: var(--muted);
+	}
+	.facts dd {
+		margin: 0;
+	}
+</style>

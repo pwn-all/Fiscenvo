@@ -1,0 +1,1485 @@
+//! UAE Excise Tax (docs/EXCISE.md): the company's excise profile, excise goods and their tax, the taxable
+//! events and deductions derived from stock movements, transfers and invoices, the monthly return figures
+//! in the EX201 layout (filed through the workflow in `filings.rs`), ledger postings, the excise period
+//! lock, and digital tax stamp records with the stamp rule on releases and sales.
+//!
+//! Nothing is stored twice: like stock, excise is derived from the documents every time, so the return,
+//! the ledger and the FTA Audit File always agree. Only a registered company has excise events; for
+//! everyone else the excise a supplier charged is simply part of the purchase cost.
+use std::collections::HashMap;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, Month, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::filings::{self, Period};
+use crate::inventory::{self, Location};
+use crate::invoices::{self, Stored};
+use crate::items::{self, Event, EventKind, Item};
+use crate::ledger::{PostLine, Posting, acct};
+use crate::registry::Rotated;
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, rfc3339};
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "excise_settings.data",
+        aad: "excise_settings",
+        select: "SELECT company_id AS id, data FROM excise_settings WHERE company_id = $1",
+        update: "UPDATE excise_settings SET data = $2 WHERE company_id = $1",
+    },
+    Rotated {
+        column: "excise_stamps.data",
+        aad: "excise_stamps",
+        select: "SELECT id, data FROM excise_stamps WHERE company_id = $1",
+        update: "UPDATE excise_stamps SET data = $2 WHERE id = $1",
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Profile
+// ---------------------------------------------------------------------------
+
+/// Why the company is registered (Federal Decree-Law No. 7 of 2017, Art. 4, 5 and 8).
+pub const ACTIVITIES: [&str; 4] = ["importer", "producer", "stockpiler", "warehouse_keeper"];
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Profile {
+    pub registered: bool,
+    /// The excise TRN from the registration certificate.
+    pub trn: Option<String>,
+    /// Effective date of the excise registration: events before it are not the company's excise.
+    pub registered_from: Option<String>,
+    pub activities: Vec<String>,
+    /// A judgement the app cannot make: the company keeps the proof of export the Executive Regulation
+    /// asks for before excise paid on exported goods can be deducted. Off: exports are listed, not deducted.
+    pub export_evidence: bool,
+}
+
+impl Profile {
+    fn normalize(&mut self) {
+        self.trn = self
+            .trn
+            .take()
+            .map(|t| t.chars().filter(char::is_ascii_digit).collect())
+            .filter(|t: &String| !t.is_empty());
+        self.activities.sort();
+        self.activities.dedup();
+    }
+
+    fn validate(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        if self.registered {
+            match &self.trn {
+                None => e.add("trn", "required"),
+                Some(t) if t.len() != 15 || !t.starts_with('1') => e.add("trn", "invalid"),
+                _ => {}
+            }
+            match self.registered_from.as_deref() {
+                None => e.add("registered_from", "required"),
+                Some(d) if v::parse_date(d).is_none() => e.add("registered_from", "invalid_date"),
+                _ => {}
+            }
+            if self.activities.is_empty() {
+                e.add("activities", "required");
+            }
+        }
+        if self.activities.iter().any(|a| !ACTIVITIES.contains(&a.as_str())) {
+            e.add("activities", "invalid");
+        }
+        e.finish()
+    }
+
+    /// Registered on `d` (events before the registration are not counted).
+    pub fn active_on(&self, d: Date) -> bool {
+        self.registered && self.registered_from.as_deref().and_then(v::parse_date).is_some_and(|f| f <= d)
+    }
+}
+
+pub async fn load_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
+    let row: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM excise_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    match row {
+        Some(d) => open_doc(&ctx.dek, "excise_settings", ctx.id, &d),
+        None => Ok(Profile::default()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Excise goods and rates
+// ---------------------------------------------------------------------------
+
+/// Excise goods (Cabinet Decision No. 197 of 2025, Art. 2 and 10). `carbonated` is kept for periods
+/// before 2026: Cabinet Decision No. 52 of 2019 taxed carbonated drinks at 50% until 31 December 2025.
+pub const CATEGORIES: [&str; 7] =
+    ["cigarettes", "tobacco", "e_liquid", "e_device", "energy", "sweetened", "carbonated"];
+
+/// What an item needs for its tax (encrypted with the item).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ExciseItem {
+    /// `CATEGORIES`
+    pub category: String,
+    /// Designated retail sales price per unit: the higher of the recommended retail price and the
+    /// average market retail price, both net of VAT and including the excise (CD 197/2025, Art. 12).
+    pub retail_price: Decimal,
+    /// The FTA standard price list's price per unit, when the item is on it (CD 197/2025, Art. 11(1)(a)).
+    pub standard_price: Option<Decimal>,
+    /// Cigarettes, grams of tobacco or ml of liquid per unit: the minimum excise price from 1 September
+    /// 2026 (Cabinet Decision No. 137 of 2026, Art. 2).
+    pub content: Option<Decimal>,
+    /// Litres of ready-to-drink volume per unit (sweetened drinks, CD 197/2025, Art. 10(2)).
+    pub volume_l: Option<Decimal>,
+    /// Sugar and other sweeteners in grams per 100 ml of the ready-to-drink product (FTA Decision No. 10 of 2025).
+    pub sugar_g: Option<Decimal>,
+    /// The goods must carry digital tax stamps (Cabinet Decision No. 42 of 2018; FTA Decision No. 3 of 2021).
+    pub stamps: bool,
+}
+
+impl ExciseItem {
+    pub fn check(&self, e: &mut Errors) {
+        let max = Decimal::from(1_000_000_000);
+        if !CATEGORIES.contains(&self.category.as_str()) {
+            e.add("excise.category", "invalid");
+        }
+        if self.retail_price <= Decimal::ZERO {
+            e.add("excise.retail_price", "required"); // every declaration names the designated price
+        } else {
+            e.decimal("excise.retail_price", self.retail_price, Decimal::ZERO, max, 4);
+        }
+        if let Some(p) = self.standard_price {
+            e.decimal("excise.standard_price", p, Decimal::ZERO, max, 4);
+        }
+        if let Some(c) = self.content {
+            e.decimal("excise.content", c, Decimal::new(1, 4), Decimal::from(1_000_000), 4);
+        }
+        if let Some(l) = self.volume_l {
+            e.decimal("excise.volume_l", l, Decimal::new(1, 4), Decimal::from(100_000), 4);
+        }
+        if let Some(s) = self.sugar_g {
+            e.decimal("excise.sugar_g", s, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+        }
+        if self.category == "sweetened" {
+            if self.volume_l.is_none() {
+                e.add("excise.volume_l", "required");
+            }
+            if self.sugar_g.is_none() {
+                e.add("excise.sugar_g", "required"); // without an accepted lab report: the highest band
+            }
+        }
+    }
+}
+
+/// The rate that applies on a date.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rate {
+    /// Percent of the excise price.
+    Percent(Decimal),
+    /// AED per litre of ready-to-drink volume.
+    PerLitre(Decimal),
+}
+
+impl Rate {
+    /// The figure the FAF Stock File shows as ExciseRate (percent, or AED per litre).
+    pub fn figure(self) -> Decimal {
+        match self {
+            Rate::Percent(p) | Rate::PerLitre(p) => p,
+        }
+    }
+}
+
+fn day(y: i32, m: Month, d: u8) -> Date {
+    Date::from_calendar_date(y, m, d).expect("valid date")
+}
+
+/// Cabinet Decision No. 197 of 2025 (the sugar bands) takes effect on 1 January 2026.
+pub fn sugar_model_from() -> Date {
+    day(2026, Month::January, 1)
+}
+
+/// Cabinet Decision No. 137 of 2026 (minimum excise price) takes effect on 1 September 2026.
+pub fn minimum_price_from() -> Date {
+    day(2026, Month::September, 1)
+}
+
+/// The rate of an excise good on `date` (CD 197/2025, Art. 10(1); before 2026 CD 52/2019, Art. 12).
+pub fn rate(item: &ExciseItem, date: Date) -> Rate {
+    let pct = |p: i64| Rate::Percent(Decimal::from(p));
+    match item.category.as_str() {
+        "carbonated" | "sweetened" if date >= sugar_model_from() => {
+            // Carbonated drinks are no longer a category: taxed only as sweetened drinks, by their sugar.
+            let sugar = item.sugar_g.unwrap_or_default();
+            Rate::PerLitre(if sugar >= Decimal::from(8) {
+                Decimal::new(109, 2)
+            } else if sugar >= Decimal::from(5) {
+                Decimal::new(79, 2)
+            } else {
+                Decimal::ZERO
+            })
+        }
+        "carbonated" | "sweetened" => pct(50),
+        _ => pct(100),
+    }
+}
+
+/// The minimum excise price of one unit on `date` (CD 137/2026, Art. 2): AED 0.4 per cigarette, 0.1 per
+/// gram of water-pipe and similar tobacco, 1 per ml of e-liquid.
+fn minimum_price(item: &ExciseItem, date: Date) -> Decimal {
+    let per = match item.category.as_str() {
+        "cigarettes" => Decimal::new(4, 1),
+        "tobacco" => Decimal::new(1, 1),
+        "e_liquid" => Decimal::ONE,
+        _ => return Decimal::ZERO,
+    };
+    if date < minimum_price_from() { Decimal::ZERO } else { per * item.content.unwrap_or_default() }
+}
+
+/// Excise on one unit, rounded to four decimals as the FTA registers it (CD 197/2025, Art. 10(4)).
+/// The excise price is the higher of the standard price and the designated retail sales price less the
+/// tax included in it (Art. 11), and not below the minimum price.
+pub fn unit_tax(item: &ExciseItem, date: Date) -> Decimal {
+    let price = |included: Decimal| {
+        item.standard_price.unwrap_or_default().max(item.retail_price - included).max(minimum_price(item, date))
+    };
+    match rate(item, date) {
+        Rate::Percent(p) => {
+            let r = p / Decimal::ONE_HUNDRED;
+            (price(item.retail_price * r / (Decimal::ONE + r)) * r).round_dp(4)
+        }
+        Rate::PerLitre(aed) => (item.volume_l.unwrap_or_default() * aed).round_dp(4),
+    }
+}
+
+/// `(value, tax)` of `quantity` units on `date`, in fils: the value is at the designated retail sales
+/// price, as the FTA's declarations show it.
+pub fn tax(item: &ExciseItem, date: Date, quantity: Decimal) -> (Decimal, Decimal) {
+    (round2(item.retail_price * quantity), round2(unit_tax(item, date) * quantity))
+}
+
+// ---------------------------------------------------------------------------
+// Movement events
+// ---------------------------------------------------------------------------
+
+/// What a stock movement of excise goods is for excise. Receipts: an import or production (else a
+/// purchase of duty-paid goods). Negative adjustments: `input` (used to make other excise goods),
+/// `consumed` (used up inside a designated zone), `lost` (a shortage the FTA did not excuse) and
+/// `destroyed` (destroyed with the FTA's approval, a notified or natural shortage).
+pub const RECEIPT_EVENTS: [&str; 2] = ["import", "production"];
+pub const ADJUSTMENT_EVENTS: [&str; 4] = ["input", "consumed", "lost", "destroyed"];
+
+pub fn movement_event_ok(kind: &str, quantity: Decimal, event: &str) -> bool {
+    match kind {
+        "receipt" => RECEIPT_EVENTS.contains(&event),
+        "adjustment" => quantity < Decimal::ZERO && ADJUSTMENT_EVENTS.contains(&event),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Taxable events and deductions
+// ---------------------------------------------------------------------------
+
+fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(d)
+}
+
+/// One excise event: tax due (`tax` ≥ 0, boxes 1–4 of the EX200 return) or deductible (`tax` ≤ 0, box 7).
+#[derive(Serialize, Clone, Debug)]
+pub struct Ev {
+    #[serde(serialize_with = "ymd")]
+    pub date: Date,
+    pub item_id: Uuid,
+    /// Due: `import`, `production`, `release`, `consumed`, `lost`. Deductible: `export`, `input`, `enter_zone`.
+    pub kind: &'static str,
+    /// EX200 box: 1 import, 2 production, 3 release from a zone without customs clearance, 4 with customs
+    /// clearance, 7 deductible.
+    #[serde(rename = "box")]
+    pub box_id: &'static str,
+    pub quantity: Decimal,
+    /// Value at the designated retail sales price (AED).
+    pub value: Decimal,
+    pub tax: Decimal,
+    pub location_id: Uuid,
+    pub source: &'static str,
+    pub source_id: Uuid,
+    pub reference: String,
+    /// The goods stay in the company's stock: the tax is part of their cost (IAS 2.11).
+    pub capitalise: bool,
+}
+
+/// What the events are derived from.
+pub struct Books {
+    pub profile: Profile,
+    /// Stock-tracked excise goods.
+    pub items: HashMap<Uuid, Item>,
+    pub locations: Vec<Location>,
+    pub movements: Vec<items::StoredMovement>,
+    pub transfers: Vec<inventory::Stored<inventory::TransferDoc>>,
+    /// Issued invoices and credit notes (empty when only stock events are needed).
+    pub invoices: Vec<Stored>,
+}
+
+impl Books {
+    /// Everything for a registered company; `None` when the company is not registered for excise.
+    pub async fn load(st: &AppState, ctx: &CompanyCtx, with_invoices: bool) -> AppResult<Option<Books>> {
+        let profile = load_profile(st, ctx).await?;
+        if !profile.registered {
+            return Ok(None);
+        }
+        let items = items::load_items(st, ctx)
+            .await?
+            .into_iter()
+            .filter(|i| i.data.excise.is_some() && i.data.track_stock)
+            .map(|i| (i.id, i))
+            .collect();
+        let invoices = if with_invoices {
+            invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued() && s.imported.is_none()).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(Books {
+            profile,
+            items,
+            locations: inventory::load_locations(st, ctx).await?,
+            movements: items::load_movements(st, ctx).await?,
+            transfers: inventory::load_transfers(st, ctx).await?,
+            invoices,
+        }))
+    }
+
+    /// The designated zone a location is, if it is one.
+    pub fn zone(&self, location: Uuid) -> Option<&Location> {
+        self.locations.iter().find(|l| l.id == location && l.data.designated_zone.is_some())
+    }
+
+    pub fn main(&self) -> Uuid {
+        inventory::main_location(&self.locations)
+    }
+
+    pub fn excise(&self, item: Uuid) -> Option<(&Item, &ExciseItem)> {
+        let i = self.items.get(&item)?;
+        Some((i, i.data.excise.as_ref()?))
+    }
+
+    /// EX200 box of a release from `zone`: 4 when the zone's releases go through customs.
+    fn release_box(&self, zone: Uuid) -> &'static str {
+        if self.zone(zone).is_some_and(|l| l.data.zone_customs) { "4" } else { "3" }
+    }
+}
+
+/// Goods sold to a customer outside the UAE leave the State (an export); no customer is a UAE sale.
+pub fn exported(s: &Stored) -> bool {
+    s.doc.customer.as_ref().is_some_and(|c| c.data.address.country != "AE")
+}
+
+/// What an issued invoice of excise goods is for excise: a sale in the UAE from a designated zone
+/// releases the goods (Executive Regulation Art. 12); an export of duty-paid goods is deductible when the
+/// company keeps the proof of export (Law Art. 16(1)(a), Executive Regulation Art. 16). Exports from a
+/// zone stay suspended (Law Art. 12–13), duty-paid UAE sales owe nothing more, and credit notes change
+/// nothing (see the return's checks).
+pub fn invoice_kind(b: &Books, s: &Stored) -> Option<&'static str> {
+    if s.kind != "invoice" {
+        return None;
+    }
+    match (b.zone(s.doc.input.location_id.unwrap_or(b.main())).is_some(), exported(s)) {
+        (true, false) => Some("release"),
+        (false, true) if b.profile.export_evidence => Some("export"),
+        _ => None,
+    }
+}
+
+/// Every excise event of the company from its registration on (docs/EXCISE.md "Taxable events").
+pub fn derive(b: &Books) -> Vec<Ev> {
+    let mut out = Vec::new();
+    let main = b.main();
+    let mut push =
+        |date: Date, item: &ExciseItem, item_id, kind, box_id, qty: Decimal, loc, source, id, reference: &str| {
+            if !b.profile.active_on(date) || qty.is_zero() {
+                return;
+            }
+            // shortcut: a deduction uses the rate and price of its own date, not of the payment it reverses;
+            // the user corrects box 7 when they differ. Track the paid tax per batch to make it exact.
+            let (value, t) = tax(item, date, qty);
+            out.push(Ev {
+                date,
+                item_id,
+                kind,
+                box_id,
+                quantity: qty,
+                value,
+                tax: if box_id == "7" { -t } else { t },
+                location_id: loc,
+                source,
+                source_id: id,
+                reference: reference.to_string(),
+                capitalise: matches!(kind, "import" | "production" | "enter_zone")
+                    || (kind == "release" && source == "transfer"),
+            });
+        };
+    for m in &b.movements {
+        let Some((_, x)) = b.excise(m.item_id) else { continue };
+        let Some(date) = v::parse_date(&m.data.date) else { continue };
+        let loc = m.data.location_id.unwrap_or(main);
+        let zone = b.zone(loc).is_some();
+        let (kind, box_id) = match (m.data.kind.as_str(), m.data.excise.as_deref(), zone) {
+            // Imported into or produced in a designated zone: suspended until released (Law Art. 13).
+            ("receipt", Some("import"), false) => ("import", "1"),
+            // Produced goods are released when ready for retail sale (Executive Regulation Art. 12).
+            ("receipt", Some("production"), false) => ("production", "2"),
+            // Tax paid on goods that became part of other excise goods is deductible (Law Art. 16(1)(b)).
+            ("adjustment", Some("input"), false) => ("input", "7"),
+            // Consumption in a zone and shortages the FTA did not excuse are releases (Executive Regulation
+            // Art. 12); goods destroyed with approval, or a notified or natural shortage, are not.
+            ("adjustment", Some(k @ ("consumed" | "lost")), true) => {
+                (if k == "lost" { "lost" } else { "consumed" }, b.release_box(loc))
+            }
+            _ => continue,
+        };
+        let reference = m.data.permit_no.clone().or_else(|| m.data.reason.clone()).unwrap_or_default();
+        push(date, x, m.item_id, kind, box_id, m.data.quantity.abs(), loc, "stock", m.id, &reference);
+    }
+    for t in b.transfers.iter().filter(|t| t.status == "sent" || t.status == "received") {
+        let d = &t.doc;
+        let (from_zone, to_zone) =
+            (b.zone(d.input.from_location_id).is_some(), b.zone(d.input.to_location_id).is_some());
+        // Leaving a zone for a duty-paid location releases the goods on the day they leave; duty-paid goods
+        // entering a zone are deductible when they arrive (EX202A "Enter DZ"); zone to zone is suspended
+        // (Law Art. 14).
+        let (kind, box_id, date, loc) = match (from_zone, to_zone) {
+            (true, false) => {
+                ("release", b.release_box(d.input.from_location_id), &d.sent_date, d.input.from_location_id)
+            }
+            (false, true) => ("enter_zone", "7", &d.received_date, d.input.to_location_id),
+            _ => continue,
+        };
+        let Some(date) = date.as_deref().and_then(v::parse_date) else { continue };
+        for l in &d.input.lines {
+            let Some((_, x)) = b.excise(l.item_id) else { continue };
+            push(date, x, l.item_id, kind, box_id, l.quantity, loc, "transfer", t.id, &t.number);
+        }
+    }
+    for s in &b.invoices {
+        let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
+        let Some(kind) = invoice_kind(b, s) else { continue };
+        let loc = s.doc.input.location_id.unwrap_or(main);
+        let box_id = if kind == "release" { b.release_box(loc) } else { "7" };
+        let number = s.number.clone().unwrap_or_default();
+        for l in &s.doc.input.lines {
+            let Some(id) = l.item_id else { continue };
+            let Some((_, x)) = b.excise(id) else { continue };
+            push(date, x, id, kind, box_id, l.quantity, loc, "invoice", s.id, &number);
+        }
+    }
+    out.sort_by_key(|a| (a.date, a.source_id));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Ledger
+// ---------------------------------------------------------------------------
+
+/// Excise payable and excise cost (see `registry::module_postings`): tax due is Dr 5150 Excise tax /
+/// Cr 2150 Excise tax payable, a deduction the reverse. Tax on goods that stay in stock then moves from
+/// 5150 into Inventory through the valuation (`cost_events`), like the cost of digital tax stamps.
+pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+    let Some(b) = Books::load(st, ctx, true).await? else { return Ok(Vec::new()) };
+    Ok(derive(&b)
+        .iter()
+        .filter(|e| !e.tax.is_zero())
+        .map(|e| {
+            let name = b.items.get(&e.item_id).map_or("", |i| i.data.name.as_str());
+            let (debit, credit) = if e.tax > Decimal::ZERO {
+                (acct::EXCISE_TAX, acct::EXCISE_PAYABLE)
+            } else {
+                (acct::EXCISE_PAYABLE, acct::EXCISE_TAX)
+            };
+            Posting {
+                date: e.date,
+                source: "excise",
+                source_id: Some(e.source_id),
+                reference: e.reference.clone(),
+                memo: format!("Excise {}: {name}", e.kind),
+                lines: vec![PostLine::debit(debit, e.tax.abs()), PostLine::credit(credit, e.tax.abs())],
+            }
+        })
+        .collect())
+}
+
+/// Value-only stock events for the valuation: excise on goods that stay in stock, and the cost of the
+/// digital tax stamps applied to them (both IAS 2.10–11). Empty unless the company is registered.
+// shortcut: reloads the items, movements and transfers the valuation already decrypted; pass them in when
+// valuations of excise-registered companies become a hot path.
+pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Event)>> {
+    let Some(b) = Books::load(st, ctx, false).await? else { return Ok(Vec::new()) };
+    let mut out: Vec<(Uuid, Event)> = derive(&b)
+        .into_iter()
+        .filter(|e| e.capitalise && !e.tax.is_zero())
+        .map(|e| {
+            let ev = Event {
+                date: e.date,
+                kind: EventKind::Excise,
+                quantity: Decimal::ZERO,
+                unit_cost: Some(e.tax),
+                location: e.location_id,
+                source_id: e.source_id,
+                reference: e.reference,
+                expense_linked: false,
+            };
+            (e.item_id, ev)
+        })
+        .collect();
+    let main = b.main();
+    for (id, r) in load_ranges(st, ctx).await? {
+        let (Some(cost), Some(date)) = (r.cost.filter(|c| !c.is_zero()), v::parse_date(&r.date)) else { continue };
+        let location = r
+            .movement_id
+            .and_then(|m| b.movements.iter().find(|x| x.id == m))
+            .and_then(|m| m.data.location_id)
+            .unwrap_or(main);
+        let ev = Event {
+            date,
+            kind: EventKind::Stamps,
+            quantity: Decimal::ZERO,
+            unit_cost: Some(cost),
+            location,
+            source_id: id,
+            reference: r.order_ref.clone().unwrap_or_default(),
+            expense_linked: false,
+        };
+        out.push((r.item_id, ev));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Periods and the period lock
+// ---------------------------------------------------------------------------
+
+/// The excise tax period containing `d`: a calendar month, the return and payment due on the 15th day
+/// after it ends (docs/EXCISE.md "Return"), moved to the next working day.
+pub fn period(d: Date) -> Period {
+    let start = d.replace_day(1).expect("valid date");
+    let next = if start.month() == Month::December {
+        day(start.year() + 1, Month::January, 1)
+    } else {
+        day(start.year(), start.month().next(), 1)
+    };
+    let end = next - Duration::days(1);
+    Period { start, end, due: filings::business_day(end + Duration::days(15)) }
+}
+
+pub async fn filed_periods(db: &sqlx::PgPool, company: Uuid) -> AppResult<Vec<(Date, Date)>> {
+    let rows = sqlx::query(
+        "SELECT period_start, period_end FROM filings WHERE company_id = $1 AND kind = 'excise' AND status = 'filed'",
+    )
+    .bind(company)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(|r| (r.get("period_start"), r.get("period_end"))).collect())
+}
+
+/// Refuses a change to excise goods dated in a filed excise period (`409 period_locked`).
+pub async fn ensure_open(st: &AppState, ctx: &CompanyCtx, date: Date, item_ids: &[Uuid]) -> AppResult<()> {
+    if item_ids.is_empty() {
+        return Ok(());
+    }
+    let filed = filed_periods(&st.db, ctx.id).await?;
+    if !filed.iter().any(|(s, e)| *s <= date && date <= *e) {
+        return Ok(());
+    }
+    let excise = items::load_items(st, ctx).await?.iter().any(|i| item_ids.contains(&i.id) && i.data.excise.is_some());
+    if excise {
+        return Err(AppError::conflict("period_locked", "This date is in an excise period that is already filed"));
+    }
+    Ok(())
+}
+
+/// The tax of goods already in a filed return cannot change: the filed figures and the ledger of that
+/// period would move. A new designated price is a new item, as on EmaraTax, where each registered item code
+/// carries its price. The stamp flag is not part of the tax and stays editable.
+pub async fn ensure_item_unchanged(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    item_id: Uuid,
+    new: &Option<ExciseItem>,
+) -> AppResult<()> {
+    let filed = filed_periods(&st.db, ctx.id).await?;
+    if filed.is_empty() {
+        return Ok(());
+    }
+    let Some(b) = Books::load(st, ctx, true).await? else { return Ok(()) };
+    let Some(old) = b.items.get(&item_id) else { return Ok(()) };
+    let taxed = |x: &Option<ExciseItem>| x.clone().map(|x| ExciseItem { stamps: false, ..x });
+    if taxed(&old.data.excise) == taxed(new) {
+        return Ok(());
+    }
+    if derive(&b).iter().any(|e| e.item_id == item_id && filed.iter().any(|(s, end)| *s <= e.date && e.date <= *end)) {
+        return Err(AppError::conflict(
+            "excise_filed",
+            "This item is in a filed excise return: add a new item for the new excise data",
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Return (EX200) and declarations
+// ---------------------------------------------------------------------------
+
+/// Return rows the user enters: stockpiling (box 5, value and tax, from the EX203D computation) and
+/// deductible tax the app does not derive (box 7: a rate fall, tax paid in error, the 2026 sugar transition).
+pub const ADJUSTABLE: [&str; 3] = ["5_value", "5", "7"];
+pub const CHECKLIST: [&str; 5] =
+    ["movements_complete", "zones_reconciled", "deductions_evidenced", "stockpiling_reviewed", "figures_reconciled"];
+/// EX200 rows with a value and a tax column; 6 is the total of 1–5, 8 the net (6 − 7).
+const BOXES: [&str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"];
+
+fn code(i: &Item) -> String {
+    i.data.sku.clone().unwrap_or_else(|| i.data.name.clone())
+}
+
+fn line(b: &Books, e: &Ev) -> Value {
+    let (i, x) = b.excise(e.item_id).expect("events are of excise goods");
+    json!({
+        "date": e.date.to_string(), "item_id": e.item_id, "item_code": code(i), "item_name": i.data.name,
+        "designated_price": x.retail_price, "quantity": e.quantity, "value": e.value, "tax": e.tax.abs(),
+        "kind": e.kind, "box": e.box_id, "zone": b.zone(e.location_id).and_then(|l| l.data.designated_zone.clone()),
+        "source": e.source, "source_id": e.source_id, "reference": e.reference,
+    })
+}
+
+/// The movements of excise goods in and out of the company's designated zones in `[from, to]`, as the
+/// warehouse keeper reports them on EX202A (Executive Regulation Art. 15(9)).
+fn zone_movements(b: &Books, from: Date, to: Date) -> Vec<Value> {
+    let main = b.main();
+    let mut out = Vec::new();
+    let mut add = |date: Option<Date>,
+                   item: Uuid,
+                   zone: Uuid,
+                   movement: &str,
+                   qty: Decimal,
+                   other: Option<Uuid>,
+                   reference: &str| {
+        let (Some(date), Some((i, x)), Some(z)) = (date, b.excise(item), b.zone(zone)) else { return };
+        if date < from || date > to || !b.profile.active_on(date) {
+            return;
+        }
+        out.push(json!({
+            "date": date.to_string(), "zone": z.data.designated_zone, "location_id": zone, "movement": movement,
+            "item_id": item, "item_code": code(i), "item_name": i.data.name, "designated_price": x.retail_price,
+            "quantity": qty.abs(), "other_zone": other.and_then(|o| b.zone(o)).and_then(|l| l.data.designated_zone.clone()),
+            "reference": reference,
+        }));
+    };
+    for m in &b.movements {
+        let loc = m.data.location_id.unwrap_or(main);
+        let movement = match (m.data.kind.as_str(), m.data.excise.as_deref()) {
+            ("receipt", Some("import")) => "import_to_zone",
+            ("receipt", Some("production")) => "production_in_zone",
+            ("receipt" | "opening", _) => "receipt",
+            ("adjustment", Some(k)) => k,
+            _ => "adjustment",
+        };
+        add(
+            v::parse_date(&m.data.date),
+            m.item_id,
+            loc,
+            movement,
+            m.data.quantity,
+            None,
+            m.data.reason.as_deref().unwrap_or(""),
+        );
+    }
+    for t in b.transfers.iter().filter(|t| t.status == "sent" || t.status == "received") {
+        let d = &t.doc;
+        let (from_l, to_l) = (d.input.from_location_id, d.input.to_location_id);
+        let sent = d.sent_date.as_deref().and_then(v::parse_date);
+        let received = d.received_date.as_deref().and_then(v::parse_date);
+        for l in &d.input.lines {
+            match (b.zone(from_l).is_some(), b.zone(to_l).is_some()) {
+                (true, true) => {
+                    add(sent, l.item_id, from_l, "transfer_to_zone", l.quantity, Some(to_l), &t.number);
+                    add(received, l.item_id, to_l, "transfer_from_zone", l.quantity, Some(from_l), &t.number);
+                }
+                (true, false) => add(sent, l.item_id, from_l, "release", l.quantity, None, &t.number),
+                (false, true) => add(received, l.item_id, to_l, "enter_zone", l.quantity, None, &t.number),
+                _ => {}
+            }
+        }
+    }
+    for s in &b.invoices {
+        let loc = s.doc.input.location_id.unwrap_or(main);
+        let movement = match (s.kind.as_str(), exported(s)) {
+            ("invoice", true) => "export",
+            ("invoice", false) => "release",
+            _ => "return",
+        };
+        for l in &s.doc.input.lines {
+            if let Some(id) = l.item_id {
+                add(
+                    v::parse_date(&s.doc.input.issue_date),
+                    id,
+                    loc,
+                    movement,
+                    l.quantity,
+                    None,
+                    s.number.as_deref().unwrap_or(""),
+                );
+            }
+        }
+    }
+    out.sort_by(|a, b| a["date"].as_str().cmp(&b["date"].as_str()));
+    out
+}
+
+/// The return for a period: the EX200 boxes, the declarations behind them and the automatic checks.
+pub async fn figures(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    p: &Period,
+    adj: &std::collections::BTreeMap<String, Decimal>,
+) -> AppResult<(Value, Vec<filings::Check>)> {
+    let Some(b) = Books::load(st, ctx, true).await? else {
+        return Err(AppError::conflict("excise_not_registered", "Set up the excise registration first"));
+    };
+    let events: Vec<Ev> = derive(&b).into_iter().filter(|e| p.start <= e.date && e.date <= p.end).collect();
+    let a = |k: &str| adj.get(k).copied().unwrap_or_default();
+    let mut rows: HashMap<&str, (Decimal, Decimal)> = BOXES.iter().map(|b| (*b, Default::default())).collect();
+    for e in &events {
+        let r = rows.get_mut(e.box_id).expect("known box");
+        (r.0, r.1) = (r.0 + e.value, r.1 + e.tax.abs());
+    }
+    rows.insert("5", (a("5_value"), a("5")));
+    let total = ["1", "2", "3", "4", "5"]
+        .iter()
+        .fold((Decimal::ZERO, Decimal::ZERO), |t, k| (t.0 + rows[k].0, t.1 + rows[k].1));
+    rows.insert("6", total);
+    let deductible = rows["7"].1 + a("7");
+    rows.insert("7", (rows["7"].0, deductible));
+    let payable = round2(total.1 - deductible);
+    rows.insert("8", (Decimal::ZERO, payable));
+    let boxes: Vec<Value> = BOXES
+        .iter()
+        .map(|k| {
+            let (value, t) = rows[k];
+            let adjustment = match *k {
+                "5" => Some(a("5")),
+                "7" => Some(a("7")),
+                _ => None,
+            };
+            json!({ "box": k, "value": round2(value), "tax": round2(t), "adjustment": adjustment.map(round2),
+                    "value_adjustment": (*k == "5").then(|| round2(a("5_value"))) })
+        })
+        .collect();
+    let pick = |f: &dyn Fn(&Ev) -> bool| events.iter().filter(|e| f(e)).map(|e| line(&b, e)).collect::<Vec<_>>();
+
+    // Checks: things the app cannot decide that change the figures.
+    let mut checks = Vec::new();
+    let mut check = |code: &str, severity: &str, refs: Vec<String>| {
+        if !refs.is_empty() {
+            checks.push(filings::Check { code: code.into(), severity: severity.into(), count: refs.len(), refs });
+        }
+    };
+    let in_period = |d: &str| v::parse_date(d).is_some_and(|d| p.start <= d && d <= p.end);
+    let has_excise = |s: &Stored| s.doc.input.lines.iter().any(|l| l.item_id.is_some_and(|i| b.excise(i).is_some()));
+    check(
+        "excise_credit_notes",
+        "warning",
+        b.invoices
+            .iter()
+            .filter(|s| s.kind == "credit_note" && in_period(&s.doc.input.issue_date) && has_excise(s))
+            .map(|s| s.id.to_string())
+            .collect(),
+    );
+    let drafts: Vec<String> = invoices::load_all(st, ctx)
+        .await?
+        .iter()
+        .filter(|s| s.status == "draft" && in_period(&s.doc.input.issue_date) && has_excise(s))
+        .map(|s| s.id.to_string())
+        .collect();
+    check("excise_drafts", "warning", drafts);
+    if !b.profile.export_evidence {
+        let main = b.main();
+        check(
+            "excise_exports_not_deducted",
+            "info",
+            b.invoices
+                .iter()
+                .filter(|s| {
+                    s.kind == "invoice"
+                        && exported(s)
+                        && in_period(&s.doc.input.issue_date)
+                        && has_excise(s)
+                        && b.zone(s.doc.input.location_id.unwrap_or(main)).is_none()
+                })
+                .map(|s| s.id.to_string())
+                .collect(),
+        );
+    }
+    let sources: Vec<Uuid> = b.invoices.iter().filter(|s| in_period(&s.doc.input.issue_date)).map(|s| s.id).collect();
+    check(
+        "excise_stamp_overrides",
+        "info",
+        load_overrides(st, ctx)
+            .await?
+            .iter()
+            .filter(|(_, o)| {
+                sources.contains(&o.source_id)
+                    || b.transfers
+                        .iter()
+                        .any(|t| t.id == o.source_id && t.doc.sent_date.as_deref().is_some_and(in_period))
+            })
+            .map(|(_, o)| o.source_id.to_string())
+            .collect(),
+    );
+
+    Ok((
+        json!({
+            "boxes": boxes,
+            "payable": payable,
+            // Excess refundable tax is carried forward (Law Art. 20).
+            "carried_forward": (payable < Decimal::ZERO).then(|| -payable),
+            "excise_trn": b.profile.trn,
+            "declarations": {
+                "imports": pick(&|e| e.box_id == "1" || e.box_id == "4"),
+                "production": pick(&|e| e.box_id == "2"),
+                "releases": pick(&|e| e.box_id == "3"),
+                "deductible": pick(&|e| e.box_id == "7"),
+                "zone_movements": zone_movements(&b, p.start, p.end),
+            },
+        }),
+        checks,
+    ))
+}
+
+/// The return as a table (CSV, XLSX or PDF): the EX200 boxes, then every declaration line.
+pub async fn export_table(format: &str, name: &str, period: &Period, figures: &Value) -> AppResult<Response> {
+    let t = |v: &Value| match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let mut rows: Vec<Vec<String>> = figures["boxes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|b| {
+            let k = b["box"].as_str().unwrap_or_default();
+            let label = BOX_LABELS.iter().find(|(id, _)| *id == k).map_or("", |(_, l)| *l);
+            vec![
+                "EX200".into(),
+                k.into(),
+                label.into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                t(&b["value"]),
+                t(&b["tax"]),
+                String::new(),
+                String::new(),
+            ]
+        })
+        .collect();
+    for (key, form) in [("imports", "EX201"), ("production", "EX202B"), ("releases", "EX202A"), ("deductible", "EX203")]
+    {
+        for l in figures["declarations"][key].as_array().into_iter().flatten() {
+            rows.push(vec![
+                form.into(),
+                t(&l["kind"]),
+                t(&l["item_name"]),
+                t(&l["item_code"]),
+                t(&l["designated_price"]),
+                t(&l["quantity"]),
+                t(&l["value"]),
+                t(&l["tax"]),
+                t(&l["date"]),
+                t(&l["zone"]),
+            ]);
+        }
+    }
+    for l in figures["declarations"]["zone_movements"].as_array().into_iter().flatten() {
+        rows.push(vec![
+            "EX202A".into(),
+            t(&l["movement"]),
+            t(&l["item_name"]),
+            t(&l["item_code"]),
+            t(&l["designated_price"]),
+            t(&l["quantity"]),
+            String::new(),
+            String::new(),
+            t(&l["date"]),
+            t(&l["zone"]),
+        ]);
+    }
+    let header = [
+        "Form",
+        "Box / movement",
+        "Description",
+        "Item code",
+        "Designated price (AED)",
+        "Quantity",
+        "Value (AED)",
+        "Excise tax (AED)",
+        "Date",
+        "Designated zone",
+    ]
+    .map(String::from)
+    .to_vec();
+    let notes = vec![format!("Tax period {} – {}", period.start, period.end), format!("Due {}", period.due)];
+    crate::io::table(format, name, "Excise Tax Return (EX200)", notes, header, rows).await
+}
+
+/// EX200 row labels as EmaraTax shows them.
+pub const BOX_LABELS: [(&str, &str); 8] = [
+    ("1", "Excise Tax due on the import of excise goods"),
+    ("2", "Excise Tax due on the production of excise goods"),
+    ("3", "Excise Tax due on the release of excise goods from a designated zone (not requiring customs clearance)"),
+    ("4", "Excise Tax due on the release of excise goods from a designated zone (requiring customs clearance)"),
+    ("5", "Excise Tax due on the stockpiling of excise goods"),
+    ("6", "Total Excise Tax due during the period"),
+    ("7", "Deductible Excise Tax"),
+    ("8", "Excise Tax payable"),
+];
+
+// ---------------------------------------------------------------------------
+// Digital tax stamps
+// ---------------------------------------------------------------------------
+
+/// Stamps applied to a batch of goods (sealed in `excise_stamps`, kind `range`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct StampRange {
+    pub item_id: Uuid,
+    /// The batch: the receipt, production or opening stock the stamps went on.
+    pub movement_id: Option<Uuid>,
+    /// First and last serial: the same prefix and a numeric tail of the same length.
+    pub first: String,
+    pub last: String,
+    /// Stamps in the range (computed from the serials).
+    pub quantity: Decimal,
+    /// The stamp order on the stamp operator's portal.
+    pub order_ref: Option<String>,
+    /// When the stamps were applied.
+    pub date: String,
+    /// AED paid for these stamps: capitalised into the item's stock value (IAS 2.10–11).
+    pub cost: Option<Decimal>,
+    /// The purchase that paid for them (expense category `tax_stamps`).
+    pub expense_id: Option<Uuid>,
+    pub notes: Option<String>,
+    pub recorded_by: Option<String>,
+    pub recorded_at: Option<String>,
+}
+
+/// An owner's or admin's permission to issue or send one document without enough stamps recorded.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct StampOverride {
+    pub source_id: Uuid,
+    pub reason: String,
+    pub by: String,
+    pub at: String,
+}
+
+/// `(prefix, number, width)` of a serial: the prefix is everything before the trailing digits.
+fn serial(s: &str) -> Option<(&str, u128, usize)> {
+    let tail = s.len() - s.bytes().rev().take_while(u8::is_ascii_digit).count();
+    let digits = &s[tail..];
+    if digits.is_empty() || digits.len() > 30 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    Some((&s[..tail], digits.parse().ok()?, digits.len()))
+}
+
+/// The serials of a range as `(prefix, first, last)`, when they form one.
+fn span(first: &str, last: &str) -> Option<(String, u128, u128)> {
+    let (p1, a, w1) = serial(first)?;
+    let (p2, b, w2) = serial(last)?;
+    (p1 == p2 && w1 == w2 && a <= b).then(|| (p1.to_string(), a, b))
+}
+
+/// Does the range hold this serial?
+fn holds(r: &StampRange, s: &str) -> bool {
+    match (span(&r.first, &r.last), serial(s)) {
+        (Some((p, a, b)), Some((q, n, w))) => p == q && w == r.first.len() - p.len() && a <= n && n <= b,
+        _ => false,
+    }
+}
+
+async fn load_stamps(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<(Uuid, Vec<u8>, OffsetDateTime)>> {
+    let rows = sqlx::query(
+        "SELECT id, data, created_at FROM excise_stamps WHERE company_id = $1 AND kind = $2 ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows.iter().map(|r| (r.get("id"), r.get("data"), r.get("created_at"))).collect())
+}
+
+pub async fn load_ranges(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, StampRange)>> {
+    load_stamps(st, ctx, "range")
+        .await?
+        .into_iter()
+        .map(|(id, data, _)| Ok((id, open_doc(&ctx.dek, "excise_stamps", id, &data)?)))
+        .collect()
+}
+
+async fn load_overrides(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, StampOverride)>> {
+    load_stamps(st, ctx, "override")
+        .await?
+        .into_iter()
+        .map(|(id, data, _)| Ok((id, open_doc(&ctx.dek, "excise_stamps", id, &data)?)))
+        .collect()
+}
+
+/// A document that is about to put goods on the UAE market (checked before it is issued or sent).
+pub enum Pending<'a> {
+    Invoice(&'a Stored),
+    Transfer(&'a inventory::TransferDoc),
+}
+
+/// Units of each item that need stamps: every unit released from a designated zone or sold in the UAE
+/// from a duty-paid location, counted once. Releases by transfer (`t`) and UAE sales from duty-paid
+/// locations (`s`) are mostly the same units, so the larger of the two counts.
+// shortcut: counted per item, not per batch, because stock has no batches; check per batch once it has.
+fn stamps_needed(b: &Books, pending: Option<&Pending>) -> HashMap<Uuid, Decimal> {
+    let main = b.main();
+    let (mut zone_sales, mut t, mut s): (HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>) =
+        Default::default();
+    let mut sale = |doc: &Stored| {
+        if exported(doc) {
+            return;
+        }
+        let sign = if doc.kind == "credit_note" { -Decimal::ONE } else { Decimal::ONE };
+        let target = if b.zone(doc.doc.input.location_id.unwrap_or(main)).is_some() { &mut zone_sales } else { &mut s };
+        for l in &doc.doc.input.lines {
+            if let Some(id) = l.item_id {
+                *target.entry(id).or_default() += sign * l.quantity;
+            }
+        }
+    };
+    for doc in &b.invoices {
+        sale(doc);
+    }
+    if let Some(Pending::Invoice(doc)) = pending {
+        sale(doc);
+    }
+    let sent = b.transfers.iter().filter(|x| x.status == "sent" || x.status == "received").map(|x| &x.doc);
+    let extra = match pending {
+        Some(Pending::Transfer(d)) => Some(*d),
+        _ => None,
+    };
+    for d in sent.chain(extra) {
+        if b.zone(d.input.from_location_id).is_some() && b.zone(d.input.to_location_id).is_none() {
+            for l in &d.input.lines {
+                *t.entry(l.item_id).or_default() += l.quantity;
+            }
+        }
+    }
+    b.items
+        .keys()
+        .map(|id| {
+            let get = |m: &HashMap<Uuid, Decimal>| m.get(id).copied().unwrap_or_default();
+            (*id, get(&zone_sales) + get(&t).max(get(&s)))
+        })
+        .collect()
+}
+
+/// The stamp rule (docs/EXCISE.md "Digital tax stamps"): goods that need stamps are released or sold
+/// only while the stamps recorded for the item cover every unit put on the market, unless an owner or
+/// admin allowed this document (`stamp_override`). `409 stamps_missing` otherwise.
+pub async fn check_stamps(st: &AppState, ctx: &CompanyCtx, source_id: Uuid, pending: Pending<'_>) -> AppResult<()> {
+    if !load_profile(st, ctx).await?.registered {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = match &pending {
+        Pending::Invoice(s) => s.doc.input.lines.iter().filter_map(|l| l.item_id).collect(),
+        Pending::Transfer(d) => d.input.lines.iter().map(|l| l.item_id).collect(),
+    };
+    let catalogue = items::load_items(st, ctx).await?;
+    let stamped: Vec<&Item> = catalogue
+        .iter()
+        .filter(|i| ids.contains(&i.id) && i.data.track_stock && i.data.excise.as_ref().is_some_and(|x| x.stamps))
+        .collect();
+    if stamped.is_empty() || load_overrides(st, ctx).await?.iter().any(|(_, o)| o.source_id == source_id) {
+        return Ok(());
+    }
+    let Some(b) = Books::load(st, ctx, true).await? else { return Ok(()) };
+    let needed = stamps_needed(&b, Some(&pending));
+    let mut have: HashMap<Uuid, Decimal> = HashMap::new();
+    for (_, r) in load_ranges(st, ctx).await? {
+        *have.entry(r.item_id).or_default() += r.quantity;
+    }
+    for i in stamped {
+        let short = needed.get(&i.id).copied().unwrap_or_default() - have.get(&i.id).copied().unwrap_or_default();
+        if short > Decimal::ZERO {
+            return Err(AppError::conflict(
+                "stamps_missing",
+                format!(
+                    "{}: {} more units need digital tax stamps. Record the stamp range applied to them, or ask an owner or admin to allow this document.",
+                    i.data.name,
+                    short.normalize()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/excise/settings", get(get_settings).put(put_settings))
+        .route("/api/companies/{cid}/excise/stamps", get(list_stamps).post(add_range))
+        .route("/api/companies/{cid}/excise/stamps/override", post(add_override))
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Profile>> {
+    Ok(Json(load_profile(&st, &ctx).await?))
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut p): Input<Profile>,
+) -> AppResult<Json<Profile>> {
+    ctx.require(Role::Admin)?;
+    p.normalize();
+    p.validate()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO excise_settings (company_id, data) VALUES ($1, $2) \
+         ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "excise_settings", ctx.id, &p))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "excise.settings_updated", json!({ "registered": p.registered })).await;
+    Ok(Json(p))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StampQuery {
+    /// A serial (finds the range that holds it), an order reference or text in the notes.
+    q: Option<String>,
+    item_id: Option<Uuid>,
+    format: Option<String>,
+}
+
+async fn list_stamps(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<StampQuery>) -> AppResult<Response> {
+    let catalogue = items::load_items(&st, &ctx).await?;
+    let name = |id: Uuid| catalogue.iter().find(|i| i.id == id).map_or(String::new(), |i| i.data.name.clone());
+    let needle = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+    let ranges: Vec<(Uuid, StampRange)> = load_ranges(&st, &ctx)
+        .await?
+        .into_iter()
+        .filter(|(_, r)| q.item_id.is_none_or(|i| i == r.item_id))
+        .filter(|(_, r)| {
+            needle.as_deref().is_none_or(|n| {
+                holds(r, &n.to_uppercase())
+                    || holds(r, n)
+                    || [&r.order_ref, &r.notes]
+                        .iter()
+                        .any(|t| t.as_deref().is_some_and(|t| t.to_lowercase().contains(n)))
+            })
+        })
+        .collect();
+    if let Some(format) = q.format {
+        let header = ["Item", "First serial", "Last serial", "Stamps", "Order", "Applied on", "Cost (AED)", "Notes"]
+            .map(String::from)
+            .to_vec();
+        let rows = ranges
+            .iter()
+            .map(|(_, r)| {
+                vec![
+                    name(r.item_id),
+                    r.first.clone(),
+                    r.last.clone(),
+                    r.quantity.normalize().to_string(),
+                    r.order_ref.clone().unwrap_or_default(),
+                    r.date.clone(),
+                    r.cost.map(|c| round2(c).to_string()).unwrap_or_default(),
+                    r.notes.clone().unwrap_or_default(),
+                ]
+            })
+            .collect();
+        ctx.audit(&st.db, "excise.stamps_exported", json!({ "format": format })).await;
+        return crate::io::table(&format, "digital-tax-stamps", "Digital tax stamps", Vec::new(), header, rows).await;
+    }
+    let overrides = if ctx.role >= Role::Admin { load_overrides(&st, &ctx).await? } else { Vec::new() };
+    Ok(Json(json!({
+        "ranges": ranges.iter().map(|(id, r)| {
+            let mut v = json!(r);
+            v["id"] = json!(id);
+            v["item_name"] = json!(name(r.item_id));
+            v
+        }).collect::<Vec<_>>(),
+        "overrides": overrides.iter().map(|(id, o)| { let mut v = json!(o); v["id"] = json!(id); v }).collect::<Vec<_>>(),
+    }))
+    .into_response())
+}
+
+async fn add_range(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut r): Input<StampRange>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    ctx.require(Role::Accountant)?;
+    r.first = r.first.trim().to_uppercase();
+    r.last = r.last.trim().to_uppercase();
+    r.order_ref = r.order_ref.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let mut e = Errors::default();
+    let catalogue = items::load_items(&st, &ctx).await?;
+    if !catalogue.iter().any(|i| i.id == r.item_id && i.data.excise.as_ref().is_some_and(|x| x.stamps)) {
+        e.add("item_id", "invalid"); // only goods marked as needing stamps
+    }
+    e.text("first", &r.first, 1, 40);
+    e.text("last", &r.last, 1, 40);
+    let range = span(&r.first, &r.last);
+    match &range {
+        None if serial(&r.first).is_none() => e.add("first", "invalid"),
+        None => e.add("last", "invalid"),
+        Some((_, a, b)) if b - a >= 10_000_000 => e.add("last", "out_of_range"),
+        _ => {}
+    }
+    match v::parse_date(&r.date) {
+        None => e.add("date", if r.date.is_empty() { "required" } else { "invalid_date" }),
+        Some(d) if d > filings::today() => e.add("date", "out_of_range"),
+        _ => {}
+    }
+    e.opt_text("order_ref", &r.order_ref, 50);
+    e.opt_text("notes", &r.notes, 500);
+    if let Some(c) = r.cost {
+        e.decimal("cost", c, Decimal::ZERO, Decimal::from(1_000_000_000), 2);
+    }
+    e.finish()?;
+    let (prefix, a, b) = range.expect("checked");
+    r.quantity = Decimal::from_i128_with_scale((b - a + 1) as i128, 0);
+    let existing = load_ranges(&st, &ctx).await?;
+    // Every stamp code is unique: two ranges never share a serial.
+    let overlaps = existing.iter().any(|(_, x)| {
+        span(&x.first, &x.last)
+            .is_some_and(|(p, xa, xb)| p == prefix && x.first.len() == r.first.len() && xa <= b && a <= xb)
+    });
+    if overlaps {
+        return Err(AppError::field("first", "overlaps"));
+    }
+    if let Some(m) = r.movement_id {
+        // The batch: a receipt or opening stock of this item, holding at least as many units as stamps.
+        let batch = items::load_movements(&st, &ctx)
+            .await?
+            .into_iter()
+            .find(|x| x.id == m && x.item_id == r.item_id && (x.data.kind == "receipt" || x.data.kind == "opening"))
+            .ok_or_else(|| AppError::field("movement_id", "invalid"))?;
+        let on_batch: Decimal =
+            existing.iter().filter(|(_, x)| x.movement_id == Some(m)).map(|(_, x)| x.quantity).sum::<Decimal>()
+                + r.quantity;
+        if on_batch > batch.data.quantity {
+            return Err(AppError::field("last", "exceeds_batch"));
+        }
+    }
+    if let Some(eid) = r.expense_id {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL)",
+        )
+        .bind(eid)
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+        if !exists {
+            return Err(AppError::field("expense_id", "invalid"));
+        }
+    }
+    r.recorded_by = Some(ctx.auth.name.clone());
+    r.recorded_at = Some(rfc3339(OffsetDateTime::now_utc()));
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO excise_stamps (id, company_id, kind, data) VALUES ($1, $2, 'range', $3)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "excise_stamps", id, &r))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "excise.stamps_recorded", json!({ "range_id": id, "item_id": r.item_id })).await;
+    let mut out = json!(r);
+    out["id"] = json!(id);
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OverrideIn {
+    source_id: Uuid,
+    reason: String,
+}
+
+/// Lets one draft invoice or credit note, or one transfer not sent yet, go out without enough stamps
+/// recorded. The reason is sealed with the company data; the audit log names only the ids.
+async fn add_override(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<OverrideIn>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    e.text("reason", &req.reason, 5, 500);
+    e.finish()?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1 AND company_id = $2 AND status = 'draft' AND deleted_at IS NULL) \
+         OR EXISTS (SELECT 1 FROM stock_transfers WHERE id = $1 AND company_id = $2 AND status = 'draft')",
+    )
+    .bind(req.source_id)
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?;
+    if !pending {
+        return Err(AppError::field("source_id", "invalid"));
+    }
+    let o = StampOverride {
+        source_id: req.source_id,
+        reason: req.reason,
+        by: ctx.auth.name.clone(),
+        at: rfc3339(OffsetDateTime::now_utc()),
+    };
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO excise_stamps (id, company_id, kind, data) VALUES ($1, $2, 'override', $3)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "excise_stamps", id, &o))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "excise.stamp_override", json!({ "override_id": id, "source_id": o.source_id })).await;
+    let mut out = json!(o);
+    out["id"] = json!(id);
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::date;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn good(category: &str, retail: &str) -> ExciseItem {
+        ExciseItem { category: category.into(), retail_price: d(retail), ..Default::default() }
+    }
+
+    #[test]
+    fn ad_valorem_tax_is_half_the_designated_price_at_100_percent() {
+        // CD 197/2025 Art. 11(2): at 100% the tax is half the designated retail sales price.
+        let energy = good("energy", "10");
+        assert_eq!(unit_tax(&energy, date!(2026 - 10 - 01)), d("5"));
+        assert_eq!(tax(&energy, date!(2026 - 10 - 01), d("100")), (d("1000.00"), d("500.00")));
+        // A higher FTA standard price wins (Art. 11(1)(a)).
+        let listed = ExciseItem { standard_price: Some(d("6")), ..energy.clone() };
+        assert_eq!(unit_tax(&listed, date!(2026 - 10 - 01)), d("6"));
+        // Before 2026, sweetened and carbonated drinks were 50% (CD 52/2019): 3 × 0.5 / 1.5 = 1.
+        let cola = ExciseItem { volume_l: Some(d("0.33")), sugar_g: Some(d("10.6")), ..good("carbonated", "3") };
+        assert_eq!(rate(&cola, date!(2025 - 12 - 31)), Rate::Percent(d("50")));
+        assert_eq!(unit_tax(&cola, date!(2025 - 12 - 31)), d("1"));
+    }
+
+    #[test]
+    fn sweetened_drinks_pay_per_litre_by_sugar_band_from_2026() {
+        let drink =
+            |sugar: &str| ExciseItem { volume_l: Some(d("0.33")), sugar_g: Some(d(sugar)), ..good("sweetened", "3") };
+        let day = date!(2026 - 01 - 01);
+        assert_eq!(rate(&drink("8"), day), Rate::PerLitre(d("1.09")), "8 g or more");
+        assert_eq!(rate(&drink("7.99"), day), Rate::PerLitre(d("0.79")), "5 g to under 8 g");
+        assert_eq!(rate(&drink("5"), day), Rate::PerLitre(d("0.79")));
+        assert_eq!(
+            rate(&drink("4.99"), day),
+            Rate::PerLitre(Decimal::ZERO),
+            "under 5 g, or artificial sweeteners only"
+        );
+        // Four decimals per unit, then fils on the total (Art. 10(4)): 0.33 × 1.09 = 0.3597.
+        assert_eq!(unit_tax(&drink("9"), day), d("0.3597"));
+        assert_eq!(tax(&drink("9"), day, d("24")).1, d("8.63"));
+        assert_eq!(tax(&drink("6"), day, d("1000")).1, d("260.70"));
+        // Carbonated drinks are taxed as sweetened drinks only, by their sugar.
+        let cola = ExciseItem { volume_l: Some(d("1")), sugar_g: Some(d("6")), ..good("carbonated", "3") };
+        assert_eq!(rate(&cola, day), Rate::PerLitre(d("0.79")));
+    }
+
+    #[test]
+    fn minimum_excise_price_from_september_2026() {
+        // CD 137/2026: 20 cigarettes at AED 0.4 → at least AED 8 excise price.
+        let cheap = ExciseItem { content: Some(d("20")), ..good("cigarettes", "10") };
+        assert_eq!(unit_tax(&cheap, date!(2026 - 08 - 31)), d("5"), "before: half of 10");
+        assert_eq!(unit_tax(&cheap, date!(2026 - 09 - 01)), d("8"));
+        let shisha = ExciseItem { content: Some(d("250")), ..good("tobacco", "30") };
+        assert_eq!(unit_tax(&shisha, date!(2026 - 09 - 01)), d("25"), "250 g × 0.1");
+        let liquid = ExciseItem { content: Some(d("10")), ..good("e_liquid", "12") };
+        assert_eq!(unit_tax(&liquid, date!(2026 - 09 - 01)), d("10"), "10 ml × 1");
+        assert_eq!(unit_tax(&good("e_device", "100"), date!(2026 - 09 - 01)), d("50"), "no minimum for devices");
+    }
+
+    #[test]
+    fn items_need_what_their_rate_needs() {
+        let mut e = Errors::default();
+        good("sweetened", "3").check(&mut e);
+        let fields: Vec<&str> = e.0.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(fields, ["excise.volume_l", "excise.sugar_g"]);
+        let mut e = Errors::default();
+        good("wine", "0").check(&mut e);
+        assert_eq!(e.0.len(), 2, "unknown category and no designated price: {:?}", e.0);
+    }
+
+    #[test]
+    fn monthly_periods_due_on_the_15th() {
+        let p = period(date!(2026 - 02 - 10));
+        assert_eq!((p.start, p.end), (date!(2026 - 02 - 01), date!(2026 - 02 - 28)));
+        assert_eq!(p.due, date!(2026 - 03 - 16), "15 March 2026 is a Sunday");
+        let dec = period(date!(2026 - 12 - 31));
+        assert_eq!(
+            (dec.start, dec.end, dec.due),
+            (date!(2026 - 12 - 01), date!(2026 - 12 - 31), date!(2027 - 01 - 15))
+        );
+    }
+
+    #[test]
+    fn movement_events_fit_the_movement() {
+        assert!(movement_event_ok("receipt", d("10"), "import"));
+        assert!(!movement_event_ok("receipt", d("10"), "lost"));
+        assert!(movement_event_ok("adjustment", d("-1"), "lost"));
+        assert!(!movement_event_ok("adjustment", d("1"), "input"), "only units going out");
+        assert!(!movement_event_ok("opening", d("1"), "import"));
+    }
+
+    #[test]
+    fn stamp_serials_form_ranges() {
+        assert_eq!(span("AE000100", "AE000199"), Some(("AE".into(), 100, 199)));
+        assert_eq!(span("AE000199", "AE000100"), None, "backwards");
+        assert_eq!(span("AE0100", "AB0199"), None, "different prefix");
+        assert_eq!(span("AE0100", "AE01999"), None, "different width");
+        assert_eq!(serial("AE-"), None);
+        let r = StampRange { first: "AE000100".into(), last: "AE000199".into(), ..Default::default() };
+        assert!(holds(&r, "AE000150") && holds(&r, "AE000199"));
+        assert!(!holds(&r, "AE000200") && !holds(&r, "AE00150") && !holds(&r, "XX000150"));
+    }
+}

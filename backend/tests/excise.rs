@@ -1,0 +1,440 @@
+//! UAE Excise Tax end to end: registration, an import, production, goods imported into a designated zone
+//! and released (by transfer and by sale) under the digital tax stamp rule with an admin override, an export
+//! deduction, goods used as raw material, a shortage in the zone, duty-paid goods entering the zone, the
+//! EX200 return with stockpiling, the ledger, the Excise FTA Audit File and the period lock after filing.
+//! `DATABASE_URL_TEST=postgres://… cargo test --test excise` (skipped when unset).
+
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+fn num(v: &Value) -> Decimal {
+    v.as_str().map(|s| s.parse().unwrap()).unwrap_or_default()
+}
+
+fn line(lines: &Value, code: &str) -> Decimal {
+    lines.as_array().unwrap().iter().find(|l| l["code"] == code).map(|l| num(&l["amount"])).unwrap_or_default()
+}
+
+fn boxed(f: &Value, b: &str) -> (Decimal, Decimal) {
+    let r = f["excise"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == b).unwrap();
+    (num(&r["value"]), num(&r["tax"]))
+}
+
+fn d(s: &str) -> Decimal {
+    s.parse().unwrap()
+}
+
+async fn item(b: &mut Browser, base: &str, name: &str, sku: &str, excise: Value) -> String {
+    let body = json!({ "name": name, "sku": sku, "item_type": "G", "unit_code": "H87", "price": "30", "hs_code": "220299",
+                       "track_stock": true, "excise": excise });
+    b.ok("POST", &format!("{base}/items"), Some(body)).await["id"].as_str().unwrap().to_string()
+}
+
+/// Records a movement and returns its id.
+async fn movement(b: &mut Browser, base: &str, item: &str, body: Value) -> String {
+    let detail = b.ok("POST", &format!("{base}/items/{item}/movements"), Some(body)).await;
+    detail["movements"][0]["source_id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn excise_from_import_to_filed_return() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@falcon.ae"), pw).await;
+    let profile = json!({
+        "legal_name": "Falcon Beverages LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let stock = format!("{base}/stock");
+    let oct = format!("{base}/filings/excise/2026-10-01");
+
+    // --- Not registered: no excise return, no excise FAF ---------------------------------------
+    let (status, err) = ceo.call("GET", &oct, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excise_not_registered")));
+    let faf = format!("{base}/faf/excise?from=2026-10-01&to=2026-10-31");
+    assert_eq!(ceo.call("GET", &faf, None).await.0, StatusCode::CONFLICT);
+
+    // --- Registration ---------------------------------------------------------------------------
+    let (status, err) = ceo.call("PUT", &format!("{base}/excise/settings"), Some(json!({ "registered": true }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    for f in ["trn", "registered_from", "activities"] {
+        assert_eq!(err["fields"][f], "required", "{err}");
+    }
+    let settings = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                           "activities": ["importer", "producer", "warehouse_keeper"], "export_evidence": true });
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await;
+    let overview = ceo.ok("GET", &format!("{base}/filings"), None).await;
+    assert_eq!(overview["excise"][0]["kind"], "excise", "{overview}");
+
+    // --- Locations: the main (duty-paid) one and a designated zone -------------------------------
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let zone = ceo
+        .ok(
+            "POST",
+            &format!("{stock}/locations"),
+            Some(json!({ "name": "Jebel Ali bonded", "code": "JA", "designated_zone": "DZ-0001" })),
+        )
+        .await;
+    assert_eq!(zone["designated_zone"], "DZ-0001");
+    let zone = zone["id"].as_str().unwrap().to_string();
+
+    // --- Excise goods ---------------------------------------------------------------------------
+    let energy =
+        item(&mut ceo, &base, "Volt Energy", "VOLT", json!({ "category": "energy", "retail_price": "10" })).await;
+    let cigs = item(
+        &mut ceo,
+        &base,
+        "Falcon Gold 20s",
+        "FG20",
+        json!({ "category": "cigarettes", "retail_price": "24", "content": "20", "stamps": true }),
+    )
+    .await;
+    let juice = item(
+        &mut ceo,
+        &base,
+        "Mango Nectar 330 ml",
+        "MN330",
+        json!({ "category": "sweetened", "retail_price": "3", "volume_l": "0.33", "sugar_g": "9" }),
+    )
+    .await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Cola", "item_type": "G", "unit_code": "H87", "price": "3",
+                          "excise": { "category": "sweetened", "retail_price": "3" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (
+            err["fields"]["excise.volume_l"].as_str(),
+            err["fields"]["excise.sugar_g"].as_str(),
+            err["fields"]["track_stock"].as_str()
+        ),
+        (Some("required"), Some("required"), Some("required"))
+    );
+
+    // --- Movements --------------------------------------------------------------------------------
+    // Import into the main location: due (box 1). 100 × 5.
+    movement(
+        &mut ceo,
+        &base,
+        &energy,
+        json!({ "kind": "receipt", "date": "2026-10-02", "quantity": "100", "unit_cost": "4",
+                              "excise": "import", "permit_no": "IMP-778", "location_id": main }),
+    )
+    .await;
+    // Production: due (box 2). 1000 × 0.33 l × 1.09 = 359.70.
+    movement(
+        &mut ceo,
+        &base,
+        &juice,
+        json!({ "kind": "receipt", "date": "2026-10-03", "quantity": "1000", "unit_cost": "1",
+                             "excise": "production", "location_id": main }),
+    )
+    .await;
+    // Imported into the designated zone: suspended.
+    let batch = movement(
+        &mut ceo,
+        &base,
+        &cigs,
+        json!({ "kind": "receipt", "date": "2026-10-04", "quantity": "500", "unit_cost": "6",
+                                         "excise": "import", "location_id": zone }),
+    )
+    .await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/items/{energy}/movements"),
+            Some(
+                json!({ "kind": "receipt", "date": "2026-10-04", "quantity": "1", "unit_cost": "1", "excise": "lost" }),
+            ),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["excise"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+
+    // --- Release by transfer: refused until stamps cover the units -------------------------------
+    let tr = ceo
+        .ok("POST", &format!("{stock}/transfers"),
+            Some(json!({ "from_location_id": zone, "to_location_id": main, "lines": [{ "item_id": cigs, "quantity": "200" }] })))
+        .await;
+    let tr_url = format!("{stock}/transfers/{}", tr["id"].as_str().unwrap());
+    let (status, err) = ceo.call("POST", &format!("{tr_url}/send"), Some(json!({ "date": "2026-10-06" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("stamps_missing")), "{err}");
+    // The stamps bought: an expense under "tax_stamps", their cost capitalised by the stamp range.
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(json!({ "date": "2026-10-05", "supplier_name": "Crane Authentication", "supplier_country": "AE",
+                      "description": "200 digital tax stamps", "category": "tax_stamps", "currency": "AED",
+                      "net_amount": "16.80", "vat_amount": "0", "treatment": "out_of_scope", "recoverable_percent": "0" })),
+    )
+    .await;
+    let stamps = format!("{base}/excise/stamps");
+    let range = ceo
+        .ok(
+            "POST",
+            &stamps,
+            Some(json!({ "item_id": cigs, "movement_id": batch, "first": "ae000000001", "last": "AE000000200",
+                                          "order_ref": "DTS-1", "date": "2026-10-05", "cost": "16.80" })),
+        )
+        .await;
+    assert_eq!((range["first"].as_str(), range["quantity"].as_str()), (Some("AE000000001"), Some("200")));
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &stamps,
+            Some(json!({ "item_id": cigs, "first": "AE000000150", "last": "AE000000250", "date": "2026-10-05" })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["first"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("overlaps")));
+    let (status, err) = ceo
+        .call("POST", &stamps, Some(json!({ "item_id": energy, "first": "X1", "last": "X9", "date": "2026-10-05" })))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["item_id"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+        "no stamps needed"
+    );
+    let found = ceo.ok("GET", &format!("{stamps}?q=AE000000150"), None).await;
+    assert_eq!(found["ranges"].as_array().unwrap().len(), 1);
+    assert!(ceo.ok("GET", &format!("{stamps}?q=AE000000201"), None).await["ranges"].as_array().unwrap().is_empty());
+    let (status, csv) = ceo.call("GET", &format!("{stamps}?format=csv"), None).await;
+    assert!(status.is_success() && csv.as_str().unwrap().contains("AE000000200"), "{csv}");
+    // Now the release goes through: box 3, 200 × 12 (excise price 24 less the tax in it).
+    ceo.ok("POST", &format!("{tr_url}/send"), Some(json!({ "date": "2026-10-06" }))).await;
+    ceo.ok("POST", &format!("{tr_url}/receive"), Some(json!({ "date": "2026-10-07" }))).await;
+
+    // --- A sale in the UAE from the zone: more units than stamped, allowed once by an admin ------
+    let customer = |name: &str, country: &str| {
+        let mut c = json!({ "kind": "business", "name": name, "legal_name": name, "address": { "street": "Main St", "city": "City", "country": country } });
+        if country == "AE" {
+            c["trn"] = json!("100765432100003");
+            c["address"]["emirate"] = json!("AUH");
+        } else {
+            c["address"]["region"] = json!("NY");
+        }
+        c
+    };
+    let oasis = ceo.ok("POST", &format!("{base}/customers"), Some(customer("Oasis LLC", "AE"))).await;
+    let globex = ceo.ok("POST", &format!("{base}/customers"), Some(customer("Globex Inc", "US"))).await;
+    let draft = |c: &Value, date: &str, item: &str, qty: &str, location: &str, export: bool| {
+        let mut body = json!({ "kind": "invoice", "customer_id": c["id"], "issue_date": date, "currency": "AED",
+                               "payment_means": "30", "transaction_flags": "00000000", "location_id": location,
+                               "lines": [{ "description": "Goods", "item_type": "G", "hs_code": "240220", "quantity": qty, "unit_code": "H87",
+                                           "unit_price": "30", "tax_category": if export { "Z" } else { "S" }, "item_id": item }] });
+        if export {
+            body["currency"] = json!("USD");
+            body["exchange_rate"] = json!("3.6725");
+            body["transaction_flags"] = json!("00000001");
+        }
+        body
+    };
+    let sale =
+        ceo.ok("POST", &format!("{base}/invoices"), Some(draft(&oasis, "2026-10-10", &cigs, "50", &zone, false))).await;
+    let sale_id = sale["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{sale_id}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("stamps_missing")), "{err}");
+    let (status, _) =
+        ceo.call("POST", &format!("{stamps}/override"), Some(json!({ "source_id": sale_id, "reason": "no" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a reason is required");
+    ceo.ok(
+        "POST",
+        &format!("{stamps}/override"),
+        Some(json!({ "source_id": sale_id, "reason": "Stamped by the producer, range not yet received" })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{base}/invoices/{sale_id}/issue"), None).await;
+    let audit: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE company_id = $1::uuid AND action = 'excise.stamp_override'",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(audit.get("reason").is_none() && audit["source_id"] == sale_id.as_str(), "identifiers only: {audit}");
+
+    // --- Export of duty-paid goods: deductible (box 7) -------------------------------------------
+    let export = ceo
+        .ok("POST", &format!("{base}/invoices"), Some(draft(&globex, "2026-10-12", &energy, "10", &main, true)))
+        .await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", export["id"].as_str().unwrap()), None).await;
+    // Raw material for other excise goods: deductible. A shortage in the zone: a release.
+    movement(
+        &mut ceo,
+        &base,
+        &juice,
+        json!({ "kind": "adjustment", "date": "2026-10-14", "quantity": "-100", "reason": "Blended into energy mix",
+                             "excise": "input", "location_id": main }),
+    )
+    .await;
+    movement(
+        &mut ceo,
+        &base,
+        &cigs,
+        json!({ "kind": "adjustment", "date": "2026-10-15", "quantity": "-5", "reason": "Shortage at count",
+                            "excise": "lost", "location_id": zone }),
+    )
+    .await;
+    // Duty-paid goods entering the zone: deductible.
+    let back = ceo
+        .ok("POST", &format!("{stock}/transfers"),
+            Some(json!({ "from_location_id": main, "to_location_id": zone, "lines": [{ "item_id": energy, "quantity": "20" }] })))
+        .await;
+    let back_url = format!("{stock}/transfers/{}", back["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{back_url}/send"), Some(json!({ "date": "2026-10-16" }))).await;
+    ceo.ok("POST", &format!("{back_url}/receive"), Some(json!({ "date": "2026-10-17" }))).await;
+
+    // --- The return ---------------------------------------------------------------------------------
+    let f = ceo.ok("GET", &oct, None).await;
+    assert_eq!(
+        (f["kind"].as_str(), f["due_date"].as_str()),
+        (Some("excise"), Some("2026-11-16")),
+        "15 Nov is a Sunday"
+    );
+    assert_eq!(boxed(&f, "1"), (d("1000"), d("500")));
+    assert_eq!(boxed(&f, "2"), (d("3000"), d("359.70")));
+    assert_eq!(boxed(&f, "3"), (d("6120"), d("3060")), "transfer 2400 + sale 600 + shortage 60");
+    assert_eq!(boxed(&f, "4"), (d("0"), d("0")));
+    assert_eq!(boxed(&f, "7"), (d("600"), d("185.97")), "export 50 + input 35.97 + entering the zone 100");
+    assert_eq!(boxed(&f, "8").1, d("3733.73"));
+    let decl = &f["excise"]["declarations"];
+    assert_eq!(decl["imports"][0]["reference"], "IMP-778");
+    assert_eq!(decl["production"][0]["quantity"], "1000");
+    let zone_moves: Vec<&str> =
+        decl["zone_movements"].as_array().unwrap().iter().map(|m| m["movement"].as_str().unwrap()).collect();
+    assert_eq!(zone_moves, ["import_to_zone", "release", "release", "lost", "enter_zone"], "{decl}");
+    assert!(f["checks"].as_array().unwrap().iter().any(|c| c["code"] == "excise_stamp_overrides"));
+    // Stockpiling is entered (box 5); only listed rows can be adjusted.
+    let (status, _) = ceo.call("PUT", &oct, Some(json!({ "adjustments": { "1": "10" } }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let f = ceo.ok("PUT", &oct, Some(json!({ "adjustments": { "5_value": "1000", "5": "500" } }))).await;
+    assert_eq!(
+        (boxed(&f, "5"), boxed(&f, "6").1, boxed(&f, "8").1),
+        ((d("1000"), d("500")), d("4419.70"), d("4233.73"))
+    );
+    let (status, csv) = ceo.call("GET", &format!("{oct}/export?format=csv"), None).await;
+    let csv = csv.as_str().unwrap();
+    assert!(status.is_success() && csv.contains("EX200") && csv.contains("EX202A") && csv.contains("DZ-0001"), "{csv}");
+    assert_eq!(ceo.call("GET", &format!("{oct}/export?format=xlsx"), None).await.0, StatusCode::OK);
+    let json_export = ceo.ok("GET", &format!("{oct}/export"), None).await;
+    assert_eq!(
+        (json_export["form"].as_str(), json_export["taxpayer"]["excise_trn"].as_str()),
+        (Some("EX200"), Some("100234567800003"))
+    );
+
+    // --- Ledger: excise payable, excise cost, capitalised excise and stamps ---------------------
+    let l = format!("{base}/ledger/reports");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-10-31"), None).await;
+    assert_eq!(line(&bs["liabilities"], "2150"), d("3733.73"), "stockpiling is entered, not posted: {bs}");
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-10-01&to=2026-10-31"), None).await;
+    assert_eq!(line(&pl["lines"], "5150"), d("574.03"), "sale 600 + shortage 60 − export 50 − input 35.97: {pl}");
+    assert_eq!(line(&pl["lines"], "5160"), Decimal::ZERO, "the stamps went into stock");
+    let cig = ceo.ok("GET", &format!("{base}/items/{cigs}"), None).await;
+    assert_eq!((cig["stock"]["on_hand"].as_str(), cig["stock"]["value"].as_str()), (Some("445"), Some("4820.95")));
+
+    // --- Excise FTA Audit File ----------------------------------------------------------------
+    let file = ceo.ok("GET", &faf, None).await;
+    assert_eq!(file["summary"]["ok"], true, "{}", file["summary"]);
+    assert_eq!(file["name"], "100234567800003_ExciseFAF_2026-10-01_2026-10-31.csv");
+    let content = file["content"].as_str().unwrap();
+    let rows: Vec<&str> = content.split("\r\n").collect();
+    let after = |marker: &str| rows.iter().position(|r| *r == marker).unwrap() + 1;
+    let p = after("PurcDataStart");
+    assert!(rows[p].contains(",IMP-778,1,Volt Energy,400.00,500.00,T,XXX,0.00,0.00"), "{}", rows[p]);
+    assert!(rows[p + 1].contains("Falcon Gold 20s,3000.00,0.00,S,"), "{}", rows[p + 1]);
+    assert_eq!(rows[p + 2], "PurcDataEnd,3400.00,500.00,2");
+    let s = after("SuppDataStart");
+    assert!(
+        rows[s].starts_with("Oasis LLC,100765432100003,10-10-2026,")
+            && rows[s].ends_with(",1500.00,600.00,T,,XXX,0.00,0.00"),
+        "{}",
+        rows[s]
+    );
+    assert!(rows[s + 1].contains(",-50.00,D,US,USD,"), "{}", rows[s + 1]);
+    assert!(
+        content.contains("DZ-0001,FG20,100.00,Opening balance,Quantity 0,,01-10-2026,31-12-9999,Duty suspended"),
+        "{content}"
+    );
+    assert!(content.contains("DZ-0001,FG20,100.00,Loss,") && content.contains(",Shortage at count,"));
+    assert!(
+        content.contains(&format!(",{},07-10-2026,", tr["number"].as_str().unwrap())),
+        "transfer id on the stock file"
+    );
+
+    // --- Approve, file, and the period is closed for excise goods ---------------------------------
+    for item in
+        ["movements_complete", "zones_reconciled", "deductions_evidenced", "stockpiling_reviewed", "figures_reconciled"]
+    {
+        ceo.ok("POST", &format!("{oct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    assert_eq!(ceo.ok("POST", &format!("{oct}/approve"), None).await["status"], "approved");
+    let filed = ceo
+        .ok(
+            "POST",
+            &format!("{oct}/mark-filed"),
+            Some(json!({ "reference": "EX200-778899", "filed_at": "2026-11-12", "paid_at": "2026-11-14" })),
+        )
+        .await;
+    assert_eq!(filed["status"], "filed");
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/items/{energy}/movements"),
+            Some(json!({ "kind": "adjustment", "date": "2026-10-20", "quantity": "-1", "reason": "Late write-off" })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    let late =
+        ceo.ok("POST", &format!("{base}/invoices"), Some(draft(&oasis, "2026-10-28", &juice, "1", &main, false))).await;
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices/{}/issue", late["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    let paper = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Paper", "item_type": "G", "unit_code": "H87", "price": "1", "track_stock": true })),
+        )
+        .await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/items/{}/movements", paper["id"].as_str().unwrap()),
+        Some(json!({ "kind": "receipt", "date": "2026-10-20", "quantity": "5", "unit_cost": "1" })),
+    )
+    .await; // not excise goods: open
+    // The tax of goods in a filed return is fixed; the stamp flag is not part of it.
+    let mut volt = ceo.ok("GET", &format!("{base}/items/{energy}"), None).await;
+    volt["excise"]["retail_price"] = json!("12");
+    let (status, err) = ceo.call("PUT", &format!("{base}/items/{energy}"), Some(volt.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+    volt["excise"]["retail_price"] = json!("10");
+    volt["excise"]["stamps"] = json!(true);
+    ceo.ok("PUT", &format!("{base}/items/{energy}"), Some(volt)).await;
+    let (status, err) =
+        ceo.call("PUT", &format!("{stock}/locations/{zone}"), Some(json!({ "name": "Jebel Ali bonded" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+    let content = ceo.ok("GET", &faf, None).await["content"].as_str().unwrap().to_string();
+    assert!(content.contains(",06-10-2026,14-11-2026,Duty suspended"), "tax payment date of the release");
+}

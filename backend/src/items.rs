@@ -5,7 +5,7 @@
 //! Stock is valued in AED with a weighted moving average. Sales are not stored as movements: they
 //! are derived from issued invoices and credit notes whose lines carry an `item_id`, so stock always
 //! agrees with the documents.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -23,9 +23,10 @@ use crate::calc::{self, round2};
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::ledger::{PostLine, Posting, acct};
+use crate::purchasing::Supplier;
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
-use crate::{AppState, expenses, invoices, rfc3339};
+use crate::{AppState, expenses, inventory, invoices, rfc3339};
 
 pub const ITEM_TYPES: [&str; 3] = ["G", "S", "B"];
 /// UN/ECE Rec 20 units offered by the invoice editor.
@@ -56,8 +57,27 @@ pub struct ItemData {
     /// Purchase cost per unit in AED: the default for receipts and the average before any receipt.
     pub cost: Option<Decimal>,
     pub track_stock: bool,
+    /// Overall reorder point on all stock; per-location points (`reorder`) replace it when set.
     pub reorder_level: Option<Decimal>,
+    /// What to order at the overall reorder point (default: the reorder level itself).
+    pub reorder_quantity: Option<Decimal>,
+    pub reorder: Vec<ReorderRule>,
+    /// Preferred supplier: reorder suggestions become purchase orders to them.
+    pub supplier: Option<Supplier>,
+    /// Excise goods: category and what the rate needs (docs/EXCISE.md); `None` for everything else.
+    pub excise: Option<crate::excise::ExciseItem>,
     pub archived: bool,
+}
+
+/// A reorder point at one location (docs/ITEMS.md "Reorder points").
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ReorderRule {
+    pub location_id: Uuid,
+    /// Low when the location holds this much or less.
+    pub level: Decimal,
+    /// What to order (default: the level itself).
+    pub quantity: Option<Decimal>,
 }
 
 impl Default for ItemData {
@@ -75,6 +95,10 @@ impl Default for ItemData {
             cost: None,
             track_stock: false,
             reorder_level: None,
+            reorder_quantity: None,
+            reorder: Vec::new(),
+            supplier: None,
+            excise: None,
             archived: false,
         }
     }
@@ -94,6 +118,10 @@ impl ItemData {
             .take()
             .map(|h| h.chars().filter(char::is_ascii_alphanumeric).collect())
             .filter(|h: &String| !h.is_empty());
+        if let Some(sup) = &mut self.supplier {
+            sup.normalize();
+        }
+        self.supplier = self.supplier.take().filter(|s| !s.name.is_empty());
     }
 
     /// Field errors, so suggestions can carry them without failing the whole request.
@@ -124,11 +152,36 @@ impl ItemData {
         if let Some(c) = self.cost {
             e.decimal("cost", c, Decimal::ZERO, Decimal::from(MAX), 4);
         }
+        let max = Decimal::from(MAX);
         if let Some(r) = self.reorder_level {
-            e.decimal("reorder_level", r, Decimal::ZERO, Decimal::from(MAX), 4);
+            e.decimal("reorder_level", r, Decimal::ZERO, max, 4);
+        }
+        if let Some(q) = self.reorder_quantity {
+            e.decimal("reorder_quantity", q, Decimal::new(1, 4), max, 4);
+        }
+        if self.reorder.len() > 100 {
+            e.add("reorder", "too_many");
+        }
+        for (i, r) in self.reorder.iter().enumerate() {
+            if self.reorder[..i].iter().any(|x| x.location_id == r.location_id) {
+                e.add(format!("reorder.{i}.location_id"), "invalid");
+            }
+            e.decimal(&format!("reorder.{i}.level"), r.level, Decimal::ZERO, max, 4);
+            if let Some(q) = r.quantity {
+                e.decimal(&format!("reorder.{i}.quantity"), q, Decimal::new(1, 4), max, 4);
+            }
+        }
+        if let Some(sup) = &self.supplier {
+            sup.check(&mut e, "supplier.");
         }
         if self.track_stock && self.item_type == "S" {
             e.add("track_stock", "invalid"); // services carry no stock
+        }
+        if let Some(x) = &self.excise {
+            x.check(&mut e);
+            if !self.track_stock {
+                e.add("track_stock", "required"); // excise events are read from stock movements
+            }
         }
         e.0
     }
@@ -194,6 +247,7 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
     if !errors.is_empty() {
         return Err(AppError::Validation(errors));
     }
+    check_rule_locations(st, ctx, &list).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut out = Vec::new();
     for data in list {
@@ -210,6 +264,24 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
     tx.commit().await?;
     ctx.audit(&st.db, "item.created", json!({ "item_ids": out.iter().map(|i| i.id).collect::<Vec<_>>() })).await;
     Ok(out)
+}
+
+/// Reorder points must name locations of this company.
+async fn check_rule_locations(st: &AppState, ctx: &CompanyCtx, list: &[ItemData]) -> AppResult<()> {
+    if list.iter().all(|d| d.reorder.is_empty()) {
+        return Ok(());
+    }
+    let locations = inventory::load_locations(st, ctx).await?;
+    let mut e = Errors::default();
+    for (i, d) in list.iter().enumerate() {
+        for (j, r) in d.reorder.iter().enumerate() {
+            if !locations.iter().any(|l| l.id == r.location_id) {
+                let field = format!("reorder.{j}.location_id");
+                e.add(if list.len() > 1 { format!("items.{i}.{field}") } else { field }, "invalid");
+            }
+        }
+    }
+    e.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -230,6 +302,12 @@ pub struct MovementData {
     /// The purchase this receipt came with (its cost was booked to cost of sales).
     pub expense_id: Option<Uuid>,
     pub reason: Option<String>,
+    /// Where the units are; recorded before locations existed: the main location.
+    pub location_id: Option<Uuid>,
+    /// Excise goods only: what the movement is for excise (`excise::MOVEMENT_EVENTS`), e.g. an import.
+    pub excise: Option<String>,
+    /// The customs declaration of an import (FAF PermitNo, String[20]).
+    pub permit_no: Option<String>,
 }
 
 impl MovementData {
@@ -266,15 +344,29 @@ impl MovementData {
                 self.expense_id = None;
             }
         }
+        self.permit_no = self.permit_no.take().map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+        e.opt_text("permit_no", &self.permit_no, 20);
+        if let Some(x) = &self.excise
+            && !crate::excise::movement_event_ok(&self.kind, self.quantity, x)
+        {
+            e.add("excise", "invalid");
+        }
         e.finish()
     }
 }
 
+/// Declaration order is the same-day order of `value`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
     Opening,
     Receipt,
+    /// Units leaving (−) or reaching (+) a location on a transfer: no change of company stock or value.
+    Transfer,
+    /// Excise on goods that stay in stock, capitalised (value only, `unit_cost` holds the AED amount).
+    Excise,
+    /// Cost of digital tax stamps applied to the goods, capitalised (value only, like `Excise`).
+    Stamps,
     Adjustment,
     Return,
     Sale,
@@ -287,6 +379,7 @@ pub struct Event {
     pub kind: EventKind,
     pub quantity: Decimal,
     pub unit_cost: Option<Decimal>,
+    pub location: Uuid,
     pub source_id: Uuid,
     pub reference: String,
     pub expense_linked: bool,
@@ -303,6 +396,9 @@ pub struct Applied {
     pub value: Decimal,
     pub on_hand: Decimal,
     pub average: Decimal,
+    pub location_id: Uuid,
+    /// Units at `location_id` after this event.
+    pub location_on_hand: Decimal,
     pub source_id: Uuid,
     pub reference: String,
     #[serde(skip)]
@@ -316,20 +412,49 @@ fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct Valuation {
+    /// Company-wide, units in transit included.
     pub on_hand: Decimal,
     pub average: Decimal,
     pub value: Decimal,
+    /// Units per location (transfers sent but not received are in none of them).
+    pub locations: BTreeMap<Uuid, Decimal>,
     pub history: Vec<Applied>,
 }
 
-/// Weighted moving average. Same-day events apply opening → receipts → adjustments → returns →
-/// sales. `start_average` (the catalogue cost) values sales made before the first receipt.
+impl Valuation {
+    pub fn in_transit(&self) -> Decimal {
+        self.on_hand - self.locations.values().copied().sum::<Decimal>()
+    }
+    pub fn at(&self, location: Uuid) -> Decimal {
+        self.locations.get(&location).copied().unwrap_or_default()
+    }
+}
+
+/// Weighted moving average over the whole company (locations split quantities, not cost). Same-day
+/// events apply opening → receipts → transfers → adjustments → returns → sales. `start_average`
+/// (the catalogue cost) values sales made before the first receipt.
 pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
     events.sort_by_key(|e| (e.date, e.kind as u8));
     let (mut qty, mut avg, mut val) = (Decimal::ZERO, start_average, Decimal::ZERO);
+    let mut locations: BTreeMap<Uuid, Decimal> = BTreeMap::new();
     let mut history = Vec::with_capacity(events.len());
     for e in events {
+        let here = locations.entry(e.location).or_default();
+        *here += e.quantity;
+        let location_on_hand = *here;
         let (unit_cost, change) = match e.kind {
+            EventKind::Transfer => (avg, Decimal::ZERO),
+            // Added to the value of the units on hand; with none on hand it stays an expense.
+            EventKind::Excise | EventKind::Stamps => {
+                let amount = e.unit_cost.unwrap_or_default();
+                if qty <= Decimal::ZERO {
+                    (amount, Decimal::ZERO)
+                } else {
+                    let change = round2(amount);
+                    avg = (val + change) / qty;
+                    (amount, change)
+                }
+            }
             EventKind::Opening | EventKind::Receipt => {
                 let c = e.unit_cost.unwrap_or(avg);
                 let change = round2(e.quantity * c);
@@ -340,7 +465,9 @@ pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
             _ if (qty + e.quantity).is_zero() => (avg, -val),
             _ => (avg, round2(e.quantity * avg)),
         };
-        qty += e.quantity;
+        if e.kind != EventKind::Transfer {
+            qty += e.quantity;
+        }
         val += change;
         history.push(Applied {
             date: e.date,
@@ -350,21 +477,23 @@ pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
             value: change,
             on_hand: qty,
             average: avg.round_dp(4),
+            location_id: e.location,
+            location_on_hand,
             source_id: e.source_id,
             reference: e.reference,
             expense_linked: e.expense_linked,
         });
     }
-    Valuation { on_hand: qty, average: avg.round_dp(4), value: round2(val), history }
+    Valuation { on_hand: qty, average: avg.round_dp(4), value: round2(val), locations, history }
 }
 
-struct StoredMovement {
-    id: Uuid,
-    item_id: Uuid,
-    data: MovementData,
+pub struct StoredMovement {
+    pub id: Uuid,
+    pub item_id: Uuid,
+    pub data: MovementData,
 }
 
-async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
+pub(crate) async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
     let rows = sqlx::query("SELECT id, item_id, data FROM stock_movements WHERE company_id = $1")
         .bind(ctx.id)
         .fetch_all(&st.db)
@@ -381,44 +510,79 @@ async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored
         .collect()
 }
 
-/// Valuation of every stock-tracked item, from stored movements and issued documents.
+/// Valuation of every stock-tracked item, from stored movements, issued documents and transfers.
+pub async fn valuations(st: &AppState, ctx: &CompanyCtx, items: &[Item]) -> AppResult<HashMap<Uuid, Valuation>> {
+    valuations_at(st, ctx, items, None).await
+}
+
+/// The same as at the end of `until` (every event when `None`).
 // shortcut: decrypts every movement and invoice per request (like invoices::load_all); fine for SME
 // volumes, cache per-item balances when a tenant has tens of thousands of stock lines.
-pub async fn valuations(st: &AppState, ctx: &CompanyCtx, items: &[Item]) -> AppResult<HashMap<Uuid, Valuation>> {
+pub async fn valuations_at(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    items: &[Item],
+    until: Option<Date>,
+) -> AppResult<HashMap<Uuid, Valuation>> {
     let tracked: HashMap<Uuid, &Item> = items.iter().filter(|i| i.data.track_stock).map(|i| (i.id, i)).collect();
     let mut events: HashMap<Uuid, Vec<Event>> = tracked.keys().map(|id| (*id, Vec::new())).collect();
+    if tracked.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // Everything recorded before locations existed is at the main location.
+    let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);
+    let mut push = |item: Uuid, e: Event| {
+        if let Some(list) = events.get_mut(&item).filter(|_| until.is_none_or(|u| e.date <= u)) {
+            list.push(e);
+        }
+    };
     for m in load_movements(st, ctx).await? {
-        let (Some(list), Some(date)) = (events.get_mut(&m.item_id), v::parse_date(&m.data.date)) else { continue };
-        list.push(Event {
-            date,
-            kind: match m.data.kind.as_str() {
-                "opening" => EventKind::Opening,
-                "receipt" => EventKind::Receipt,
-                _ => EventKind::Adjustment,
+        let Some(date) = v::parse_date(&m.data.date) else { continue };
+        let kind = match m.data.kind.as_str() {
+            "opening" => EventKind::Opening,
+            "receipt" => EventKind::Receipt,
+            _ => EventKind::Adjustment,
+        };
+        push(
+            m.item_id,
+            Event {
+                date,
+                kind,
+                quantity: m.data.quantity,
+                unit_cost: m.data.unit_cost,
+                location: m.data.location_id.unwrap_or(main),
+                source_id: m.id,
+                reference: m.data.reason.clone().unwrap_or_default(),
+                expense_linked: m.data.expense_id.is_some(),
             },
-            quantity: m.data.quantity,
-            unit_cost: m.data.unit_cost,
-            source_id: m.id,
-            reference: m.data.reason.clone().unwrap_or_default(),
-            expense_linked: m.data.expense_id.is_some(),
-        });
+        );
     }
     for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
         let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
         let (kind, sign) =
             if s.kind == "credit_note" { (EventKind::Return, Decimal::ONE) } else { (EventKind::Sale, -Decimal::ONE) };
         for l in &s.doc.input.lines {
-            let Some(list) = l.item_id.and_then(|id| events.get_mut(&id)) else { continue };
-            list.push(Event {
-                date,
-                kind,
-                quantity: sign * l.quantity,
-                unit_cost: None,
-                source_id: s.id,
-                reference: s.number.clone().unwrap_or_default(),
-                expense_linked: false,
-            });
+            let Some(item) = l.item_id else { continue };
+            push(
+                item,
+                Event {
+                    date,
+                    kind,
+                    quantity: sign * l.quantity,
+                    unit_cost: None,
+                    location: s.doc.input.location_id.unwrap_or(main),
+                    source_id: s.id,
+                    reference: s.number.clone().unwrap_or_default(),
+                    expense_linked: false,
+                },
+            );
         }
+    }
+    for (item, e) in inventory::transfer_events(st, ctx).await? {
+        push(item, e);
+    }
+    for (item, e) in crate::excise::cost_events(st, ctx).await? {
+        push(item, e);
     }
     Ok(events.into_iter().map(|(id, ev)| (id, value(ev, tracked[&id].data.cost.unwrap_or_default()))).collect())
 }
@@ -430,6 +594,13 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
     for a in val.history.iter().filter(|a| !a.value.is_zero()) {
         let amount = a.value.abs();
         let (debit, credit, source, memo) = match a.kind {
+            EventKind::Transfer => continue, // moves units between locations: no value changes
+            EventKind::Excise if a.value > Decimal::ZERO => {
+                (acct::INVENTORY, acct::EXCISE_TAX, "excise", "Excise capitalised")
+            }
+            // Duty-paid goods moved into a designated zone: the deducted excise leaves their cost.
+            EventKind::Excise => (acct::EXCISE_TAX, acct::INVENTORY, "excise", "Excise deducted from cost"),
+            EventKind::Stamps => (acct::INVENTORY, acct::TAX_STAMPS, "stock", "Tax stamps capitalised"),
             EventKind::Opening => (acct::INVENTORY, acct::RETAINED_EARNINGS, "stock", "Opening stock"),
             EventKind::Receipt if a.expense_linked => (acct::INVENTORY, acct::COST_OF_SALES, "stock", "Stock received"),
             EventKind::Receipt => (acct::INVENTORY, acct::PAYABLES, "stock", "Stock received"),
@@ -467,14 +638,32 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
     Ok(items.iter().filter_map(|i| vals.get(&i.id).map(|v| item_postings(i, v))).flatten().collect())
 }
 
-fn is_low(item: &Item, val: &Valuation) -> bool {
-    item.data.reorder_level.is_some_and(|r| val.on_hand <= r)
+/// Reorder points that apply: `(location, level, quantity to order)`. Per-location points replace the
+/// overall one, which watches all stock (`None`, transit included).
+pub fn rules(item: &Item) -> Vec<(Option<Uuid>, Decimal, Option<Decimal>)> {
+    let d = &item.data;
+    if !d.track_stock || d.archived {
+        return Vec::new();
+    }
+    if d.reorder.is_empty() {
+        return d.reorder_level.map(|l| (None, l, d.reorder_quantity)).into_iter().collect();
+    }
+    d.reorder.iter().map(|r| (Some(r.location_id), r.level, r.quantity)).collect()
+}
+
+pub fn on_hand_at(val: &Valuation, location: Option<Uuid>) -> Decimal {
+    location.map_or(val.on_hand, |l| val.at(l))
+}
+
+pub fn is_low(item: &Item, val: &Valuation) -> bool {
+    rules(item).iter().any(|(loc, level, _)| on_hand_at(val, *loc) <= *level)
 }
 
 fn item_json(item: &Item, val: Option<&Valuation>) -> Value {
     let mut out = serde_json::to_value(item).expect("item serialises");
     out["stock"] = match val {
-        Some(v) => json!({ "on_hand": v.on_hand, "average": v.average, "value": v.value, "low": is_low(item, v) }),
+        Some(v) => json!({ "on_hand": v.on_hand, "average": v.average, "value": v.value, "low": is_low(item, v),
+                           "locations": v.locations, "in_transit": v.in_transit() }),
         None => Value::Null,
     };
     out
@@ -486,6 +675,13 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, mut m
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
     }
     m.validate()?;
+    if m.excise.is_some() && item.data.excise.is_none() {
+        return Err(AppError::field("excise", "invalid")); // excise events are for excise goods
+    }
+    if let Some(d) = v::parse_date(&m.date) {
+        crate::excise::ensure_open(st, ctx, d, &[item.id]).await?;
+    }
+    m.location_id = Some(inventory::location_for(st, ctx, m.location_id).await?);
     if let Some(eid) = m.expense_id {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL)",
@@ -498,18 +694,29 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, mut m
             return Err(AppError::field("expense_id", "invalid"));
         }
     }
-    let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("INSERT INTO stock_movements (id, company_id, item_id, data) VALUES ($1, $2, $3, $4)")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(item.id)
-        .bind(seal_doc(&ctx.dek, "stock_movements", id, &m))
-        .execute(&mut *tx)
-        .await?;
+    let id = insert_movement(&mut tx, ctx, item.id, &m).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
         .await;
+    Ok(id)
+}
+
+/// Stores a checked movement on the caller's transaction (stock counts record theirs with the approval).
+pub async fn insert_movement(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    item_id: Uuid,
+    m: &MovementData,
+) -> AppResult<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO stock_movements (id, company_id, item_id, data) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(item_id)
+        .bind(seal_doc(&ctx.dek, "stock_movements", id, m))
+        .execute(db)
+        .await?;
     Ok(id)
 }
 
@@ -701,7 +908,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/items/bulk", post(bulk))
         .route("/api/companies/{cid}/items/suggest", post(suggest_route))
         .route("/api/companies/{cid}/items/{id}", get(read).put(update))
-        .route("/api/companies/{cid}/items/{id}/movements", post(add_movement))
+        .route("/api/companies/{cid}/items/{id}/movements", get(history).post(add_movement))
         .route("/api/companies/{cid}/stock", get(stock))
 }
 
@@ -791,6 +998,8 @@ async fn update(
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
+    check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
+    crate::excise::ensure_item_unchanged(&st, &ctx, id, &data.excise).await?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "items", id, &data).await?;
     sqlx::query("UPDATE items SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING id")
@@ -816,13 +1025,70 @@ async fn add_movement(
     Ok((StatusCode::CREATED, Json(detail(&st, &ctx, id).await?)))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct HistoryQuery {
+    location: Option<Uuid>,
+    /// csv, xlsx or pdf: a download instead of JSON.
+    format: Option<String>,
+}
+
+/// An item's movements, newest first, optionally at one location (with that location's balance).
+async fn history(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<HistoryQuery>,
+) -> AppResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let item = load_item(&st, &ctx, id).await?;
+    let val = valuations(&st, &ctx, std::slice::from_ref(&item)).await?.remove(&id).unwrap_or_default();
+    let rows: Vec<&Applied> =
+        val.history.iter().rev().filter(|a| q.location.is_none_or(|l| a.location_id == l)).collect();
+    let Some(format) = q.format else { return Ok(Json(json!(rows)).into_response()) };
+    let locations = inventory::load_locations(&st, &ctx).await?;
+    let name = |l: Uuid| locations.iter().find(|x| x.id == l).map(inventory::Location::label).unwrap_or_default();
+    let header = ["Date", "Movement", "Reference", "Location", "Quantity", "Unit cost (AED)", "Value (AED)", "On hand"];
+    let table: Vec<Vec<String>> = rows
+        .iter()
+        .map(|a| {
+            let on_hand = if q.location.is_some() { a.location_on_hand } else { a.on_hand };
+            vec![
+                a.date.to_string(),
+                serde_json::to_value(a.kind).ok().and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default(),
+                a.reference.clone(),
+                name(a.location_id),
+                a.quantity.normalize().to_string(),
+                a.unit_cost.to_string(),
+                a.value.to_string(),
+                on_hand.normalize().to_string(),
+            ]
+        })
+        .collect();
+    let mut notes = vec![format!("{} {}", item.data.name, item.data.sku.as_deref().unwrap_or("")).trim().to_string()];
+    if let Some(l) = q.location {
+        notes.push(format!("Location: {}", name(l)));
+    }
+    ctx.audit(&st.db, "stock.history_exported", json!({ "item_id": id, "format": format })).await;
+    crate::io::table(
+        &format,
+        &format!("stock-movements-{}", invoices::today()),
+        "Stock movements",
+        notes,
+        header.map(String::from).to_vec(),
+        table,
+    )
+    .await
+}
+
 async fn stock_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let items = load_items(st, ctx).await?;
     let vals = valuations(st, ctx, &items).await?;
     let tracked: Vec<(&Item, &Valuation)> = items.iter().filter_map(|i| vals.get(&i.id).map(|v| (i, v))).collect();
     let summary = |(i, v): &(&Item, &Valuation)| {
         json!({ "id": i.id, "name": i.data.name, "sku": i.data.sku, "unit_code": i.data.unit_code, "on_hand": v.on_hand,
-                "average": v.average, "value": v.value, "reorder_level": i.data.reorder_level, "low": is_low(i, v) })
+                "average": v.average, "value": v.value, "reorder_level": i.data.reorder_level, "low": is_low(i, v),
+                "locations": v.locations, "in_transit": v.in_transit() })
     };
     Ok(json!({
         "items": tracked.iter().map(summary).collect::<Vec<_>>(),
@@ -860,6 +1126,8 @@ fn item_props() -> Value {
     })
 }
 
+const LOCATION_HINT: &str = "stock location id or name; default: the member's default location";
+
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "search_items",
@@ -884,7 +1152,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_stock",
-        description: "Stock on hand, average cost and value of tracked items, plus items at or below their reorder level. Pass an item id, name or SKU for one item with its movements.",
+        description: "Stock on hand (company-wide and per location id, plus units in transit), average cost and value of tracked items, and items at or below a reorder point. Pass an item id, name or SKU for one item with its movements.",
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || obj(json!({ "item": { "type": "string" } }), &[]),
@@ -898,7 +1166,8 @@ pub const TOOLS: &[Tool] = &[
             obj(
                 json!({ "item": { "type": "string", "description": "item id, name or SKU" }, "quantity": { "type": "string" },
                         "unit_cost": { "type": "string", "description": "AED per unit excluding VAT" },
-                        "date": { "type": "string", "description": "YYYY-MM-DD, default today" }, "expense_id": { "type": "string" } }),
+                        "date": { "type": "string", "description": "YYYY-MM-DD, default today" }, "expense_id": { "type": "string" },
+                        "location": { "type": "string", "description": LOCATION_HINT } }),
                 &["item", "quantity", "unit_cost"],
             )
         },
@@ -911,7 +1180,8 @@ pub const TOOLS: &[Tool] = &[
         schema: || {
             obj(
                 json!({ "item": { "type": "string", "description": "item id, name or SKU" }, "quantity": { "type": "string" },
-                        "reason": { "type": "string" }, "date": { "type": "string" } }),
+                        "reason": { "type": "string" }, "date": { "type": "string" },
+                        "location": { "type": "string", "description": LOCATION_HINT } }),
                 &["item", "quantity", "reason"],
             )
         },
@@ -929,7 +1199,7 @@ fn stringify_numbers(v: &mut Value) {
 }
 
 /// An item by id, or by exact (case-insensitive) name or SKU.
-async fn find_item(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Item> {
+pub async fn find_item(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Item> {
     if let Ok(id) = key.trim().parse::<Uuid>() {
         return load_item(st, ctx, id).await;
     }
@@ -997,6 +1267,11 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     unit_cost: dec("unit_cost"),
                     expense_id: s("expense_id").and_then(|x| x.parse().ok()),
                     reason: s("reason"),
+                    location_id: match s("location") {
+                        Some(key) => Some(inventory::find_location(st, ctx, &key).await?),
+                        None => None,
+                    },
+                    ..Default::default()
                 };
                 let qty = m.quantity;
                 record_movement(st, ctx, &item, m).await?;
@@ -1036,6 +1311,7 @@ mod tests {
             kind,
             quantity: d(qty),
             unit_cost: cost.map(d),
+            location: Uuid::nil(),
             source_id: Uuid::now_v7(),
             reference: String::new(),
             expense_linked: false,
@@ -1058,6 +1334,24 @@ mod tests {
         assert_eq!(values, vec![d("1000.00"), d("-400.00"), d("720.00"), d("-1320.00")]);
         assert_eq!(v.history[2].average, d("110"));
         assert_eq!((v.on_hand, v.value), (Decimal::ZERO, d("0.00")));
+    }
+
+    #[test]
+    fn excise_and_stamps_are_capitalised_into_stock_on_hand() {
+        let v = value(
+            vec![
+                ev(1, EventKind::Excise, "0", Some("30")), // nothing on hand yet: stays an expense
+                ev(2, EventKind::Receipt, "10", Some("5")),
+                ev(2, EventKind::Excise, "0", Some("20")),
+                ev(3, EventKind::Stamps, "0", Some("0.84")),
+                ev(4, EventKind::Sale, "-10", None),
+            ],
+            Decimal::ZERO,
+        );
+        let values: Vec<Decimal> = v.history.iter().map(|a| a.value).collect();
+        assert_eq!(values, vec![d("0"), d("50.00"), d("20.00"), d("0.84"), d("-70.84")]);
+        assert_eq!(v.history[2].average, d("7"), "(50 + 20) / 10");
+        assert_eq!((v.on_hand, v.value, v.locations[&Uuid::nil()]), (Decimal::ZERO, d("0.00"), Decimal::ZERO));
     }
 
     #[test]
@@ -1127,6 +1421,45 @@ mod tests {
             .map(|l| l.debit - l.credit)
             .sum();
         assert_eq!(stock, v.value, "the inventory account equals the valuation");
+    }
+
+    #[test]
+    fn transfers_split_locations_without_changing_value() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let at = |mut e: Event, l: Uuid| {
+            e.location = l;
+            e
+        };
+        let v = value(
+            vec![
+                at(ev(1, EventKind::Opening, "10", Some("100")), a),
+                at(ev(2, EventKind::Transfer, "-4", None), a),
+                at(ev(3, EventKind::Transfer, "4", None), b),
+                at(ev(3, EventKind::Sale, "-1", None), b),
+                at(ev(4, EventKind::Transfer, "-2", None), a), // sent, not received yet
+            ],
+            Decimal::ZERO,
+        );
+        assert_eq!((v.on_hand, v.value), (d("9"), d("900.00")), "transfers change neither stock nor value");
+        assert_eq!((v.at(a), v.at(b), v.in_transit()), (d("4"), d("3"), d("2")));
+        assert!(v.history.iter().filter(|h| h.kind == EventKind::Transfer).all(|h| h.value.is_zero()));
+        assert_eq!(v.history[2].location_on_hand, d("4"), "the transfer arrives before the same-day sale");
+        let item = Item {
+            id: Uuid::now_v7(),
+            data: ItemData {
+                name: "Paper".into(),
+                item_type: "G".into(),
+                track_stock: true,
+                reorder_level: Some(d("100")),
+                reorder: vec![ReorderRule { location_id: b, level: d("3"), quantity: None }],
+                ..Default::default()
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(is_low(&item, &v), "location b holds 3, at its reorder point");
+        assert_eq!(rules(&item).len(), 1, "per-location points replace the overall one");
+        assert!(item_postings(&item, &v).iter().all(|p| p.memo != "Stock adjustment: Paper"));
     }
 
     #[test]

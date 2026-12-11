@@ -137,6 +137,10 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 
 - A **product and service catalogue** with stock, moving-average cost and cost of sales. Items can be
   **added with AI** from text, a photo, a PDF or a price list ([details](docs/ITEMS.md)).
+- **Inventory across warehouses and shops**: stock per location, transfers with goods in transit, stock
+  counts with variances and approval posted to the books, reorder points that turn into purchase orders
+  to the preferred supplier, and a stock valuation by location as at any date (CSV, XLSX, PDF)
+  ([details](docs/ITEMS.md#locations)).
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
   **payment reminders** ([details](docs/SALES.md)).
@@ -238,6 +242,11 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   "community build" show in Settings, `/api/health`, PDFs and the FAF; releases are signed keylessly
   (Sigstore) and can be verified ([releases](docs/RELEASES.md), [manual](docs/manual/en.md),
   [hosting in the UAE](docs/HOSTING.md)).
+- **UAE Excise Tax** for importers, producers, stockpilers and designated-zone warehouse keepers: excise
+  goods with the 2026 rates (sugar bands for sweetened drinks, minimum prices for tobacco), duty-suspended
+  designated zones, imports, production, releases and deductions read from stock, the monthly EX200 return
+  with its EX201/EX202A/EX202B/EX203 lines, ledger postings, digital tax stamp records with a release rule,
+  and the Excise FAF ([details](docs/EXCISE.md)).
 
 **Payments**
 
@@ -449,6 +458,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/inbound.rs                      incoming supplier e-invoices, sealed provider inbox
   src/documents.rs                    document inbox (photos/PDF → expenses)
   src/items.rs                        catalogue, stock, moving-average cost
+  src/inventory.rs                    locations, transfers, stock counts, reorder points, valuation report
   src/ledger.rs                       double-entry books, accruals, fixed assets, reports
   src/bank.rs                         statement import, reconciliation, rules
   src/payroll.rs                      payroll runs, WPS files, gratuity
@@ -469,7 +479,8 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/migrate.rs                      moving from Zoho Books, QuickBooks Online, Xero and Tally
   src/bankfeeds.rs, webhooks.rs       bank bridge client; signed outbound webhooks
   src/messengers.rs, practice.rs      Telegram and WhatsApp; the accountant's practice view
-  src/faf.rs, payroll/import.rs       FTA Audit File; payroll register import
+  src/faf.rs, payroll/import.rs       FTA Audit File (VAT and Excise); payroll register import
+  src/excise.rs                       Excise Tax: goods, events, EX200 return, digital tax stamps
   migrations/                         PostgreSQL schema
   tests/                              end-to-end API tests (real database)
 web/              SvelteKit PWA (Svelte 5, TypeScript, no UI framework)
@@ -517,6 +528,8 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Payroll with WPS files and gratuity; Corporate Tax computation on the accrual or cash basis
 - [x] Passkeys (WebAuthn PRF) and email verification; MCP server, OAuth and API tokens; voice control
 - [x] Purchase orders with receipts into stock; expense approvals; employee expense claims
+- [x] Inventory across locations: transfers, stock counts with approval, reorder points to purchase orders,
+      stock valuation as at a date
 - [x] Projects, time tracking and timesheets with invoicing of unbilled work and profitability
 - [x] Multiple instances (shared rate limits and replay protection), security alerts, JSON logs,
       dependency and code scanning
@@ -524,6 +537,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Moving from Zoho Books, QuickBooks Online, Xero and Tally with opening balances and history
 - [x] Live bank feeds through a bank bridge (provider adapters are distributed separately)
 - [x] Webhooks for Zapier, Make and n8n; practice view for accountants; payroll register import; FAF
+- [x] Excise Tax: designated zones, EX200 return, digital tax stamp records, Excise FAF
 - [x] Zapier and Make apps with instant triggers (REST hooks) and actions
 - [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example

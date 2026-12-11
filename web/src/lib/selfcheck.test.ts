@@ -5,7 +5,8 @@ import { computeTotals, lineNet, fmtCents, percentOf, sumAmounts, suggestVat } f
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, normDate, normDecimal, parseCsv, readXlsx } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
-import { addMonths, licenceNotice } from './notices.ts';
+import { addMonths, licenceNotice, lowStockNotice } from './notices.ts';
+import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -315,6 +316,26 @@ test('licence reminder: from 3 months before expiry, stages for re-showing, gone
 	assert.equal(late?.code, 'licence_expired');
 	assert.equal(late?.tone, 'danger');
 	assert.equal(late?.href, '/x');
+});
+
+test('inventory: reorder suggestions grouped by supplier, unassigned last; low-stock notice per day', () => {
+	const s = (name: string, supplier: Suggestion['supplier']): Suggestion => ({
+		item_id: name, name, unit_code: 'H87', location_id: null, on_hand: '1', on_order: '0', level: '5', quantity: '5', unit_cost: '1', supplier
+	});
+	const groups = bySupplier([
+		s('Toner', null),
+		s('Paper', { name: 'Gulf Paper', country: 'AE' }),
+		s('Pens', { name: 'Al Noor', trn: '100000000000003', country: 'AE' }),
+		s('Envelopes', { name: 'gulf paper ', country: 'AE' })
+	]);
+	assert.deepEqual(groups.map((g) => [g.supplier?.name ?? '', g.lines.map((l) => l.name)]), [
+		['Al Noor', ['Pens']],
+		['Gulf Paper', ['Paper', 'Envelopes']],
+		['', ['Toner']]
+	]);
+	assert.equal(locName([{ id: 'a', main: true, name: '', archived: false }], 'a', 'Main'), 'Main', 'the unnamed main location');
+	assert.equal(lowStockNotice(0, '2026-12-11', '/x', 'Go'), null);
+	assert.deepEqual(lowStockNotice(3, '2026-12-11', '/x', 'Go'), { code: 'low_stock', date: '2026-12-11', n: 3, href: '/x', cta: 'Go', key: 'low_stock:2026-12-11', tone: 'warn' });
 });
 
 test('replies read aloud: markdown stripped, long answers cut at a sentence', () => {
