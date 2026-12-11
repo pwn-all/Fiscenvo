@@ -8,9 +8,11 @@ const TOLERANCE_SECS = 3600;
 
 /** `https://server/api/companies/<id><path>`; refuses plain http (the token travels in a header). */
 const api = (z, bundle, path = '') => {
-  const server = String(bundle.authData.server || '')
-    .trim()
-    .replace(/\/+$/, '');
+  let server = String(bundle.authData.server || '').trim();
+  // Trailing slashes off in one linear pass: /\/+$/ is polynomial on a long run of them (CodeQL js/polynomial-redos).
+  let end = server.length;
+  while (end > 0 && server[end - 1] === '/') end--;
+  server = server.slice(0, end);
   const company = String(bundle.authData.company_id || '').trim();
   if (!/^https:\/\/[^/]+/i.test(server)) {
     throw new z.errors.Error('The server URL must start with https://', 'invalid_server', 400);
