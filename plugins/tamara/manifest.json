@@ -1,0 +1,28 @@
+{
+  "id": "ae.fiscenvo.tamara",
+  "name": "Tamara payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Lets your customers pay an invoice in instalments with Tamara. The invoice carries a lasting Fiscenvo pay link; each click on it opens a fresh Tamara checkout for the amount due at that moment. Once Tamara approves the order, the plugin authorises and captures it, and the payment is recorded on the invoice.",
+    "ar": "يتيح لعملائك دفع الفاتورة على أقساط عبر تمارا. تحمل الفاتورة رابط دفع دائمًا من Fiscenvo، وكل نقرة عليه تفتح صفحة دفع جديدة لدى تمارا بالمبلغ المستحق في تلك اللحظة. بعد أن توافق تمارا على الطلب، تعتمده الإضافة وتؤكده (Capture)، وتُسجَّل الدفعة في الفاتورة."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Opens a Tamara checkout for the amount due when your customer clicks Pay on the invoice's link, authorises and captures the order once Tamara approves it, and reports it so Fiscenvo records it on the invoice" },
+    { "id": "jobs.background", "required": true, "reason": "Your customer clicks Pay while nobody from your company is signed in: the Tamara checkout is opened with this grant" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your Tamara API token and notification token, which only this plugin can read" },
+    { "id": "net:api.tamara.co", "required": true, "reason": "Tamara's live API: creates checkout sessions, reads, authorises and captures orders" },
+    { "id": "net:checkout.tamara.co", "required": true, "reason": "Tamara's live checkout page: where your customer is sent to pay (the plugin never calls it)" },
+    { "id": "net:api-sandbox.tamara.co", "required": false, "reason": "Tamara's sandbox API, only to test with a sandbox account" },
+    { "id": "net:checkout-sandbox.tamara.co", "required": false, "reason": "Tamara's sandbox checkout page, only to test with a sandbox account (the plugin never calls it)" },
+    { "id": "webhooks.receive", "required": false, "reason": "Lets Tamara tell the plugin when an order is approved, so it is authorised at once: Tamara cancels an approved order that is not authorised within 72 hours, even if nobody opens the invoice meanwhile" }
+  ],
+  "settings": [
+    { "key": "api_token", "type": "secret", "label": { "en": "API token", "ar": "رمز API" } },
+    { "key": "notification_token", "type": "secret", "label": { "en": "Notification token (for the webhook)", "ar": "رمز الإشعارات (لـ Webhook)" } },
+    { "key": "environment", "type": "select", "options": ["sandbox", "live"], "label": { "en": "Environment", "ar": "البيئة" } },
+    { "key": "default_city", "type": "string", "label": { "en": "City to send when the customer's address has none (default: Dubai)", "ar": "المدينة المرسلة عندما يخلو عنوان العميل منها (الافتراضي: Dubai)" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED"], "on_demand": true } },
+  "webhooks": ["notify"]
+}

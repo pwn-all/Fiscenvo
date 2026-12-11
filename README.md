@@ -216,6 +216,9 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
   pay link, and each click opens a fresh checkout for the amount due then, captured before it is recorded.
 - **Card payments through N-Genius and Telr**: payment plugins for *Pay online* on an invoice; the payment is
   recorded once the provider reports it paid ([N-Genius](docs/plugins/ngenius.md), [Telr](docs/plugins/telr.md)).
+- **Buy now, pay later with Tabby and Tamara**: instalment plugins on a lasting pay link; each click opens a
+  fresh checkout for the amount due and the payment is recorded once captured ([Tabby](docs/plugins/tabby.md),
+  [Tamara](docs/plugins/tamara.md)).
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install
