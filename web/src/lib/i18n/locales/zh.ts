@@ -807,7 +807,7 @@ export const zh: Record<string, string> = {
   "notice.vat_credit_refund_deadline":
     "超过 5 年的增值税超额抵免，只有在 {date} 前申请才能退还（新增值税法第 74 条）。",
   "notice.einvoicing_asp_deadline":
-    "请在 {date} 前指定电子发票服务提供商（ASP）（适用于营业额低于 AED 50M 的企业）。",
+    "请在 {date} 前指定电子发票服务提供商（ASP）（适用于营业额低于 AED 5000 万的企业）。",
   "notice.einvoicing_golive": "自 {date} 起，您的企业必须使用电子发票。",
   "fw.fta_prefilled":
     "由 FTA 在 EmaraTax 上预填。我们的数据为供核对用的估算值。",
@@ -1062,7 +1062,7 @@ export const zh: Record<string, string> = {
   "dash.activity": "最近动态",
   "dash.all": "全部",
   "dash.days": "天后到期",
-  "dash.days_late": "天逾期",
+  "dash.days_late": "天前到期",
   "dash.none_overdue": "没有逾期项",
   "dash.vat": "增值税",
   "dash.vat_payable": "本期应缴（估算）",
@@ -1097,18 +1097,18 @@ export const zh: Record<string, string> = {
   "chk.ct_first_period_length": "首个纳税期间必须为 6 至 18 个月",
   "chk.ct_natural_person_turnover_missing": "请输入该日历年度的营业额",
   "chk.ct_cash_basis_not_allowed":
-    "不允许采用收付实现制（收入超过 AED 3M 且未获 FTA 批准）：已采用权责发生制",
+    "不允许采用收付实现制（收入超过 AED 300 万且未获 FTA 批准）：已采用权责发生制",
   "chk.ct_full_ifrs_and_audit_required":
-    "收入超过 AED 50M：须采用完整 IFRS 并提供经审计的财务报表",
+    "收入超过 AED 5000 万：须采用完整 IFRS 并提供经审计的财务报表",
   "chk.ct_interest_limitation_applies":
-    "净利息超过 AED 12M：可能适用 30% EBITDA 限额",
+    "净利息超过 AED 1200 万：可能适用 30% EBITDA 限额",
   "chk.ct_sbr_elected_but_not_eligible": "已选择小企业减免，但不符合适用条件",
   "chk.ct_sbr_forfeits_loss": "在亏损年度选择该减免将放弃本年度亏损",
   "chk.ct_losses_forfeited_continuity":
     "以前年度亏损作废：不满足所有权连续性要求",
   "chk.ct_sbr_available": "可适用小企业减免，将减少税款",
   "chk.ct_period_before_ct": "不属于纳税期间（开始于 2023 年 6 月 1 日之前）",
-  "chk.ct_natural_person_below_threshold": "低于自然人 AED 1M 营业额门槛",
+  "chk.ct_natural_person_below_threshold": "低于自然人 AED 100 万营业额门槛",
   "chk.ct_connected_persons_review": "向关联人的付款：请确认其符合市场价值",
   "chk.ct_connected_persons_disclosure":
     "关联人交易超过 AED 500,000：申报表中须附披露明细表",
@@ -1126,7 +1126,7 @@ export const zh: Record<string, string> = {
   "ctp.entity_natural": "自然人（个人独资企业）",
   "ctp.basis": "通常采用的会计基础",
   "ctp.basis_hint":
-    "仅当收入不超过 AED 3 百万时可采用收付实现制（第 114/2023 号部长决定）；每份申报表仍可单独选择。",
+    "仅当收入不超过 AED 300 万时可采用收付实现制（第 114/2023 号部长决定）；每份申报表仍可单独选择。",
   "ctp.resident": "居民纳税人",
   "ctp.qfzp": "合格自由区主体（QFZP）",
   "ctp.mne": "跨国集团成员（MNE）",
@@ -1137,7 +1137,7 @@ export const zh: Record<string, string> = {
   "ctp.add_loss": "添加亏损",
   "ctp.history": "以前纳税期间的收入",
   "ctp.history_hint":
-    "适用于未在本应用中记账的期间。小企业减免要求以前每个纳税期间的收入均不超过 AED 3 百万。",
+    "适用于未在本应用中记账的期间。小企业减免要求以前每个纳税期间的收入均不超过 AED 300 万。",
   "ctp.period_start": "期间开始",
   "ctp.period_end": "期间结束",
   "ctp.revenue": "收入（AED）",
@@ -2418,7 +2418,7 @@ export const zh: Record<string, string> = {
   "apr.enabled": "费用需要审批",
   "apr.enabled_hint":
     "会计的费用始终需要管理员或所有者审批。所有者的费用无需审批。",
-  "apr.threshold": "管理员的费用也需审批，若超过（AED，含增值税）",
+  "apr.threshold": "管理员费用超过此金额时也需审批（AED，含增值税）",
   "apr.threshold_hint": "留空则管理员可登记任意金额。",
   "apr.saved": "审批规则已保存",
   "apr.off": "审批已关闭：费用保存后立即入账。",
@@ -3261,7 +3261,7 @@ export const zh: Record<string, string> = {
   "out.mode_hint.approve":
     "每封邮件和每通电话都会在“审批”中等待，直到有人批准、编辑或跳过。",
   "out.mode_hint.auto": "邮件和电话会在限制范围内并遵循以下规则自动发出。",
-  "out.f_overdue_days": "添加逾期至少（天）的客户",
+  "out.f_overdue_days": "添加逾期至少达到此天数的客户",
   "out.f_overdue_days_hint": "在活动开始时添加。留空则由您自行选择客户。",
   "out.rules_note":
     "每封邮件都会说明其由 AI 准备，以及如何停止接收邮件。禁止联系名单上的客户绝不会被联系；电话遵循阿联酋电话营销规定。",
@@ -3474,7 +3474,7 @@ export const zh: Record<string, string> = {
   "aiset.problem.no_credit": "密钥有效，但已没有余额或配额。请向服务商充值。",
   "aiset.problem.error": "检查失败。服务商返回：",
   "aiset.balance": "余额：{amount} {currency}",
-  "aiset.balance_low": "余额不足，请尽快充值",
+  "aiset.balance_low": "余额即将用完，请尽快充值",
   "aiset.alert.key_rejected":
     "{provider} 于 {date} 拒绝了公司密钥：该密钥可能已过期或被撤销。在您更换密钥之前，AI 功能将停止工作。",
   "aiset.alert.no_credit":

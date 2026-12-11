@@ -143,7 +143,7 @@ export const ru: Record<string, string> = {
   "legal_form.free_zone_establishment": "Предприятие свободной зоны (FZE)",
   "legal_form.branch": "Филиал",
   "legal_form.pjsc": "Публичное акционерное общество (PJSC)",
-  "legal_form.private_jsc": "Частная акционерная компания",
+  "legal_form.private_jsc": "Частное акционерное общество",
   "legal_form.partnership": "Товарищество",
   "legal_form.other": "Другое",
   "legal_id_type.TL": "Торговая лицензия",
@@ -199,7 +199,7 @@ export const ru: Record<string, string> = {
   "h.country": "Двухбуквенный код ISO, например AE, SA, IN.",
   "wiz.title": "Настройка компании",
   "wiz.sub":
-    "Несколько данных для корректных налоговых счетов-фактур и электронных счетов PINT AE.",
+    "Немного сведений, чтобы налоговые счета-фактуры и электронные счета PINT AE соответствовали требованиям.",
   "wiz.step1": "Юридические данные",
   "wiz.step2": "Налоги и идентификаторы",
   "wiz.step3": "Адрес и контакты",
@@ -789,14 +789,14 @@ export const ru: Record<string, string> = {
     "Заявлен входящий НДС по невозмещаемым категориям (представительские расходы, транспорт)",
   "chk.customer_missing_trn": "Счета клиентам-компаниям без TRN",
   "chk.einvoice_not_sent":
-    "Выставленные счета, ещё не отправленные как электронные счета.",
+    "Выставленные счета, ещё не отправленные как электронные счета",
   "chk.foreign_currency_without_rate":
     "Документы в иностранной валюте без обменного курса",
   "sev.info": "Информация",
   "sev.warning": "Предупреждение",
   "sev.error": "Ошибка",
   "cl.vat.sales_complete":
-    "Все счета на продажу и кредит-ноты за период выставлены",
+    "Все счета клиентам и кредит-ноты за период выставлены",
   "cl.vat.purchases_complete":
     "Все входящие налоговые счета-фактуры и расходы зарегистрированы с TRN поставщиков",
   "cl.vat.imports_reverse_charge":
@@ -823,7 +823,7 @@ export const ru: Record<string, string> = {
   "ts.first_period": "Первый день периода НДС",
   "ts.first_period_hint":
     "Из свидетельства о регистрации плательщика НДС, например 1 февраля 2026 г. для кварталов февраль–апрель.",
-  "ts.ct_year_end": "Финансовый год заканчивается в",
+  "ts.ct_year_end": "Месяц окончания финансового года",
   "ts.ct_year_end_hint":
     "Декларация по корпоративному налогу подаётся в течение 9 месяцев после окончания финансового года.",
   "ts.reminders":
@@ -863,7 +863,7 @@ export const ru: Record<string, string> = {
   "dl.setup": "Настроить налоговый календарь",
   "dl.none": "Сейчас сроков нет.",
   "notice.vat_credit_refund_deadline":
-    "Избыточный зачёт по НДС старше 5 лет можно вернуть, только если подать заявление до {date} (новый закон об НДС, ст. 74).",
+    "Излишки НДС к возмещению старше 5 лет можно вернуть, только если подать заявление до {date} (новый закон об НДС, ст. 74).",
   "notice.einvoicing_asp_deadline":
     "Назначьте поставщика услуг электронных счетов (ASP) до {date} (для компаний с оборотом менее 50 млн AED).",
   "notice.einvoicing_golive":
@@ -1300,11 +1300,11 @@ export const ru: Record<string, string> = {
   "lg.bs.unbalanced": "Не сбалансирован",
   "lg.src.invoice": "Счёт",
   "lg.src.credit_note": "Кредит-нота",
-  "lg.src.revenue_recognition": "Заработанная выручка",
+  "lg.src.revenue_recognition": "Признание выручки",
   "lg.src.payment": "Платёж",
   "lg.src.refund": "Возврат",
   "lg.src.expense": "Расход",
-  "lg.src.expense_recognition": "Понесённые затраты",
+  "lg.src.expense_recognition": "Признание затрат",
   "lg.src.expense_payment": "Оплата расхода",
   "lg.src.fixed_asset": "Актив",
   "lg.src.depreciation": "Амортизация",
@@ -1394,7 +1394,7 @@ export const ru: Record<string, string> = {
   "lg.deduct.staff_entertainment": "Мероприятия для персонала (вычитается)",
   "lg.deduct.fine_penalty": "Штраф или пеня (не вычитается)",
   "lg.deduct.donation_non_qualifying":
-    "Пожертвование неквалифицированной организации (не вычитается)",
+    "Пожертвование организации, не признанной квалифицированной (не вычитается)",
   "lg.deduct.donation_qualifying":
     "Пожертвование квалифицированной общественно полезной организации",
   "lg.deduct.bribe": "Взятка (не вычитается)",
@@ -2344,7 +2344,7 @@ export const ru: Record<string, string> = {
   "grp.companies": "Компании",
   "grp.companies_hint":
     "Не менее двух. В каждой нужна роль «Бухгалтер» или выше.",
-  "grp.year_end": "Финансовый год заканчивается в",
+  "grp.year_end": "Месяц окончания финансового года",
   "grp.none_title": "Групп пока нет",
   "grp.none_body":
     "Объедините две или более своих компаний, чтобы видеть результаты группы в целом.",
@@ -2454,7 +2454,7 @@ export const ru: Record<string, string> = {
   "pj.used_of": "{used} из {budget}",
   "pj.fee_remaining": "Сумма, ещё не выставленная в счёте: {amount}",
   "pj.no_budget": "Бюджет не задан",
-  "pj.invoice": "Выставить невыставленное",
+  "pj.invoice": "Выставить счёт",
   "pj.invoice_hint":
     "Создаёт черновик счёта с одной строкой на каждую задачу и ставку. Работа считается выставленной, пока этот черновик не удалён.",
   "pj.invoice_time": "Невыставленное время",
@@ -3044,8 +3044,8 @@ export const ru: Record<string, string> = {
   "wh.docs":
     "Содержимое событий, проверка подписи и рецепты для Zapier, Make и n8n: docs/WEBHOOKS.md",
   "v.https_required": "Используйте адрес https",
-  "pr.title": "Практика",
-  "pr.menu": "Обзор практики",
+  "pr.title": "Все компании",
+  "pr.menu": "Обзор всех компаний",
   "pr.intro":
     "Все ваши компании в одном месте: что предстоит, что просрочено и что ожидает проверки.",
   "pr.filter.all": "Все",
@@ -3400,7 +3400,7 @@ export const ru: Record<string, string> = {
     "Для звонков ИИ-провайдером должен быть OpenAI, Google или xAI (Grok) — из-за их голосовых моделей реального времени. Измените это в разделе Настройки → ИИ-ассистент.",
   "call.no_ai":
     "Чтобы использовать звонки, включите ИИ-ассистента в разделе «Настройки».",
-  "call.live": "В эфире",
+  "call.live": "На связи",
   "call.connecting": "Подключение…",
   "call.listening": "Говорите: вы — клиент.",
   "call.used_tool": "Ассистент использовал: {name}",
@@ -3594,7 +3594,7 @@ export const ru: Record<string, string> = {
   "out.dir.out": "Отправлено",
   "out.dir.in": "Ответ",
   "out.msg.draft": "Черновик",
-  "out.msg.approved": "Согласовано, ожидает часов отправки",
+  "out.msg.approved": "Согласовано, ожидает разрешённого времени отправки",
   "out.msg.sending": "Отправка",
   "out.msg.sent": "Отправлено",
   "out.msg.skipped": "Пропущено",

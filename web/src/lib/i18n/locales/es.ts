@@ -600,7 +600,7 @@ export const es: Record<string, string> = {
   "auth.reset_sub": "Establezca una nueva contraseña para su cuenta.",
   "auth.reset_submit": "Restablecer contraseña e iniciar sesión",
   "auth.reset_invalid":
-    "Falta este enlace de restablecimiento o no es válido. Solicite uno nuevo.",
+    "Este enlace de restablecimiento está incompleto o no es válido. Solicite uno nuevo.",
   "auth.reset_done_title": "Contraseña cambiada",
   "auth.reset_done_body":
     "Ha iniciado sesión. Los datos de la empresa están cifrados con claves vinculadas a su contraseña anterior, por lo que un propietario o administrador debe restaurar su acceso a cada empresa (Equipo → Restaurar acceso). Los propietarios pueden restaurar su propio acceso con la clave de recuperación de la empresa.",
@@ -1080,7 +1080,7 @@ export const es: Record<string, string> = {
   "olp.deactivate_title": "¿Desactivar el enlace de pago?",
   "olp.deactivate_body": "El cliente ya no podrá pagar con este enlace.",
   "olp.deactivated": "Enlace de pago desactivado",
-  "olp.checked": "Comprobado a las {time}",
+  "olp.checked": "Última comprobación: {time}",
   "olp.auto_hint":
     "Los pagos realizados a través de este enlace aparecen aquí automáticamente.",
   "olp.none": "No hay ningún enlace de pago activo.",
@@ -1452,7 +1452,7 @@ export const es: Record<string, string> = {
   "lg.acct.6700": "Honorarios profesionales",
   "lg.acct.6800": "Software y suscripciones",
   "lg.acct.6900": "Marketing",
-  "lg.acct.7000": "Oficina y suministros",
+  "lg.acct.7000": "Oficina y material de oficina",
   "lg.acct.7100": "Comisiones bancarias",
   "lg.acct.7200": "Depreciación",
   "lg.acct.7250": "Compras de activo fijo imputadas a gasto (criterio de caja)",
@@ -1606,7 +1606,7 @@ export const es: Record<string, string> = {
   "rec.edit": "Editar programación",
   "rec.empty": "Aún no hay facturas recurrentes",
   "rec.empty_sub":
-    "Facture automáticamente igualas, alquileres o suscripciones.",
+    "Facture automáticamente honorarios fijos, alquileres o suscripciones.",
   "rec.name": "Nombre",
   "rec.name_hint": "Si está vacío: el nombre del cliente.",
   "rec.frequency": "Se repite",
@@ -2134,7 +2134,7 @@ export const es: Record<string, string> = {
     "La solicitud de la llave de acceso ha caducado. Inténtelo de nuevo.",
   "err.passkey_origin": "Esta llave de acceso pertenece a otro sitio web.",
   "err.passkey_user_verification":
-    "Su dispositivo no le verificó (PIN o biometría). Inténtelo de nuevo.",
+    "Su dispositivo no pudo verificar su identidad (PIN o biometría). Inténtelo de nuevo.",
   "err.passkey_unknown":
     "Esta llave de acceso no está registrada en ninguna cuenta.",
   "err.passkey_cloned":
@@ -2325,13 +2325,13 @@ export const es: Record<string, string> = {
   "bud.view": "Periodo",
   "bud.view.month": "Mes",
   "bud.view.quarter": "Trimestre",
-  "bud.view.ytd": "Año hasta la fecha",
+  "bud.view.ytd": "Acumulado del año",
   "bud.view.year": "Año completo",
   "bud.month": "Mes",
   "bud.budget": "Presupuesto",
   "bud.actual": "Real",
   "bud.variance": "Desviación",
-  "bud.adverse": "Peor que lo previsto",
+  "bud.adverse": "Peor de lo previsto",
   "bud.of_budget": "{pct}% del presupuesto",
   "bud.no_budget_amount": "Sin presupuestar",
   "bud.account": "Cuenta",
@@ -2686,7 +2686,7 @@ export const es: Record<string, string> = {
   "smtp.remove_title": "¿Quitar el servidor de correo?",
   "smtp.remove_body":
     "El correo de la empresa volverá a enviarse a través del servidor de Fiscenvo. La contraseña guardada se elimina.",
-  "smtp.removed": "Servidor de correo quitado",
+  "smtp.removed": "Servidor de correo eliminado",
   "smtp.admin_only":
     "Solo los propietarios y administradores pueden ver y cambiar el servidor de correo.",
   "err.smtp_not_configured": "Guarde primero un servidor de correo.",
@@ -2908,7 +2908,7 @@ export const es: Record<string, string> = {
     "Código de inicio de sesión por correo electrónico incorrecto",
   "mfa.title": "Proteja su cuenta",
   "mfa.sub":
-    "Fiscenvo pide un segundo paso en cada inicio de sesión. Elija uno ahora; puede añadir más adelante en Configuración → Seguridad.",
+    "Fiscenvo pide un segundo paso en cada inicio de sesión. Elija uno ahora; puede añadir otros más adelante en Configuración → Seguridad.",
   "mfa.recommended": "Recomendado",
   "mfa.passkey_title": "Llave de acceso",
   "mfa.passkey_text":
@@ -2993,7 +2993,7 @@ export const es: Record<string, string> = {
   "msg.off_intro":
     "Chatee con el asistente desde Telegram o WhatsApp, por texto o nota de voz. Las acciones que emiten, envían o eliminan siguen esperando a que usted pulse Confirmar.",
   "msg.consent":
-    "Soy propietario o administrador de esta empresa y acepto que: los mensajes al bot pasan por los servidores de Telegram o de Meta (WhatsApp), que no están cifrados de extremo a extremo para los bots; una vez vinculado un chat con su código de un solo uso, y mientras siga vinculado, este servidor de Fiscenvo puede abrir los datos de esta empresa para responderle, sin que nadie haya iniciado sesión (un código que nunca se usa no otorga nada al servidor); los vínculos se pueden revocar en cualquier momento, y al desactivar esta función se desconectan todos los chats y se rota la clave de la empresa.",
+    "Soy propietario o administrador de esta empresa y acepto que: los mensajes al bot pasan por los servidores de Telegram o de Meta (WhatsApp) y, en el caso de los bots, no están cifrados de extremo a extremo; una vez vinculado un chat con su código de un solo uso, y mientras siga vinculado, este servidor de Fiscenvo puede abrir los datos de esta empresa para responderle, sin que nadie haya iniciado sesión (un código que nunca se usa no otorga nada al servidor); los vínculos se pueden revocar en cualquier momento, y al desactivar esta función se desconectan todos los chats y se rota la clave de la empresa.",
   "msg.no_bot":
     "En este momento no hay ningún bot de Telegram ni de WhatsApp configurado en este servidor, por lo que no se pueden vincular chats nuevos. Los chats vinculados ya no reciben respuestas; aún puede desconectarlos o desactivar esta función.",
   "msg.turn_on": "Activar para esta empresa",
@@ -3219,7 +3219,7 @@ export const es: Record<string, string> = {
   "crm.empty_deals": "Aún no hay oportunidades",
   "crm.empty_deals_sub":
     "Añada los trabajos que intenta conseguir y hágalos avanzar por las etapas.",
-  "crm.open_value": "Embudo abierto",
+  "crm.open_value": "Oportunidades abiertas",
   "crm.weighted": "Ponderado",
   "crm.won_value": "Ganado",
   "crm.f_title": "¿En qué consiste la oportunidad?",
@@ -3428,7 +3428,7 @@ export const es: Record<string, string> = {
   "call.hours":
     "Las llamadas telefónicas se realizan entre las {start}:00 y las {end}:00, hora de los EAU, como máximo una vez al día por número y nunca a números de la lista de exclusión de llamadas.",
   "call.no_phone":
-    "Las llamadas telefónicas no están configuradas en este servidor (el operador conecta una cuenta de Twilio). Aun así, puede probar una llamada de prueba en el navegador.",
+    "Las llamadas telefónicas no están configuradas en este servidor (el operador conecta una cuenta de Twilio). Aun así, puede hacer una llamada de prueba en el navegador.",
   "call.no_realtime":
     "Las llamadas requieren OpenAI, Google o xAI (Grok) como proveedor de IA, por sus modelos de voz en tiempo real. Cámbielo en Configuración → Asistente de IA.",
   "call.no_ai":
@@ -3698,7 +3698,7 @@ export const es: Record<string, string> = {
   "out.mb_remove_title": "¿Quitar el buzón?",
   "out.mb_remove_body":
     "Ya no se leen las respuestas. La contraseña se elimina.",
-  "out.mb_removed": "Buzón quitado",
+  "out.mb_removed": "Buzón eliminado",
   "setup.start": "Configurar",
   "setup.change": "Cambiar",
   "smtpw.title": "Envío de correo (SMTP)",
