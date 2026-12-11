@@ -19,6 +19,10 @@ struct FakeStripe {
     paid: Vec<Value>,                        // sessions returned for any payment link
     links: usize,
     broken: std::collections::HashMap<String, (u16, &'static str)>, // link → Stripe error status and code
+    refunds: Vec<Value>,                                            // refunds made, with their current status
+    refund_status: String, // the status of a new refund (`succeeded` when empty)
+    refuse: bool,          // the next refund is refused (400)
+    lose: bool,            // the next refund is made but its answer is lost (500)
 }
 
 async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
@@ -66,6 +70,36 @@ async fn fake_stripe() -> (String, Arc<Mutex<FakeStripe>>) {
                 }
                 let data: Vec<Value> = st.paid.iter().filter(|p| p["payment_link"] == link).cloned().collect();
                 (StatusCode::OK, Json(json!({ "data": data })))
+            }),
+        )
+        .route(
+            "/v1/refunds",
+            post(|AxState(s): S, axum::Form(form): axum::Form<std::collections::HashMap<String, String>>| async move {
+                let mut st = s.lock().unwrap();
+                st.requests.push(("/v1/refunds".into(), String::new(), json!(form).to_string()));
+                if std::mem::take(&mut st.refuse) {
+                    let error = json!({ "error": { "type": "invalid_request_error", "message": "Refund exceeds the charge" } });
+                    return (StatusCode::BAD_REQUEST, Json(error));
+                }
+                let status = Some(st.refund_status.clone()).filter(|s| !s.is_empty()).unwrap_or("succeeded".into());
+                let refund = json!({ "id": format!("re_{}", st.refunds.len() + 1), "status": status, "amount": form["amount"].parse::<i64>().unwrap(),
+                                     "payment_intent": form["payment_intent"], "metadata": { "fiscenvo_refund": form["metadata[fiscenvo_refund]"] } });
+                st.refunds.push(refund.clone());
+                if std::mem::take(&mut st.lose) {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": { "message": "Lost" } })));
+                }
+                (StatusCode::OK, Json(refund))
+            })
+            .get(|AxState(s): S, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                let st = s.lock().unwrap();
+                let data: Vec<&Value> = st.refunds.iter().filter(|r| r["payment_intent"] == q["payment_intent"]).collect();
+                Json(json!({ "data": data }))
+            }),
+        )
+        .route(
+            "/v1/refunds/{id}",
+            get(|AxState(s): S, Path(id): Path<String>| async move {
+                Json(s.lock().unwrap().refunds.iter().find(|r| r["id"] == id).cloned().unwrap_or_default())
             }),
         )
         .with_state(state.clone());
@@ -206,6 +240,63 @@ async fn payments_and_agent() {
     assert_eq!(paid["payments"][0]["reference"], "pi_1");
     assert_eq!(paid["online_payment"]["active"], false, "a link takes one payment");
     assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 0, "never recorded twice");
+
+    // --- A credit note refunds the card payment through Stripe's Refunds API ---------------------------
+    let receipt = paid["payments"][0]["id"].as_str().unwrap().to_string();
+    let cn_id = ceo.ok("POST", &format!("{base}/invoices/{inv_id}/credit-note"), None).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    let refunds = format!("{base}/invoices/{cn_id}/refunds");
+    stripe.lock().unwrap().refund_status = "pending".into();
+    let out = ceo.ok("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "300.50" }))).await;
+    assert_eq!(
+        (out["online_refunds"][0]["status"].as_str(), out["payments"].as_array().unwrap().len()),
+        (Some("pending"), 0)
+    );
+    let made = stripe
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| r.0 == "/v1/refunds")
+        .map(|r| r.2.clone())
+        .collect::<Vec<_>>();
+    let sent: Value = serde_json::from_str(&made[0]).unwrap();
+    assert_eq!((sent["payment_intent"].as_str(), sent["amount"].as_str()), (Some("pi_1"), Some("30050")));
+    assert_eq!(sent["metadata[fiscenvo_refund]"], out["online_refunds"][0]["id"]);
+    // Stripe settles it: the credit note records it when opened.
+    stripe.lock().unwrap().refunds[0]["status"] = json!("succeeded");
+    let cn = ceo.ok("GET", &format!("{base}/invoices/{cn_id}"), None).await;
+    assert_eq!(
+        (
+            cn["payments"][0]["amount"].as_str(),
+            cn["payments"][0]["reference"].as_str(),
+            cn["online_refunds"][0]["status"].as_str()
+        ),
+        (Some("300.50"), Some("re_1"), Some("refunded"))
+    );
+    // Refused by Stripe: failed at once, nothing recorded.
+    stripe.lock().unwrap().refuse = true;
+    let out = ceo.ok("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "749.50" }))).await;
+    assert_eq!(
+        (out["online_refunds"][1]["status"].as_str(), out["online_refunds"][1]["message"].as_str()),
+        (Some("failed"), Some("Refund exceeds the charge"))
+    );
+    // Made at Stripe but its answer lost: found again by its tag when the credit note is opened, made once.
+    {
+        let mut st = stripe.lock().unwrap();
+        (st.lose, st.refund_status) = (true, String::new());
+    }
+    let out = ceo.ok("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "749.50" }))).await;
+    assert_eq!(
+        (out["online_refunds"][2]["status"].as_str(), out["online_refunds"][2]["reference"].as_str()),
+        (Some("pending"), None)
+    );
+    let cn = ceo.ok("GET", &format!("{base}/invoices/{cn_id}"), None).await;
+    assert_eq!((cn["payments"][1]["reference"].as_str(), cn["totals"]["due"].as_str()), (Some("re_2"), Some("0.00")));
+    assert_eq!(stripe.lock().unwrap().refunds.len(), 2, "never refunded twice");
 
     // A manual partial payment switches the (now wrong-amount) link off at Stripe.
     let inv2 = issue(&mut ceo, &base, &customer).await;

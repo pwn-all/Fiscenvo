@@ -261,6 +261,39 @@ async fn bank_import_and_reconciliation() {
     let (status, _) = ceo.call("DELETE", &format!("{bank}/imports/{}", r3["import_id"].as_str().unwrap()), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    // --- A line reconciled once is voided and kept with its history when its import is undone --------
+    let r4 = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(Some("camt053"), CAMT))).await;
+    assert_eq!(r4["imported"], 1, "the untouched line went with its import");
+    let batch4 = r4["import_id"].as_str().unwrap().to_string();
+    let list = ceo.ok("GET", &format!("{bank}/transactions?status=unmatched"), None).await;
+    let fee = list["items"].as_array().unwrap().iter().find(|t| t["import_id"] == batch4.as_str()).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("POST", &format!("{bank}/transactions/{fee}/categorise"), Some(json!({ "account": "7100" }))).await;
+    ceo.ok("POST", &format!("{bank}/transactions/{fee}/reset"), None).await;
+    let (status, _) = ceo.call("DELETE", &format!("{bank}/imports/{batch4}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let kept: (bool, bool) =
+        sqlx::query_as("SELECT voided_at IS NOT NULL, import_id IS NULL FROM bank_transactions WHERE id = $1::uuid")
+            .bind(&fee)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(kept, (true, true), "voided, not deleted");
+    let history = ceo.ok("GET", &format!("{base}/history/bank_transactions/{fee}"), None).await;
+    assert_eq!(history.as_array().unwrap().len(), 2, "categorised, then undone: {history}");
+    let listed = ceo.ok("GET", &format!("{bank}/transactions"), None).await;
+    assert!(listed["items"].as_array().unwrap().iter().all(|t| t["id"] != fee.as_str()), "out of the lists");
+    let (status, _) =
+        ceo.call("POST", &format!("{bank}/transactions/{fee}/categorise"), Some(json!({ "account": "7100" }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "and out of reconciliation");
+    // The statement imported again brings the line back as a new one; an untouched import still goes whole.
+    let r5 = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(Some("camt053"), CAMT))).await;
+    assert_eq!((r5["imported"].as_i64(), r5["duplicates"].as_i64()), (Some(1), Some(0)));
+    let (status, _) = ceo.call("DELETE", &format!("{bank}/imports/{}", r5["import_id"].as_str().unwrap()), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // --- Balances -------------------------------------------------------------------------------
     let accounts = ceo.ok("GET", &format!("{bank}/accounts"), None).await;
     let main = &accounts["accounts"][0];

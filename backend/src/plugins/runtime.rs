@@ -672,10 +672,10 @@ pub fn widget_output(v: &Value) -> Value {
 }
 
 /// A payment the provider reports, checked before it is recorded: `None` while it is neither paid nor
-/// authorised, else `(reference, amount, date, authorized)`. An `authorized` one waits for `payment_capture`
-/// and is recorded only once that reports it `paid`. A `paid` or `authorized` answer that cannot be recorded
-/// as it is (no or another currency, a bad amount, date or reference) is an error: the link counts as
-/// unchecked, never as unpaid.
+/// authorised, else `(reference, amount, date, authorized)`; the date is empty when the provider gave none
+/// (the host dates it). An `authorized` one waits for `payment_capture` and is recorded only once that
+/// reports it `paid`. A `paid` or `authorized` answer that cannot be recorded as it is (no or another
+/// currency, a bad amount, date or reference) is an error: the link counts as unchecked, never as unpaid.
 pub fn paid(v: &Value, currency: &str) -> AppResult<Option<(String, Decimal, String, bool)>> {
     let authorized = match v["status"].as_str() {
         Some("paid") => false,
@@ -687,7 +687,10 @@ pub fn paid(v: &Value, currency: &str) -> AppResult<Option<(String, Decimal, Str
         Value::Number(n) => n.to_string().parse().ok(),
         _ => None,
     };
-    let date = v["date"].as_str().filter(|d| crate::validate::parse_date(d).is_some());
+    let date = match &v["date"] {
+        Value::Null => Some(""),
+        d => d.as_str().filter(|d| crate::validate::parse_date(d).is_some()),
+    };
     let reference = short(&v["reference"], 100).filter(|r| !r.trim().is_empty());
     let currency_ok = v["currency"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(currency));
     match (amount, date, reference) {
@@ -739,6 +742,11 @@ mod tests {
         let paid_as = |amount: &str| json!({ "status": "paid", "amount": amount, "date": "2026-12-02", "reference": "T", "currency": "AED" });
         assert!(paid(&paid_as("-1"), "AED").is_err());
         assert!(paid(&paid_as("1.001"), "AED").is_err());
+        let mut undated = v.clone();
+        undated.as_object_mut().unwrap().remove("date");
+        assert_eq!(paid(&undated, "AED").unwrap().map(|p| p.2), Some(String::new()), "the host dates it");
+        undated["date"] = json!("02/12/2026");
+        assert!(paid(&undated, "AED").is_err(), "a date given must be valid");
         let pending = json!({ "status": "pending", "amount": "1", "date": "2026-12-02", "reference": "T" });
         assert_eq!(paid(&pending, "AED").unwrap(), None, "not paid yet, whatever else it says");
     }

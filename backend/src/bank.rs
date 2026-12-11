@@ -213,7 +213,8 @@ fn decode_tx(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Tx> {
 async fn load_txs(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>, status: Option<&str>) -> AppResult<Vec<Tx>> {
     let rows = sqlx::query(
         "SELECT id, account_id, import_id, date, data, updated_at FROM bank_transactions WHERE company_id = $1 \
-         AND ($2::uuid IS NULL OR account_id = $2) AND ($3::text IS NULL OR status = $3) ORDER BY date DESC, created_at DESC",
+         AND ($2::uuid IS NULL OR account_id = $2) AND ($3::text IS NULL OR status = $3) AND voided_at IS NULL \
+         ORDER BY date DESC, created_at DESC",
     )
     .bind(ctx.id)
     .bind(account)
@@ -225,7 +226,8 @@ async fn load_txs(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>, status
 
 async fn load_tx(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Tx> {
     let r = sqlx::query(
-        "SELECT id, account_id, import_id, date, data, updated_at FROM bank_transactions WHERE id = $1 AND company_id = $2",
+        "SELECT id, account_id, import_id, date, data, updated_at FROM bank_transactions WHERE id = $1 AND company_id = $2 \
+         AND voided_at IS NULL",
     )
     .bind(id)
     .bind(ctx.id)
@@ -778,11 +780,13 @@ pub(crate) async fn book_balance(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> A
 
 /// The date of the newest line on a bank account, if any: where a live feed takes over.
 pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<Date>> {
-    Ok(sqlx::query_scalar("SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?)
+    Ok(sqlx::query_scalar(
+        "SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND company_id = $2 AND voided_at IS NULL",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?)
 }
 
 /// The company's bank accounts (id, name, currency), for mapping feed accounts.
@@ -853,19 +857,27 @@ async fn undo_import(
         }
         _ => {}
     }
-    let lines: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM bank_transactions WHERE import_id = $1 AND company_id = $2")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?;
+    // Lines with an amendment history were reconciled, categorised or ignored at some point: record
+    // retention keeps them, voided (out of lists, balances and matching), with that history. Their
+    // duplicate key is freed, so importing the statement again brings them back as new lines. The other
+    // lines never changed and go with the import.
+    let mut tx = ctx.begin(&st.db).await?;
+    let kept: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE bank_transactions t SET import_id = NULL, voided_at = now(), dedupe = uuid_send(t.id) \
+         WHERE t.import_id = $1 AND t.company_id = $2 AND EXISTS (SELECT 1 FROM revisions r \
+         WHERE r.company_id = $2 AND r.kind = 'bank_transactions' AND r.record_id = t.id) RETURNING t.id",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM bank_imports WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
-    crate::revisions::forget(&st.db, &lines).await?;
-    ctx.audit(&st.db, "bank.import_undone", json!({ "import_id": id })).await;
+    tx.commit().await?;
+    ctx.audit(&st.db, "bank.import_undone", json!({ "import_id": id, "kept": kept })).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

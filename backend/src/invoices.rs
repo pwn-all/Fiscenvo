@@ -169,6 +169,9 @@ pub struct InvoiceDoc {
     /// Issued to a consumer (`pint_ae::consumer`): a simplified tax invoice, not an e-invoice.
     pub b2c: bool,
     pub online_payment: Option<crate::payments::OnlinePayment>,
+    /// Refunds of its online payments through their provider (docs/API.md "Refunds to the original payment").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub online_refunds: Vec<crate::payments::OnlineRefund>,
     pub created_by: Option<Uuid>,
     pub issued_at: Option<String>,
 }
@@ -363,7 +366,7 @@ fn changed() -> AppError {
 /// Saves several documents in one transaction (both sides of an applied credit), each only if it is
 /// unchanged since it was loaded (same `updated_at`); otherwise nothing is saved (409 `invoice_changed`).
 /// The new `updated_at` is set on each document, so it can be saved again.
-async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored]) -> AppResult<()> {
+pub async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored]) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     let mut stamps = Vec::with_capacity(docs.len());
     for s in docs.iter() {
@@ -638,11 +641,32 @@ async fn read(
     if let Err(e) = crate::payments::sync_one(&st, &ctx, &mut s, false).await {
         tracing::warn!("payment link sync failed for invoice {id}: {e:?}");
     }
+    // Refunds through a payment's provider: asked about again while pending, recorded once confirmed.
+    let mut refunds = None;
+    let synced = if s.kind == "credit_note" {
+        crate::payments::credit_note_refunds(&st, &ctx, &s).await.map(|(list, changed)| {
+            refunds = Some(list);
+            changed
+        })
+    } else if s.doc.online_refunds.iter().any(|r| r.status == "pending") {
+        crate::payments::sync_refunds(&st, &ctx, id).await.map(|(_, changed)| changed)
+    } else {
+        Ok(false)
+    };
+    match synced {
+        Ok(true) => s = load(&st, &ctx, id).await?,
+        Ok(false) => {}
+        Err(e) => tracing::warn!("refund check failed for invoice {id}: {e:?}"),
+    }
     let live = match (&s.doc.customer, s.doc.input.customer_id) {
         (None, Some(cid)) => customers::load(&st.db, &ctx, cid).await.ok(),
         _ => None,
     };
-    Ok(Json(s.to_json(live.as_ref())))
+    let mut out = s.to_json(live.as_ref());
+    if let Some(r) = refunds {
+        out["online_refunds"] = json!(r);
+    }
+    Ok(Json(out))
 }
 
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(input): Input<InvoiceInput>) -> AppResult<Response> {
@@ -1084,7 +1108,8 @@ pub async fn record_payment_replacing(
     if !s.issued() {
         return Err(AppError::conflict("conflict", "Payments can only be recorded on issued documents"));
     }
-    let due = s.doc.totals().due;
+    // A credit note's refunds waiting for their payment provider hold part of its credit.
+    let due = s.doc.totals().due - crate::payments::held_by_refunds(st, ctx, &s).await?;
     let mut e = Errors::default();
     match v::parse_date(&req.date) {
         None => e.add("date", "invalid_date"),
@@ -1184,7 +1209,8 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
             "The credit note and the invoice use different exchange rates; record a refund and a payment instead",
         ));
     }
-    let open = cn.doc.totals().due.min(inv.doc.totals().due);
+    let held = crate::payments::held_by_refunds(st, ctx, &cn).await?;
+    let open = (cn.doc.totals().due - held).min(inv.doc.totals().due);
     let amount = round2(req.amount.unwrap_or(open));
     let date = req.date.unwrap_or_else(|| today().to_string());
     let mut e = Errors::default();
