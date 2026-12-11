@@ -59,7 +59,7 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
                 async move {
                     let mut links = f.links.lock().unwrap();
                     let id = format!("L-{}", links.len() + 1);
-                    links.push(json!({ "id": id, "amount": body["amount"], "currency": body["currency"] }));
+                    links.push(json!({ "id": id, "amount": body["amount"], "currency": body["currency"], "buyer": body["buyer"] }));
                     axum::Json(json!({ "id": id, "url": format!("https://pay.probe.test/l/{id}") }))
                 }
             }),
@@ -218,6 +218,7 @@ impl World {
                 "POST",
                 &format!("{}/customers", self.base),
                 Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                             "email": "accounts@oasis.example",
                              "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
             )
             .await;
@@ -612,6 +613,11 @@ async fn actions_widgets_and_a_payment_provider() {
     assert_eq!(link["online_payment"]["provider"], format!("plugin:{id}"));
     assert_eq!(link["online_payment"]["url"], "https://pay.probe.test/l/L-1");
     assert_eq!(w.fake.links.lock().unwrap()[0]["amount"], "950.00");
+    assert_eq!(
+        w.fake.links.lock().unwrap()[0]["buyer"],
+        json!({ "name": "Oasis Retail LLC", "email": "accounts@oasis.example" }),
+        "the payer as frozen on the invoice"
+    );
     w.fake.paid.store(true, Ordering::SeqCst);
     let done = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
     assert_eq!((paid(&done), done["payment_status"].as_str()), (2, Some("paid")));

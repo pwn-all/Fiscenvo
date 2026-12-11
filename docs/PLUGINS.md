@@ -12,6 +12,16 @@ admin ticks when installing it.
 > publishers you trust. A plugin from an unverified publisher shows a red warning and only an owner can
 > install it; an operator can forbid them entirely.
 
+## Published plugins
+
+- [N-Genius payments](plugins/ngenius.md) (`ae.fiscenvo.ngenius`): card payments through Network
+  International's N-Genius Online hosted payment page.
+- [Telr payments](plugins/telr.md) (`ae.fiscenvo.telr`): card payments through a Telr payment link that
+  stays valid until it is paid.
+
+Tabby and Tamara (buy now, pay later) are not offered: a Tabby session expires after 20 minutes and a Tamara
+checkout after 30 (at most a day, if Tamara enables it), too short for the link printed on an invoice.
+
 ## Installing
 
 Settings → **Plugins** → *Add plugin* → upload the package (`.fpk`). The server checks the package before
@@ -207,7 +217,7 @@ All exports take and return JSON.
 | --- | --- | --- |
 | `action` | `{ action, context, record_id?, role }`; `record_id` is the record's UUID, or `"<kind>/<period_start>"` for a tax return (e.g. `vat/2026-01-01`), absent on the dashboard | `{ message?, link?, table?: { columns, rows } }`: text up to 2,000 characters, an https link, up to 200 rows of scalars |
 | `widget` | `{ widget }` | a number or string, or `{ value, caption? }` (a big number); an array of strings or flat objects (a list, 20 items); `{ columns, rows }` (a table, 20 rows). Anything else shows nothing |
-| `payment_create` | `{ invoice_id, number, amount, currency, description }` (`amount`: the amount due, a decimal string) | `{ reference, url }`: the provider's reference and an https link on one of its granted hosts |
+| `payment_create` | `{ invoice_id, number, amount, currency, description, buyer }` (`amount`: the amount due, a decimal string; `buyer`: `{ name, email }` as frozen on the invoice, or `null`) | `{ reference, url }`: the provider's reference and an https link on one of its granted hosts |
 | `payment_status` | `{ reference }` | `{ status: "paid" \| …, amount, currency?, date: "YYYY-MM-DD", reference }`: a `paid` answer is recorded once per `reference` (method 54), never above the amount due |
 | `filing_submit` | the return's export JSON (`GET …/export?format=json`) | `{ status: "submitted" \| "filed" \| "rejected", id?, reference?, message? }` |
 | `filing_status` | `{ id }` (the `id` `filing_submit` returned) | as `filing_submit`; asked when someone opens a submitted return |

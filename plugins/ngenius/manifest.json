@@ -1,0 +1,24 @@
+{
+  "id": "ae.fiscenvo.ngenius",
+  "name": "N-Genius payments",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Card payments through Network International's N-Genius Online: Pay online on an invoice opens an N-Genius payment page for the amount due, and the payment is recorded on the invoice once N-Genius reports it paid.",
+    "ar": "مدفوعات البطاقات عبر N-Genius Online من Network International: زر الدفع الإلكتروني في الفاتورة ينشئ صفحة دفع لدى N-Genius بالمبلغ المستحق، وتُسجَّل الدفعة في الفاتورة عندما تؤكد N-Genius أنها مدفوعة."
+  },
+  "permissions": [
+    { "id": "payments.provider", "required": true, "reason": "Creates an N-Genius payment page for the amount due on an invoice and reports to Fiscenvo when it is paid, so the payment is recorded" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps your N-Genius API key, which only this plugin can read" },
+    { "id": "net:api-gateway.ngenius-payments.com", "required": true, "reason": "N-Genius live API: creates payment orders and reads whether they are paid" },
+    { "id": "net:paypage.ngenius-payments.com", "required": true, "reason": "N-Genius live payment page: the link your customers open (the plugin never calls it)" },
+    { "id": "net:api-gateway.sandbox.ngenius-payments.com", "required": false, "reason": "N-Genius sandbox API, only to test with a sandbox account" },
+    { "id": "net:paypage.sandbox.ngenius-payments.com", "required": false, "reason": "N-Genius sandbox payment page, only to test with a sandbox account" }
+  ],
+  "settings": [
+    { "key": "api_key", "type": "secret", "label": { "en": "API key (service account)", "ar": "مفتاح API (حساب الخدمة)" } },
+    { "key": "outlet", "type": "string", "label": { "en": "Outlet reference", "ar": "مرجع المنفذ" } },
+    { "key": "environment", "type": "select", "options": ["sandbox", "live"], "label": { "en": "Environment", "ar": "البيئة" } }
+  ],
+  "provides": { "payment": { "currencies": ["AED", "USD", "EUR"] } }
+}

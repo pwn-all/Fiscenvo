@@ -962,8 +962,10 @@ pub async fn payment_create(
     if !i.manifest.provides.payment.as_ref().is_some_and(|p| p.currencies.contains(currency)) {
         return Err(AppError::conflict("conflict", "This payment provider does not take this currency"));
     }
+    // The payer as frozen on the invoice: providers ask for it on their payment page (Telr, N-Genius).
+    let buyer = inv.doc.customer.as_ref().map(|c| json!({ "name": c.data.legal_name(), "email": c.data.email }));
     let input = json!({ "invoice_id": inv.id, "number": inv.number, "amount": due.to_string(), "currency": currency,
-                        "description": format!("Invoice {}", inv.number.clone().unwrap_or_default()) });
+                        "description": format!("Invoice {}", inv.number.clone().unwrap_or_default()), "buyer": buyer });
     let out = runtime::call(st, ctx, &i, "payment_create", &input, Trigger::Member { confirmed: false }).await?;
     let (reference, url) =
         (out.value["reference"].as_str().unwrap_or_default(), out.value["url"].as_str().unwrap_or_default());

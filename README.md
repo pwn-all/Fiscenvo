@@ -207,6 +207,8 @@ no manufacturing, point of sale or HR beyond payroll. Those connect through the 
 - **Plugins**: signed WebAssembly packages that add a payment provider, a tax-filing integrator, buttons,
   dashboard widgets, assistant tools or background jobs, in a sandbox with one permission per box, owner
   consent for critical ones, an internet allow-list and a kill switch ([details](docs/PLUGINS.md)).
+- **Card payments through N-Genius and Telr**: payment plugins for *Pay online* on an invoice; the payment is
+  recorded once the provider reports it paid ([N-Genius](docs/plugins/ngenius.md), [Telr](docs/plugins/telr.md)).
 - **A practice view** for accountants: every client company with its VAT and Corporate Tax deadlines,
   filing status, receivables, approvals and drafts on one page.
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS
