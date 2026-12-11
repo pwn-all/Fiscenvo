@@ -383,18 +383,15 @@ pub fn exported(s: &Stored) -> bool {
     s.doc.customer.as_ref().is_some_and(|c| c.data.address.country != "AE")
 }
 
-/// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
-/// note for a cancelled supply or returned goods (VAT Law Art. 61(1)(a) and (d)). Price and tax
-/// corrections move nothing, so they are no excise event and need no stamps.
+/// Goods change hands (`invoices::goods_move`, frozen on the document when it is issued); price and tax
+/// corrections move nothing, so they are no excise event and need no stamps. Stock uses the same answer.
+/// Documents issued before the decision was recorded keep their old meaning: every credit note took goods
+/// back, so filed periods never change.
 pub fn moves_goods(s: &Stored) -> bool {
-    match s.kind.as_str() {
-        "invoice" => s.doc.input.debit_note.is_none(),
-        _ => s
-            .doc
-            .input
-            .credit_note
-            .as_ref()
-            .is_some_and(|c| ["DL8.61.1.A", "DL8.61.1.D"].contains(&c.reason_code.as_str())),
+    match s.doc.moves_goods {
+        Some(m) => m,
+        None if s.issued() => s.doc.input.debit_note.is_none(),
+        None => invoices::goods_move(&s.kind, &s.doc.input),
     }
 }
 

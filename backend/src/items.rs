@@ -1488,6 +1488,43 @@ mod tests {
     }
 
     #[test]
+    fn notes_keep_the_goods_movement_they_were_issued_with() {
+        let note = |status: &str, reason: &str, frozen: Option<bool>| invoices::Stored {
+            id: Uuid::now_v7(),
+            kind: "credit_note".into(),
+            status: status.into(),
+            number: None,
+            doc: invoices::InvoiceDoc {
+                input: invoices::InvoiceInput {
+                    kind: "credit_note".into(),
+                    credit_note: Some(invoices::CreditNoteRef { reason_code: reason.into(), ..Default::default() }),
+                    ..Default::default()
+                },
+                moves_goods: frozen,
+                ..Default::default()
+            },
+            imported: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let legacy = note("issued", "DL8.61.1.C", None);
+        let frozen = |n: &invoices::Stored| Some(invoices::goods_move(&n.kind, &n.doc.input));
+        let price = note("issued", "DL8.61.1.C", frozen(&legacy));
+        let returned = note("issued", "DL8.61.1.D", Some(true));
+        assert_eq!(
+            stock_effect(&legacy).map(|e| e.0),
+            Some(EventKind::Return),
+            "issued before the rule: restocks as it did"
+        );
+        assert_eq!(stock_effect(&price), None, "a price credit note issued now takes nothing back");
+        assert_eq!(stock_effect(&returned).map(|e| e.0), Some(EventKind::Return));
+        for (n, moves) in [(&legacy, true), (&price, false), (&returned, true)] {
+            assert_eq!(crate::excise::moves_goods(n), moves, "excise agrees with stock");
+        }
+        assert!(!crate::excise::moves_goods(&note("draft", "DL8.61.1.C", None)), "a draft follows the rule");
+    }
+
+    #[test]
     fn receipts_settle_units_sold_short_and_the_books_follow_the_valuation() {
         let item = Item {
             id: Uuid::now_v7(),

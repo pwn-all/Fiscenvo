@@ -309,7 +309,7 @@ async fn locations_transfers_counts_reorder_and_valuation() {
 }
 
 /// A note on the invoice at `doc`, on its own date, with these lines and reason, issued.
-async fn note(ceo: &mut Browser, doc: &str, kind: &str, date: &str, lines: Value, reason: &str) {
+async fn note(ceo: &mut Browser, doc: &str, kind: &str, date: &str, lines: Value, reason: &str) -> Value {
     let d = ceo.ok("POST", &format!("{doc}/{kind}"), None).await;
     let mut input = d.clone();
     input["issue_date"] = json!(date);
@@ -317,7 +317,7 @@ async fn note(ceo: &mut Browser, doc: &str, kind: &str, date: &str, lines: Value
     input[kind.replace('-', "_")]["reason_code"] = json!(reason);
     let url = doc.rsplit_once('/').unwrap().0.to_string() + "/" + d["id"].as_str().unwrap();
     ceo.ok("PUT", &url, Some(input)).await;
-    ceo.ok("POST", &format!("{url}/issue"), None).await;
+    ceo.ok("POST", &format!("{url}/issue"), None).await
 }
 
 /// Debit notes and price-only credit notes leave stock alone; a receipt billed in a later period is owed
@@ -380,11 +380,14 @@ async fn notes_billed_receipts_and_old_transfers() {
     ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
     let doc = format!("{base}/invoices/{inv}");
     let on_hand = |v: &Value| v["stock"]["on_hand"].as_str().unwrap().to_string();
-    note(&mut ceo, &doc, "debit-note", "2026-10-06", sold("2", "250"), "DL8.61.1.C").await; // the price went up
+    let dn = note(&mut ceo, &doc, "debit-note", "2026-10-06", sold("2", "250"), "DL8.61.1.C").await; // the price went up
+    assert_eq!(dn["moves_goods"], false, "decided on issue and kept");
     assert_eq!(on_hand(&ceo.ok("GET", &laptop_url, None).await), "8", "a debit note sells nothing more");
-    note(&mut ceo, &doc, "credit-note", "2026-10-07", sold("2", "100"), "DL8.61.1.C").await; // a discount afterwards
+    let cn = note(&mut ceo, &doc, "credit-note", "2026-10-07", sold("2", "100"), "DL8.61.1.C").await; // a discount afterwards
+    assert_eq!(cn["moves_goods"], false);
     assert_eq!(on_hand(&ceo.ok("GET", &laptop_url, None).await), "8", "a price credit note takes nothing back");
-    note(&mut ceo, &doc, "credit-note", "2026-10-08", sold("1", "4000"), "DL8.61.1.D").await; // one laptop came back
+    let back = note(&mut ceo, &doc, "credit-note", "2026-10-08", sold("1", "4000"), "DL8.61.1.D").await; // one laptop came back
+    assert_eq!(back["moves_goods"], true);
     assert_eq!(on_hand(&ceo.ok("GET", &laptop_url, None).await), "9");
     let l = format!("{base}/ledger/reports");
     let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-10-01&to=2026-10-31"), None).await;

@@ -122,7 +122,10 @@ Notes:
   zero or more (`422 adjustments.7: out_of_range`).
 - Only documents that move goods count: invoices, and credit notes for a cancelled supply or returned
   goods (VAT Law Art. 61(1)(a) and (d)). Debit notes and credit notes that only change the price or the
-  tax are no release, deduction, zone movement or stamp need.
+  tax are no release, deduction, zone movement or stamp need. This is decided once when the document
+  is issued and kept on it (`moves_goods`), and stock uses the same answer ([ITEMS.md](ITEMS.md#valuation)).
+  Documents issued before it was recorded keep their old meaning (every credit note took goods back), so
+  filed periods never change.
 - Credit notes change no excise figure. A return of released goods is flagged by the check
   `excise_credit_notes`; ask the FTA before you deduct anything.
 - The duty status of a location applies to its whole history. Once an excise return is filed, a location

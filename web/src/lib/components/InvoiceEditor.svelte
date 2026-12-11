@@ -139,6 +139,12 @@
 
 	const totals = $derived(computeTotals(inv.lines, [], inv.exchange_rate, inv.currency));
 	// Where stock leaves from (returns come back to): asked only with several locations and stock items.
+	// A credit note for a price or tax change takes no goods back (only reasons A and D restock).
+	const restockHint = $derived(
+		isCredit &&
+			!['DL8.61.1.A', 'DL8.61.1.D'].includes(inv.credit_note?.reason_code ?? '') &&
+			inv.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock)
+	);
 	const askLocation = $derived(
 		(locs?.locations.filter((l) => !l.archived).length ?? 0) > 1 && inv.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock)
 	);
@@ -325,7 +331,7 @@
 			<section class="card stack">
 				<h2>{t('cn.section')}</h2>
 				<div class="grid c3">
-					<Field id="cn-reason" label={t('cn.reason_code')} bind:value={inv.credit_note.reason_code} options={opts(CREDIT_REASONS, 'cr')} />
+					<Field id="cn-reason" label={t('cn.reason_code')} bind:value={inv.credit_note.reason_code} options={opts(CREDIT_REASONS, 'cr')} hint={restockHint ? t('stk.return_hint') : undefined} />
 					<Field
 						id="cn-number"
 						label={t('cn.original_number')}
