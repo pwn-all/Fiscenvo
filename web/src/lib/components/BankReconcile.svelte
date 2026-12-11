@@ -78,7 +78,7 @@
 		}
 	}
 
-	const icon = (kind: BankLink['kind']) => (kind === 'invoice' ? 'file' : kind === 'claim' ? 'wallet' : 'receipt');
+	const icon = (kind: BankLink['kind'] | 'payout') => (kind === 'invoice' ? 'file' : kind === 'claim' ? 'wallet' : kind === 'payout' ? 'globe' : 'receipt');
 	const accept = (s: BankSuggestion) =>
 		act(() => post<BankTx>(`${base}/match`, { links: [{ kind: s.kind, id: s.id }] }), t('bank.matched'));
 

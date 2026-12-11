@@ -46,6 +46,10 @@ reference: undoing the line removes it, and matching again reuses it instead of 
   the claims' total in AED and link only claims (`422 links: claims_only`). The claim posts Dr 2210,
   Cr this account's ledger code; undoing the match makes it owed again. The expenses an employee paid
   are not suggested on their own.
+- **Marketplace payouts** (money in, or out when the seller owes the marketplace): a line of exactly a
+  booked settlement's payout is suggested as *Marketplace payout*; accepting it categorises the line to
+  1160 Marketplace clearing and marks the payout as in the bank. One line per payout
+  (`422 links: already_linked`); undoing the line frees it ([MARKETPLACES.md](MARKETPLACES.md)).
 - **Categorised**: posted straight to a ledger account (bank charges, owner drawings or capital, VAT
   paid to or refunded by the FTA, Corporate Tax, other income, or another own bank account for
   transfers).

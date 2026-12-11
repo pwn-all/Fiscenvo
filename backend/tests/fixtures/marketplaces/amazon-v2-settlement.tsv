@@ -1,0 +1,17 @@
+settlement-id	settlement-start-date	settlement-end-date	deposit-date	total-amount	currency	transaction-type	order-id	merchant-order-id	adjustment-id	shipment-id	marketplace-name	amount-type	amount-description	amount	fulfillment-id	posted-date	posted-date-time	order-item-code	merchant-order-item-id	merchant-adjustment-item-id	sku	quantity-purchased	promotion-id
+13579246801	15.01.2027 08:00:00 UTC	29.01.2027 08:00:00 UTC	31.01.2027 08:00:00 UTC	58.20	AED																		
+13579246801					AED	Order	402-1111111-1111111			S1	Amazon.ae	ItemPrice	Principal	95.24	AFN	16.01.2027	16.01.2027 10:15:00 UTC				FAL-MUG-01	1	
+13579246801					AED	Order	402-1111111-1111111			S1	Amazon.ae	ItemPrice	Tax	4.76	AFN	16.01.2027	16.01.2027 10:15:00 UTC				FAL-MUG-01	1	
+13579246801					AED	Order	402-1111111-1111111			S1	Amazon.ae	ItemFees	Commission	-15.00	AFN	16.01.2027	16.01.2027 10:15:00 UTC				FAL-MUG-01	1	
+13579246801					AED	Order	402-1111111-1111111			S1	Amazon.ae	ItemFees	FBAPerUnitFulfillmentFee	-9.50	AFN	16.01.2027	16.01.2027 10:15:00 UTC				FAL-MUG-01	1	
+13579246801					AED	Order	402-2222222-2222222			S1	Amazon.ae	ItemPrice	Principal	200.00	AFN	20.01.2027	20.01.2027 10:15:00 UTC				FAL-MUG-01	2	
+13579246801					AED	Order	402-2222222-2222222			S1	Amazon.ae	ItemPrice	Tax	10.00	AFN	20.01.2027	20.01.2027 10:15:00 UTC				FAL-MUG-01	2	
+13579246801					AED	Order	402-2222222-2222222			S1	Amazon.ae	Promotion	Principal	-21.00	AFN	20.01.2027	20.01.2027 10:15:00 UTC				FAL-MUG-01	2	
+13579246801					AED	Order	402-2222222-2222222			S1	Amazon.ae	ItemFees	Commission	-28.35	AFN	20.01.2027	20.01.2027 10:15:00 UTC				FAL-MUG-01	2	
+13579246801					AED	Refund	402-3333333-3333333			S1	Amazon.ae	ItemPrice	Principal	-47.62	AFN	22.01.2027	22.01.2027 10:15:00 UTC				FAL-MUG-01		
+13579246801					AED	Refund	402-3333333-3333333			S1	Amazon.ae	ItemPrice	Tax	-2.38	AFN	22.01.2027	22.01.2027 10:15:00 UTC				FAL-MUG-01		
+13579246801					AED	Refund	402-3333333-3333333			S1	Amazon.ae	ItemFees	Commission	7.50	AFN	22.01.2027	22.01.2027 10:15:00 UTC				FAL-MUG-01		
+13579246801					AED	Refund	402-3333333-3333333			S1	Amazon.ae	ItemFees	RefundCommission	-1.50	AFN	22.01.2027	22.01.2027 10:15:00 UTC				FAL-MUG-01		
+13579246801					AED	ServiceFee						other-transaction	Subscription Fee	-99.00		25.01.2027	25.01.2027 10:15:00 UTC						
+13579246801					AED	ServiceFee						other-transaction	Subscription Fee Tax	-4.95		25.01.2027	25.01.2027 10:15:00 UTC						
+13579246801					AED							other-transaction	Current Reserve Amount	-30.00		29.01.2027	29.01.2027 10:15:00 UTC						

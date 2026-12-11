@@ -29,6 +29,7 @@ Each module documents its own endpoints and behaviour:
 | Incoming e-invoices | [INBOUND.md](INBOUND.md) |
 | Purchase orders and expense approvals | [PURCHASING.md](PURCHASING.md) |
 | Employee expense claims (`/claims`, receipts, approval, reimbursement by bank match or payroll) | [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#api) |
+| Marketplace settlements: noon, Amazon.ae and other settlement reports booked as summary sales, fees and payouts | [MARKETPLACES.md](MARKETPLACES.md#api) (`GET /marketplaces`, `POST /marketplaces/preview`, `POST /marketplaces/import`; the import needs the `full` scope; payouts match bank lines with `{ links: [{ kind: "payout", id }] }`) |
 | Passkeys and email verification | [PASSKEYS.md](PASSKEYS.md) |
 | API tokens, OAuth 2.1, MCP | [INTEGRATIONS.md](INTEGRATIONS.md) |
 | Zapier and Make apps, REST hooks (`POST /hooks`, `DELETE /hooks/:id`) | [ZAPIER-MAKE.md](ZAPIER-MAKE.md) |

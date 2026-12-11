@@ -259,6 +259,12 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install
   ([Shopify](docs/plugins/shopify.md), [Amazon.ae](docs/plugins/amazon.md)).
+- **Marketplace settlements from noon, Amazon.ae and others**: import a settlement or statement report
+  (CSV, tab-separated or Excel) with column mapping and presets. Each month's sales become a summary
+  simplified tax invoice and the refunds a credit note. The fees become an expense whose input VAT is
+  recovered only with the marketplace's tax invoice. The payout is suggested in bank reconciliation.
+  Everything runs through a clearing account. A report is booked once, overlapping periods are flagged,
+  and next to the Amazon.ae plugin only fees and payouts are booked ([details](docs/MARKETPLACES.md)).
 - **A practice view** for accountants: every client company with its VAT and Corporate Tax deadlines,
   filing status, receivables, approvals and drafts on one page.
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS

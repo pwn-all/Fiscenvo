@@ -1,0 +1,329 @@
+//! Marketplace settlements end to end on synthetic reports (`tests/fixtures/marketplaces`, the rows the web
+//! app's noon and Amazon presets produce from the .csv/.tsv next to them): summary simplified tax invoices
+//! and credit notes per month, the fee expense with input VAT only with the marketplace's tax invoice, the
+//! payout matched to its bank line through 1160, re-imports that change nothing, overlapping periods, and
+//! orders mode beside the Amazon.ae plugin. `DATABASE_URL_TEST=postgres://… cargo test --test marketplaces`.
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, fake_smtp, test_config, verify_email};
+use fiscenvo::{AppState, app};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+fn d(s: &str) -> Decimal {
+    s.parse().unwrap()
+}
+
+fn num(v: &Value) -> Decimal {
+    v.as_str().map(|s| s.parse().unwrap()).unwrap_or_default()
+}
+
+fn fixture(name: &str) -> Value {
+    let path = format!("{}/tests/fixtures/marketplaces/{name}", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Debit minus credit of an account in the trial balance.
+fn balance(tb: &Value, code: &str) -> Decimal {
+    tb["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == code)
+        .map_or(Decimal::ZERO, |r| num(&r["debit"]) - num(&r["credit"]))
+}
+
+fn docs<'a>(v: &'a Value, kind: &str) -> Vec<&'a Value> {
+    v["documents"].as_array().unwrap().iter().filter(|x| x["kind"] == kind).collect()
+}
+
+#[tokio::test]
+async fn marketplace_settlements_end_to_end() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let email = format!("seller-{run}@market.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Hessa", &email, pw).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Falcon Home Goods LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    let mk = format!("{base}/marketplaces");
+    let tb = |as_of: &str| format!("{base}/ledger/reports/trial-balance?as_of={as_of}");
+
+    // --- noon: a weekly statement over two months -------------------------------------------------------
+    let noon = fixture("noon-statement-detail.json");
+    let mut req = json!({ "marketplace": "noon", "reference": noon["reference"], "rows": noon["rows"] });
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(req.clone())).await;
+    assert_eq!((plan["start"].as_str(), plan["end"].as_str()), (Some("2027-01-28"), Some("2027-02-03")), "{plan}");
+    let invoices = docs(&plan, "invoice");
+    let amounts: Vec<(&str, Decimal, Decimal)> =
+        invoices.iter().map(|x| (x["date"].as_str().unwrap(), num(&x["amount"]), num(&x["total"]))).collect();
+    // Each month's sales on their own summary, dated on the month's last sale: VAT in the period of supply.
+    assert_eq!(amounts, [("2027-01-30", d("325.50"), d("325.50")), ("2027-02-02", d("525.00"), d("525.00"))]);
+    let credit = docs(&plan, "credit_note");
+    assert_eq!(
+        (credit.len(), num(&credit[0]["amount"]), credit[0]["month"].as_str()),
+        (1, d("84.00"), Some("2027-02"))
+    );
+    let fees = docs(&plan, "expense");
+    assert_eq!((num(&fees[0]["amount"]), num(&fees[0]["vat"])), (d("161.33"), d("8.07")));
+    let warnings: Vec<&str> = plan["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert_eq!(warnings, ["fee_vat_not_recoverable", "no_payout"]);
+    assert_eq!((num(&plan["left"]), plan["recoverable"].as_bool()), (d("597.10"), Some(false)));
+    // The fee VAT is recoverable with noon's tax invoice (and its TRN).
+    req["fee_invoice"] = json!("NF-2027-000123");
+    req["supplier_trn"] = json!("100234567800003");
+    req["payouts"] = json!([{ "date": "2027-02-04", "amount": "597.10", "reference": "PAY-7781" }]);
+    req["mapping"] = json!({ "preset": "noon_statement" });
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(req.clone())).await;
+    assert_eq!((plan["recoverable"].as_bool(), num(&plan["left"])), (Some(true), Decimal::ZERO), "{plan}");
+    assert!(plan["warnings"].as_array().unwrap().is_empty(), "{plan}");
+
+    let done = ceo.ok("POST", &format!("{mk}/import"), Some(req.clone())).await;
+    assert_eq!(done["duplicate"], false, "{done}");
+    let s = &done["settlement"];
+    assert_eq!(s["status"], "booked");
+    let documents = s["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 4);
+    assert!(documents.iter().all(|x| x["done"] == true && x["id"].is_string()), "{s}");
+    for x in docs(s, "invoice").into_iter().chain(docs(s, "credit_note")) {
+        let inv = ceo.ok("GET", &format!("{base}/invoices/{}", x["id"].as_str().unwrap()), None).await;
+        // A simplified tax invoice (or credit note) to consumers, never an e-invoice, settled through 1160.
+        assert_eq!((inv["status"].as_str(), inv["b2c"].as_bool()), (Some("issued"), Some(true)), "{inv}");
+        assert_eq!(inv["payments"][0]["method"], "marketplace", "{inv}");
+        assert_eq!(num(&inv["totals"]["due"]), Decimal::ZERO);
+        assert_eq!(inv["customer"]["name"], "noon customers");
+    }
+    let cn =
+        ceo.ok("GET", &format!("{base}/invoices/{}", docs(s, "credit_note")[0]["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        cn["credit_note"]["original_invoice_id"],
+        docs(s, "invoice")[1]["id"],
+        "the refund corrects February's sales"
+    );
+    let fee = ceo.ok("GET", &format!("{base}/expenses/{}", docs(s, "expense")[0]["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (fee["payment_method"].as_str(), fee["document_number"].as_str(), num(&fee["recoverable_percent"])),
+        (Some("marketplace"), Some("NF-2027-000123"), d("100"))
+    );
+    let payout_id = s["payouts"][0]["id"].as_str().unwrap().to_string();
+    assert!(s["payouts"][0]["bank_line"].is_null());
+
+    // The books: noon holds the statement's net in 1160 until it pays out.
+    let t = ceo.ok("GET", &tb("2027-02-28"), None).await;
+    assert_eq!(balance(&t, "1160"), d("597.10"), "{t}");
+    assert_eq!(balance(&t, "1100"), Decimal::ZERO);
+    assert_eq!(balance(&t, "4000"), d("-730.00"), "310 + 500 - 80 net of VAT");
+    assert_eq!(balance(&t, "2100"), d("-36.50"));
+    assert_eq!(balance(&t, "1300"), d("8.07"));
+    assert_eq!(balance(&t, "7900"), d("161.33"));
+    let vat = ceo.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    let boxes = vat["vat"]["boxes"].as_array().unwrap();
+    let dubai = boxes.iter().find(|b| b["box"] == "1b").unwrap();
+    assert_eq!((num(&dubai["amount"]), num(&dubai["vat"])), (d("730.00"), d("36.50")), "{boxes:?}");
+    let inputs = boxes.iter().find(|b| b["box"] == "9").unwrap();
+    assert_eq!(num(&inputs["vat"]), d("8.07"), "{inputs}");
+    let not_sent = vat["checks"].as_array().unwrap().iter().find(|c| c["code"] == "einvoice_not_sent");
+    assert!(not_sent.is_none_or(|c| c["refs"].as_array().unwrap().is_empty()), "consumers get no e-invoices");
+
+    // --- The same report again changes nothing; an overlapping one needs a decision ----------------------
+    let count = ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len();
+    let again = ceo.ok("POST", &format!("{mk}/preview"), Some(req.clone())).await;
+    assert_eq!(again["duplicate"]["id"], s["id"]);
+    let again = ceo.ok("POST", &format!("{mk}/import"), Some(req.clone())).await;
+    assert_eq!((again["duplicate"].as_bool(), &again["settlement"]["id"]), (Some(true), &s["id"]));
+    // Mapped again without its statement number: a new fingerprint, but the same period of the same marketplace.
+    let mut unnamed = req.clone();
+    unnamed["reference"] = Value::Null;
+    let (status, err) = ceo.call("POST", &format!("{mk}/import"), Some(unnamed.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("overlap")), "{err}");
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(unnamed)).await;
+    assert_eq!(plan["overlaps"][0]["id"], s["id"]);
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), count);
+
+    // A report without any settlement id (another marketplace) is recognised by its rows, in any order.
+    let small = |rows: Value| json!({ "marketplace": "other", "supplier_name": "Souk Online FZ LLC", "rows": rows });
+    let rows = json!([
+        { "date": "2027-03-02", "order": "S-1", "kind": "sale", "amount": "52.50" },
+        { "date": "2027-03-02", "kind": "fee", "amount": "-5.00" }
+    ]);
+    let other = ceo.ok("POST", &format!("{mk}/import"), Some(small(rows.clone()))).await;
+    assert_eq!(other["duplicate"], false, "{other}");
+    let reversed = json!([rows[1], rows[0]]);
+    let other_again = ceo.ok("POST", &format!("{mk}/import"), Some(small(reversed))).await;
+    assert_eq!(
+        (other_again["duplicate"].as_bool(), &other_again["settlement"]["id"]),
+        (Some(true), &other["settlement"]["id"])
+    );
+    let fee = docs(&other["settlement"], "expense")[0];
+    let fee = ceo.ok("GET", &format!("{base}/expenses/{}", fee["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (fee["treatment"].as_str(), fee["supplier_name"].as_str()),
+        (Some("out_of_scope"), Some("Souk Online FZ LLC"))
+    );
+
+    // --- The payout reaches the bank: suggested, matched to 1160, undone and matched again --------------
+    let bank = format!("{base}/bank");
+    let acct =
+        ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current", "opening_balance": "0" }))).await;
+    let acct_id = acct["id"].as_str().unwrap().to_string();
+    let csv = "Date;Description;Reference;Debit;Credit\n\
+               05/02/2027;NOON AD HOLDINGS PAYOUT;PAY-7781;;597.10\n\
+               06/02/2027;CUSTOMER TRANSFER;T2;;597.10\n";
+    ceo.ok("POST", &format!("{bank}/accounts/{acct_id}/import"), Some(json!({ "content": csv, "filename": "feb" })))
+        .await;
+    let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={acct_id}"), None).await;
+    let line = |r: &str| {
+        lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == r).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let sug = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", line("PAY-7781")), None).await;
+    assert_eq!(
+        (sug[0]["kind"].as_str(), sug[0]["id"].as_str(), sug[0]["confidence"].as_str()),
+        (Some("payout"), Some(payout_id.as_str()), Some("high")),
+        "{sug}"
+    );
+    let link = json!({ "links": [{ "kind": "payout", "id": payout_id }] });
+    let matched = ceo.ok("POST", &format!("{bank}/transactions/{}/match", line("PAY-7781")), Some(link.clone())).await;
+    assert_eq!(
+        (matched["status"].as_str(), matched["account"].as_str()),
+        (Some("categorised"), Some("1160")),
+        "{matched}"
+    );
+    let (status, err) =
+        ceo.call("POST", &format!("{bank}/transactions/{}/match", line("T2")), Some(link.clone())).await;
+    assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("already_linked")));
+    let t = ceo.ok("GET", &tb("2027-02-28"), None).await;
+    assert_eq!(balance(&t, "1160"), Decimal::ZERO, "the payout emptied the clearing account: {t}");
+    let list = ceo.ok("GET", &mk, None).await;
+    let listed = list["settlements"].as_array().unwrap().iter().find(|x| x["id"] == s["id"]).unwrap();
+    assert_eq!(listed["payouts"][0]["bank_line"]["id"].as_str(), Some(line("PAY-7781").as_str()));
+    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", line("PAY-7781")), None).await;
+    assert_eq!(balance(&ceo.ok("GET", &tb("2027-02-28"), None).await, "1160"), d("597.10"));
+    let sug = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", line("T2")), None).await;
+    assert_eq!(sug[0]["kind"], "payout", "free again: {sug}");
+    ceo.ok("POST", &format!("{bank}/accept-suggestions"), Some(json!({}))).await;
+    let t = ceo.ok("GET", &tb("2027-02-28"), None).await;
+    assert_eq!(balance(&t, "1160"), Decimal::ZERO, "accepted as a clear match: {t}");
+
+    // --- Amazon.ae without its plugin and without the fee invoice: VAT on fees is a cost ----------------
+    let amazon = fixture("amazon-v2-settlement.json");
+    let areq = json!({ "marketplace": "amazon", "reference": amazon["reference"], "rows": amazon["rows"], "payouts": amazon["payouts"] });
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(areq.clone())).await;
+    assert_eq!(plan["supplier_name"], "Souq.com FZ LLC (Amazon.ae)");
+    assert_eq!(plan["orders_mode"], false);
+    let summary: Vec<(Decimal, Decimal)> =
+        plan["documents"].as_array().unwrap().iter().map(|x| (num(&x["amount"]), num(&x["vat"]))).collect();
+    assert_eq!(summary, [(d("289.00"), Decimal::ZERO), (d("50.00"), Decimal::ZERO), (d("145.85"), d("4.95"))]);
+    // The reserve Amazon holds stays in 1160.
+    assert_eq!((num(&plan["other"]), num(&plan["left"])), (d("-30.00"), d("30.00")), "{plan}");
+    let done = ceo.ok("POST", &format!("{mk}/import"), Some(areq)).await;
+    let a = &done["settlement"];
+    let fee = ceo.ok("GET", &format!("{base}/expenses/{}", docs(a, "expense")[0]["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (num(&fee["recoverable_percent"]), num(&fee["totals"]["recoverable_vat_aed"])),
+        (Decimal::ZERO, Decimal::ZERO)
+    );
+    let inv = ceo.ok("GET", &format!("{base}/invoices/{}", docs(a, "invoice")[0]["id"].as_str().unwrap()), None).await;
+    assert_eq!(inv["customer"]["name"], "Amazon.ae customers");
+    let t = ceo.ok("GET", &tb("2027-01-31"), None).await;
+    assert_eq!(balance(&t, "1300"), Decimal::ZERO, "no tax invoice, no input VAT: {t}");
+    // noon's January summary (325.50) and Amazon's 289 - 50 - 150.80 before its payout of 58.20.
+    assert_eq!(balance(&t, "1160"), d("413.70"));
+
+    // --- Orders mode beside the Amazon.ae plugin: only fees and payouts, the orders' invoices paid ------
+    let buyer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Amazon.ae buyers",
+                         "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let draft = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": "2027-02-01",
+                         "notes": "Amazon.ae order 402-4444444-4444444 (id 402-4444444-4444444).",
+                         "lines": [{ "description": "Tea set", "item_type": "G", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": "200", "tax_category": "S" }] })),
+        )
+        .await;
+    let order_invoice = draft["id"].as_str().unwrap().to_string();
+    let number = ceo.ok("POST", &format!("{base}/invoices/{order_invoice}/issue"), None).await["number"].clone();
+    sqlx::query(
+        "INSERT INTO plugin_packages (hash, plugin_id, version, manifest, wasm, signature, publisher_key) \
+         VALUES ($1, 'ae.fiscenvo.amazon', '1.1.1', '\\x00', '\\x00', '\\x00', '\\x00') ON CONFLICT DO NOTHING",
+    )
+    .bind(format!("test-{run}"))
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO plugin_installs (id, company_id, plugin_id, version, package_hash, publisher_key) \
+         VALUES ($1, $2, 'ae.fiscenvo.amazon', '1.1.1', $3, '\\x00')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(cid.parse::<uuid::Uuid>().unwrap())
+    .bind(format!("test-{run}"))
+    .execute(&db)
+    .await
+    .unwrap();
+    let oreq = json!({ "marketplace": "amazon", "reference": "13579246802", "rows": [
+        { "date": "2027-02-01", "order": "402-4444444-4444444", "kind": "sale", "amount": "210.00" },
+        { "date": "2027-02-01", "order": "402-4444444-4444444", "kind": "fee", "amount": "-30.00" },
+        { "date": "2027-02-01", "kind": "fee_vat", "amount": "-1.50" },
+        { "date": "2027-02-03", "order": "402-5555555-5555555", "kind": "sale", "amount": "50.00" }
+    ], "payouts": [{ "date": "2027-02-14", "amount": "228.50" }] });
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(oreq.clone())).await;
+    assert_eq!(plan["orders_mode"], true, "{plan}");
+    let warnings: Vec<&str> = plan["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert_eq!(warnings, ["plugin", "orders_unbooked", "fee_vat_not_recoverable"]);
+    assert!(docs(&plan, "invoice").is_empty() && docs(&plan, "credit_note").is_empty(), "no sales booked twice");
+    assert_eq!(plan["payments"], json!([{ "order": "402-4444444-4444444", "amount": "210.00", "invoice": number }]));
+    assert_eq!((num(&plan["unbooked"]), num(&plan["left"])), (d("50.00"), d("-50.00")));
+    let done = ceo.ok("POST", &format!("{mk}/import"), Some(oreq)).await;
+    assert_eq!(done["settlement"]["payments"], 1);
+    let paid = ceo.ok("GET", &format!("{base}/invoices/{order_invoice}"), None).await;
+    assert_eq!(
+        (paid["payment_status"].as_str(), paid["payments"][0]["method"].as_str()),
+        (Some("paid"), Some("marketplace"))
+    );
+    assert_eq!(docs(&done["settlement"], "expense").len(), 1);
+
+    // Every settlement is listed with what the next report of each marketplace starts from.
+    let list = ceo.ok("GET", &mk, None).await;
+    assert_eq!(list["settlements"].as_array().unwrap().len(), 4);
+    assert_eq!(list["amazon_plugin"], true);
+    assert_eq!(list["profiles"]["noon"]["supplier_trn"], "100234567800003");
+    assert_eq!(list["profiles"]["noon"]["mapping"]["preset"], "noon_statement");
+}

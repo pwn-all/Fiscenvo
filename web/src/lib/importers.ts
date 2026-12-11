@@ -8,19 +8,17 @@ export type CsvRow = { line: number; cells: string[] };
 export type Csv = { headers: string[]; rows: CsvRow[] };
 
 function detectDelimiter(text: string): string {
-	let commas = 0;
-	let semis = 0;
+	const count: Record<string, number> = { ',': 0, ';': 0, '\t': 0 };
 	let quoted = false;
 	for (const ch of text) {
 		if (ch === '"') quoted = !quoted;
 		else if (!quoted && (ch === '\n' || ch === '\r')) break;
-		else if (!quoted && ch === ',') commas++;
-		else if (!quoted && ch === ';') semis++;
+		else if (!quoted && ch in count) count[ch]!++;
 	}
-	return semis > commas ? ';' : ',';
+	return count['\t']! > Math.max(count[',']!, count[';']!) ? '\t' : count[';']! > count[',']! ? ';' : ',';
 }
 
-/** RFC 4180: quoted fields, "" escapes, newlines inside quotes, `,` or `;` auto-detected, BOM stripped. */
+/** RFC 4180: quoted fields, "" escapes, newlines inside quotes, `,` `;` or tab auto-detected, BOM stripped. */
 export function parseCsv(input: string): Csv {
 	const text = input.replace(/^\uFEFF/, '');
 	const delim = detectDelimiter(text);
@@ -342,5 +340,250 @@ export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Expe
 		vat_amount: vat,
 		treatment: Number(vat) > 0 ? 'standard' : 'out_of_scope',
 		recoverable_percent: '100'
+	};
+}
+
+// --- Marketplace settlement reports (docs/MARKETPLACES.md) ------------------------------------------------
+// A report is mapped to rows of one kind each, signed from the seller's side (positive: money to the seller):
+// `sale` what customers paid, VAT included (refunds negative); `fee` the marketplace's fees without VAT;
+// `fee_vat` the VAT on them; `other` anything else, left in the clearing account. Rows whose type says
+// `payout` are the transfers to the bank; `ignore` drops a row (subtotals, opening balances).
+
+export type SettlementKind = 'sale' | 'fee' | 'fee_vat' | 'other';
+export type RowKind = SettlementKind | 'payout' | 'ignore';
+export const SETTLEMENT_KINDS: readonly SettlementKind[] = ['sale', 'fee', 'fee_vat', 'other'];
+export const ROW_KINDS: readonly RowKind[] = [...SETTLEMENT_KINDS, 'payout', 'ignore'];
+export type Marketplace = 'noon' | 'amazon' | 'other';
+export type AmountColumn = { col: number; kind: SettlementKind | 'type' };
+export type SettlementMapping = {
+	/** First non-empty of these columns is the row's date. */
+	date: number[];
+	order: number;
+	/** The settlement or statement id: first non-empty value in the file. */
+	reference: number;
+	currency: number;
+	/** On payout rows their amount; otherwise the file's first non-empty value (Amazon's `total-amount`). */
+	payout: number;
+	payout_date: number;
+	/** Joined with " / " into the row's type. */
+	type: number[];
+	amounts: AmountColumn[];
+	kinds: Record<string, RowKind>;
+	/** The report shows fees (and their VAT) as positive amounts. */
+	fees_positive: boolean;
+	date_format: DateFormat;
+};
+export type SettlementRow = { date: string; order?: string; kind: SettlementKind; amount: string };
+export type SettlementPayout = { date: string; amount: string; reference?: string };
+export type MappedSettlement = {
+	rows: SettlementRow[];
+	payouts: SettlementPayout[];
+	reference?: string;
+	problems: { line: number; error: 'date' | 'amount' | 'currency' }[];
+	/** Distinct row types with how many rows carry amounts and their total. */
+	types: { key: string; count: number; total: string }[];
+};
+
+type Preset = {
+	marketplace: Marketplace;
+	date: string[];
+	order: string[];
+	reference: string[];
+	currency: string[];
+	payout: string[];
+	payout_date: string[];
+	type: string[];
+	amounts: [string, SettlementKind | 'type'][];
+	/** Row type → kind, first match wins; then `fallback`. */
+	rules: [RegExp, RowKind][];
+	fallback: RowKind;
+	date_format: DateFormat;
+};
+
+// Amazon's flat file V2 settlement report: columns as listed in the SP-API report type reference; values of
+// transaction-type / amount-type / amount-description are not published, so unknown ones go to `other`.
+// noon's two exports: columns from its help centre (Statement Detail Report, Transaction View), unverified
+// against a real file (spelling, signs and where the VAT on fees sits): check the mapping on the first import.
+export const SETTLEMENT_PRESETS: Record<string, Preset> = {
+	noon_statement: {
+		marketplace: 'noon',
+		date: ['returned_date', 'delivered_date', 'shipped_date', 'ordered_date', 'statement_date'],
+		order: ['order_nr'],
+		reference: ['statement_nr'],
+		currency: ['currency_code'],
+		payout: [],
+		payout_date: [],
+		type: ['fee_name'],
+		amounts: [
+			['net_proceeds', 'sale'],
+			['noon_promo', 'sale'],
+			['referral_fee', 'fee'],
+			['fbn_outbound_fee', 'fee'],
+			['shipping_fee', 'fee'],
+			['noon_markup', 'other'],
+			['other_amounts', 'type']
+		],
+		rules: [
+			[/^$/, 'other'],
+			[/vat|tax/i, 'fee_vat'],
+			[/rebate|compensat|reimburs|subsid/i, 'other'],
+			[/./, 'fee']
+		],
+		fallback: 'other',
+		date_format: 'YMD'
+	},
+	noon_transactions: {
+		marketplace: 'noon',
+		date: ['transaction date', 'order date'],
+		order: ['order number'],
+		reference: [],
+		currency: ['currency'],
+		payout: ['total'],
+		payout_date: [],
+		type: ['transaction type'],
+		amounts: [
+			['net proceeds', 'sale'],
+			['shipping credits', 'sale'],
+			['order subsidies', 'sale'],
+			['referral fee', 'fee'],
+			['fulfillment & logistic fee', 'fee'],
+			['other order fee', 'fee'],
+			['non-order fee', 'fee'],
+			['non-order subsidy', 'other'],
+			['others', 'other']
+		],
+		rules: [[/payment|payout/i, 'payout']],
+		fallback: 'other',
+		date_format: 'YMD'
+	},
+	amazon_v2: {
+		marketplace: 'amazon',
+		date: ['posted-date', 'posted-date-time'],
+		order: ['order-id'],
+		reference: ['settlement-id'],
+		currency: ['currency'],
+		payout: ['total-amount'],
+		payout_date: ['deposit-date'],
+		type: ['transaction-type', 'amount-type', 'amount-description'],
+		amounts: [['amount', 'type']],
+		rules: [
+			[/\/ (ItemPrice|Promotion) \//i, 'sale'],
+			[/reserve|reimburs|compensat|transfer/i, 'other'],
+			[/\b(vat|tax)\b/i, 'fee_vat'],
+			[/fee|commission|subscription|storage|fulfil|fba|advertis|closing|label/i, 'fee']
+		],
+		fallback: 'other',
+		date_format: 'DMY'
+	}
+};
+
+/** The kind a preset gives a row type. */
+export function presetKind(key: string, preset: string): RowKind {
+	const p = SETTLEMENT_PRESETS[preset];
+	if (!p) return 'other';
+	return p.rules.find(([re]) => re.test(key))?.[1] ?? p.fallback;
+}
+
+/** A preset's mapping for a file, by header names; columns the file lacks stay unmapped. */
+export function settlementMapping(headers: string[], preset: string): SettlementMapping {
+	const p = SETTLEMENT_PRESETS[preset];
+	const normalized = headers.map(norm);
+	const col = (name: string) => normalized.indexOf(norm(name));
+	const first = (names: string[] = []) => names.map(col).find((i) => i >= 0) ?? -1;
+	const all = (names: string[] = []) => names.map(col).filter((i) => i >= 0);
+	return {
+		date: all(p?.date),
+		order: first(p?.order),
+		reference: first(p?.reference),
+		currency: first(p?.currency),
+		payout: first(p?.payout),
+		payout_date: first(p?.payout_date),
+		type: all(p?.type),
+		amounts: (p?.amounts ?? []).map(([name, kind]) => ({ col: col(name), kind })).filter((a) => a.col >= 0),
+		kinds: {},
+		fees_positive: false,
+		date_format: p?.date_format ?? 'DMY'
+	};
+}
+
+const typeKey = (cells: string[], m: SettlementMapping) =>
+	m.type
+		.map((i) => (cells[i] ?? '').trim())
+		.filter(Boolean)
+		.join(' / ');
+
+const dayOf = (s: string, fmt: DateFormat) => (s ? (excelDate(s) ?? normDate(s, fmt)) : null);
+
+/** Rows and payouts of a report under a mapping; `preset` gives the kind of a type the mapping leaves open. */
+export function mapSettlement(csv: Csv, m: SettlementMapping, preset: string): MappedSettlement {
+	const kindOf = (key: string): RowKind => m.kinds[key] ?? presetKind(key, preset);
+	const cell = (cells: string[], i: number) => (i >= 0 ? (cells[i] ?? '').trim() : '');
+	const merged = new Map<string, SettlementRow>();
+	const payouts: SettlementPayout[] = [];
+	const problems: MappedSettlement['problems'] = [];
+	const types = new Map<string, { count: number; amounts: string[] }>();
+	let reference: string | undefined;
+	let latest = '';
+	for (const r of csv.rows) {
+		reference ||= cell(r.cells, m.reference) || undefined;
+		const amounts = m.amounts
+			.map((a) => ({ ...a, value: normDecimal(cell(r.cells, a.col)) }))
+			.filter((a) => cell(r.cells, a.col) !== '');
+		if (amounts.some((a) => a.value === null)) {
+			problems.push({ line: r.line, error: 'amount' });
+			continue;
+		}
+		const key = typeKey(r.cells, m);
+		const kind = kindOf(key);
+		const payoutCell = cell(r.cells, m.payout);
+		const moving = amounts.filter((a) => Number(a.value) !== 0);
+		if (!moving.length && !(kind === 'payout' && payoutCell)) continue; // the header row of a settlement, blank lines
+		const t = types.get(key) ?? { count: 0, amounts: [] };
+		t.count++;
+		t.amounts.push(...moving.map((a) => a.value!));
+		types.set(key, t);
+		if (kind === 'ignore') continue;
+		const currency = cell(r.cells, m.currency).toUpperCase();
+		if (currency && currency !== 'AED') {
+			problems.push({ line: r.line, error: 'currency' });
+			continue;
+		}
+		const date = m.date.map((i) => dayOf(cell(r.cells, i), m.date_format)).find((d) => d);
+		if (!date) {
+			problems.push({ line: r.line, error: 'date' });
+			continue;
+		}
+		if (date > latest) latest = date;
+		const order = cell(r.cells, m.order) || undefined;
+		if (kind === 'payout') {
+			// shortcut: a payout row is a transfer to the seller whatever its sign; a negative payout (the seller
+			// paying the marketplace) is entered by hand in the check step.
+			const value = payoutCell ? normDecimal(payoutCell) : sumAmounts(moving.map((a) => a.value!));
+			if (value === null) problems.push({ line: r.line, error: 'amount' });
+			else payouts.push({ date, amount: value.replace(/^-/, ''), reference: order });
+			continue;
+		}
+		for (const a of moving) {
+			const k: SettlementKind = a.kind !== 'type' ? a.kind : SETTLEMENT_KINDS.includes(kind as SettlementKind) ? (kind as SettlementKind) : 'other';
+			const fee = k === 'fee' || k === 'fee_vat';
+			const amount = m.fees_positive && fee ? minus('0', a.value!) : a.value!;
+			const id = `${date}|${order ?? ''}|${k}`;
+			const prev = merged.get(id);
+			merged.set(id, { date, order, kind: k, amount: prev ? sumAmounts([prev.amount, amount]) : amount });
+		}
+	}
+	// Amazon: the settlement's own first row carries the total paid and its deposit date.
+	if (!payouts.length && m.payout >= 0) {
+		const total = csv.rows.map((r) => cell(r.cells, m.payout)).find(Boolean);
+		const value = total ? normDecimal(total) : null;
+		const when = csv.rows.map((r) => dayOf(cell(r.cells, m.payout_date), m.date_format)).find((d) => d);
+		if (value !== null && Number(value) !== 0) payouts.push({ date: when ?? latest, amount: value, reference });
+	}
+	return {
+		rows: [...merged.values()].filter((r) => Number(r.amount) !== 0),
+		payouts,
+		reference,
+		problems,
+		types: [...types.entries()].map(([key, t]) => ({ key, count: t.count, total: sumAmounts(t.amounts) }))
 	};
 }

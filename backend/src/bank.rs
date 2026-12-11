@@ -82,6 +82,9 @@ struct TxData {
     by: Option<String>,
     rule_id: Option<Uuid>,
     note: Option<String>,
+    /// The marketplace payout this line is (categorised to 1160 Marketplace clearing, docs/MARKETPLACES.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payout: Option<Uuid>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -949,6 +952,17 @@ struct Book {
     expenses: Vec<ExpenseCandidate>,
     /// Approved expense claims to reimburse: claimant as `supplier`, claim number, AED total.
     claims: Vec<ExpenseCandidate>,
+    /// Marketplace payouts no line matched yet (AED; negative when the seller pays the marketplace).
+    payouts: Vec<crate::marketplaces::PayoutRef>,
+}
+
+/// The bank line of each matched marketplace payout: payout id → (line id, booking date).
+pub async fn payout_lines(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, (Uuid, Date)>> {
+    Ok(load_txs(st, ctx, None, Some("categorised"))
+        .await?
+        .into_iter()
+        .filter_map(|t| t.data.payout.map(|p| (p, (t.id, t.date))))
+        .collect())
 }
 
 async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
@@ -978,9 +992,12 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
         .await?
         .into_iter()
         // shortcut: supplier credit notes (money coming back) are not suggested; link them by hand.
-        // An employee paid an expense claim's receipts: the claim is what the bank pays back.
+        // An employee paid an expense claim's receipts: the claim is what the bank pays back. A marketplace
+        // kept its fees from the payout: the payout is what reaches the bank.
         .filter(|e| {
-            !linked.contains(&e.id) && !e.data.credit_note && e.data.payment_method.as_deref() != Some("employee")
+            !linked.contains(&e.id)
+                && !e.data.credit_note
+                && !matches!(e.data.payment_method.as_deref(), Some("employee" | "marketplace"))
         })
         .map(|e| ExpenseCandidate {
             id: e.id,
@@ -1003,7 +1020,10 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
             date,
         })
         .collect();
-    Ok(Book { invoices, expenses, claims })
+    let matched = payout_lines(st, ctx).await?;
+    let payouts =
+        crate::marketplaces::payouts(st, ctx).await?.into_iter().filter(|p| !matched.contains_key(&p.id)).collect();
+    Ok(Book { invoices, expenses, claims, payouts })
 }
 
 /// What the supplier is paid, in the expense's currency: self-assessed VAT is owed to the FTA instead.
@@ -1110,6 +1130,38 @@ fn suggest(d: &TxData, date: Date, currency: &str, book: &Book) -> Vec<Candidate
             }
         }
     }
+    // A marketplace payout: the exact amount, near its date, the marketplace or settlement named in the text.
+    if currency == AED {
+        for p in book.payouts.iter().filter(|p| p.amount == d.amount) {
+            let (mut score, mut reasons) = (50i32, vec!["amount"]);
+            let days = (date - p.date).whole_days().abs();
+            if days <= 7 {
+                score += 20 - 2 * days as i32;
+                reasons.push("date");
+            } else if days > 30 {
+                score -= 15;
+            }
+            if has_name(p.marketplace) {
+                score += 25;
+                reasons.push("name");
+            }
+            if p.reference.as_deref().is_some_and(has_number) {
+                score += 20;
+                reasons.push("number");
+            }
+            if score >= 50 {
+                out.push(candidate(
+                    "payout",
+                    p.id,
+                    p.label.clone(),
+                    p.date.to_string(),
+                    p.amount.abs(),
+                    score,
+                    reasons,
+                ));
+            }
+        }
+    }
     out.sort_by_key(|c| std::cmp::Reverse(c.score));
     out.truncate(5);
     out
@@ -1203,6 +1255,12 @@ async fn apply_match(
     by: Option<&str>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
+    if links.iter().any(|l| l.kind == "payout") {
+        return match links.as_slice() {
+            [l] => match_payout(st, ctx, t, a, l.id).await,
+            _ => Err(AppError::field("links", "payout_only")),
+        };
+    }
     let lease = lock_line(st, t).await?;
     let mut retired = Vec::new();
     let done = match_locked(st, ctx, t, a, links, by, &mut retired).await;
@@ -1466,6 +1524,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
             by: None,
             rule_id: None,
             note: None,
+            payout: None,
             ..t.data.clone()
         };
         save_tx(st, ctx, t, from).await
@@ -1485,6 +1544,34 @@ async fn reset(
     let mut t = load_tx(&st, &ctx, id).await?;
     reset_tx(&st, &ctx, &mut t).await?;
     Ok(Json(tx_json(&t)))
+}
+
+/// A marketplace payout: the line is the money the marketplace paid out of 1160 Marketplace clearing, so it
+/// is categorised there, for exactly the payout's amount, once.
+async fn match_payout(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountData, id: Uuid) -> AppResult<()> {
+    require_open(t)?;
+    let payout = crate::marketplaces::payouts(st, ctx)
+        .await?
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| AppError::field("links", "invalid"))?;
+    if a.currency != AED || payout.amount != t.data.amount {
+        return Err(AppError::field("links", "allocations_must_equal_amount"));
+    }
+    // Two lines matched to one payout at once: only one gets past the check below.
+    let lease = crate::try_lock(&st.db, &format!("payout:{id}"))
+        .await?
+        .ok_or_else(|| AppError::conflict("already_reconciled", "This payout is being matched right now; reload it"))?;
+    let done = async {
+        if payout_lines(st, ctx).await?.contains_key(&id) {
+            return Err(AppError::field("links", "already_linked"));
+        }
+        t.data.payout = Some(id);
+        categorise_tx(st, ctx, t, acct::MARKETPLACE, Some(payout.label), None).await
+    }
+    .await;
+    lease.release().await;
+    done
 }
 
 #[derive(Deserialize)]
@@ -1516,6 +1603,9 @@ async fn categorise_tx(
     }
     let from = t.data.status();
     t.data.account = Some(code.to_string());
+    if code != acct::MARKETPLACE {
+        t.data.payout = None; // no longer the marketplace's payout
+    }
     t.data.note = note;
     t.data.rule_id = rule;
     t.data.by = rule.map(|_| "rule".to_string());
@@ -1758,6 +1848,7 @@ fn consume(book: &mut Book, pick: &Candidate, amount: Decimal) {
     } else {
         book.expenses.retain(|e| e.id != pick.id);
         book.claims.retain(|c| c.id != pick.id);
+        book.payouts.retain(|p| p.id != pick.id);
     }
 }
 
@@ -2011,14 +2102,14 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "suggest_bank_matches",
-        description: "Ranked reconciliation suggestions for one bank line: open invoices for money in, expenses for money out, with confidence and reasons.",
+        description: "Ranked reconciliation suggestions for one bank line: open invoices for money in, expenses for money out, marketplace payouts, with confidence and reasons.",
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || obj(json!({ "transaction_id": { "type": "string" } }), &["transaction_id"]),
     },
     Tool {
         name: "reconcile_bank_transaction",
-        description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount), to existing expenses, or (money out) to approved expense claims it reimburses.",
+        description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount), to existing expenses, (money out) to approved expense claims it reimburses, or alone to a marketplace settlement payout of exactly its amount (kind payout, from the suggestions).",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -2026,7 +2117,7 @@ pub const TOOLS: &[Tool] = &[
                 json!({
                     "transaction_id": { "type": "string" },
                     "links": { "type": "array", "items": { "type": "object", "properties": {
-                        "kind": { "type": "string", "enum": ["invoice", "expense", "claim"] },
+                        "kind": { "type": "string", "enum": ["invoice", "expense", "claim", "payout"] },
                         "id": { "type": "string" },
                         "amount": { "type": "string", "description": "invoice allocation; default: the open balance" }
                     }, "required": ["kind", "id"] } }
@@ -2240,7 +2331,40 @@ mod tests {
                 currency: "AED".into(),
                 date: day("2026-12-01"),
             }],
+            payouts: vec![
+                crate::marketplaces::PayoutRef {
+                    id: Uuid::from_u128(5),
+                    label: "noon payout 2026-12-01 – 2026-12-07".into(),
+                    marketplace: "noon",
+                    reference: Some("ST-2026-49".into()),
+                    amount: d("1260.00"),
+                    date: day("2026-12-10"),
+                },
+                crate::marketplaces::PayoutRef {
+                    id: Uuid::from_u128(6),
+                    label: "Amazon.ae payout".into(),
+                    marketplace: "Amazon.ae",
+                    reference: None,
+                    amount: d("-80.00"),
+                    date: day("2026-12-10"),
+                },
+            ],
         }
+    }
+
+    #[test]
+    fn payout_suggestions_need_the_exact_amount() {
+        let b = book();
+        let c = suggest(&line("1260.00", "NOON AD HOLDINGS PAYOUT ST-2026-49"), day("2026-12-11"), "AED", &b);
+        assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("payout", Uuid::from_u128(5), "high"));
+        assert_eq!(c[0].reasons, ["amount", "date", "name", "number"]);
+        assert!(clear_winner(&c).is_some());
+        assert!(auto_pick(&c).is_none(), "automation matches invoices only");
+        // Money out to the marketplace; never in another currency or for another amount.
+        let c = suggest(&line("-80.00", "AMAZON SELLER DEBIT"), day("2026-12-12"), "AED", &b);
+        assert_eq!((c[0].kind, c[0].id), ("payout", Uuid::from_u128(6)));
+        assert!(suggest(&line("1260.00", "NOON"), day("2026-12-11"), "USD", &b).iter().all(|c| c.kind != "payout"));
+        assert!(suggest(&line("1259.00", "NOON"), day("2026-12-11"), "AED", &b).iter().all(|c| c.kind != "payout"));
     }
 
     #[test]

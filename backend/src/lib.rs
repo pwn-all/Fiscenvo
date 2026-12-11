@@ -33,6 +33,7 @@ pub mod io;
 pub mod items;
 pub mod ledger;
 pub mod mail;
+pub mod marketplaces;
 pub mod messengers;
 pub mod migrate;
 pub mod outreach;

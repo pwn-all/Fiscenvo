@@ -21,7 +21,9 @@ use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, crypto, filings, purchasing, rfc3339};
 
 /// "employee": paid by an employee out of pocket (an expense claim), owed to them until reimbursed.
-pub const PAYMENT_METHODS: [&str; 6] = ["bank_transfer", "card", "credit_card", "cheque", "cash", "employee"];
+/// `marketplace`: a fee a marketplace kept from its payout (docs/MARKETPLACES.md), paid from 1160.
+pub const PAYMENT_METHODS: [&str; 7] =
+    ["bank_transfer", "card", "credit_card", "cheque", "cash", "employee", "marketplace"];
 /// Corporate Tax treatment of a cost (CT Law Art. 28-33). The ledger stays accounting-only; the CT
 /// computation adds back what these tags make non-deductible.
 pub const DEDUCTIBILITY: [&str; 12] = [

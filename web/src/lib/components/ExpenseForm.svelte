@@ -87,7 +87,7 @@
 		project_id: expense?.project_id ?? prefill?.project_id ?? ''
 	});
 	let more = $state(initialMore());
-	const PAY_METHODS = ['bank_transfer', 'card', 'credit_card', 'cheque', 'cash', 'employee'] as const;
+	const PAY_METHODS = ['bank_transfer', 'card', 'credit_card', 'cheque', 'cash', 'employee', 'marketplace'] as const;
 	const DEDUCTIBILITY = ['normal', 'client_entertainment', 'staff_entertainment', 'fine_penalty', 'donation_non_qualifying', 'donation_qualifying', 'bribe', 'distribution', 'corporate_tax', 'foreign_tax', 'owner_drawings', 'pension'] as const;
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');

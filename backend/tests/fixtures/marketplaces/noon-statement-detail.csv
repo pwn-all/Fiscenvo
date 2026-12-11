@@ -1,0 +1,8 @@
+id_partner,statement_date,statement_nr,marketplace,order_nr,item_nr,awb_nr,reference number,SKU,partner_sku,fee_name,item_status,ordered_date,shipped_date,delivered_date,returned_date,currency_code,net_proceeds,referral_fee,fbn_outbound_fee,noon_markup,noon_promo,shipping_fee,other_amounts,total_payment
+55501,2027-02-03,ST-AE-2027-0005,noon.com/uae,NAEH1001,NAEI1001-1,AWB9001,R-1,N4100001A,FAL-MUG-01,,delivered,2027-01-26,2027-01-27,2027-01-28,,AED,210.00,-21.00,-8.00,,,,,181.00
+55501,2027-02-03,ST-AE-2027-0005,noon.com/uae,NAEH1002,NAEI1002-1,AWB9002,R-2,N4100002A,FAL-TEA-02,,delivered,2027-01-28,2027-01-29,2027-01-30,,AED,105.00,-11.55,-8.00,,10.50,,,96.00
+55501,2027-02-03,ST-AE-2027-0005,noon.com/uae,NAEH1003,NAEI1003-1,AWB9003,R-3,N4100003A,FAL-SET-03,,delivered,2027-01-30,2027-01-31,2027-02-01,,AED,525.00,-52.50,-12.00,,,-5.00,,455.50
+55501,2027-02-03,ST-AE-2027-0005,noon.com/uae,NAEH0950,NAEI0950-1,AWB8950,R-4,N4100004A,FAL-MUG-01,,returned,2027-01-10,2027-01-11,2027-01-12,2027-02-02,AED,-84.00,8.40,,,,,,-75.60
+55501,2027-02-03,ST-AE-2027-0005,noon.com/uae,NAEH0950,,,R-5,,,Return Administration Fee,,,,,,AED,,,,,,,-1.68,-1.68
+55501,2027-02-03,ST-AE-2027-0005,noon.com/uae,,,,R-6,,,Advertising Fee,,,,,,AED,,,,,,,-50.00,-50.00
+55501,2027-02-03,ST-AE-2027-0005,noon.com/uae,,,,R-7,,,VAT Payable,,,,,,AED,,,,,,,-8.07,-8.07

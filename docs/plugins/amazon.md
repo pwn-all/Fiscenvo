@@ -57,9 +57,10 @@ invoice is still a draft (or Fiscenvo refuses the note) a task asks you to corre
 Refunds after delivery (returns) are **not in the Orders API** (they are in the Finances API, behind the
 Finance and Accounting role): issue their credit notes from Seller Central's refund reports.
 
-**Fees.** Not booked. Amazon bills its selling and fulfilment fees on its own documents; book them from
-those as expenses. Booking them per order would count them twice and the VAT treatment depends on the
-bill.
+**Fees.** Not booked by the plugin. Amazon bills its selling and fulfilment fees on its own documents.
+Import the settlement report in **Marketplace settlements** ([MARKETPLACES.md](../MARKETPLACES.md)):
+with this plugin installed it books only the fees (input VAT with Amazon's tax invoice) and the payout,
+and pays the plugin's invoices with each order's money, so no sale is booked twice.
 
 **Once and only once.** The plugin keeps a map of Amazon order ids in its storage. Every step (draft,
 issue, each credit note or task) is saved before the next, so a run stopped anywhere continues where it was, on the same
