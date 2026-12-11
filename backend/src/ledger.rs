@@ -1261,6 +1261,11 @@ impl Books {
     pub fn account(&self, code: &str) -> Account {
         self.chart.get(code)
     }
+    /// The tax tags of the expenses `keep` selects, from postings already derived.
+    pub fn tax_summary(&self, postings: &[Posting], from: Date, to: Date, keep: impl Fn(&Uuid) -> bool) -> TaxSummary {
+        let tags = tags(&self.src).into_iter().filter(|(id, _)| keep(id)).collect();
+        tax_summary(postings, &self.chart, &tags, from, to)
+    }
     pub fn invoices(&self) -> &[Stored] {
         &self.src.invoices
     }
@@ -2608,7 +2613,7 @@ mod tests {
                 Basis::Accrual,
             );
             assert_eq!((pl.tax.by_deductibility[tag], pl.tax.private_use), (d("500"), d("500")), "{tag}");
-            assert_eq!(crate::corporate_tax::add_backs(&pl, &BTreeMap::new()).total(), d(added_back), "{tag}");
+            assert_eq!(crate::corporate_tax::add_backs(&pl.tax, &BTreeMap::new()).total(), d(added_back), "{tag}");
         }
     }
 

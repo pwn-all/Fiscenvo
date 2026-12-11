@@ -69,10 +69,12 @@ impl Party {
         c.is_some_and(|c| Some(c.id) == self.customer_id)
             || self.trn.is_some() && c.and_then(|c| c.data.trn.as_ref()) == self.trn.as_ref()
     }
-    /// Expenses carry no supplier id: the TRN matches, else the exact supplier name.
+    /// Expenses carry no supplier id: the TRN matches, else (one side has none) the exact supplier name.
     fn is_purchase(&self, e: &StoredExpense) -> bool {
-        (self.trn.is_some() && e.data.supplier_trn == self.trn)
-            || e.data.supplier_name.trim().eq_ignore_ascii_case(self.name.trim())
+        match (&self.trn, &e.data.supplier_trn) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            _ => e.data.supplier_name.trim().eq_ignore_ascii_case(self.name.trim()),
+        }
     }
 }
 
@@ -280,7 +282,8 @@ pub fn schedule(parties: &[Party], txns: &[Txn]) -> Schedule {
             let r = rows.entry((p.id, t.kind.clone())).or_default();
             if t.income { r.0 += t.amount } else { r.1 += t.amount }
         }
-        if p.connected_person && !t.income {
+        // Dividends are not deductible (Art. 33(4)), so outside the Art. 36 market value test.
+        if p.connected_person && !t.income && t.kind != "dividends" {
             *connected.entry(p.id).or_default() += t.amount;
         }
     }
@@ -452,6 +455,7 @@ mod tests {
             txn(&director, "services", true, "900000"), // income from the person is not a payment
             txn(&owner, "other", false, "300000"),
             txn(&owner, "services", false, "200000.01"),
+            txn(&director, "dividends", false, "1"), // not a deductible payment (CTL Art. 33(4), 36(1))
         ];
         let s = schedule(&[director.clone(), owner.clone()], &txns);
         let value = |p: &Party| s.connected.iter().find(|c| c.party == p.id).unwrap().clone();
@@ -461,5 +465,29 @@ mod tests {
         // The owner is also a Related Party; the director is not.
         assert!(s.rows.iter().all(|r| r.party == owner.id));
         assert!(!s.related_required);
+    }
+
+    #[test]
+    fn a_different_trn_is_another_supplier() {
+        let mut p = party(true, false);
+        p.trn = Some("100123456700003".into());
+        let bill = |name: &str, trn: Option<&str>| StoredExpense {
+            id: Uuid::now_v7(),
+            data: crate::expenses::ExpenseData {
+                supplier_name: name.into(),
+                supplier_trn: trn.map(String::from),
+                ..Default::default()
+            },
+            attachment_type: None,
+            approval: None,
+            submitted_by: None,
+            decision: None,
+            imported: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        assert!(p.is_purchase(&bill("Other name", Some("100123456700003"))));
+        assert!(p.is_purchase(&bill(" p ", None)), "no TRN on the bill: the exact name decides");
+        assert!(!p.is_purchase(&bill("P", Some("100765432100003"))), "same name, another TRN");
     }
 }

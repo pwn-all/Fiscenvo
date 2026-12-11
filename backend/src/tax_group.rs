@@ -202,6 +202,8 @@ pub struct MemberIn {
     pub figures: BasisFigures,
     pub eliminated_income: Decimal,
     pub eliminated_costs: Decimal,
+    /// Add-backs from the tags of those intercompany costs: they go with the costs.
+    pub eliminated_add_backs: Decimal,
     pub foreign_tax_credit: Decimal,
     /// Pre-grouping losses still unused at the start of the period.
     pub pre_grouping: Decimal,
@@ -213,6 +215,7 @@ pub struct MemberIn {
 pub struct MemberOut {
     pub revenue: Decimal,
     pub accounting_income: Decimal,
+    /// Add-backs the group keeps (those of intercompany costs go with the costs).
     pub add_backs: Decimal,
     pub exempt_income: Decimal,
     pub other_deductions: Decimal,
@@ -248,13 +251,14 @@ pub fn compute(
             MemberOut {
                 revenue: round2(f.revenue),
                 accounting_income: round2(f.accounting_income),
-                add_backs: f.add_backs.total(),
+                add_backs: f.add_backs.total() - round2(m.eliminated_add_backs),
                 exempt_income: exempt,
                 other_deductions: deductions,
                 standalone_income: standalone,
                 eliminated_income: round2(m.eliminated_income),
                 eliminated_costs: round2(m.eliminated_costs),
-                contribution: standalone - round2(m.eliminated_income) + round2(m.eliminated_costs),
+                contribution: standalone - round2(m.eliminated_income) + round2(m.eliminated_costs)
+                    - round2(m.eliminated_add_backs),
                 pre_grouping_available: round2(m.pre_grouping),
                 pre_grouping_used: round2(Decimal::ZERO),
             }
@@ -294,7 +298,15 @@ pub fn compute(
         foreign_tax_credit: members.iter().map(|m| m.foreign_tax_credit).sum(),
         pre_grouping: usable.iter().sum(),
     };
-    let r = corporate_tax::compute(&input);
+    let mut r = corporate_tax::compute(&input);
+    if !loss_continuity {
+        // Pre-grouping losses meet the same test (Art. 42(5)): when it fails they are gone for good.
+        let lost = lines.iter().map(|l| l.pre_grouping_available).sum::<Decimal>();
+        if lost > Decimal::ZERO && r.losses_forfeited.is_zero() {
+            r.warnings.push("losses_forfeited_continuity".into());
+        }
+        r.losses_forfeited += lost;
+    }
     // The 75% cap (Art. 37(2)) is shared: members use it in their order.
     let mut left = r.pre_grouping_used;
     for (l, u) in lines.iter_mut().zip(usable) {
@@ -449,6 +461,11 @@ async fn report(
                 figures: input.accrual,
                 eliminated_income: elim[i].0,
                 eliminated_costs: elim[i].1,
+                eliminated_add_backs: corporate_tax::add_backs(
+                    &books[i].tax_summary(&postings[i], p.start, p.end, |id| ic[i].contains_key(id)),
+                    &BTreeMap::new(),
+                )
+                .total(),
                 foreign_tax_credit: input.foreign_tax_credit,
                 pre_grouping: balances[i],
                 mne_member: m.profile.mne_member,
@@ -459,7 +476,7 @@ async fn report(
         if r.taxable_person {
             pool = r.losses_after.clone();
             for (b, l) in balances.iter_mut().zip(&lines) {
-                *b -= l.pre_grouping_used;
+                *b = if continuity { *b - l.pre_grouping_used } else { Decimal::ZERO };
             }
             prior.push(PriorPeriod { start: p.start, end: p.end, revenue: r.revenue });
         }
@@ -574,6 +591,7 @@ mod tests {
             figures: BasisFigures { revenue: d(revenue), accounting_income: d(profit), ..Default::default() },
             eliminated_income: d(sold_inside),
             eliminated_costs: d(bought_inside),
+            eliminated_add_backs: Decimal::ZERO,
             foreign_tax_credit: Decimal::ZERO,
             pre_grouping: d(pre),
             mne_member: false,
@@ -624,6 +642,15 @@ mod tests {
         // The Subsidiary has not booked the bill yet: the sale is still removed from the group.
         let ms = [member("600000", "5000000", "100000", "0", "0"), member("400000", "2000000", "0", "0", "0")];
         assert_eq!(compute(s, e, false, &ms, vec![], vec![], true).0.income_before_losses, d("900000.00"));
+
+        // The Subsidiary tagged the bill as entertainment: its 50k add-back goes with the cost.
+        let mut sub = member("300000", "2000000", "0", "100000", "0");
+        sub.figures.add_backs.client_entertainment = d("100000");
+        sub.eliminated_add_backs = d("50000");
+        let ms = [member("600000", "5000000", "100000", "0", "0"), sub];
+        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true);
+        assert_eq!(r.income_before_losses, d("900000.00"));
+        assert_eq!((lines[1].add_backs, lines[1].standalone_income), (d("0.00"), d("350000.00")));
     }
 
     /// MD 301/2024 Art. 7 and the FTA's example 36 (CTGTGR1 §10.2.1): pre-grouping losses reach only
@@ -642,9 +669,18 @@ mod tests {
 
         // A member's pre-grouping losses never exceed its own income.
         let ms = [member("1000000", "1", "0", "0", "0"), member("100000", "1", "0", "0", "1000000")];
-        let (r, lines) = compute(s, e, false, &ms, pool, vec![], true);
+        let (r, lines) = compute(s, e, false, &ms, pool.clone(), vec![], true);
         assert_eq!(lines[1].pre_grouping_used, d("100000.00"));
         assert_eq!(r.losses_used, d("600000.00"), "then 500k of the group pool");
         assert_eq!(r.taxable_income, d("500000.00"));
+
+        // Continuity fails: the pre-grouping losses are forfeited with the pool (CTL Art. 39, 42(5)).
+        let (r, lines) = compute(s, e, false, &ms, pool, vec![], false);
+        assert_eq!((r.losses_forfeited, lines[1].pre_grouping_used), (d("1500000.00"), d("0.00")));
+        assert!(r.warnings.iter().any(|w| w == "losses_forfeited_continuity"));
+        let ms = [member("1000000", "1", "0", "0", "0"), member("100000", "1", "0", "0", "1000000")];
+        let (r, _) = compute(s, e, false, &ms, vec![], vec![], false);
+        assert_eq!(r.losses_forfeited, d("1000000.00"), "also when the group has no pool");
+        assert!(r.warnings.iter().any(|w| w == "losses_forfeited_continuity"));
     }
 }

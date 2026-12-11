@@ -173,14 +173,17 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
 1. Each member's figures come from its own books on the **accrual basis**, with the manual
    adjustments of its own CT return for the period (add-backs from expense tags included).
 2. Intra-group transactions are removed using the consolidation eliminations: income and costs of
-   invoices and expenses between members, matched by TRN. When only one side booked a document, its
-   side is still removed and the difference is listed for you to reconcile.
+   invoices and expenses between members, matched by TRN (Art. 42(1)). The add-backs from the tags of
+   a removed expense go with it. When only one side booked a document, its side is still removed and
+   the difference is listed for you to reconcile.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
 4. Losses are pooled at group level and replayed from the group's first period (up to 8 earlier
    periods; older losses must be entered as pre-grouping losses).
 5. **Pre-grouping losses** you declare per member are used first (MD301 Art. 7(2)), each only up to
    that member's own taxable income before losses, and all together within the 75% cap of the
    group's income (MD301 Art. 7(1); the FTA's example 36). Unused amounts stay with the member.
+   They meet the same continuity test as the group's losses (Art. 39, 42(5)): when the Parent's
+   return says it fails, both are forfeited for good.
    *Judgement:* MD301 Art. 8 wants the member's income at arm's length; the app uses its income as
    booked.
 6. Revenue for the thresholds is the members' aggregate, intra-group sales included (our cautious
@@ -200,12 +203,14 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
   (Art. 36), with the reason (family, 50% ownership, control, permanent establishment, partnership,
   trust; owner, director, related to an owner or director), country of tax residence and TRN or TIN.
   - A party is matched to invoices by customer or customer TRN, and to expenses by supplier TRN or,
-    without one, the exact supplier name.
+    when the party or the expense has none, the exact supplier name. A different TRN is another
+    supplier, whatever the name.
   - Accountants can tag; the rest of the profile stays admin-only.
 - **Aggregation.** Invoices, credit notes and expenses of the Tax Period (the same documents as the
   return), in AED net of VAT, by party and type, income and expenditure apart.
   - Types (CTGTXR1 field 16.1.2): goods, services, intellectual property, interest, assets,
-    liabilities, other. Dividends are kept apart: neither disclosed nor counted.
+    liabilities, other. Dividends are kept apart: neither disclosed nor counted, for Related Parties
+    or Connected Persons (they are not deductible, Art. 33(4), so Art. 36(1) does not reach them).
   - Default type: goods for goods invoice lines and purchases booked as cost of sales, assets for
     capitalised purchases, services otherwise. Change it per document (for interest, royalties,
     recharges or assets).
@@ -244,11 +249,12 @@ UI: the QFZP card in the CT return.
     classify it. Nothing is assumed.
 - **De minimis** (CD100 Art. 4; MD229 Art. 3). Non-qualifying revenue (unclassified included) must be
   at most the lower of **5% of total revenue** and **AED 5,000,000**. Excluded revenue is left out of
-  both sides. Exactly the limit passes.
+  both sides. Exactly the limit passes; 5% is rounded down to the fils, so one fils more fails.
 - **Tax.** When met, taxable income (after losses) is split in proportion to revenue: the share of
   non-qualifying, unclassified and excluded revenue is taxed at 9%. Costs are rarely spread evenly,
   so you can enter your adviser's own figure (*Taxable income of non-qualifying revenue*), which
-  replaces the split.
+  replaces the split. A class that credit notes make negative keeps the share between 0% and 100%.
+- **Foreign tax credit.** Limited to this tax (Art. 47(2)), not to the tax at the normal rates.
 - **Breach.** The status is lost from the start of that Tax Period and for the next four (Art. 18(2);
   MD229 Art. 5(2)). The app taxes the period at the normal rates, shows until when, and asks you to
   update the profile. It does not change the profile itself.
@@ -268,7 +274,7 @@ income, 2% (6k) is taxed at 9% = AED 540 from the first dirham.
 | PUT | `/api/companies/:cid/ct-profile/related-parties` | accountant | `{ parties: Party[] }` → `Profile` |
 | PUT | `/api/companies/:cid/ct-profile/qfzp-rules` | accountant | `{ rules: { by: "item"\|"customer"\|"item_type"\|"account", key, class: "qualifying"\|"non_qualifying"\|"excluded" }[] }` → `Profile` |
 | GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_manual, status, … }` |
-| PUT | `/api/companies/:cid/filings/ct/:start/classification` | accountant, open return | `{ qfzp?: { <doc id>: class \| null }, tp?: { <doc id>: type \| null }, tp_manual?: Manual[] }` |
+| PUT | `/api/companies/:cid/filings/ct/:start/classification` | accountant, open return | `{ qfzp?: { <doc id>: class \| null }, tp?: { <doc id>: type \| null }, tp_manual?: Manual[] }`; `null` takes the document's choice back |
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file |
 | PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }` |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods, members[], result, conditions[], mismatches[], no_trn[] }` or the file |
