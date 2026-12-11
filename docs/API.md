@@ -1037,6 +1037,8 @@ Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, 
 
 Every change is written only over the filing as the request read it: a request that raced another
 change (a reopen or AI review against marking the return filed) gets `409 filing_changed`; reload and retry.
+A `submit` whose return was reopened (and perhaps approved again) while the integrator answered records
+nothing and gets `409 filing_changed` too: the answer is about figures that are no longer the approved ones.
 
 ## AI assistant settings
 
@@ -1067,9 +1069,10 @@ failures do not.
 
 `POST /api/companies/:cid/ai/check` (admin+, AI on, signed-in session only: not API tokens) with `{ provider, model?, api_key? }` checks a key with
 the provider using a one-output-token request (a fraction of a cent). Without `api_key` it checks the stored
-key of that provider (`422 api_key: required` when there is none). Response `200`:
+key of that provider (`422 api_key: required` when there is none), with the stored model unless `model` is given. Response `200`:
 `{ ok: true, model, balance: { currency, amount, available } | null }` (the balance comes from DeepSeek only)
-or `{ ok: false, problem: "key_rejected" | "no_credit" | "error", message }`. A failed check raises no alert;
+or `{ ok: false, problem: "key_rejected" | "no_credit" | "error", message }` (a key without permission for the
+model is an `error` with our own message, never the provider's, which can quote the key). A failed check raises no alert;
 a passing check of the stored key clears `key_alert`. Limited to 30 checks per company per hour.
 
 ---

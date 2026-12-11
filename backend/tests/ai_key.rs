@@ -13,11 +13,14 @@ use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
 
 /// A DeepSeek-like provider that answers by key: `sk-good…` works, `sk-dead…` is revoked, `sk-empty…`
-/// has no balance left.
+/// has no balance left, `sk-limited…` may use `deepseek-v4-pro` only.
 async fn fake_provider() -> String {
-    fn by_key(h: &HeaderMap) -> (StatusCode, Value) {
+    fn by_key(h: &HeaderMap, body: &Value) -> (StatusCode, Value) {
         let auth = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default();
-        if auth.starts_with("Bearer sk-good") {
+        if auth.starts_with("Bearer sk-limited") && body["model"] != "deepseek-v4-pro" {
+            let message = format!("API key {} does not have permission to use this model", &auth[7..]);
+            (StatusCode::FORBIDDEN, json!({ "error": { "message": message } }))
+        } else if auth.starts_with("Bearer sk-good") || auth.starts_with("Bearer sk-limited") {
             (
                 StatusCode::OK,
                 json!({ "choices": [{ "finish_reason": "length", "message": { "role": "assistant", "content": "OK" } }] }),
@@ -34,8 +37,8 @@ async fn fake_provider() -> String {
     let router = axum::Router::new()
         .route(
             "/v1/chat/completions",
-            post(|h: HeaderMap| async move {
-                let (s, v) = by_key(&h);
+            post(|h: HeaderMap, Json(body): Json<Value>| async move {
+                let (s, v) = by_key(&h, &body);
                 (s, Json(v))
             }),
         )
@@ -159,19 +162,31 @@ async fn key_check_refusals_and_alerts() {
         Some(json!({ "provider": "deepseek", "model": "deepseek-flash", "api_key": "sk-good-3", "consent": true })),
     )
     .await;
-    let old_key = {
+    let late = |action: &'static str, key: &'static str| {
         use sha2::Digest;
-        fiscenvo::crypto::hex(&sha2::Sha256::digest(b"sk-dead-2")[..6])
+        let fp = fiscenvo::crypto::hex(&sha2::Sha256::digest(key.as_bytes())[..6]);
+        sqlx::query("INSERT INTO audit_log (company_id, action, details, ip) VALUES ($1::uuid, $2, $3::jsonb, '')")
+            .bind(cid.clone())
+            .bind(action)
+            .bind(json!({ "provider": "deepseek", "key": fp }).to_string())
+            .execute(&db)
     };
-    sqlx::query(
-        "INSERT INTO audit_log (company_id, action, details, ip) VALUES ($1::uuid, 'ai.key_rejected', $2::jsonb, '')",
-    )
-    .bind(&cid)
-    .bind(json!({ "provider": "deepseek", "key": old_key }).to_string())
-    .execute(&db)
-    .await
-    .unwrap();
+    late("ai.key_rejected", "sk-dead-2").await.unwrap();
     assert_eq!(ceo.ok("GET", &ai, None).await["key_alert"], Value::Null);
+
+    // Nor does a check of the earlier key that passed after the new key was saved hide the new key's refusals.
+    ceo.ok(
+        "PUT",
+        &ai,
+        Some(json!({ "provider": "deepseek", "model": "deepseek-flash", "api_key": "sk-dead-4", "consent": true })),
+    )
+    .await;
+    late("ai.key_ok", "sk-good-3").await.unwrap();
+    let (_, err) = ceo.call("POST", &format!("/api/companies/{cid}/chats"), Some(json!({ "message": "hi" }))).await;
+    assert_eq!(err["error"], "ai_key_rejected", "{err}");
+    assert_eq!(alerts().await, ["ai.no_credit", "ai.key_rejected", "ai.key_rejected", "ai.key_rejected"]);
+    late("ai.key_ok", "sk-good-3").await.unwrap();
+    assert_eq!(ceo.ok("GET", &ai, None).await["key_alert"]["kind"], "key_rejected");
 
     // A good stored key that passes the check clears the alert.
     ceo.ok(
@@ -184,4 +199,18 @@ async fn key_check_refusals_and_alerts() {
     assert_ne!(err["error"], "ai_key_rejected", "{err}");
     assert_eq!(ceo.ok("POST", &check, Some(json!({ "provider": "deepseek" }))).await["ok"], true);
     assert_eq!(ceo.ok("GET", &ai, None).await["key_alert"], Value::Null);
+
+    // A key that may not use a model is not revoked, and the provider's text (it quotes the key) is withheld.
+    let limited = ceo.ok("POST", &check, Some(json!({ "provider": "deepseek", "api_key": "sk-limited-1" }))).await;
+    assert_eq!((limited["ok"].as_bool(), limited["problem"].as_str()), (Some(false), Some("error")), "{limited}");
+    assert!(!limited["message"].as_str().unwrap().contains("sk-limited"), "{limited}");
+    // The stored key is checked with the stored model.
+    ceo.ok(
+        "PUT",
+        &ai,
+        Some(json!({ "provider": "deepseek", "model": "deepseek-v4-pro", "api_key": "sk-limited-1", "consent": true })),
+    )
+    .await;
+    let saved = ceo.ok("POST", &check, Some(json!({ "provider": "deepseek" }))).await;
+    assert_eq!((saved["ok"].as_bool(), saved["model"].as_str()), (Some(true), Some("deepseek-v4-pro")), "{saved}");
 }
