@@ -24,23 +24,27 @@ set when the bill is saved (entered by hand, from an incoming e-invoice or the s
 document, a purchase order, an import): the profile chosen (`supplier_id`, which must be that supplier's), else
 the one profile that fits it (the same TRN where both have one, else the same name). When several fit (one by
 TRN and another by name, or profiles of one name with different TRNs and a bill without a TRN), none is chosen
-for it: an admin links it. Editing the bill's supplier (another TRN or name) links it again the same way;
+for it: an admin links it. Editing the bill's supplier (another TRN or name, folded as above) links it again the same way;
 nothing else does:
 
 - renaming a profile, giving it another TRN, or adding a profile of the same name never moves a bill;
 - a profile with open bills linked to it cannot be deleted (`409 supplier_bills`): pay them, or have an admin
-  link them to another profile first. A bill whose profile is gone all the same (it was paid then and its
-  payment was undone since, or it was saved while the profile was being deleted) is paid to nobody until an
-  admin links it;
-- **an admin** links a bill to another profile (`PUT /expenses/:id/supplier`), audited
+  link them to another profile first. A delete and a bill saved with that profile at the same moment run one
+  after the other: the delete is refused, or the bill is saved without a profile. A bill whose profile is gone all
+  the same (it was paid then and its payment was undone since) is paid to nobody until an admin links it;
+- **an admin** links a bill to another profile of its supplier, one that fits it as above
+  (`PUT /expenses/:id/supplier`, `422 supplier_id: invalid` for any other), audited
   (`expense.supplier_changed` with both profiles); a batch already holding the bill must be made again. The
   bills to pay of a new batch, and the purchase itself, offer an admin or the owner the profiles that fit a bill
   without one (or whose profile was deleted); other members see that an admin chooses.
 
-Bills saved before links existed, and bills whose supplier had no profile then, are linked the first time they
-are needed (the bills to pay, a batch, the supplier's page or portal, a profile saved or deleted), by the rule
-above, once and audited (`expense.supplier_linked`); until then they cannot be paid. Profile saves, deletes and
-these links take the company's supplier lease, one at a time (`409 conflict`: retry).
+Bills saved before links existed, and bills whose supplier had no profile then, paid ones too (the supplier's
+history), are linked the first time they are needed (the bills to pay, a batch, the supplier's page or portal,
+a profile saved or deleted, by an accountant or above), once and audited (`expense.supplier_linked`): one in a
+payment batch to the profile the batch pays it to, the others by the rule above; until then they cannot be put
+in a batch. A batch made before links checks such a bill by the supplier it recorded (TRN, else name), so its
+file, its sending and its bank match work as before. Profile saves, deletes and these links take the company's
+supplier lease, one at a time (`409 conflict`: retry).
 
 ## Supplier portal
 
@@ -200,7 +204,7 @@ or name to a profile with them: admin):
 | POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields? }` | `201` profile, or `200` the existing profile of that supplier |
 | GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (orders by TRN, else name; the bills linked to it, with `state`, `due_date`, `paid_at`, `batch`) |
 | PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204`. `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
-| PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin. The expense with its new link; `422 supplier_id: invalid`, `409 expense_changed` |
+| PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin. The expense with its new link; `422 supplier_id: invalid` (no such profile, or not one of the bill's supplier), `409 expense_changed` |
 
 Supplier portal (owner, admin, accountant; tokens need `full` to email or revoke):
 
