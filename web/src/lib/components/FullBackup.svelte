@@ -30,7 +30,12 @@
 	const CHUNK = 4 * 1024 * 1024;
 	const running = (j: Job | null) => !!j && ['running', 'checking', 'restoring'].includes(j.status);
 	const size = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.ceil(n / 1e3)} KB`);
-	const failure = (j: Job) => tc('bk.err', j.info.error ?? 'internal', { detail: j.info.detail ?? '' });
+	// A code without its own text shows the server's message.
+	const failure = (j: Job) => {
+		const code = j.info.error ?? 'internal';
+		const text = tc('bk.err', code, { detail: j.info.detail ?? '' });
+		return text === code ? j.info.detail || t('bk.err.internal') : text;
+	};
 
 	let empty = $state(false);
 	let exportJob = $state<Job | null>(null);
@@ -104,15 +109,20 @@
 		toast(t('common.copied'));
 	}
 
+	/** Parts being downloaded: a second click would race the first, which deletes the part once sent. */
+	let downloading = $state<number[]>([]);
 	// shortcut: a part is fetched whole into a Blob (requests are signed, so no plain link); browsers keep big
 	// Blobs on disk, but a 1 GB part needs that much free space. Stream to a file (File System Access API) if
 	// that becomes a problem.
 	async function downloadPart(p: Part) {
 		const job = exportJob!;
+		downloading = [...downloading, p.n];
 		try {
 			downloadBlob(await getBlob(`${base}/jobs/${job.id}/parts/${p.n}`), p.name);
 		} catch (e) {
 			toastError(e);
+		} finally {
+			downloading = downloading.filter((n) => n !== p.n);
 		}
 		exportJob = await get<Job>(`${base}/jobs/${job.id}`).catch(() => null);
 	}
@@ -151,7 +161,11 @@
 	async function check() {
 		busy = true;
 		try {
-			if (!restoreJob || ['restored', 'checking', 'restoring'].includes(restoreJob.status)) {
+			// A new upload unless every file sent to this one is still chosen: a file left out (or one sent before
+			// the page was reloaded) would stay in it and spoil the check.
+			const picked = new Set(files.map(keyOf));
+			if (!restoreJob || ['restored', 'checking', 'restoring'].includes(restoreJob.status) || !sent.size || [...sent.keys()].some((k) => !picked.has(k))) {
+				if (restoreJob && !running(restoreJob) && restoreJob.status !== 'restored') await del(`${base}/jobs/${restoreJob.id}`).catch(() => {});
 				restoreJob = await post<Job>(`${base}/restore`);
 				sent = new Map();
 			}
@@ -230,7 +244,7 @@
 					{#if p.downloaded}
 						<span class="badge ok" title={t('bk.part_gone')}>{t('bk.downloaded')}</span>
 					{:else}
-						<button type="button" class="btn sm primary" onclick={() => downloadPart(p)}><Icon name="download" size={16} />{t('common.download')}</button>
+						<button type="button" class="btn sm primary" onclick={() => downloadPart(p)} disabled={downloading.includes(p.n)}><Icon name="download" size={16} />{t('common.download')}</button>
 					{/if}
 				</li>
 			{/each}
@@ -291,9 +305,11 @@
 			</ul>
 			{#if summary.plugins_skipped}<p class="small">{t('bk.plugins_skipped', { n: summary.plugins_skipped })}</p>{/if}
 		</div>
+		<!-- Asked here too: after a reload the page no longer holds it. -->
+		<Field id="bk-restore-password" label={t('bk.restore_password')} type="password" bind:value={restorePassword} autocomplete="off" dir="ltr" />
 		<div class="row end">
 			<button type="button" class="btn" onclick={startOver}>{t('bk.start_over')}</button>
-			<button type="button" class="btn primary" onclick={restore}><Icon name="upload" size={18} />{t('bk.restore')}</button>
+			<button type="button" class="btn primary" onclick={restore} disabled={!restorePassword}><Icon name="upload" size={18} />{t('bk.restore')}</button>
 		</div>
 	{:else}
 		{#if restoreJob?.status === 'failed'}<p class="err" role="alert">{failure(restoreJob)}</p>{/if}

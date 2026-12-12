@@ -13,7 +13,7 @@
 pub mod archive;
 pub mod tables;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::body::{Body, Bytes};
@@ -44,6 +44,9 @@ const CHUNK: usize = 4 * 1024 * 1024;
 const STALE_SECS: i64 = 600;
 /// Rows inserted per statement during a restore (by size of their JSON).
 const BATCH: usize = 8 * 1024 * 1024;
+/// Chunks a member's restore uploads may hold together (16 GiB in 4 MiB chunks): they sit in the shared
+/// database until the restore ends or expires.
+const UPLOAD_CHUNKS: i64 = 4096;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -215,18 +218,29 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// One job at a time per company: a second export or restore waits for the first.
-async fn create_job(st: &AppState, ctx: &CompanyCtx, kind: &str, status: &str, info: Value) -> AppResult<Job> {
+/// One job runs at a time per company: a second export or restore waits for the first. Call it before a job
+/// starts running, in the transaction that starts it: the lock keeps a concurrent start from passing too.
+async fn lock_idle(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("backup_jobs:{company}"))
+        .execute(&mut *tx)
+        .await?;
     let busy: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM backup_jobs WHERE company_id = $1 AND status IN ('running', 'checking', 'restoring') \
          AND updated_at > now() - interval '10 minutes')",
     )
-    .bind(ctx.id)
-    .fetch_one(&st.db)
+    .bind(company)
+    .fetch_one(&mut *tx)
     .await?;
     if busy {
         return Err(AppError::conflict("backup_running", "A backup or restore of this company is already running"));
     }
+    Ok(())
+}
+
+async fn create_job(st: &AppState, ctx: &CompanyCtx, kind: &str, status: &str, info: Value) -> AppResult<Job> {
+    let mut tx = st.db.begin().await?;
+    lock_idle(&mut tx, ctx.id).await?;
     let row = sqlx::query(
         "INSERT INTO backup_jobs (id, company_id, user_id, kind, status, info, expires_at) \
          VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, now() + interval '1 hour') \
@@ -238,8 +252,9 @@ async fn create_job(st: &AppState, ctx: &CompanyCtx, kind: &str, status: &str, i
     .bind(kind)
     .bind(status)
     .bind(info.to_string())
-    .fetch_one(&st.db)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(job_of(&row))
 }
 
@@ -330,7 +345,15 @@ async fn start_export(
 /// Adds one entry on a blocking thread (deflate and AES), keeping the writer.
 async fn add(w: &mut Option<PartsWriter>, name: String, data: Vec<u8>) -> AppResult<()> {
     let mut writer = w.take().expect("the writer is back after every entry");
-    *w = Some(blocking(move || writer.add(&name, &data).map(|_| writer)).await?.map_err(io)?);
+    let writer = blocking(move || writer.add(&name, &data).map(|_| writer)).await?.map_err(io)?;
+    if writer.part_count() > archive::MAX_PARTS {
+        return Err(AppError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "too_many_parts",
+            "The backup would need more than 256 parts: choose a larger part size",
+        ));
+    }
+    *w = Some(writer);
     Ok(())
 }
 
@@ -610,9 +633,41 @@ async fn upload(
     }
     let bytes =
         base64::engine::general_purpose::STANDARD.decode(req.data).map_err(|_| AppError::field("data", "invalid"))?;
-    // At most 256 files of 16 GiB each.
-    if !(1..=256).contains(&req.file) || !(0..4096).contains(&req.seq) || bytes.is_empty() || bytes.len() > CHUNK {
+    // One file per part of the backup.
+    if !(1..=archive::MAX_PARTS as i32).contains(&req.file)
+        || !(0..4096).contains(&req.seq)
+        || bytes.is_empty()
+        || bytes.len() > CHUNK
+    {
         return Err(AppError::field("data", "invalid"));
+    }
+    let mut tx = st.db.begin().await?;
+    // The job's row stays locked until the chunk is in: a check cannot start on a half-written file.
+    let status: String = sqlx::query_scalar("SELECT status FROM backup_jobs WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    if running(&status) || status == "restored" {
+        return Err(AppError::conflict("not_uploading", "This restore no longer takes files"));
+    }
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM backup_chunks c JOIN backup_jobs j ON j.id = c.job_id \
+         WHERE j.user_id = $1 AND j.kind = 'restore' AND j.expires_at > now() \
+           AND NOT (c.job_id = $2 AND c.part = $3 AND c.seq = $4)",
+    )
+    .bind(ctx.auth.user_id)
+    .bind(id)
+    .bind(req.file)
+    .bind(req.seq)
+    .fetch_one(&mut *tx)
+    .await?;
+    if held >= UPLOAD_CHUNKS {
+        return Err(AppError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "backup_too_large",
+            "Restores take at most 16 GiB of uploads at a time: start over or wait for older uploads to expire",
+        ));
     }
     sqlx::query(
         "INSERT INTO backup_chunks (job_id, part, seq, bytes) VALUES ($1, $2, $3, $4) \
@@ -622,9 +677,16 @@ async fn upload(
     .bind(req.file)
     .bind(req.seq)
     .bind(bytes)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
-    report(&st, id, "uploading", &json!({})).await?;
+    sqlx::query(
+        "UPDATE backup_jobs SET status = 'uploading', info = '{}', updated_at = now(), \
+         expires_at = now() + interval '1 hour' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -654,7 +716,22 @@ async fn run(
         return Err(AppError::conflict("company_not_empty", "Restore into a new, empty company"));
     }
     let status = if req.dry_run { "checking" } else { "restoring" };
-    report(&st, id, status, &json!({})).await?;
+    // Starts only from the state checked above (a second click, or an upload meanwhile, finds it changed).
+    let mut tx = st.db.begin().await?;
+    lock_idle(&mut tx, ctx.id).await?;
+    let started = sqlx::query(
+        "UPDATE backup_jobs SET status = $2, info = '{}', updated_at = now(), expires_at = now() + interval '1 hour' \
+         WHERE id = $1 AND status = $3",
+    )
+    .bind(id)
+    .bind(status)
+    .bind(&j.status)
+    .execute(&mut *tx)
+    .await?;
+    if started.rows_affected() == 0 {
+        return Err(AppError::conflict("backup_running", "This restore was started or changed meanwhile"));
+    }
+    tx.commit().await?;
     let (password, apply, st2, ctx2) = (Zeroizing::new(req.password), !req.dry_run, st.clone(), ctx.clone());
     tokio::spawn(async move {
         let mut info = json!({});
@@ -694,7 +771,11 @@ async fn open_uploads(st: &AppState, job: Uuid, scratch: &Scratch, password: &st
         paths.push(path);
     }
     let password = Zeroizing::new(password.to_string());
-    Ok(blocking(move || PartsReader::open(&paths, &password)).await??)
+    // The manifest's Argon2id (parameters from the file) counts against the server's KDF concurrency.
+    let permit = st.guard.kdf_permit().await?;
+    let mut reader = blocking(move || PartsReader::open_parts(&paths, &password)).await??;
+    drop(permit);
+    Ok(blocking(move || reader.check_entries().map(|()| reader)).await??)
 }
 
 /// Reads an entry on a blocking thread, keeping the reader.
@@ -889,6 +970,10 @@ async fn apply_rows(
             .await?;
     }
     let mut users: HashMap<Uuid, bool> = HashMap::new();
+    // Rows land in this company only, under new ids, referring to rows of this backup: the file is signed by
+    // whoever chose its password, so it may name another company or its records.
+    let new_ids: HashSet<Uuid> = ids.values().copied().collect();
+    let ours = |v: &Value| v.as_str().and_then(|s| s.parse::<Uuid>().ok()).is_some_and(|u| new_ids.contains(&u));
     let (mut done, total) = (0u64, m.tables.values().sum::<u64>().max(1));
     let mut last_report = OffsetDateTime::now_utc();
     for table in std::iter::once("companies").chain(order.iter().copied()) {
@@ -898,6 +983,14 @@ async fn apply_rows(
             .filter(|(t, c, to)| t == table && to == "users" && c.len() == 1)
             .map(|(_, c, _)| c[0].as_str())
             .collect();
+        let refs: Vec<&str> = fks
+            .iter()
+            .filter(|(t, c, to)| t == table && c.len() == 1 && tables::EXPORTED.iter().any(|(e, _)| e == to))
+            .map(|(_, c, _)| c[0].as_str())
+            .chain(columns.iter().any(|c| c == "id").then_some("id"))
+            .collect();
+        let has_company = columns.iter().any(|c| c == "company_id");
+        let skipped: Vec<&str> = tables::skipped(table).collect();
         let encrypted = tables::encrypted(table);
         let mut batch: Vec<String> = Vec::new();
         let mut batch_cols: Vec<String> = Vec::new();
@@ -913,6 +1006,17 @@ async fn apply_rows(
                 {
                     continue;
                 }
+                if has_company {
+                    row.insert("company_id".into(), json!(ctx.id));
+                }
+                for c in &refs {
+                    if row.get(*c).is_some_and(|v| !v.is_null() && !ours(v)) {
+                        return Err(Refusal { code: "invalid_record", detail: name.clone() }.into());
+                    }
+                }
+                for c in &skipped {
+                    row.insert(c.to_string(), Value::Null);
+                }
                 for c in &user_cols {
                     let Some(user) = row.get(*c).and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok()) else {
                         continue;
@@ -920,15 +1024,21 @@ async fn apply_rows(
                     let known = match users.get(&user) {
                         Some(known) => *known,
                         None => {
-                            let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
-                                .bind(user)
-                                .fetch_one(&mut *tx)
-                                .await?;
+                            // People this member shares a company with: probing any other id would tell who
+                            // has an account here, and show their name in the restored history.
+                            let known: bool = sqlx::query_scalar(
+                                "SELECT EXISTS (SELECT 1 FROM memberships a JOIN memberships b USING (company_id) \
+                                 WHERE a.user_id = $1 AND b.user_id = $2)",
+                            )
+                            .bind(ctx.auth.user_id)
+                            .bind(user)
+                            .fetch_one(&mut *tx)
+                            .await?;
                             *users.entry(user).or_insert(known)
                         }
                     };
                     if !known {
-                        row.insert(c.to_string(), Value::Null); // a member of another server
+                        row.insert(c.to_string(), Value::Null); // someone else, or of another server
                     }
                 }
                 for c in &encrypted {
@@ -1041,5 +1151,21 @@ mod tests {
         assert_eq!(v["other"], x.to_string(), "ids not in the backup stay");
         assert_eq!(v["nested"][0][b.to_string()], b.to_string(), "map keys too");
         assert_eq!(v["file"], format!("files/expenses/attachment_enc/{a}.pdf"), "entry names are not ids");
+    }
+
+    /// More parts than a restore takes fail the export with a clear reason, instead of making a backup that
+    /// cannot be restored.
+    #[tokio::test]
+    async fn exports_stop_at_the_part_limit() {
+        let dir = std::env::temp_dir().join(format!("fiscenvo-parts-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A 1-byte limit: every entry starts a part of its own.
+        let mut w = Some(PartsWriter::new(&dir, 1, Zeroizing::new("a long backup passphrase".into())));
+        for i in 0..archive::MAX_PARTS {
+            add(&mut w, format!("files/{i}"), vec![1]).await.unwrap();
+        }
+        let err = add(&mut w, "files/one-more".into(), vec![1]).await.unwrap_err();
+        assert!(matches!(err, AppError::Api { code: "too_many_parts", .. }), "{err:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

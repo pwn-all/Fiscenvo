@@ -105,12 +105,17 @@ and refuses with a reason:
 | Check | Refusal |
 | ----- | ------- |
 | Each file is a zip with a `manifest.json` that opens with the password | `not_a_backup`, `wrong_password` |
-| The manifest's HMAC is valid (format and version known) | `manifest_altered`, `newer_version` |
+| The manifest's HMAC is valid (format and version known) and within the [limits](#limits) | `manifest_altered`, `newer_version` |
 | All parts carry the same manifest, and each part holds exactly the entries the manifest lists for it | `mixed_backups`, `unknown_part` |
 | Every part `1..NN` is present | `missing_part` (with the part numbers) |
 | Every entry decrypts (AE-2 authentication code) and has the listed size and SHA-256 | `entry_altered` (with the entry name) |
 | The backup's schema is not newer than this server's | `newer_version` |
 | Sales documents are what the app stores: each row's kind is its document's, only issued documents carry payments, payments are dated, positive and in cents (a file re-signed by someone holding the password still passes the checks above) | `invalid_record` (with the entry name) |
+| While restoring: every row gets a new id, and a reference to another record (a foreign key) points to a record of this backup, never to one of another company | `invalid_record` (with the entry name) |
+
+Whoever picks a backup password can sign a file, so the restore trusts nothing in it beyond the checks: every
+row's `company_id` is set to the restoring company whatever the file says, and the columns a backup leaves
+out (`excluded`) are cleared.
 
 Each refusal is written to the audit log as `data.import_refused` with its reason. Payments inside filed
 VAT periods are not refused here: the backup brings its own filed returns, and its payments were checked
@@ -131,7 +136,9 @@ returns, refuses them).
 **Only into an empty company.** A restore never merges into a company in use: the server refuses with
 `company_not_empty` when the company has any record. Rows a new company gets on first use (module
 settings, the main stock location, deadline reminders sent) are replaced; its own history is kept.
-References to members who are not on this server are cleared (for example who decided an approval).
+References to people the restoring member shares no company with are cleared (for example who decided an
+approval, when that person is on another server or never worked with them): keeping any account the file
+names would let a file probe which accounts exist and show their names in the history.
 
 The JSON backup of earlier versions (`format: "fiscenvo/backup"`, `version: 1`) is still restored by
 `POST /import/backup` (Settings → Import / Export → Backup file from an earlier version): customers, invoices and
@@ -155,6 +162,22 @@ activity (hourly housekeeping). Uploaded parts are stored the same way and copie
 the check. The restore keeps a map of old to new ids in memory (about 64 bytes per record).
 
 Temporary disk space needed: the size of the backup, on the instance that runs the job.
+
+## Limits
+
+A file anyone can sign must not exhaust the server, so a restore refuses (`manifest_altered`) a manifest
+beyond these bounds before reading anything else, and the upload stops at its cap:
+
+| What | Limit | Why |
+| ---- | ----- | --- |
+| Parts | 256 (`backup/archive.rs` `MAX_PARTS`); an export that would need more fails with `too_many_parts` | A restore keeps every part open; the browser uploads up to 256 files |
+| One entry | 64 MiB uncompressed (`ENTRY_MAX`) | It is read into memory to check its SHA-256; an export writes data entries of about 4 MiB and files of a few MiB, so more is a zip bomb |
+| Argon2id of the manifest | `p` 1–8, `t` 1–10, `m_kib` from `8 × p` to 256 MiB, salt 16–64 bytes; exports clamp the server's own parameters to these | Memory and time per check. It runs once per check (every part must carry the same signed manifest) and waits for a slot of the server's KDF concurrency (one per CPU, shared with sign-ins) |
+| Uploads waiting for a restore | 4096 chunks (16 GiB) per member, across companies, until the jobs are deleted or expire (`413 backup_too_large`) | They are stored in the shared database |
+| Jobs | One running export, check or restore per company; starting one is atomic (`409 backup_running`) | A double click would otherwise start the same job twice (sharing its scratch files) or two exports at once |
+
+A backup larger than 16 GiB can still be opened with 7-Zip and the backup password, but not restored through
+the app.
 
 ## Endpoints
 

@@ -61,20 +61,26 @@ pub fn data_dir() -> Option<PathBuf> {
     data_dir_for(std::env::consts::OS, |name| std::env::var_os(name).map(PathBuf::from))
 }
 
-/// Writes a file whole (a temporary file renamed over it), readable by the user only.
+/// Writes a file whole (a temporary file of its own renamed over it), readable by the user only.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    let mut file = open.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    tmp.push(format!(".{}.tmp", crypto::hex(&crypto::random_bytes::<8>())));
+    let write = || {
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut file = open.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    };
+    let done = write();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// Creates the folder (and its parents) and makes it private to the user on Unix.
@@ -334,9 +340,13 @@ async fn get_access(State(st): State<AppState>, auth: Auth, Query(q): Query<Acce
     })))
 }
 
-/// The CA certificate, to install on this computer or hand to another device (it is public).
-async fn ca_download(State(st): State<AppState>, _auth: Auth) -> AppResult<axum::response::Response> {
+/// The CA certificate, to install on this computer or hand to another device (it is public once the install
+/// is open to the network; before that only the owner makes it, as `get_access` does).
+async fn ca_download(State(st): State<AppState>, auth: Auth) -> AppResult<axum::response::Response> {
     let dir = local_dir(&st)?;
+    if load(dir)?.access != Access::Network && !first_owner(&st, auth.user_id).await? {
+        return Err(AppError::forbidden());
+    }
     let lan = lan::Lan::detect().ok_or_else(AppError::not_found)?;
     let der = network_ca(dir, &lan).await?;
     let headers = [
@@ -443,8 +453,12 @@ mod desktop {
             std::fs::create_dir_all(path.parent().expect("inside tmp"))?;
             std::fs::write(path, Web::get(&name).expect("listed").data)?;
         }
-        if std::fs::rename(&tmp, &web).is_err() && web.join("index.html").is_file() {
+        if let Err(e) = std::fs::rename(&tmp, &web) {
             let _ = std::fs::remove_dir_all(&tmp);
+            // Unless another process just unpacked the same build there, nothing would be served.
+            if !web.join("index.html").is_file() {
+                return Err(e);
+            }
         }
         Ok(web)
     }
@@ -665,6 +679,9 @@ mod desktop {
 
     /// Opens the default browser; on a Linux machine without a desktop it only logs the address.
     pub fn open_browser(url: &str) {
+        if url.is_empty() {
+            return; // the running install's address is unknown
+        }
         #[cfg(target_os = "macos")]
         let mut cmd = std::process::Command::new("open");
         #[cfg(windows)]
@@ -676,7 +693,13 @@ mod desktop {
             return;
         }
         cmd.arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-        std::thread::spawn(move || cmd.status());
+        // Started before returning (the program may end right after); only the wait is left to a thread.
+        match cmd.spawn() {
+            Ok(mut opener) => {
+                std::thread::spawn(move || opener.wait());
+            }
+            Err(e) => tracing::warn!("local mode: cannot open the browser ({e}); open {url}"),
+        }
     }
 
     /// Ctrl+C, or the terminal window closed, or the user logging out or the computer shutting down.

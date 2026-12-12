@@ -325,10 +325,11 @@ Fiscenvo restarts itself with the new setting.
 
 - On first use Fiscenvo makes a certificate authority (CA) for this install (ECDSA P-256, 10 years) in `lan/`
   of the data folder; its key `lan/ca.key` (0600) never leaves the folder. The server certificate (397 days)
-  names `<computer>`, `<computer>.local` and the computer's private network address. It is made again when
+  names `<computer>.local` and the computer's private network address. It is made again when
   the name or address changes, and 30 days before it ends.
-- **The CA is name-constrained**: it can only vouch for `<computer>`, `<computer>.local` and private IPv4
-  ranges (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10). Someone who copied its key still could not
+- **The CA is name-constrained**: it can only vouch for `<computer>.local` (and names under it) and private
+  IPv4 ranges (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10). Never the bare `<computer>`: a constraint
+  covers every name under it, so a computer called `dev` or `ae` would get a CA valid for `*.dev` or `*.ae`. Someone who copied its key still could not
   use it for any other website on the devices that trust it (tested against rustls/webpki; browsers and
   operating systems enforce name constraints too). Renaming the computer makes a new CA, which devices
   trust again; remove the old one from them.
@@ -345,7 +346,11 @@ Fiscenvo restarts itself with the new setting.
   Chrome, Safari and Firefox; it has not yet been tried on real devices.
 - The system may ask whether Fiscenvo may accept connections: allow private networks only.
 - Limits: one network address (the one the system uses towards the internet; a VPN can change it), and
-  devices that cannot find `.local` names use the IP address. The certificate page needs the port above
+  devices that cannot find `.local` names use the IP address. At most 64 TLS handshakes run at once (each
+  within 10 seconds); further connections wait in the system's queue, so a device flooding the port with idle
+  connections cannot use up Fiscenvo's file handles (256 by default on macOS), which the database needs too.
+- Before network access is on, only the install's first account gets the CA (`GET /api/local/ca.crt`): it
+  names the computer. The certificate page needs the port above
   Fiscenvo's to be free; otherwise download the certificate in the panel.
 
 ### Backups in local mode

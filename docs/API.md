@@ -814,7 +814,7 @@ tokens cannot reach them.
 | GET | `/api/local` (no auth) | – | `{ first_run }`: `true` while a local install has no account (the welcome screen); always `false` on a server |
 | GET | `/api/local/access` | – | `{ access: "local" \| "network" \| "internet", public_url, url, local_url, can_change, totp, data_dir, network }` |
 | PUT | `/api/local/access` | `{ access, public_url?, password }` | `200 { url }`, then the server restarts at `url` |
-| GET | `/api/local/ca.crt` | – | The install's CA certificate (DER, `application/x-x509-ca-cert`) |
+| GET | `/api/local/ca.crt` | – | The install's CA certificate (DER, `application/x-x509-ca-cert`): to the first account, and to everyone while network access is on (`403 forbidden` otherwise; `404` when the computer's name cannot be a network name) |
 
 - `can_change` is `true` for the install's first account only; `PUT` answers `403 forbidden` to anyone else.
   `data_dir` (the data folder's path) is `null` for them.
@@ -1222,13 +1222,13 @@ token_not_allowed`). Jobs run in the background and belong to the member who sta
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/backup` | – | admin+ | `{empty: boolean, jobs: BackupJob[]}`: whether this company may receive a restore, and this member's jobs here |
-| POST | `/api/companies/:cid/backup/export` | `{password, zip_password, part_size_mb}` | admin+ | `202 BackupJob` (`kind: "export"`). `password` is the account password (`422 password: invalid`); `zip_password` encrypts the parts (12–256 characters, not a common or guessable password: `422 zip_password: too_short \| too_common`); `part_size_mb` 1–4096 (the app offers 100, 250, 500, 1000). Audited as `data.exported` (`format: "full"`). `409 backup_running` while another job of the company runs |
+| POST | `/api/companies/:cid/backup/export` | `{password, zip_password, part_size_mb}` | admin+ | `202 BackupJob` (`kind: "export"`). `password` is the account password (`422 password: invalid`); `zip_password` encrypts the parts (12–256 characters, not a common or guessable password: `422 zip_password: too_short \| too_common`); `part_size_mb` 1–4096 (the app offers 100, 250, 500, 1000); a backup that would need more than 256 parts fails with `too_many_parts` (choose a larger part size). Audited as `data.exported` (`format: "full"`). `409 backup_running` while another job of the company runs (also when two requests start one at once) |
 | GET | `/api/companies/:cid/backup/jobs/:id` | – | admin+ | `BackupJob` |
 | GET | `/api/companies/:cid/backup/jobs/:id/parts/:n` | – | admin+ | The part (`application/zip`, named `<company>-<date>-part-01-of-NN.zip`). Deleted once sent completely: `410 part_downloaded` afterwards |
 | DELETE | `/api/companies/:cid/backup/jobs/:id` | – | admin+ | `204`; a running job stops |
-| POST | `/api/companies/:cid/backup/restore` | – | owner | `201 BackupJob` (`kind: "restore"`, `status: "uploading"`) |
-| POST | `/api/companies/:cid/backup/jobs/:id/chunks` | `{file, seq, data}` | owner | `204`. `file`: the uploaded file's number (1–256, any order of parts); `seq`: the chunk's position in it (from 0); `data`: base64, at most 4 MiB decoded |
-| POST | `/api/companies/:cid/backup/jobs/:id/run` | `{password, dry_run}` | owner | `202 BackupJob`. `dry_run: true` checks everything and fills `info.summary`; `dry_run: false` (after a successful check) restores. `409 company_not_empty` when the company has records, `409 not_checked` before a check |
+| POST | `/api/companies/:cid/backup/restore` | – | owner | `201 BackupJob` (`kind: "restore"`, `status: "uploading"`); `409 backup_running` while another job of the company runs |
+| POST | `/api/companies/:cid/backup/jobs/:id/chunks` | `{file, seq, data}` | owner | `204`. `file`: the uploaded file's number (1–256, any order of parts); `seq`: the chunk's position in it (0–4095); `data`: base64, at most 4 MiB decoded. `409 not_uploading` once a check or restore runs. `413 backup_too_large` when this member's restore uploads (all companies, until they expire or are deleted) already hold 4096 chunks (16 GiB); sending a chunk again replaces it |
+| POST | `/api/companies/:cid/backup/jobs/:id/run` | `{password, dry_run}` | owner | `202 BackupJob`. `dry_run: true` checks everything and fills `info.summary`; `dry_run: false` (after a successful check) restores. `409 company_not_empty` when the company has records, `409 not_checked` before a check, `409 backup_running` while another job of the company runs or this one was started or changed meanwhile |
 
 ```ts
 type BackupJob = {
@@ -1247,7 +1247,7 @@ type BackupJob = {
     progress?: number; restored?: number;
     // failed
     error?: "wrong_password" | "missing_part" | "entry_altered" | "manifest_altered" | "not_a_backup" | "mixed_backups" | "invalid_record"
-          | "unknown_part" | "newer_version" | "company_not_empty" | "key_rotated" | "interrupted" | "internal";
+          | "unknown_part" | "newer_version" | "company_not_empty" | "key_rotated" | "too_many_parts" | "interrupted" | "internal";
     detail?: string;                              // missing part numbers, or the altered or invalid entry's name
   };
 };

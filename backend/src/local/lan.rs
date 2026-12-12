@@ -85,9 +85,10 @@ impl Lan {
         format!("http://{host}:{}/", port.saturating_add(1))
     }
 
-    /// The names in the server certificate.
+    /// The names in the server certificate. Never the bare host label: a name constraint `dev` would let the
+    /// CA vouch for every `*.dev` website.
     pub fn names(&self) -> Vec<String> {
-        let mut names = vec![self.host.clone(), format!("{}.local", self.host)];
+        let mut names = vec![format!("{}.local", self.host)];
         names.extend(self.ip.map(|ip| ip.to_string()));
         names
     }
@@ -144,7 +145,7 @@ fn ca_params(host: &str, key: &KeyPair) -> CertificateParams {
     p.distinguished_name.push(DnType::CommonName, format!("Fiscenvo on {host} ({id})"));
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let names = [host.to_string(), format!("{host}.local")].map(GeneralSubtree::DnsName);
+    let names = [GeneralSubtree::DnsName(format!("{host}.local"))];
     let nets = PRIVATE_V4.map(|(net, mask)| GeneralSubtree::IpAddress(CidrSubnet::V4(net, mask)));
     p.name_constraints = Some(NameConstraints {
         permitted_subtrees: names.into_iter().chain(nets).collect(),
@@ -178,8 +179,13 @@ fn ca(dir: &Path, host: &str) -> io::Result<(Vec<u8>, KeyPair)> {
     Ok((cert.der().to_vec(), key))
 }
 
+/// One request at a time makes or reads `lan/`: two making the CA at once could leave one's key with the
+/// other's certificate.
+static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The CA certificate (DER) for this computer's name, made if needed.
 pub fn ca_cert(dir: &Path, host: &str) -> io::Result<Vec<u8>> {
+    let _files = FILES.lock().unwrap_or_else(|e| e.into_inner());
     Ok(ca(dir, host)?.0)
 }
 
@@ -187,6 +193,7 @@ pub fn ca_cert(dir: &Path, host: &str) -> io::Result<Vec<u8>> {
 /// again when the names change (another network address) or within 30 days of its end. Returns it with the
 /// CA certificate.
 pub fn tls(dir: &Path, lan: &Lan) -> io::Result<(Arc<ServerConfig>, Vec<u8>)> {
+    let _files = FILES.lock().unwrap_or_else(|e| e.into_inner());
     let (ca_der, ca_key) = ca(dir, &lan.host)?;
     let path = dir.join("lan");
     let names = lan.names();
@@ -232,8 +239,12 @@ pub fn tls(dir: &Path, lan: &Lan) -> io::Result<(Arc<ServerConfig>, Vec<u8>)> {
     Ok((Arc::new(config), ca_der))
 }
 
-/// Accepts TLS connections from the network. Handshakes run side by side, each within 10 seconds, so a
-/// client that never finishes one holds up nobody else.
+/// Handshakes in progress at once. Further connections wait in the system's queue, so a flood of idle
+/// sockets cannot use up the process's file handles (256 by default on macOS), which the database needs too.
+const HANDSHAKES: usize = 64;
+
+/// Accepts TLS connections from the network. Handshakes run side by side (up to `HANDSHAKES`), each within
+/// 10 seconds, so a client that never finishes one holds up nobody else for long.
 pub struct TlsListener {
     incoming: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
     addr: SocketAddr,
@@ -245,15 +256,19 @@ impl TlsListener {
         let addr = tcp.local_addr()?;
         let (tx, incoming) = tokio::sync::mpsc::channel(64);
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let slots = Arc::new(tokio::sync::Semaphore::new(HANDSHAKES));
         let accepting = tokio::spawn(async move {
             loop {
+                let Ok(slot) = slots.clone().acquire_owned().await else { return };
                 let Ok((stream, peer)) = tcp.accept().await else {
                     tokio::time::sleep(Duration::from_millis(50)).await; // e.g. out of file handles
                     continue;
                 };
                 let (acceptor, tx) = (acceptor.clone(), tx.clone());
                 tokio::spawn(async move {
-                    if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                    let handshake = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await;
+                    drop(slot);
+                    if let Ok(Ok(tls)) = handshake {
                         let _ = tx.send((tls, peer)).await;
                     }
                 });
@@ -410,7 +425,7 @@ mod tests {
             assert!(!private_v4(ip.parse().unwrap()), "{ip}");
         }
         let lan = Lan { host: "office".into(), ip: Some(Ipv4Addr::new(192, 168, 1, 20)) };
-        assert_eq!(lan.names(), ["office", "office.local", "192.168.1.20"]);
+        assert_eq!(lan.names(), ["office.local", "192.168.1.20"]);
         assert_eq!(lan.url(23_456), "https://office.local:23456");
         assert_eq!(lan.ip_url(23_456).as_deref(), Some("https://192.168.1.20:23456"));
         assert_eq!(lan.page_url(23_456), "http://192.168.1.20:23457/");
@@ -456,10 +471,11 @@ mod tests {
             }
         }
         // Devices that trust the CA accept the server at its name and its address.
-        for name in ["office.local", "office", "192.168.1.20"] {
+        for name in ["office.local", "192.168.1.20"] {
             check(&ca, &leaf, name).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
         assert!(check(&ca, &leaf, "books.example.ae").is_err());
+        assert!(check(&ca, &leaf, "office").is_err(), "the bare label is not a name of this computer");
 
         // The same names: the same certificates. Another address: a new server certificate, the same CA.
         let (_, again) = tls(&dir, &office([192, 168, 1, 20])).unwrap();
@@ -491,6 +507,37 @@ mod tests {
         // Another computer name: a new CA (its constraints name the computer).
         let (_, renamed) = tls(&dir, &Lan { host: "laptop".into(), ip: None }).unwrap();
         assert_ne!(renamed, ca);
+
+        // A computer named like a top-level domain: its CA still vouches for nothing under that domain.
+        let (_, dev) = tls(&dir, &Lan { host: "dev".into(), ip: None }).unwrap();
+        let key = KeyPair::from_pem(&std::fs::read_to_string(dir.join("lan/ca.key")).unwrap()).unwrap();
+        let issuer = Issuer::new(ca_params("dev", &key), &key);
+        for name in ["web.dev", "dev"] {
+            let mut p = CertificateParams::new(vec![name.to_string()]).unwrap();
+            p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            let forged = p.signed_by(&KeyPair::generate().unwrap(), &issuer).unwrap();
+            assert!(check(&dev, forged.der(), name).is_err(), "{name}");
+        }
+        check(&dev, &std::fs::read(dir.join("lan/server.crt")).unwrap(), "dev.local").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_ca_is_made_once_when_asked_at_once() {
+        let dir = std::env::temp_dir().join(format!("einv-lan-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let made: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let asks: Vec<_> = (0..8).map(|_| s.spawn(|| ca_cert(&dir, "office").unwrap())).collect();
+            asks.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        assert!(made.iter().all(|der| *der == made[0]), "one CA");
+        // Its key on disk is the one in its certificate.
+        let key = KeyPair::from_pem(&std::fs::read_to_string(dir.join("lan/ca.key")).unwrap()).unwrap();
+        let cert = std::fs::read(dir.join("lan/ca.crt")).unwrap();
+        assert_eq!(cert, made[0]);
+        assert!(cert.windows(key.public_key_raw().len()).any(|w| w == key.public_key_raw()));
+        let names: Vec<_> = std::fs::read_dir(dir.join("lan")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(names.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")), "{names:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -540,6 +587,40 @@ mod tests {
         assert_eq!(res.headers()[header::CONTENT_TYPE], "application/x-x509-ca-cert");
         assert_eq!(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap(), ca);
         assert_eq!(page.oneshot(get("/api/me")).await.unwrap().headers()[header::LOCATION], "/");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshakes_in_progress_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("einv-lan-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (config, ca) = tls(&dir, &office([192, 168, 1, 20])).unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        let listener = TlsListener::new(tcp, config).unwrap();
+        tokio::spawn(axum::serve(listener, tls_app(app).into_make_service_with_connect_info::<Peer>()).into_future());
+
+        // Idle sockets fill every handshake slot: the next client waits in the system's queue...
+        let mut idle = Vec::new();
+        for _ in 0..HANDSHAKES {
+            idle.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca)).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut waiting = Box::pin(connector.connect(ServerName::try_from("office.local").unwrap(), stream));
+        assert!(tokio::time::timeout(Duration::from_millis(500), &mut waiting).await.is_err(), "no free slot");
+        // ...and gets one as soon as an idle socket goes away.
+        drop(idle.pop());
+        tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

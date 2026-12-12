@@ -94,8 +94,8 @@ async fn export(b: &mut Browser, base: &str, part_mb: u64) -> Vec<(String, Vec<u
     out
 }
 
-/// Uploads `parts` (in 3 chunks each, any order) and runs the check or the restore.
-async fn restore(b: &mut Browser, base: &str, parts: &[Vec<u8>], password: &str, apply: bool) -> Value {
+/// Starts a restore and uploads `parts` (in 3 chunks each); returns the job id.
+async fn upload(b: &mut Browser, base: &str, parts: &[Vec<u8>]) -> String {
     let job = b.ok("POST", &format!("{base}/backup/restore"), None).await;
     let id = job["id"].as_str().unwrap().to_string();
     for (i, part) in parts.iter().enumerate() {
@@ -110,6 +110,12 @@ async fn restore(b: &mut Browser, base: &str, parts: &[Vec<u8>], password: &str,
             .await;
         }
     }
+    id
+}
+
+/// Uploads `parts` (any order) and runs the check or the restore.
+async fn restore(b: &mut Browser, base: &str, parts: &[Vec<u8>], password: &str, apply: bool) -> Value {
+    let id = upload(b, base, parts).await;
     let run = |dry: bool| json!({ "password": password, "dry_run": dry });
     b.ok("POST", &format!("{base}/backup/jobs/{id}/run"), Some(run(true))).await;
     let checked = wait(b, base, &id).await;
@@ -118,6 +124,29 @@ async fn restore(b: &mut Browser, base: &str, parts: &[Vec<u8>], password: &str,
     }
     b.ok("POST", &format!("{base}/backup/jobs/{id}/run"), Some(run(false))).await;
     wait(b, base, &id).await
+}
+
+/// The same request twice at once (a double click): both answers, the successful one first.
+async fn twice(b: &Browser, path: &str, body: Value) -> Vec<(StatusCode, Value)> {
+    let send = || async {
+        let res = tower::ServiceExt::oneshot(b.app.clone(), b.request("POST", path, &body.to_string(), true)).await;
+        let res = res.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    };
+    let (x, y) = tokio::join!(send(), send());
+    let mut out = vec![x, y];
+    out.sort_by_key(|(status, _)| *status);
+    out
+}
+
+/// The name of the first entry of the backup under `prefix`.
+fn entry(parts: &[Vec<u8>], prefix: &str) -> String {
+    let (dir, paths) = scratch(parts);
+    let m = PartsReader::open(&paths, ZIP_PW).unwrap().manifest;
+    std::fs::remove_dir_all(dir).unwrap();
+    m.entries.into_iter().find(|e| e.name.starts_with(prefix)).unwrap().name
 }
 
 fn scratch(parts: &[Vec<u8>]) -> (PathBuf, Vec<PathBuf>) {
@@ -606,16 +635,7 @@ async fn full_backup_round_trip() {
     assert_eq!(refused(&j).1, "manifest_altered", "{j}");
     // Re-signed with the password, the file passes the integrity checks, but records are still checked:
     // an invoice row holding a credit note's document is refused.
-    let (dir, paths) = scratch(&parts);
-    let first = PartsReader::open(&paths, ZIP_PW)
-        .unwrap()
-        .manifest
-        .entries
-        .into_iter()
-        .find(|e| e.name.starts_with("data/invoices/"))
-        .unwrap()
-        .name;
-    std::fs::remove_dir_all(dir).unwrap();
+    let first = entry(&parts, "data/invoices/");
     let invalid = resign(&parts, &first, |b| {
         String::from_utf8(b).unwrap().replacen("\"kind\":\"invoice\"", "\"kind\":\"credit_note\"", 1).into_bytes()
     });
@@ -639,6 +659,67 @@ async fn full_backup_round_trip() {
             .await
             .unwrap();
     assert_eq!(audit, 5, "refusals are audited");
+
+    // A file re-signed with the password lands in the restoring company only: rows naming another company
+    // are brought in, references to another company's records refused, people the member shares no company
+    // with cleared (an existence oracle otherwise, and their name would show in the history).
+    let company = |base: &str| base.rsplit('/').next().unwrap().parse::<Uuid>().unwrap();
+    let victim = fresh(&mut ceo, "Victim Trading LLC").await;
+    let mut stranger = Browser::new(&app);
+    stranger.register("Omar", &format!("backup-other-{run}@falcon.ae"), PW).await;
+    let stranger_id = stranger.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    let crafted = resign(&parts, &entry(&parts, "data/customers/"), |b| {
+        let rows = String::from_utf8(b).unwrap();
+        let (own, deleter) = (format!("\"company_id\":\"{cid}\""), format!("\"deleted_by\":{me}"));
+        assert!(rows.contains(&own) && rows.contains(&deleter), "{rows}");
+        rows.replace(&own, &format!("\"company_id\":\"{}\"", company(&victim)))
+            .replace(&deleter, &format!("\"deleted_by\":\"{stranger_id}\""))
+            .into_bytes()
+    });
+    let copy = fresh(&mut ceo, "Falcon Copy LLC").await;
+    let j = restore(&mut ceo, &copy, &crafted, ZIP_PW, true).await;
+    assert_eq!(j["status"], "restored", "{j}");
+    let count = |sql: &'static str, company: Uuid| {
+        let db = db.clone();
+        async move { sqlx::query_scalar::<_, i64>(sql).bind(company).fetch_one(&db).await.unwrap() }
+    };
+    assert_eq!(count("SELECT count(*) FROM customers WHERE company_id = $1", company(&victim)).await, 0);
+    assert!(count("SELECT count(*) FROM customers WHERE company_id = $1", company(&copy)).await >= 2);
+    assert_eq!(count("SELECT count(deleted_by) FROM customers WHERE company_id = $1", company(&copy)).await, 0);
+    let item = json!({ "name": "Their paper", "sku": "TP1", "item_type": "G", "unit_code": "H87", "price": "1",
+                       "hs_code": "480256", "cost": "1", "track_stock": true, "tax_category": "S" });
+    let theirs = ceo.ok("POST", &format!("{victim}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let movements = entry(&parts, "data/stock_movements/");
+    let crafted = resign(&parts, &movements, |b| {
+        let rows = String::from_utf8(b).unwrap();
+        let ours = format!("\"item_id\":\"{paper}\"");
+        assert!(rows.contains(&ours), "{rows}");
+        rows.replace(&ours, &format!("\"item_id\":\"{theirs}\"")).into_bytes()
+    });
+    let copy = fresh(&mut ceo, "Falcon Copy Two LLC").await;
+    let j = restore(&mut ceo, &copy, &crafted, ZIP_PW, true).await;
+    assert_eq!((refused(&j).1.as_str(), j["info"]["detail"].as_str()), ("invalid_record", Some(movements.as_str())));
+    let attached: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_movements WHERE item_id = $1")
+        .bind(theirs.parse::<Uuid>().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(attached, 0);
+
+    // One job runs per company, also when two requests start one at once (a double click).
+    let started =
+        twice(&ceo, &put("backup/export"), json!({ "password": PW, "zip_password": ZIP_PW, "part_size_mb": 1 })).await;
+    assert_eq!((started[0].0, started[1].0), (StatusCode::ACCEPTED, StatusCode::CONFLICT), "{started:?}");
+    assert_eq!(started[1].1["error"], "backup_running");
+    let id = started[0].1["id"].as_str().unwrap().to_string();
+    assert_eq!(wait(&mut ceo, &base, &id).await["status"], "ready");
+    ceo.ok("DELETE", &format!("{base}/backup/jobs/{id}"), None).await;
+    let id = upload(&mut ceo, &target, &parts).await;
+    let checks =
+        twice(&ceo, &format!("{target}/backup/jobs/{id}/run"), json!({ "password": ZIP_PW, "dry_run": true })).await;
+    assert_eq!((checks[0].0, checks[1].0), (StatusCode::ACCEPTED, StatusCode::CONFLICT), "{checks:?}");
+    assert_eq!(wait(&mut ceo, &target, &id).await["status"], "checked");
+    ceo.ok("DELETE", &format!("{target}/backup/jobs/{id}"), None).await;
 
     // --- Dry run, then restore into the new, empty company (parts in reverse order) -----------------------
     ceo.ok("GET", &format!("{target}/stock/locations"), None).await; // a default row a new company gets on first use
@@ -694,6 +775,33 @@ async fn full_backup_round_trip() {
     // The finished restore stays listed for the member until it expires.
     let page = ceo.ok("GET", &format!("{target}/backup"), None).await;
     assert!(page["jobs"].as_array().unwrap().iter().any(|j| j["status"] == "restored"));
+
+    // A member's uploads waiting for a restore hold at most 4096 chunks (16 GiB) of the shared database.
+    let id = upload(&mut ceo, &target, &parts[..1]).await;
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM backup_chunks c JOIN backup_jobs j ON j.id = c.job_id \
+         WHERE j.user_id = $1 AND j.kind = 'restore' AND j.expires_at > now()",
+    )
+    .bind(me.as_str().unwrap().parse::<Uuid>().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO backup_chunks (job_id, part, seq, bytes) SELECT $1, 2, s, '\\x00' FROM generate_series(1, $2) s",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .bind(4096 - held)
+    .execute(&db)
+    .await
+    .unwrap();
+    let chunks = format!("{target}/backup/jobs/{id}/chunks");
+    let chunk = |file: i32| json!({ "file": file, "seq": 0, "data": "AA==" });
+    let (status, err) = ceo.call("POST", &chunks, Some(chunk(3))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("backup_too_large")), "{err}");
+    ceo.ok("POST", &chunks, Some(chunk(1))).await; // a chunk sent again replaces itself
+    ceo.ok("DELETE", &format!("{target}/backup/jobs/{id}"), None).await;
+    let id = upload(&mut ceo, &target, &parts[..1]).await;
+    ceo.ok("DELETE", &format!("{target}/backup/jobs/{id}"), None).await;
 }
 
 /// A new invoice for the first customer of a company.

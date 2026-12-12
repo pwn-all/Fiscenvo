@@ -92,6 +92,11 @@ impl Guard {
         Ok(inserted == 1)
     }
 
+    /// A slot of the KDF concurrency, for Argon2id that does not run through `derive_keys`.
+    pub async fn kdf_permit(&self) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
+        self.kdf.acquire().await.map_err(|_| AppError::internal("kdf semaphore closed"))
+    }
+
     /// Deletes expired counters and signatures (hourly housekeeping).
     pub async fn purge(&self) {
         let _ = sqlx::query("DELETE FROM rate_limits WHERE expires_at < now()").execute(&self.db).await;
@@ -101,7 +106,7 @@ impl Guard {
 
 /// Runs Argon2id off the async runtime, bounded to the number of CPUs.
 pub async fn derive_keys(st: &AppState, password: &str, salt: &[u8], params: KdfParams) -> AppResult<PasswordKeys> {
-    let _permit = st.guard.kdf.acquire().await.map_err(|_| AppError::internal("kdf semaphore closed"))?;
+    let _permit = st.guard.kdf_permit().await?;
     let (password, salt) = (zeroize::Zeroizing::new(password.to_string()), salt.to_vec());
     tokio::task::spawn_blocking(move || crypto::derive_password_keys(&password, &salt, params))
         .await
