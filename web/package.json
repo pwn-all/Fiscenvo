@@ -9,7 +9,7 @@
 		"build": "vite build",
 		"preview": "vite preview",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-		"test": "tsc --ignoreConfig --noCheck --outDir .svelte-kit/selfcheck --module nodenext --moduleResolution nodenext --target es2022 --rewriteRelativeImportExtensions src/lib/selfcheck.test.ts && node --test .svelte-kit/selfcheck/selfcheck.test.js",
+		"test": "tsc --ignoreConfig --noCheck --outDir .svelte-kit/selfcheck --rootDir src/lib --module nodenext --moduleResolution nodenext --target es2022 --rewriteRelativeImportExtensions src/lib/selfcheck.test.ts && node --test .svelte-kit/selfcheck/selfcheck.test.js",
 		"predev": "node scripts/ocr-assets.mjs",
 		"prebuild": "node scripts/ocr-assets.mjs"
 	},
