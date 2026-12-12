@@ -767,7 +767,7 @@ its default), and a failure prints the input and reproduces from the fixed seed.
 | XML attacks on UBL, CAMT.053 and Tally: XXE (`file://`, `http://`), parameter entities, billion laughs, quadratic blowup, 200,000-deep nesting, 1 MB attributes, 50,000 attributes behind a quote in a comment, CDATA, namespace look-alikes | `fuzz_xml_attacks` | corpus |
 | GS1 barcodes; dates, times, IBAN, TRN, BIC, email, phone, amounts | `fuzz_gs1`, `fuzz_dates_and_identifiers` | 5,000 each |
 | PDF active content, file type sniffing, data URLs (receipts, CVs, logos, audio) | `fuzz_pdf_active`, `fuzz_file_sniff`, `fuzz_data_urls` | 3,000 / 2,000 / 3,000 |
-| The guard before the PDF reader: brackets in strings, escaped strings, hex strings and comments, object streams behind `#` escapes, a `%obj` comment, `(stream)`, `stream` and a lone CR, uncompressed or with a predictor, a Flate stream that does not inflate, a 65 MB Flate bomb | `fuzz_pdf_reader_guard` | corpus |
+| The guard before the PDF reader: brackets in strings, escaped strings, hex strings and comments, object streams behind `#` escapes, a `%obj` comment, `(stream)`, `stream` and a lone CR, uncompressed or with a predictor, a Flate stream that does not inflate, malformed ASCII85 or ASCIIHex before Flate, a 65 MB Flate bomb (also behind ASCIIHex) | `fuzz_pdf_reader_guard` | corpus |
 | Polyglots and type confusion: PDF/ZIP, PDF/HTML, PNG with a script after the image, JPEG with a payload in EXIF, GIFAR, SVG with script, HTML named `.pdf`, `.docm` and `.xlsx`/`.docx` with a VBA project (also behind 1 MiB of padding, a character reference or UTF-16 content types), encrypted PDFs, `/Launch` and `/EmbeddedFile` behind `#` escapes or in compressed object streams (also behind a `%obj` comment, `(stream)` or `endstream`) | `fuzz_file_polyglots` | corpus |
 | Full backup: signed manifest, mutated parts on disk | `fuzz_backup_manifest`, `fuzz_backup_parts` | 2,000 / 300 |
 | Zip tricks: `../../x`, absolute, `C:\`, NUL and RTL names, symlinks, unlisted entries, a part given twice or from another backup, huge declared sizes, sizes that do not match, 65,535 claimed entries, nested zips, a 64 MiB zip bomb, encrypted entries | `fuzz_zip_attacks` | corpus |
@@ -794,9 +794,10 @@ What the tests established and the code now enforces:
   the PDF reader (bundles, signature requests) share one tokenizer: strings, comments and stream data are opaque,
   names are compared with `#xx` decoded, and every `stream` a reader may start data at (the line
   after the keyword, or a reader's fallback to the first `stream` past the dictionary) is checked with every
-  name back to the last stream boundary. The guard refuses nesting past 64 (also brackets a reader sent into a
-  comment or a string would see), a Flate stream that does not inflate (also one wrapped in ASCII85 or hex:
-  rare, save the file again as a PDF), and an object stream that is not plain Flate or holds a stream.
+  name back to the last stream boundary. ASCIIHex and ASCII85 before Flate are decoded as the reader does,
+  under the same budget. The guard refuses nesting past 64 (also brackets a reader sent into a comment or a
+  string would see), a Flate stream that does not decode, and an object stream that is not Flate (behind
+  ASCIIHex or ASCII85 at most) or holds a stream.
 - **XML attribute cap.** The count of attributes per element skips comments, CDATA and processing
   instructions, so a quote in one (`<!-- Seller's copy -->`) cannot hide an attribute flood from it.
 - **Amounts at the edge of `Decimal`.** Bank statements and Tally exports read amounts beyond 10^13 as

@@ -979,11 +979,13 @@ pub(crate) fn names(bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
 }
 
 /// What the dictionary of a stream may say about its data.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct StreamDict {
     pub objstm: bool,
     pub flate: bool,
-    /// Another filter, `Crypt` or `DecodeParms`: the data is not plain zlib.
+    /// ASCIIHex (`true`) and ASCII85 (`false`) before Flate, in their order (at most two).
+    pub ascii: Vec<bool>,
+    /// Another filter (also one of those after Flate), `Crypt` or `DecodeParms`: `decode` cannot read the data.
     pub other: bool,
 }
 
@@ -1007,24 +1009,99 @@ pub(crate) fn streams(pdf: &[u8]) -> impl Iterator<Item = (StreamDict, &[u8])> {
         if w != window {
             (window, dict, at) = (w, StreamDict::default(), w.checked_sub(1).map_or(0, |i| bounds[i]));
         }
+        // Readers take the abbreviated filter names in any stream's dictionary too.
         for n in names(&pdf[at..kw]) {
-            dict.objstm |= n == b"ObjStm";
-            dict.flate |= n == b"FlateDecode";
-            dict.other |= n != b"FlateDecode" && (n.ends_with(b"Decode") || n == b"Crypt" || n == b"DecodeParms");
+            let first = !dict.flate && dict.ascii.len() < 2;
+            match n.as_slice() {
+                b"ObjStm" => dict.objstm = true,
+                b"FlateDecode" | b"Fl" => dict.flate = true,
+                b"ASCIIHexDecode" | b"AHx" if first => dict.ascii.push(true),
+                b"ASCII85Decode" | b"A85" if first => dict.ascii.push(false),
+                n => {
+                    dict.other |= n.ends_with(b"Decode")
+                        || matches!(
+                            n,
+                            b"AHx" | b"A85" | b"LZW" | b"RL" | b"CCF" | b"DCT" | b"Crypt" | b"DecodeParms" | b"DP"
+                        )
+                }
+            }
         }
         at = kw + 6;
         // Kept across keywords: a run of them on one line is not searched again for its end.
         if line <= at {
             line = next_line(pdf, at);
         }
-        Some((dict, &pdf[line..]))
+        Some((dict.clone(), &pdf[line..]))
     })
+}
+
+const WHITE: &[u8] = b"\x00\t\n\x0c\r ";
+
+/// ASCIIHex data up to its `>` (whitespace skipped, an odd last digit as if followed by 0), and the bytes read.
+/// Some writers leave the `>` out: `endstream` ends it too (a reader that reads on fails on its letters).
+fn ascii_hex(data: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let end = (0..data.len()).find(|&i| data[i] == b'>' || data[i..].starts_with(b"endstream"))?;
+    let digits = data[..end].iter().filter(|c| !WHITE.contains(c)).map(|c| (*c as char).to_digit(16).map(|d| d as u8));
+    let digits: Vec<u8> = digits.collect::<Option<_>>()?;
+    Some((digits.chunks(2).map(|p| p[0] << 4 | p.get(1).unwrap_or(&0)).collect(), end + 1))
+}
+
+/// ASCII85 data up to its `~` (whitespace skipped, `z` for four zero bytes), and the bytes read. As hayro reads it:
+/// a group of one character, a value past 32 bits or any other character is an error.
+fn ascii85(data: &[u8]) -> Option<(Vec<u8>, usize)> {
+    fn flush(group: &mut Vec<u8>, out: &mut Vec<u8>) -> Option<()> {
+        match group.len() {
+            0 => return Some(()),
+            1 => return None,
+            _ => {}
+        }
+        // A short group is padded with `u`, and gives one byte less than its characters.
+        let value = (0..5)
+            .try_fold(0u32, |v, i| v.checked_mul(85)?.checked_add(u32::from(group.get(i).unwrap_or(&b'u') - b'!')))?;
+        out.extend_from_slice(&value.to_be_bytes()[..group.len().saturating_sub(1)]);
+        group.clear();
+        Some(())
+    }
+    let (mut out, mut group) = (Vec::new(), Vec::with_capacity(5));
+    for (i, &c) in data.iter().enumerate() {
+        match c {
+            b'!'..=b'u' => {
+                group.push(c);
+                if group.len() == 5 {
+                    flush(&mut group, &mut out)?;
+                }
+            }
+            b'z' => {
+                flush(&mut group, &mut out)?;
+                out.extend_from_slice(&[0; 4]);
+            }
+            b'~' => {
+                flush(&mut group, &mut out)?;
+                return Some((out, i + 1));
+            }
+            _ if WHITE.contains(&c) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A stream's data decoded by its ASCIIHex and ASCII85 filters, then inflated if it is Flate, with the work
+/// (what is read and what comes out) charged to `budget`; `None` when it does not decode or the budget runs out.
+pub(crate) fn decode(d: &StreamDict, data: &[u8], budget: &mut u64) -> Option<Vec<u8>> {
+    let mut data = std::borrow::Cow::Borrowed(data);
+    for &hex in &d.ascii {
+        let (out, read) = if hex { ascii_hex(&data) } else { ascii85(&data) }?;
+        *budget = budget.checked_sub((out.len() + read) as u64)?;
+        data = out.into();
+    }
+    if d.flate { inflate(&data, budget) } else { Some(data.into_owned()) }
 }
 
 /// The zlib (or raw deflate) data at the start of `data` inflated as readers do, without its checksum (it ends
 /// itself); `None` when it is broken or the work would take `budget` past zero. The work is what comes out, what
 /// is read and a little per call, which bounds it on overlapping streams too.
-pub(crate) fn inflate(data: &[u8], budget: &mut u64) -> Option<Vec<u8>> {
+fn inflate(data: &[u8], budget: &mut u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let zlib = data.len() > 1
         && data[0] & 0x0F == 8
@@ -1039,8 +1116,9 @@ pub(crate) fn inflate(data: &[u8], budget: &mut u64) -> Option<Vec<u8>> {
 
 /// Whether an outside PDF may go to the PDF reader, which recurses into nested arrays and dictionaries and inflates
 /// streams without a limit: a crafted file would overflow the stack or fill the memory and stop the server. Nesting
-/// is counted as the reader tokenises, in the file and in its object streams; every Flate stream counts against
-/// the inflated size, and one that does not inflate, or an object stream that is not plain Flate, is refused.
+/// is counted as the reader tokenises, in the file and in its object streams; every Flate stream (also behind
+/// ASCIIHex or ASCII85) counts against the inflated size, and one that does not decode, or an object stream that
+/// is not Flate that way, is refused.
 // shortcut: streams compressed without Flate (LZW) are not inflated here, and an object the xref places inside a
 // stream's data is not seen; parse outside PDFs in a sandboxed process if such files ever reach this.
 pub fn embeddable(pdf: &[u8]) -> bool {
@@ -1051,7 +1129,7 @@ pub fn embeddable(pdf: &[u8]) -> bool {
             if !d.flate {
                 return !d.objstm;
             }
-            inflate(data, &mut budget).is_some_and(|plain| !d.objstm || (!d.other && shallow(&plain, true)))
+            decode(&d, data, &mut budget).is_some_and(|plain| !d.objstm || (!d.other && shallow(&plain, true)))
         })
 }
 
@@ -1252,6 +1330,19 @@ mod tests {
     use super::*;
     use crate::customers::CustomerData;
     use crate::invoices::Line;
+
+    #[test]
+    fn ascii_filters_decode_as_the_reader_does() {
+        assert_eq!(ascii85(b"9jqo^ z\n%K~>rest"), Some((b"Man \0\0\0\0\x0e".to_vec(), 11)));
+        assert_eq!(ascii85(b"!!!!!~>"), Some((vec![0; 4], 6)));
+        for bad in [b"9jqo^ v~>".as_slice(), b"9~>", b"s8W-\"~>", b"9jqo^"] {
+            assert_eq!(ascii85(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        assert_eq!(ascii_hex(b"48 65\n6c6C6f7>>"), Some((b"Hellop".to_vec(), 14)));
+        assert_eq!(ascii_hex(b"4865\nendstream"), Some((b"He".to_vec(), 6)), "no `>`");
+        assert_eq!(ascii_hex(b"4g>"), None);
+        assert_eq!(ascii_hex(b"48"), None, "no end");
+    }
 
     #[test]
     fn long_invoice_with_arabic_buyer_spans_pages() {

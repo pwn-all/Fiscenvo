@@ -837,6 +837,35 @@ mod files {
         with_objects(&[out])
     }
 
+    /// A stream (an object stream when `objstm`) of `body` in zlib, then in ASCIIHex (`hex`) or ASCII85 broken
+    /// into lines, under abbreviated or full filter names.
+    fn ascii_flate(body: &[u8], objstm: bool, hex: bool) -> Vec<u8> {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(body).unwrap();
+        let data = z.finish().unwrap();
+        let (filter, mut text) = if hex {
+            ("[/AHx /Fl]", data.iter().map(|b| format!("{b:02X}")).collect::<String>())
+        } else {
+            let group = |c: &[u8]| {
+                let mut v = u32::from_be_bytes([c, &[0; 4][c.len()..]].concat().try_into().unwrap());
+                let mut g = [0u8; 5];
+                for x in g.iter_mut().rev() {
+                    *x = (v % 85) as u8 + b'!';
+                    v /= 85;
+                }
+                String::from_utf8(g[..=c.len()].to_vec()).unwrap()
+            };
+            ("[/ASCII85Decode /FlateDecode]", data.chunks(4).map(group).collect::<Vec<_>>().join("\n"))
+        };
+        text.push_str(if hex { ">" } else { "~>" });
+        let kind = if objstm { "/Type /ObjStm /N 1 /First 4 " } else { "" };
+        let o = format!(
+            "4 0 obj\n<< {kind}/Filter {filter} /Length {} >>\nstream\n{text}\nendstream\nendobj\n",
+            text.len()
+        );
+        with_objects(&[o.into_bytes()])
+    }
+
     /// The PDF reader's guard (`pdf::embeddable`) counts nesting as the reader does: not by brackets inside
     /// strings or comments, and inside object streams however their dictionary is written; a Flate stream that
     /// does not inflate is refused rather than counted as nothing.
@@ -885,6 +914,21 @@ mod files {
             with_objects(&[
                 b"4 0 obj\n<< /Filter /FlateDecode /Length 8 >>\nstream\nnot zlib\nendstream\nendobj\n".to_vec()
             ]),
+            // Behind ASCII85 or ASCIIHex: the nesting is still counted; malformed text or Flate is refused.
+            ascii_flate(nested.as_bytes(), true, false),
+            ascii_flate(nested.as_bytes(), true, true),
+            with_objects(&[
+                b"4 0 obj\n<< /Filter [/A85 /Fl] /Length 9 >>\nstream\n9jqo^ v~>\nendstream\nendobj\n".to_vec()
+            ]),
+            with_objects(&[
+                b"4 0 obj\n<< /Filter [/AHx /Fl] /Length 5 >>\nstream\n78 9G>\nendstream\nendobj\n".to_vec()
+            ]),
+            ascii_flate(b"", false, false).iter().map(|&c| if c == b'~' { b'v' } else { c }).collect(),
+            {
+                let p = ascii_flate(b"x", false, true);
+                let at = p.windows(4).position(|w| w == b"789C").unwrap();
+                [&p[..at], b"0000", &p[at + 4..]].concat()
+            },
         ];
         let passed: Vec<usize> = (0..refused.len()).filter(|i| embeddable(&refused[*i])).collect();
         assert!(passed.is_empty(), "these should be refused: {passed:?}");
@@ -896,7 +940,11 @@ mod files {
         let mut bomb = b"4 0 obj\n<< /Filter /FlateDecode >>\nstream\r".to_vec();
         bomb.extend_from_slice(&z.finish().unwrap());
         bomb.extend_from_slice(b"\nendstream\nendobj\n");
+        let hex: String =
+            bomb[bomb.iter().position(|c| *c == b'\r').unwrap() + 1..].iter().map(|b| format!("{b:02x}")).collect();
+        let hex = format!("4 0 obj\n<< /Filter [/ASCIIHexDecode /FlateDecode] >>\nstream\n{hex}>\nendstream\nendobj\n");
         assert!(!embeddable(&with_objects(&[bomb])), "a bomb behind stream and CR");
+        assert!(!embeddable(&with_objects(&[hex.into_bytes()])), "a bomb behind ASCIIHex");
         let benign = [
             PDF.to_vec(),
             obj(&deep(20)),
@@ -904,6 +952,16 @@ mod files {
             objstm(b"5 0 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "", "\r\n"),
             objstm(b"5 0 << /Kids [[1 2] [3 4]] >>", "", "\r"),
             with_objects(&[flate_object(4, b"BT /F1 12 Tf ([[[[ is text) Tj ET", false)]),
+            ascii_flate(b"BT /F1 12 Tf (Hello) Tj ET", false, false),
+            ascii_flate(b"BT /F1 12 Tf (Hello) Tj ET", false, true),
+            ascii_flate(b"5 0 << /Kids [[1 2] [3 4]] >>", true, false),
+            ascii_flate(b"5 0 << /Kids [[1 2] [3 4]] >>", true, true),
+            {
+                // Without the `>`, as some writers leave it out.
+                let p = ascii_flate(b"BT /F1 12 Tf (Hello) Tj ET", false, true);
+                let at = p.windows(11).position(|w| w == b">\nendstream").unwrap();
+                [&p[..at], &p[at + 1..]].concat()
+            },
         ];
         let refused: Vec<usize> = (0..benign.len()).filter(|i| !embeddable(&benign[*i])).collect();
         assert!(refused.is_empty(), "benign PDFs refused: {refused:?}");
@@ -1060,6 +1118,9 @@ mod files {
                 let at = p.windows(7).position(|w| w == b">>\nstre").unwrap() + 3;
                 [&p[..at], b"end", &p[at..]].concat()
             },
+            // Behind ASCII85 and Flate; LZW by its abbreviated name.
+            ascii_flate(b"5 0 << /S /JavaScript /JS (app.alert(1)) >>", true, false),
+            pdf(b"4 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /LZW /Length 3 >>\nstream\nabc\nendstream\nendobj\n"),
         ];
         let passed: Vec<usize> = (0..active.len()).filter(|i| !crate::recruit::pdf_active(&active[*i])).collect();
         assert!(passed.is_empty(), "active PDFs passed: {passed:?}");
@@ -1070,6 +1131,7 @@ mod files {
             pdf(b"4 0 obj\n<< /JSON 1 /Launcher 2 /XFAX 3 >>\nendobj\n"),
             pdf(b"4 0 obj\n<< /Title (stream) /Subject (obj) %obj stream\n>>\nendobj\n"),
             objstm(b"5 0 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "%obj\n", "\r"),
+            ascii_flate(b"5 0 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", true, true),
         ];
         for (i, b) in benign.iter().enumerate() {
             assert!(!crate::recruit::pdf_active(b), "benign PDF {i} refused");

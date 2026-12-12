@@ -184,7 +184,7 @@ struct Application {
 /// file's object streams cannot be read, so it cannot be checked).
 const ACTIVE_NAMES: [&[u8]; 8] =
     [b"JavaScript", b"JS", b"Launch", b"EmbeddedFile", b"EmbeddedFiles", b"RichMedia", b"XFA", b"Encrypt"];
-/// The most work inflating a PDF's object streams (see `pdf::inflate`): more is a crafted file (a deflate bomb).
+/// The most work decoding a PDF's object streams (see `pdf::decode`): more is a crafted file (a deflate bomb).
 const OBJSTM_MAX: u64 = 32 * 1024 * 1024;
 
 /// Whether the PDF runs code or carries other files when it is opened: one of `ACTIVE_NAMES` as a name token,
@@ -200,7 +200,9 @@ pub fn pdf_active(bytes: &[u8]) -> bool {
     // A plain object stream was read with the rest of the file.
     active(bytes)
         || crate::pdf::streams(bytes).any(|(d, data)| {
-            d.objstm && (d.other || (d.flate && crate::pdf::inflate(data, &mut budget).is_none_or(|out| active(&out))))
+            let filtered = d.flate || !d.ascii.is_empty();
+            d.objstm
+                && (d.other || (filtered && crate::pdf::decode(&d, data, &mut budget).is_none_or(|out| active(&out))))
         })
 }
 
