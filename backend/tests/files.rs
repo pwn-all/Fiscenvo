@@ -285,7 +285,7 @@ async fn files_workspace() {
         "search spans folders"
     );
     assert_eq!(names(&omar.ok("GET", &at("files"), None).await), ["offer.png"], "the top level lists its own files");
-    // A member who cannot see sales keeps an existing customer link but cannot add one.
+    // A member who cannot see sales keeps an existing customer link (without seeing it) but cannot add one.
     ceo.ok("PUT", &at(&format!("members/{omar_id}/access")), Some(json!({ "access": { "sales": "none" } }))).await;
     let kept = omar
         .ok(
@@ -296,7 +296,9 @@ async fn files_workspace() {
             ),
         )
         .await;
-    assert_eq!(kept["links"][0]["label"], "Oasis Retail");
+    // The link stays on the file, out of sight of a member who cannot see the customer (its name is sales data).
+    assert_eq!(kept["links"], json!([]));
+    assert_eq!(ceo.ok("GET", &at(&format!("files/{offer_id}")), None).await["links"][0]["label"], "Oasis Retail");
     let other = sid(
         &ceo.ok(
             "POST",
@@ -563,6 +565,10 @@ async fn files_workspace() {
         )
         .await;
     wait_mail(&inbox, "Trade licence 2027").await;
+    // Automation rules hear once that a request was fulfilled, on its first file.
+    let rule = json!({ "name": "Fulfilled", "object": "file", "event": "request_fulfilled",
+                       "actions": [{ "kind": "notify", "members": [ceo_id], "text": "{name} arrived" }] });
+    let rule = sid(&ceo.ok("POST", &at("automation-rules"), Some(rule)).await);
     let mails = || inbox.lock().unwrap().iter().map(|m| decode_mail(m)).filter(|m| m.contains("Reminder:")).count();
     assert_eq!(mails(), 0);
     let auto = ceo.ok("POST", &at("automation/run"), None).await;
@@ -596,6 +602,12 @@ async fn files_workspace() {
     assert_eq!(names(&received), ["licence.png"], "the junk upload is dropped");
     assert_eq!(received[0]["links"][0]["id"].as_str(), Some(oasis.as_str()), "linked to the contact asked");
     assert_eq!(received[0]["uploaded_by"], "Oasis Retail (upload link)");
+    for _ in 0..2 {
+        ceo.ok("POST", &at("automation/run"), None).await;
+    }
+    let runs = ceo.ok("GET", &at(&format!("automation-rules/{rule}")), None).await["runs"].clone();
+    assert_eq!(runs.as_array().map(Vec::len), Some(1), "{runs}");
+    assert_eq!((runs[0]["status"].as_str(), runs[0]["record_id"].as_str()), (Some("ok"), received[0]["id"].as_str()));
     let refused: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'file.request_upload_refused'",
     )

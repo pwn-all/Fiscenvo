@@ -5,10 +5,13 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { get, post } from '#lib/api.ts';
-	import { canWrite, errorText, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { Supplier } from '#lib/suppliers.ts';
 	import Icon from '#lib/components/Icon.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import CustomFields from '#lib/components/CustomFields.svelte';
+	import type { Values } from '#lib/custom.ts';
 
 	const cid = $derived(page.params.cid!);
 	let items = $state<Supplier[] | null>(null);
@@ -30,16 +33,30 @@
 
 	const shown = $derived((items ?? []).filter((s) => `${s.name} ${s.trn ?? ''}`.toLowerCase().includes(q.trim().toLowerCase())));
 
+	// A profile whose required custom fields are not filled yet: asked for before it is created.
+	let pending = $state<object | null>(null);
+	let custom = $state<Values>({});
+	let customErrors = $state<Record<string, string>>({});
+
 	/** Opens a profile, creating it first for a supplier known only from orders and purchases. */
 	async function openSupplier(s: Supplier | null) {
 		if (s?.id) return goto(`/c/${cid}/suppliers/${s.id}`);
+		const body = s ? { name: s.name, trn: s.trn, email: s.email, country: s.country } : { name: q.trim() || t('sup.new') };
+		await create(body);
+	}
+	async function create(body: object, fields?: Values) {
 		busy = true;
 		try {
-			const body = s ? { name: s.name, trn: s.trn, email: s.email, country: s.country } : { name: q.trim() || t('sup.new') };
-			const made = await post<Supplier>(`/api/companies/${cid}/suppliers`, body);
+			const made = await post<Supplier>(`/api/companies/${cid}/suppliers`, fields ? { ...body, custom_fields: fields } : body);
+			pending = null;
 			await goto(`/c/${cid}/suppliers/${made.id}`);
 		} catch (e) {
-			toastError(e);
+			const errs = fieldErrors(e);
+			if (Object.keys(errs).some((k) => k.startsWith('custom_fields.'))) {
+				if (!pending) custom = {};
+				pending = body;
+				customErrors = errs;
+			} else toastError(e);
 		} finally {
 			busy = false;
 		}
@@ -98,6 +115,23 @@
 		{/if}
 	</section>
 </div>
+
+<Modal open={!!pending} title={t('sup.new')} onclose={() => (pending = null)}>
+	<form
+		class="stack"
+		novalidate
+		onsubmit={(e) => {
+			e.preventDefault();
+			if (pending) create(pending, $state.snapshot(custom));
+		}}
+	>
+		<CustomFields {cid} record="supplier" bind:values={custom} errors={customErrors} fresh idp="supn-cf" />
+		<div class="row end">
+			<button type="button" class="btn ghost" onclick={() => (pending = null)}>{t('common.cancel')}</button>
+			<button class="btn primary" disabled={busy}>{busy ? t('common.loading') : t('common.save')}</button>
+		</div>
+	</form>
+</Modal>
 
 <style>
 	.search {

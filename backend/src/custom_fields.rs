@@ -1,6 +1,6 @@
 //! Custom fields (docs/CUSTOMIZATION.md): extra fields an owner or admin defines for customers, items, sales
-//! documents (invoices, credit notes, quotes), purchases (expenses, purchase orders), projects, deals and
-//! employees.
+//! documents (invoices, credit notes, quotes, sales orders), delivery notes, purchases (expenses, purchase
+//! orders), supplier profiles, projects, deals, employees (in Payroll and in People) and files.
 //!
 //! - **Definitions** are a company setting, sealed in `custom_fields` (one document per company).
 //! - **Values** live in each record's own sealed document (`custom_fields`), so key rotation, the full
@@ -36,9 +36,13 @@ use crate::validate::{self as v, Errors, Input};
 /// A record's values: field key → value (string, decimal string, `YYYY-MM-DD`, bool, list or record id).
 pub type Values = BTreeMap<String, Value>;
 
-/// Record types fields are defined for. Suppliers are no record of their own (docs/PURCHASING.md): their
-/// fields go on purchases; a supplier kept as a contact uses contact (customer) fields.
-pub const RECORDS: &[&str] = &["customer", "item", "sales", "purchase", "project", "deal", "employee"];
+/// Record types fields are defined for. A supplier profile (suppliers.rs) has supplier fields; a supplier kept as
+/// a contact (self-billing) uses contact (customer) fields.
+pub const RECORDS: &[&str] =
+    &["customer", "item", "sales", "delivery", "purchase", "supplier", "project", "deal", "employee", "file"];
+/// Record types whose fields can be printed: sales documents (with the document facts), delivery notes (the
+/// same), items (under the line and as PINT AE item attributes).
+const PRINTED: &[&str] = &["sales", "delivery", "item"];
 pub const TYPES: &[&str] = &["text", "number", "date", "yes_no", "choice", "multi_choice", "link", "email", "url"];
 /// What a link field points to: a record of these objects, or a member.
 pub const LINKS: &[&str] =
@@ -50,9 +54,11 @@ const MAX_OPTIONS: usize = 50;
 pub struct Object {
     pub key: &'static str,
     pub table: &'static str,
-    /// The record type its fields are defined for.
+    /// The record type its fields are defined for; `NONE` for objects only automation rules know (no fields).
     pub record: &'static str,
     pub area: Area,
+    /// Other areas its records show, which a member needs a view of too (a delivery note's stock location).
+    pub also: &'static [Area],
     /// Lowest role that reads / changes it (employees: owners and admins, as the payroll pages).
     pub read_role: Role,
     pub write_role: Role,
@@ -73,7 +79,26 @@ const fn object(
     columns: &'static [&'static str],
     history: Option<&'static str>,
 ) -> Object {
-    Object { key, table, record, area, read_role: Role::Viewer, write_role: Role::Accountant, live, columns, history }
+    Object {
+        key,
+        table,
+        record,
+        area,
+        also: &[],
+        read_role: Role::Viewer,
+        write_role: Role::Accountant,
+        live,
+        columns,
+        history,
+    }
+}
+
+/// `Object::record` of objects without custom fields.
+pub const NONE: &str = "";
+
+/// Owners and admins only, as the payroll, People and attendance pages.
+const fn admins(o: Object) -> Object {
+    Object { read_role: Role::Admin, write_role: Role::Admin, ..o }
 }
 
 pub const OBJECTS: &[Object] = &[
@@ -109,10 +134,48 @@ pub const OBJECTS: &[Object] = &[
     ),
     object("project", "projects", "project", Area::Projects, "", &[], None),
     object("deal", "crm_deals", "deal", Area::Crm, " AND deleted_at IS NULL", &[], None),
+    admins(object("employee", "employees", "employee", Area::Payroll, "", &[], None)),
+    // The same employee as People (HR) shows it, without the pay: its own area, the same fields.
+    admins(object("person", "employees", "employee", Area::People, "", &["user_id"], None)),
+    object("sales_order", "sales_orders", "sales", Area::Sales, "", &["status", "number", "quote_id"], None),
     Object {
-        read_role: Role::Admin,
-        write_role: Role::Admin,
-        ..object("employee", "employees", "employee", Area::Payroll, "", &[], None)
+        also: &[Area::Inventory],
+        ..object(
+            "delivery_note",
+            "delivery_notes",
+            "delivery",
+            Area::Sales,
+            "",
+            &["status", "number", "sales_order_id"],
+            None,
+        )
+    },
+    object("supplier", "suppliers", "supplier", Area::Purchases, "", &[], None),
+    // Files are also limited per folder: `visible`.
+    object("file", "files", "file", Area::Files, " AND deleted_at IS NULL", &["folder_id"], None),
+    // Only automation rules know these (their events, docs/CUSTOMIZATION.md): no custom fields.
+    admins(object("leave", "leave_requests", NONE, Area::Attendance, "", &["status", "employee_id"], None)),
+    admins(object("timesheet", "attendance_timesheets", NONE, Area::Attendance, "", &["employee_id", "month"], None)),
+    admins(object(
+        "applicant",
+        "applicants",
+        NONE,
+        Area::People,
+        " AND data IS NOT NULL",
+        &["status", "stage", "job_id"],
+        None,
+    )),
+    Object {
+        also: &[Area::Bank],
+        ..object(
+            "payment_batch",
+            "payment_batches",
+            NONE,
+            Area::Purchases,
+            "",
+            &["status", "number", "account_id"],
+            None,
+        )
     },
 ];
 
@@ -123,7 +186,14 @@ pub fn object_of(key: &str) -> Option<&'static Object> {
 /// The member's role and access reach this object's records (`write`: to change them).
 pub fn allowed(ctx: &CompanyCtx, o: &Object, write: bool) -> AppResult<()> {
     ctx.require(if write { o.write_role } else { o.read_role })?;
-    ctx.need(o.area, write)
+    ctx.need(o.area, write)?;
+    o.also.iter().try_for_each(|a| ctx.need(*a, false))
+}
+
+/// One record of an object is visible to this member: files also need their folder (files.rs), the rest only
+/// `allowed`.
+pub async fn visible(st: &AppState, ctx: &CompanyCtx, o: &Object, id: Uuid) -> AppResult<bool> {
+    if o.key == "file" { crate::files::visible(st, ctx, id).await } else { Ok(true) }
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +320,7 @@ pub fn check_defs(defs: &mut Defs, old: &Defs) -> AppResult<()> {
         } else {
             f.link = None;
         }
-        if f.print && !["sales", "item"].contains(&f.record.as_str()) {
+        if f.print && !PRINTED.contains(&f.record.as_str()) {
             e.add(format!("{p}print"), "not_supported");
         }
         if let Some(d) = f.default.take() {
@@ -410,6 +480,13 @@ pub fn apply(defs: &Defs, record: &str, values: &mut Values, mode: &Mode) -> Err
         }
     }
     e
+}
+
+/// The values a record the app makes from another one carries over (a quote's sales order, an order's
+/// invoice): the fields of `record` that still exist, normalised; anything else is dropped, and a missing
+/// required field never refuses it (docs/CUSTOMIZATION.md "Values").
+pub fn copied(defs: &Defs, record: &str, values: &Values) -> Values {
+    values.iter().filter_map(|(k, v)| Some((k.clone(), clean(defs.field(record, k)?, v).ok()??))).collect()
 }
 
 /// Keys whose value differs between two versions.
@@ -574,42 +651,78 @@ fn row_json(ctx: &CompanyCtx, o: &Object, r: &sqlx::postgres::PgRow) -> AppResul
     Ok(doc)
 }
 
-/// A record as automation rules see it: its document, plaintext columns (number, status) and, for sales
-/// documents and expenses, totals (an invoice also `payment_status` and `days_overdue`).
-pub async fn record_json(st: &AppState, ctx: &CompanyCtx, o: &Object, id: Uuid) -> AppResult<Value> {
-    if o.key == "invoice" {
-        return Ok(invoice_json(&crate::invoices::load(st, ctx, id).await?, crate::invoices::today()));
-    }
-    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT id, data, created_at, updated_at, {} AS meta FROM {} WHERE id = $1 AND company_id = $2{}",
-        meta_sql(o),
-        o.table,
-        o.live
-    )))
-    .bind(id)
-    .bind(ctx.id)
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(AppError::not_found)?;
-    row_json(ctx, o, &r)
+/// The columns `row_json` reads (approved timesheets are never edited: no `updated_at`).
+fn select_sql(o: &Object) -> String {
+    let updated = if o.key == "timesheet" { "created_at AS updated_at" } else { "updated_at" };
+    format!("SELECT id, data, created_at, {updated}, {} AS meta FROM {}", meta_sql(o), o.table)
 }
 
-/// Every live record of an object, as `record_json` (scheduled rules).
+/// Leave and timesheets name their employee (`employee_name`) for rule texts.
+async fn with_employee(st: &AppState, ctx: &CompanyCtx, mut recs: Vec<Value>) -> AppResult<Vec<Value>> {
+    if recs.iter().all(|r| r["employee_id"].is_null()) {
+        return Ok(recs);
+    }
+    let names: BTreeMap<Uuid, String> =
+        crate::people::load_all(st, ctx).await?.into_iter().map(|p| (p.id, p.data.name)).collect();
+    for r in &mut recs {
+        let name = r["employee_id"].as_str().and_then(|s| s.parse().ok()).and_then(|id: Uuid| names.get(&id));
+        r["employee_name"] = json!(name);
+    }
+    Ok(recs)
+}
+
+/// A record as automation rules see it: its document, plaintext columns (number, status) and, for sales
+/// documents and expenses, totals (an invoice also `payment_status` and `days_overdue`). Sales orders and
+/// delivery notes as their pages show them (progress, invoice deadline), an employee in People without the pay.
+pub async fn record_json(st: &AppState, ctx: &CompanyCtx, o: &Object, id: Uuid) -> AppResult<Value> {
+    match o.key {
+        "invoice" => return Ok(invoice_json(&crate::invoices::load(st, ctx, id).await?, crate::invoices::today())),
+        "sales_order" | "delivery_note" => {
+            return crate::orders::rule_json(st, ctx, o.key, Some(id)).await?.pop().ok_or_else(AppError::not_found);
+        }
+        "person" => return crate::people::rule_json(st, ctx, Some(id)).await?.pop().ok_or_else(AppError::not_found),
+        _ => {}
+    }
+    if !visible(st, ctx, o, id).await? {
+        return Err(AppError::not_found());
+    }
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!("{} WHERE id = $1 AND company_id = $2{}", select_sql(o), o.live)))
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    Ok(with_employee(st, ctx, vec![row_json(ctx, o, &r)?]).await?.remove(0))
+}
+
+/// Every live record of an object, as `record_json` (scheduled rules); files only in folders this member sees.
 pub async fn all_json(st: &AppState, ctx: &CompanyCtx, o: &Object) -> AppResult<Vec<Value>> {
-    if o.key == "invoice" {
-        let today = crate::invoices::today();
-        return Ok(crate::invoices::load_all(st, ctx).await?.iter().map(|s| invoice_json(s, today)).collect());
+    match o.key {
+        "invoice" => {
+            let today = crate::invoices::today();
+            return Ok(crate::invoices::load_all(st, ctx).await?.iter().map(|s| invoice_json(s, today)).collect());
+        }
+        "sales_order" | "delivery_note" => return crate::orders::rule_json(st, ctx, o.key, None).await,
+        "person" => return crate::people::rule_json(st, ctx, None).await,
+        _ => {}
     }
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT id, data, created_at, updated_at, {} AS meta FROM {} WHERE company_id = $1{} ORDER BY created_at",
-        meta_sql(o),
-        o.table,
+        "{} WHERE company_id = $1{} ORDER BY created_at",
+        select_sql(o),
         o.live
     )))
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    rows.iter().map(|r| row_json(ctx, o, r)).collect()
+    let mut out = Vec::new();
+    for r in &rows {
+        let rec = row_json(ctx, o, r)?;
+        let id = rec["id"].as_str().and_then(|s| s.parse().ok()).unwrap_or_default();
+        if o.key != "file" || visible(st, ctx, o, id).await? {
+            out.push(rec);
+        }
+    }
+    with_employee(st, ctx, out).await
 }
 
 /// Sets some values of a record (`null` clears one) and, on a deal, its owner (`owner`): the write path of
@@ -625,6 +738,9 @@ pub async fn set_values(
     chain: &[Uuid],
 ) -> AppResult<Values> {
     allowed(ctx, o, true)?;
+    if o.record == NONE || !visible(st, ctx, o, id).await? {
+        return Err(AppError::not_found());
+    }
     let defs = load(st, ctx).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -821,19 +937,19 @@ fn obj(props: Value, required: &[&str]) -> Value {
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "get_custom_fields",
-        description: "The company's custom fields: key, record type (customer, item, sales, purchase, project, deal, employee), label, type, choices, whether required. Records show their values under custom_fields.",
+        description: "The company's custom fields: key, record type (customer, item, sales, delivery, purchase, supplier, project, deal, employee, file), label, type, choices, whether required. Records show their values under custom_fields.",
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || obj(json!({ "record": { "type": "string", "enum": RECORDS } }), &[]),
     },
     Tool {
         name: "set_custom_fields",
-        description: "Set custom field values on a record. object: customer, item, invoice (also credit notes), quote, expense, purchase_order, project, deal or employee. values: {field key: value}, null clears one; yes/no as true/false, dates YYYY-MM-DD, multi-choice as a list, links as the record id.",
+        description: "Set custom field values on a record. object: customer, item, invoice (also credit notes), quote, sales_order, delivery_note, expense, purchase_order, supplier, project, deal, employee (payroll), person (the same employee in People) or file. values: {field key: value}, null clears one; yes/no as true/false, dates YYYY-MM-DD, multi-choice as a list, links as the record id.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
             obj(
-                json!({ "object": { "type": "string", "enum": OBJECTS.iter().map(|o| o.key).collect::<Vec<_>>() },
+                json!({ "object": { "type": "string", "enum": OBJECTS.iter().filter(|o| o.record != NONE).map(|o| o.key).collect::<Vec<_>>() },
                         "id": { "type": "string" }, "values": { "type": "object" } }),
                 &["object", "id", "values"],
             )

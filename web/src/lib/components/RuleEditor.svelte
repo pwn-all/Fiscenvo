@@ -12,6 +12,7 @@
 	import type { Member } from '#lib/types.ts';
 	import {
 		ACTIONS,
+		DAYS,
 		EVENTS,
 		OBJECTS,
 		OPS,
@@ -124,7 +125,8 @@
 
 	function body(): RuleDef {
 		const def = $state.snapshot(form) as RuleDef;
-		def.days = def.event === 'overdue' ? Number(def.days) || 1 : null;
+		const range = DAYS[def.event];
+		def.days = range ? (def.days === null || def.days === undefined || String(def.days) === '' ? range[0] : Number(def.days)) : null;
 		def.weekday = def.event === 'weekly' ? Number(def.weekday) || 1 : null;
 		def.field = def.event === 'field_changed' ? def.field || null : null;
 		for (const a of def.actions) {
@@ -199,8 +201,8 @@
 				<Picker id="rl-event-{rule?.id ?? 'new'}" label={t('rl.event')} bind:value={form.event} options={eventOpts} error={errs.event} />
 				{#if form.event === 'field_changed'}
 					<Field id="rl-field-{rule?.id ?? 'new'}" label={t('rl.field')} bind:value={form.field} options={[{ value: '', label: t('rl.any_field') }, ...custom.map((f) => ({ value: f.key, label: labelOf(f, i18n.locale) }))]} error={errs.field} />
-				{:else if form.event === 'overdue'}
-					<Field id="rl-days-{rule?.id ?? 'new'}" label={t('rl.days')} type="number" min="1" max="365" bind:value={form.days} error={errs.days} />
+				{:else if DAYS[form.event]}
+					<Field id="rl-days-{rule?.id ?? 'new'}" label={t(form.event === 'invoice_due' ? 'rl.days_before' : 'rl.days')} type="number" min={String(DAYS[form.event]![0])} max={String(DAYS[form.event]![1])} bind:value={form.days} error={errs.days} />
 				{:else if form.event === 'weekly'}
 					<Field id="rl-weekday-{rule?.id ?? 'new'}" label={t('rl.weekday')} bind:value={form.weekday} options={weekdayOpts} error={errs.weekday} />
 				{/if}

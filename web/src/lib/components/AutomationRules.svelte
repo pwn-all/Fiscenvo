@@ -66,7 +66,7 @@
 	});
 
 	function status(r: Rule): string {
-		const parts = [`${tc('rl.obj', r.object)} ${r.event === 'overdue' && r.days ? t('rl.ev.overdue_n', { n: r.days }) : tc('rl.ev', r.event)}`];
+		const parts = [`${tc('rl.obj', r.object)} ${r.event === 'overdue' && r.days ? t('rl.ev.overdue_n', { n: r.days }) : r.event === 'invoice_due' && r.days !== null && r.days !== undefined ? t('rl.ev.invoice_due_n', { n: r.days }) : tc('rl.ev', r.event)}`];
 		if (r.saved_by_name) parts.push(t('rl.saved_by', { name: r.saved_by_name }));
 		const last = runs.find((x) => x.rule_id === r.id) ?? r.runs?.[0];
 		parts.push(last ? t('rl.last', { when: dateTime(last.at), status: tc('rl.status', last.status) }) : t('rl.never'));

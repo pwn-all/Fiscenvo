@@ -353,6 +353,12 @@ async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, a: &Applicant) ->
 }
 
 /// Changes an applicant under its row lock, so notes, interviews and edits never overwrite each other.
+/// An applicant's name (a file linked to them, files.rs); hidden from no one who reaches People.
+pub async fn applicant_name(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
+    let mut conn = st.db.acquire().await?;
+    Ok(load_applicant(&mut conn, ctx, id, false).await?.data.name)
+}
+
 async fn modify(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -775,16 +781,21 @@ async fn update(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let stage = check_applicant(&st, &ctx, &input).await?;
+    let mut moved = false;
     let a = modify(&st, &ctx, id, |a| {
         active(a)?;
         let d = &mut a.data;
         (d.name, d.email, d.phone, d.message, d.rating, d.offer) =
             (input.name, input.email, input.phone, input.message, input.rating, input.offer);
+        moved = a.stage != stage;
         (a.job_id, a.stage) = (input.job_id, stage);
         Ok(())
     })
     .await?;
     ctx.audit(&st.db, "recruitment.applicant_updated", json!({ "applicant_id": id, "stage": a.stage })).await;
+    if moved {
+        crate::rules::emit(&st, ctx.id, "applicant", id, "stage_changed", &[], &[]).await;
+    }
     Ok(Json(a.to_json(true)))
 }
 
@@ -1029,6 +1040,7 @@ async fn hire(
     active(&a)?;
     prefill(&mut p, &a.data, jobs.iter().find(|j| Some(j.id) == a.job_id).map(|j| &j.data));
     people::check_profile(&st, &ctx, None, &p).await?;
+    people::checked_fields(&st, &ctx, None, &mut p).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut a = load_applicant(&mut tx, &ctx, id, true).await?;
     active(&a)?;
@@ -1039,6 +1051,7 @@ async fn hire(
     save(&mut tx, &ctx, &a).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "recruitment.applicant_hired", json!({ "applicant_id": id, "employee_id": person.id })).await;
+    people::emit(&st, &ctx, person.id, "created", &[]).await;
     Ok((StatusCode::CREATED, Json(json!({ "applicant": a.to_json(true), "employee": person.to_json() })))
         .into_response())
 }

@@ -16,6 +16,12 @@
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import LotsEditor from '#lib/components/LotsEditor.svelte';
+	import CustomFields from '#lib/components/CustomFields.svelte';
+	import CustomValues from '#lib/components/CustomValues.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import type { Item, LotLine } from '#lib/items.ts';
+	import { display, fieldsOf, loadFields, type FieldDef, type Values } from '#lib/custom.ts';
 
 	const MAX_FILE = 2 * 1024 * 1024;
 	const cid = $derived(page.params.cid!);
@@ -49,6 +55,8 @@
 			proofUrl = null;
 			await load();
 			get<Locations>(`/api/companies/${company}/stock/locations`).then((l) => (locs = l), () => {});
+			get<Item[]>(`/api/companies/${company}/items`).then((x) => (catalogue = x), () => {});
+			loadFields(company).then((d) => (defs = fieldsOf(d, 'delivery')), () => {});
 			if (app.me?.companies.find((c) => c.id === company)?.has_logo) logo = await logoUrl(company);
 		});
 	});
@@ -77,7 +85,13 @@
 			deliverOpen = false;
 			toast(t('dlv.delivered_toast'));
 		} catch (err) {
-			deliverError = fieldErrors(err).date ? tc('v', fieldErrors(err).date) : errorText(err);
+			const fe = fieldErrors(err);
+			const lot = Object.entries(fe).find(([k]) => k.includes('.lots'));
+			deliverError = fe.date
+				? tc('v', fe.date)
+				: lot
+					? `${note?.lines[Number(lot[0].split('.')[1])]?.description ?? ''}: ${tc('v', lot[1])}`
+					: errorText(err);
 		} finally {
 			busy = null;
 		}
@@ -109,6 +123,17 @@
 	let editOpen = $state(false);
 	let order = $state<Order | null>(null);
 	let qty = $state<Record<number, string>>({});
+	let lots = $state<Record<number, LotLine[]>>({});
+	let custom = $state<Values>({});
+	let catalogue = $state<Item[]>([]);
+	let defs = $state<FieldDef[]>([]);
+	const names = $derived(Object.fromEntries(catalogue.map((x) => [x.id, x.name])));
+	// The note's fields marked "print", as its PDF shows them (links stay out: their names need another request).
+	const printed = $derived(
+		defs
+			.filter((f) => f.print && f.type !== 'link' && note?.custom_fields?.[f.key] !== undefined && note?.custom_fields?.[f.key] !== '')
+			.map((f) => ({ name: f.label, name_ar: f.label_ar, value: display(f, note!.custom_fields![f.key], (b) => (b ? 'Yes / نعم' : 'No / لا')) }))
+	);
 	let editErrors = $state<Record<string, string>>({});
 	async function openEdit() {
 		if (!note) return;
@@ -116,9 +141,17 @@
 		if (note.sales_order_id) {
 			order = await get<Order>(`/api/companies/${cid}/sales-orders/${note.sales_order_id}`).catch(() => null);
 			qty = Object.fromEntries(note.lines.map((l) => [l.line ?? 0, l.quantity]));
+			lots = Object.fromEntries(note.lines.map((l) => [l.line ?? 0, l.lots ?? []]));
+			custom = { ...(note.custom_fields ?? {}) };
 		}
 		editOpen = true;
 	}
+	const bins = $derived(locs?.locations.find((l) => l.id === note?.location_id)?.bins ?? []);
+	const stockOf = (itemId: string | null) => catalogue.find((x) => x.id === itemId && x.track_stock);
+	const lotsFor = (itemId: string | null) => {
+		const item = stockOf(itemId);
+		return !!item && ((item.tracking ?? 'none') !== 'none' || bins.length > 0);
+	};
 	async function saveForm(body: object) {
 		note = await put<Delivery>(base, body);
 		editOpen = false;
@@ -129,8 +162,10 @@
 		if (!note) return;
 		busy = 'edit';
 		try {
-			const lines = note.lines.map((l) => ({ line: l.line, quantity: (qty[l.line ?? 0] ?? '').trim() })).filter((l) => Number(l.quantity) > 0);
-			note = await put<Delivery>(base, { date: note.date, location_id: note.location_id ?? undefined, lines });
+			const lines = note.lines
+				.map((l) => ({ line: l.line, quantity: (qty[l.line ?? 0] ?? '').trim(), lots: $state.snapshot(lots[l.line ?? 0] ?? []) }))
+				.filter((l) => Number(l.quantity) > 0);
+			note = await put<Delivery>(base, { date: note.date, location_id: note.location_id ?? undefined, notes: note.notes ?? undefined, lines, custom_fields: $state.snapshot(custom) });
 			editOpen = false;
 			toast(t('dlv.saved_toast'));
 		} catch (err) {
@@ -234,7 +269,7 @@
 		{/if}
 
 		<div class="layout">
-			<DeliveryDocument {note} seller={app.company.profile} {logo} location={where} {proofUrl} />
+			<DeliveryDocument {note} seller={app.company.profile} {logo} location={where} {proofUrl} {names} fields={printed} />
 			<aside class="stack no-print">
 				<section class="card stack">
 					<h2>{t('dlv.proof')}</h2>
@@ -281,6 +316,8 @@
 				{#if note.status !== 'draft'}
 					<SendShare {cid} kind="delivery-note" id={note.id} number={note.number} customerEmail={note.customer?.email ?? null} />
 				{/if}
+				<CustomValues {cid} object="delivery_note" id={note.id} values={note.custom_fields} editable={canWrite()} onsaved={(v) => note && (note.custom_fields = v)} />
+				<LinkedFiles {cid} kind="delivery_note" id={note.id} />
 			</aside>
 		</div>
 
@@ -309,10 +346,31 @@
 										<td class="num">{remaining(l.line)}</td>
 										<td class="num qty"><input aria-label={t('dlv.quantity')} bind:value={qty[l.line ?? 0]} inputmode="decimal" dir="ltr" aria-invalid={!!editErrors[`lines.${i}.quantity`]} /></td>
 									</tr>
+									{#if lotsFor(l.item_id) && Number(qty[l.line ?? 0]) > 0}
+										<tr>
+											<td colspan="3">
+												<LotsEditor
+													{cid}
+													id="ed-lots-{i}"
+													item_id={l.item_id!}
+													tracking={stockOf(l.item_id)!.tracking ?? 'none'}
+													direction="out"
+													{bins}
+													quantity={qty[l.line ?? 0] ?? '0'}
+													bind:value={() => lots[l.line ?? 0] ?? [], (v) => (lots[l.line ?? 0] = v)}
+													location_id={note.location_id ?? undefined}
+													date={note.date}
+													errors={editErrors}
+													prefix="lines.{i}.lots"
+												/>
+											</td>
+										</tr>
+									{/if}
 								{/each}
 							</tbody>
 						</table>
 					</div>
+					<CustomFields {cid} record="delivery" bind:values={custom} errors={editErrors} idp="ed-cf" />
 					<div class="row end">
 						<button type="button" class="btn ghost" onclick={() => (editOpen = false)}>{t('common.cancel')}</button>
 						<button class="btn primary" disabled={!!busy}>{t('common.save')}</button>

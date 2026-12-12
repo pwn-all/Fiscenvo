@@ -608,13 +608,16 @@ read-only REST API key and the customer to bill in the plugin's settings
    **tax invoice for the advance**: issuing it makes the VAT on the advance due in that period (Federal
    Decree-Law No. 8 of 2017, Art. 25(7)). Its amount is held as a customer advance (account 2400) until it is
    deducted.
-3. **Deliver** makes a delivery note (`DN-00001`) with what is still to deliver; adjust the quantities and
-   **Mark delivered**: the goods leave stock at that location on that date. Record the **proof of delivery**:
-   who received the goods, when, and a photo or a signature drawn on the screen. A delivery note is not a
-   tax invoice.
+3. **Deliver** makes a delivery note (`DN-00001`) with what is still to deliver; adjust the quantities, name
+   the batches, serial numbers or bins to take if you want (serial-numbered goods must name each unit;
+   otherwise batches go first expiry first out, never an expired one) and **Mark delivered**: the goods leave
+   stock at that location on that date, a kit as its components. The note shows and prints which batches and
+   serial numbers left. Record the **proof of delivery**: who received the goods, when, and a photo or a
+   signature drawn on the screen. A delivery note is not a tax invoice.
 4. **Invoice delivered** drafts the invoice of the delivered goods and the services, with the delivery as
    its date of supply, less the advance still to deduct. Check it and issue it. Its goods do not leave stock
-   again.
+   again; it names the batches and serial numbers that left, and a credit note for returned goods takes the
+   same ones back.
 
 A delivery is a supply for VAT: the tax invoice is due within **14 days** (Art. 67(1); on the day itself for
 a consumer's simplified tax invoice). Orders, delivery notes, the notification bell and the report
@@ -628,26 +631,32 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
 Owners and admins tailor records and routine follow-ups in **Settings → Customize** (details:
 [CUSTOMIZATION.md](../CUSTOMIZATION.md)).
 
-- **Custom fields** add your own fields to customers, items, invoices/quotes/credit notes,
-  expenses/purchase orders, projects, CRM deals and employees: text, number, date, yes/no, a choice list,
+- **Custom fields** add your own fields to customers, items, invoices/quotes/credit notes/sales orders,
+  delivery notes, expenses/purchase orders, supplier profiles, projects, CRM deals, employees (shown in both
+  Payroll and People) and files: text, number, date, yes/no, a choice list,
   multiple choice, a link to another record or a team member, an email or a web address. Each has an
   English and an Arabic label, may be required, may have a default and a help text, and may show as a
   column (and filter) in the list. The fields appear in the forms and on each record's page, in the CSV
   exports and imports (columns `cf_<key>`), in the report builder and to the API and the assistant. Their
   values are encrypted with the rest of the record and come back with a full backup.
-- A sales field marked **Print on the document** appears with the document facts on the PDF; an item field
+- A sales or delivery field marked **Print on the document** appears with the document facts on the PDF (sales
+  orders and delivery notes too); an item field
   so marked appears under the line of issued invoices and travels in the e-invoice as an item attribute.
   What an issued invoice printed is frozen; its other fields can still be changed on its page.
 - **Automation rules** follow "when … and … then …": pick the record and the event (created, changed, a
-  field changed, issued, paid, overdue by some days, quote accepted, expense submitted or approved, deal
-  stage changed, below reorder point, every day or week), optional conditions on its fields, and up to ten
+  field changed, issued, paid, overdue by some days, quote accepted, sales order confirmed, goods delivered,
+  a delivery's invoice deadline near, expense submitted or approved, purchase order acknowledged by the
+  supplier, supplier payment batch approved or sent, deal or applicant stage changed, below reorder point, a
+  batch expiring, an employee document expiring, leave requested or approved, timesheet approved, a document
+  request fulfilled, every day or week), optional conditions on its fields, and up to ten
   actions: email the customer or team members, notify members in the bell, create a task, set a field,
   add a tag, assign an owner, call a webhook. **Try it on a record** shows what the rule would do without
   doing it, and the run log lists every run with its result.
 - Rules run each time a member opens the company (or a scheduler calls the automation endpoint), with the
   access of the person who last saved them: if that person leaves or loses access, the rule stops. A rule
   never runs on a change it made itself, and a company runs at most 100 rules an hour. There is no
-  scripting language.
+  scripting language. Emails and bell notices reach only members who may see the record (a delivery note
+  also needs inventory, an employee People, a file its folder).
 
 ---
 

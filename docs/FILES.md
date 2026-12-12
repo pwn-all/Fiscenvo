@@ -6,8 +6,8 @@ the files other modules already keep. Code: `backend/src/files/` (`mod.rs` the s
 links), web app `web/src/routes/c/[cid]/files`, the public page `web/src/routes/f/[id]`. Migration
 `0088_files.sql`.
 
-Employee documents and their expiry dates belong to the HR profiles; they can be linked into Files like any
-record (`employee` links).
+Employee documents and their expiry dates belong to the HR profiles; members who reach People see them in
+*From records* (below), and files can be linked to employees like any record (`employee` links).
 
 ## Access
 
@@ -40,7 +40,10 @@ answer 404. Files at the top level follow the files area alone.
 - **Versions**: uploading a replacement adds a version; every earlier version stays and can be downloaded.
   Versions are never deleted on their own.
 - **Rename, move, tag, date, describe, archive** (archived files leave the lists unless *Show archived* is on)
-  and **delete** to the 30-day trash ([API.md](API.md#trash-mandatory-recycle-bin)). A folder goes to the
+  and **delete** to the 30-day trash ([API.md](API.md#trash-mandatory-recycle-bin)).
+- **Custom fields** of files ([CUSTOMIZATION.md](CUSTOMIZATION.md), record type `file`): on upload and edit,
+  checked and sealed with the file's data; automation rules hear `file.created`, `updated` and
+  `request_fulfilled` (a document request's first file), and reach only members who see the file's folder. A folder goes to the
   trash only when empty; a file comes back from the trash only into a live folder it may still change.
 
 ### Search
@@ -54,17 +57,40 @@ PDFs by hand is neither cheap nor safe. A description written on the file is sea
 
 ### Links to records
 
-A file can be linked to customers and suppliers (contacts), invoices, expenses, employees, projects, deals and
-contracts. The record's page shows its files (customer, invoice, project, deal, contract, expense and employee
-views) and can add one, uploaded to the top level of Files and linked. Linking needs a view of the record's
-area (employees: payroll, so owners and admins); links already on a file stay when someone who cannot see
-that area edits it. The label is taken when linking, so search finds a file by its customer's name.
+A file can be linked to customers and suppliers kept as contacts, invoices, sales orders, delivery notes,
+expenses, supplier profiles, employees, applicants, projects, deals and contracts. The record's page shows its
+files (customer, invoice, sales order, delivery note, supplier, project, deal, contract, expense, employee in
+People and Payroll, applicant) and can add one, uploaded to the top level of Files and linked. The label is
+taken when linking, so search finds a file by its customer's name.
+
+A link respects both areas (Files, and the record's: `files::link_scope`):
+
+| Kind | Area | Also needs a view of |
+| ---- | ---- | -------------------- |
+| `customer`, `invoice`, `sales_order` | sales | – |
+| `delivery_note` | sales | inventory |
+| `expense`, `supplier` | purchases | – |
+| `employee`, `applicant` | people | – |
+| `project` | projects | – |
+| `deal`, `contract` | CRM | – |
+
+- **Linking** needs a view of every area of the kind (`403 area_restricted`).
+- **Seeing a link**: links to records of areas a member cannot see are left out of the files they are shown
+  (with their labels: a customer's name is sales data), out of search by label, and `?link=` lists nothing
+  for such a kind. Such links stay on the file when that member saves it.
+- **Personal data**: a file linked to an employee or an applicant is not shown at all to a member who does
+  not reach People (an accountant, an admin whose People access is None): not in lists, search, the trash or
+  its links, and `404` when asked for. Employees are HR's records (People), not Payroll's: a payroll-only
+  admin does not see them either.
 
 ### Files other modules keep
 
-*From records* lists, without copying them, the expense receipts (purchases), the document inbox (purchases)
-and contract files (CRM), each only for members who reach its area, and opens them through their own
-endpoints. Employee claim receipts are not listed: a claim is visible to its claimant and its approvers only.
+*From records* lists, without copying them, the expense receipts (purchases), the document inbox (purchases:
+documents uploaded there, sent from Files to create an expense, and the PDF invoices suppliers send through
+their portal, which land there through the inbox's own sealed insert), contract files (CRM) and employees'
+UAE documents with a file (`employee_document`, People: owners and admins who reach it), each only for members
+who reach its area, and opens them through their own endpoints. Employee claim receipts are not listed: a
+claim is visible to its claimant and its approvers only.
 
 ### Create an expense
 
@@ -229,10 +255,12 @@ All under `/api/companies/:cid/files`; the `files` area (reads need view, the re
 rules. Uploads, edits, versions, folders and links need an accountant or above.
 
 ```ts
-type RecordLink = { kind: "customer" | "invoice" | "expense" | "employee" | "project" | "deal" | "contract"; id: string; label: string };
+type RecordLink = { kind: "customer" | "invoice" | "sales_order" | "delivery_note" | "expense" | "supplier" | "employee"
+  | "applicant" | "project" | "deal" | "contract"; id: string; label: string };
 type FileItem = {
   id: string; folder_id: string | null; folder: string; name: string; tags: string[]; description: string | null;
-  date: string | null; links: RecordLink[]; archived: boolean; uploaded_by: string; mime: string; size: number;
+  date: string | null; links: RecordLink[] /* those the member sees */; archived: boolean; uploaded_by: string;
+  mime: string; size: number; custom_fields?: Record<string, unknown>;
   versions: number; version_id: string; keep_until: string | null; can_write: boolean; created_at: string; updated_at: string;
 };
 type Folder = { id: string; parent_id: string | null; name: string; path: string; area: Area | null; members: string[];
@@ -247,14 +275,14 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/files?folder=&q=&tag=&link=kind[:id]&from=&to=&archived=true&all=true` | – | `FileItem[]`: one folder's files (none: the top level), or a search across folders when `q`, `tag`, `link`, `from`, `to` or `all` is given |
-| POST | `/files` | `{folder_id?, filename, file: dataUrl, name?, tags?, date?, description?, links?: [{kind, id}]}` | `201 FileItem` (`422 file: file_type \| file_too_large`, `links.N: not_found`; `403 area_restricted` for a record area not seen) |
+| POST | `/files` | `{folder_id?, filename, file: dataUrl, name?, tags?, date?, description?, links?: [{kind, id}], custom_fields?}` | `201 FileItem` (`422 file: file_type \| file_too_large`, `links.N: not_found`, `custom_fields.<key>: …`; `403 area_restricted` for a record area not seen) |
 | GET | `/files/:id` | – | `FileItem & {history: Version[], public_links: PublicLink[]}` |
-| PUT | `/files/:id` | `{name, folder_id, tags, date, description, archived, links}` | `FileItem` (`409 retention` for a move to a shorter retention) |
+| PUT | `/files/:id` | `{name, folder_id, tags, date, description, archived, links, custom_fields}` | `FileItem` (`409 retention` for a move to a shorter retention) |
 | DELETE | `/files/:id` | – | `204` to the trash (`409 retention`) |
 | GET | `/files/:id/content?version=` | – | the bytes (current version by default) |
 | POST | `/files/:id/versions` | `{filename, file: dataUrl}` | `FileItem & {history}` |
 | POST | `/files/:id/expense` | – | the inbox `DocumentItem` (`409 file_type` unless a PDF or photo; needs full purchases) |
-| GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract", id, name, mime, date, content, record}]` |
+| GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract" \| "employee_document", id, name, mime, date, content, record}]` |
 | GET | `/files/folders` | – | `Folder[]` the member sees, by path |
 | POST | `/files/folders` | `{name, parent_id?, area?, members?, retention_years?}` | `201 Folder` (`403` for access or retention from a non-admin) |
 | PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle; `403 owner_only` to shorten retention) |

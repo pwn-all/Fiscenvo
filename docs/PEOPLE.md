@@ -43,6 +43,17 @@ People extends the payroll employee; it does not duplicate it.
 People reads and writes the person fields and the HR profile, never the pay. Payroll keeps reading and
 writing everything it did. Each side saves under the row lock and keeps the other side's fields.
 
+**Custom fields.** The company's employee fields ([CUSTOMIZATION.md](CUSTOMIZATION.md), record type
+`employee`) are the same in both: People's profile and hiring form show them and enforce the required ones
+(`422 custom_fields.<key>: required`), and Payroll's form does. Automation rules have the employee twice:
+`person` (People's view, people area, never the pay; also `document_expiring`) and `employee` (Payroll's);
+a change from either side is heard by both.
+
+**Files.** Files of Files can be linked to an employee or an applicant and show on their page. Such a file is
+personal data: only members who reach People see it at all, in Files too ([FILES.md](FILES.md)). The
+employees' UAE documents with a file are listed in Files → *From records* for owners and admins who reach
+People, opened through People without being copied.
+
 **Employees without pay yet.** HR can add someone before their pay is known: a new joiner, or a hired
 applicant. Such a record shows **Pay details missing** in both lists (`payroll_ready: false`). The person is
 never paid without pay details:
@@ -197,6 +208,8 @@ key, so applications already sent stay readable.
 
 ### Pipeline
 
+Automation rules hear an applicant's `stage_changed` (people area).
+
 - **Stages.** Configurable, 2 to 12, by default New, Screening, Interview and Offer. New applicants start in
   the first. A stage that still has active applicants cannot be removed (`stages: stage_has_applicants`).
   Hiring and rejecting are actions, not stages.
@@ -268,7 +281,7 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 
 | Method and path | What |
 | --------------- | ---- |
-| `GET`, `POST /people` | Profiles, without pay. Create one: `name`, `nationality`, `joining_date` required; HR fields as above; `user_id` links a login. |
+| `GET`, `POST /people` | Profiles, without pay. Create one: `name`, `nationality`, `joining_date` required; HR fields as above; `user_id` links a login; `custom_fields` (employee fields, required ones enforced). |
 | `GET`, `PUT`, `DELETE /people/:id` | A profile with its `documents`; `DELETE` as Payroll's (refused with payroll history). |
 | `GET /people/org-chart` | `{roots: [{id, name, designation, department, reports: […]}]}` |
 | `GET`, `PUT /people/settings` | `{reminder_days, retention_days, stages: [{id, name}]}` |

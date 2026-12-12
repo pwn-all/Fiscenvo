@@ -82,6 +82,15 @@ async fn time_and_attendance_end_to_end() {
     let user = |name: &str| {
         users["members"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap()["user_id"].clone()
     };
+    // Automation rules hear of leave and approved timesheets (docs/CUSTOMIZATION.md), each change once.
+    let rule = |object: &str, event: &str| {
+        json!({ "name": format!("{object} {event}"), "object": object, "event": event,
+                "actions": [{ "kind": "notify", "members": [user("Aisha")], "text": format!("{object} {event}: {{employee_name}}") }] })
+    };
+    let mut rules = Vec::new();
+    for (object, event) in [("leave", "requested"), ("leave", "approved"), ("timesheet", "approved")] {
+        rules.push(id(&ceo.ok("POST", &format!("{base}/automation-rules"), Some(rule(object, event))).await));
+    }
 
     // --- Employees, a schedule, calendar exceptions ----------------------------------------------
     let e_eva =
@@ -374,6 +383,18 @@ async fn time_and_attendance_end_to_end() {
     let approved =
         ceo.ok("POST", &format!("{att}/timesheets/{e_karim}/approve"), Some(json!({ "month": "2026-11" }))).await;
     assert_eq!(approved["sheet"]["status"], "approved");
+    for _ in 0..2 {
+        ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    }
+    let mut ran = Vec::new();
+    for r in &rules {
+        let runs = ceo.ok("GET", &format!("{base}/automation-rules/{r}"), None).await["runs"].clone();
+        ran.push(runs.as_array().unwrap().iter().filter(|x| x["status"] == "ok").count());
+    }
+    // Requested by Eva and Noor; approved: their two requests and the three days recorded for Karim.
+    assert_eq!(ran, [2, 5, 1]);
+    let alerts = ceo.ok("GET", &format!("{base}/notifications"), None).await["alerts"].clone();
+    assert!(alerts.as_array().unwrap().iter().any(|a| a["text"] == "timesheet approved: Karim"), "{alerts}");
     // Annual leave stops accruing for the unpaid leave day and the absent day (Arts. 29, 33(2)).
     let service = (time::macros::date!(2026 - 11 - 17) - time::macros::date!(2024 - 01 - 01)).whole_days() + 1;
     let earned = fiscenvo::calc::round2(rust_decimal::Decimal::from(30 * service) / rust_decimal::Decimal::from(365));

@@ -368,7 +368,10 @@ pub async fn resolve_invoice(
         Some(id) if s.kind == "credit_note" => invoices::load(st, ctx, id).await.ok(),
         _ => None,
     };
-    for l in s.doc.input.lines.iter_mut() {
+    // Delivered goods an invoice bills left with their delivery note, which froze their lots and components
+    // (`orders::check_invoice`): the invoice moves nothing.
+    let sale = s.kind == "invoice";
+    for l in s.doc.input.lines.iter_mut().filter(|l| !(sale && l.order_line.is_some())) {
         let Some(kit) = l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id)).filter(|i| i.data.is_kit())
         else {
             continue;
@@ -394,6 +397,7 @@ pub async fn resolve_invoice(
         .lines
         .iter_mut()
         .enumerate()
+        .filter(|(_, l)| !(sale && l.order_line.is_some()))
         .filter_map(|(i, l)| {
             Some(Want {
                 item_id: l.item_id?,
@@ -577,6 +581,20 @@ pub fn expiring_rows(
     }
     rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     rows.into_iter().map(|r| r.2).collect()
+}
+
+/// Items with a batch in stock that is expired or expires within the company's warning window (the
+/// `batch_expiring` automation rule event).
+pub async fn expiring_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashSet<Uuid>> {
+    let catalogue: Vec<Item> =
+        items::load_items(st, ctx).await?.into_iter().filter(|i| i.data.tracking == "batch").collect();
+    if catalogue.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let days = inventory::settings(st, ctx).await?.warning_days();
+    let vals = items::valuations(st, ctx, &catalogue).await?;
+    let rows = expiring_rows(&catalogue, &vals, invoices::today(), days, None);
+    Ok(rows.iter().filter_map(|r| r["item_id"].as_str().and_then(|s| s.parse().ok())).collect())
 }
 
 /// How many batches (item and batch) are expired or expire within the company's warning window and are

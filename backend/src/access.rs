@@ -153,6 +153,17 @@ impl Scope {
             }
         }
     }
+
+    /// The same, and the member's role reaches every area involved at all (`role_level`): an accountant sees
+    /// no payroll, People or attendance whatever their restrictions say. What a role may change is the
+    /// caller's own check (`min_role`, `ctx.require`): a viewer logs their own time.
+    pub fn allows_member(self, role: Role, limits: &Limits, write: bool) -> bool {
+        let reached = match self {
+            Scope::Shell => true,
+            Scope::In(area, also) => std::iter::once(&area).chain(also).all(|a| role_level(role, *a) >= Level::View),
+        };
+        reached && self.allows(limits, write)
+    }
 }
 
 /// Whether a member with these restrictions may make this request. A route this table does not know is
@@ -187,7 +198,7 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // values set on one record need that record's area (docs/CUSTOMIZATION.md).
         ["custom-fields"] if !write => Some(Scope::Shell),
         ["custom-fields", "values", object, ..] => {
-            one(crate::custom_fields::object_of(object).map_or(Settings, |o| o.area))
+            crate::custom_fields::object_of(object).map_or(one(Settings), |o| Some(Scope::In(o.area, o.also)))
         }
         // Automation rules: each rule is checked against its saver's access when saved and when it runs.
         ["custom-fields", ..] | ["automation-rules", ..] => one(Settings),
@@ -286,7 +297,8 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "list_payment_batches" | "create_payment_batch" => Some(Scope::In(Purchases, &[Bank])),
         "get_vat_return" | "get_tax_deadlines" | "request_tax_review" | "approve_tax_return" => one(Tax),
         "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
-        "deliver_sales_order" => Some(Scope::In(Sales, &[Inventory])),
+        // Delivery notes show stock locations (as their routes).
+        "deliver_sales_order" | "list_deliveries_to_invoice" => Some(Scope::In(Sales, &[Inventory])),
         _ => {
             let modules: &[(&[Tool], Area)] = &[
                 (crate::agent::TOOLS, Sales),
@@ -313,12 +325,12 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
     }
 }
 
-/// Whether this member may use a tool: their role, and their access to the tool's area (view to read,
-/// full for anything else). The in-app agent, MCP and plugins all ask this.
+/// Whether this member may use a tool: their role, and their access to the tool's areas (view to read, full
+/// for anything else) as their role reaches them and their restrictions leave them. The in-app agent, MCP and
+/// plugins all ask this, so a tool never shows an area's records to a member the area's pages are closed to.
 pub fn tool_allowed(ctx: &CompanyCtx, tool: &Tool) -> bool {
     ctx.role >= tool.min_role
-        && (ctx.limits.is_empty()
-            || tool_scope(tool.name).is_some_and(|s| s.allows(&ctx.limits, tool.access != Access::Read)))
+        && tool_scope(tool.name).is_some_and(|s| s.allows_member(ctx.role, &ctx.limits, tool.access != Access::Read))
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +543,57 @@ mod tests {
         for k in ["customer", "invoice", "expense", "document", "deal", "note", "task", "contract", "file", "folder"] {
             assert!(kind_area(k).is_some(), "trash kind {k} has no area");
         }
+    }
+
+    /// Each tool is usable by its own minimum role (its areas within that role's reach), and a role whose
+    /// pages an area is closed to never gets the tool: the assistant shows no record the member's pages hide.
+    #[test]
+    fn tools_respect_role_ceilings_and_every_area_they_show() {
+        for t in crate::registry::tools() {
+            let scope = tool_scope(t.name).unwrap();
+            assert!(
+                scope.allows_member(t.min_role, &Limits::new(), t.access != Access::Read),
+                "tool {} is out of reach of its minimum role {:?}",
+                t.name,
+                t.min_role
+            );
+        }
+        let tool = |n: &str| crate::registry::find(n).unwrap();
+        let can = |role: Role, limits: &Limits, n: &str| {
+            let t = tool(n);
+            role >= t.min_role && tool_scope(n).unwrap().allows_member(role, limits, t.access != Access::Read)
+        };
+        let none = Limits::new();
+        // People, attendance and payroll tools: owners and admins only, each closed with its own area.
+        for n in ["list_people", "list_expiring_documents", "list_applicants", "get_timesheets", "list_employees"] {
+            assert!(!can(Role::Accountant, &none, n) && can(Role::Admin, &none, n), "{n}");
+        }
+        let no_people = limits_of(&[(Area::People, Level::None)]);
+        assert!(!can(Role::Admin, &no_people, "list_applicants") && can(Role::Admin, &no_people, "list_employees"));
+        let no_time = limits_of(&[(Area::Attendance, Level::None)]);
+        assert!(!can(Role::Admin, &no_time, "get_timesheets") && can(Role::Admin, &no_time, "list_people"));
+        // Delivery notes need a view of inventory; payment batches of the bank; files their area.
+        let no_stock = limits_of(&[(Area::Inventory, Level::None)]);
+        assert!(!can(Role::Accountant, &no_stock, "list_deliveries_to_invoice"));
+        assert!(!can(Role::Accountant, &no_stock, "deliver_sales_order"));
+        assert!(can(Role::Accountant, &no_stock, "list_sales_orders"));
+        let no_bank = limits_of(&[(Area::Bank, Level::None)]);
+        assert!(
+            !can(Role::Accountant, &no_bank, "list_payment_batches")
+                && can(Role::Accountant, &no_bank, "list_bills_to_pay")
+        );
+        let no_files = limits_of(&[(Area::Files, Level::None)]);
+        assert!(!can(Role::Accountant, &no_files, "find_documents") && can(Role::Accountant, &none, "find_documents"));
+        // Custom field values: the record's own areas, checked when set (custom_fields::allowed).
+        assert_eq!(
+            route_scope(true, "custom-fields/values/delivery_note/x"),
+            Some(Scope::In(Area::Sales, &[Area::Inventory]))
+        );
+        assert_eq!(route_scope(true, "custom-fields/values/person/x"), Some(Scope::In(Area::People, &[])));
+        assert_eq!(
+            route_scope(true, "custom-fields/values/payment_batch/x"),
+            Some(Scope::In(Area::Purchases, &[Area::Bank]))
+        );
     }
 
     /// Every company route in the source maps to an area (or the shell): a route added without one fails here.

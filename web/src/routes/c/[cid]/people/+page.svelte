@@ -15,6 +15,8 @@
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import CustomFields from '#lib/components/CustomFields.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
 	type Tab = 'employees' | 'chart' | 'documents' | 'settings';
 	const cid = $derived(page.params.cid!);
@@ -74,7 +76,8 @@
 			return void (open = true);
 		}
 		try {
-			person = await get<Person>(`${base}/people/${p.id}`);
+			const got = await get<Person>(`${base}/people/${p.id}`);
+			person = { ...got, custom_fields: got.custom_fields ?? {} };
 			open = true;
 		} catch (e) {
 			toastError(e);
@@ -82,7 +85,7 @@
 	}
 	// A deep link from the bell or the expiry report: `?open={id}`.
 	$effect(() => {
-		const id = page.url.searchParams.get('open');
+		const id = page.url.searchParams.get('open') ?? page.url.searchParams.get('person');
 		if (id && isAdmin()) untrack(() => edit({ id } as Person));
 	});
 
@@ -398,6 +401,7 @@
 					<div class="row end"><button class="btn" type="submit" disabled={!!busy}><Icon name="upload" size={18} />{t('hr.add_document')}</button></div>
 				</form>
 			{/if}
+			<LinkedFiles {cid} kind="employee" id={person.id} />
 		{:else if section === 'checklist' && person.id}
 			{#each ['onboarding', 'offboarding'] as const as kind (kind)}
 				<section class="stack tight">
@@ -478,6 +482,7 @@
 					<Field id="hr-erel" label={t('hr.f_emergency_relation')} bind:value={person.personal.emergency_relation} optional />
 					<Field id="hr-ephone" label={t('hr.f_emergency_phone')} type="tel" bind:value={person.personal.emergency_phone} optional dir="ltr" error={errors['personal.emergency_phone']} />
 				</div>
+				<CustomFields {cid} record="employee" bind:values={person.custom_fields} {errors} fresh={!person.id} idp="hr-cf" />
 				<span class="section-title">{t('hr.sec_login')}</span>
 				<Field id="hr-login" label={t('hr.f_login')} bind:value={person.user_id} options={loginOptions} hint={t('hr.f_login_hint')} error={errors.user_id} />
 				{#if write}

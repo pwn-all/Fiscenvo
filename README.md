@@ -206,7 +206,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
   **payment reminders** ([details](docs/SALES.md)).
 - **Sales orders, delivery notes and deposits**: quote → order → partial deliveries → partial invoices, stock
-  reserved by open orders and moved once at delivery, signed proof of delivery (photo or drawn signature),
+  reserved by open orders and moved once at delivery (batches first expiry first out, serial numbers and bins
+  named on the note, kits issued as their components; returns take the same units back), signed proof of
+  delivery (photo or drawn signature),
   the 14-day VAT invoice deadline of delivered goods in the bell and reports (Decree-Law Art. 25, 67), and
   deposits as tax invoices for advances held in customer advances and deducted on the final invoice
   ([details](docs/SALES-ORDERS.md)).
@@ -230,11 +232,13 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   postings, VAT lines or time, with relative periods, grouping and totals, exported to CSV, Excel and PDF.
   **Management packs** email them with the P&L, balance sheet, cash flow, aged receivables and VAT
   summary on a weekly, monthly, quarterly or yearly schedule ([details](docs/REPORTS.md)).
-- **Custom fields** on customers, items, invoices and quotes, purchases, projects, deals and employees
+- **Custom fields** on customers, items, invoices, quotes and sales orders, delivery notes, purchases, supplier
+  profiles, projects, deals, employees (Payroll and People) and files
   (text, number, date, yes/no, choices, links, email, web address; required, defaults, English and Arabic
   labels), in forms, lists, exports and imports, reports, the API and the assistant, encrypted with the
   record; printed on the PDF on request. **Automation rules**: "when an invoice is paid / overdue, a quote
-  is accepted, a deal moves… and the conditions hold, then email, notify, create a task, set a field or
+  is accepted, goods are delivered, a batch or an employee's visa is about to expire, leave is requested, a deal
+  moves… and the conditions hold, then email, notify, create a task, set a field or
   call a webhook", with a run log, a dry run and loop and flood guards ([details](docs/CUSTOMIZATION.md)).
 - **Group consolidation** of your companies: profit and loss, balance sheet and trial balance with
   the trade between them eliminated by TRN ([details](docs/CONSOLIDATION.md)).

@@ -310,10 +310,12 @@ An item's `tracking` says how its units are told apart (stock items only; defaul
 | `batch` | Every unit in a named batch (`lots` adding up to the quantity, `422 lots: required \| mismatch`), with its expiry date; one batch has one expiry (`422 lots.<i>.expiry: invalid`) | Named batches must be at the location (and bin) on the date and stay there afterwards (`422 …lot: short`); the rest is taken **first expiry first out**: the earliest expiry first, then the oldest receipt, units without a batch last, never an expired batch; what no stock covers stays without a batch (stock may go negative, as for untracked items) |
 | `serial` | One serial per unit (`quantity` 1) that the company does not hold anywhere, transit included, then or later (`422 …lot: duplicate`) | Every unit named (`422 lots: required`), each in stock at that location (`422 …lot: not_in_stock`) |
 
-Lots are read from the documents like stock itself: movements, invoice and credit note lines, transfer lines,
-purchase order receipts, count lines and assembly orders carry `lots: LotLine[]`, and the valuation keeps the
-units per location, bin and lot with each batch's expiry date. An issued invoice or credit note, a sent
-transfer and an assembly order freeze the lots they resolved, so the trace of a batch never changes.
+Lots are read from the documents like stock itself: movements, invoice and credit note lines, delivery note
+lines ([SALES-ORDERS.md](SALES-ORDERS.md)), transfer lines, purchase order receipts, count lines and assembly
+orders carry `lots: LotLine[]`, and the valuation keeps the
+units per location, bin and lot with each batch's expiry date. An issued invoice or credit note, a delivered
+note, a sent transfer and an assembly order freeze the lots they resolved, so the trace of a batch never
+changes. An invoice of goods already delivered names the delivery's lots and moves nothing.
 Documents naming batches or serials are checked one at a time per company (a lock held until the document is
 saved), so two tills never sell the same serial. A sale the till made **offline** keeps the batches and serials
 it named where they are still in stock and leaves the rest unassigned instead of refusing a sale that already
@@ -402,8 +404,9 @@ bringing the goods to their present location; taxes the entity recovers are not 
 An item's `components` are, per unit of the item, stock items of this company (not itself, not excise goods:
 their production and use are excise events, `422 components.<i>.item_id: invalid`):
 
-- **Kit** (`track_stock` off): sold as one invoice or POS line, it issues its components from the line's location
-  at their average cost; the cost of sales is theirs. The components are frozen on the line when the document is
+- **Kit** (`track_stock` off): sold as one invoice or POS line, or delivered on a delivery note, it issues its
+  components from the line's (or note's) location at their average cost; the cost of sales is theirs. A
+  confirmed sales order of kits reserves their components. The components are frozen on the line when the document is
   issued (a credit note takes back those of the invoice it corrects), so editing a kit never changes a past sale.
   Kit components carry no batch or serial tracking (their sale names none).
 - **Bill of materials** (`track_stock` on): what an **assembly order** consumes per unit. The order (`AS-00001`)

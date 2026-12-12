@@ -4,8 +4,28 @@ import { b64uDecode } from './sales.ts';
 import type { Area } from './access.ts';
 
 export type RecordLink = { kind: LinkKind; id: string; label: string };
-export type LinkKind = 'customer' | 'invoice' | 'expense' | 'employee' | 'project' | 'deal' | 'contract';
-export const LINK_KINDS: LinkKind[] = ['customer', 'invoice', 'expense', 'employee', 'project', 'deal', 'contract'];
+export type LinkKind = 'customer' | 'invoice' | 'sales_order' | 'delivery_note' | 'expense' | 'supplier' | 'employee' | 'applicant' | 'project' | 'deal' | 'contract';
+export const LINK_KINDS: LinkKind[] = ['customer', 'invoice', 'sales_order', 'delivery_note', 'expense', 'supplier', 'employee', 'applicant', 'project', 'deal', 'contract'];
+/** The areas a link's records belong to and show (files::link_scope): seeing the link needs a view of each. */
+export const LINK_AREAS: Record<LinkKind, Area[]> = {
+	customer: ['sales'],
+	invoice: ['sales'],
+	sales_order: ['sales'],
+	delivery_note: ['sales', 'inventory'],
+	expense: ['purchases'],
+	supplier: ['purchases'],
+	employee: ['people'],
+	applicant: ['people'],
+	project: ['projects'],
+	deal: ['crm'],
+	contract: ['crm']
+};
+/** Whether a member sees files linked to this kind of record: Files and every area of the kind, where payroll,
+ * People and attendance are for owners and admins only (their role's ceiling, not a restriction). */
+export function seesLink(kind: LinkKind, level: (a: Area) => string, admin: boolean): boolean {
+	const reach = (a: Area) => level(a) !== 'none' && (admin || !['people', 'payroll', 'attendance'].includes(a));
+	return reach('files') && LINK_AREAS[kind].every(reach);
+}
 
 export type FileItem = {
 	id: string;
@@ -26,6 +46,7 @@ export type FileItem = {
 	can_write: boolean;
 	created_at: string;
 	updated_at: string;
+	custom_fields?: Record<string, unknown>;
 };
 export type Version = { id: string; filename: string; uploaded_by: string; mime: string; size: number; created_at: string; signature: Evidence | null };
 export type Evidence = { signer: string; email: string | null; typed_name: string; accepted_at: string; ip: string | null; user_agent: string | null; sha256: string };
@@ -65,7 +86,7 @@ export type PublicLink = {
 	requested_by: string;
 	for_me: boolean;
 };
-export type Attachment = { source: 'expense' | 'inbox' | 'contract'; id: string; name: string; mime: string; date: string; content: string; record: string };
+export type Attachment = { source: 'expense' | 'inbox' | 'contract' | 'employee_document'; id: string; name: string; kind?: string; filename?: string | null; mime: string; date: string; content: string; record: string };
 
 export const FILE_MAX = 5 * 1024 * 1024;
 const EXT = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'docx', 'xlsx', 'pptx', 'csv', 'txt'];
@@ -134,8 +155,16 @@ export function recordHref(cid: string, l: Pick<RecordLink, 'kind' | 'id'>): str
 			return `${c}/invoices/${l.id}`;
 		case 'expense':
 			return `${c}/expenses?open=${l.id}`;
+		case 'sales_order':
+			return `${c}/orders/${l.id}`;
+		case 'delivery_note':
+			return `${c}/deliveries/${l.id}`;
+		case 'supplier':
+			return `${c}/suppliers/${l.id}`;
 		case 'employee':
-			return `${c}/payroll?tab=employees`;
+			return `${c}/people?open=${l.id}`;
+		case 'applicant':
+			return `${c}/recruitment?open=${l.id}`;
 		case 'project':
 			return `${c}/projects/${l.id}`;
 		case 'deal':

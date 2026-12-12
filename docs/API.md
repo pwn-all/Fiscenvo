@@ -48,7 +48,7 @@ Each module documents its own endpoints and behaviour:
 | AI outreach campaigns (email, calls, replies) | [OUTREACH.md](OUTREACH.md) (endpoints below) |
 | Plugins: packages, consent, actions, widgets, providers, webhooks in (`/plugins`, `/api/plugin-hooks`; session only) | [PLUGINS.md](PLUGINS.md#api) |
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
-| Custom fields and automation rules | [CUSTOMIZATION.md](CUSTOMIZATION.md#api) (`GET/PUT /custom-fields`, `PUT /custom-fields/values/:object/:id`, `/automation-rules`, `/automation-rules/:id`, `POST /automation-rules/test`, `DELETE /notifications/:id`) |
+| Custom fields and automation rules (custom fields on sales documents and orders, delivery notes, purchases, supplier profiles, employees in Payroll and People, files…; rule events of every module) | [CUSTOMIZATION.md](CUSTOMIZATION.md#api) (`GET/PUT /custom-fields`, `PUT /custom-fields/values/:object/:id`, `/automation-rules`, `/automation-rules/:id`, `POST /automation-rules/test`, `DELETE /notifications/:id`) |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
 reminders and bank rules, customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), supplier
@@ -333,9 +333,12 @@ Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `files`, `ba
   `purchases`, `accounting`; `/export`, `/import`, `/archive`, `/migrate`, `/custom-reports` and
   `/report-packs` need every area; `GET /custom-fields` is open to every member (the forms of every area
   read it), its `PUT` and `/automation-rules` are the `settings` area, `/custom-fields/values/:object/:id`
-  the object's area; `/customers/:id/timeline` needs `crm` and `sales`; `/history/:kind/:id`
+  the object's areas (a delivery note's also `inventory`, a payment batch's `bank`); `/customers/:id/timeline`
+  needs `crm` and `sales`; `/history/:kind/:id`
   the kind's area; `/files` needs `files` (each folder can narrow it to an area or to named members,
-  [FILES.md](FILES.md#access); `/files/:id/expense` also `purchases`); `/projects` needs `projects`, `sales` and
+  [FILES.md](FILES.md#access); `/files/:id/expense` also `purchases`; a file's links show only to members who see
+  the linked record's areas, and a file linked to an employee or applicant only to members with `people`,
+  [FILES.md](FILES.md#links-to-records)); `/projects` needs `projects`, `sales` and
   `purchases` (`/projects/:id/invoice` `sales`, `projects`, `purchases`), time entries, the timer and the timesheet
   `projects` only; `/people` and `/recruitment` need `people` (owner and admin roles only, like payroll), except
   `/people/me` (self-service, the caller's own record only), which needs no area. `GET /members` (the
@@ -482,7 +485,8 @@ type Line = {
   gtin?: string;                   // required for AE (Peppol scheme 0160)
   purchase_price?: string;         // N lines (margin scheme): what one unit cost to buy, required on issue
   order_line?: { id: string; line: number }; // the sales order line (or standalone delivery note line) it bills:
-                                   // goods billed so left stock on their delivery note; checked on issue (SALES-ORDERS.md)
+                                   // goods billed so left stock on their delivery note; checked on issue, when the line
+                                   // takes the batches, serials and kit components that left (SALES-ORDERS.md)
   deposit_id?: string;             // deducts the advance of this issued deposit invoice: quantity −1 (the only negative
                                    // quantity), the advance as unit_price, in the deposit's tax category
 };

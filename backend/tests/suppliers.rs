@@ -123,6 +123,18 @@ async fn suppliers_portal_and_payments() {
     adm.register("Omar", &adm_email, pw).await;
     verify_email(&mut adm, &inbox, &adm_email).await;
     adm.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    // Automation rules hear of acknowledged orders and of approved or sent payment batches, each once.
+    let me = ceo.ok("GET", "/api/me", None).await["user"]["id"].clone();
+    let mut rules = Vec::new();
+    for (object, event) in
+        [("purchase_order", "acknowledged"), ("payment_batch", "approved"), ("payment_batch", "sent")]
+    {
+        let rule = json!({ "name": event, "object": object, "event": event,
+                           "actions": [{ "kind": "notify", "members": [me], "text": format!("{{number}} {event}") }] });
+        rules.push(
+            ceo.ok("POST", &format!("{base}/automation-rules"), Some(rule)).await["id"].as_str().unwrap().to_string(),
+        );
+    }
 
     // --- Supplier profiles --------------------------------------------------------------------------
     let sup = format!("{base}/suppliers");
@@ -280,6 +292,18 @@ async fn suppliers_portal_and_payments() {
     let docs = ceo.ok("GET", &format!("{base}/documents"), None).await;
     let doc = docs.as_array().unwrap().iter().find(|d| d["filename"] == "invoice.pdf").expect("in the document inbox");
     assert_eq!(doc["uploaded_by"], "Gulf Paper Trading LLC (supplier portal)");
+    // One store: the same inbox document in Files "From records", sealed like every upload, opened through it.
+    let from = ceo.ok("GET", &format!("{base}/files/attachments"), None).await;
+    let shown = from.as_array().unwrap().iter().find(|f| f["id"] == doc["id"]).expect("in Files, from records");
+    assert_eq!(shown["source"], "inbox");
+    let (status, body) = ceo.call("GET", shown["content"].as_str().unwrap(), None).await;
+    assert!(status == StatusCode::OK && body.as_str().is_some_and(|b| b.starts_with("%PDF")), "{status}");
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT file_enc FROM documents WHERE id = $1::uuid")
+        .bind(doc["id"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!raw.windows(8).any(|w| w == b"%PDF-1.4"), "sealed with the company key");
     let (_, _, body) = view(&app, &g).await;
     assert_eq!(body["uploads"].as_array().unwrap().iter().filter(|u| u["received"] == true).count(), 2);
     // Converting it is the usual inbox path: the expense waits for approval rules like any other.
@@ -415,6 +439,21 @@ async fn suppliers_portal_and_payments() {
 
     // --- Sent: payment in progress, remittance advice, the supplier's page ---------------------------
     ceo.ok("POST", &format!("{batches}/{batch_id}/mark-sent"), None).await;
+    for _ in 0..2 {
+        ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    }
+    let mut ran = Vec::new();
+    for r in &rules {
+        let runs = ceo.ok("GET", &format!("{base}/automation-rules/{r}"), None).await["runs"].clone();
+        ran.push(runs.as_array().unwrap().iter().filter(|x| x["status"] == "ok").count());
+    }
+    assert_eq!(
+        ran,
+        [1, 2, 1],
+        "PO acknowledged; the big batch approved by the checker, the small one when made; one sent"
+    );
+    let alerts = ceo.ok("GET", &format!("{base}/notifications"), None).await["alerts"].clone();
+    assert!(alerts.as_array().unwrap().iter().any(|a| a["text"] == "PAY-00001 sent"), "{alerts}");
     let detail = ceo.ok("GET", &format!("{sup}/{gulf_id}"), None).await;
     let state =
         |d: &Value, id: &str| d["bills"].as_array().unwrap().iter().find(|b| b["id"] == id).unwrap()["state"].clone();

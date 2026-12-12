@@ -17,6 +17,8 @@
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import CustomFields from '#lib/components/CustomFields.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
 	type Tab = 'pipeline' | 'jobs' | 'careers';
 	const cid = $derived(page.params.cid!);
@@ -86,6 +88,11 @@
 			toastError(e);
 		}
 	}
+	// A deep link from a file linked to an applicant: `?open={id}`.
+	$effect(() => {
+		const id = page.url.searchParams.get('open');
+		if (id && isAdmin()) untrack(() => openApplicant(id));
+	});
 	function newApplicant() {
 		current = null;
 		cvFile = null;
@@ -182,7 +189,7 @@
 	function startHire() {
 		if (!current) return;
 		const job = jobs?.find((j) => j.id === current!.job_id);
-		hire = { name: current.name, nationality: '', joining_date: current.offer?.start_date || today(), designation: job?.title ?? '', department: job?.department ?? '' };
+		hire = { name: current.name, nationality: '', joining_date: current.offer?.start_date || today(), designation: job?.title ?? '', department: job?.department ?? '', custom_fields: {} };
 		hireErrors = {};
 		hireOpen = true;
 	}
@@ -540,6 +547,8 @@
 				{/if}
 			</section>
 
+			<LinkedFiles {cid} kind="applicant" id={current.id} />
+
 			{#if write}
 				<div class="row between">
 					<button type="button" class="btn ghost danger" onclick={erase}><Icon name="trash" size={18} />{t('rcr.erase')}</button>
@@ -576,6 +585,7 @@
 			<Field id="hire-dept" label={t('hr.f_department')} bind:value={hire.department} optional error={hireErrors.department} />
 			<Field id="hire-join" label={t('hr.f_joining')} type="date" bind:value={hire.joining_date} error={hireErrors.joining_date} />
 		</div>
+		<CustomFields {cid} record="employee" bind:values={hire.custom_fields} errors={hireErrors} fresh idp="hire-cf" />
 		<div class="row end"><button type="button" class="btn" onclick={() => (hireOpen = false)}>{t('common.cancel')}</button><button class="btn primary" type="submit" disabled={!!busy}>{t('rcr.hire')}</button></div>
 	</form>
 </Modal>

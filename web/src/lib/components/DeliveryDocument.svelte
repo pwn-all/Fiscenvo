@@ -11,8 +11,20 @@
 		seller,
 		logo = null,
 		location = null,
-		proofUrl = null
-	}: { note: Delivery; seller: CompanyProfile; logo?: string | null; location?: string | null; proofUrl?: string | null } = $props();
+		proofUrl = null,
+		names = {},
+		fields = []
+	}: {
+		note: Delivery;
+		seller: CompanyProfile;
+		logo?: string | null;
+		location?: string | null;
+		proofUrl?: string | null;
+		/** Item names by id: a kit's components. */
+		names?: Record<string, string>;
+		/** Custom fields marked "print", with the document facts. */
+		fields?: { name: string; name_ar?: string | null; value: string }[];
+	} = $props();
 
 	const nq = new Intl.NumberFormat('en-AE', { maximumFractionDigits: 4 });
 	const day = (v?: string | null) => (v ? v.slice(0, 10).split('-').reverse().join('/') : '');
@@ -21,6 +33,9 @@
 	const title = bi('p.delivery_note');
 	const statement = bi('p.not_tax_invoice');
 	const buyer = $derived(note.customer);
+	const lotText = (l: Delivery['lines'][number]) =>
+		(l.lots ?? []).filter((x) => x.lot).map((x) => (Number(x.quantity) === 1 ? x.lot : `${x.lot} × ${nq.format(Number(x.quantity))}`)).join(', ');
+	const binText = (l: Delivery['lines'][number]) => [...new Set((l.lots ?? []).map((x) => x.bin).filter(Boolean))].join(', ');
 </script>
 
 {#snippet L(key: Key)}
@@ -63,6 +78,9 @@
 			{#if note.order_number}<dt>{@render L('p.sales_order')}</dt><dd class="mono">{note.order_number}</dd>{/if}
 			{#if note.purchase_order}<dt>{@render L('p.po')}</dt><dd class="mono">{note.purchase_order}</dd>{/if}
 			{#if location}<dt>{@render L('p.ships_from')}</dt><dd>{location}</dd>{/if}
+			{#each fields as f (f.name)}
+				<dt><span class="bi"><span>{f.name}</span>{#if f.name_ar}<span lang="ar" dir="rtl">{f.name_ar}</span>{/if}</span></dt><dd dir="auto">{f.value}</dd>
+			{/each}
 		</dl>
 	</section>
 
@@ -78,7 +96,14 @@
 			{#each note.lines as l, i (i)}
 				<tr>
 					<td>{i + 1}</td>
-					<td class="desc">{l.description}</td>
+					<td class="desc">
+						{l.description}
+						{#if lotText(l)}<div class="sub">{bi('p.lots').en} · <bdi lang="ar">{bi('p.lots').ar}</bdi>: <span class="mono">{lotText(l)}</span></div>{/if}
+						{#if binText(l)}<div class="sub">{bi('p.bin').en} · <bdi lang="ar">{bi('p.bin').ar}</bdi>: <span class="mono">{binText(l)}</span></div>{/if}
+						{#if l.components?.length}
+							<div class="sub">{bi('p.kit').en} · <bdi lang="ar">{bi('p.kit').ar}</bdi>: {l.components.map((c) => `${nq.format(Number(c.quantity))} × ${names[c.item_id] ?? '…'}`).join(', ')}</div>
+						{/if}
+					</td>
 					<td class="n">{nq.format(Number(l.quantity))} {en[`unit.${l.unit_code}` as keyof typeof en] ?? l.unit_code}</td>
 				</tr>
 			{/each}
@@ -229,6 +254,11 @@
 	.lines th .bi {
 		flex-direction: column;
 		gap: 0;
+	}
+	.sub {
+		font-size: 0.8em;
+		color: #555;
+		margin-block-start: 2px;
 	}
 	.lines td {
 		padding: 8px;

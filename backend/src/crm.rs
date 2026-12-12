@@ -1100,8 +1100,9 @@ async fn notifications(
         // Batches expired or expiring within the warning window, still in stock (docs/ITEMS.md).
         body["expiring"] = json!(if inventory { crate::lots::expiring_count(&st, &ctx).await? } else { 0 });
         // Delivered goods waiting for their tax invoice (Decree-Law Art. 67(1): within 14 days of delivery).
-        body["to_invoice"] =
-            if ctx.reaches(Area::Sales, false) { crate::orders::to_invoice(&st, &ctx).await? } else { json!(null) };
+        // Delivery notes are Sales records that show stock locations (their routes need a view of both).
+        let deliveries = staff && ctx.reaches(Area::Sales, false) && ctx.reaches(Area::Inventory, false);
+        body["to_invoice"] = if deliveries { crate::orders::to_invoice(&st, &ctx).await? } else { json!(null) };
         // Employee documents expiring and uploads to approve (owners and admins with People: people.rs).
         body["hr_documents"] = crate::people::bell(&st, &ctx).await?;
         // Documents requested from this member, and their own requests and signatures (files/links.rs).

@@ -10,6 +10,9 @@ export const en = {
 	'p.received_by': 'Received by',
 	'p.signature': 'Signature',
 	'p.not_tax_invoice': 'This is not a tax invoice.',
+	'p.lots': 'Batch / serial',
+	'p.bin': 'Bin',
+	'p.kit': 'Kit of',
 	'p.deposit': 'Tax Invoice · Advance payment',
 	'p.deposit_simplified': 'Simplified Tax Invoice · Advance payment',
 
@@ -197,6 +200,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'p.received_by': 'المستلم',
 	'p.signature': 'التوقيع',
 	'p.not_tax_invoice': 'هذه ليست فاتورة ضريبية.',
+	'p.lots': 'الدفعة / الرقم التسلسلي',
+	'p.bin': 'الرف',
+	'p.kit': 'طقم من',
 	'p.deposit': 'فاتورة ضريبية · دفعة مقدمة',
 	'p.deposit_simplified': 'فاتورة ضريبية مبسطة · دفعة مقدمة',
 

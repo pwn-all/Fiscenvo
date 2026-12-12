@@ -8,23 +8,27 @@
 	import { today } from '#lib/format.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { UNIT_CODES, type Customer } from '#lib/types.ts';
-	import type { Item } from '#lib/items.ts';
+	import type { Item, LotLine } from '#lib/items.ts';
+	import type { Values } from '#lib/custom.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import type { Delivery } from '#lib/orders.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import LotsEditor from './LotsEditor.svelte';
+	import CustomFields from './CustomFields.svelte';
 
-	type FormLine = { item_id: string; description: string; quantity: string; unit_code: string };
+	type FormLine = { item_id: string; description: string; quantity: string; unit_code: string; lots: LotLine[] };
 	let { cid, note = null, onsave }: { cid: string; note?: Delivery | null; onsave: (body: object) => Promise<void> } = $props();
 
-	const blank = (): FormLine => ({ item_id: '', description: '', quantity: '1', unit_code: 'H87' });
+	const blank = (): FormLine => ({ item_id: '', description: '', quantity: '1', unit_code: 'H87', lots: [] });
 	const initial = () => ({
 		customer_id: note?.customer_id ?? '',
 		date: note?.date ?? today(),
 		location_id: note?.location_id ?? '',
 		purchase_order: note?.purchase_order ?? '',
 		notes: note?.notes ?? '',
-		lines: note ? note.lines.map((l) => ({ item_id: l.item_id ?? '', description: l.description, quantity: l.quantity, unit_code: l.unit_code })) : [blank()]
+		lines: note ? note.lines.map((l) => ({ item_id: l.item_id ?? '', description: l.description, quantity: l.quantity, unit_code: l.unit_code, lots: l.lots ?? [] })) : [blank()],
+		custom_fields: { ...(note?.custom_fields ?? {}) } as Values
 	});
 	let form = $state(initial());
 	let customers = $state<Customer[]>([]);
@@ -57,6 +61,13 @@
 	}
 
 	const activeLocs = $derived(locs?.locations.filter((l) => !l.archived || l.id === form.location_id) ?? []);
+	// Batches, serials and bins to take (the rest of a batch line first expiry first out when the goods leave).
+	const bins = $derived(locs?.locations.find((l) => l.id === form.location_id)?.bins ?? []);
+	const stockOf = (l: FormLine) => goods.find((g) => g.id === l.item_id && g.track_stock);
+	const lotsFor = (l: FormLine) => {
+		const g = stockOf(l);
+		return !!g && ((g.tracking ?? 'none') !== 'none' || bins.length > 0) && Number(l.quantity) > 0;
+	};
 
 	function validate() {
 		const e: Record<string, string> = {};
@@ -86,7 +97,8 @@
 				location_id: form.location_id || undefined,
 				purchase_order: form.purchase_order.trim() || undefined,
 				notes: form.notes.trim() || undefined,
-				lines: form.lines.map((l) => ({ item_id: l.item_id || undefined, description: l.description.trim(), quantity: l.quantity.trim(), unit_code: l.unit_code }))
+				lines: form.lines.map((l) => ({ item_id: l.item_id || undefined, description: l.description.trim(), quantity: l.quantity.trim(), unit_code: l.unit_code, lots: $state.snapshot(lotsFor(l) ? l.lots : []) })),
+				custom_fields: $state.snapshot(form.custom_fields)
 			});
 		} catch (err) {
 			error = errorText(err);
@@ -144,6 +156,22 @@
 							<select bind:value={l.unit_code}>{#each UNIT_CODES as u (u)}<option value={u}>{tc('unit', u)}</option>{/each}</select>
 						</label>
 					</div>
+					{#if lotsFor(l)}
+						<LotsEditor
+							{cid}
+							id="dl-lots-{i}"
+							item_id={l.item_id}
+							tracking={stockOf(l)!.tracking ?? 'none'}
+							direction="out"
+							{bins}
+							quantity={l.quantity}
+							bind:value={l.lots}
+							location_id={form.location_id || undefined}
+							date={form.date}
+							{errors}
+							prefix="lines.{i}.lots"
+						/>
+					{/if}
 				</li>
 			{/each}
 		</ol>
@@ -151,6 +179,7 @@
 	</section>
 
 	<section class="card stack">
+		<CustomFields {cid} record="delivery" bind:values={form.custom_fields} {errors} fresh={!note} idp="dl-cf" />
 		<Field id="dl-notes" label={t('ed.notes')} type="textarea" bind:value={form.notes} optional rows={3} />
 		<p class="small muted">{t('dlv.not_invoice_hint')}</p>
 		<div class="row end"><button class="btn primary" disabled={busy}>{busy ? t('common.loading') : t('dlv.save')}</button></div>

@@ -8,7 +8,6 @@
 	import { fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, today } from '#lib/format.ts';
-	import type { Area } from '#lib/access.ts';
 	import {
 		LINK_KINDS,
 		linkState,
@@ -16,6 +15,7 @@
 		previewable,
 		readDataUrl,
 		recordHref,
+		seesLink,
 		size,
 		tree,
 		uploadProblem,
@@ -27,6 +27,9 @@
 		type RecordLink
 	} from '#lib/files.ts';
 	import Field from './Field.svelte';
+	import CustomFields from './CustomFields.svelte';
+	import CustomValues from './CustomValues.svelte';
+	import type { Values } from '#lib/custom.ts';
 	import ShareForm from './ShareForm.svelte';
 	import LinkReady from './LinkReady.svelte';
 	import Icon from './Icon.svelte';
@@ -46,6 +49,7 @@
 	let docDate = $state('');
 	let description = $state('');
 	let links = $state<RecordLink[]>([]);
+	let custom = $state<Values>({});
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 
@@ -78,6 +82,7 @@
 		docDate = f.date ?? '';
 		description = f.description ?? '';
 		links = f.links;
+		custom = { ...(f.custom_fields ?? {}) };
 	}
 
 	const places = $derived([{ value: '', label: t('fl.top_level') }, ...tree(folders).filter((f) => f.can_write || f.id === file?.folder_id).map((f) => ({ value: f.id, label: `${'  '.repeat(f.depth)}${f.name}` }))]);
@@ -93,7 +98,8 @@
 			date: docDate || null,
 			description: description || null,
 			archived: patch.archived ?? file.archived,
-			links: (patch.links ?? links).map((l) => ({ kind: l.kind, id: l.id }))
+			links: (patch.links ?? links).map((l) => ({ kind: l.kind, id: l.id })),
+			custom_fields: $state.snapshot(custom)
 		};
 		try {
 			const saved = await put<FileItem>(base, body);
@@ -112,19 +118,22 @@
 	}
 
 	// Links to records ------------------------------------------------------------------------------------
-	const KIND_AREA: Record<LinkKind, Area> = { customer: 'sales', invoice: 'sales', expense: 'purchases', employee: 'payroll', project: 'projects', deal: 'crm', contract: 'crm' };
 	type Rec = { id: string; label: string };
 	type Raw = Record<string, unknown> & { id: string };
 	const SOURCES: Record<LinkKind, [string, (x: Raw) => string]> = {
 		customer: ['customers', (c) => String(c.name)],
 		invoice: ['invoices', (i) => `${i.number ?? date(String(i.issue_date))} · ${i.customer_name ?? ''}`],
+		sales_order: ['sales-orders', (o) => `${o.number} · ${o.customer_name ?? ''}`],
+		delivery_note: ['delivery-notes', (n) => `${n.number} · ${n.customer_name ?? ''}`],
 		expense: ['expenses', (e) => `${e.supplier_name} · ${date(String(e.date))}`],
-		employee: ['employees', (e) => String(e.name)],
+		supplier: ['suppliers', (x) => String(x.name)],
+		employee: ['people', (e) => String(e.name)],
+		applicant: ['recruitment/applicants', (a) => String(a.name)],
 		project: ['projects', (p) => String(p.name)],
 		deal: ['crm/deals', (d) => String(d.title)],
 		contract: ['contracts', (c) => String(c.title)]
 	};
-	const kinds = $derived(LINK_KINDS.filter((k) => level(KIND_AREA[k]) !== 'none' && (k !== 'employee' || isAdmin())));
+	const kinds = $derived(LINK_KINDS.filter((k) => seesLink(k, level, isAdmin())));
 	let kind = $state<LinkKind | ''>('');
 	let record = $state('');
 	let records = $state<Rec[]>([]);
@@ -137,7 +146,8 @@
 			const [path, label] = SOURCES[k];
 			try {
 				const r = await get<Raw[] | { projects: Raw[] }>(`/api/companies/${cid}/${path}`);
-				if (kind === k) records = (Array.isArray(r) ? r : r.projects).map((x) => ({ id: x.id, label: label(x) }));
+				// Suppliers of orders without a profile yet have no id: nothing to link.
+				if (kind === k) records = (Array.isArray(r) ? r : r.projects).filter((x) => x.id).map((x) => ({ id: x.id, label: label(x) }));
 			} catch (e) {
 				toastError(e);
 			}
@@ -315,6 +325,7 @@
 				</div>
 				<Field id="file-tags" label={t('fl.tags')} bind:value={tags} readonly={!f.can_write} hint={t('fl.tags_hint')} error={errors.tags} />
 				<Field id="file-description" label={t('fl.description')} type="textarea" bind:value={description} readonly={!f.can_write} maxlength={2000} error={errors.description} />
+				{#if f.can_write}<CustomFields {cid} record="file" bind:values={custom} {errors} idp="file-cf" />{:else}<CustomValues {cid} object="file" id={f.id} values={f.custom_fields} />{/if}
 				{#if f.can_write}<div class="row end"><button class="btn primary" disabled={busy}>{t('common.save')}</button></div>{/if}
 			</form>
 

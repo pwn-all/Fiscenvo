@@ -6,12 +6,13 @@
 	import { goto } from '$app/navigation';
 	import { ApiError, del, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, today } from '#lib/format.ts';
 	import {
 		ACCEPT,
 		LINK_KINDS,
+		seesLink,
 		kindOf,
 		linkState,
 		previewable,
@@ -30,6 +31,8 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
 	import FileDetail from '#lib/components/FileDetail.svelte';
+	import CustomFields from '#lib/components/CustomFields.svelte';
+	import type { Values } from '#lib/custom.ts';
 	import FolderForm from '#lib/components/FolderForm.svelte';
 	import RequestForm from '#lib/components/RequestForm.svelte';
 	import ShareForm from '#lib/components/ShareForm.svelte';
@@ -142,6 +145,9 @@
 	// Uploads ----------------------------------------------------------------------------------------------
 	type Job = { name: string; state: 'waiting' | 'uploading' | 'done' | 'error'; error?: string };
 	let jobs = $state<Job[]>([]);
+	// The file custom fields new uploads get (a required one must be filled before uploading).
+	let uploadFields = $state<Values>({});
+	let uploadErrors = $state<Record<string, string>>({});
 	let dragging = $state(false);
 	async function upload(list: File[]) {
 		if (!list.length || !writable) return;
@@ -157,12 +163,15 @@
 			}
 			try {
 				job.state = 'uploading';
-				const saved = await post<FileItem>(api, { folder_id: here?.id ?? null, filename: f.name, file: await readDataUrl(f) });
+				const saved = await post<FileItem>(api, { folder_id: here?.id ?? null, filename: f.name, file: await readDataUrl(f), custom_fields: $state.snapshot(uploadFields) });
+				uploadErrors = {};
 				everything = [saved, ...everything];
 				job.state = 'done';
 			} catch (e) {
 				job.state = 'error';
 				job.error = errorText(e);
+				const errs = fieldErrors(e);
+				if (Object.keys(errs).some((k) => k.startsWith('custom_fields.'))) uploadErrors = errs;
 			}
 		}
 		reload();
@@ -265,7 +274,7 @@
 	const folderName = (id: string | null) => (id ? (folders.find((f) => f.id === id)?.path ?? '') : t('fl.top_level'));
 
 	const icon: Record<ReturnType<typeof kindOf>, IconName> = { pdf: 'file', image: 'camera', doc: 'file', sheet: 'database', text: 'clipboard' };
-	const sourceIcon: Record<Attachment['source'], IconName> = { expense: 'receipt', inbox: 'upload', contract: 'clipboard' };
+	const sourceIcon: Record<Attachment['source'], IconName> = { expense: 'receipt', inbox: 'upload', contract: 'clipboard', employee_document: 'user' };
 </script>
 
 <svelte:head><title>{t('fl.title')} · {t('app.name')}</title></svelte:head>
@@ -328,7 +337,7 @@
 							<label class="stack tight small">{t('fl.linked')}
 								<select bind:value={linked}>
 									<option value="">{t('fl.any_record')}</option>
-									{#each LINK_KINDS as k (k)}<option value={k}>{tc('fl.kind', k)}</option>{/each}
+									{#each LINK_KINDS.filter((k) => seesLink(k, level, isAdmin())) as k (k)}<option value={k}>{tc('fl.kind', k)}</option>{/each}
 								</select>
 							</label>
 							<label class="stack tight small">{t('fl.from')}<input type="date" bind:value={from} /></label>
@@ -352,7 +361,7 @@
 										<button type="button" class="list-item item" onclick={() => view(a)}>
 											<span class="ico" aria-hidden="true"><Icon name={sourceIcon[a.source]} /></span>
 											<span class="grow stack tight">
-												<span class="strong ellipsis">{a.name}</span>
+												<span class="strong ellipsis">{a.source === 'employee_document' && a.kind ? `${tc('hrdoc', a.kind)} · ${a.name.split(' · ').slice(1).join(' · ')}` : a.name}</span>
 												<span class="small muted">{tc('fl.source', a.source)} · {date(a.date)}</span>
 											</span>
 											<Icon name="chevron" size={18} />
@@ -405,6 +414,7 @@
 							<label class="btn primary sm"><Icon name="upload" size={16} />{t('fl.choose')}<input class="sr-only" type="file" multiple accept={ACCEPT} onchange={pick} /></label>
 							<p class="small muted">{t('fl.drop_hint')}</p>
 						</div>
+						<CustomFields {cid} record="file" bind:values={uploadFields} errors={uploadErrors} fresh idp="up-cf" />
 						{#if jobs.length}
 							<div class="card stack tight" aria-live="polite">
 								{#if active}<p class="small strong">{t('fl.progress', { done: jobs.length - active, total: jobs.length })}</p>{/if}

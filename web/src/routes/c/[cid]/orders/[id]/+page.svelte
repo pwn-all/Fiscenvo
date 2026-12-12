@@ -10,12 +10,18 @@
 	import { computeTotals } from '#lib/calc.ts';
 	import type { Invoice } from '#lib/types.ts';
 	import type { Locations } from '#lib/inventory.ts';
+	import type { Item, LotLine } from '#lib/items.ts';
+	import type { Values } from '#lib/custom.ts';
 	import { deadlineState, depositLines, DELIVERY_TONE, FILL_TONE, ORDER_TONE, type Delivery, type Order, type OrderStatus } from '#lib/orders.ts';
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
 	import SendShare from '#lib/components/SendShare.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import LotsEditor from '#lib/components/LotsEditor.svelte';
+	import CustomFields from '#lib/components/CustomFields.svelte';
+	import CustomValues from '#lib/components/CustomValues.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -25,6 +31,7 @@
 	let busy = $state<string | null>(null);
 	let logo = $state<string | null>(null);
 	let locs = $state<Locations | null>(null);
+	let catalogue = $state<Item[]>([]);
 
 	async function load() {
 		try {
@@ -42,6 +49,7 @@
 			error = '';
 			await load();
 			get<Locations>(`/api/companies/${company}/stock/locations`).then((l) => (locs = l), () => {});
+			get<Item[]>(`/api/companies/${company}/items`).then((x) => (catalogue = x), () => {});
 			if (app.me?.companies.find((c) => c.id === company)?.has_logo) logo = await logoUrl(company);
 		});
 	});
@@ -88,7 +96,7 @@
 
 	// --- Deliver ------------------------------------------------------------------------------------
 	let deliverOpen = $state(false);
-	let dv = $state({ date: today(), location_id: '', now: true, qty: {} as Record<number, string> });
+	let dv = $state({ date: today(), location_id: '', now: true, qty: {} as Record<number, string>, lots: {} as Record<number, LotLine[]>, custom: {} as Values });
 	let dvErrors = $state<Record<string, string>>({});
 	const goodsLines = $derived(order ? order.progress.filter((p) => p.goods && Number(p.to_deliver) > 0) : []);
 	const activeLocs = $derived(locs?.locations.filter((l) => !l.archived) ?? []);
@@ -99,7 +107,9 @@
 			date: today(),
 			location_id: order.location_id ?? locs?.default_location_id ?? '',
 			now: true,
-			qty: Object.fromEntries(goodsLines.map((p) => [p.line, p.to_deliver]))
+			qty: Object.fromEntries(goodsLines.map((p) => [p.line, p.to_deliver])),
+			lots: {},
+			custom: {}
 		};
 		dvErrors = {};
 		deliverOpen = true;
@@ -109,8 +119,10 @@
 		e.preventDefault();
 		busy = 'deliver';
 		try {
-			const lines = goodsLines.map((p) => ({ line: p.line, quantity: (dv.qty[p.line] ?? '').trim() })).filter((l) => Number(l.quantity) > 0);
-			const note = await post<Delivery>(`${base}/deliver`, { date: dv.date, location_id: dv.location_id || undefined, lines, deliver: dv.now });
+			const lines = goodsLines
+				.map((p) => ({ line: p.line, quantity: (dv.qty[p.line] ?? '').trim(), lots: $state.snapshot(dv.lots[p.line] ?? []) }))
+				.filter((l) => Number(l.quantity) > 0);
+			const note = await post<Delivery>(`${base}/deliver`, { date: dv.date, location_id: dv.location_id || undefined, lines, deliver: dv.now, custom_fields: $state.snapshot(dv.custom) });
 			deliverOpen = false;
 			toast(t(dv.now ? 'dlv.delivered_toast' : 'dlv.created_toast'));
 			await goto(`/c/${cid}/deliveries/${note.id}`);
@@ -153,6 +165,13 @@
 	const deposits = $derived(order?.invoices.filter((i) => i.deposit) ?? []);
 	const bills = $derived(order?.invoices.filter((i) => !i.deposit) ?? []);
 	const where = (lid: string | null | undefined) => locs?.locations.find((l) => l.id === lid)?.name || t('stk.main');
+	// Batches, serials and bins of what leaves: tracked items, or any stock item at a location with bins.
+	const stockItem = (line: number) => catalogue.find((x) => x.id === order?.lines[line]?.item_id && x.track_stock);
+	const dvBins = $derived(locs?.locations.find((l) => l.id === (dv.location_id || locs?.default_location_id))?.bins ?? []);
+	const lotsFor = (line: number) => {
+		const item = stockItem(line);
+		return !!item && ((item.tracking ?? 'none') !== 'none' || dvBins.length > 0);
+	};
 </script>
 
 <svelte:head><title>{order?.number ?? t('so.title')} · {t('app.name')}</title></svelte:head>
@@ -326,6 +345,8 @@
 				{#if order.status !== 'draft'}
 					<SendShare {cid} kind="sales-order" id={order.id} number={order.number} customerEmail={order.customer?.email ?? null} onsent={load} />
 				{/if}
+				<CustomValues {cid} object="sales_order" id={order.id} values={order.custom_fields} editable={canWrite()} onsaved={(v) => order && (order.custom_fields = v)} />
+				<LinkedFiles {cid} kind="sales_order" id={order.id} />
 			</aside>
 		</div>
 
@@ -338,7 +359,7 @@
 					{/if}
 				</div>
 				<div class="table-wrap">
-					<table class="table">
+					<table class="table fit">
 						<thead><tr><th>{t('so.item')}</th><th class="num">{t('so.to_deliver')}</th><th class="num">{t('so.on_hand')}</th><th class="num">{t('dlv.quantity')}</th></tr></thead>
 						<tbody>
 							{#each goodsLines as p, i (p.line)}
@@ -356,10 +377,32 @@
 										/>
 									</td>
 								</tr>
+								{#if lotsFor(p.line) && Number(dv.qty[p.line]) > 0}
+									<tr class="lots-row">
+										<td colspan="4">
+											<LotsEditor
+												{cid}
+												id="dv-lots-{p.line}"
+												item_id={stockItem(p.line)!.id}
+												tracking={stockItem(p.line)!.tracking ?? 'none'}
+												direction="out"
+												bins={dvBins}
+												quantity={dv.qty[p.line] ?? '0'}
+												bind:value={() => dv.lots[p.line] ?? [], (v) => (dv.lots[p.line] = v)}
+												location_id={dv.location_id || locs?.default_location_id || undefined}
+												date={dv.date}
+												errors={dvErrors}
+												prefix="lines.{i}.lots"
+											/>
+										</td>
+									</tr>
+								{/if}
 							{/each}
 						</tbody>
 					</table>
 				</div>
+				{#if dvErrors.lines}<div class="alert danger" role="alert">{tc('v', dvErrors.lines)}</div>{/if}
+				<CustomFields {cid} record="delivery" bind:values={dv.custom} errors={dvErrors} fresh idp="dv-cf" />
 				<label class="check">
 					<input type="checkbox" bind:checked={dv.now} />
 					<span><span class="strong">{t('so.deliver_now')}</span><br /><span class="small muted">{t('so.deliver_now_hint')}</span></span>
@@ -475,6 +518,35 @@
 	.qty input {
 		width: 110px;
 		text-align: end;
+	}
+	.lots-row td {
+		padding-block-start: 0;
+	}
+	/* Phones: the columns share the dialog's width, so a line's batches fit under it without scrolling. */
+	@media (max-width: 520px) {
+		.fit {
+			table-layout: fixed;
+			width: 100%;
+		}
+		.fit th:nth-child(2),
+		.fit th:nth-child(3) {
+			width: 18%;
+		}
+		.fit th:nth-child(4) {
+			width: 28%;
+		}
+		.fit th,
+		.fit td {
+			padding-inline: 6px;
+			white-space: normal;
+		}
+		.qty input {
+			width: 100%;
+			padding-inline: 8px;
+		}
+		.lots-row td {
+			padding-inline: 0;
+		}
 	}
 	.preview {
 		display: grid;

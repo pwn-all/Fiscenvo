@@ -1,6 +1,7 @@
 // Sales orders, delivery notes and deposits (docs/SALES-ORDERS.md). Pure helpers, unit-tested in selfcheck.
 import { fmtCents, parseDec } from './calc.ts';
 import type { Customer, Invoice, Line, Totals } from './types.ts';
+import type { LotLine } from './items.ts';
 
 export type OrderStatus = 'draft' | 'confirmed' | 'closed' | 'cancelled';
 export type Fill = 'none' | 'partial' | 'full';
@@ -64,7 +65,18 @@ export type Order = Omit<Invoice, 'kind' | 'status'> & {
 };
 
 export type DeliveryStatus = 'draft' | 'delivered' | 'cancelled';
-export type DeliveryLine = { line: number | null; item_id: string | null; description: string; quantity: string; unit_code: string; invoiced: string };
+/** A delivered line's units: batches or serials and bins (resolved first expiry first out when the goods left), and
+ * a kit's components per unit, as they left. */
+export type DeliveryLine = {
+	line: number | null;
+	item_id: string | null;
+	description: string;
+	quantity: string;
+	unit_code: string;
+	invoiced: string;
+	lots?: LotLine[];
+	components?: { item_id: string; quantity: string }[];
+};
 export type Proof = { received_by: string; received_at: string; file: string | null; recorded_by: string; recorded_at: string };
 export type Delivery = {
 	id: string;
@@ -80,6 +92,7 @@ export type Delivery = {
 	notes: string | null;
 	lines: DeliveryLine[];
 	proof: Proof | null;
+	custom_fields?: Record<string, unknown>;
 	delivered_at: string | null;
 	invoiced: Fill;
 	deadline: string | null;

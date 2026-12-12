@@ -115,6 +115,9 @@ pub struct FileData {
     pub links: Vec<RecordLink>,
     pub archived: bool,
     pub uploaded_by: String,
+    /// Custom fields of files (docs/CUSTOMIZATION.md).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 /// A record the file belongs to. The label is taken when linking, so search finds the file by it.
@@ -181,7 +184,7 @@ async fn load(st: &AppState, ctx: &CompanyCtx, tree: &Tree, id: Uuid, write: boo
         .await?
         .ok_or_else(AppError::not_found)?;
     let f = decode(ctx, &r)?;
-    if !tree.reaches(ctx, f.folder_id, false) {
+    if !tree.reaches(ctx, f.folder_id, false) || !shown(ctx, &f.data) {
         return Err(AppError::not_found());
     }
     if write && !tree.reaches(ctx, f.folder_id, true) {
@@ -354,18 +357,64 @@ fn parse_upload(data_url: Option<&str>, filename: &str) -> AppResult<(Vec<u8>, &
 // Links to records
 // ---------------------------------------------------------------------------
 
-pub const LINK_KINDS: [&str; 7] = ["customer", "invoice", "expense", "employee", "project", "deal", "contract"];
+pub const LINK_KINDS: [&str; 11] = [
+    "customer",
+    "invoice",
+    "sales_order",
+    "delivery_note",
+    "expense",
+    "supplier",
+    "employee",
+    "applicant",
+    "project",
+    "deal",
+    "contract",
+];
 
-/// The area whose records a link points at: linking needs a view of it.
-pub fn link_area(kind: &str) -> Option<Area> {
+/// The area whose records a link points at, and the other areas those records show (a delivery note's
+/// stock location): linking, and seeing the link, need a view of each. Employees are HR's (People), as their
+/// documents are.
+pub fn link_scope(kind: &str) -> Option<(Area, &'static [Area])> {
     Some(match kind {
-        "customer" | "invoice" => Area::Sales,
-        "expense" => Area::Purchases,
-        "employee" => Area::Payroll,
-        "project" => Area::Projects,
-        "deal" | "contract" => Area::Crm,
+        "customer" | "invoice" | "sales_order" => (Area::Sales, &[]),
+        "delivery_note" => (Area::Sales, &[Area::Inventory]),
+        "expense" | "supplier" => (Area::Purchases, &[]),
+        "employee" | "applicant" => (Area::People, &[]),
+        "project" => (Area::Projects, &[]),
+        "deal" | "contract" => (Area::Crm, &[]),
         _ => return None,
     })
+}
+
+/// This member sees records of this kind (every area involved, with the role's own ceiling).
+pub fn sees_link(ctx: &CompanyCtx, kind: &str) -> bool {
+    link_scope(kind).is_some_and(|(a, also)| sees(ctx, a, false) && also.iter().all(|x| sees(ctx, *x, false)))
+}
+
+/// A file linked to an employee or an applicant is their personal data: only members who reach People see
+/// it at all (docs/FILES.md "Links to records"). Links to other records are left out of what a member who
+/// cannot see them is shown (`file_json`), the file is not.
+fn shown(ctx: &CompanyCtx, d: &FileData) -> bool {
+    sees(ctx, Area::People, false) || !d.links.iter().any(|l| matches!(l.kind.as_str(), "employee" | "applicant"))
+}
+
+/// A live file this member sees (its folders and `shown`): automation rules and custom fields
+/// (`custom_fields::visible`).
+pub async fn visible(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<bool> {
+    let Some(r) =
+        sqlx::query("SELECT folder_id, data FROM files WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?
+    else {
+        return Ok(false);
+    };
+    if !sees(ctx, Area::Files, false) {
+        return Ok(false);
+    }
+    let d: FileData = open_doc(&ctx.dek, "files", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+    Ok(Tree::load(st, ctx, false).await?.reaches(ctx, r.get("folder_id"), false) && shown(ctx, &d))
 }
 
 async fn sealed<T: serde::de::DeserializeOwned>(
@@ -382,11 +431,27 @@ async fn sealed<T: serde::de::DeserializeOwned>(
 
 /// The record's label, checking it exists and this member may see it.
 async fn label(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<String> {
-    if !sees(ctx, link_area(kind).ok_or_else(AppError::not_found)?, false) {
+    link_scope(kind).ok_or_else(AppError::not_found)?;
+    if !sees_link(ctx, kind) {
         return Err(crate::access::restricted());
     }
+    let numbered = |table: &str| {
+        let sql = format!("SELECT number FROM {table} WHERE id = $1 AND company_id = $2");
+        async move {
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .bind(ctx.id)
+                .fetch_optional(&st.db)
+                .await?
+                .ok_or_else(AppError::not_found)
+        }
+    };
     Ok(match kind {
         "customer" => crate::customers::load(&st.db, ctx, id).await?.data.name,
+        "sales_order" => numbered("sales_orders").await?,
+        "delivery_note" => numbered("delivery_notes").await?,
+        "supplier" => crate::suppliers::load(st, ctx, id).await?.data.name,
+        "applicant" => crate::recruit::applicant_name(st, ctx, id).await?,
         "invoice" => {
             let i = crate::invoices::load_any(st, ctx, id, false).await?;
             i.number.unwrap_or_else(|| format!("Draft · {}", i.doc.input.issue_date))
@@ -486,6 +551,7 @@ pub struct FileIn {
     pub description: Option<String>,
     pub archived: bool,
     pub links: Vec<LinkIn>,
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 impl FileIn {
@@ -517,10 +583,14 @@ impl FileIn {
     }
 }
 
+/// A file as this member sees it: links to records of areas they cannot see are left out (they stay on the
+/// file when it is saved).
 fn file_json(tree: &Tree, ctx: &CompanyCtx, f: &Stored) -> Value {
+    let links: Vec<&RecordLink> = f.data.links.iter().filter(|l| sees_link(ctx, &l.kind)).collect();
     json!({
         "id": f.id, "folder_id": f.folder_id, "folder": tree.path(f.folder_id), "name": f.data.name, "tags": f.data.tags,
-        "description": f.data.description, "date": f.data.date, "links": f.data.links, "archived": f.data.archived,
+        "description": f.data.description, "date": f.data.date, "links": links, "archived": f.data.archived,
+        "custom_fields": f.data.custom_fields,
         "uploaded_by": f.data.uploaded_by, "mime": f.mime, "size": f.size, "versions": f.versions,
         "version_id": f.version_id, "keep_until": file_keep(tree, f).map(|d| d.to_string()),
         "can_write": tree.reaches(ctx, f.folder_id, true),
@@ -578,12 +648,17 @@ async fn find(st: &AppState, ctx: &CompanyCtx, tree: &Tree, q: &ListQuery) -> Ap
     };
     let (from, to) = (date(&q.from, "from").transpose()?, date(&q.to, "to").transpose()?);
     let search = text.is_some() || tag.is_some() || link.is_some() || from.is_some() || to.is_some() || q.all;
+    // The files of a kind of record this member cannot see are none of theirs to list.
+    if link.is_some_and(|(kind, _)| !sees_link(ctx, kind)) {
+        return Ok(Vec::new());
+    }
     let mut out: Vec<&Stored> = Vec::new();
     let all = load_all(st, ctx).await?;
     for f in &all {
         if (!search && f.folder_id != q.folder)
             || (f.data.archived && !q.archived)
             || !tree.reaches(ctx, f.folder_id, false)
+            || !shown(ctx, &f.data)
         {
             continue;
         }
@@ -591,7 +666,7 @@ async fn find(st: &AppState, ctx: &CompanyCtx, tree: &Tree, q: &ListQuery) -> Ap
             let hay = [f.data.name.as_str(), f.data.description.as_deref().unwrap_or("")]
                 .into_iter()
                 .chain(f.data.tags.iter().map(String::as_str))
-                .chain(f.data.links.iter().map(|l| l.label.as_str()))
+                .chain(f.data.links.iter().filter(|l| sees_link(ctx, &l.kind)).map(|l| l.label.as_str()))
                 .any(|s| s.to_lowercase().contains(t.as_str()));
             if !hay {
                 continue;
@@ -713,6 +788,7 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
         return Err(crate::access::restricted());
     }
     let links = resolve(&st, &ctx, &req.meta.links, &[]).await?;
+    crate::custom_fields::check(&st, &ctx, "file", None, &mut req.meta.custom_fields).await?;
     let m = req.meta;
     let data = FileData {
         name: m.name,
@@ -722,10 +798,12 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
         links,
         archived: false,
         uploaded_by: ctx.auth.name.clone(),
+        custom_fields: m.custom_fields,
     };
     let version = VersionData { filename, uploaded_by: ctx.auth.name.clone(), signature: None };
     let id = insert(&st, &ctx, m.folder_id, &data, &bytes, mime, &version).await?;
     ctx.audit(&st.db, "file.uploaded", json!({ "file_id": id, "folder_id": m.folder_id, "mime": mime })).await;
+    crate::rules::emit(&st, ctx.id, "file", id, "created", &[], &[]).await;
     let f = load(&st, &ctx, &tree, id, false).await?;
     Ok((StatusCode::CREATED, Json(file_json(&tree, &ctx, &f))).into_response())
 }
@@ -786,7 +864,14 @@ async fn update(
             return Err(retained(until));
         }
     }
-    let links = resolve(&st, &ctx, &req.links, &f.data.links).await?;
+    let mut links = resolve(&st, &ctx, &req.links, &f.data.links).await?;
+    // Links this member is not shown stay as they are.
+    for l in f.data.links.iter().filter(|l| !sees_link(&ctx, &l.kind)) {
+        if !links.contains(l) {
+            links.push(l.clone());
+        }
+    }
+    let fields = crate::custom_fields::check(&st, &ctx, "file", Some(id), &mut req.custom_fields).await?;
     let data = FileData {
         name: req.name,
         tags: req.tags,
@@ -795,6 +880,7 @@ async fn update(
         links,
         archived: req.archived,
         uploaded_by: f.data.uploaded_by.clone(),
+        custom_fields: req.custom_fields,
     };
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE files SET folder_id = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
@@ -807,6 +893,7 @@ async fn update(
     tx.commit().await?;
     ctx.audit(&st.db, "file.updated", json!({ "file_id": id, "folder_id": req.folder_id, "archived": data.archived }))
         .await;
+    crate::rules::emit(&st, ctx.id, "file", id, "updated", &fields, &[]).await;
     let f = load(&st, &ctx, &tree, id, false).await?;
     Ok(Json(file_json(&tree, &ctx, &f)))
 }
@@ -1144,7 +1231,7 @@ pub fn trash_label(
     let name = if kind == "folder" {
         open_doc::<FolderData>(&ctx.dek, "file_folders", id, data).ok()?.name
     } else {
-        open_doc::<FileData>(&ctx.dek, "files", id, data).ok()?.name
+        Some(open_doc::<FileData>(&ctx.dek, "files", id, data).ok()?).filter(|d| shown(ctx, d))?.name
     };
     let path = tree.path(parent);
     Some(if path.is_empty() { name } else { format!("{path} / {name}") })
@@ -1202,6 +1289,10 @@ async fn attachments(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
                 "content": format!("{base}/documents/{id}/file"), "record": format!("/c/{}/documents?review={id}", ctx.id),
             })));
         }
+    }
+    // Employee documents (UAE IDs, visas, permits) for members who reach People, opened through People.
+    if sees(&ctx, Area::People, false) {
+        out.extend(crate::people::document_files(&st, &ctx).await?);
     }
     if sees(&ctx, Area::Crm, false) {
         let rows = sqlx::query(

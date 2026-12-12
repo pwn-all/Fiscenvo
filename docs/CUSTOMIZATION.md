@@ -2,8 +2,9 @@
 
 Two ways for a company to shape Fiscenvo to how it works, without code:
 
-- **Custom fields**: extra fields on customers, items, sales documents, purchases, projects, CRM deals and
-  employees (a PO reference on invoices, a tier on customers, a visa expiry on employees).
+- **Custom fields**: extra fields on customers, items, sales documents (sales orders too), delivery notes,
+  purchases, supplier profiles, projects, CRM deals, employees and files (a PO reference on invoices, a tier on
+  customers, a vehicle on delivery notes, a visa expiry on employees).
 - **Automation rules**: "when *event* [and *conditions*] then *actions*" (thank a customer when an invoice
   is paid, create a call task when one is a week late, notify the team when a quote is accepted).
 
@@ -20,16 +21,18 @@ Owners and admins set both up under **Settings → Customize**. Code: `backend/s
 | --- | --- | --- |
 | `customer` | customers (also the contacts used as suppliers for self-billing) | sales |
 | `item` | catalogue items | sales |
-| `sales` | invoices, credit notes and quotes (a quote's values carry to its invoice; recurring templates to the invoices they make) | sales |
+| `sales` | invoices, credit notes, quotes and sales orders (a quote's values carry to its sales order or invoice, an order's to the invoices it makes; recurring templates to the invoices they make) | sales |
+| `delivery` | delivery notes ([SALES-ORDERS.md](SALES-ORDERS.md)) | sales, with a view of inventory |
 | `purchase` | expenses (purchases) and purchase orders (an order's values carry to the purchase it is billed as) | purchases |
+| `supplier` | supplier profiles ([SUPPLIERS.md](SUPPLIERS.md)) | purchases |
 | `project` | projects | projects |
 | `deal` | CRM deals | CRM |
-| `employee` | employees (owners and admins, as the payroll pages) | payroll |
+| `employee` | employees, in Payroll (payroll area) and in People (the HR profile, people area): the same values; owners and admins | payroll / people |
+| `file` | files of Files ([FILES.md](FILES.md)); a file's folder limits who sees its values like the file | files |
 
-**Suppliers** are no record of their own in Fiscenvo: a purchase keeps its supplier's details
-([PURCHASING.md](PURCHASING.md): "There is no separate supplier list"). Supplier fields therefore go on
-purchases; a supplier kept as a contact (self-billing) has the customer fields. Self-billed invoices are
-the supplier's documents and carry no sales fields.
+Orders and purchases keep their own copy of the supplier; supplier fields belong to the supplier's profile. A
+supplier kept as a contact (self-billing) has the customer fields. Self-billed invoices are the supplier's
+documents and carry no sales fields.
 
 ### A field
 
@@ -41,7 +44,7 @@ the supplier's documents and carry no sales fields.
 | `required` | Forms, the API, imports and the assistant refuse a record without it (`custom_fields.<key>: required`). |
 | `default` | Filled in on new records entered by people (not for links). |
 | `help`, `help_ar` | A hint under the input. |
-| `print` | Sales documents: shown with the document facts (number, dates) on the PDF and the document view. Items: shown under the line and sent as a PINT AE item attribute (below). |
+| `print` | Sales documents (sales orders included) and delivery notes: shown with the document facts (number, dates) on the PDF and the document view. Items: shown under the line and sent as a PINT AE item attribute (below). |
 | `list` | A column in the record list (customers, invoices), and a filter for choices and yes/no. |
 
 At most 30 fields per record type.
@@ -53,11 +56,13 @@ At most 30 fields per record type.
   the record. The definitions are a company setting, sealed in `custom_fields` (AAD
   `custom_fields:<company id>`). Nothing about either is plaintext.
 - **Checked where people enter them** (forms, the API, imports, the assistant, the documents and bank
-  conversions): known keys, types, choices, existing linked records (`not_found`), required fields, and
-  defaults on new records. An unknown key is `invalid`, except a value of a field deleted since that an
-  edit sends back unchanged: it is dropped. Records the app makes or copies itself (a point-of-sale
-  customer, a marketplace summary invoice, a bank rule's expense, a quote's invoice, a recurring run, a
-  credit note) carry what they copy and are never refused for a required field.
+  conversions; sales orders, the order's **Deliver**, delivery notes, supplier profiles, files, People's
+  profile and hiring form): known keys, types, choices, existing linked records (`not_found`), required
+  fields, and defaults on new records. An unknown key is `invalid`, except a value of a field deleted since
+  that an edit sends back unchanged: it is dropped. Records the app makes or copies itself (a point-of-sale
+  customer, a marketplace summary invoice, a bank rule's expense, a quote's invoice or sales order, an
+  order's invoice, a recurring run, a credit note, a file received through an upload link) carry what they
+  copy, normalised, without the values of fields deleted since, and are never refused for a required field.
 - **Any record, one write path**: `PUT /custom-fields/values/:object/:id` sets some values (`null`
   clears one), checked the same way, with the record's area and role (employees: owners and admins). It
   is how an **issued invoice** changes the fields it did not print: values printed on it are frozen at
@@ -89,7 +94,9 @@ element meant for them. Checked against PINT AE 1.0.5 (Billing, semantic model,
 - **Lists**: fields marked "show in the list" appear as badges on customers and as columns on invoices,
   with a filter per choice and yes/no field (in the browser, over the list already loaded).
 - **CSV exports** (`/export/customers.csv`, `invoices.csv`, `expenses.csv`) add a `cf_<key>` column per
-  field of the record type: text, decimals, dates, `yes`/`no`, multiple choices as `a; b`, links as ids.
+  field of the record type: text, decimals, dates, `yes`/`no`, multiple choices as `a; b`, links as ids. The
+  sales order reports add their fields too (CSV, XLSX, PDF; links left out): *Open orders* the sales fields,
+  *Deliveries not invoiced* the delivery note's.
 - **Imports** (`/import/customers`, `/import/expenses`) take `custom_fields: {…}` in a row, or flat
   `cf_<key>` keys; the CSV import in the browser maps `cf_<key>` columns and columns named after a field's
   label (either language). Each row is checked like a new record.
@@ -101,13 +108,15 @@ element meant for them. Checked against PINT AE 1.0.5 (Billing, semantic model,
 ### API, webhooks, assistant
 
 - Records carry `custom_fields` in every read and write of their own endpoints (`/customers`, `/items`,
-  `/invoices`, `/quotes`, `/expenses`, `/purchase-orders`, `/projects`, `/crm/deals`, `/employees`);
-  the invoice list rows too.
+  `/invoices`, `/quotes`, `/sales-orders`, `/delivery-notes` (and `/sales-orders/:id/deliver`), `/expenses`,
+  `/purchase-orders`, `/suppliers`, `/projects`, `/crm/deals`, `/employees`, `/people` (and the hiring form),
+  `/files`); the invoice list rows too.
 - **Webhooks stay thin** ([WEBHOOKS.md](WEBHOOKS.md)): deliveries are sent without the company key, so
   they never carry values. Receivers fetch the record (with its `custom_fields`) through the API.
 - **Assistant and MCP**: `get_custom_fields` (definitions) and `set_custom_fields` (`object`, `id`,
   `values`, the same checks and access as the endpoint); record tools return `custom_fields` with the
-  record, and the create tools apply defaults and required fields.
+  record, and the create tools apply defaults and required fields (`create_sales_order` and
+  `deliver_sales_order` take `custom_fields`).
 
 ## Automation rules
 
@@ -117,10 +126,11 @@ element meant for them. Checked against PINT AE 1.0.5 (Billing, semantic model,
 type RuleDef = {
   name: string;                     // 1–100 characters
   active: boolean;
-  object: "customer" | "item" | "invoice" | "quote" | "expense" | "purchase_order" | "project" | "deal" | "employee";
+  object: "customer" | "item" | "invoice" | "quote" | "sales_order" | "delivery_note" | "expense" | "purchase_order"
+        | "supplier" | "payment_batch" | "project" | "deal" | "employee" | "person" | "leave" | "timesheet" | "applicant" | "file";
   event: string;                    // below
   field?: string | null;            // field_changed: the custom field (none: any)
-  days?: number | null;             // overdue: 1–365 days past the due date
+  days?: number | null;             // overdue: 1–365 days past the due date; invoice_due: 0–14 days before the deadline
   weekday?: number | null;          // weekly: 1 Monday … 7 Sunday
   conditions: { field: string; op: "eq" | "ne" | "contains" | "gt" | "lt" | "empty" | "not_empty"; value?: string }[]; // all must hold, ≤ 10
   actions: Action[];                // 1–10, in order
@@ -129,17 +139,34 @@ type RuleDef = {
 
 | Event | Objects | When |
 | --- | --- | --- |
-| `created` | all | a new record (not one brought in by a CSV import, a backup or a move from another app) |
-| `updated` | all | an edit; `field_changed` too when custom fields changed |
-| `field_changed` | all | a custom field (or the chosen one) changed, also by a rule |
+| `created` | all with custom fields | a new record (not one brought in by a CSV import, a backup or a move from another app) |
+| `updated` | all with custom fields | an edit; `field_changed` too when custom fields changed |
+| `field_changed` | all with custom fields | a custom field (or the chosen one) changed, also by a rule |
 | `issued`, `paid` | invoice | issued (also credit notes), paid in full (any way: recorded, bank match, online payment) |
 | `overdue` | invoice | due amount left `days` or more after the due date; once per invoice |
 | `accepted`, `converted` | quote | accepted by a member or on the customer portal; turned into an invoice |
+| `confirmed` | sales_order | confirmed (a draft becoming the customer's order) |
+| `delivered` | delivery_note | marked delivered (the goods left stock) |
+| `invoice_due` | delivery_note | delivered goods not yet invoiced whose VAT invoice deadline (Decree-Law Art. 67(1): 14 days, a consumer's the same day) is `days` or fewer away, or passed; once per note |
 | `submitted`, `approved` | expense | waiting for approval (new or resubmitted); approved |
 | `sent` | purchase_order | emailed or marked sent |
+| `acknowledged` | purchase_order | the supplier accepted it on the supplier portal (written into the order by the next member request) |
+| `approved`, `sent` | payment_batch | approved (by the second member, or when made below the owner's amount); marked sent to the bank |
 | `stage_changed` | deal | moved to another stage (form, Kanban, assistant, outreach, a rule) |
+| `stage_changed` | applicant | moved to another stage of the recruitment pipeline |
 | `below_reorder` | item | at or below a reorder point (inventory's reorder suggestions); at most weekly per item |
-| `daily`, `weekly` | all | every record meeting the conditions, at most 50 a run |
+| `batch_expiring` | item | a batch in stock expired or expiring within the inventory's warning window; at most weekly per item |
+| `document_expiring` | person | a current UAE document expired or within the largest People reminder stage (leavers excluded); at most weekly per employee |
+| `requested`, `approved` | leave | an employee asked for leave; leave approved (a request, or leave a manager records) |
+| `approved` | timesheet | a month's timesheet approved |
+| `request_fulfilled` | file | the first file a document request received (once per request) |
+| `daily`, `weekly` | all with custom fields | every record meeting the conditions, at most 50 a run |
+
+Objects: `employee` is the payroll employee (payroll area, its record holds the pay), `person` the same
+employee as People shows it (people area, never the pay); a change in either queues both. `leave`,
+`timesheet`, `applicant` and `payment_batch` have no custom fields; their records read as stored (`status`,
+the leave's `kind` and dates, `employee_name` for leave and timesheets, the batch's `number`). A sales order
+reads as its page (`totals`, `delivered`, `invoiced`, `deadline`), a delivery note with `days_to_deadline`.
 
 **Conditions** compare a field of the record as the API returns it (`status`, `payment_status`,
 `totals.due`, `days_overdue`, `stage`, `address.country`, …) or a custom field (`cf.<key>`). Numbers
@@ -150,7 +177,7 @@ its items does. The editor offers the usual fields per record and every custom f
 
 | `kind` | Settings | Does |
 | --- | --- | --- |
-| `email` | `to`: `customer` (customers, invoices, quotes, projects, deals) or `members` (+ `members`), `subject`, `text` | one plain-text email per recipient through the company's mail server (its own SMTP when set, else the server's, as every email the company sends; `email_off` without either) |
+| `email` | `to`: `customer` (customers, invoices, quotes, sales orders, delivery notes, projects, deals) or `members` (+ `members`), `subject`, `text` | one plain-text email per recipient through the company's mail server (its own SMTP when set, else the server's, as every email the company sends; `email_off` without either) |
 | `notify` | `members`, `text` | a notice in each member's bell (sealed), with a link to the record |
 | `task` | `text` (title), `member` (default: the rule's saver), `days` | a CRM task due in `days`, on the record's customer and deal |
 | `set_field` | `field`, `value` | sets a custom field (`null` clears it); on deals also `stage` |
@@ -160,7 +187,9 @@ its items does. The editor offers the usual fields per record and every custom f
 
 Texts take placeholders: `{number}`, `{name}`, `{title}`, `{status}`, `{totals.due}`, `{customer.name}`,
 `{cf.<key>}`, `{company}` (any path of the record); `{{` and `}}` are braces. Members receiving an email
-or a notice must be able to see the record's area (checked when saved and again at each run).
+or a notice must be able to see the record's area and the areas it shows (a delivery note: inventory too; a
+payment batch: the bank), checked when saved and again at each run, and the record itself (a file: its
+folder). A notice stays in the bell only while its member still sees its record.
 
 ### When rules run
 
@@ -188,6 +217,8 @@ scope (they email customers and call webhooks).
 
 - **No recursion**: an event remembers the rules whose actions caused it (`chain`). A rule never runs on
   an event it is in the chain of (`skipped: loop`), and chains stop after 3 rules.
+- **Once**: each change queues its event once (a status reached, an answer applied, a request's first
+  file); time-based events run once per record (overdue, invoice due) or at most weekly per record.
 - **Floods**: a company runs at most 100 rules an hour (`skipped: rate_limited`), sends at most 200
   rule emails an hour, keeps at most 1,000 waiting events, and has at most 50 rules.
 - A failed action stops the rule's remaining actions (`failed` with the code); the other rules go on.
@@ -209,7 +240,7 @@ All under `/api/companies/:cid`.
 | --- | --- | --- | --- |
 | GET | `/custom-fields` | any member | `{fields: FieldDef[]}` |
 | PUT | `/custom-fields` | owner, admin (settings area; tokens: full scope) | `{fields: FieldDef[]}` (the whole list) → `{fields}`; `422 fields.N.<setting>: invalid \| required \| too_many \| locked \| not_supported`, `fields.<record>: too_many` |
-| PUT | `/custom-fields/values/:object/:id` | the record's write role and area | `{values: {key: value \| null}}` → `{custom_fields}`; `422 custom_fields.<key>: invalid \| required \| invalid_choice \| invalid_number \| invalid_date \| invalid_email \| invalid_url \| too_long \| out_of_range \| not_found \| locked` |
+| PUT | `/custom-fields/values/:object/:id` | the record's write role and areas (a file: its folder; `404` for objects without fields) | `{values: {key: value \| null}}` → `{custom_fields}`; `422 custom_fields.<key>: invalid \| required \| invalid_choice \| invalid_number \| invalid_date \| invalid_email \| invalid_url \| too_long \| out_of_range \| not_found \| locked` |
 | GET | `/automation-rules` | owner, admin | `{rules: Rule[], runs: Run[]}` (the company's last 50 runs) |
 | POST | `/automation-rules` | owner, admin | `RuleDef` → `201 Rule`; `409 too_many` past 50 |
 | GET / PUT / DELETE | `/automation-rules/:id` | owner, admin | `Rule` with its last 50 `runs` / `RuleDef` → `Rule` / `204` |
@@ -255,9 +286,9 @@ it again (`no_owner`). The queue, run log and bell notices are left out.
   happens; a company nobody opens and no scheduler calls runs nothing.
 - Scheduled rules act on at most 50 records a run; overdue rules once per invoice (within the 90 days
   the run log is kept), below-reorder rules at most weekly per item.
-- No custom fields on journals, bank lines, expense claims, time entries or POS sales; no per-member
-  custom columns (a field is in the list for everyone or no one); list filters only on customers and
-  invoices.
+- No custom fields on journals, bank lines, expense claims, time entries, POS sales, payment batches, leave,
+  timesheets or applicants; no per-member custom columns (a field is in the list for everyone or no one);
+  list filters only on customers and invoices.
 - Custom fields are not in the report builder for payments, VAT lines, postings, time or payroll, and
   link fields are not offered there.
 - Choice options are shown as typed in both languages (no Arabic label per option).

@@ -51,6 +51,8 @@ export type Person = {
 	payroll_ready?: boolean;
 	documents?: Doc[];
 	manager_name?: string | null;
+	/** The employee's custom fields (the same as Payroll's). */
+	custom_fields?: Record<string, unknown>;
 };
 export type OrgNode = { id: string; name: string; designation: string | null; department: string | null; reports: OrgNode[] };
 export type Stage = { id: string; name: string };
@@ -90,7 +92,7 @@ export const KINDS = ['passport', 'residence_visa', 'emirates_id', 'work_permit'
 export const CONTRACT_TYPES = ['full_time', 'part_time', 'temporary', 'flexible', 'remote', 'job_sharing'] as const;
 export const ASSET_KINDS = ['laptop', 'phone', 'car', 'sim', 'access_card', 'other'] as const;
 
-export const blankPerson = (today: string): Person => ({ name: '', nationality: '', joining_date: today, personal: {}, checklist: [], assets: [] });
+export const blankPerson = (today: string): Person => ({ name: '', nationality: '', joining_date: today, personal: {}, checklist: [], assets: [], custom_fields: {} });
 
 /** How urgent a document is: expired, within the first reminder stage, or fine (no expiry: no tone). */
 export function expiryTone(daysLeft: number | null, firstStage = 60): 'danger' | 'warn' | 'ok' | '' {

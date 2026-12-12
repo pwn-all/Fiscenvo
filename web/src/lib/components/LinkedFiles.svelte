@@ -1,12 +1,13 @@
 <script lang="ts">
-	// The files of Files linked to one record (a contact, invoice, expense, employee, project, deal or contract):
-	// open them, or add one (uploaded to the top level of Files and linked here). Hidden without access to Files.
+	// The files of Files linked to one record (a contact, invoice, sales order, delivery note, expense, supplier,
+	// employee, applicant, project, deal or contract): open them, or add one (uploaded to the top level of Files
+	// and linked here). Hidden without access to Files and to every area of the record (`seesLink`).
 	import { untrack } from 'svelte';
 	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
-	import { canWrite, errorText, level, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
-	import { ACCEPT, readDataUrl, size, uploadProblem, type FileItem, type LinkKind } from '#lib/files.ts';
+	import { ACCEPT, readDataUrl, seesLink, size, uploadProblem, type FileItem, type LinkKind } from '#lib/files.ts';
 	import Icon from './Icon.svelte';
 
 	let { cid, kind, id }: { cid: string; kind: LinkKind; id: string } = $props();
@@ -14,7 +15,7 @@
 	let files = $state<FileItem[] | null>(null);
 	let error = $state('');
 	let busy = $state(false);
-	const shown = $derived(level('files') !== 'none');
+	const shown = $derived(seesLink(kind, level, isAdmin()));
 
 	$effect(() => {
 		const key = `${cid}/${kind}:${id}`;

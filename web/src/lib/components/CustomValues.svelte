@@ -5,7 +5,7 @@
 	import { put } from '#lib/api.ts';
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { i18n, t } from '#lib/i18n/index.svelte.ts';
-	import { display, fieldsOf, labelOf, linkNames, loadFields, pruneValues, RECORD_OF, type FieldDef, type ObjectKey, type Values } from '#lib/custom.ts';
+	import { display, fieldsOf, labelOf, linkNames, loadFields, pruneValues, RECORD_OF, type FieldDef, type ObjectKey, type RecordType, type Values } from '#lib/custom.ts';
 	import CustomFields from './CustomFields.svelte';
 	import Icon from './Icon.svelte';
 
@@ -18,7 +18,8 @@
 		onsaved
 	}: { cid: string; object: ObjectKey; id: string; values?: Values; editable?: boolean; onsaved?: (v: Values) => void } = $props();
 
-	const record = $derived(RECORD_OF[object]);
+	// Only objects with custom fields have values to show.
+	const record = $derived(RECORD_OF[object] as RecordType);
 	let defs = $state<FieldDef[]>([]);
 	let names = $state<Record<string, string>>({});
 	let shown = $state<Values>({});

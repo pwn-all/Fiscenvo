@@ -6,7 +6,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
-	import { LINKS, loadFields, labelOf, RECORDS, TYPES, type FieldDef, type RecordType } from '#lib/custom.ts';
+	import { LINKS, loadFields, labelOf, PRINTED, RECORDS, TYPES, type FieldDef, type RecordType } from '#lib/custom.ts';
 	import SetupCard from './SetupCard.svelte';
 	import Modal from './Modal.svelte';
 	import Field from './Field.svelte';
@@ -81,7 +81,7 @@
 		f.options = ['choice', 'multi_choice'].includes(f.type) ? optionsText.split('\n').map((o) => o.trim()).filter(Boolean) : [];
 		const d = defaultText.trim();
 		f.default = !d || f.type === 'link' ? null : f.type === 'yes_no' ? d === 'yes' : f.type === 'multi_choice' ? d.split(';').map((x) => x.trim()).filter(Boolean) : d;
-		if (!['sales', 'item'].includes(f.record)) f.print = false;
+		if (!PRINTED.includes(f.record)) f.print = false;
 		const list = $state.snapshot(fields ?? []) as FieldDef[];
 		const at = index >= 0 ? index : list.length;
 		if (index >= 0) list[index] = f;
@@ -108,7 +108,7 @@
 		{#each RECORDS as r (r)}
 			{@const list = of(r)}
 			<SetupCard id="cf-{r}" icon="sliders" title={tc('cf.rec', r)} status={list.length ? list.map((x) => labelOf(x.f, i18n.locale)).join(' · ') : t('cf.none')} done={list.length > 0} bind:open={open[r]}>
-				{#if r === 'customer' || r === 'purchase'}<p class="small muted">{t(`cf.rec.hint.${r}`)}</p>{/if}
+				{#if r === 'customer' || r === 'purchase' || r === 'sales' || r === 'employee'}<p class="small muted">{t(`cf.rec.hint.${r}`)}</p>{/if}
 				{#if list.length}
 					<ul class="fields">
 						{#each list as { f, i } (f.key)}
@@ -159,8 +159,8 @@
 		</div>
 		<div class="stack tight">
 			<label class="check"><input type="checkbox" bind:checked={form.required} /><span class="stack tight"><span>{t('cf.f.required')}</span><span class="small muted">{t('cf.f.required_hint')}</span></span></label>
-			{#if form.record === 'sales' || form.record === 'item'}
-				<label class="check"><input type="checkbox" bind:checked={form.print} /><span class="stack tight"><span>{t('cf.f.print')}</span><span class="small muted">{t(form.record === 'sales' ? 'cf.f.print_sales' : 'cf.f.print_item')}</span></span></label>
+			{#if PRINTED.includes(form.record)}
+				<label class="check"><input type="checkbox" bind:checked={form.print} /><span class="stack tight"><span>{t('cf.f.print')}</span><span class="small muted">{t(`cf.f.print_${form.record as 'sales' | 'item' | 'delivery'}`)}</span></span></label>
 			{/if}
 			<label class="check"><input type="checkbox" bind:checked={form.list} /><span class="stack tight"><span>{t('cf.f.list')}</span><span class="small muted">{t('cf.f.list_hint')}</span></span></label>
 		</div>

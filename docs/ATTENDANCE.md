@@ -275,6 +275,13 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
 - **Employees and cashiers** who clock get the bell for this reminder only. No CRM tasks or company
   notices are shown to them.
 
+## Automation rules
+
+Rules ([CUSTOMIZATION.md](CUSTOMIZATION.md)) hear `leave.requested` (an employee's request), `leave.approved`
+(a request approved, or leave a manager records) and `timesheet.approved`, once each. They are records of the
+attendance area: rules and their notices reach owners and admins who reach it. Their texts can name the
+employee (`{employee_name}`).
+
 ## Data and encryption
 
 | Table | Plaintext | Sealed with the company key |

@@ -179,7 +179,7 @@ impl Person {
             "id": self.id, "user_id": self.user_id, "name": d.name, "nationality": d.nationality,
             "emirates_id": d.emirates_id, "person_id": Some(&d.person_id).filter(|p| !p.is_empty()),
             "designation": d.designation, "department": d.department, "joining_date": d.joining_date,
-            "end_date": d.end_date, "payroll_ready": d.validate().is_ok(),
+            "end_date": d.end_date, "payroll_ready": d.validate().is_ok(), "custom_fields": d.custom_fields,
         });
         o.as_object_mut().expect("object").extend(person.as_object().expect("object").clone());
         o
@@ -199,6 +199,8 @@ pub(crate) struct ProfileIn {
     pub joining_date: String,
     pub end_date: Option<String>,
     pub user_id: Option<Uuid>,
+    /// The employee's custom fields (the same as Payroll's: docs/CUSTOMIZATION.md), checked by `checked_fields`.
+    pub custom_fields: crate::custom_fields::Values,
     #[serde(flatten)]
     pub hr: HrData,
 }
@@ -214,8 +216,72 @@ impl ProfileIn {
         d.department = self.department.clone();
         d.joining_date = self.joining_date.clone();
         d.end_date = self.end_date.clone();
+        d.custom_fields.clone_from(&self.custom_fields);
         d.normalize();
     }
+}
+
+/// The employee custom fields of a profile as HR enters it (`id: None`, a new one: defaults, required
+/// fields): People shows and checks them like Payroll does. Returns the keys that changed.
+pub(crate) async fn checked_fields(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+    p: &mut ProfileIn,
+) -> AppResult<Vec<String>> {
+    crate::custom_fields::check(st, ctx, "person", id, &mut p.custom_fields).await
+}
+
+/// An employee created or changed, from People, Payroll or a hire: rules on the HR profile (`person`) and on
+/// the payroll employee (`employee`) both hear of it.
+pub(crate) async fn emit(st: &AppState, ctx: &CompanyCtx, id: Uuid, event: &str, fields: &[String]) {
+    for object in ["person", "employee"] {
+        crate::rules::emit(st, ctx.id, object, id, event, fields, &[]).await;
+    }
+}
+
+/// Employees as automation rules read them (`person`): the profile without the pay; one, or all.
+pub async fn rule_json(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<Vec<Value>> {
+    Ok(load_all(st, ctx).await?.iter().filter(|p| id.is_none_or(|i| i == p.id)).map(Person::to_json).collect())
+}
+
+/// Current employees with a current document expired or within the largest reminder stage (the
+/// `document_expiring` automation rule event; leavers' documents no longer remind).
+pub async fn expiring_employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<std::collections::BTreeSet<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT d.employee_id FROM employee_documents d LEFT JOIN people_settings s USING (company_id) \
+         CROSS JOIN LATERAL (SELECT max(x) AS days FROM unnest(COALESCE(s.reminder_days, $3)) x) m \
+         WHERE d.company_id = $1 AND d.status = 'current' AND d.reminded IS DISTINCT FROM 0 AND d.expires_on <= $2 + m.days",
+    )
+    .bind(ctx.id)
+    .bind(crate::invoices::today())
+    .bind(DEFAULT_REMINDERS.to_vec())
+    .fetch_all(&st.db)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Employee documents with a file, for Files "From records" (members who reach People): opened through
+/// People's own endpoint, never copied.
+pub async fn document_files(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(OffsetDateTime, Value)>> {
+    let names: HashMap<Uuid, String> = load_all(st, ctx).await?.into_iter().map(|p| (p.id, p.data.name)).collect();
+    let base = format!("/api/companies/{}", ctx.id);
+    Ok(load_docs(st, ctx, None)
+        .await?
+        .into_iter()
+        .filter(|d| d.has_file && d.status != "rejected")
+        .map(|d| {
+            let who = names.get(&d.employee_id).cloned().unwrap_or_default();
+            let row = json!({
+                "source": "employee_document", "id": d.id, "name": format!("{} · {who}", d.kind.replace('_', " ")),
+                "kind": d.kind, "filename": d.data.filename, "mime": d.data.mime,
+                "date": d.data.issued_on.clone().unwrap_or_else(|| d.created_at.date().to_string()),
+                "content": format!("{base}/people/documents/{}/file", d.id),
+                "record": format!("/c/{}/people?person={}", ctx.id, d.employee_id),
+            });
+            (d.created_at, row)
+        })
+        .collect())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -803,13 +869,15 @@ async fn read(
     Ok(Json(out))
 }
 
-async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(p): Input<ProfileIn>) -> AppResult<Response> {
+async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut p): Input<ProfileIn>) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
     check_profile(&st, &ctx, None, &p).await?;
+    checked_fields(&st, &ctx, None, &mut p).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let person = store_profile(&mut tx, &ctx, None, &p).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "people.profile_created", json!({ "employee_id": person.id })).await;
+    emit(&st, &ctx, person.id, "created", &[]).await;
     Ok((StatusCode::CREATED, Json(person.to_json())).into_response())
 }
 
@@ -817,14 +885,16 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(p): Input<ProfileIn>,
+    Input(mut p): Input<ProfileIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     check_profile(&st, &ctx, Some(id), &p).await?;
+    let fields = checked_fields(&st, &ctx, Some(id), &mut p).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let person = store_profile(&mut tx, &ctx, Some(id), &p).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "people.profile_updated", json!({ "employee_id": id, "user_id": p.user_id })).await;
+    emit(&st, &ctx, id, "updated", &fields).await;
     Ok(Json(person.to_json()))
 }
 

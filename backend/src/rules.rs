@@ -33,25 +33,38 @@ use crate::error::{AppError, AppResult};
 use crate::mail::Outgoing;
 use crate::registry::Rotated;
 use crate::validate::{Errors, Input};
-use crate::{AppState, rfc3339};
+use crate::{AppState, orders, rfc3339};
 
 /// Events each object offers. `updated` also queues `field_changed` when custom fields changed.
 pub const EVENTS: &[(&str, &[&str])] = &[
     ("customer", &["created", "updated", "field_changed", "daily", "weekly"]),
-    ("item", &["created", "updated", "field_changed", "below_reorder", "daily", "weekly"]),
+    ("item", &["created", "updated", "field_changed", "below_reorder", "batch_expiring", "daily", "weekly"]),
     ("invoice", &["created", "updated", "field_changed", "issued", "paid", "overdue", "daily", "weekly"]),
     ("quote", &["created", "updated", "field_changed", "accepted", "converted", "daily", "weekly"]),
+    ("sales_order", &["created", "updated", "field_changed", "confirmed", "daily", "weekly"]),
+    ("delivery_note", &["created", "updated", "field_changed", "delivered", "invoice_due", "daily", "weekly"]),
     ("expense", &["created", "updated", "field_changed", "submitted", "approved", "daily", "weekly"]),
-    ("purchase_order", &["created", "updated", "field_changed", "sent", "daily", "weekly"]),
+    ("purchase_order", &["created", "updated", "field_changed", "sent", "acknowledged", "daily", "weekly"]),
+    ("supplier", &["created", "updated", "field_changed", "daily", "weekly"]),
+    ("payment_batch", &["approved", "sent"]),
     ("project", &["created", "updated", "field_changed", "daily", "weekly"]),
     ("deal", &["created", "updated", "field_changed", "stage_changed", "daily", "weekly"]),
     ("employee", &["created", "updated", "field_changed", "daily", "weekly"]),
+    ("person", &["created", "updated", "field_changed", "document_expiring", "daily", "weekly"]),
+    ("leave", &["requested", "approved"]),
+    ("timesheet", &["approved"]),
+    ("applicant", &["stage_changed"]),
+    ("file", &["created", "updated", "field_changed", "request_fulfilled", "daily", "weekly"]),
 ];
 /// Events found by date in `automate` rather than queued by a change.
-const SCHEDULED: &[&str] = &["daily", "weekly", "overdue", "below_reorder"];
+const SCHEDULED: &[&str] =
+    &["daily", "weekly", "overdue", "below_reorder", "invoice_due", "batch_expiring", "document_expiring"];
+/// Scheduled events that run once per record (within the 90 days the run log is kept); the other conditions
+/// (below reorder, a batch or an employee document expiring) at most weekly per record.
+const ONCE: &[&str] = &["overdue", "invoice_due"];
 const OPS: &[&str] = &["eq", "ne", "contains", "gt", "lt", "empty", "not_empty"];
 /// Objects whose records have a customer (an email "to the customer", a task on the customer).
-const WITH_CUSTOMER: &[&str] = &["customer", "invoice", "quote", "project", "deal"];
+const WITH_CUSTOMER: &[&str] = &["customer", "invoice", "quote", "sales_order", "delivery_note", "project", "deal"];
 const MAX_RULES: i64 = 50;
 /// Rules run per company per hour (flood guard).
 pub const MAX_RUNS: u32 = 100;
@@ -266,10 +279,17 @@ pub fn next_day(def: &RuleDef, today: Date) -> Option<Date> {
 // ---------------------------------------------------------------------------
 
 /// Members who may receive a record of this object: current members (not employees or cashiers) with key
-/// access whose role and access reach it. Returns (user id, email).
-async fn audience(st: &AppState, company: Uuid, o: &Object, ids: &[Uuid]) -> AppResult<Vec<(Uuid, String)>> {
+/// access whose role and access reach it (its area and the areas it shows) and, given `record` and the
+/// context of this run, that record (a file's folder: `custom_fields::visible`). Returns (user id, email).
+async fn audience(
+    st: &AppState,
+    company: Uuid,
+    o: &Object,
+    ids: &[Uuid],
+    record: Option<(&CompanyCtx, Uuid)>,
+) -> AppResult<Vec<(Uuid, String)>> {
     let rows = sqlx::query(
-        "SELECT m.user_id, m.role, m.access::text AS access, u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+        "SELECT m.user_id, m.role, m.access::text AS access, u.email, u.name FROM memberships m JOIN users u ON u.id = m.user_id \
          WHERE m.company_id = $1 AND m.user_id = ANY($2) AND m.wrapped_dek IS NOT NULL",
     )
     .bind(company)
@@ -280,13 +300,46 @@ async fn audience(st: &AppState, company: Uuid, o: &Object, ids: &[Uuid]) -> App
     for r in rows {
         let Some(role) = Role::parse(r.get("role")) else { continue };
         let Ok(limits) = crate::access::limits(role, r.get("access")) else { continue };
-        let (limits, _) = crate::access::split(role, limits);
-        let level = crate::access::effective(role, &limits).get(&o.area).copied().unwrap_or(Level::None);
-        if role >= o.read_role && level >= Level::View {
-            out.push((r.get("user_id"), r.get("email")));
+        let (limits, totals) = crate::access::split(role, limits);
+        let levels = crate::access::effective(role, &limits);
+        let sees = |a: &Area| levels.get(a).copied().unwrap_or(Level::None) >= Level::View;
+        if role < o.read_role || !sees(&o.area) || !o.also.iter().all(sees) {
+            continue;
         }
+        let (user, email): (Uuid, String) = (r.get("user_id"), r.get("email"));
+        if let Some((run, id)) = record {
+            let member = as_member(run, user, email.clone(), r.get("name"), role, limits, totals);
+            if !cf::visible(st, &member, o, id).await? {
+                continue;
+            }
+        }
+        out.push((user, email));
     }
     Ok(out)
+}
+
+/// The context of `user` (their role and access) with this run's company key: what they may see.
+fn as_member(
+    run: &CompanyCtx,
+    user: Uuid,
+    email: String,
+    name: String,
+    role: Role,
+    limits: crate::access::Limits,
+    payroll_totals: bool,
+) -> CompanyCtx {
+    let auth = Auth(Arc::new(Session {
+        user_id: user,
+        email,
+        name,
+        public_key: [0; 32],
+        secret: zeroize::Zeroizing::new([0; 32]),
+        id_hash: Vec::new(),
+        ip: "automation".into(),
+        token: None,
+        mfa: true,
+    }));
+    CompanyCtx { role, limits, payroll_totals, auth, ..run.clone() }
 }
 
 async fn is_member(st: &AppState, company: Uuid, user: Uuid) -> AppResult<bool> {
@@ -322,8 +375,10 @@ pub async fn check(st: &AppState, ctx: &CompanyCtx, d: &mut RuleDef) -> AppResul
     if d.field.as_deref().is_some_and(|k| field_def(k).is_none()) {
         e.add("field", "invalid");
     }
-    d.days = d.days.filter(|_| d.event == "overdue");
-    if d.event == "overdue" && !d.days.is_some_and(|n| (1..=365).contains(&n)) {
+    // overdue: days past the due date; invoice_due: days before the VAT invoice deadline (at most its 14).
+    d.days = d.days.filter(|_| ["overdue", "invoice_due"].contains(&d.event.as_str()));
+    let range = if d.event == "invoice_due" { 0..=orders::INVOICE_DAYS as u32 } else { 1..=365 };
+    if ["overdue", "invoice_due"].contains(&d.event.as_str()) && !d.days.is_some_and(|n| range.contains(&n)) {
         e.add("days", "out_of_range");
     }
     d.weekday = d.weekday.filter(|_| d.event == "weekly");
@@ -451,7 +506,7 @@ pub async fn check(st: &AppState, ctx: &CompanyCtx, d: &mut RuleDef) -> AppResul
             }
         };
         if members_needed {
-            let reach = audience(st, ctx.id, o, &a.members).await?;
+            let reach = audience(st, ctx.id, o, &a.members, None).await?;
             if a.members.is_empty() || a.members.len() > 20 || reach.len() != a.members.len() {
                 e.add(format!("{p}members"), if a.members.is_empty() { "required" } else { "invalid" });
             }
@@ -577,18 +632,7 @@ async fn authority(st: &AppState, visitor: &CompanyCtx, rule: &Rule) -> AppResul
         return Ok(Err("owner_access"));
     }
     let (limits, payroll_totals) = crate::access::split(role, crate::access::limits(role, r.get("access"))?);
-    let auth = Auth(Arc::new(Session {
-        user_id: user,
-        email: r.get("email"),
-        name: r.get("name"),
-        public_key: [0; 32],
-        secret: zeroize::Zeroizing::new([0; 32]),
-        id_hash: Vec::new(),
-        ip: "automation".into(),
-        token: None,
-        mfa: true,
-    }));
-    Ok(Ok(CompanyCtx { role, limits, payroll_totals, auth, ..visitor.clone() }))
+    Ok(Ok(as_member(visitor, user, r.get("email"), r.get("name"), role, limits, payroll_totals)))
 }
 
 async fn log(
@@ -658,10 +702,12 @@ async fn run(
         }
     };
     let rec = match known {
-        Some(r) => r.clone(),
+        // A file found by a scheduled scan: its folder must be the saver's to see too.
+        Some(r) if cf::visible(st, &actor, o, record).await? => r.clone(),
+        Some(_) => return Ok(()),
         None => match cf::record_json(st, &actor, o, record).await {
             Ok(r) => r,
-            Err(_) => return Ok(()), // deleted meanwhile
+            Err(_) => return Ok(()), // deleted meanwhile, or out of the saver's sight
         },
     };
     if !matches(&rec, &rule.def.conditions) {
@@ -694,9 +740,26 @@ async fn run(
     Ok(())
 }
 
-/// Items at or below a reorder point (inventory's reorder suggestions).
-async fn low_stock(st: &AppState, ctx: &CompanyCtx) -> AppResult<BTreeSet<Uuid>> {
-    Ok(crate::inventory::reorder_list(st, ctx).await?.iter().map(|s| s.item_id).collect())
+/// The records a condition event holds for now: items at or below a reorder point (inventory's reorder
+/// suggestions) or with a batch expiring within the warning window, employees with a document expiring
+/// within the largest reminder stage. Empty for the other events.
+async fn due_now(st: &AppState, ctx: &CompanyCtx, event: &str) -> AppResult<BTreeSet<Uuid>> {
+    Ok(match event {
+        "below_reorder" => crate::inventory::reorder_list(st, ctx).await?.iter().map(|s| s.item_id).collect(),
+        "batch_expiring" => crate::lots::expiring_items(st, ctx).await?.into_iter().collect(),
+        "document_expiring" => crate::people::expiring_employees(st, ctx).await?,
+        _ => BTreeSet::new(),
+    })
+}
+
+/// Whether a time-based event holds for a record (`due`: from `due_now`).
+fn applies(def: &RuleDef, event: &str, r: &Value, due: &BTreeSet<Uuid>) -> bool {
+    match event {
+        "overdue" => r["days_overdue"].as_i64().unwrap_or(0) >= i64::from(def.days.unwrap_or(1)),
+        // A delivery's VAT invoice deadline (Decree-Law Art. 67(1)) is `days` or fewer away, or passed.
+        "invoice_due" => r["days_to_deadline"].as_i64().is_some_and(|d| d <= i64::from(def.days.unwrap_or(0))),
+        _ => due.contains(&record_id(r)),
+    }
 }
 
 fn customer_of(o: &Object, rec: &Value) -> Option<Uuid> {
@@ -731,7 +794,12 @@ async fn act(
                 let c = crate::customers::load(&st.db, actor, c).await.map_err(|_| "no_customer")?;
                 vec![c.data.email.ok_or("no_email")?]
             } else {
-                audience(st, actor.id, o, &a.members).await.map_err(|_| "failed")?.into_iter().map(|(_, e)| e).collect()
+                audience(st, actor.id, o, &a.members, Some((actor, id)))
+                    .await
+                    .map_err(|_| "failed")?
+                    .into_iter()
+                    .map(|(_, e)| e)
+                    .collect()
             };
             if to.is_empty() {
                 return Err("no_recipients");
@@ -755,7 +823,7 @@ async fn act(
         "notify" => {
             let name = company().await?.display_name().to_string();
             let line = render(text, rec, &name);
-            for (user, _) in audience(st, actor.id, o, &a.members).await.map_err(|_| "failed")? {
+            for (user, _) in audience(st, actor.id, o, &a.members, Some((actor, id))).await.map_err(|_| "failed")? {
                 let nid = Uuid::now_v7();
                 sqlx::query(
                     "INSERT INTO automation_notices (id, company_id, user_id, rule_id, object, record_id, data) \
@@ -886,15 +954,14 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         if !cache.contains_key(o.key) {
             cache.insert(o.key, cf::all_json(st, ctx, o).await?);
         }
-        let low: BTreeSet<Uuid> =
-            if rule.def.event == "below_reorder" { low_stock(st, ctx).await? } else { BTreeSet::new() };
-        // Overdue: once per invoice; below reorder: at most weekly per item.
+        let due = due_now(st, ctx, &rule.def.event).await?;
+        // Overdue, invoice due: once per record; the other conditions at most weekly per record.
         let done: BTreeSet<Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT record_id FROM automation_runs WHERE rule_id = $1 AND status <> 'skipped' AND record_id IS NOT NULL \
-             AND ($2 = 'overdue' OR created_at > now() - interval '7 days')",
+             AND ($2 OR created_at > now() - interval '7 days')",
         )
         .bind(rule.id)
-        .bind(&rule.def.event)
+        .bind(ONCE.contains(&rule.def.event.as_str()))
         .fetch_all(&st.db)
         .await?
         .into_iter()
@@ -902,12 +969,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         let picked: Vec<&Value> = cache[o.key]
             .iter()
             .filter(|r| match rule.def.event.as_str() {
-                "overdue" => {
-                    r["days_overdue"].as_i64().unwrap_or(0) >= i64::from(rule.def.days.unwrap_or(1))
-                        && !done.contains(&record_id(r))
-                }
-                "below_reorder" => low.contains(&record_id(r)) && !done.contains(&record_id(r)),
-                _ => true,
+                "daily" | "weekly" => true,
+                event => applies(&rule.def, event, r, &due) && !done.contains(&record_id(r)),
             })
             .filter(|r| matches(r, &rule.def.conditions))
             .take(MAX_SCHEDULED)
@@ -942,7 +1005,10 @@ pub async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
     let mut out = Vec::new();
     for r in rows {
         let object: String = r.get("object");
-        if cf::object_of(&object).is_none_or(|o| cf::allowed(ctx, o, false).is_err()) {
+        let Some(o) = cf::object_of(&object).filter(|o| cf::allowed(ctx, o, false).is_ok()) else { continue };
+        if let Some(rid) = r.get::<Option<Uuid>, _>("record_id")
+            && !cf::visible(st, ctx, o, rid).await?
+        {
             continue;
         }
         let id: Uuid = r.get("id");
@@ -1154,8 +1220,9 @@ async fn test(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Tes
         .map(|c| json!({ "field": c.field, "op": c.op, "value": c.value, "actual": lookup(&rec, &c.field), "ok": holds(&rec, c) }))
         .collect();
     let when = match def.event.as_str() {
-        "overdue" => rec["days_overdue"].as_i64().unwrap_or(0) >= i64::from(def.days.unwrap_or(1)),
-        "below_reorder" => low_stock(&st, &ctx).await?.contains(&id),
+        event if SCHEDULED.contains(&event) && !["daily", "weekly"].contains(&event) => {
+            applies(&def, event, &rec, &due_now(&st, &ctx, event).await?)
+        }
         _ => true,
     };
     let company = ctx.profile(&st.db).await?.display_name().to_string();
@@ -1168,7 +1235,7 @@ async fn test(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Tes
                 }
                 None => 0,
             },
-            ("email" | "notify", _) => audience(&st, ctx.id, o, &a.members).await?.len(),
+            ("email" | "notify", _) => audience(&st, ctx.id, o, &a.members, Some((&ctx, id))).await?.len(),
             _ => 0,
         };
         actions.push(json!({ "kind": a.kind, "recipients": recipients,

@@ -3,7 +3,9 @@
 // The API client is loaded when first needed, so the pure helpers below also run in the node self-checks.
 const get = async <T>(path: string): Promise<T> => (await import('./api.ts')).get<T>(path);
 
-export const RECORDS = ['customer', 'item', 'sales', 'purchase', 'project', 'deal', 'employee'] as const;
+export const RECORDS = ['customer', 'item', 'sales', 'delivery', 'purchase', 'supplier', 'project', 'deal', 'employee', 'file'] as const;
+/** Record types whose fields can be printed (sales documents and delivery notes with their facts, items under the line). */
+export const PRINTED: RecordType[] = ['sales', 'delivery', 'item'];
 export type RecordType = (typeof RECORDS)[number];
 export const TYPES = ['text', 'number', 'date', 'yes_no', 'choice', 'multi_choice', 'link', 'email', 'url'] as const;
 export type FieldType = (typeof TYPES)[number];
@@ -39,7 +41,7 @@ export function loadFields(cid: string, fresh = false): Promise<FieldDef[]> {
 	return cache.get(cid)!;
 }
 
-export const fieldsOf = (defs: FieldDef[], record: RecordType) => defs.filter((f) => f.record === record);
+export const fieldsOf = (defs: FieldDef[], record: RecordType | null) => defs.filter((f) => f.record === record);
 
 /** The label in the interface language (Arabic when given). */
 export const labelOf = (f: FieldDef, locale: string) => (locale === 'ar' && f.label_ar ? f.label_ar : f.label);
@@ -60,8 +62,8 @@ export function display(f: FieldDef, v: unknown, yesNo: (b: boolean) => string, 
 	return String(v);
 }
 
-/** Records a link field can point to: their id and a name, from the record lists the app already has. */
-export async function linkOptions(cid: string, target: LinkTarget): Promise<{ value: string; label: string }[]> {
+/** Records a link field (or a rule's test) can point to: their id and a name, from the record lists the app already has. */
+export async function linkOptions(cid: string, target: LinkTarget | ObjectKey): Promise<{ value: string; label: string }[]> {
 	const base = `/api/companies/${cid}`;
 	type Row = Record<string, unknown>;
 	const rows = async (path: string, key?: string) => {
@@ -91,6 +93,24 @@ export async function linkOptions(cid: string, target: LinkTarget): Promise<{ va
 			return map(await rows('employees'), 'name');
 		case 'member':
 			return map(await rows('members', 'members'), 'name');
+		case 'sales_order':
+			return map(await rows('sales-orders'), 'number');
+		case 'delivery_note':
+			return map(await rows('delivery-notes'), 'number');
+		case 'supplier':
+			return map((await rows('suppliers')).filter((r) => r.id), 'name');
+		case 'file':
+			return map(await rows('files?all=true'), 'name');
+		case 'person':
+			return map(await rows('people'), 'name');
+		case 'leave':
+			return map(await rows('attendance/leave', 'requests'), 'employee_name', 'name', 'kind');
+		case 'applicant':
+			return map(await rows('recruitment/applicants'), 'name');
+		case 'payment_batch':
+			return map(await rows('payment-batches', 'batches'), 'number');
+		default:
+			return [];
 	}
 }
 
@@ -104,47 +124,79 @@ export async function linkNames(cid: string, fields: FieldDef[]): Promise<Record
 
 // --- Automation rules -------------------------------------------------------------------------------------
 
-export const OBJECTS = ['customer', 'item', 'invoice', 'quote', 'expense', 'purchase_order', 'project', 'deal', 'employee'] as const;
+export const OBJECTS = [
+	'customer', 'item', 'invoice', 'quote', 'sales_order', 'delivery_note', 'expense', 'purchase_order', 'supplier', 'payment_batch',
+	'project', 'deal', 'employee', 'person', 'leave', 'timesheet', 'applicant', 'file'
+] as const;
 export type ObjectKey = (typeof OBJECTS)[number];
-/** The record type whose custom fields an object has. */
-export const RECORD_OF: Record<ObjectKey, RecordType> = {
+/** The record type whose custom fields an object has (`null`: only rules know it, no custom fields). */
+export const RECORD_OF: Record<ObjectKey, RecordType | null> = {
 	customer: 'customer',
 	item: 'item',
 	invoice: 'sales',
 	quote: 'sales',
+	sales_order: 'sales',
+	delivery_note: 'delivery',
 	expense: 'purchase',
 	purchase_order: 'purchase',
+	supplier: 'supplier',
+	payment_batch: null,
 	project: 'project',
 	deal: 'deal',
-	employee: 'employee'
+	employee: 'employee',
+	person: 'employee',
+	leave: null,
+	timesheet: null,
+	applicant: null,
+	file: 'file'
 };
 /** Events per object, as the server offers them (rules.rs `EVENTS`). */
 export const EVENTS: Record<ObjectKey, string[]> = {
 	customer: ['created', 'updated', 'field_changed', 'daily', 'weekly'],
-	item: ['created', 'updated', 'field_changed', 'below_reorder', 'daily', 'weekly'],
+	item: ['created', 'updated', 'field_changed', 'below_reorder', 'batch_expiring', 'daily', 'weekly'],
 	invoice: ['created', 'updated', 'field_changed', 'issued', 'paid', 'overdue', 'daily', 'weekly'],
 	quote: ['created', 'updated', 'field_changed', 'accepted', 'converted', 'daily', 'weekly'],
+	sales_order: ['created', 'updated', 'field_changed', 'confirmed', 'daily', 'weekly'],
+	delivery_note: ['created', 'updated', 'field_changed', 'delivered', 'invoice_due', 'daily', 'weekly'],
 	expense: ['created', 'updated', 'field_changed', 'submitted', 'approved', 'daily', 'weekly'],
-	purchase_order: ['created', 'updated', 'field_changed', 'sent', 'daily', 'weekly'],
+	purchase_order: ['created', 'updated', 'field_changed', 'sent', 'acknowledged', 'daily', 'weekly'],
+	supplier: ['created', 'updated', 'field_changed', 'daily', 'weekly'],
+	payment_batch: ['approved', 'sent'],
 	project: ['created', 'updated', 'field_changed', 'daily', 'weekly'],
 	deal: ['created', 'updated', 'field_changed', 'stage_changed', 'daily', 'weekly'],
-	employee: ['created', 'updated', 'field_changed', 'daily', 'weekly']
+	employee: ['created', 'updated', 'field_changed', 'daily', 'weekly'],
+	person: ['created', 'updated', 'field_changed', 'document_expiring', 'daily', 'weekly'],
+	leave: ['requested', 'approved'],
+	timesheet: ['approved'],
+	applicant: ['stage_changed'],
+	file: ['created', 'updated', 'field_changed', 'request_fulfilled', 'daily', 'weekly']
 };
+/** Events that take `days`: past the due date (overdue, 1–365), before the VAT invoice deadline (invoice_due, 0–14). */
+export const DAYS: Record<string, [number, number]> = { overdue: [1, 365], invoice_due: [0, 14] };
 /** Built-in fields offered for conditions (any custom field is offered too, as `cf.<key>`). */
 export const RULE_FIELDS: Record<ObjectKey, string[]> = {
 	customer: ['name', 'kind', 'email', 'address.emirate', 'address.country'],
 	item: ['name', 'sku', 'category', 'price', 'item_type', 'track_stock'],
 	invoice: ['kind', 'status', 'payment_status', 'currency', 'totals.tax_inclusive', 'totals.due', 'days_overdue'],
 	quote: ['status', 'currency', 'totals.tax_inclusive'],
+	sales_order: ['status', 'currency', 'totals.tax_inclusive', 'delivered', 'invoiced'],
+	delivery_note: ['status', 'days_to_deadline', 'invoiced'],
 	expense: ['category', 'supplier_name', 'currency', 'totals.total_aed', 'approval'],
 	purchase_order: ['status', 'supplier.name', 'currency'],
+	supplier: ['name', 'country', 'email'],
+	payment_batch: ['status', 'number'],
 	project: ['name', 'status', 'billing', 'currency'],
 	deal: ['title', 'stage', 'value', 'currency'],
-	employee: ['name', 'designation', 'nationality']
+	employee: ['name', 'designation', 'nationality'],
+	person: ['name', 'department', 'designation', 'contract_type'],
+	leave: ['status', 'kind', 'employee_name'],
+	timesheet: ['month', 'employee_name'],
+	applicant: ['status', 'stage'],
+	file: ['name', 'tags']
 };
 export const OPS = ['eq', 'ne', 'contains', 'gt', 'lt', 'empty', 'not_empty'] as const;
 export const ACTIONS = ['notify', 'email', 'task', 'set_field', 'add_tag', 'assign_owner', 'webhook'] as const;
-export const WITH_CUSTOMER: ObjectKey[] = ['customer', 'invoice', 'quote', 'project', 'deal'];
+export const WITH_CUSTOMER: ObjectKey[] = ['customer', 'invoice', 'quote', 'sales_order', 'delivery_note', 'project', 'deal'];
 
 export type Cond = { field: string; op: (typeof OPS)[number]; value?: string | null };
 export type Action = {
@@ -193,7 +245,16 @@ export function recordHref(cid: string, object: string, id: string | null): stri
 		expense: `expenses?open=${id}`,
 		deal: `crm?deal=${id}`,
 		item: `items?open=${id}`,
-		employee: 'payroll'
+		employee: 'payroll',
+		sales_order: `orders/${id}`,
+		delivery_note: `deliveries/${id}`,
+		supplier: `suppliers/${id}`,
+		payment_batch: 'supplier-payments',
+		person: `people?open=${id}`,
+		leave: 'time?tab=team',
+		timesheet: 'time?tab=timesheets',
+		applicant: 'recruitment',
+		file: `files?file=${id}`
 	};
 	return paths[object] ? `/c/${cid}/${paths[object]}` : null;
 }
@@ -201,7 +262,7 @@ export function recordHref(cid: string, object: string, id: string | null): stri
 // --- Lists -------------------------------------------------------------------------------------------------
 
 /** Fields shown as list columns; choices and yes/no among them also filter the list. */
-export const listFields = (defs: FieldDef[], record: RecordType) => fieldsOf(defs, record).filter((f) => f.list);
+export const listFields = (defs: FieldDef[], record: RecordType | null) => fieldsOf(defs, record).filter((f) => f.list);
 export const filterable = (f: FieldDef) => f.type === 'choice' || f.type === 'multi_choice' || f.type === 'yes_no';
 
 /** Whether a record's values meet the list's custom filters (`yes`/`no` for yes/no fields; empty: any). */

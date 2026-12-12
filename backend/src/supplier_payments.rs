@@ -861,6 +861,10 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         json!({ "batch_id": id, "bills": data.items.len(), "needs_approval": status == "pending" }),
     )
     .await;
+    // Below the owner's amount a batch is approved when made.
+    if status == "approved" {
+        crate::rules::emit(st, ctx.id, "payment_batch", id, "approved", &[], &[]).await;
+    }
     Ok(Batch {
         id,
         number,
@@ -896,6 +900,7 @@ async fn approve(
     b.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
     transition(&st, &ctx, &mut b, &["pending"], "approved").await?;
     ctx.audit(&st.db, "payment_batch.approved", json!({ "batch_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "payment_batch", id, "approved", &[], &[]).await;
     let names = account_names(&st, &ctx).await?;
     Ok(Json(detail(&ctx, &b, &names)))
 }
@@ -978,6 +983,7 @@ async fn mark_sent(
     b.data.sent_at = Some(rfc3339(OffsetDateTime::now_utc()));
     transition(&st, &ctx, &mut b, &["approved"], "sent").await?;
     ctx.audit(&st.db, "payment_batch.sent", json!({ "batch_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "payment_batch", id, "sent", &[], &[]).await;
     touch_portals(&st, &ctx, &b).await;
     let names = account_names(&st, &ctx).await?;
     Ok(Json(detail(&ctx, &b, &names)))

@@ -6,6 +6,10 @@ copy of the supplier, as before; a profile is found for them by TRN, else by nam
 e-invoices use, [INBOUND.md](INBOUND.md)). A supplier has one profile: creating it again returns the existing
 one.
 
+A profile carries the company's **custom fields** of suppliers ([CUSTOMIZATION.md](CUSTOMIZATION.md), record
+type `supplier`: a rating, a category, a contract end), checked when the profile is saved, and **files** of
+Files can be linked to it and show on its page (purchases area).
+
 Bank details are where supplier payments go. **Replacing** an IBAN or BIC already on file needs an admin (an
 accountant may add them), because "our bank details changed" is the classic supplier-payment fraud; every
 change is audited (`supplier.updated` with `bank_details_changed`, ids only).
@@ -35,7 +39,9 @@ revoked), email it (bilingual, to the profile's email), copy, update or revoke i
 - **An invoice** lands in the **purchases inbox**, never in the books: an XML invoice among the incoming
   e-invoices (Purchases → Incoming, marked "From the supplier portal"), checked like any other and offered to
   bill the order the supplier named; a PDF in the document inbox (Purchases → Documents, "uploaded by" the
-  supplier), to read with AI or by hand. A member converts it into an expense through those existing paths,
+  supplier), to read with AI or by hand. The PDF enters the inbox through the inbox's own insert, sealed with
+  the company key like any upload, so it is the same document in Files → *From records* ([FILES.md](FILES.md)):
+  one store, no copy. A member converts it into an expense through those existing paths,
   and expense approvals apply as usual ([PURCHASING.md](PURCHASING.md)). Uploads move when a member next opens
   the incoming e-invoices, deletes the supplier, or runs automation (every time the app is opened).
 
@@ -58,6 +64,8 @@ revoked), email it (bilingual, to the profile's email), copy, update or revoke i
   day per link.
 - **Audit** (ids only): `supplier_portal.created`, `.emailed`, `.revoked`, `.viewed` (hourly),
   `.order_answered` and `.invoice_uploaded` with the visitor's IP, `.invoice_received` when it lands.
+- **Automation rules** ([CUSTOMIZATION.md](CUSTOMIZATION.md)) hear `purchase_order.acknowledged` once, when
+  the supplier's acceptance is written into the order.
 
 The page is a snapshot, updated when an order is sent or marked sent, when a payment batch is sent or
 cancelled, with **Update**, and for every live link in `POST /automation/run`. Answers and invoices do not
@@ -122,7 +130,9 @@ in_payment_batch`), nor from another account (`wrong_account`), nor for another 
 (`bill_amount_mismatch`). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).
 
 **Audit** (ids and counts only): `payment_batch.created`, `.approved`, `.exported` (with the format), `.sent`,
-`.remittance_emailed`, `.cancelled`, `.paid`, `.unpaid`, `.settings_changed`.
+`.remittance_emailed`, `.cancelled`, `.paid`, `.unpaid`, `.settings_changed`. Automation rules hear
+`payment_batch.approved` (by the second member, or when made below the owner's amount) and `.sent`, for
+members who see purchases and the bank.
 
 **Assistant and MCP.** `list_bills_to_pay` and `list_payment_batches` (read), `create_payment_batch` (write:
 it pays nothing; approving, the file and sending stay with people in the app).
@@ -147,7 +157,7 @@ Supplier profiles (viewer reads, accountant writes; replacing bank details: admi
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/suppliers` | – | profiles and suppliers of orders and purchases without one (`id: null`), `{ id, name, trn, email, country, iban, bic, portal }[]` |
-| POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic? }` | `201` profile, or `200` the existing profile of that supplier |
+| POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields? }` | `201` profile, or `200` the existing profile of that supplier |
 | GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (bills with `state`, `due_date`, `paid_at`, `batch`) |
 | PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204` |
 

@@ -57,6 +57,8 @@ pub struct LinkData {
     pub requested_by: String,
     /// The link was emailed: reminders go by email too.
     pub notify: bool,
+    /// A request's first upload became a file and automation rules heard of it (`request_fulfilled`, once).
+    pub fulfilled: bool,
 }
 
 pub fn routes() -> Router<AppState> {
@@ -534,7 +536,13 @@ const LINKS_SQL: &str = "SELECT l.id, l.kind, l.status, l.file_id, l.folder_id, 
 /// (or addressed to them).
 fn visible(ctx: &CompanyCtx, tree: &Tree, r: &sqlx::postgres::PgRow) -> bool {
     match r.get::<Option<Uuid>, _>("file_id") {
-        Some(_) => tree.reaches(ctx, r.get("file_folder"), false),
+        Some(file) => {
+            let shown = r
+                .get::<Option<Vec<u8>>, _>("file_data")
+                .and_then(|d| open_doc::<FileData>(&ctx.dek, "files", file, &d).ok())
+                .is_some_and(|d| super::shown(ctx, &d));
+            tree.reaches(ctx, r.get("file_folder"), false) && shown
+        }
         None => {
             tree.reaches(ctx, r.get("folder_id"), false)
                 || r.get::<Option<Uuid>, _>("recipient_id") == Some(ctx.auth.user_id)
@@ -809,7 +817,7 @@ async fn receive(
             .await?;
     let tree = Tree::load(st, ctx, false).await?;
     let folder = folder.filter(|f| tree.live(Some(*f)));
-    let mut n = 0;
+    let (mut n, mut first) = (0, None);
     for item in items {
         let mut tx = ctx.begin(&st.db).await?;
         let Some(r) = sqlx::query("DELETE FROM file_link_items WHERE id = $1 RETURNING nonce, blob")
@@ -841,14 +849,44 @@ async fn receive(
             links: data.links.clone(),
             archived: false,
             uploaded_by: by.clone(),
+            custom_fields: Default::default(),
         };
         let version = VersionData { filename: name, uploaded_by: by, signature: None };
         let fid = super::insert_in(&mut tx, ctx, folder, &file, &bytes, mime, &version).await?;
         tx.commit().await?;
         ctx.audit(&st.db, "file.received", json!({ "link_id": id, "file_id": fid, "mime": mime })).await;
+        first.get_or_insert(fid);
         n += 1;
     }
+    if let Some(file) = first {
+        fulfilled(st, ctx, id, file).await?;
+    }
     Ok(n)
+}
+
+/// A request is fulfilled once, by its first file, whatever arrives later: automation rules hear of it on
+/// that file (`request_fulfilled`). The link row is locked so two visits storing uploads at once announce it
+/// once.
+async fn fulfilled(st: &AppState, ctx: &CompanyCtx, id: Uuid, file: Uuid) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let enc: Vec<u8> = sqlx::query_scalar("SELECT data FROM file_links WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut d: LinkData = open_doc(&ctx.dek, "file_links", id, &enc)?;
+    if d.fulfilled {
+        return Ok(());
+    }
+    d.fulfilled = true;
+    sqlx::query("UPDATE file_links SET data = $2 WHERE id = $1")
+        .bind(id)
+        .bind(seal_doc(&ctx.dek, "file_links", id, &d))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    crate::rules::emit(st, ctx.id, "file", file, "request_fulfilled", &[], &[]).await;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ export type Supplier = {
 	iban: string | null;
 	bic: string | null;
 	portal?: boolean;
+	custom_fields?: Record<string, unknown>;
 };
 
 export type BillState = 'unpaid' | 'scheduled' | 'in_progress' | 'paid';

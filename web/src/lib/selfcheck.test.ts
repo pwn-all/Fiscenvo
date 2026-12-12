@@ -16,7 +16,7 @@ import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, in
 import { byCode, cardDue, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
 import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
 import type { PosItem } from './pos.ts';
-import { customColumns, display, passes, pruneValues, type FieldDef } from './custom.ts';
+import { customColumns, DAYS, display, EVENTS, OBJECTS, passes, pruneValues, RECORD_OF, RECORDS, RULE_FIELDS, type FieldDef } from './custom.ts';
 import { readFileSync } from 'node:fs';
 import { en } from './i18n/dicts.ts';
 import { ru } from './i18n/locales/ru.ts';
@@ -1151,7 +1151,7 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 	assert.deepEqual([...cols.entries()].map(([k, v]) => [k, v.map((x) => x.id)]), [['new', ['1', '3']], ['offer', ['2']]]);
 });
 
-import { linkState as fileLinkState, parseTags, recordHref, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, recordHref, seesLink, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
 
 test('files: uploads, tags, the folder tree and link states', () => {
 	assert.equal(uploadProblem('Lease.PDF', 1000), null);
@@ -1170,6 +1170,14 @@ test('files: uploads, tags, the folder tree and link states', () => {
 	assert.equal(fileLinkState({ revoked: false, expired: true, status: 'signed', kind: 'signature' }), 'signed', 'a signed link stays signed');
 	assert.equal(fileLinkState({ revoked: true, expired: false, status: 'open', kind: 'request' }), 'revoked');
 	assert.equal(recordHref('c1', { kind: 'invoice', id: 'i1' }), '/c/c1/invoices/i1');
+	assert.equal(recordHref('c1', { kind: 'delivery_note', id: 'd1' }), '/c/c1/deliveries/d1');
+	assert.deepEqual(Object.keys(LINK_AREAS).sort(), [...LINK_KINDS].sort(), 'every link kind has its areas');
+	const lv = (closed: Area[]) => (a: Area) => (closed.includes(a) ? 'none' : 'full');
+	assert.equal(seesLink('employee', lv([]), false), false, 'an accountant never sees employee files');
+	assert.equal(seesLink('employee', lv([]), true) && !seesLink('employee', lv(['people']), true), true, 'People decides for an admin');
+	assert.equal(seesLink('delivery_note', lv(['inventory']), false), false, 'a delivery note shows stock locations');
+	assert.equal(seesLink('invoice', lv(['files']), true), false, 'no Files, no linked files');
+	assert.equal(seesLink('supplier', lv([]), false), true);
 });
 
 test('custom fields: list filters, import columns, display and pruning', () => {
@@ -1186,4 +1194,11 @@ test('custom fields: list filters, import columns, display and pruning', () => {
 	assert.equal(display(defs[1]!, true, (b) => (b ? 'Yes' : 'No')), 'Yes');
 	assert.equal(display(defs[2]!, ['VIP', 'Export'], () => ''), 'VIP, Export');
 	assert.deepEqual(pruneValues(defs, 'customer', { tier: 'Gold', gone: 1, vip: '', tags: [] }), { tier: 'Gold' });
+	// Every rule object has its events, condition fields and record type; field-less ones offer no field events.
+	for (const o of OBJECTS) {
+		assert.ok(EVENTS[o].length && RULE_FIELDS[o].length && o in RECORD_OF, o);
+		if (RECORD_OF[o] === null) assert.ok(!EVENTS[o].includes('field_changed'), `${o} has no custom fields`);
+		else assert.ok(RECORDS.includes(RECORD_OF[o]!), o);
+	}
+	assert.deepEqual(DAYS.invoice_due, [0, 14], 'up to the 14 days of Decree-Law Art. 67(1)');
 });

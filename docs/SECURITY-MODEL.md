@@ -156,7 +156,10 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   (`integrations::grant_targets`), not only of the company the request names. Agent and MCP tools have
   areas too (`access::tool_scope`, a test checks every tool):
   the in-app assistant is not offered a restricted tool, MCP and plugins refuse to run one, and plugin
-  grants carry the granting member's restrictions as of each run. Messenger links, calls and AI outreach
+  grants carry the granting member's restrictions as of each run. A tool also needs the member's role to
+  reach each of its areas at all (`Scope::allows_member`: an accountant never runs a People, attendance or
+  payroll tool, whatever is stored), and a test checks that every tool is within reach of its own minimum
+  role. Messenger links, calls and AI outreach
   open the member's context, so their tools follow.
 - **No leaks through shared views.** Whole-company copies (full backup and restore, CSV exports, the
   archive, migration), custom reports and management packs need every area visible (payroll closed by an
@@ -170,8 +173,10 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   sales, purchases, tax and bank, a consolidation group accounting in every member, and a project (its
   invoices, expenses and profit) sales and purchases; time entries, the timer and the timesheet need only
   projects (the app's projects page keeps them, without the project list, for such a member). Sales orders
-  are the sales area; delivery notes (they move stock at a location) also need a view of inventory, as does
-  the `deliver_sales_order` tool. Without the
+  are the sales area; delivery notes (they move stock at a location) also need a view of inventory, as do
+  the `deliver_sales_order` and `list_deliveries_to_invoice` tools, the bell's deliveries to invoice (never
+  shown to a cashier or an employee), the values endpoint of a note's custom fields and automation notices
+  about notes (a payment batch's: the bank). Without the
   team area the member list (`GET members`, for pickers) gives names only.
   Restricted members receive no management packs, and their visits do not run the company's automation,
   except an admin whose only restrictions are payroll, people or attendance (automation touches none of them).
@@ -180,6 +185,13 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   returns pay, Payroll never the HR profile). An HR manager is an admin with payroll set to **none**.
   Self-service (`/people/me`) is outside every area: it returns only the employee record linked to the
   caller's login, and it is the one HR route the employee role reaches ([PEOPLE.md](PEOPLE.md#who-sees-what)).
+- **Links across areas.** A file linked to a record needs both areas: linking needs a view of the record's
+  area (and of the areas it shows: a delivery note's inventory), a link to a record a member cannot see is
+  left out of what they are shown (its label is that area's data) and kept when they save the file, and a
+  file linked to an employee or an applicant is People's personal data, shown to no member without People
+  ([FILES.md](FILES.md#links-to-records)). Automation rules reach a member (notice or email) only for records
+  of every area the record shows and, for a file, its folder; a notice leaves the bell when its member no
+  longer sees its record.
 - **Folders narrow the files area.** A folder of Files can be limited to members who reach one area (role and
   restrictions together, so a *payroll* folder stays closed to accountants) and/or to named members (owners
   and admins always pass that list; an area applies to them too). A subfolder needs every folder above it; a

@@ -1155,7 +1155,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     // status change commit together, so numbering has no gaps.
     let mut tx = ctx.begin(&st.db).await?;
     // Ordered quantities and advances it bills: within what is delivered and not yet deducted (orders lock).
-    crate::orders::check_invoice(st, ctx, &mut tx, &s).await?;
+    crate::orders::check_invoice(st, ctx, &mut tx, &mut s).await?;
     // Stock leaves the chosen location, else the issuer's default one (a POS register passes its own).
     if s.doc.input.lines.iter().any(|l| l.item_id.is_some()) {
         s.doc.input.location_id = Some(crate::inventory::location_for(st, ctx, s.doc.input.location_id).await?);

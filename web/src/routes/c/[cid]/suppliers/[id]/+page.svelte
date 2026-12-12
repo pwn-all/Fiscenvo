@@ -15,13 +15,17 @@
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import CustomerPortal from '#lib/components/CustomerPortal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import CustomFields from '#lib/components/CustomFields.svelte';
+	import CustomValues from '#lib/components/CustomValues.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import type { Values } from '#lib/custom.ts';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
 	let supplier = $state<Supplier | null>(null);
 	let orders = $state<(PoSummary & { supplier_ack?: string | null })[]>([]);
 	let bills = $state<Bill[]>([]);
-	let form = $state({ name: '', trn: '', email: '', country: 'AE', iban: '', bic: '' });
+	let form = $state({ name: '', trn: '', email: '', country: 'AE', iban: '', bic: '', custom_fields: {} as Values });
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -33,7 +37,7 @@
 			orders = r.orders;
 			bills = r.bills;
 			const s = r.supplier;
-			form = { name: s.name, trn: s.trn ?? '', email: s.email ?? '', country: s.country, iban: s.iban ?? '', bic: s.bic ?? '' };
+			form = { name: s.name, trn: s.trn ?? '', email: s.email ?? '', country: s.country, iban: s.iban ?? '', bic: s.bic ?? '', custom_fields: { ...(s.custom_fields ?? {}) } };
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -56,7 +60,8 @@
 				email: blank(form.email),
 				country: form.country,
 				iban: blank(form.iban),
-				bic: blank(form.bic)
+				bic: blank(form.bic),
+				custom_fields: $state.snapshot(form.custom_fields)
 			});
 			toast(t('sup.saved'));
 		} catch (err) {
@@ -110,6 +115,7 @@
 					<Field id="sup-iban" label={t('sup.iban')} bind:value={form.iban} optional dir="ltr" hint={t('sup.iban_hint')} error={errors.iban} readonly={!write} />
 					<Field id="sup-bic" label={t('sup.bic')} bind:value={form.bic} optional dir="ltr" error={errors.bic} readonly={!write} />
 				</div>
+				{#if write}<CustomFields {cid} record="supplier" bind:values={form.custom_fields} {errors} idp="sup-cf" />{/if}
 				{#if write}
 					<div class="row between">
 						<button type="button" class="btn ghost danger" onclick={remove}><Icon name="trash" size={16} />{t('common.delete')}</button>
@@ -118,9 +124,14 @@
 				{/if}
 			</form>
 
-			{#if write}
-				<CustomerPortal {cid} supplierId={id} customerEmail={supplier.email} />
-			{/if}
+			<div class="stack">
+				{#if write}
+					<CustomerPortal {cid} supplierId={id} customerEmail={supplier.email} />
+				{:else}
+					<CustomValues {cid} object="supplier" {id} values={supplier.custom_fields} />
+				{/if}
+				<LinkedFiles {cid} kind="supplier" {id} />
+			</div>
 		</div>
 
 		<section class="card flush">

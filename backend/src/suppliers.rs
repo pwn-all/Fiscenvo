@@ -36,6 +36,9 @@ pub struct SupplierData {
     pub iban: Option<String>,
     /// The supplier bank's BIC, when the bank file needs it.
     pub bic: Option<String>,
+    /// Custom fields of suppliers (docs/CUSTOMIZATION.md).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 /// BIC (ISO 9362): 4 letters (bank), 2 letters (country), 2 letters or digits (location), optionally 3 more
@@ -199,6 +202,7 @@ async fn create(
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
+    crate::custom_fields::check(&st, &ctx, "supplier", None, &mut data.custom_fields).await?;
     // One profile per supplier: two creations at once would both pass the lookup below.
     let lease = crate::try_lock(&st.db, &format!("suppliers:{}", ctx.id))
         .await?
@@ -219,6 +223,7 @@ async fn create(
         .await?;
         tx.commit().await?;
         ctx.audit(&st.db, "supplier.created", json!({ "supplier_id": id, "bank_details": data.iban.is_some() })).await;
+        crate::rules::emit(&st, ctx.id, "supplier", id, "created", &[], &[]).await;
         Ok((StatusCode::CREATED, Json(Profile { id, data, created_at, updated_at }.to_json())).into_response())
     }
     .await;
@@ -246,6 +251,7 @@ async fn update(
     if find(&load_all(&st, &ctx).await?, data.trn.as_deref(), &data.name).is_some_and(|p| p.id != id) {
         return Err(AppError::field("name", "taken"));
     }
+    let fields = crate::custom_fields::check(&st, &ctx, "supplier", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let updated_at: OffsetDateTime = sqlx::query_scalar(
         "UPDATE suppliers SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
@@ -258,6 +264,7 @@ async fn update(
     .ok_or_else(AppError::not_found)?;
     tx.commit().await?;
     ctx.audit(&st.db, "supplier.updated", json!({ "supplier_id": id, "bank_details_changed": bank_changed })).await;
+    crate::rules::emit(&st, ctx.id, "supplier", id, "updated", &fields, &[]).await;
     Ok(Json(Profile { id, data, created_at: old.created_at, updated_at }.to_json()))
 }
 

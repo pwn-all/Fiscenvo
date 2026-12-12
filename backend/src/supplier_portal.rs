@@ -398,6 +398,10 @@ pub async fn apply_answers(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> 
             .bind(id)
             .execute(&st.db)
             .await?;
+        // Each answer is applied once (`applied_at`): an acknowledged order is heard of once.
+        if r.get::<String, _>("decision") == "accepted" {
+            crate::rules::emit(st, ctx.id, "purchase_order", po.id, "acknowledged", &[], &[]).await;
+        }
         n += 1;
     }
     Ok(n)
@@ -451,26 +455,16 @@ pub async fn open_uploads(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
             let xml = String::from_utf8_lossy(&bytes).into_owned();
             crate::inbound::insert_from_supplier(&mut tx, ctx, xml, Some(up.filename), po).await?
         } else {
-            // The document inbox's row, as `documents::upload` writes it (file and data sealed with the company key).
+            // The document inbox, through its own insert (one store, sealed with the company key): Files shows
+            // it under "From records" like every inbox document (files::attachments).
             let supplier =
                 profiles.iter().find(|p| p.id == r.get::<Uuid, _>("supplier_id")).map(|p| p.data.name.clone());
-            let doc = Uuid::now_v7();
             let data = crate::documents::DocData {
                 filename: up.filename,
                 uploaded_by: format!("{} (supplier portal)", supplier.unwrap_or_default()),
                 ..Default::default()
             };
-            sqlx::query(
-                "INSERT INTO documents (id, company_id, status, mime, size, file_enc, data) VALUES ($1, $2, 'new', 'application/pdf', $3, $4, $5)",
-            )
-            .bind(doc)
-            .bind(ctx.id)
-            .bind(bytes.len() as i32)
-            .bind(crypto::encrypt(&ctx.dek, format!("documents-file:{doc}").as_bytes(), &bytes))
-            .bind(crate::company::seal_doc(&ctx.dek, "documents", doc, &data))
-            .execute(&mut *tx)
-            .await?;
-            doc
+            crate::documents::insert_in(&mut tx, ctx, &data, &bytes, "application/pdf").await?
         };
         sqlx::query("UPDATE supplier_uploads SET sealed = NULL, landed_id = $2, opened_at = now() WHERE id = $1")
             .bind(id)

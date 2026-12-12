@@ -972,7 +972,7 @@ async fn create_employee(
         .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.employee_created", json!({ "employee_id": id })).await;
-    crate::rules::emit(&st, ctx.id, "employee", id, "created", &[], &[]).await;
+    crate::people::emit(&st, &ctx, id, "created", &[]).await;
     Ok((StatusCode::CREATED, Json(Employee { id, data }.to_json())).into_response())
 }
 
@@ -996,7 +996,7 @@ async fn update_employee(
         .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.employee_updated", json!({ "employee_id": id })).await;
-    crate::rules::emit(&st, ctx.id, "employee", id, "updated", &changed, &[]).await;
+    crate::people::emit(&st, &ctx, id, "updated", &changed).await;
     Ok(Json(Employee { id, data }.to_json()))
 }
 

@@ -165,6 +165,40 @@ pub(crate) async fn insert_from_file(
     Ok(out(&insert(st, ctx, data, bytes, mime).await?))
 }
 
+/// The one way a document enters the inbox: its file and data sealed with the company key. On the caller's
+/// transaction (a supplier's upload lands with the claim on it, supplier_portal.rs); returns its id.
+pub(crate) async fn insert_in(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    data: &DocData,
+    bytes: &[u8],
+    mime: &str,
+) -> AppResult<Uuid> {
+    let id = Uuid::now_v7();
+    store(tx, ctx, id, data, bytes, mime).await?;
+    Ok(id)
+}
+
+async fn store(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    data: &DocData,
+    bytes: &[u8],
+    mime: &str,
+) -> AppResult<()> {
+    sqlx::query("INSERT INTO documents (id, company_id, status, mime, size, file_enc, data) VALUES ($1, $2, 'new', $3, $4, $5, $6)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(mime)
+        .bind(bytes.len() as i32)
+        .bind(crypto::encrypt(&ctx.dek, format!("documents-file:{id}").as_bytes(), bytes))
+        .bind(seal_doc(&ctx.dek, "documents", id, data))
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 async fn insert(st: &AppState, ctx: &CompanyCtx, data: DocData, bytes: &[u8], mime: &str) -> AppResult<Doc> {
     let id = Uuid::now_v7();
     let doc = Doc {
@@ -176,15 +210,7 @@ async fn insert(st: &AppState, ctx: &CompanyCtx, data: DocData, bytes: &[u8], mi
         created_at: OffsetDateTime::now_utc(),
     };
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("INSERT INTO documents (id, company_id, status, mime, size, file_enc, data) VALUES ($1, $2, 'new', $3, $4, $5, $6)")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(mime)
-        .bind(doc.size)
-        .bind(crypto::encrypt(&ctx.dek, format!("documents-file:{id}").as_bytes(), bytes))
-        .bind(seal_doc(&ctx.dek, "documents", id, &doc.data))
-        .execute(&mut *tx)
-        .await?;
+    store(&mut tx, ctx, id, &doc.data, bytes, mime).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "document.uploaded", json!({ "document_id": id, "mime": mime, "file_id": doc.data.file_id }))
         .await;

@@ -1079,6 +1079,8 @@ async fn insert_leave(st: &AppState, ctx: &CompanyCtx, e: &Employee, req: LeaveI
     tx.commit().await?;
     let action = if approved { "attendance.leave_recorded" } else { "attendance.leave_requested" };
     ctx.audit(&st.db, action, json!({ "leave_id": id, "employee_id": e.id })).await;
+    // Leave a manager records is approved at once.
+    crate::rules::emit(st, ctx.id, "leave", id, status_event(status), &[], &[]).await;
     Ok(Leave { id, employee_id: e.id, status: status.into(), doc })
 }
 
@@ -1589,7 +1591,15 @@ async fn decide_leave(
     tx.commit().await?;
     ctx.audit(&st.db, &format!("attendance.leave_{status}"), json!({ "leave_id": id, "employee_id": l.employee_id }))
         .await;
+    if approve {
+        crate::rules::emit(st, ctx.id, "leave", id, "approved", &[], &[]).await;
+    }
     team_json(st, ctx).await
+}
+
+/// The automation rule event of leave stored with this status (docs/CUSTOMIZATION.md).
+fn status_event(status: &str) -> &'static str {
+    if status == "approved" { "approved" } else { "requested" }
 }
 
 async fn approve_leave(
@@ -1739,6 +1749,7 @@ async fn approve_timesheet(
     }
     tx.commit().await?;
     ctx.audit(&st.db, "attendance.timesheet_approved", json!({ "employee_id": id, "month": month_key(from) })).await;
+    crate::rules::emit(&st, ctx.id, "timesheet", sheet, "approved", &[], &[]).await;
     get_timesheet(State(st), ctx, Path((Uuid::nil(), id)), Query(MonthQuery { month: Some(month_key(from)) })).await
 }
 

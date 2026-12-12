@@ -29,6 +29,14 @@ plaintext columns hold only ids, numbers (`SO-00001`, `DN-00001`), statuses and 
 4. **Close** a confirmed order when the rest will not be delivered (reservations end); **Cancel** or move
    back to **draft** only while nothing is delivered or invoiced.
 
+**Custom fields** ([CUSTOMIZATION.md](CUSTOMIZATION.md)): an order has the sales fields (the quote's carry to
+it, and its own to the invoices it makes), a delivery note the delivery fields. Both are checked where people
+enter them (the forms, the API, the order's **Deliver**, the assistant: types, choices, required fields), sealed
+in the document, printed on its PDF when marked "print" (share links and the portal show those only), and added
+to the report downloads. Files of Files can be linked to orders and notes and show on them. Automation rules
+hear `sales_order.confirmed`, `delivery_note.delivered` and `delivery_note.invoice_due` (the invoice deadline
+`days` or fewer away).
+
 Delivery notes can also be made **on their own** (Deliveries → New): customer, location and lines (catalogue
 items or free text). **Create invoice** bills their lines at catalogue prices.
 
@@ -50,6 +58,18 @@ invoice line that bills an order line or a standalone note (`order_line`) moves 
 twice. Invoices made without an order keep moving stock when issued, as before; the point of sale and
 marketplace orders are invoices without an order, so nothing changes for them. A credit note for returned
 goods (reasons A and D) brings them back as usual.
+
+**Batches, serials, bins and kits** ([ITEMS.md](ITEMS.md#batches-serials-and-bins)). A note's lines may name
+the batches, serial numbers and bins to take (`lots`), on the draft or when delivering an order. **Mark
+delivered** resolves them like an invoice does on issue, under the company's lot lock: named units must be at
+the note's location (and bin) on its date (`422 lines.N.lots.M.lot: short | not_in_stock`, `….bin: invalid`),
+the rest of a batch line is taken **first expiry first out** (never an expired batch), a serial item names
+every unit (`422 lines.N.lots: required`), and the note freezes what left. A **kit** issues its components (as
+an invoice does), frozen on the note; a confirmed order of kits reserves their components. The invoice that
+bills delivered goods names the batches, serials and kit components that left (the earliest deliveries first,
+after what earlier invoices billed) and takes the note's location when it has none; it moves nothing. Its
+credit note starts with those lines, so returned goods come back as the same batches and serials. The note's
+PDF prints each line's batches or serial numbers and bins.
 
 A delivery is refused on or before a closed period (a filed VAT period or closed books: `409 period_locked`)
 and in the future. Cancelling a delivered note undoes its movement, so it needs the same: and nothing it
@@ -121,7 +141,7 @@ Reading needs any role, changes need accountant or above. Every write applies to
 | GET / POST | `/sales-orders` | `InvoiceInput` | `OrderSummary[]` / `201 Order` |
 | GET / PUT | `/sales-orders/:id` | `InvoiceInput` | `Order`; PUT while nothing is delivered or invoiced |
 | POST | `/sales-orders/:id/status` | `{ status: "confirmed" \| "draft" \| "closed" \| "cancelled" }` | `Order` |
-| POST | `/sales-orders/:id/deliver` | `{ date?, location_id?, lines?: [{ line, quantity }], notes?, deliver?: boolean }` | `201 Delivery` (a draft, or delivered at once) |
+| POST | `/sales-orders/:id/deliver` | `{ date?, location_id?, lines?: [{ line, quantity, lots? }], notes?, deliver?: boolean, custom_fields? }` | `201 Delivery` (a draft, or delivered at once) |
 | POST | `/sales-orders/:id/invoice` | – | `201 { invoice_id }` (draft); `409 nothing_to_invoice` |
 | POST | `/sales-orders/:id/deposit` | `{ percent? } \| { amount? }` | `201 { invoice_id }` (draft deposit) |
 | GET | `/sales-orders/:id/pdf` · POST `/share` · POST `/email` · GET `/sales` | `SendReq` for email | as for quotes ([SALES.md](SALES.md)); confirmed orders only |
@@ -142,17 +162,20 @@ type Order = InvoiceLike & { kind: 'sales_order'; number; status; quote: { id; n
   delivered: Fill | null; invoiced: Fill; to_invoice: boolean; deadline: string | null; overdue: boolean;
   deliveries: { id; number; status; date; received_by }[];
   invoices: { id; number; kind; status; deposit; issue_date; total; currency; remaining /* deposits */ }[] };
-type NoteIn = { customer_id?; date?; location_id?; purchase_order?; notes?;
-  lines: { line?: number /* order notes */; item_id?; description?; quantity; unit_code? }[] };
+type NoteIn = { customer_id?; date?; location_id?; purchase_order?; notes?; custom_fields?;
+  lines: { line?: number /* order notes */; item_id?; description?; quantity; unit_code?;
+           lots?: LotLine[] /* batches, serials, bins to take (docs/ITEMS.md) */ }[] };
 type Delivery = { id; number; status: 'draft' | 'delivered' | 'cancelled'; sales_order_id; order_number; customer;
-  date; location_id; lines: { line; item_id; description; quantity; unit_code; invoiced }[];
+  date; location_id; custom_fields?;
+  lines: { line; item_id; description; quantity; unit_code; invoiced;
+           lots? /* named, then as delivered */; components? /* a kit's, per unit, frozen on delivery */ }[];
   proof: { received_by; received_at; file /* mime */; recorded_by; recorded_at } | null;
   invoiced: Fill; deadline: string | null; overdue: boolean; invoices: { id; number; status }[] };
 ```
 
 Invoices gained `sales_order_id`, `deposit` and, per line, `order_line: { id, line }` and `deposit_id`
 ([API.md](API.md#invoices-and-credit-notes)). Items' `stock` gained `reserved` and `available`; the bell
-(`GET /notifications?notices=true`) gained `to_invoice: { count, overdue }`; the customer portal's page gained
+(`GET /notifications?notices=true`) gained `to_invoice: { count, overdue }` (for members who see Sales and Inventory); the customer portal's page gained
 `orders` and `deliveries` and its documents `deposit`. Webhooks: `sales_order.created`, `sales_order.confirmed`,
 `delivery_note.delivered`.
 
@@ -168,8 +191,10 @@ PDF.
 | Tool | Access |
 | ---- | ------ |
 | `list_sales_orders`, `list_deliveries_to_invoice` | Read |
-| `create_sales_order` (optionally `confirm`), `convert_quote_to_sales_order`, `invoice_sales_order` (a draft), `request_deposit` (a draft) | Write |
-| `deliver_sales_order` (a delivered note: stock moves; area Sales with a view of Inventory) | Write |
+
+The delivery tools need a view of Inventory as well as Sales, like the delivery note routes.
+| `create_sales_order` (optionally `confirm`; `custom_fields`), `convert_quote_to_sales_order`, `invoice_sales_order` (a draft), `request_deposit` (a draft) | Write |
+| `deliver_sales_order` (a delivered note: stock moves; lines may name `lots`; `custom_fields`) | Write |
 
 Issuing the drafts stays a separate, confirmed step (`issue_invoice`).
 
