@@ -838,3 +838,121 @@ async fn bank_codes_fx_and_races() {
         u.1
     );
 }
+
+/// What a reconciliation records is money of the statement's own account: a customer's payment, an imported
+/// bill's settlement and an expense made from a line post to that bank account's ledger code, not 1010. The
+/// bill's paid date, written as an edit of it is saved, keeps that edit.
+#[tokio::test]
+async fn bank_payments_post_to_the_line_account() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("split-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, bank) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/bank"));
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let inv = issue(&mut ceo, &base, &customer).await;
+    let bill = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-11-20", "supplier_name": "Gulf Supplies", "document_number": "B-1", "description": "Stock",
+                         "category": "other", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" })),
+        )
+        .await;
+    let bill_id: uuid::Uuid = bill["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE expenses SET imported_cutover = '2026-11-30' WHERE id = $1")
+        .bind(bill_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Main" }))).await;
+    let savings = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Savings" }))).await;
+    let code = savings["ledger_code"].as_str().unwrap().to_string();
+    assert_ne!(code, "1010");
+    let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n05/12/2026;TRANSFER FROM CLIENT;C1;;1,050.00\n\
+                     06/12/2026;GULF SUPPLIES;P1;1,050.00;\n07/12/2026;DEWA ELECTRICITY;D1;105.00;\n";
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{}/import", savings["id"].as_str().unwrap()),
+        Some(json!({ "content": statement, "filename": "statement" })),
+    )
+    .await;
+    let tx = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions"), None).await);
+    let line = |r: &str| format!("{bank}/transactions/{}", tx[r]["id"].as_str().unwrap());
+    ceo.ok(
+        "POST",
+        &format!("{}/match", line("C1")),
+        Some(json!({ "links": [{ "kind": "invoice", "id": inv["id"] }] })),
+    )
+    .await;
+
+    // The bill is edited (its notes) while the match settles it: the edit, saved first, is kept.
+    let sealed = "SELECT data FROM expenses WHERE id = $1";
+    let before: Vec<u8> = sqlx::query_scalar(sealed).bind(bill_id).fetch_one(&db).await.unwrap();
+    let edited = json!({ "date": "2026-11-20", "supplier_name": "Gulf Supplies", "document_number": "B-1", "description": "Stock",
+                         "category": "other", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard",
+                         "notes": "Edited meanwhile" });
+    ceo.ok("PUT", &format!("{base}/expenses/{bill_id}"), Some(edited)).await;
+    let after: Vec<u8> = sqlx::query_scalar(sealed).bind(bill_id).fetch_one(&db).await.unwrap();
+    sqlx::query("UPDATE expenses SET data = $2 WHERE id = $1").bind(bill_id).bind(&before).execute(&db).await.unwrap();
+    let mut edit = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM expenses WHERE id = $1 FOR UPDATE").bind(bill_id).execute(&mut *edit).await.unwrap();
+    let (mut tab, path) = (ceo.clone(), format!("{}/match", line("P1")));
+    let to_bill = json!({ "links": [{ "kind": "expense", "id": bill_id }] });
+    let settle = tokio::spawn(async move { tab.call("POST", &path, Some(to_bill)).await });
+    let waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' AND query LIKE '%expenses%')";
+    let until_waiting = async {
+        while !sqlx::query_scalar::<_, bool>(waiting).fetch_one(&db).await.unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), until_waiting).await.expect("the match waits on the bill");
+    sqlx::query("UPDATE expenses SET data = $2, updated_at = now() WHERE id = $1")
+        .bind(bill_id)
+        .bind(&after)
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    edit.commit().await.unwrap();
+    let (status, body) = settle.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let paid = ceo.ok("GET", &format!("{base}/expenses/{bill_id}"), None).await;
+    assert_eq!((paid["paid_at"].as_str(), paid["notes"].as_str()), (Some("2026-12-06"), Some("Edited meanwhile")));
+
+    let draft = json!({ "date": "2026-12-07", "supplier_name": "DEWA", "description": "Electricity", "category": "utilities",
+                        "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard" });
+    ceo.ok("POST", &format!("{}/expense", line("D1")), Some(draft)).await;
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31"), None).await;
+    let balance = |c: &str| {
+        tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == c).map(|r| {
+            let n = |k: &str| r[k].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+            (n("debit") - n("credit")).to_string()
+        })
+    };
+    assert_eq!(balance(&code).as_deref(), Some("-105.00"), "in 1,050, out 1,050 and 105: {tb}");
+    assert_eq!(balance("1010"), None, "nothing moved on the main account: {tb}");
+}

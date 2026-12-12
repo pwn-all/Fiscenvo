@@ -532,7 +532,7 @@
 													<Icon name="file" size={16} />
 												</a>
 											{/if}
-											{#if canWrite()}
+											{#if canWrite() && !p.online}
 												<button class="btn ghost icon sm" aria-label={t('pay.remove')} onclick={() => removePayment(p.id)} disabled={!!busy}>
 													<Icon name="trash" size={16} />
 												</button>

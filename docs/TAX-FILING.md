@@ -70,6 +70,9 @@ The **tax point** is the invoice's *date of supply* when set, otherwise the issu
 (`O`) sales are not reported. Invoices billed as a **disclosed agent** are the principal's supplies
 (Federal Decree-Law 8/2017 Art. 9(1)) and are left out: the principal reports them. **Self-billed
 invoices** are purchases: the expense booked when they are issued counts in box 9.
+Documents brought over at a migration cut-over were reported by the previous app ([MIGRATION.md](MIGRATION.md))
+and are left out too. The **VAT summary** report (`/reports/vat`) selects documents exactly so, by tax point
+(Decree-Law Art. 25-26), so for a return's dates it shows the same sales figures as the return.
 
 The return form asks whether the **profit margin scheme** was used in the period; that answer is how
 the FTA is told the scheme is applied (Decree-Law Art. 43(1); VATGPM1 section 6.1). When the period has
@@ -217,6 +220,9 @@ stateDiagram-v2
     financial statements ready.
   - Excise items: movements complete, designated zones reconciled, deductions evidenced, stockpiling
     reviewed, figures reconciled ([EXCISE.md](EXCISE.md#return)).
+- **Reopening** a return the integrator holds (`submitted`) is allowed, since an HTTP integrator reports no
+  later rejection; the submission's reference stays in the audit trail (`filing.reopened`, `submission`),
+  because the FTA may still file it. Approving it again sends a new submission.
 - **Approval** (owner or admin) freezes a snapshot of the figures. If data changes afterwards, the
   filing shows *changed since approval*, so you can reopen before filing.
 - **AI review (optional).** The configured assistant reads the figures, the checks and an anonymised

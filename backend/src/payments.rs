@@ -730,6 +730,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         .filter_map(|p| Some((p.reference.clone()?, p.amount)))
         .collect();
     let (mut added, mut over, mut misdated) = (Vec::new(), 0, 0);
+    // A charge dated in a closed period (its return filed before the sync saw it) is booked on the first open
+    // day after it, as a refund confirmed then is: the filed period's books stay as they were filed.
+    let locked = if found.is_empty() { Vec::new() } else { crate::filings::filed_vat_periods(&st.db, ctx.id).await? };
     // A plugin reports dates itself: as for a manual payment, after any import cut-over (the opening
     // balance holds what came before), and from the issue date to today.
     let issued = crate::validate::parse_date(&s.doc.input.issue_date);
@@ -784,6 +787,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
                 }
             }
         }
+        if let Some(d) = crate::validate::parse_date(&date) {
+            date = crate::filings::first_open_day(&locked, d).to_string();
+        }
         let id = Uuid::now_v7();
         s.doc.payments.push(Payment {
             id,
@@ -794,6 +800,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             online: true,
             provider: Some(provider),
             applied_with: None,
+            account: None,
         });
         added.push(id);
     }
@@ -1293,16 +1300,12 @@ async fn stripe_refund(
 }
 
 /// The date a refund the provider confirms now is booked on: today (UAE), when the money left as far as
-/// the books can tell. If a VAT return covering today was already filed (filed early), the day after the
-/// filed periods instead: the refund happened and must be recorded, refusing it would leave it pending
+/// the books can tell. If a VAT return covering today was already filed (filed early), the first day after
+/// the closed period instead: the refund happened and must be recorded, refusing it would leave it pending
 /// for good, and a filed period's books stay as they were filed.
 async fn confirmed_on(st: &AppState, ctx: &CompanyCtx) -> AppResult<String> {
-    let today = invoices::today();
-    if !crate::filings::is_locked(&st.db, ctx.id, Some(today)).await? {
-        return Ok(today.to_string());
-    }
-    let until = crate::filings::locked_until(&st.db, ctx.id).await?.unwrap_or(today);
-    Ok((until + time::Duration::days(1)).to_string())
+    let closed = crate::filings::filed_vat_periods(&st.db, ctx.id).await?;
+    Ok(crate::filings::first_open_day(&closed, invoices::today()).to_string())
 }
 
 /// Stores the answer about `r` on a fresh copy of its invoice and, once refunded, records the refund on
@@ -1341,6 +1344,7 @@ async fn store_refund(
                 online: true,
                 provider: Some(r.provider.clone()),
                 applied_with: None,
+                account: None,
             });
             invoices::save_all(st, ctx, &mut [&mut inv, &mut cn]).await.map(|_| Some((pid, cn)))
         } else {

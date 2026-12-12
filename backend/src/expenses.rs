@@ -99,6 +99,9 @@ pub struct ExpenseData {
     /// day the credit card bill was settled. Defaults to `date`.
     pub paid_at: Option<String>,
     pub payment_method: Option<String>,
+    /// The ledger code of the bank account a bank line paid it from (a bill settled by a reconciliation, an
+    /// expense made from a line); set by the bank module only, else the payment method decides.
+    pub paid_account: Option<String>,
     /// Corporate Tax tag; `None` means the default for the category (see `deductibility()`).
     pub deductibility: Option<String>,
     /// Share of private use by the owner (not deductible), 0-100.
@@ -148,6 +151,7 @@ impl Default for ExpenseData {
             useful_life_months: None,
             paid_at: None,
             payment_method: None,
+            paid_account: None,
             deductibility: None,
             private_percent: Decimal::ZERO,
             connected_person: false,
@@ -610,7 +614,7 @@ pub async fn insert_tx(
     date: Date,
     file: Option<(&[u8], &str)>,
 ) -> AppResult<(StoredExpense, sqlx::Transaction<'static, sqlx::Postgres>)> {
-    filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+    ensure_open(st, ctx, &data, None).await?;
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
     let e = insert_row(&mut tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?;
@@ -674,6 +678,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
     data.normalize();
+    data.paid_account = None;
     let date = data.validate()?;
     if !body.allow_duplicate {
         ensure_not_recorded(&st, &ctx, &data, None).await?;
@@ -706,9 +711,11 @@ pub async fn update(
     {
         return Err(AppError::field("paid_at", "before_cutover"));
     }
-    // Neither the old nor the new date may sit in a filed period.
-    filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&e.data.date).unwrap_or(date)).await?;
-    filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+    // The bank account a reconciliation paid it from stays while the payment does.
+    data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
+    // Neither the old nor the new version may post into a filed period.
+    ensure_open(&st, &ctx, &e.data, e.imported).await?;
+    ensure_open(&st, &ctx, &data, e.imported).await?;
     // A change that would need approval sends the expense (back) to the approvers; a rejected one is resubmitted.
     // Not one booked from an approved claim: out of the books, 2210 would no longer clear.
     let resubmit = !claimed && purchasing::approval_needed(&st, &ctx, &data).await?;
@@ -752,37 +759,66 @@ fn changed() -> AppError {
     AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it")
 }
 
-/// Records (or with `None` clears) when an expense was paid, e.g. when a bank line is matched to an
-/// imported bill whose payment only posts once it has a paid date.
+/// `409 period_locked` unless every date `data` posts on is open: its date and, on either basis, its payment and
+/// the months its cost is spread over (`ledger::expense_postings`). `imported`: the cut-over of a bill brought over.
+async fn ensure_open(st: &AppState, ctx: &CompanyCtx, data: &ExpenseData, imported: Option<Date>) -> AppResult<()> {
+    let now = time::OffsetDateTime::now_utc();
+    let e = StoredExpense {
+        id: Uuid::nil(),
+        data: data.clone(),
+        attachment_type: None,
+        approval: None,
+        ever_booked: true,
+        submitted_by: None,
+        decision: None,
+        imported,
+        created_at: now,
+        updated_at: now,
+    };
+    let posted = [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
+        .into_iter()
+        .flat_map(|b| crate::ledger::expense_postings(&e, b))
+        .map(|p| p.date);
+    let dates: Vec<Date> = posted.chain(v::parse_date(&data.date)).collect();
+    filings::ensure_unlocked_all(&st.db, ctx.id, dates).await
+}
+
+/// Records (or with `None` clears) when an expense was paid and from which bank account (its ledger code), e.g.
+/// when a bank line is matched to an imported bill whose payment only posts once it has a paid date.
 pub(crate) async fn set_paid(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
-    paid: Option<(String, String)>,
+    paid: Option<(String, String, String)>,
 ) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    // Read under the row lock: an edit saved meanwhile is kept, and an edit that read the bill before this
+    // write fails its version check (`expense_changed`) instead of dropping the paid date.
     // Clearing reaches a bill in the trash too, or restoring it would bring the payment back.
     let sealed: Vec<u8> = sqlx::query_scalar(
-        "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 AND (deleted_at IS NULL OR $3)",
+        "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 AND (deleted_at IS NULL OR $3) FOR UPDATE",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(paid.is_none())
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(AppError::not_found)?;
     let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", id, &sealed)?;
-    (data.paid_at, data.payment_method) = match paid {
-        Some((date, method)) => (Some(date), Some(method)),
-        None => (None, None),
+    (data.paid_at, data.payment_method, data.paid_account) = match paid {
+        Some((date, method, account)) => (Some(date), Some(method), Some(account)),
+        None => (None, None, None),
     };
-    let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, ctx, "expenses", id, &data).await?;
-    sqlx::query("UPDATE expenses SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "expenses", id, &data))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -795,9 +831,7 @@ pub async fn remove(
     ctx.require(Role::Accountant)?;
     let e = load_one(&st, &ctx, id).await?;
     crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
-    if let Some(d) = v::parse_date(&e.data.date) {
-        filings::ensure_unlocked(&st.db, ctx.id, d).await?;
-    }
+    ensure_open(&st, &ctx, &e.data, e.imported).await?;
     crate::trash::move_to_trash(&st, &ctx, "expense", id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

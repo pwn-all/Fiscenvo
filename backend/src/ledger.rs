@@ -404,10 +404,13 @@ fn flipped(mut p: Posting) -> Posting {
     p
 }
 
-/// Cash for payment means code 10 (or "cash"), 1160 for money a marketplace collected, the bank for every
-/// other means.
-fn payment_account(method: &str) -> &'static str {
-    match method {
+/// The bank account a reconciliation recorded the payment from; else cash for payment means code 10 (or
+/// "cash"), 1160 for money a marketplace collected, the bank for every other means.
+fn payment_account(p: &crate::invoices::Payment) -> &str {
+    if let Some(code) = p.account.as_deref().filter(|c| crate::bank::bank_code_ok(c)) {
+        return code;
+    }
+    match p.method.as_str() {
         "10" => acct::CASH,
         m if m.eq_ignore_ascii_case("cash") => acct::CASH,
         "marketplace" => acct::MARKETPLACE,
@@ -429,7 +432,7 @@ fn revenue_schedule(s: &Stored, issue: Date, net: Decimal) -> Option<Vec<(Date, 
 
 /// Money received on an invoice, or paid back on a credit note, in AED at the document rate; the
 /// payment that settles it takes the rounding.
-fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<(Date, Decimal, &'static str)> {
+fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<(Date, Decimal, &str)> {
     let fx = s.doc.fx();
     let mut aed: Vec<Decimal> = s.doc.payments.iter().map(|p| round2(p.amount * fx)).collect();
     // Exchange rounding of a document paid exactly (payments add up to its total in its own currency) is
@@ -448,7 +451,7 @@ fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<(Date, Dec
         // Credit applied between an invoice and a credit note moves no money: the credit note's own
         // entry already reduced the receivable (accrual) and neither side reached cash (cash basis).
         .filter(|(p, _)| p.applied_with.is_none())
-        .filter_map(|(p, a)| Some((v::parse_date(&p.date)?, a, payment_account(&p.method))))
+        .filter_map(|(p, a)| Some((v::parse_date(&p.date)?, a, payment_account(p))))
         .collect()
 }
 
@@ -620,10 +623,13 @@ fn imported_invoice_postings(s: &Stored, cutover: Date) -> Vec<Posting> {
         .collect()
 }
 
-/// The account an expense's payment leaves: cash, 2210 owed to the employee who paid it, 1160 for fees a
-/// marketplace kept from its payout, else the bank.
-fn paid_from(method: Option<&str>) -> &'static str {
-    match method {
+/// The account an expense's payment leaves: the bank account of the bank line that paid it, else cash, 2210 owed
+/// to the employee who paid it, 1160 for fees a marketplace kept from its payout, else the bank.
+fn paid_from(d: &crate::expenses::ExpenseData) -> &str {
+    if let Some(code) = d.paid_account.as_deref().filter(|c| crate::bank::bank_code_ok(c)) {
+        return code;
+    }
+    match d.payment_method.as_deref() {
         Some("cash") => acct::CASH,
         Some("employee") => acct::EMPLOYEE_CLAIMS,
         Some("marketplace") => acct::MARKETPLACE,
@@ -664,7 +670,7 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
         let Some(paid) = paid else { return Vec::new() };
         let t = d.totals();
         let to_pay = t.net_aed + t.vat_aed;
-        let money = paid_from(d.payment_method.as_deref());
+        let money = paid_from(d);
         let memo = format!("Paid: {}", d.supplier_name);
         let reference = d.document_number.clone().unwrap_or_default();
         return vec![entry(
@@ -692,7 +698,7 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     let account = expense_account(&d.category);
     let reference = d.document_number.clone().unwrap_or_default();
     let memo = format!("{}: {}", d.supplier_name, d.description);
-    let money = paid_from(d.payment_method.as_deref());
+    let money = paid_from(d);
     // Self-assessed VAT is owed to the FTA, not paid to the supplier (`total_aed` leaves it out).
     let (self_assessed, to_pay) = (if d.self_assessed() { t.vat_aed } else { Decimal::ZERO }, t.total_aed);
     let mut lines = vec![
@@ -2357,6 +2363,7 @@ mod tests {
                         online: false,
                         provider: None,
                         applied_with: None,
+                        account: None,
                     })
                     .collect(),
                 ..Default::default()
@@ -2509,6 +2516,16 @@ mod tests {
         let bs = balance_sheet_of(&ps, &ch, day("2027-01-31"), day("2027-01-01"), Basis::Accrual);
         assert!(bs.assets.iter().all(|l| l.code != acct::ACCRUED_INCOME));
         assert_eq!(bs.assets.iter().find(|l| l.code == acct::RECEIVABLES).unwrap().amount, d("3150"));
+    }
+
+    #[test]
+    fn cash_basis_receipts_add_up_to_the_invoice_sales_and_vat() {
+        // AED 0.30 + 0.02 VAT paid in four receipts of 0.08: each rounds its sales up, the last takes the rest.
+        let inv = invoice("invoice", "2026-11-01", "0.30", None, &[("2026-11-02", "0.08"); 4]);
+        let cash = invoice_postings(&inv, Basis::Cash);
+        all_balanced(&cash);
+        let credited = |a: &str| cash.iter().flat_map(|p| &p.lines).filter(|l| l.account == a).map(|l| l.credit).sum();
+        assert_eq!((credited(acct::SALES), credited(acct::VAT_OUTPUT)), (d("0.30"), d("0.02")));
     }
 
     #[test]

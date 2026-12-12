@@ -355,6 +355,12 @@ async fn payments_and_agent() {
     let cn = ceo.ok("GET", &format!("{base}/invoices/{cn_id}"), None).await;
     assert_eq!((cn["payments"][1]["reference"].as_str(), cn["totals"]["due"].as_str()), (Some("re_2"), Some("0.00")));
     assert_eq!(stripe.lock().unwrap().refunds.len(), 2, "never refunded twice");
+    // Money the provider took or gave back stays in the books: neither the card payment (a sync would record it
+    // again, free of its refunds) nor a refund of it (its credit would be refunded twice) is removed by hand.
+    for (doc, pid) in [(&inv_id, receipt.as_str()), (&cn_id, cn["payments"][0]["id"].as_str().unwrap())] {
+        let (status, err) = ceo.call("DELETE", &format!("{base}/invoices/{doc}/payments/{pid}"), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("online_payment")), "{err}");
+    }
     let keys: Vec<String> =
         stripe.lock().unwrap().requests.iter().filter(|r| r.0 == "/v1/refunds").map(|r| r.1.clone()).collect();
     let first = out["online_refunds"][0]["id"].as_str().unwrap();
@@ -469,6 +475,30 @@ async fn payments_and_agent() {
     .await
     .unwrap();
     assert_eq!(amount, None);
+
+    // Paid on a day whose books were closed before the sync saw it: booked on the first open day after them.
+    let inv5_id = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    let link5 = ceo.ok("POST", &format!("{base}/invoices/{inv5_id}/payment-link"), None).await;
+    let plink5 = link5["online_payment"]["url"].as_str().unwrap().rsplit('_').next().unwrap().to_string();
+    sqlx::query("UPDATE companies SET books_closed_until = '2026-11-30' WHERE id = $1::uuid")
+        .bind(&cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    stripe.lock().unwrap().paid.push(json!({ "id": "cs_late", "payment_link": format!("plink_{plink5}"),
+        "payment_status": "paid", "amount_total": 105000, "payment_intent": "pi_late", "created": 1_796_000_000 }));
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 1);
+    let late = ceo.ok("GET", &format!("{base}/invoices/{inv5_id}"), None).await;
+    assert_eq!(
+        (late["payments"][0]["reference"].as_str(), late["payments"][0]["date"].as_str()),
+        (Some("pi_late"), Some("2026-12-01")),
+        "charged 30 November, in closed books: {late}"
+    );
+    sqlx::query("UPDATE companies SET books_closed_until = NULL WHERE id = $1::uuid")
+        .bind(&cid)
+        .execute(&db)
+        .await
+        .unwrap();
 
     // --- AI agent --------------------------------------------------------------------------------
     let (status, err) = ceo.call("POST", &format!("{base}/chats"), Some(json!({ "message": "hi" }))).await;
@@ -736,11 +766,13 @@ async fn stripe_on_demand_sessions_and_overpayments() {
     let (status, _) = ceo.call("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "1" }))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "nothing left beyond the total");
     // The refund was of what the bank transfer paid beyond the total: neither payment can be taken out
-    // now (the invoice would show paid while the ledger has the customer owing what was refunded).
+    // now (the invoice would show paid while the ledger has the customer owing what was refunded), and the
+    // card payment never can.
     for p in done["payments"].as_array().unwrap() {
         let (status, err) =
             ceo.call("DELETE", &format!("{base}/invoices/{inv2}/payments/{}", p["id"].as_str().unwrap()), None).await;
-        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("overpayment_refunded")));
+        let why = if p["online"] == true { "online_payment" } else { "overpayment_refunded" };
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some(why)));
     }
     // Nor can the match be undone, and the refusal comes before the other invoice's payment is removed.
     let (status, err) = ceo.call("POST", &format!("{bank}/transactions/{line}/reset"), None).await;

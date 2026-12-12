@@ -860,6 +860,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     amount: s(&input, "amount").and_then(|a| a.replace(',', "").parse().ok()).unwrap_or_default(),
                     method: s(&input, "method").unwrap_or_else(|| "30".into()),
                     reference: s(&input, "reference"),
+                    account: None,
                 };
                 let amount = req.amount;
                 let saved = invoices::record_payment(st, ctx, inv.id, req).await?;
