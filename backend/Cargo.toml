@@ -71,6 +71,10 @@ hostname = "0.4"
 postgresql_embedded = { version = "0.22", default-features = false, features = ["bundled", "tokio", "tls-rustls-aws-lc-rs"], optional = true }
 rust-embed = { version = "8", optional = true }
 
+# The PDF probe's child limits its memory and CPU time (pdf::probe_child); already in the tree.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 # The one-file download of the release workflow: local mode with its own PostgreSQL and the web app inside the
 # program. Build the web app (web/build) first.

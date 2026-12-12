@@ -7,8 +7,16 @@ use fiscenvo::{AppState, alerts, app, config::Config, housekeeping};
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
+fn main() {
+    // The PDF probe's child (pdf::probe): one outside PDF under limits, before anything else starts.
+    if std::env::args_os().nth(1).is_some_and(|a| a == fiscenvo::pdf::PROBE_ARG) {
+        fiscenvo::pdf::probe_child();
+    }
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let logs = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tower_http=info")));
     // One JSON object per line for a SIEM or log shipper; security events use the `security` target.

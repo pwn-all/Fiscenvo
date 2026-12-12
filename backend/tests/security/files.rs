@@ -687,6 +687,7 @@ async fn upload_types_and_sizes() {
 // ---------------------------------------------------------------------------------------------------------
 
 fn bundle(a: fiscenvo::pdf::Attachment) -> Result<Vec<u8>, String> {
+    fiscenvo::pdf::set_probe_program(env!("CARGO_BIN_EXE_fiscenvo"));
     let cover = fiscenvo::pdf::Cover {
         title: "Bundle".into(),
         letter_en: "Enclosed".into(),
@@ -722,6 +723,30 @@ async fn pdf_and_image_bombs() {
     assert!(!embeddable(&bomb), "a content stream inflating past the limit");
     assert!(embeddable(&stream_pdf("/Filter /FlateDecode", &zlib_zeros(1 << 20))), "an ordinary content stream");
     within("the checks", started, Duration::from_secs(20));
+    // What the guard cannot see, the probe (the reader in a child process) does: a page tree thousands deep
+    // recurses until the stack overflows, one whose kids repeat is walked 2^40 times (until the probe's time
+    // runs out); either stops the child, not this process. A tree that loops the reader notices itself.
+    fiscenvo::pdf::set_probe_program(env!("CARGO_BIN_EXE_fiscenvo"));
+    let nodes = |kids: &dyn Fn(usize) -> String, n: usize| {
+        let tree = (3..3 + n).map(|i| format!("{i} 0 obj\n<< /Type /Pages /Kids [{}] /Count 1 >>\nendobj\n", kids(i)));
+        pdf_with(&tree.collect::<String>())
+    };
+    let looped = pdf_with("3 0 obj\n<< /Type /Pages /Kids [2 0 R] /Count 1 >>\nendobj");
+    let deep = nodes(&|i| format!("{} 0 R", i + 1), 2_000);
+    let wide = nodes(&|i| format!("{0} 0 R {0} 0 R", i + 1), 40);
+    for (what, pdf, refused) in
+        [("a page tree that loops", &looped, false), ("2,000 deep", &deep, true), ("2^40 kids", &wide, true)]
+    {
+        assert!(embeddable(pdf), "{what}: the guard passes it");
+        let started = Instant::now();
+        assert_eq!(fiscenvo::pdf::readable(pdf), !refused, "{what}: the probe");
+        within(what, started, Duration::from_secs(40));
+    }
+    for (what, pdf) in [("a page tree that loops", looped), ("2,000 deep", deep)] {
+        let out = bundle(Attachment::Pdf { name: "tree.pdf".into(), bytes: pdf }).expect(what);
+        assert!(out.starts_with(b"%PDF-"), "{what}: the bundle goes on");
+    }
+    assert!(fiscenvo::pdf::readable(PDF), "an ordinary PDF passes the probe");
     use fiscenvo::pdf::declared_pixels;
     assert_eq!(declared_pixels(PNG), Some(1));
     assert_eq!(declared_pixels(&png_of(100_000, 100_000)), Some(10_000_000_000));

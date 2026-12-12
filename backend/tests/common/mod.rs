@@ -21,6 +21,8 @@ use axum::routing::post;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub fn test_config(url: String) -> Config {
+    // The PDF probe re-runs the server binary; a test harness is not one.
+    fiscenvo::pdf::set_probe_program(env!("CARGO_BIN_EXE_fiscenvo"));
     Config {
         database_url: url,
         bind: "127.0.0.1:0".parse().unwrap(),

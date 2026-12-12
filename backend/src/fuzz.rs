@@ -837,6 +837,20 @@ mod files {
         with_objects(&[out])
     }
 
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(data).unwrap();
+        z.finish().unwrap()
+    }
+
+    /// Stream object 4 with `dict` and `data` as given, after the other objects.
+    fn stream_object(objects: &[&[u8]], dict: &str, data: &[u8]) -> Vec<u8> {
+        let mut o = format!("4 0 obj\n<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        o.extend_from_slice(data);
+        o.extend_from_slice(b"\nendstream\nendobj\n");
+        with_objects(&[objects.concat(), o])
+    }
+
     /// A stream (an object stream when `objstm`) of `body` in zlib, then in ASCIIHex (`hex`) or ASCII85 broken
     /// into lines, under abbreviated or full filter names.
     fn ascii_flate(body: &[u8], objstm: bool, hex: bool) -> Vec<u8> {
@@ -929,6 +943,21 @@ mod files {
                 let at = p.windows(4).position(|w| w == b"789C").unwrap();
                 [&p[..at], b"0000", &p[at + 4..]].concat()
             },
+            // Flate twice (the reader applies every filter); an object stream by `/N` and `/First` alone.
+            stream_object(
+                &[],
+                "/Type /ObjStm /N 1 /First 4 /Filter [/FlateDecode /FlateDecode]",
+                &zlib(&zlib(nested.as_bytes())),
+            ),
+            stream_object(&[], "/N 1 /First 4 /Filter [/Fl /Fl]", &zlib(&zlib(nested.as_bytes()))),
+            stream_object(&[], "/N 1 /First 4 /Filter /FlateDecode", &zlib(nested.as_bytes())),
+            // Filters by reference, under `/F`, or more than four.
+            stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/Filter 5 0 R", &zlib(b"q Q")),
+            stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/Filter [5 0 R]", &zlib(b"q Q")),
+            stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/Filter [/FlateDecode 5 0 R]", &zlib(&zlib(b"q Q"))),
+            stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/F 5 0 R", &zlib(b"q Q")),
+            stream_object(&[], "/F /FlateDecode", &zlib(b"q Q")),
+            stream_object(&[], "/Filter [/AHx /AHx /AHx /AHx /AHx]", b"30>"),
         ];
         let passed: Vec<usize> = (0..refused.len()).filter(|i| embeddable(&refused[*i])).collect();
         assert!(passed.is_empty(), "these should be refused: {passed:?}");
@@ -945,6 +974,12 @@ mod files {
         let hex = format!("4 0 obj\n<< /Filter [/ASCIIHexDecode /FlateDecode] >>\nstream\n{hex}>\nendstream\nendobj\n");
         assert!(!embeddable(&with_objects(&[bomb])), "a bomb behind stream and CR");
         assert!(!embeddable(&with_objects(&[hex.into_bytes()])), "a bomb behind ASCIIHex");
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        for _ in 0..65 {
+            z.write_all(&[0; 1 << 20]).unwrap();
+        }
+        let twice = zlib(&z.finish().unwrap());
+        assert!(!embeddable(&stream_object(&[], "/Filter [/FlateDecode /FlateDecode]", &twice)), "a bomb inside Flate");
         let benign = [
             PDF.to_vec(),
             obj(&deep(20)),
@@ -962,6 +997,20 @@ mod files {
                 let at = p.windows(11).position(|w| w == b">\nendstream").unwrap();
                 [&p[..at], &p[at + 1..]].concat()
             },
+            stream_object(&[], "/Filter [/FlateDecode /Fl]", &zlib(&zlib(b"BT /F1 12 Tf (Hello) Tj ET"))),
+            // `/Fl` and `/N` in stream data are no dictionary; a signature's `/Filter`, a thread's `/F` (its first
+            // bead), an outline's `/First` and an appearance's `/N` are none of a stream's.
+            stream_object(&[], "", b"BI /W 1 /H 1 /F /Fl /N 1 /First 2 ID x EI /Fl \n"),
+            stream_object(
+                &[
+                    b"5 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /Contents <00> /Prop_Build << /Filter << /Name /PPKLite >> >> >>\nendobj\n",
+                    b"6 0 obj\n<< /Type /Thread /F 7 0 R >>\nendobj\n",
+                    b"8 0 obj\n<< /Type /Outlines /First 9 0 R >>\nendobj\n",
+                    b"10 0 obj\n<< /Type /Annot /F 4 /AP << /N 11 0 R >> >>\nendobj\n",
+                ],
+                "/Filter /FlateDecode",
+                &zlib(format!("{} 0 0 1 re f", "[".repeat(100)).as_bytes()),
+            ),
         ];
         let refused: Vec<usize> = (0..benign.len()).filter(|i| !embeddable(&benign[*i])).collect();
         assert!(refused.is_empty(), "benign PDFs refused: {refused:?}");
@@ -1089,6 +1138,7 @@ mod files {
         assert!(check(&zip(&[("[Content_Types].xml", ct), ("word/document.xml", b"<w/>")], true), "a.docx").is_some());
         // PDFs: active content in plain sight, behind #-escapes, inside compressed object streams, encrypted.
         let pdf = |extra: &[u8]| with_objects(&[extra.to_vec()]);
+        let js: &[u8] = b"5 0 << /S /JavaScript /JS (app.alert(1)) >>";
         let active = [
             pdf(b"4 0 obj\n<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\nendobj\n"),
             pdf(b"4 0 obj\n<< /OpenAction << /S /J#61vaScript /J#53 (x) >> >>\nendobj\n"),
@@ -1121,6 +1171,12 @@ mod files {
             // Behind ASCII85 and Flate; LZW by its abbreviated name.
             ascii_flate(b"5 0 << /S /JavaScript /JS (app.alert(1)) >>", true, false),
             pdf(b"4 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /LZW /Length 3 >>\nstream\nabc\nendstream\nendobj\n"),
+            // Flate twice; an object stream without `/Type /ObjStm`; filters by reference or under `/F`.
+            stream_object(&[], "/Type /ObjStm /N 1 /First 4 /Filter [/Fl /Fl]", &zlib(&zlib(js))),
+            stream_object(&[], "/N 1 /First 4 /Filter /FlateDecode", &zlib(js)),
+            stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/Type /ObjStm /N 1 /First 4 /Filter 5 0 R", &zlib(js)),
+            stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/N 1 /First 4 /Filter [5 0 R]", &zlib(js)),
+            stream_object(&[], "/Type /ObjStm /N 1 /First 4 /F /FlateDecode", &zlib(js)),
         ];
         let passed: Vec<usize> = (0..active.len()).filter(|i| !crate::recruit::pdf_active(&active[*i])).collect();
         assert!(passed.is_empty(), "active PDFs passed: {passed:?}");
@@ -1132,6 +1188,7 @@ mod files {
             pdf(b"4 0 obj\n<< /Title (stream) /Subject (obj) %obj stream\n>>\nendobj\n"),
             objstm(b"5 0 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "%obj\n", "\r"),
             ascii_flate(b"5 0 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", true, true),
+            stream_object(&[], "/Type /ObjStm /N 1 /First 4 /Filter [/Fl /Fl]", &zlib(&zlib(b"5 0 << /Type /Font >>"))),
         ];
         for (i, b) in benign.iter().enumerate() {
             assert!(!crate::recruit::pdf_active(b), "benign PDF {i} refused");
