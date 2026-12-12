@@ -63,7 +63,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'faf.credit': 'الدائن',
 	'faf.ok': 'مطابق',
 	'faf.differs': 'مختلف',
-	'faf.warn.payroll_not_included': 'قيود الرواتب غير مضمنة: لم يمنحك المالك أو المسؤول إجماليات الرواتب.',
+	'faf.warn.payroll_not_included': 'تم استبعاد قيود كشوف المرتبات: لم يزودك المالك أو المسؤول بإجماليات كشوف المرتبات.',
 	'faf.warn.drafts_in_period': 'توجد فواتير مسودة في هذه الفترة، وهي غير مضمنة في الملف.',
 	'faf.warn.expenses_pending_approval': 'بعض المصروفات في هذه الفترة بانتظار الاعتماد، وهي غير مضمنة في الملف.',
 	'faf.warn.company_trn_missing': 'لا يوجد رقم تسجيل ضريبي للشركة بعد.',
