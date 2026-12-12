@@ -25,7 +25,8 @@ Each module documents its own endpoints and behaviour:
 | Importing a CRM from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24, Kommo or CSV | [CRM-IMPORT.md](CRM-IMPORT.md#api) (`/crm/import`, `/crm/import/connect`, `/crm/import/jobs/:id`, `/crm/import/jobs/:id/callback`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
 | Customer portal (`/customers/:id/portal`, `/customers/:id/portal/email`; public `/api/portal/:id`, `/api/portal/:id/files/:doc`, `/api/portal/:id/quotes/:quote`) | [PORTAL.md](PORTAL.md#api) |
-| Bank accounts and reconciliation | [BANK.md](BANK.md) |
+| Bank accounts (and credit cards) and reconciliation | [BANK.md](BANK.md) (`kind: "card"` accounts, OFX and QIF imports, `{ links: [{ kind: "batch", id }] }` for supplier payment batches) |
+| Suppliers: profiles with bank details, supplier portal, supplier payment batches (ISO 20022 pain.001 and CSV files, maker-checker, remittance advice) | [SUPPLIERS.md](SUPPLIERS.md#api) (`/suppliers`, `/suppliers/:id`, `/suppliers/:id/portal`, `/suppliers/:id/portal/email`, `/payment-batches`, `/payment-batches/bills`, `/payment-batches/settings`, `/payment-batches/:id`, `/payment-batches/:id/{approve,file,mark-sent,email,cancel}`; public `/api/supplier-portal/:id`, `/api/supplier-portal/:id/orders/:po`, `/api/supplier-portal/:id/invoices`) |
 | Payroll and WPS | [PAYROLL.md](PAYROLL.md) (register import: `POST /api/companies/:cid/payroll/import`, `PUT /api/companies/:cid/payroll/import-presets`) |
 | Full backup and restore: encrypted zip parts, restore into a new company | [BACKUP.md](BACKUP.md) ([endpoints](#full-backup): `/backup`, `/backup/export`, `/backup/restore`, `/backup/jobs/:id`, `/backup/jobs/:id/parts/:n`, `/backup/jobs/:id/chunks`, `/backup/jobs/:id/run`) |
 | FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`; Excise: `GET …/faf/excise/check`, `GET …/faf/excise`) |
@@ -45,7 +46,9 @@ Each module documents its own endpoints and behaviour:
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
-reminders and bank rules, customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), plus the company's due plugin jobs (each with its plugin's own background grant;
+reminders and bank rules, customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), supplier
+portals (`supplier_portal: {answers, invoices, refreshed}`: answers written into orders, invoices moved into the
+purchases inbox, [SUPPLIERS.md](SUPPLIERS.md)), plus the company's due plugin jobs (each with its plugin's own background grant;
 the answer's `plugins` counts those run, not those deferred behind a busy plugin) and management packs (`packs: {sent, failed}`, [REPORTS.md](REPORTS.md)). The app calls it when a member opens it; an API token with the full scope can
 call it from a scheduler (it issues and emails due invoices). The server never holds a company key on its own, except for companies with linked messenger
 chats ([MESSENGERS.md](MESSENGERS.md)), the autonomous assistant on ([OUTREACH.md](OUTREACH.md)) or a
@@ -635,11 +638,14 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET | `/api/companies/:cid/einvoicing` | – | `{provider, endpoint_url?, has_api_key}` |
-| PUT | `/api/companies/:cid/einvoicing` | `{provider, endpoint_url?, api_key?}` | same as GET |
+| GET | `/api/companies/:cid/einvoicing` | – | `{provider, endpoint_url?, account?, has_api_key}` |
+| PUT | `/api/companies/:cid/einvoicing` | `{provider, endpoint_url?, account?, api_key?}` | same as GET |
+| POST | `/api/companies/:cid/einvoicing/test` | – | `{ok: true}`; `424 asp_error` (owner/admin; API tokens need `full`) |
 
-`provider` is `"none"`, `"sandbox"` (built-in simulator that accepts valid documents) or `"http"`
-(generic connector, see `docs/E-INVOICING.md`). `api_key` is write-only; omit it to keep the stored key, which is
+`provider` is `"none"`, `"sandbox"` (built-in simulator that accepts valid documents), `"http"`
+(generic connector, see `docs/E-INVOICING.md`), or a native adapter: `"acube"` (A-Cube) or `"flick"` (Flick
+Network), whose account details go in `endpoint_url`/`account`/`api_key` as `docs/E-INVOICING.md` "Connecting an
+ASP" describes. `api_key` is write-only; omit it to keep the stored key, which is
 kept only while `endpoint_url` stays the same (a new URL needs the key again, so it is never sent to another host).
 
 ## Exchange rates

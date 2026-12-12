@@ -44,6 +44,8 @@ export type PurchaseOrder = PoInput & {
 	sent_at?: string | null;
 	sent_to: string[];
 	created_by?: string | null;
+	/** The supplier's answer in its portal (docs/SUPPLIERS.md). */
+	supplier_ack?: { decision: 'accepted' | 'rejected'; at: string; note: string | null } | null;
 	totals: { net: string; vat: string; total: string; total_aed: string; received_net: string };
 	created_at: string;
 	updated_at: string;
@@ -55,6 +57,7 @@ export type PoSummary = {
 	expense_id?: string | null;
 	supplier_name: string;
 	supplier_trn?: string | null;
+	supplier_ack?: 'accepted' | 'rejected' | null;
 	issue_date: string;
 	expected_date?: string | null;
 	currency: string;

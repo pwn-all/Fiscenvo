@@ -2,7 +2,7 @@
 export type InboundStatus = 'ready' | 'invalid' | 'converted' | 'dismissed';
 export type InboundSummary = {
 	id: string;
-	source: 'upload' | 'inbox';
+	source: 'upload' | 'inbox' | 'supplier';
 	status: InboundStatus;
 	received_at: string;
 	expense_id?: string;

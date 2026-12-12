@@ -209,6 +209,13 @@
 			{/if}
 		</div>
 
+		{#if po.supplier_ack}
+			<div class="alert {po.supplier_ack.decision === 'accepted' ? 'ok' : 'danger'}" role="status">
+				<strong>{tc('sup.ack', po.supplier_ack.decision)}</strong> · {dateTime(po.supplier_ack.at)}
+				{#if po.supplier_ack.note}<br />{t('sup.ack_note', { note: po.supplier_ack.note })}{/if}
+			</div>
+		{/if}
+
 		{#if po.status === 'draft' && canWrite()}
 			{#key po.updated_at}
 				<PoForm {cid} order={po} onsaved={(x) => (po = x)} />

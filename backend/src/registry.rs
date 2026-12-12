@@ -69,6 +69,7 @@ const TOOLSETS: &[&[Tool]] = &[
     budgets::TOOLS,
     projects::TOOLS,
     purchasing::TOOLS,
+    crate::supplier_payments::TOOLS,
     claims::TOOLS,
     crm::TOOLS,
     contracts::TOOLS,
@@ -134,6 +135,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = Box::pin(purchasing::call(st, ctx, name, input)).await {
+        return r;
+    }
+    if let Some(r) = Box::pin(crate::supplier_payments::call(st, ctx, name, input)).await {
         return r;
     }
     if let Some(r) = Box::pin(claims::call(st, ctx, name, input)).await {
@@ -244,6 +248,9 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::plugins::ROTATED,
     crate::revisions::ROTATED,
     crate::portal::ROTATED,
+    crate::suppliers::ROTATED,
+    crate::supplier_portal::ROTATED,
+    crate::supplier_payments::ROTATED,
     crate::pos::ROTATED,
     crate::marketplaces::ROTATED,
     crate::fx::ROTATED,
@@ -300,6 +307,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "plugins": crate::plugins::jobs::run_due(st, Some(ctx.id)).await?,
         // Customer portals show the books as the steps above left them (payments synced, invoices issued).
         "portal": crate::portal::automate(st, ctx).await?,
+        // Suppliers' answers and invoices, then their pages as the steps above left the books.
+        "supplier_portal": crate::supplier_portal::automate(st, ctx).await?,
         // Last: a pack reports on the books as the steps above left them.
         "packs": packs::automate(st, ctx).await?,
     }))
@@ -363,6 +372,9 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::plugins::routes())
         .merge(crate::revisions::routes())
         .merge(crate::portal::routes())
+        .merge(crate::suppliers::routes())
+        .merge(crate::supplier_portal::routes())
+        .merge(crate::supplier_payments::routes())
         .merge(crate::pos::routes())
         .merge(crate::marketplaces::routes())
         .merge(crate::fx::routes())
@@ -372,6 +384,7 @@ pub fn public_routes() -> Router<AppState> {
     Router::new()
         .merge(sales::public_routes())
         .merge(crate::portal::public_routes())
+        .merge(crate::supplier_portal::public_routes())
         .merge(inbound::public_routes())
         .merge(passkeys::public_routes())
         .merge(integrations::public_routes())

@@ -409,6 +409,7 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "automation/run"
                 || tail == "inbox"
                 || tail == "hooks"
+                || tail == "einvoicing/test"
                 || first == "pos"
                 || tail == "marketplaces/import"))
         || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));

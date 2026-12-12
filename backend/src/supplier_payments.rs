@@ -1,0 +1,1428 @@
+//! Paying suppliers (docs/SUPPLIERS.md "Paying suppliers"): approved bills that are due are put in a payment
+//! batch for one bank account, which becomes a file for the bank: ISO 20022 `pain.001.001.03` (customer credit
+//! transfer initiation) or a CSV in the column layout the bank asks for. Nothing is paid by the app: the member
+//! uploads the file to their bank and marks the batch sent; its bills show "payment in progress" until the bank
+//! line is reconciled (`bank.rs`: a line matched to the batch, or to its bills, records each bill as paid from
+//! that account on the line's date). Above an amount the owner sets, a second member approves a batch before
+//! its file can be made (maker-checker). Remittance advice goes to suppliers by email and in their portal.
+//!
+//! A bill is an approved purchase that is still owed: entered as "paid later" with a payment date today or
+//! later, or an open bill brought over from another app. Cash, card and employee-paid purchases are paid
+//! already. Supplier credit notes are not netted (`shortcut` below).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::expenses::{self, StoredExpense};
+use crate::mail::Outgoing;
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::suppliers;
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, invoices, rfc3339};
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "payment_batches.data",
+        aad: "payment_batches",
+        select: "SELECT id, data FROM payment_batches WHERE company_id = $1",
+        update: "UPDATE payment_batches SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "payment_batch_settings.data",
+        aad: "payment_batch_settings",
+        select: "SELECT company_id AS id, data FROM payment_batch_settings WHERE company_id = $1",
+        update: "UPDATE payment_batch_settings SET data = $2 WHERE company_id = $1",
+    },
+];
+
+/// Bills in one batch at most (one bank file).
+const MAX_BILLS: usize = 500;
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+/// What a CSV column holds. `fixed` is a constant (`value`), e.g. a purpose code or a product code the bank
+/// asks for on every line.
+pub const CSV_FIELDS: [&str; 17] = [
+    "creditor_name",
+    "creditor_iban",
+    "creditor_bic",
+    "creditor_country",
+    "supplier_trn",
+    "amount",
+    "currency",
+    "execution_date",
+    "end_to_end_id",
+    "remittance",
+    "bill_numbers",
+    "debtor_name",
+    "debtor_iban",
+    "debtor_bic",
+    "batch_number",
+    "email",
+    "fixed",
+];
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct CsvColumn {
+    pub header: String,
+    pub field: String,
+    pub value: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct CsvLayout {
+    /// `,`, `;`, a tab or `|`.
+    pub delimiter: String,
+    pub header: bool,
+    pub columns: Vec<CsvColumn>,
+}
+
+impl Default for CsvLayout {
+    fn default() -> Self {
+        let col = |header: &str, field: &str| CsvColumn { header: header.into(), field: field.into(), value: None };
+        Self {
+            delimiter: ",".into(),
+            header: true,
+            columns: vec![
+                col("Beneficiary name", "creditor_name"),
+                col("Beneficiary IBAN", "creditor_iban"),
+                col("Beneficiary BIC", "creditor_bic"),
+                col("Amount", "amount"),
+                col("Currency", "currency"),
+                col("Value date", "execution_date"),
+                col("Reference", "end_to_end_id"),
+                col("Payment details", "remittance"),
+            ],
+        }
+    }
+}
+
+impl CsvLayout {
+    fn validate(&self, e: &mut Errors) {
+        if ![",", ";", "\t", "|"].contains(&self.delimiter.as_str()) {
+            e.add("csv.delimiter", "invalid");
+        }
+        if self.columns.is_empty() || self.columns.len() > 30 {
+            e.add("csv.columns", "out_of_range");
+        }
+        for (i, c) in self.columns.iter().enumerate() {
+            e.text(&format!("csv.columns.{i}.header"), &c.header, 0, 60);
+            if !CSV_FIELDS.contains(&c.field.as_str()) {
+                e.add(format!("csv.columns.{i}.field"), "invalid");
+            }
+            if c.field == "fixed" {
+                e.text(&format!("csv.columns.{i}.value"), c.value.as_deref().unwrap_or(""), 1, 100);
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Batches above this total (AED) need a second member's approval; `None`: never.
+    pub approval_threshold_aed: Option<Decimal>,
+    pub csv: CsvLayout,
+}
+
+pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
+    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM payment_batch_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    data.map(|d| open_doc(&ctx.dek, "payment_batch_settings", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+}
+
+// ---------------------------------------------------------------------------
+// Bills
+// ---------------------------------------------------------------------------
+
+/// What a bill owes the supplier in its currency: self-assessed VAT goes to the FTA, not to the supplier. An
+/// open bill brought over from another app owes its net and VAT, as the bank match pays it (`bank.rs`).
+pub fn payable(e: &StoredExpense) -> Decimal {
+    let d = &e.data;
+    round2(if e.imported.is_some() { d.net_amount + d.vat_amount } else { crate::bank::to_supplier(d) })
+}
+
+/// When a bill is still owed by the books: `Some(due date)` (none for a bill brought over without one).
+pub fn owed(e: &StoredExpense, today: Date) -> Option<Option<String>> {
+    let d = &e.data;
+    if e.approval.is_some()
+        || d.credit_note
+        || matches!(d.payment_method.as_deref(), Some("cash" | "employee" | "marketplace" | "card" | "credit_card"))
+    {
+        return None;
+    }
+    if e.imported.is_some() {
+        return d.paid_at.is_none().then_some(None);
+    }
+    let (date, paid) = (v::parse_date(&d.date)?, v::parse_date(d.paid_at.as_deref()?)?);
+    (paid > date && paid >= today).then(|| Some(paid.to_string()))
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchRef {
+    pub id: Uuid,
+    pub number: String,
+    pub status: String,
+}
+
+/// A purchase as a bill to pay, with its payment state: `unpaid`, `scheduled` (in a batch not sent yet),
+/// `in_progress` (sent to the bank, not reconciled yet) or `paid`.
+pub struct BillRow {
+    pub e: StoredExpense,
+    pub state: &'static str,
+    pub due: Option<String>,
+    pub amount: Decimal,
+    pub batch: Option<BatchRef>,
+}
+
+impl BillRow {
+    pub fn to_json(&self) -> Value {
+        let d = &self.e.data;
+        json!({
+            "id": self.e.id, "supplier_name": d.supplier_name, "supplier_trn": d.supplier_trn,
+            "number": d.document_number, "date": d.date, "due_date": self.due, "currency": d.currency,
+            "amount": self.amount, "state": self.state, "paid_at": (self.state == "paid").then(|| d.paid_date().map(|p| p.to_string())).flatten(),
+            "batch": self.batch.as_ref().map(|b| json!({ "id": b.id, "number": b.number, "status": b.status })),
+        })
+    }
+}
+
+/// Approved purchases (not supplier credit notes) with their payment state, newest first.
+pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
+    let today = invoices::today();
+    let linked = crate::bank::linked_expenses(st, ctx).await?;
+    let items = live_items(st, ctx).await?;
+    Ok(expenses::load_range(st, ctx, None, None)
+        .await?
+        .into_iter()
+        .filter(|e| !e.data.credit_note)
+        .map(|e| {
+            let due = owed(&e, today);
+            let batch = items.get(&e.id).map(|i| BatchRef {
+                id: i.batch_id,
+                number: i.number.clone(),
+                status: i.status.clone(),
+            });
+            let state = match batch.as_ref().map(|b| b.status.as_str()) {
+                Some("paid") => "paid",
+                Some("sent") => "in_progress",
+                Some(_) => "scheduled",
+                None if linked.contains(&e.id) => "paid",
+                None if due.is_some() => "unpaid",
+                None => "paid",
+            };
+            BillRow { amount: payable(&e), due: due.flatten(), state, batch, e }
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Batches
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Item {
+    pub expense_id: Uuid,
+    pub supplier_id: Option<Uuid>,
+    pub supplier_name: String,
+    pub supplier_trn: Option<String>,
+    pub country: String,
+    pub iban: String,
+    pub bic: Option<String>,
+    pub email: Option<String>,
+    pub bill_number: Option<String>,
+    pub bill_date: String,
+    /// What the batch pays for this bill, in the batch currency.
+    pub amount: Decimal,
+    /// The transfer that pays it: one per supplier account, `{batch number}-{n}`.
+    pub end_to_end: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct BatchData {
+    pub execution_date: String,
+    pub currency: String,
+    pub items: Vec<Item>,
+    pub note: Option<String>,
+    pub created_by_name: String,
+    pub approved_by_name: Option<String>,
+    pub approved_at: Option<String>,
+    pub sent_at: Option<String>,
+    pub remitted_at: Option<String>,
+    /// AED per unit of the batch currency when it was made (the approval threshold is in AED).
+    pub rate: Decimal,
+}
+
+impl BatchData {
+    pub fn total(&self) -> Decimal {
+        self.items.iter().map(|i| i.amount).sum()
+    }
+
+    pub fn total_aed(&self) -> Decimal {
+        round2(self.total() * self.rate)
+    }
+}
+
+/// One transfer of the file: a supplier's bank account and the bills it pays.
+#[derive(Debug)]
+pub struct Transfer<'a> {
+    pub items: Vec<&'a Item>,
+    pub amount: Decimal,
+}
+
+impl Transfer<'_> {
+    fn first(&self) -> &Item {
+        self.items[0]
+    }
+
+    /// Unstructured remittance information: the supplier's invoice numbers (ISO 20022 Max140Text).
+    fn remittance(&self) -> String {
+        let numbers: Vec<String> = self
+            .items
+            .iter()
+            .map(|i| i.bill_number.clone().unwrap_or_else(|| format!("Bill {}", i.bill_date)))
+            .collect();
+        numbers.join(", ").chars().take(140).collect()
+    }
+}
+
+/// Bills of one supplier account travel as one transfer, in the order they were added.
+pub fn transfers(items: &[Item]) -> Vec<Transfer<'_>> {
+    let mut out: Vec<Transfer> = Vec::new();
+    for i in items {
+        match out.iter_mut().find(|t| t.first().end_to_end == i.end_to_end) {
+            Some(t) => {
+                t.amount += i.amount;
+                t.items.push(i);
+            }
+            None => out.push(Transfer { items: vec![i], amount: i.amount }),
+        }
+    }
+    out
+}
+
+pub struct Batch {
+    pub id: Uuid,
+    pub number: String,
+    pub status: String,
+    pub account_id: Uuid,
+    pub created_by: Option<Uuid>,
+    pub approved_by: Option<Uuid>,
+    pub data: BatchData,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+const COLUMNS: &str = "id, number, status, account_id, created_by, approved_by, data, created_at, updated_at";
+
+fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Batch> {
+    let id: Uuid = r.get("id");
+    Ok(Batch {
+        id,
+        number: r.get("number"),
+        status: r.get("status"),
+        account_id: r.get("account_id"),
+        created_by: r.get("created_by"),
+        approved_by: r.get("approved_by"),
+        data: open_doc(&ctx.dek, "payment_batches", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+pub async fn load_batches(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Batch>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM payment_batches WHERE company_id = $1 ORDER BY created_at DESC LIMIT 500"
+    )))
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode(ctx, r)).collect()
+}
+
+async fn load_batch(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Batch> {
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM payment_batches WHERE id = $1 AND company_id = $2"
+    )))
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
+/// Moves a batch from one of `from` to `to` with its data, unless someone changed it since it was read.
+async fn transition(st: &AppState, ctx: &CompanyCtx, b: &mut Batch, from: &[&str], to: &str) -> AppResult<()> {
+    if !from.contains(&b.status.as_str()) {
+        return Err(AppError::conflict("batch_status", format!("Not possible for a batch that is {}", b.status)));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    b.updated_at = sqlx::query_scalar(
+        "UPDATE payment_batches SET status = $3, approved_by = $4, data = $5, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $6 RETURNING updated_at",
+    )
+    .bind(b.id)
+    .bind(ctx.id)
+    .bind(to)
+    .bind(b.approved_by)
+    .bind(seal_doc(&ctx.dek, "payment_batches", b.id, &b.data))
+    .bind(b.updated_at)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::conflict("batch_changed", "This payment batch was changed meanwhile; reload it"))?;
+    if to == "cancelled" {
+        sqlx::query("UPDATE payment_batch_items SET live = false WHERE batch_id = $1")
+            .bind(b.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    b.status = to.into();
+    Ok(())
+}
+
+/// Who may approve: an admin or the owner other than the member who made the batch.
+fn can_approve(ctx: &CompanyCtx, b: &Batch) -> bool {
+    ctx.role >= Role::Admin && b.created_by != Some(ctx.auth.user_id)
+}
+
+fn summary(ctx: &CompanyCtx, b: &Batch, accounts: &HashMap<Uuid, String>) -> Value {
+    let suppliers: HashSet<&str> = b.data.items.iter().map(|i| i.iban.as_str()).collect();
+    json!({
+        "id": b.id, "number": b.number, "status": b.status, "account_id": b.account_id,
+        "account_name": accounts.get(&b.account_id), "currency": b.data.currency, "total": b.data.total(),
+        "total_aed": b.data.total_aed(), "bills": b.data.items.len(), "suppliers": suppliers.len(),
+        "execution_date": b.data.execution_date, "note": b.data.note, "created_by_name": b.data.created_by_name,
+        "approved_by_name": b.data.approved_by_name, "approved_at": b.data.approved_at, "sent_at": b.data.sent_at,
+        "remitted_at": b.data.remitted_at, "created_at": rfc3339(b.created_at), "updated_at": rfc3339(b.updated_at),
+        "can_approve": b.status == "pending" && can_approve(ctx, b),
+    })
+}
+
+fn detail(ctx: &CompanyCtx, b: &Batch, accounts: &HashMap<Uuid, String>) -> Value {
+    let mut out = summary(ctx, b, accounts);
+    out["items"] = json!(b.data.items);
+    out
+}
+
+async fn account_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
+    Ok(crate::bank::account_names(st, ctx).await?.into_iter().map(|(id, name, _)| (id, name)).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Bank reconciliation (bank.rs)
+// ---------------------------------------------------------------------------
+
+/// A bill's place in a live (not cancelled) batch.
+pub struct LiveItem {
+    pub batch_id: Uuid,
+    pub number: String,
+    pub status: String,
+    pub account_id: Uuid,
+    pub amount: Decimal,
+}
+
+/// Bills in live batches, by expense id.
+pub async fn live_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, LiveItem>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM payment_batches WHERE company_id = $1 AND status <> 'cancelled'"
+    )))
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = HashMap::new();
+    for r in &rows {
+        let b = decode(ctx, r)?;
+        for i in &b.data.items {
+            out.insert(
+                i.expense_id,
+                LiveItem {
+                    batch_id: b.id,
+                    number: b.number.clone(),
+                    status: b.status.clone(),
+                    account_id: b.account_id,
+                    amount: i.amount,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// A batch the bank may have paid (approved or sent), for the bank line suggestions.
+pub struct Candidate {
+    pub id: Uuid,
+    pub number: String,
+    pub account_id: Uuid,
+    pub currency: String,
+    pub total: Decimal,
+    pub date: Date,
+}
+
+pub async fn payable_batches(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Candidate>> {
+    Ok(load_batches(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|b| matches!(b.status.as_str(), "approved" | "sent"))
+        .map(|b| Candidate {
+            id: b.id,
+            total: b.data.total(),
+            date: v::parse_date(&b.data.execution_date).unwrap_or(Date::MIN),
+            number: b.number,
+            account_id: b.account_id,
+            currency: b.data.currency,
+        })
+        .collect())
+}
+
+/// The bills a bank line of `account` pays when it is matched to the whole batch: `(expense, amount)`.
+pub async fn batch_bills(st: &AppState, ctx: &CompanyCtx, id: Uuid, account: Uuid) -> AppResult<Vec<(Uuid, Decimal)>> {
+    let b = load_batch(st, ctx, id).await.map_err(|_| AppError::field("links", "invalid"))?;
+    if !matches!(b.status.as_str(), "approved" | "sent") {
+        return Err(AppError::field("links", "batch_not_payable"));
+    }
+    if b.account_id != account {
+        return Err(AppError::field("links", "wrong_account"));
+    }
+    Ok(b.data.items.iter().map(|i| (i.expense_id, i.amount)).collect())
+}
+
+/// After a bank line matched or released bills of these batches: a batch whose bills are all matched is
+/// paid, one with a bill released is sent again.
+pub async fn settle_batches(st: &AppState, ctx: &CompanyCtx, ids: &HashSet<Uuid>) -> AppResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let linked = crate::bank::linked_expenses(st, ctx).await?;
+    for id in ids {
+        let mut b = load_batch(st, ctx, *id).await?;
+        let all = b.data.items.iter().all(|i| linked.contains(&i.expense_id));
+        let (from, to): (&[&str], &str) = if all { (&["approved", "sent"], "paid") } else { (&["paid"], "sent") };
+        if from.contains(&b.status.as_str()) {
+            if b.data.sent_at.is_none() {
+                b.data.sent_at = Some(rfc3339(OffsetDateTime::now_utc())); // the bank paid it: it was sent
+            }
+            transition(st, ctx, &mut b, from, to).await?;
+            ctx.audit(
+                &st.db,
+                &format!("payment_batch.{}", if all { "paid" } else { "unpaid" }),
+                json!({ "batch_id": b.id }),
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+/// The paying account (the debtor) as the files need it.
+pub struct Debtor {
+    pub name: String,
+    pub iban: String,
+    pub bic: Option<String>,
+}
+
+/// Text for a Max140Text/Max35Text element: one line, at most `max` characters, XML-escaped.
+fn text(s: &str, max: usize) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::pint_ae::esc(&one.chars().take(max).collect::<String>())
+}
+
+fn agent(bic: Option<&str>) -> String {
+    match bic {
+        Some(b) => format!("<FinInstnId><BIC>{b}</BIC></FinInstnId>"),
+        // pain.001.001.03 requires the debtor agent; without a BIC the usual marker is NOTPROVIDED.
+        None => "<FinInstnId><Othr><Id>NOTPROVIDED</Id></Othr></FinInstnId>".into(),
+    }
+}
+
+/// ISO 20022 `pain.001.001.03` (customer credit transfer initiation, the version UAE banks' host-to-host and
+/// file upload channels commonly take): one payment information block with batch booking (one debit on the
+/// statement for the whole batch), one transfer per supplier account, the supplier's invoice numbers as the
+/// unstructured remittance information. Charges shared (`SHAR`): each side pays its own bank.
+pub fn pain001(number: &str, created: OffsetDateTime, company: &str, d: &Debtor, b: &BatchData) -> String {
+    let ts = created.to_offset(time::macros::offset!(+4));
+    let created = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        ts.year(),
+        u8::from(ts.month()),
+        ts.day(),
+        ts.hour(),
+        ts.minute(),
+        ts.second()
+    );
+    let ts = transfers(&b.items);
+    let (count, sum) = (ts.len(), b.total());
+    let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    x += "<Document xmlns=\"urn:iso:std:iso:20022:tech:xsd:pain.001.001.03\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">";
+    x += "<CstmrCdtTrfInitn><GrpHdr>";
+    x += &format!("<MsgId>{}</MsgId><CreDtTm>{created}</CreDtTm>", text(number, 35));
+    x += &format!("<NbOfTxs>{count}</NbOfTxs><CtrlSum>{sum:.2}</CtrlSum>");
+    x += &format!("<InitgPty><Nm>{}</Nm></InitgPty></GrpHdr>", text(company, 140));
+    x += &format!("<PmtInf><PmtInfId>{}</PmtInfId><PmtMtd>TRF</PmtMtd><BtchBookg>true</BtchBookg>", text(number, 35));
+    x += &format!("<NbOfTxs>{count}</NbOfTxs><CtrlSum>{sum:.2}</CtrlSum>");
+    x += &format!("<ReqdExctnDt>{}</ReqdExctnDt>", b.execution_date);
+    x += &format!("<Dbtr><Nm>{}</Nm><PstlAdr><Ctry>AE</Ctry></PstlAdr></Dbtr>", text(company, 140));
+    x += &format!("<DbtrAcct><Id><IBAN>{}</IBAN></Id><Ccy>{}</Ccy></DbtrAcct>", d.iban, b.currency);
+    x += &format!("<DbtrAgt>{}</DbtrAgt><ChrgBr>SHAR</ChrgBr>", agent(d.bic.as_deref()));
+    for t in &ts {
+        let i = t.first();
+        x += &format!("<CdtTrfTxInf><PmtId><EndToEndId>{}</EndToEndId></PmtId>", text(&i.end_to_end, 35));
+        x += &format!("<Amt><InstdAmt Ccy=\"{}\">{:.2}</InstdAmt></Amt>", b.currency, t.amount);
+        if let Some(bic) = &i.bic {
+            x += &format!("<CdtrAgt>{}</CdtrAgt>", agent(Some(bic)));
+        }
+        x += &format!(
+            "<Cdtr><Nm>{}</Nm><PstlAdr><Ctry>{}</Ctry></PstlAdr></Cdtr>",
+            text(&i.supplier_name, 140),
+            i.country
+        );
+        x += &format!("<CdtrAcct><Id><IBAN>{}</IBAN></Id></CdtrAcct>", i.iban);
+        x += &format!("<RmtInf><Ustrd>{}</Ustrd></RmtInf></CdtTrfTxInf>", text(&t.remittance(), 140));
+    }
+    x += "</PmtInf></CstmrCdtTrfInitn></Document>\n";
+    x
+}
+
+/// The CSV file in the owner's column layout: one row per transfer. Cells are quoted and spreadsheet formulas
+/// neutralised (`filings::csv_cell`); amounts have two decimals and a dot, dates are YYYY-MM-DD.
+pub fn csv_file(layout: &CsvLayout, number: &str, company: &str, d: &Debtor, b: &BatchData) -> String {
+    let cell = |s: &str| crate::filings::csv_cell(&json!(s));
+    let mut out = String::new();
+    let sep = layout.delimiter.as_str();
+    if layout.header {
+        out += &layout.columns.iter().map(|c| cell(&c.header)).collect::<Vec<_>>().join(sep);
+        out += "\r\n";
+    }
+    for t in transfers(&b.items) {
+        let i = t.first();
+        let numbers: Vec<&str> = t.items.iter().filter_map(|i| i.bill_number.as_deref()).collect();
+        let row: Vec<String> = layout
+            .columns
+            .iter()
+            .map(|c| {
+                let value = match c.field.as_str() {
+                    "creditor_name" => i.supplier_name.clone(),
+                    "creditor_iban" => i.iban.clone(),
+                    "creditor_bic" => i.bic.clone().unwrap_or_default(),
+                    "creditor_country" => i.country.clone(),
+                    "supplier_trn" => i.supplier_trn.clone().unwrap_or_default(),
+                    "amount" => format!("{:.2}", t.amount),
+                    "currency" => b.currency.clone(),
+                    "execution_date" => b.execution_date.clone(),
+                    "end_to_end_id" => i.end_to_end.clone(),
+                    "remittance" => t.remittance(),
+                    "bill_numbers" => numbers.join(" "),
+                    "debtor_name" => company.to_string(),
+                    "debtor_iban" => d.iban.clone(),
+                    "debtor_bic" => d.bic.clone().unwrap_or_default(),
+                    "batch_number" => number.to_string(),
+                    "email" => i.email.clone().unwrap_or_default(),
+                    _ => c.value.clone().unwrap_or_default(),
+                };
+                cell(&value)
+            })
+            .collect();
+        out += &row.join(sep);
+        out += "\r\n";
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/payment-batches", get(list).post(create))
+        .route("/api/companies/{cid}/payment-batches/bills", get(due_bills))
+        .route("/api/companies/{cid}/payment-batches/settings", get(get_settings).put(put_settings))
+        .route("/api/companies/{cid}/payment-batches/{id}", get(read))
+        .route("/api/companies/{cid}/payment-batches/{id}/approve", post(approve))
+        .route("/api/companies/{cid}/payment-batches/{id}/file", get(file))
+        .route("/api/companies/{cid}/payment-batches/{id}/mark-sent", post(mark_sent))
+        .route("/api/companies/{cid}/payment-batches/{id}/email", post(email))
+        .route("/api/companies/{cid}/payment-batches/{id}/cancel", post(cancel))
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let names = account_names(&st, &ctx).await?;
+    let batches: Vec<Value> = load_batches(&st, &ctx).await?.iter().map(|b| summary(&ctx, b, &names)).collect();
+    Ok(Json(json!({ "batches": batches, "settings": settings(&st, &ctx).await? })))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let names = account_names(&st, &ctx).await?;
+    Ok(Json(detail(&ctx, &load_batch(&st, &ctx, id).await?, &names)))
+}
+
+#[derive(Deserialize)]
+struct BillsQuery {
+    account_id: Uuid,
+    due_by: Option<String>,
+}
+
+/// Bills a batch from this account can pay: in its currency, owed, due by `due_by` (default: all), with the
+/// supplier's bank details; bills already in a live batch are listed with it (not selectable).
+async fn due_bills(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<BillsQuery>) -> AppResult<Json<Value>> {
+    let a = crate::bank::payer(&st, &ctx, q.account_id).await?;
+    let due_by = q
+        .due_by
+        .as_deref()
+        .map(|d| v::parse_date(d).ok_or_else(|| AppError::field("due_by", "invalid_date")))
+        .transpose()?;
+    let profiles = suppliers::load_all(&st, &ctx).await?;
+    let rows: Vec<Value> = bills(&st, &ctx)
+        .await?
+        .iter()
+        .filter(|b| b.e.data.currency == a.currency && matches!(b.state, "unpaid" | "scheduled" | "in_progress"))
+        .filter(|b| due_by.is_none_or(|by| b.due.as_deref().and_then(v::parse_date).is_none_or(|d| d <= by)))
+        .map(|b| {
+            let p = suppliers::find(&profiles, b.e.data.supplier_trn.as_deref(), &b.e.data.supplier_name);
+            let mut o = b.to_json();
+            o["supplier_id"] = json!(p.map(|p| p.id));
+            o["iban"] = json!(p.and_then(|p| p.data.iban.clone()));
+            o["ready"] =
+                json!(b.state == "unpaid" && p.is_some_and(|p| p.data.iban.is_some()) && b.amount > Decimal::ZERO);
+            o
+        })
+        .collect();
+    Ok(Json(
+        json!({ "account": { "id": q.account_id, "currency": a.currency, "iban": a.iban, "ready": a.iban.is_some() }, "bills": rows }),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct CreateIn {
+    pub account_id: Option<Uuid>,
+    pub execution_date: Option<String>,
+    pub expense_ids: Vec<Uuid>,
+    pub note: Option<String>,
+}
+
+pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> AppResult<Batch> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    let today = invoices::today();
+    let execution = req.execution_date.clone().unwrap_or_else(|| today.to_string());
+    match v::parse_date(&execution) {
+        None => e.add("execution_date", "invalid_date"),
+        Some(d) if d < today || (d - today).whole_days() > 365 => e.add("execution_date", "out_of_range"),
+        _ => {}
+    }
+    let note = req.note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    e.opt_text("note", &note, 500);
+    let unique: HashSet<Uuid> = req.expense_ids.iter().copied().collect();
+    if req.expense_ids.is_empty() || req.expense_ids.len() > MAX_BILLS || unique.len() != req.expense_ids.len() {
+        e.add("expense_ids", "invalid");
+    }
+    let Some(account_id) = req.account_id else {
+        e.add("account_id", "required");
+        return Err(e.finish().expect_err("an error was added"));
+    };
+    let a = crate::bank::payer(st, ctx, account_id).await?;
+    if a.iban.is_none() {
+        e.add("account_id", "no_iban"); // the debtor account of the file
+    }
+    let rows: HashMap<Uuid, BillRow> = bills(st, ctx).await?.into_iter().map(|b| (b.e.id, b)).collect();
+    let profiles = suppliers::load_all(st, ctx).await?;
+    let mut items = Vec::new();
+    // One transfer per supplier account, numbered in the order of the request.
+    let mut transfer_of: BTreeMap<String, usize> = BTreeMap::new();
+    let number_hint = "{number}";
+    for (n, id) in req.expense_ids.iter().enumerate() {
+        let f = format!("expense_ids.{n}");
+        let Some(b) = rows.get(id) else {
+            e.add(f, "not_payable");
+            continue;
+        };
+        let p = suppliers::find(&profiles, b.e.data.supplier_trn.as_deref(), &b.e.data.supplier_name);
+        let code = match (b.state, p.and_then(|p| p.data.iban.clone())) {
+            ("unpaid", _) if b.e.data.currency != a.currency => Some("currency"),
+            ("unpaid", _) if b.amount <= Decimal::ZERO => Some("not_payable"),
+            ("unpaid", None) => Some("no_iban"),
+            ("unpaid", Some(_)) => None,
+            ("scheduled" | "in_progress", _) => Some("in_batch"),
+            _ => Some("not_payable"),
+        };
+        if let Some(code) = code {
+            e.add(f, code);
+            continue;
+        }
+        let p = p.expect("checked above");
+        let iban = p.data.iban.clone().expect("checked above");
+        let next = transfer_of.len() + 1;
+        let t = *transfer_of.entry(iban.clone()).or_insert(next);
+        items.push(Item {
+            expense_id: *id,
+            supplier_id: Some(p.id),
+            supplier_name: p.data.name.clone(),
+            supplier_trn: p.data.trn.clone(),
+            country: p.data.country.clone(),
+            iban,
+            bic: p.data.bic.clone(),
+            email: p.data.email.clone(),
+            bill_number: b.e.data.document_number.clone(),
+            bill_date: b.e.data.date.clone(),
+            amount: b.amount,
+            end_to_end: format!("{number_hint}-{t}"),
+        });
+    }
+    e.finish()?;
+    let threshold = settings(st, ctx).await?.approval_threshold_aed;
+    let mut data = BatchData {
+        execution_date: execution,
+        currency: a.currency.clone(),
+        items,
+        note,
+        created_by_name: ctx.auth.name.clone(),
+        rate: a.rate,
+        ..Default::default()
+    };
+    let status = if threshold.is_some_and(|t| data.total_aed() > t) { "pending" } else { "approved" };
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let seq: i64 = sqlx::query_scalar(
+        "UPDATE companies SET payment_batch_seq = payment_batch_seq + 1 WHERE id = $1 RETURNING payment_batch_seq",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let number = format!("PAY-{seq:05}");
+    for i in &mut data.items {
+        i.end_to_end = i.end_to_end.replace(number_hint, &number);
+    }
+    let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "INSERT INTO payment_batches (id, company_id, number, status, account_id, created_by, data) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING created_at, updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&number)
+    .bind(status)
+    .bind(account_id)
+    .bind(ctx.auth.user_id)
+    .bind(seal_doc(&ctx.dek, "payment_batches", id, &data))
+    .fetch_one(&mut *tx)
+    .await?;
+    for i in &data.items {
+        let added =
+            sqlx::query("INSERT INTO payment_batch_items (batch_id, company_id, expense_id) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(ctx.id)
+                .bind(i.expense_id)
+                .execute(&mut *tx)
+                .await;
+        match added {
+            // Another batch took the bill meanwhile: nothing of this one is saved.
+            Err(sqlx::Error::Database(d)) if d.is_unique_violation() => {
+                return Err(AppError::conflict("in_batch", "A bill was just put in another payment batch; reload"));
+            }
+            r => r?,
+        };
+    }
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "payment_batch.created",
+        json!({ "batch_id": id, "bills": data.items.len(), "needs_approval": status == "pending" }),
+    )
+    .await;
+    Ok(Batch {
+        id,
+        number,
+        status: status.into(),
+        account_id,
+        created_by: Some(ctx.auth.user_id),
+        approved_by: None,
+        data,
+        created_at,
+        updated_at,
+    })
+}
+
+async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<CreateIn>) -> AppResult<Response> {
+    let b = create_batch(&st, &ctx, req).await?;
+    let names = account_names(&st, &ctx).await?;
+    Ok((StatusCode::CREATED, Json(detail(&ctx, &b, &names))).into_response())
+}
+
+/// The second member's approval of a batch above the owner's amount (maker-checker).
+async fn approve(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut b = load_batch(&st, &ctx, id).await?;
+    if b.status == "pending" && !can_approve(&ctx, &b) {
+        return Err(AppError::conflict("own_batch", "Another admin or the owner must approve a batch you made"));
+    }
+    b.approved_by = Some(ctx.auth.user_id);
+    b.data.approved_by_name = Some(ctx.auth.name.clone());
+    b.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
+    transition(&st, &ctx, &mut b, &["pending"], "approved").await?;
+    ctx.audit(&st.db, "payment_batch.approved", json!({ "batch_id": id })).await;
+    let names = account_names(&st, &ctx).await?;
+    Ok(Json(detail(&ctx, &b, &names)))
+}
+
+/// The bank's paying account, checked again when a file is made (it may have changed since).
+async fn debtor(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Debtor> {
+    let a = crate::bank::payer(st, ctx, b.account_id).await?;
+    let iban = a.iban.ok_or_else(|| AppError::conflict("no_iban", "The paying bank account has no IBAN"))?;
+    if a.currency != b.data.currency {
+        return Err(AppError::conflict("batch_changed", "The paying account's currency changed; cancel this batch"));
+    }
+    Ok(Debtor { name: a.name, iban, bic: a.bic })
+}
+
+/// Before the first file: every bill is still owed the amount the batch pays (an edit since would pay the
+/// wrong amount: cancel the batch and make a new one).
+async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
+    let rows: HashMap<Uuid, BillRow> = bills(st, ctx).await?.into_iter().map(|r| (r.e.id, r)).collect();
+    let stale =
+        b.data.items.iter().any(|i| {
+            rows.get(&i.expense_id).is_none_or(|r| r.amount != i.amount || r.e.data.currency != b.data.currency)
+        });
+    if stale {
+        return Err(AppError::conflict(
+            "batch_changed",
+            "A bill of this batch was changed or deleted since; cancel the batch and make a new one",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    format: String,
+}
+
+async fn file(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<FileQuery>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let b = load_batch(&st, &ctx, id).await?;
+    if !matches!(b.status.as_str(), "approved" | "sent" | "paid") {
+        return Err(AppError::conflict("batch_status", "The batch needs its approval before the bank file"));
+    }
+    if b.status == "approved" {
+        unchanged(&st, &ctx, &b).await?;
+    }
+    let d = debtor(&st, &ctx, &b).await?;
+    let company = ctx.profile(&st.db).await?;
+    let company = company.legal_name.clone();
+    let (body, kind, ext) = match q.format.as_str() {
+        "pain001" => (pain001(&b.number, OffsetDateTime::now_utc(), &company, &d, &b.data), "application/xml", "xml"),
+        "csv" => (
+            csv_file(&settings(&st, &ctx).await?.csv, &b.number, &company, &d, &b.data),
+            "text/csv; charset=utf-8",
+            "csv",
+        ),
+        _ => return Err(AppError::field("format", "invalid")),
+    };
+    ctx.audit(&st.db, "payment_batch.exported", json!({ "batch_id": id, "format": q.format })).await;
+    let mut res = crate::io::download(kind, format!("{}.{ext}", b.number), body);
+    res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+/// The file went to the bank: its bills show "payment in progress" until the bank line is matched.
+async fn mark_sent(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut b = load_batch(&st, &ctx, id).await?;
+    if b.status == "approved" {
+        unchanged(&st, &ctx, &b).await?;
+    }
+    b.data.sent_at = Some(rfc3339(OffsetDateTime::now_utc()));
+    transition(&st, &ctx, &mut b, &["approved"], "sent").await?;
+    ctx.audit(&st.db, "payment_batch.sent", json!({ "batch_id": id })).await;
+    touch_portals(&st, &ctx, &b).await;
+    let names = account_names(&st, &ctx).await?;
+    Ok(Json(detail(&ctx, &b, &names)))
+}
+
+/// Cancels a batch the bank has not paid (none of its bills is matched to a bank line): its bills can be paid
+/// again.
+async fn cancel(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut b = load_batch(&st, &ctx, id).await?;
+    let linked = crate::bank::linked_expenses(&st, &ctx).await?;
+    if b.data.items.iter().any(|i| linked.contains(&i.expense_id)) {
+        return Err(AppError::conflict("batch_paid", "A bank line paid bills of this batch; undo that match first"));
+    }
+    transition(&st, &ctx, &mut b, &["pending", "approved", "sent"], "cancelled").await?;
+    ctx.audit(&st.db, "payment_batch.cancelled", json!({ "batch_id": id })).await;
+    touch_portals(&st, &ctx, &b).await;
+    let names = account_names(&st, &ctx).await?;
+    Ok(Json(detail(&ctx, &b, &names)))
+}
+
+/// Refreshes the portals of the batch's suppliers (their remittance advice and bill states).
+async fn touch_portals(st: &AppState, ctx: &CompanyCtx, b: &Batch) {
+    let ids: HashSet<Uuid> = b.data.items.iter().filter_map(|i| i.supplier_id).collect();
+    for id in ids {
+        crate::supplier_portal::touch(st, ctx, id).await;
+    }
+}
+
+/// Remittance advice: what a batch pays one supplier, bill by bill (`lang`: "en", "ar" or both).
+pub fn remittance_text(company: &str, b: &Batch, items: &[&Item], lang: &str) -> (String, String) {
+    let total: Decimal = items.iter().map(|i| i.amount).sum();
+    let lines: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "  {} ({}) {} {}",
+                i.bill_number.as_deref().unwrap_or("-"),
+                i.bill_date,
+                b.data.currency,
+                crate::purchasing::grouped(i.amount)
+            )
+        })
+        .collect();
+    let lines = lines.join("\n");
+    let reference = items.first().map(|i| i.end_to_end.as_str()).unwrap_or_default();
+    let when = &b.data.execution_date;
+    let total = format!("{} {}", b.data.currency, crate::purchasing::grouped(total));
+    let en = format!(
+        "{company} has sent a payment of {total} to your account, requested for {when} (reference {reference}).\n\n\
+         It pays these invoices:\n{lines}\n\nThe money may take a few business days to arrive."
+    );
+    let ar = format!(
+        "أرسلت {company} دفعة بقيمة {total} إلى حسابكم، بتاريخ تنفيذ مطلوب {when} (المرجع {reference}).\n\n\
+         وتسدد هذه الفواتير:\n{lines}\n\nقد يستغرق وصول المبلغ بضعة أيام عمل."
+    );
+    let (se, sa) = (format!("Remittance advice {}", b.number), format!("إشعار دفع {}", b.number));
+    match lang {
+        "en" => (se, format!("{en}\n\n{company}")),
+        "ar" => (sa, format!("{ar}\n\n{company}")),
+        _ => (format!("{se} / {sa}"), format!("{en}\n\n———\n\n{ar}\n\n{company}")),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EmailIn {
+    language: Option<String>,
+}
+
+/// Emails each supplier of a sent (or paid) batch its remittance advice, to the email on its profile.
+async fn email(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<EmailIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    st.guard.hit(&format!("supplier-email:{}", ctx.id), 200, 3600).await?;
+    let lang = req.language.unwrap_or_else(|| "both".into());
+    if !["both", "en", "ar"].contains(&lang.as_str()) {
+        return Err(AppError::field("language", "invalid"));
+    }
+    let mut b = load_batch(&st, &ctx, id).await?;
+    if !matches!(b.status.as_str(), "sent" | "paid") {
+        return Err(AppError::conflict("batch_status", "Remittance advice goes out once the batch is sent"));
+    }
+    let mailer = crate::smtp::mailer(&st, &ctx).await?.ok_or_else(|| {
+        AppError::conflict("email_disabled", "No SMTP server is configured for this company or this server")
+    })?;
+    let seller = ctx.profile(&st.db).await?;
+    let company = seller.display_name().to_string();
+    let (mut sent, mut skipped, mut failed) = (0, 0, 0);
+    for t in transfers(&b.data.items) {
+        let Some(to) = t.first().email.clone() else {
+            skipped += 1;
+            continue;
+        };
+        let (subject, body) = remittance_text(&company, &b, &t.items, &lang);
+        let out = Outgoing {
+            to: vec![to],
+            cc: Vec::new(),
+            reply_to: seller.email.clone().or_else(|| Some(ctx.auth.email.clone())),
+            from_name: Some(company.clone()),
+            subject,
+            body,
+            attachments: Vec::new(),
+        };
+        match mailer.send_full(&out).await {
+            Ok(()) => sent += 1,
+            Err(e) => {
+                tracing::warn!("remittance advice of batch {id} failed: {e}");
+                failed += 1;
+            }
+        }
+    }
+    if sent > 0 {
+        b.data.remitted_at = Some(rfc3339(OffsetDateTime::now_utc()));
+        let status = b.status.clone();
+        transition(&st, &ctx, &mut b, &[status.as_str()], &status).await?;
+    }
+    ctx.audit(
+        &st.db,
+        "payment_batch.remittance_emailed",
+        json!({ "batch_id": id, "sent": sent, "skipped": skipped, "failed": failed }),
+    )
+    .await;
+    Ok(Json(json!({ "sent": sent, "skipped": skipped, "failed": failed })))
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Settings>> {
+    Ok(Json(settings(&st, &ctx).await?))
+}
+
+/// Admins set the CSV layout; only the owner sets or changes the approval amount.
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<Settings>,
+) -> AppResult<Json<Settings>> {
+    ctx.require(Role::Admin)?;
+    let current = settings(&st, &ctx).await?;
+    if req.approval_threshold_aed != current.approval_threshold_aed {
+        ctx.require(Role::Owner)?;
+    }
+    let mut e = Errors::default();
+    if let Some(t) = req.approval_threshold_aed {
+        e.decimal("approval_threshold_aed", t, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
+    }
+    req.csv.validate(&mut e);
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO payment_batch_settings (company_id, data) VALUES ($1, $2) \
+         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "payment_batch_settings", ctx.id, &req))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "payment_batch.settings_changed",
+        json!({ "threshold_changed": req.approval_threshold_aed != current.approval_threshold_aed }),
+    )
+    .await;
+    Ok(Json(req))
+}
+
+// ---------------------------------------------------------------------------
+// AI tools
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_bills_to_pay",
+        description: "Approved supplier bills that are still owed (state unpaid), or in a payment batch (scheduled, in_progress), with due dates and amounts. Optional due_by (YYYY-MM-DD) and currency filters.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "due_by": { "type": "string" }, "currency": { "type": "string" } }), &[]),
+    },
+    Tool {
+        name: "list_payment_batches",
+        description: "Supplier payment batches (newest first) with status (pending approval, approved, sent, paid, cancelled), bank account and total.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "create_payment_batch",
+        description: "Put owed supplier bills (expense ids from list_bills_to_pay) in a payment batch for one bank account (account_id from list_bank_accounts). Nothing is paid: a member downloads the bank file, uploads it to the bank and marks it sent; batches above the owner's amount wait for a second member's approval.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "account_id": { "type": "string" }, "expense_ids": { "type": "array", "items": { "type": "string" } },
+                        "execution_date": { "type": "string", "description": "YYYY-MM-DD, default today" }, "note": { "type": "string" } }),
+                &["account_id", "expense_ids"],
+            )
+        },
+    },
+];
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let s = |k: &str| input[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    let result: AppResult<ToolOutput> = async {
+        match name {
+            "list_bills_to_pay" => {
+                let by = s("due_by").and_then(|d| v::parse_date(&d));
+                let list: Vec<Value> = bills(st, ctx)
+                    .await?
+                    .iter()
+                    .filter(|b| matches!(b.state, "unpaid" | "scheduled" | "in_progress"))
+                    .filter(|b| s("currency").is_none_or(|c| c.eq_ignore_ascii_case(&b.e.data.currency)))
+                    .filter(|b| by.is_none_or(|by| b.due.as_deref().and_then(v::parse_date).is_none_or(|d| d <= by)))
+                    .take(200)
+                    .map(BillRow::to_json)
+                    .collect();
+                Ok((json!({ "bills": list }), None))
+            }
+            "list_payment_batches" => {
+                let names = account_names(st, ctx).await?;
+                let list: Vec<Value> =
+                    load_batches(st, ctx).await?.iter().take(50).map(|b| summary(ctx, b, &names)).collect();
+                Ok((json!({ "batches": list }), None))
+            }
+            _ => {
+                let ids = input["expense_ids"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect())
+                    .unwrap_or_default();
+                let req = CreateIn {
+                    account_id: s("account_id").and_then(|a| a.parse().ok()),
+                    execution_date: s("execution_date"),
+                    expense_ids: ids,
+                    note: s("note"),
+                };
+                let b = create_batch(st, ctx, req).await?;
+                let summary_text = format!(
+                    "Payment batch {} ({}): {} {} for {} bills",
+                    b.number,
+                    b.status,
+                    b.data.currency,
+                    crate::purchasing::grouped(b.data.total()),
+                    b.data.items.len()
+                );
+                let card = ChatAction {
+                    tool: name.into(),
+                    ok: true,
+                    summary: summary_text,
+                    link: Some(format!("/c/{}/supplier-payments/{}", ctx.id, b.id)),
+                };
+                let names = account_names(st, ctx).await?;
+                Ok((detail(ctx, &b, &names), Some(card)))
+            }
+        }
+    }
+    .await;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn item(name: &str, iban: &str, number: &str, amount: &str, e2e: &str) -> Item {
+        Item {
+            expense_id: Uuid::new_v4(),
+            supplier_name: name.into(),
+            country: "AE".into(),
+            iban: iban.into(),
+            bic: (name == "Gulf Paper").then(|| "NBADAEAA".into()),
+            bill_number: Some(number.into()),
+            bill_date: "2026-12-01".into(),
+            amount: d(amount),
+            end_to_end: e2e.into(),
+            ..Default::default()
+        }
+    }
+
+    fn batch() -> BatchData {
+        BatchData {
+            execution_date: "2026-12-14".into(),
+            currency: "AED".into(),
+            items: vec![
+                item("Gulf Paper", "AE070331234567890123456", "GP-1", "1050.00", "PAY-00001-1"),
+                item("Desert <Ink> & Co", "AE580260001015333439201", "DI-7", "210.50", "PAY-00001-2"),
+                item("Gulf Paper", "AE070331234567890123456", "GP-2", "99.50", "PAY-00001-1"),
+            ],
+            rate: Decimal::ONE,
+            ..Default::default()
+        }
+    }
+
+    fn debtor() -> Debtor {
+        Debtor { name: "Ops".into(), iban: "AE950210000000693123456".into(), bic: None }
+    }
+
+    #[test]
+    fn pain001_has_the_iso_structure_and_sums() {
+        let created = OffsetDateTime::from_unix_timestamp(1_797_000_000).unwrap();
+        let x = pain001("PAY-00001", created, "Falcon Trading LLC", &debtor(), &batch());
+        let doc = roxmltree::Document::parse(&x).expect("well-formed XML");
+        let root = doc.root_element();
+        assert_eq!(root.tag_name().namespace(), Some("urn:iso:std:iso:20022:tech:xsd:pain.001.001.03"));
+        let find = |n: roxmltree::Node<'_, '_>, name: &str| n.descendants().filter(|c| c.has_tag_name(name)).count();
+        let first =
+            |name: &str| root.descendants().find(|c| c.has_tag_name(name)).and_then(|c| c.text()).unwrap().to_string();
+        // Element order of the schema: GrpHdr, then PmtInf with its children in sequence.
+        let grp: Vec<&str> = root
+            .descendants()
+            .find(|c| c.has_tag_name("GrpHdr"))
+            .unwrap()
+            .children()
+            .filter(|c| c.is_element())
+            .map(|c| c.tag_name().name())
+            .collect();
+        assert_eq!(grp, ["MsgId", "CreDtTm", "NbOfTxs", "CtrlSum", "InitgPty"]);
+        let pmt: Vec<&str> = root
+            .descendants()
+            .find(|c| c.has_tag_name("PmtInf"))
+            .unwrap()
+            .children()
+            .filter(|c| c.is_element())
+            .map(|c| c.tag_name().name())
+            .collect();
+        assert_eq!(
+            pmt,
+            [
+                "PmtInfId",
+                "PmtMtd",
+                "BtchBookg",
+                "NbOfTxs",
+                "CtrlSum",
+                "ReqdExctnDt",
+                "Dbtr",
+                "DbtrAcct",
+                "DbtrAgt",
+                "ChrgBr",
+                "CdtTrfTxInf",
+                "CdtTrfTxInf"
+            ]
+        );
+        assert_eq!(first("NbOfTxs"), "2", "one transfer per supplier account");
+        assert_eq!(first("CtrlSum"), "1360.00");
+        assert_eq!(first("CreDtTm"), "2026-12-11T18:40:00", "Gulf time, no offset (ISODateTime)");
+        let amounts: Vec<&str> =
+            root.descendants().filter(|c| c.has_tag_name("InstdAmt")).filter_map(|c| c.text()).collect();
+        assert_eq!(amounts, ["1149.50", "210.50"]);
+        assert_eq!(find(root, "CdtrAgt"), 1, "a creditor agent only where the BIC is known");
+        let othr = root.descendants().find(|c| c.has_tag_name("Othr")).and_then(|o| o.first_element_child());
+        assert_eq!(othr.and_then(|c| c.text()), Some("NOTPROVIDED"), "debtor agent without a BIC");
+        let ustrd: Vec<&str> =
+            root.descendants().filter(|c| c.has_tag_name("Ustrd")).filter_map(|c| c.text()).collect();
+        assert_eq!(ustrd, ["GP-1, GP-2", "DI-7"]);
+        assert!(x.contains("Desert &lt;Ink&gt; &amp; Co"), "names are escaped");
+        // Optional: validate against the official XSD where a copy is available offline.
+        if let Ok(xsd) = std::env::var("PAIN001_XSD") {
+            let path = std::env::temp_dir().join(format!("pain-{}.xml", Uuid::new_v4()));
+            std::fs::write(&path, &x).unwrap();
+            let out =
+                std::process::Command::new("xmllint").args(["--noout", "--schema", &xsd]).arg(&path).output().unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(out.status.success(), "XSD: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    #[test]
+    fn csv_follows_the_layout() {
+        let mut layout = CsvLayout { delimiter: ";".into(), ..Default::default() };
+        layout.columns.push(CsvColumn { header: "Purpose".into(), field: "fixed".into(), value: Some("SUP".into()) });
+        let csv = csv_file(&layout, "PAY-00001", "Falcon", &debtor(), &batch());
+        let lines: Vec<&str> = csv.split("\r\n").filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 3, "a header and one row per transfer");
+        assert!(lines[0].starts_with("\"Beneficiary name\";\"Beneficiary IBAN\""));
+        assert_eq!(
+            lines[1],
+            "\"Gulf Paper\";\"AE070331234567890123456\";\"NBADAEAA\";\"1149.50\";\"AED\";\"2026-12-14\";\"PAY-00001-1\";\"GP-1, GP-2\";\"SUP\""
+        );
+        let mut bad = CsvLayout { delimiter: "x".into(), ..Default::default() };
+        bad.columns[0].field = "salary".into();
+        bad.columns.push(CsvColumn { header: "Fixed".into(), field: "fixed".into(), value: None });
+        let mut e = Errors::default();
+        bad.validate(&mut e);
+        let AppError::Validation(fields) = e.finish().unwrap_err() else { panic!("field errors") };
+        for f in ["csv.delimiter", "csv.columns.0.field", "csv.columns.8.value"] {
+            assert!(fields.iter().any(|(k, _)| k == f), "{f}: {fields:?}");
+        }
+        // A formula in a supplier's name never reaches a spreadsheet as one.
+        let mut b = batch();
+        b.items[0].supplier_name = "=HYPERLINK(\"x\")".into();
+        assert!(csv_file(&CsvLayout::default(), "PAY-1", "F", &debtor(), &b).contains("\"'=HYPERLINK(\"\"x\"\")\""));
+    }
+
+    #[test]
+    fn owed_bills() {
+        let today = Date::from_calendar_date(2026, time::Month::December, 12).unwrap();
+        let bill = |paid_at: Option<&str>, method: Option<&str>| StoredExpense {
+            id: Uuid::new_v4(),
+            data: expenses::ExpenseData {
+                date: "2026-12-01".into(),
+                paid_at: paid_at.map(str::to_string),
+                payment_method: method.map(str::to_string),
+                ..Default::default()
+            },
+            attachment_type: None,
+            approval: None,
+            ever_booked: true,
+            submitted_by: None,
+            decision: None,
+            imported: None,
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+        };
+        assert_eq!(owed(&bill(Some("2026-12-20"), None), today), Some(Some("2026-12-20".into())));
+        assert_eq!(
+            owed(&bill(Some("2026-12-12"), Some("bank_transfer")), today),
+            Some(Some("2026-12-12".into())),
+            "due today"
+        );
+        assert_eq!(owed(&bill(Some("2026-12-10"), None), today), None, "the books paid it on its date");
+        assert_eq!(owed(&bill(None, None), today), None, "paid when bought");
+        assert_eq!(owed(&bill(Some("2026-12-20"), Some("credit_card")), today), None);
+        let mut pending = bill(Some("2026-12-20"), None);
+        pending.approval = Some("pending".into());
+        assert_eq!(owed(&pending, today), None, "approved bills only");
+        let mut imported = bill(None, None);
+        imported.imported = Some(today);
+        assert_eq!(owed(&imported, today), Some(None), "an open bill brought over");
+    }
+}

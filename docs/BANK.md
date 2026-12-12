@@ -11,6 +11,8 @@ can also arrive by themselves as bank feeds ([BANK-CONNECTORS.md](BANK-CONNECTOR
 | CSV | Any bank layout. The delimiter (`,` `;` tab `|`), the header row (preamble lines before it are skipped) and the columns are detected from their names: date, description (several columns can be joined), a signed amount or separate money-in/money-out columns, balance, reference, counterparty. Day-first dates unless the file proves otherwise; month names, ISO dates, `1.234,56`, `(12.00)`, `12.00-` and `12.00 DR/CR` are understood. The mapping can be adjusted in the preview and is remembered per account. |
 | MT940 | `:61:` lines with booking dates, `RC`/`RD` reversals and `:86:` details (structured `?NN` subfields become text); running balance from `:60F:`. |
 | CAMT.053 | ISO 20022 entries (any version: elements are read by local name): booking date, credit/debit (a reversal, `RvslInd`, keeps the direction `CdtDbtInd` gives: a returned payment is money in), end-to-end reference, remittance text, counterparty; running balance from `OPBD`. |
+| OFX | OFX 1.x (SGML, elements without closing tags) and 2.x (XML), bank (`STMTRS`) and credit card (`CCSTMTRS`) statements: `DTPOSTED`, signed `TRNAMT` (on a card a purchase is negative, a payment positive), `NAME` and `MEMO`, the reference from `REFNUM`, `CHECKNUM` or `FITID`; the account (`ACCTID`) and currency (`CURDEF`) for the warnings. |
+| QIF | `!Type:Bank` / `!Type:CCard` records: `D` date (day first unless a date proves otherwise; `12/1'26` style years too), `T` or `U` amount, `P` payee, `M` memo, `N` number; `!Account` blocks are skipped. |
 
 The preview shows what will be imported, flags lines that are already in the account and warns when
 the file names another IBAN or currency. Duplicates are detected with a hash of date, amount,
@@ -50,6 +52,12 @@ the same 409. Two lines matched to the same bill or claim at once: one gets `409
 (afterwards `422 links: already_linked`), so a bill is never settled twice. A Stripe payment link a recorded payment retires is switched off at Stripe only after
 the line is released, so a slow Stripe never holds the line. Undoing a match also clears the paid date of a settled bill that is in the trash. A payment left by an interrupted match is recognised by the line id in its
 reference: undoing the line removes it, and matching again reuses it instead of adding another.
+- **Matched to a supplier payment batch** (money out, [SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)): a
+  line of exactly an approved or sent batch's total, from the batch's account, is suggested as *Payment batch*;
+  accepting it (`{ links: [{ kind: "batch", id }] }`) matches the line to each bill of the batch for what the
+  batch pays it, and each bill's payment date and bank account become the line's (undoing the match restores
+  the planned ones). A bill of a batch can also be matched on its own (a bank that books each transfer as its
+  own line), for exactly what the batch pays it. A batch whose bills are all matched is paid.
 - **Matched to expense claims** (money out): an approved employee expense claim
   ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#by-bank-transfer)) is reimbursed by the line, which must equal
   the claims' total in AED and link only claims (`422 links: claims_only`). The claim posts Dr 2210,
@@ -84,6 +92,25 @@ so it cannot run on its own):
    "Always post lines containing this text the same way" in the reconcile panel creates one.
 2. **Invoice payments**: a line paid in full whose text contains exactly one open invoice number is
    matched and the payment recorded. Everything else waits for a person.
+
+## Credit cards
+
+An account can be a **credit card** (Type → Credit card when it is added; the type cannot change later). A
+card is a liability: its ledger code is in **2020–2049** (the chart lists it as a liability, the balance sheet
+under liabilities), so purchases on it are owed to the card company until the card is paid. Its statement is
+imported like a bank statement (CSV, OFX and QIF are what card portals export; purchases are money out, the
+payment money in), and its lines are reconciled the same way:
+
+- **A purchase** (money out): create the expense from the line (the expense is paid from the card's code:
+  Dr cost and VAT, Cr 202x), or match an expense already entered.
+- **Paying the card** from the bank: categorise the bank line (money out) to the card's account and the card's
+  payment line (money in) to the bank account. As for any transfer between own accounts, it posts once
+  (Dr 202x, Cr 101x). The card shows "Owed on the card" as a positive amount.
+- **Card feeds.** The bank bridge's protocol v1 lists accounts with a free `type`
+  ([BANK-CONNECTORS.md](BANK-CONNECTORS.md)); a bridge that reports card accounts (with signed lines, as for any
+  account) can be mapped to a card account like any other. Without such a bridge, cards come in by statement
+  import.
+- A card pays no supplier payment batches (they are bank transfers).
 
 ## Ledger
 
@@ -129,8 +156,8 @@ All under `/api/companies/:cid/bank`.
 | Method | Path | Body | Result |
 | ------ | ---- | ---- | ------ |
 | GET | `/accounts` | – | `{ accounts: Account[], ledger_accounts: { code, name }[] }` with balances and counts |
-| POST / PUT | `/accounts[/:id]` | `{ name, bank?, iban?, currency?, exchange_rate?, opening_balance?, opening_date? }` | `Account` |
-| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead) |
+| POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date? }` (`kind` only when adding: `422 kind: locked` later) | `Account` (with `kind`, `bic`) |
+| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead; 409 `payment_batches` while a supplier payment batch pays from it) |
 | POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |
 | POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |

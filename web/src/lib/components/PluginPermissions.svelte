@@ -5,6 +5,7 @@
 	/** Plain description of a permission id; each site is "send HTTPS requests to <host>". */
 	export const permText = (id: string) => {
 		const suffix = hostSuffix(id);
+		if (suffix === '') return t('plg.perm_net_site');
 		if (suffix) return t('plg.perm_net_named', { suffix });
 		return isHost(id) ? t('plg.perm_net', { host: id.slice(4) }) : tc('plg.perm', id);
 	};
@@ -13,8 +14,9 @@
 <script lang="ts">
 	// One checkbox per permission, grouped by catalogue group, each with its risk, the publisher's reason and the
 	// required / owner-only / new markers. Critical permissions can be ticked by an owner only (docs/PLUGINS.md).
-	// A host template (`net:*.myshopify.com`) also asks for the one site it may call, typed into `hosts`.
-	import { groupPerms, isLabel, labelOf, RISK_TONE, type Perm } from '#lib/plugins.ts';
+	// A host template (`net:*.myshopify.com`, or `net:*` for any one site) also asks for the one site it may call,
+	// typed into `hosts`.
+	import { groupPerms, labelOf, namedHost, RISK_TONE, type Perm } from '#lib/plugins.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 
@@ -52,19 +54,19 @@
 								{#if p.reason}<span class="small muted reason">{t('plg.reason', { reason: p.reason })}</span>{/if}
 							</span>
 						</label>
-						{#if suffix && granted.includes(p.id)}
+						{#if suffix !== null && granted.includes(p.id)}
 							{@const label = labelOf(hosts[p.id] ?? '', suffix)}
-							{@const valid = isLabel(label)}
+							{@const host = namedHost(p.id, hosts[p.id] ?? '')}
 							<div class="host">
 								<Field
 									id="{id}-{p.id}-host"
 									label={t('plg.host_label')}
 									bind:value={hosts[p.id]}
 									dir="ltr"
-									placeholder="your-store.{suffix}"
+									placeholder={suffix ? `your-store.${suffix}` : 'shop.example.com'}
 									autocomplete="off"
-									hint={valid ? t('plg.host_named', { host: `${label}.${suffix}` }) : t('plg.host_hint', { suffix })}
-									error={label && !valid ? 'host_invalid' : null}
+									hint={host ? t('plg.host_named', { host }) : suffix ? t('plg.host_hint', { suffix }) : t('plg.site_hint')}
+									error={label && !host ? (suffix ? 'host_invalid' : 'site_invalid') : null}
 								/>
 							</div>
 						{/if}

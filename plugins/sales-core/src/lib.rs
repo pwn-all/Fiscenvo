@@ -1,4 +1,5 @@
-//! Shared booking logic of Fiscenvo's sales-channel plugins (`plugins/shopify`, `plugins/amazon`).
+//! Shared booking logic of Fiscenvo's sales-channel plugins (`plugins/shopify`, `plugins/amazon`,
+//! `plugins/woocommerce`).
 //!
 //! A paid marketplace order becomes one **draft invoice** through the host's `write` operations
 //! (`create_invoice_draft`, then `issue_invoice` only when the company opted in), exactly once: the

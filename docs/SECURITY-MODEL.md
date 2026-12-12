@@ -624,6 +624,14 @@ None of these gives the server a way to read company data on its own:
   snapshot and the PDFs are encrypted with the link key, refreshed only while a member's request holds the
   company key. The page also proves it holds the key (a hash of it, never the key) before the server
   serves ciphertext or records a quote answer, so the link id alone, as in access logs, opens nothing.
+- **Supplier portal** ([SUPPLIERS.md](SUPPLIERS.md)). The customer portal's design for a supplier's orders,
+  bills and remittance advice. What the supplier sends back (an invoice file, the note of an answer) is checked
+  and then sealed at once to the link's own X25519 key, whose private key is sealed with the company key: the
+  server cannot read it until a member's request moves it into the purchases inbox. The supplier never writes
+  the books.
+- **Supplier payments** ([SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)). Payees, IBANs and amounts are
+  sealed; a batch above the owner's amount needs a second admin or the owner (maker-checker) before its bank
+  file exists, replacing a supplier's bank details on file needs an admin, and every step is audited (ids only).
 - **Sealed inbox for incoming e-invoices** ([INBOUND.md](INBOUND.md)).
   - Providers deliver to a secret URL. Each delivery is sealed to an inbox X25519 public key whose
     private key is encrypted with the company key, so the server cannot read deliveries until a member

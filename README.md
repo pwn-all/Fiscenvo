@@ -60,7 +60,7 @@ sources in [docs/MARKET-RESEARCH.md](docs/MARKET-RESEARCH.md).<br>
 ² Status on the register on the check date. Fiscenvo is new and not accredited yet; its official signed releases
 are prepared for accreditation ([RELEASES.md](docs/RELEASES.md)).<br>
 ³ PINT AE checked against the official Schematron in CI, handed to the ASP you contract through a
-vendor-neutral bridge; you pay the ASP directly. Adapters for specific ASPs are still on the roadmap.<br>
+vendor-neutral bridge; you pay the ASP directly. Native adapters for A-Cube and Flick Network; any other ASP through the bridge.<br>
 ⁴ Odoo 19 has a PINT AE module, but Peppol stays hidden for UAE companies.<br>
 ⁵ Zoho opened UAE data centres in January 2026 but does not say Books runs there; Xero's statement is on an
 older GDPR page; Odoo's Middle East region runs in India and Saudi Arabia.<br>
@@ -101,7 +101,8 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - **PINT AE 1.0.5 / UBL 2.1** XML for invoices and credit notes, checked by the official
   OpenPeppol Schematron and the OASIS XSD in CI.
 - A pre-issue compliance check that points at the exact field to fix.
-- An ASP connector: a built-in sandbox, plus a [vendor-neutral HTTP bridge](docs/E-INVOICING.md#bridge-protocol-http-provider)
+- An ASP connector: a built-in sandbox, native adapters for A-Cube and Flick Network (accredited ASPs with
+  public APIs), plus a [vendor-neutral HTTP bridge](docs/E-INVOICING.md#bridge-protocol-http-provider)
   with idempotent retries.
 - **Sales to consumers (B2C)**, outside e-invoicing: simplified tax invoices that are numbered and counted in
   the VAT return but never sent to the ASP ([details](docs/E-INVOICING.md#sales-to-consumers-b2c)).
@@ -127,6 +128,12 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   - Cloud AI (Claude, ChatGPT, Grok, Gemini, Qwen or DeepSeek) is optional.
 - **Purchase orders** emailed to suppliers, partial receipts into stock, and one-click billing into a
   purchase. Supplier e-invoices are matched to open orders ([details](docs/PURCHASING.md)).
+- **Supplier portal**: one encrypted link per supplier to acknowledge or reject its orders, follow its bills
+  and payments, read remittance advice and send its invoice (PDF or PINT AE XML) into your purchases inbox for
+  approval ([details](docs/SUPPLIERS.md)).
+- **Paying suppliers**: due bills in a payment batch, exported as an ISO 20022 **pain.001** file or a CSV in
+  your bank's layout, a second approval above an amount the owner sets, remittance advice by email, and the
+  bills paid when the bank line is reconciled ([details](docs/SUPPLIERS.md#paying-suppliers)).
 - **Expense approvals** (optional): accountants' expenses, and admins' above a threshold, wait for an admin
   or the owner. Until approved they stay out of the VAT return, the books and Corporate Tax.
 - **Employee expense claims**: staff photograph out-of-pocket receipts on their phone and submit a claim;
@@ -211,8 +218,9 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - **Group consolidation** of your companies: profit and loss, balance sheet and trial balance with
   the trade between them eliminated by TRN ([details](docs/CONSOLIDATION.md)).
 - **Bank** ([details](docs/BANK.md)):
-  - statement import: CSV with mapping, MT940, CAMT.053, or live bank feeds through a separately deployed
-    bank bridge ([details](docs/BANK-CONNECTORS.md));
+  - statement import: CSV with mapping, MT940, CAMT.053, OFX, QIF, or live bank feeds through a separately
+    deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
+  - **credit card accounts** on a liability ledger code, reconciled like bank lines and paid from the bank;
   - reconciliation suggestions, one-click payment recording, AI categorisation, rules and bulk
     acceptance.
 - **Payroll** ([details](docs/PAYROLL.md)):
@@ -309,6 +317,9 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install
   ([Shopify](docs/plugins/shopify.md), [Amazon.ae](docs/plugins/amazon.md)).
+- **WooCommerce** plugin ([Fiscenvo Sync for WooCommerce](docs/plugins/woocommerce.md)): paid orders of a store
+  on its own domain become draft invoices once each, refunds draft credit notes, through a read-only REST API
+  key; the store's site is named at install.
 - **Marketplace settlements from noon, Amazon.ae and others**: import a settlement or statement report
   (CSV, tab-separated or Excel) with column mapping and presets. Each month's sales become a summary
   simplified tax invoice and the refunds a credit note. The fees become an expense whose input VAT is
@@ -679,7 +690,8 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example
 - [x] Point of sale with register sessions, barcode scanning, 80 mm receipts and Z reports
 - [x] Margin scheme, disclosed agent and self-billing PINT AE scenarios
-- [ ] Native adapters for popular ASPs
+- [x] Native adapters for ASPs with public APIs (A-Cube, Flick Network)
+- [x] Supplier portal, supplier payments by ISO 20022 pain.001 or CSV file, credit card accounts, WooCommerce
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
 - [ ] DBSC device-bound sessions
 - [ ] An independent security audit

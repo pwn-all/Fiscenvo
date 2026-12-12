@@ -167,7 +167,8 @@ differ, this section is newer.
 
 - First public release 10 Dec 2026, version 0.1.0. Not on the FTA register and not an ASP.
 - PINT AE is validated against the official Schematron in CI and handed to any ASP through a vendor-neutral
-  bridge. Adapters for specific ASPs are still on the roadmap.
+  bridge, or natively to A-Cube and Flick Network, two accredited ASPs with public APIs
+  ([E-INVOICING.md](E-INVOICING.md#connecting-an-asp)).
 - Live bank feeds need a separately deployed bank bridge ([BANK-CONNECTORS.md](BANK-CONNECTORS.md));
   statement files work without one.
 - 19 plugins ([plugins](plugins/)): 17 payment plugins plus Shopify and Amazon.ae. With Stripe built in,

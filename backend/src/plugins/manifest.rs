@@ -76,17 +76,28 @@ pub const SETTING_TYPES: [&str; 5] = ["string", "secret", "number", "boolean", "
 pub const HOST_TEMPLATES: [&str; 4] =
     ["myshopify.com", "adyenpayments.com", "api.checkout.com", "api.sandbox.checkout.com"];
 
-/// The suffix of a host template (`net:*.myshopify.com` → `myshopify.com`) on [`HOST_TEMPLATES`].
+/// The site template: one exact public host of the installer's choosing, for a service that lives on the
+/// customer's own domain (a WooCommerce store). A manifest asking it asks for no other site, so the one
+/// site named at install is all the plugin can call.
+pub const ANY_SITE: &str = "net:*";
+
+/// The suffix of a host template (`net:*.myshopify.com` → `myshopify.com`) on [`HOST_TEMPLATES`], or `""`
+/// for [`ANY_SITE`].
 pub fn template(id: &str) -> Option<&'static str> {
+    if id == ANY_SITE {
+        return Some("");
+    }
     let suffix = id.strip_prefix("net:*.")?;
     HOST_TEMPLATES.iter().copied().find(|s| *s == suffix)
 }
 
 /// Whether granting `grant` is consent to the requested `perm`: the same id or, for a host template,
-/// the exact host the installer named (`net:<one DNS label>.<suffix>`). A template is never granted.
+/// the exact host the installer named (`net:<one DNS label>.<suffix>`, any exact public host for
+/// [`ANY_SITE`]). A template is never granted.
 pub fn grants(perm: &str, grant: &str) -> bool {
     match template(perm) {
         None => perm == grant,
+        Some("") => grant.strip_prefix("net:").is_some_and(valid_host),
         Some(suffix) => grant
             .strip_prefix("net:")
             .and_then(|h| h.strip_suffix(suffix))
@@ -276,7 +287,7 @@ impl Manifest {
     pub fn covers(&self, grant: &str) -> bool {
         self.permissions.iter().any(|p| grants(&p.id, grant))
     }
-    /// The hosts it may call (`net:` permissions; `*.<suffix>` for a host template).
+    /// The hosts it may call (`net:` permissions; `*.<suffix>` for a host template, `*` for the site template).
     pub fn hosts(&self) -> Vec<String> {
         self.permissions.iter().filter_map(|p| p.id.strip_prefix("net:").map(str::to_string)).collect()
     }
@@ -378,6 +389,9 @@ pub fn validate(m: &Manifest) -> Vec<(String, &'static str)> {
         if p.reason.chars().count() > 300 {
             add(format!("permissions.{i}.reason"), "too_long");
         }
+    }
+    if m.asks(ANY_SITE) && m.hosts().len() > 1 {
+        add("permissions".into(), "invalid"); // the site named at install is its only one
     }
     let needs = |perm: &str| m.asks(perm);
     if m.settings.len() > 30 || !unique(m.settings.iter().map(|s| s.key.as_str())) {
@@ -642,7 +656,9 @@ mod tests {
             assert!(!valid_host(bad), "{bad}");
         }
         assert_eq!(info("net:secure.telr.com"), Some(("internet", "high")));
-        assert_eq!(info("net:*"), None);
+        assert_eq!(info("net:*"), Some(("internet", "high")), "the site template");
+        assert_eq!(info("net:**"), None);
+        assert_eq!(info("net:*.*"), None);
         assert_eq!(info("net:*.myshopify.com"), Some(("internet", "high")));
         assert_eq!(info("net:*.evil.com"), None);
         assert_eq!(info("net:*.shop.myshopify.com"), None);
@@ -685,6 +701,38 @@ mod tests {
             assert!(!grants(perm, bad), "{perm} {bad}");
         }
         assert_eq!(info("net:*.checkout.com"), None, "only the API hosts");
+    }
+
+    #[test]
+    fn the_site_template_is_granted_as_one_exact_public_host() {
+        let t = ANY_SITE;
+        assert!(grants(t, "net:shop.example.com") && grants(t, "net:a-b.example.co.uk"));
+        for bad in [
+            t,
+            "net:*.example.com",
+            "net:example",
+            "net:127.0.0.1",
+            "net:10.0.0.1",
+            "net:[::1]",
+            "net:localhost",
+            "net:shop.local",
+            "net:metadata.google.internal",
+            "net:Shop.example.com",
+            "net:shop.example.com:8443",
+            "net:shop.example.com.",
+            "net:shop.example.com/wp-json",
+            "shop.example.com",
+        ] {
+            assert!(!grants(t, bad), "{bad}");
+        }
+        assert!(held(t, &["net:shop.example.com".into()]) && !held(t, &[t.into()]));
+        // Asked alone: the site named at install is the only one it can call.
+        let mut m: Manifest = serde_json::from_value(manifest("k")).unwrap();
+        m.permissions.push(PermissionReq { id: t.into(), ..Default::default() });
+        let fields: Vec<String> = validate(&m).into_iter().map(|(f, c)| format!("{f}:{c}")).collect();
+        assert_eq!(fields, ["manifest.permissions:invalid"]);
+        m.permissions.retain(|p| p.id != "net:secure.telr.com");
+        assert!(validate(&m).is_empty(), "{:?}", validate(&m));
     }
 
     #[test]

@@ -562,6 +562,13 @@ test('plugin consent: sites as own boxes, groups in catalogue order, required an
 	const installed = { id: 'i', version: '1', granted: ['ui.extend', 'net:my-store.myshopify.com'] };
 	assert.equal(namedLabel(shop, installed.granted), 'my-store');
 	assert.deepEqual(initialGrant({ installed }, [perm(shop, 'internet', true)]), [shop], 'an update keeps the named site ticked');
+	// The site template `net:*` (a WooCommerce store): the one exact public host typed, pasted URLs included.
+	const site = 'net:*';
+	assert.deepEqual(concreteGrant(['ui.extend', site], { [site]: ' https://Shop.Example.com/wp-admin ' }), ['ui.extend', 'net:shop.example.com']);
+	for (const bad of ['', 'shop', '127.0.0.1', '[::1]', 'localhost', 'shop.local', 'db.internal', 'shop.example.com:8443', 'a..b', '*.example.com'])
+		assert.equal(concreteGrant([site], { [site]: bad }), null, bad);
+	assert.equal(namedLabel(site, ['ui.extend', 'net:shop.example.com']), 'shop.example.com');
+	assert.equal(namedLabel(site, ['ui.extend']), '');
 });
 
 test('plugin strings: every catalogue permission of docs/PLUGINS.md, group and risk has a description', () => {
@@ -1033,6 +1040,8 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.deepEqual(areasOf(`${c}/projects/x`), ['projects', 'sales', 'purchases']);
 	assert.deepEqual(areasOf(`${c}/projects`), ['projects'], 'time tracking needs projects only (review codex#3)');
 	assert.deepEqual(areasOf(`${c}/reports/vat`), ['tax']);
+	assert.deepEqual(areasOf(`${c}/suppliers/x`), ['purchases']);
+	assert.deepEqual(areasOf(`${c}/supplier-payments/x`), ['purchases', 'bank'], 'batches pay from a bank account');
 	assert.deepEqual(areasOf(`${c}/settings`), []);
 	assert.deepEqual(choices('sales', 'full'), ['full', 'view', 'none']);
 	assert.deepEqual(choices('sales', 'view'), ['view', 'none']);

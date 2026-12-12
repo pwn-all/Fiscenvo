@@ -45,10 +45,16 @@ const AED: &str = "AED";
 #[serde(default)]
 struct AccountData {
     name: String,
+    /// "card" for a credit card account (a liability: its ledger code is 2020–2049); empty for a bank account.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    kind: String,
     bank: Option<String>,
     iban: Option<String>,
+    /// The bank's BIC, for the payment files of supplier payments (`supplier_payments.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bic: Option<String>,
     currency: String,
-    /// Ledger account of this bank account (1010–1099).
+    /// Ledger account of this bank account (1010–1099; a credit card 2020–2049).
     ledger_code: String,
     opening_balance: Decimal,
     opening_date: Option<String>,
@@ -68,6 +74,10 @@ fn archived() -> AppError {
 }
 
 impl AccountData {
+    fn card(&self) -> bool {
+        self.kind == "card"
+    }
+
     fn rate(&self) -> Decimal {
         if self.currency == AED { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
     }
@@ -99,7 +109,7 @@ struct TxData {
     rate: Option<Decimal>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 struct Link {
     /// "invoice", "expense" or "claim" (an approved expense claim this line reimburses).
     kind: String,
@@ -108,9 +118,16 @@ struct Link {
     payment_id: Option<Uuid>,
     amount: Decimal,
     label: String,
-    /// This match set the paid date of an imported bill (undone with the match).
+    /// This match set the paid date of an imported bill or of a bill in a payment batch (undone with the match).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     settled: bool,
+    /// A bill of this supplier payment batch (`supplier_payments.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<Uuid>,
+    /// The bill's payment fields before the match set them (`paid_at`, `payment_method`, `paid_account`),
+    /// restored by an undo; `None` for an imported bill, which had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<expenses::Paid>,
 }
 
 impl TxData {
@@ -361,13 +378,18 @@ pub const ROTATED: &[Rotated] = &[
 // Ledger accounts
 // ---------------------------------------------------------------------------
 
+/// A ledger code of the bank module: a bank account (asset, 1010–1099) or a credit card (liability, 2020–2049:
+/// what the card company is owed).
 pub(crate) fn bank_code_ok(code: &str) -> bool {
-    code.len() == 4 && code.bytes().all(|b| b.is_ascii_digit()) && ("1010".."1100").contains(&code)
+    code.len() == 4
+        && code.bytes().all(|b| b.is_ascii_digit())
+        && (("1010".."1100").contains(&code) || ("2020".."2050").contains(&code))
 }
 
-/// The first code no bank account and no custom ledger account has.
-fn next_code(accounts: &[(Uuid, AccountData)], custom: &[ledger::CustomAccount]) -> Option<String> {
-    (1010..1100)
+/// The first code of the account's range that no bank account and no custom ledger account has.
+fn next_code(card: bool, accounts: &[(Uuid, AccountData)], custom: &[ledger::CustomAccount]) -> Option<String> {
+    let range = if card { 2020..2050 } else { 1010..1100 };
+    range
         .map(|n| n.to_string())
         .find(|c| !accounts.iter().any(|(_, a)| a.ledger_code == *c) && !custom.iter().any(|x| x.code == *c))
 }
@@ -404,8 +426,11 @@ fn ledger_accounts(accounts: &[(Uuid, AccountData)], custom: &[ledger::CustomAcc
 #[serde(default)]
 struct AccountIn {
     name: String,
+    /// "card" or "bank" (default); fixed once the account exists.
+    kind: Option<String>,
     bank: Option<String>,
     iban: Option<String>,
+    bic: Option<String>,
     currency: Option<String>,
     opening_balance: Decimal,
     opening_date: Option<String>,
@@ -415,7 +440,8 @@ struct AccountIn {
 fn apply_account(a: &mut AccountData, req: AccountIn) -> AppResult<()> {
     a.name = req.name;
     a.bank = req.bank;
-    a.iban = req.iban.map(|i| v::compact_upper(&i));
+    a.iban = req.iban.map(|i| v::compact_upper(&i)).filter(|i| !i.is_empty());
+    a.bic = req.bic.map(|b| v::compact_upper(&b)).filter(|b| !b.is_empty());
     a.currency = req.currency.map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| AED.into());
     a.opening_balance = req.opening_balance;
     a.opening_date = req.opening_date;
@@ -424,6 +450,7 @@ fn apply_account(a: &mut AccountData, req: AccountIn) -> AppResult<()> {
     e.text("name", &a.name, 1, 100);
     e.opt_text("bank", &a.bank, 100);
     e.opt("iban", &a.iban, v::is_iban, "invalid_iban");
+    e.opt("bic", &a.bic, crate::suppliers::is_bic, "invalid");
     if !v::is_currency(&a.currency) {
         e.add("currency", "invalid");
     }
@@ -450,7 +477,8 @@ fn account_json(id: Uuid, a: &AccountData, lines: &[&Tx]) -> Value {
     let statement = lines.iter().find_map(|t| t.data.balance);
     let unmatched = lines.iter().filter(|t| t.data.status() == "unmatched").count();
     json!({
-        "id": id, "name": a.name, "bank": a.bank, "iban": a.iban, "currency": a.currency, "ledger_code": a.ledger_code,
+        "id": id, "name": a.name, "kind": if a.card() { "card" } else { "bank" }, "bank": a.bank, "iban": a.iban,
+        "bic": a.bic, "currency": a.currency, "ledger_code": a.ledger_code,
         "opening_balance": a.opening_balance, "opening_date": a.opening_date, "exchange_rate": a.exchange_rate,
         "balance": balance(a, lines), "statement_balance": statement,
         "last_date": lines.first().map(|t| t.date.to_string()),
@@ -483,7 +511,13 @@ async fn create_account(
     Input(req): Input<AccountIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    let mut a = AccountData { salt: crypto::hex(&crypto::random_bytes::<16>()), ..Default::default() };
+    let kind = match req.kind.as_deref() {
+        None | Some("bank") => "",
+        Some("card") => "card",
+        Some(_) => return Err(AppError::field("kind", "invalid")),
+    };
+    let mut a =
+        AccountData { kind: kind.into(), salt: crypto::hex(&crypto::random_bytes::<16>()), ..Default::default() };
     apply_account(&mut a, req)?;
     let mut tx = ctx.begin(&st.db).await?;
     // One allocation at a time: the code sits in the sealed data, where no unique index can guard it.
@@ -492,8 +526,8 @@ async fn create_account(
         .execute(&mut *tx)
         .await?;
     let custom = ledger::settings(&st, &ctx).await?.accounts;
-    a.ledger_code = next_code(&load_accounts(&st, &ctx).await?, &custom)
-        .ok_or_else(|| AppError::conflict("too_many_accounts", "At most 90 bank accounts"))?;
+    a.ledger_code = next_code(a.card(), &load_accounts(&st, &ctx).await?, &custom)
+        .ok_or_else(|| AppError::conflict("too_many_accounts", "At most 90 bank accounts and 30 credit cards"))?;
     debug_assert!(bank_code_ok(&a.ledger_code));
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO bank_accounts (id, company_id, data) VALUES ($1, $2, $3)")
@@ -516,6 +550,9 @@ async fn update_account(
     ctx.require(Role::Accountant)?;
     let mut a = load_account(&st, &ctx, id).await?;
     let (currency, rate) = (a.currency.clone(), a.rate());
+    if req.kind.as_deref().is_some_and(|k| k != if a.card() { "card" } else { "bank" }) {
+        return Err(AppError::field("kind", "locked")); // its ledger code is of the other range
+    }
     apply_account(&mut a, req)?;
     let mut lines = load_txs(&st, &ctx, Some(id), None).await?;
     if a.currency != currency && !lines.is_empty() {
@@ -559,6 +596,18 @@ async fn delete_account(
     .await?;
     if reconciled > 0 {
         return Err(AppError::conflict("reconciled", "Undo the reconciled lines of this account first"));
+    }
+    let batches: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM payment_batches WHERE account_id = $1 AND status <> 'cancelled')",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if batches {
+        return Err(AppError::conflict(
+            "payment_batches",
+            "Supplier payment batches pay from this account; cancel them first",
+        ));
     }
     // Record retention: lines with an amendment history (voided ones included) are kept, so their account is.
     let kept: bool = sqlx::query_scalar(
@@ -655,7 +704,7 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
         return Err(AppError::field("content", "too_large"));
     }
     let format = match req.format.as_deref() {
-        Some(f @ ("csv" | "mt940" | "camt053")) => f,
+        Some(f @ ("csv" | "mt940" | "camt053" | "ofx" | "qif")) => f,
         _ => statement::detect(&req.content),
     };
     let mapping = req.mapping.clone().or_else(|| (format == "csv").then(|| a.csv.clone()).flatten());
@@ -883,6 +932,32 @@ pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) ->
     .await?)
 }
 
+/// Expenses a matched bank line paid.
+pub(crate) async fn linked_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashSet<Uuid>> {
+    Ok(load_txs(st, ctx, None, Some("matched"))
+        .await?
+        .into_iter()
+        .flat_map(|t| t.data.links.into_iter().filter(|l| l.kind == "expense").map(|l| l.id))
+        .collect())
+}
+
+/// A bank account supplier payments are made from (not a credit card, not archived).
+pub(crate) struct Payer {
+    pub name: String,
+    pub iban: Option<String>,
+    pub bic: Option<String>,
+    pub currency: String,
+    pub rate: Decimal,
+}
+
+pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Payer> {
+    let a = load_account(st, ctx, id).await.map_err(|_| AppError::field("account_id", "invalid"))?;
+    if a.card() || a.archived {
+        return Err(AppError::field("account_id", "invalid"));
+    }
+    Ok(Payer { rate: a.rate(), name: a.name, iban: a.iban, bic: a.bic, currency: a.currency })
+}
+
 /// The company's bank accounts (id, name, currency), for mapping feed accounts.
 pub(crate) async fn account_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, String, String)>> {
     Ok(load_accounts(st, ctx)
@@ -1076,6 +1151,8 @@ struct Book {
     claims: Vec<ExpenseCandidate>,
     /// Marketplace payouts no line matched yet (AED; negative when the seller pays the marketplace).
     payouts: Vec<crate::marketplaces::PayoutRef>,
+    /// Supplier payment batches the bank may have paid (one debit for the batch).
+    batches: Vec<crate::supplier_payments::Candidate>,
 }
 
 /// The bank line of each matched marketplace payout: payout id → (line id, booking date).
@@ -1110,16 +1187,19 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
         .into_iter()
         .flat_map(|t| t.data.links.into_iter().filter(|l| l.kind == "expense").map(|l| l.id))
         .collect();
+    let batched = crate::supplier_payments::live_items(st, ctx).await?;
     let expenses = expenses::load_range(st, ctx, None, None)
         .await?
         .into_iter()
         // shortcut: supplier credit notes (money coming back) are not suggested; link them by hand.
         // An employee paid an expense claim's receipts: the claim is what the bank pays back. A marketplace
-        // kept its fees from the payout: the payout is what reaches the bank.
+        // kept its fees from the payout: the payout is what reaches the bank. A bill in a payment batch that
+        // waits for its approval is not paid yet.
         .filter(|e| {
             !linked.contains(&e.id)
                 && !e.data.credit_note
                 && !matches!(e.data.payment_method.as_deref(), Some("employee" | "marketplace"))
+                && batched.get(&e.id).is_none_or(|i| i.status != "pending")
         })
         .map(|e| ExpenseCandidate {
             id: e.id,
@@ -1145,7 +1225,8 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
     let matched = payout_lines(st, ctx).await?;
     let payouts =
         crate::marketplaces::payouts(st, ctx).await?.into_iter().filter(|p| !matched.contains_key(&p.id)).collect();
-    let mut book = Book { invoices, expenses, claims, payouts };
+    let batches = crate::supplier_payments::payable_batches(st, ctx).await?;
+    let mut book = Book { invoices, expenses, claims, payouts, batches };
     // Only documents of the areas this member sees (`access.rs`): the bank area alone shows neither.
     if !ctx.reaches(Area::Sales, false) {
         book.invoices.clear();
@@ -1154,12 +1235,13 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
     if !ctx.reaches(Area::Purchases, false) {
         book.expenses.clear();
         book.claims.clear();
+        book.batches.clear();
     }
     Ok(book)
 }
 
 /// What the supplier is paid, in the expense's currency: self-assessed VAT is owed to the FTA instead.
-fn to_supplier(d: &ExpenseData) -> Decimal {
+pub(crate) fn to_supplier(d: &ExpenseData) -> Decimal {
     d.net_amount + if d.treatment == "standard" { d.vat_amount } else { Decimal::ZERO }
 }
 
@@ -1261,6 +1343,22 @@ fn suggest(d: &TxData, date: Date, currency: &str, book: &Book) -> Vec<Candidate
                 out.push(candidate(kind, e.id, label, e.date.to_string(), e.gross, score, reasons));
             }
         }
+        // A supplier payment batch the bank booked as one debit: its exact total, near its date.
+        for b in book.batches.iter().filter(|b| b.currency == currency && b.total == paid) {
+            let (mut score, mut reasons) = (60i32, vec!["amount"]);
+            let days = (date - b.date).whole_days().abs();
+            if days <= 5 {
+                score += 20 - 2 * days as i32;
+                reasons.push("date");
+            } else if days > 30 {
+                score -= 15;
+            }
+            if has_number(&b.number) {
+                score += 20;
+                reasons.push("number");
+            }
+            out.push(candidate("batch", b.id, b.number.clone(), b.date.to_string(), b.total, score, reasons));
+        }
     }
     // A marketplace payout: the exact amount, near its date, the marketplace or settlement named in the text.
     if currency == AED {
@@ -1341,7 +1439,8 @@ async fn suggestions(
 ) -> AppResult<Json<Value>> {
     let t = load_tx(&st, &ctx, id).await?;
     let a = load_account(&st, &ctx, t.account_id).await?;
-    let book = load_book(&st, &ctx).await?;
+    let mut book = load_book(&st, &ctx).await?;
+    book.batches.retain(|b| b.account_id == t.account_id); // a batch pays from its own account only
     Ok(Json(json!(suggest(&t.data, t.date, &a.currency, &book))))
 }
 
@@ -1385,7 +1484,7 @@ fn need_areas<'a>(ctx: &CompanyCtx, kinds: impl IntoIterator<Item = &'a str>) ->
     for kind in kinds {
         match kind {
             "invoice" | "payout" => ctx.need(Area::Sales, true)?,
-            "expense" | "claim" => ctx.need(Area::Purchases, true)?,
+            "expense" | "claim" | "batch" => ctx.need(Area::Purchases, true)?,
             _ => {}
         }
     }
@@ -1447,6 +1546,23 @@ async fn match_locked(
     if links.is_empty() || links.len() > 20 {
         return Err(AppError::field("links", "invalid"));
     }
+    // A supplier payment batch stands for its bills, each for what the batch pays it.
+    let mut expanded = Vec::with_capacity(links.len());
+    for l in links {
+        if l.kind != "batch" {
+            expanded.push(l);
+        } else if t.data.amount >= Decimal::ZERO {
+            return Err(AppError::field("links", "money_in_matches_invoices"));
+        } else {
+            let bills = crate::supplier_payments::batch_bills(st, ctx, l.id, t.account_id).await?;
+            expanded.extend(bills.into_iter().map(|(id, amount)| LinkIn {
+                kind: "expense".into(),
+                id,
+                amount: Some(amount),
+            }));
+        }
+    }
+    let links = expanded;
     // Each document once: a bill listed twice would be counted twice but paid once.
     if links.iter().map(|l| l.id).collect::<HashSet<_>>().len() != links.len() {
         return Err(AppError::field("links", "duplicate"));
@@ -1484,7 +1600,7 @@ async fn match_locked(
                 payment_id: reused,
                 amount,
                 label: inv.number.clone().unwrap_or_default(),
-                settled: false,
+                ..Default::default()
             });
         }
         if !remaining.is_zero() {
@@ -1514,12 +1630,13 @@ async fn match_locked(
                 }
                 let (label, amount) = crate::claims::payable(st, ctx, l.id).await?;
                 owed += amount;
-                out.push(Link { kind: "claim".into(), id: l.id, payment_id: None, amount, label, settled: false });
+                out.push(Link { kind: "claim".into(), id: l.id, amount, label, ..Default::default() });
             }
             if round2(paid * a.rate()) != owed {
                 return Err(AppError::field("links", "allocations_must_equal_amount"));
             }
         }
+        let batched = crate::supplier_payments::live_items(st, ctx).await?;
         for l in links.iter().filter(|l| l.kind != "claim") {
             if l.kind != "expense" {
                 return Err(AppError::field("links", "money_out_matches_expenses"));
@@ -1528,14 +1645,25 @@ async fn match_locked(
                 return Err(AppError::field("links", "already_linked"));
             }
             let e = expenses::load_one(st, ctx, l.id).await?;
+            // A bill of a supplier payment batch is paid by this line from the batch's account, as the batch
+            // pays it; one waiting for its approval is not paid yet.
+            let batch = match batched.get(&e.id) {
+                Some(i) if i.status == "pending" => return Err(AppError::field("links", "in_payment_batch")),
+                Some(i) if i.account_id != t.account_id => return Err(AppError::field("links", "wrong_account")),
+                i => i,
+            };
             // An imported bill posts only its payment, and only once it has a paid date: the match is it.
-            let settle = e.imported.is_some_and(|c| t.date > c) && e.data.paid_at.is_none();
+            let settle = batch.is_some() || (e.imported.is_some_and(|c| t.date > c) && e.data.paid_at.is_none());
             if settle {
                 // The ledger then pays what the bill owes out of this bank account: the money must be that.
                 // shortcut: no part payments of imported bills; add them when bills carry their own payments.
-                let owed = round2(e.data.net_amount + e.data.vat_amount);
+                let owed = batch.map_or_else(|| round2(e.data.net_amount + e.data.vat_amount), |i| i.amount);
                 if e.data.credit_note || e.data.currency != a.currency || round2(l.amount.unwrap_or(paid)) != owed {
                     return Err(AppError::field("links", "bill_amount_mismatch"));
+                }
+                // Its payment moves from the planned date to the line's: both must be open periods.
+                if let Some(planned) = e.data.paid_at.as_deref().and_then(v::parse_date).filter(|_| batch.is_some()) {
+                    crate::filings::ensure_unlocked(&st.db, ctx.id, planned).await?;
                 }
                 settling += owed;
             } else if e.data.currency == a.currency && books_on_bank(&e) {
@@ -1549,6 +1677,8 @@ async fn match_locked(
                 amount: e.data.totals().total_aed,
                 label: format!("{} · {}", e.data.supplier_name, e.data.date),
                 settled: settle,
+                batch: batch.map(|i| i.batch_id),
+                before: batch.map(|_| expenses::Paid::of(&e.data)),
             });
         }
         // Settling a bill pays it out of this line: the line must be fully accounted for, by the bills
@@ -1580,7 +1710,16 @@ async fn match_locked(
         return Err(e);
     }
     ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "links": t.data.links.len(), "by": by })).await;
+    settle_batches(st, ctx, &t.data.links).await;
     Ok(())
+}
+
+/// Payment batches whose bills a match or an undo changed become paid, or sent again.
+async fn settle_batches(st: &AppState, ctx: &CompanyCtx, links: &[Link]) {
+    let ids: HashSet<Uuid> = links.iter().filter_map(|l| l.batch).collect();
+    if let Err(e) = crate::supplier_payments::settle_batches(st, ctx, &ids).await {
+        tracing::warn!("bank: payment batch status not updated (the bills show it anyway): {e:?}");
+    }
 }
 
 /// The document changes of a claimed match: payments on invoices (their ids saved on the line at the
@@ -1612,7 +1751,12 @@ async fn record_links(
         l.payment_id = saved.doc.payments.last().map(|p| p.id);
     }
     for l in t.data.links.iter().filter(|l| l.settled) {
-        expenses::set_paid(st, ctx, l.id, Some((date.clone(), "bank_transfer".into(), ledger_code.into()))).await?;
+        let paid = expenses::Paid {
+            at: Some(date.clone()),
+            method: Some("bank_transfer".into()),
+            account: Some(ledger_code.into()),
+        };
+        expenses::set_paid(st, ctx, l.id, paid, false).await?;
     }
     let claims: Vec<Uuid> = t.data.links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
     if !claims.is_empty() {
@@ -1660,7 +1804,7 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         crate::claims::settle_bank(st, ctx, &claims, line, None).await?;
     }
     for l in links.iter().filter(|l| l.kind == "expense" && l.settled) {
-        match expenses::set_paid(st, ctx, l.id, None).await {
+        match expenses::set_paid(st, ctx, l.id, l.before.clone().unwrap_or_default(), true).await {
             Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill purged from the trash
             Err(e) => return Err(e),
         }
@@ -1697,6 +1841,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
     need_areas(ctx, t.data.links.iter().map(|l| l.kind.as_str()).chain(t.data.payout.map(|_| "payout")))?;
     reconcilable(st, ctx, t).await?;
     let lease = lock_line(st, t).await?;
+    let mut undone = Vec::new();
     let done: AppResult<()> = async {
         // The undo is of the links as they are now: a match may have completed since the line was read.
         if load_tx(st, ctx, t.id).await?.updated_at != t.updated_at {
@@ -1704,6 +1849,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
         }
         let from = t.data.status();
         undo_links(st, ctx, t.id, &t.data.links).await?;
+        undone = std::mem::take(&mut t.data.links);
         t.data = TxData {
             links: Vec::new(),
             account: None,
@@ -1721,6 +1867,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
     lease.release().await;
     done?;
     ctx.audit(&st.db, "bank.reset", json!({ "transaction_id": t.id })).await;
+    settle_batches(st, ctx, &undone).await;
     Ok(())
 }
 
@@ -1865,7 +2012,7 @@ async fn expense_for_line(
         payment_id: None,
         amount: e.data.totals().total_aed,
         label: format!("{} · {}", e.data.supplier_name, e.data.date),
-        settled: false,
+        ..Default::default()
     }];
     t.data.by = by.map(str::to_string);
     // One commit with the expense: a second request for the line gets a 409 and creates nothing.
@@ -2049,6 +2196,7 @@ fn consume(book: &mut Book, pick: &Candidate, amount: Decimal) {
         book.expenses.retain(|e| e.id != pick.id);
         book.claims.retain(|c| c.id != pick.id);
         book.payouts.retain(|p| p.id != pick.id);
+        book.batches.retain(|b| b.id != pick.id);
     }
 }
 
@@ -2318,7 +2466,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "reconcile_bank_transaction",
-        description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount), to existing expenses, (money out) to approved expense claims it reimburses, or alone to a marketplace settlement payout of exactly its amount (kind payout, from the suggestions).",
+        description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount), to existing expenses, (money out) to approved expense claims it reimburses, alone to a marketplace settlement payout of exactly its amount (kind payout, from the suggestions), or alone to a supplier payment batch the bank paid as one debit (kind batch, from the suggestions).",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -2326,7 +2474,7 @@ pub const TOOLS: &[Tool] = &[
                 json!({
                     "transaction_id": { "type": "string" },
                     "links": { "type": "array", "items": { "type": "object", "properties": {
-                        "kind": { "type": "string", "enum": ["invoice", "expense", "claim", "payout"] },
+                        "kind": { "type": "string", "enum": ["invoice", "expense", "claim", "payout", "batch"] },
                         "id": { "type": "string" },
                         "amount": { "type": "string", "description": "invoice allocation; default: the open balance" }
                     }, "required": ["kind", "id"] } }
@@ -2411,7 +2559,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "suggest_bank_matches" => {
                 let t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;
                 let a = load_account(st, ctx, t.account_id).await?;
-                let book = load_book(st, ctx).await?;
+                let mut book = load_book(st, ctx).await?;
+                book.batches.retain(|b| b.account_id == t.account_id);
                 Ok((
                     json!({ "transaction": tx_json(&t), "suggestions": suggest(&t.data, t.date, &a.currency, &book) }),
                     None,
@@ -2559,7 +2708,39 @@ mod tests {
                     date: day("2026-12-10"),
                 },
             ],
+            batches: vec![crate::supplier_payments::Candidate {
+                id: Uuid::from_u128(7),
+                number: "PAY-00003".into(),
+                account_id: Uuid::from_u128(8),
+                currency: "AED".into(),
+                total: d("4310.50"),
+                date: day("2026-12-14"),
+            }],
         }
+    }
+
+    #[test]
+    fn batch_suggestions_need_the_exact_total() {
+        let b = book();
+        let c = suggest(&line("-4310.50", "BULK PAYMENT PAY-00003"), day("2026-12-14"), "AED", &b);
+        assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("batch", Uuid::from_u128(7), "high"));
+        assert_eq!(c[0].reasons, ["amount", "date", "number"]);
+        assert!(
+            suggest(&line("-4310.00", "PAY-00003"), day("2026-12-14"), "AED", &b).iter().all(|c| c.kind != "batch")
+        );
+        assert!(suggest(&line("4310.50", "PAY-00003"), day("2026-12-14"), "AED", &b).iter().all(|c| c.kind != "batch"));
+    }
+
+    #[test]
+    fn card_codes_are_liabilities() {
+        assert!(bank_code_ok("1010") && bank_code_ok("1099") && bank_code_ok("2020") && bank_code_ok("2049"));
+        assert!(!bank_code_ok("2000") && !bank_code_ok("2050") && !bank_code_ok("1100"));
+        let card = |code: &str| {
+            (Uuid::new_v4(), AccountData { kind: "card".into(), ledger_code: code.into(), ..Default::default() })
+        };
+        assert_eq!(next_code(true, &[card("2020")], &[]), Some("2021".into()));
+        assert_eq!(next_code(false, &[card("2020")], &[]), Some("1010".into()));
+        assert_eq!(ledger::kind_by_code("2021"), ledger::AccountType::Liability);
     }
 
     #[test]

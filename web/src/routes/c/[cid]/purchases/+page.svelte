@@ -190,7 +190,7 @@
 								<span class="grow stack tight">
 									<span class="strong">{d.supplier_name ?? d.filename ?? t('inbst.invalid')}</span>
 									<span class="small muted">
-										{#if d.number}<span class="mono">{d.number}</span>{' · '}{/if}{d.issue_date ? date(d.issue_date) : dateTime(d.received_at)}{' · '}{d.source === 'inbox' ? t('inb.source_inbox') : t('inb.source_upload')}
+										{#if d.number}<span class="mono">{d.number}</span>{' · '}{/if}{d.issue_date ? date(d.issue_date) : dateTime(d.received_at)}{' · '}{d.source === 'inbox' ? t('inb.source_inbox') : d.source === 'supplier' ? t('sup.from_portal') : t('inb.source_upload')}
 									</span>
 									<span class="row tight-row">
 										<span class="badge {tone[d.status]}">{tc('inbst', d.status)}</span>

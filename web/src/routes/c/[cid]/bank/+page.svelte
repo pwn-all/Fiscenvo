@@ -10,6 +10,7 @@
 	import { CURRENCIES, EXPENSE_CATEGORIES, EXPENSE_TREATMENTS, type AiSettings } from '#lib/types.ts';
 	import type { BankAccount, BankImport, BankOverview, BankRule, BankStatus, BankTx, ImportResult } from '#lib/bank.ts';
 	import Field from '#lib/components/Field.svelte';
+	import Picker from '#lib/components/Picker.svelte';
 	import FxRate from '#lib/components/FxRate.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Pager from '#lib/components/Pager.svelte';
@@ -39,7 +40,7 @@
 	// Modals
 	let accountOpen = $state(false);
 	let editing = $state<BankAccount | null>(null);
-	let form = $state({ name: '', bank: '', iban: '', currency: 'AED', exchange_rate: '', opening_balance: '0', opening_date: '' });
+	let form = $state({ name: '', kind: 'bank', bank: '', iban: '', bic: '', currency: 'AED', exchange_rate: '', opening_balance: '0', opening_date: '' });
 	let formErrors = $state<Record<string, string>>({});
 	let importOpen = $state(false);
 	let importKey = $state(0);
@@ -102,8 +103,10 @@
 		editing = a;
 		form = {
 			name: a?.name ?? '',
+			kind: a?.kind ?? 'bank',
 			bank: a?.bank ?? '',
 			iban: a?.iban ?? '',
+			bic: a?.bic ?? '',
 			currency: a?.currency ?? 'AED',
 			exchange_rate: a?.exchange_rate ?? '',
 			opening_balance: a?.opening_balance ?? '0',
@@ -329,8 +332,14 @@
 								<span class="badge {a.counts.unmatched ? 'warn' : 'ok'}">{a.counts.unmatched ? t('bank.to_reconcile', { n: a.counts.unmatched }) : t('bank.all_done')}</span>
 							{/if}
 						</span>
-						<span class="small muted ellipsis">{[a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
-						<span class="balance"><Amount value={a.balance} currency={a.currency} /></span>
+						<span class="small muted ellipsis">{[a.kind === 'card' ? t('bank.card_badge') : null, a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
+						{#if a.kind === 'card'}
+							<!-- A card's balance is negative while purchases are owed: shown as what is owed. -->
+							<span class="balance"><Amount value={String(-Number(a.balance))} currency={a.currency} /></span>
+							<span class="small muted">{t('bank.card_owed')}</span>
+						{:else}
+							<span class="balance"><Amount value={a.balance} currency={a.currency} /></span>
+						{/if}
 						<span class="small muted">
 							{#if a.statement_balance && a.statement_balance !== a.balance}{t('bank.statement_balance', { amount: money(a.statement_balance, a.currency) })} · {/if}
 							{#if a.last_date}{t('bank.last_line', { date: date(a.last_date) })}{/if}
@@ -406,9 +415,26 @@
 <Modal bind:open={accountOpen} title={editing ? t('bank.edit_account') : t('bank.add_account')}>
 	<form class="stack" onsubmit={saveAccount} novalidate>
 		<Field id="ba-name" label={t('bank.account_name')} bind:value={form.name} error={formErrors.name} maxlength={100} />
+		{#if !editing}
+			<Picker
+				id="ba-kind"
+				label={t('bank.acct_kind')}
+				bind:value={form.kind}
+				options={[
+					{ value: 'bank', label: t('bank.acct_bank'), hint: t('bank.acct_bank_hint') },
+					{ value: 'card', label: t('bank.acct_card'), hint: t('bank.acct_card_hint') }
+				]}
+				error={formErrors.kind}
+			/>
+		{:else if editing.kind === 'card'}
+			<p class="small muted">{t('bank.card_pay_hint')}</p>
+		{/if}
 		<div class="grid c2">
 			<Field id="ba-bank" label={t('bank.bank_name')} bind:value={form.bank} optional error={formErrors.bank} />
-			<Field id="ba-iban" label={t('bank.iban')} bind:value={form.iban} optional dir="ltr" error={formErrors.iban} />
+			{#if form.kind !== 'card'}
+				<Field id="ba-iban" label={t('bank.iban')} bind:value={form.iban} optional dir="ltr" error={formErrors.iban} />
+				<Field id="ba-bic" label={t('bank.bic')} bind:value={form.bic} optional dir="ltr" hint={t('bank.bic_hint')} error={formErrors.bic} />
+			{/if}
 			<Field id="ba-currency" label={t('bank.currency')} bind:value={form.currency} options={CURRENCIES.map((c) => ({ value: c, label: c }))} error={formErrors.currency} />
 			{#if form.currency !== 'AED'}
 				<FxRate {cid} id="ba-rate" label={t('bank.rate', { currency: form.currency })} currency={form.currency} date={form.opening_date} vat={false} bind:value={form.exchange_rate} error={formErrors.exchange_rate} />

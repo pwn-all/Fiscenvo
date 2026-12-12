@@ -123,6 +123,9 @@ export const en = {
 	'plg.host_hint': 'Type the name before .{suffix}, as in your-store.{suffix}. Only that site will be allowed.',
 	'plg.host_named': 'Only {host} will be allowed.',
 	'v.host_invalid': 'One name only: lowercase letters, digits and hyphens, not at the start or end.',
+	'plg.perm_net_site': 'Send HTTPS requests to the one site you name: it can talk to that site, and only to it',
+	'plg.site_hint': 'Type your site exactly as in the browser, such as shop.example.com. Only that site will be allowed.',
+	'v.site_invalid': 'A public site name such as shop.example.com: no IP address, port or local name.',
 
 	// Plugin page
 	'plg.settings': 'Settings',
@@ -331,6 +334,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'plg.host_hint': 'اكتب الاسم الذي يسبق ‎.{suffix}‎، مثل your-store.{suffix}. لن يُسمح إلا بهذا الموقع.',
 	'plg.host_named': 'لن يُسمح إلا بالموقع {host}.',
 	'v.host_invalid': 'اسم واحد فقط: أحرف لاتينية صغيرة وأرقام وشرطات، دون شرطة في البداية أو النهاية.',
+	'plg.perm_net_site': 'إرسال طلبات HTTPS إلى الموقع الوحيد الذي تحدده: يمكنها التواصل مع هذا الموقع، ومعه فقط',
+	'plg.site_hint': 'اكتب موقعك كما يظهر في المتصفح تمامًا، مثل shop.example.com. لن يُسمح إلا بهذا الموقع.',
+	'v.site_invalid': 'اسم موقع عام مثل shop.example.com: دون عنوان IP أو منفذ أو اسم محلي.',
 
 	'plg.settings': 'الإعدادات',
 	'plg.no_settings': 'لا توجد إعدادات لهذه الإضافة.',

@@ -24,6 +24,8 @@ const PAGES: Record<string, Area> = {
 	documents: 'purchases',
 	purchases: 'purchases',
 	'purchase-orders': 'purchases',
+	suppliers: 'purchases',
+	'supplier-payments': 'purchases',
 	claims: 'purchases',
 	approvals: 'purchases',
 	inventory: 'inventory',
@@ -46,7 +48,13 @@ export function areaOf(path: string): Area | null {
 
 // Pages that also show other areas' records need a view of those (`access::route_scope`). A project's page
 // (`projects/`) shows its invoices and expenses; the projects list keeps time tracking, which needs projects only.
-const ALSO: Record<string, Area[]> = { '': ['sales', 'purchases'], 'projects/': ['sales', 'purchases'] };
+const ALSO: Record<string, Area[]> = {
+	'': ['sales', 'purchases'],
+	'projects/': ['sales', 'purchases'],
+	// Payment batches pay bills from a bank account (`access::route_scope` "payment-batches").
+	'supplier-payments': ['bank'],
+	'supplier-payments/': ['bank']
+};
 
 /** Every area a page needs: its own, and those whose records it shows; none for pages every member reaches. */
 export function areasOf(path: string): Area[] {
