@@ -547,8 +547,8 @@
 		cursor: default;
 	}
 
-	/* Below 1280px the inactive pills keep only their icon; the active one keeps its label. */
-	@media (max-width: 1279px) {
+	/* Below 1440px the inactive pills keep only their icon; the active one keeps its label (nine sections). */
+	@media (max-width: 1439px) {
 		.pill:not([aria-current='page']):not(.on) {
 			padding: 0 14px;
 		}
