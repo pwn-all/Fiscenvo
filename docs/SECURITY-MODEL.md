@@ -151,7 +151,9 @@ settings, team. Each area is **full** (the role's own access, the default), **vi
 A session must pass **all** of these checks on every request:
 
 1. **Cookie:** `__Host-einv_sid`, `HttpOnly`, `Secure`, `SameSite=Strict`, path `/`. It contains the
-   session id (stored only as a hash) and the session key (never stored).
+   session id (stored only as a hash) and the session key (never stored). Only local mode on plain
+   `http://localhost` drops `Secure` and the prefix (`einv_sid`), because Safari refuses `Secure` cookies
+   there and the traffic never leaves the computer ([OPERATIONS.md](OPERATIONS.md#signing-in-on-httplocalhost)).
 2. **Device-bound signature:** at login the browser creates a **non-extractable** ECDSA P-256 key with
    WebCrypto and registers its public key with the session. Every request is signed over
    `timestamp, method, path+query, SHA-256(body)`. JavaScript, an extension or malware that copies the

@@ -167,8 +167,8 @@ Follow [OPERATIONS.md → Incident response](OPERATIONS.md#incident-response). F
 Keep, for as long as the tax records they relate to (at least 5 years for VAT, 7 years for Corporate
 Tax):
 
-- **Deployment record**, one line per deployment: date and time, release tag, the program's line of
-  `SHA256SUMS`, image digest, who deployed, change reference.
+- **Deployment record**, one line per deployment: date and time, release tag, the server program's line
+  (`fiscenvo-<version>-server-linux-x86_64`) of `SHA256SUMS`, image digest, who deployed, change reference.
 - **Restore drill records** (OPERATIONS.md).
 - **Monitoring and incident records.**
 - **The provider's attestation of the data centre location** (contract or compliance report).

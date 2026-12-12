@@ -1,6 +1,6 @@
 [package]
 name = "fiscenvo"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 edition = "2024"
 rust-version = "1.85"
 license = "AGPL-3.0-or-later"
@@ -58,6 +58,17 @@ webpki-roots = "1"
 mail-parser = "0.11"
 # Full backup (backup/): AES-256 zip parts (WinZip AE-2) readable by 7-Zip, WinZip and Keka. MIT, zip-rs/zip2.
 zip = { version = "9.9", default-features = false, features = ["aes-crypto", "deflate-flate2-zlib-rs"] }
+# Local mode (docs/OPERATIONS.md "Local mode"): the install's own certificate authority for other devices on the
+# network, this computer's name, and (feature `desktop`) PostgreSQL and the web app inside the program.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+hostname = "0.4"
+postgresql_embedded = { version = "0.22", default-features = false, features = ["bundled", "tokio", "tls-rustls-aws-lc-rs"], optional = true }
+rust-embed = { version = "8", optional = true }
+
+[features]
+# The one-file download of the release workflow: local mode with its own PostgreSQL and the web app inside the
+# program. Build the web app (web/build) first.
+desktop = ["dep:postgresql_embedded", "dep:rust-embed"]
 
 [dev-dependencies]
 http-body-util = "0.1"

@@ -52,6 +52,7 @@ import * as notify from './modules/notify.ts';
 import * as access from './modules/access.ts';
 import * as backup from './modules/backup.ts';
 import * as vatrecovery from './modules/vatrecovery.ts';
+import * as local from './modules/local.ts';
 
 export const en = {
 	...coreEn,
@@ -100,6 +101,7 @@ export const en = {
 	...services.en,
 	...onboarding.en,
 	...notify.en,
+	...local.en,
 	...marketplaces.en,
 	...access.en,
 	...backup.en,
@@ -157,6 +159,7 @@ export const ar: Record<Key, string> = {
 	...services.ar,
 	...onboarding.ar,
 	...notify.ar,
+	...local.ar,
 	...marketplaces.ar,
 	...access.ar,
 	...backup.ar,

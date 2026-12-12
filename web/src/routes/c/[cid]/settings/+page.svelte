@@ -40,6 +40,7 @@
 	import BridgeSettings from '#lib/components/BridgeSettings.svelte';
 	import EinvoicingSetup from '#lib/components/EinvoicingSetup.svelte';
 	import PaymentsSetup from '#lib/components/PaymentsSetup.svelte';
+	import LocalAccess from '#lib/components/LocalAccess.svelte';
 
 	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
 	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'services' | 'plugins' | 'data' | 'security' | 'preferences';
@@ -504,6 +505,8 @@
 				{/each}
 			</fieldset>
 		</section>
+		<!-- Fiscenvo on the user's own computer: who may open it (nothing shows on a server). -->
+		<LocalAccess />
 		<!-- Which build runs: only the vendor's signed release is the official product (docs/RELEASES.md). -->
 		{#await get<{ build: Build }>('/api/health') then { build }}
 			<section class="card stack" aria-labelledby="about-title">

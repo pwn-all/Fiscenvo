@@ -6,6 +6,11 @@ instances, back up and restore, what to monitor and how to respond to incidents.
 itself belongs to the operating organisation; this document gives it the technical procedures and
 evidence.
 
+**Server mode and local mode.** With `DATABASE_URL` set (Docker, Compose, your own PostgreSQL) Fiscenvo runs
+as a server, as everything below describes, and logs `server mode` at start-up. Without `DATABASE_URL` at
+all, for example when someone double-clicks the downloaded program, it runs in [local mode](#local-mode) on
+that one computer, with its own database.
+
 ## What is stateful
 
 Application instances keep nothing that matters in memory. Everything shared lives in PostgreSQL:
@@ -249,6 +254,117 @@ CodeQL findings reviewed and dismissed on GitHub, each with this reason:
 
 New findings are triaged the same way: fix real issues; dismiss a false positive only with a written
 reason on the alert, and add the pattern here.
+
+## Local mode
+
+The downloads of a release ([RELEASES.md](RELEASES.md#downloads)) are one program file per operating system
+that runs Fiscenvo on the user's own computer. It starts in local mode when `DATABASE_URL` is not set at all
+(`local mode: …` in the log). Local mode is in builds with the cargo feature `desktop` (the release
+downloads); a build without it stops and asks for `DATABASE_URL`. To build one yourself: `npm run build` in
+`web/`, then `cargo build --release --features desktop` in `backend/` (the build downloads the pinned
+PostgreSQL archive once, or takes it from `~/.theseus/postgresql/`).
+
+| | Local mode |
+| --- | --- |
+| Data folder | macOS `~/Library/Application Support/Fiscenvo`, Windows `%APPDATA%\Fiscenvo`, Linux `$XDG_DATA_HOME/fiscenvo` or `~/.local/share/fiscenvo`. Private to the user (0700 on Unix; on Windows the user profile's permissions). |
+| `config.json` | The web and database ports, the database password, the four instance keys (`MESSENGER_KEY`, `WEBHOOK_KEY`, `AGENT_KEY`, `PLUGIN_KEY`, 32 random bytes each, made on first run) and who may open the install. 0600 on Unix. A damaged file stops the start-up rather than being replaced: new keys would lock the database and revoke every grant. |
+| PostgreSQL | PostgreSQL 18 inside the program ([postgresql_embedded](https://github.com/theseus-rs/postgresql-embedded), version and SHA-256 pinned in `backend/.cargo/config.toml` and `backend/postgresql.sha256`), unpacked to `postgresql/<version>` on first run, data in `pgdata/`. It listens on 127.0.0.1 only, with a random password, no Unix socket and `fsync` on. It stops (fast shutdown) when Fiscenvo stops: Ctrl+C, the window closed, logging out or shutting down. A database server left running by a run that was killed is reused by the next start. |
+| Web app | Inside the program, unpacked to `web-<hash>/` once per build. `WEB_DIR` still points it elsewhere. |
+| Address | `http://localhost:<port>` on 127.0.0.1. The port (20000–29999) is chosen on first run and kept, because a browser keeps its device key per address; if another program has taken it, a new one is chosen and saved. The default browser opens at start-up. |
+| One run per data folder | A lock file. Starting the program again while it runs only opens the browser at the running one. |
+| Other settings | Environment variables work as on a server (AI gateways, `SMTP_URL`, data residency, `SESSION_*`…). Local mode sets `DATABASE_URL`, `BIND_ADDR`, `PUBLIC_URL`, `TRUST_PROXY` and the four keys itself. |
+| Start-up errors | Logged; when started in a terminal window the window stays open until Enter, so the message can be read. |
+
+Fiscenvo refuses to run its database as root on Linux and macOS (PostgreSQL does): start it as your normal
+user.
+
+### Signing in on http://localhost
+
+The device-bound session (WebCrypto), passkeys and `SameSite=Strict` need a secure context, and every
+current browser treats `http://localhost` as one. Cookies differ:
+
+| On `http://localhost` | Chrome, Edge | Firefox | Safari |
+| --- | --- | --- | --- |
+| Device key (WebCrypto, IndexedDB) | Yes | Yes | Yes |
+| `Secure` and `__Host-` cookie | Yes (since 89) | Yes (since 75) | **No**: dropped ([WebKit 232088](https://bugs.webkit.org/show_bug.cgi?id=232088), [218980](https://bugs.webkit.org/show_bug.cgi?id=218980)) |
+| Passkeys, relying party `localhost` | Yes | Yes | Yes |
+
+So in local mode on plain `http://localhost`, and only there, the session cookie is `einv_sid` with
+`HttpOnly; SameSite=Strict; Path=/` but without `Secure` and the `__Host-` prefix. Nothing else changes: the
+traffic never leaves the computer, and the cookie alone is still useless without the browser's
+non-extractable device key and a valid request signature. Servers, and local mode at an https address, keep
+`__Host-einv_sid; Secure` (`Config::secure_cookie`). Open `http://localhost:<port>`, not `127.0.0.1`: passkeys
+belong to the name `localhost`. Checked with Chromium; Firefox and Safari follow their documented behaviour
+above and were not run here.
+
+### Who can open it
+
+**Settings → Preferences → Who can open Fiscenvo.** Only the install's first account (the person who installed
+it) changes it, with its password; the change is audited as `install.access_changed` (the choice only) and
+Fiscenvo restarts itself with the new setting.
+
+| Choice | Listens on | Address | How other devices get in |
+| --- | --- | --- | --- |
+| This computer only (default) | 127.0.0.1 | `http://localhost:<port>` | They do not |
+| Other devices on my network | All interfaces | `https://<computer>.local:<port>`, or `https://<LAN address>:<port>` | The install's own certificate authority (below) |
+| The internet, at my own domain | 127.0.0.1 | `https://<your domain>` | Your tunnel or reverse proxy on this computer (Cloudflare Tunnel, Caddy, Tailscale Funnel…) forwarding to `http://localhost:<port>` and setting `X-Forwarded-For`; Fiscenvo trusts it as a server behind a proxy (`TRUST_PROXY`) |
+
+- Anything beyond this computer is https. Plain http on a network would show passwords and session cookies
+  to anyone on it and break secure cookies, passkeys and the device key, so it is not offered; the domain
+  must be a name (not an IP address).
+- Before switching the panel warns what exposure means: anyone who reaches the address can try to sign in;
+  every account needs its password and a second factor; keep the computer's system and Fiscenvo up to date;
+  backups are the owner's responsibility.
+- The welcome screen (before the first account) asks the same question, but opening beyond this computer
+  waits until the account exists, so nobody else can create the install's first account in between.
+- Passkeys belong to an address. Changing it needs the authenticator app on the owner's account; everyone
+  adds their passkeys again at the new address (password and authenticator app work everywhere).
+
+### Other devices on the network: the install's own certificate authority
+
+- On first use Fiscenvo makes a certificate authority (CA) for this install (ECDSA P-256, 10 years) in `lan/`
+  of the data folder; its key `lan/ca.key` (0600) never leaves the folder. The server certificate (397 days)
+  names `<computer>`, `<computer>.local` and the computer's private network address. It is made again when
+  the name or address changes, and 30 days before it ends.
+- **The CA is name-constrained**: it can only vouch for `<computer>`, `<computer>.local` and private IPv4
+  ranges (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10). Someone who copied its key still could not
+  use it for any other website on the devices that trust it (tested against rustls/webpki; browsers and
+  operating systems enforce name constraints too). Renaming the computer makes a new CA, which devices
+  trust again; remove the old one from them.
+- **Trusting it.** On the computer itself: download it in the panel and follow the steps for macOS, Windows
+  or Firefox. On every other device: scan the QR code in the panel or open `http://<LAN address>:<port + 1>/`.
+  That plain http page (devices do not trust the CA yet) offers the certificate, its SHA-256 fingerprint and
+  steps for iPhone and iPad, Android, macOS, Windows, Firefox (its own list) and Linux. **Compare the
+  fingerprint with the one in the panel before trusting it**: the page itself travels unprotected. It holds
+  nothing secret. Fiscenvo does not add the CA to trust stores itself: every system asks its own
+  confirmation, Linux needs root, and a web request should not change what a computer trusts.
+- **Passkeys** work at `https://<computer>.local:<port>` on devices that trust the CA and find `.local` names
+  (relying party `<computer>.local`), not at the IP address (an IP address cannot hold passkeys). Where they do
+  not work, the password and authenticator app do (MFA is mandatory anyway). This is the expected behaviour of
+  Chrome, Safari and Firefox; it has not yet been tried on real devices.
+- The system may ask whether Fiscenvo may accept connections: allow private networks only.
+- Limits: one network address (the one the system uses towards the internet; a VPN can change it), and
+  devices that cannot find `.local` names use the IP address. The certificate page needs the port above
+  Fiscenvo's to be free; otherwise download the certificate in the panel.
+
+### Backups in local mode
+
+The data folder is the whole install, and backing it up is the user's job:
+
+1. **The data folder.** Stop Fiscenvo, then copy the whole folder, including `config.json` (without it the
+   database cannot be opened) and `lan/`. Keep the copy on another disk, encrypted: it holds the instance
+   keys and the database (business data in it is encrypted with company keys, metadata is not). To restore,
+   stop Fiscenvo and put the folder back.
+2. **The in-app backup** of each company (Settings → Import / Export): portable to any Fiscenvo, including a
+   server or another operating system (the database folder itself only works on the same system and
+   processor type).
+3. **The recovery key** of each company, on paper ([below](#recovery-key-custody)).
+
+The panel shows the data folder's path to the install's owner with this reminder.
+
+**Upgrades.** Replace the program file and start it; the migrations run at start-up. A new PostgreSQL minor
+version replaces the old one in `postgresql/`. PostgreSQL stays on major version 18: a move to a new major version needs
+`pg_upgrade` and will be announced with its own steps.
 
 ## Incident response
 

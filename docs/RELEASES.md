@@ -14,6 +14,67 @@ means:
 Only the vendor can publish an official release: releases are made by the repository's release workflow,
 signed with the workflow's identity, and the repository's write access is the vendor's.
 
+## Downloads
+
+Each release has one file per operating system that runs Fiscenvo on the user's own computer: download,
+unpack, double-click. It brings its own PostgreSQL and the web app, keeps its data in the user's app-data
+folder and opens in the browser at `http://localhost:<port>`; only that computer can open it until the owner
+chooses otherwise ([OPERATIONS.md](OPERATIONS.md#local-mode)).
+
+| File | For |
+| ---- | --- |
+| `fiscenvo-v<version>-windows-x86_64.zip` | Windows 10 or 11, 64-bit Intel or AMD (`fiscenvo.exe`) |
+| `fiscenvo-v<version>-macos-arm64.zip` | Mac with Apple silicon (M1 or later) |
+| `fiscenvo-v<version>-macos-x86_64.zip` | Mac with an Intel processor |
+| `fiscenvo-v<version>-linux-x86_64.tar.gz` | Linux, 64-bit Intel or AMD, glibc 2.36 or later (Ubuntu 24.04, Debian 12, Fedora 37 or newer) |
+| `fiscenvo-v<version>-linux-aarch64.tar.gz` | Linux on 64-bit ARM, glibc 2.36 or later |
+
+Each archive holds the program and a short `README.txt`. The same program runs as a server when
+`DATABASE_URL` is set, with the web app inside it (`WEB_DIR` still overrides it).
+
+**The beta.** `0.1.0-beta.1` is the first public build: a pre-release on GitHub, for trying Fiscenvo and
+reporting problems before 0.1.0. Keep your own backups (the data folder and the in-app backup of each
+company, [OPERATIONS.md](OPERATIONS.md#backups-in-local-mode)); later versions upgrade the data in place.
+
+**Other devices.** The owner can open the install to other devices in Settings → Preferences → Who can open
+Fiscenvo, always over https: on the local network with the install's own certificate authority, or on the
+internet behind the owner's own https tunnel or reverse proxy ([details](OPERATIONS.md#who-can-open-it)).
+Security note: the certificate authority's key stays in the data folder (readable by the user only) and can
+issue certificates that the devices which installed the authority trust. It is name-constrained to this
+computer's own names and private network addresses, so even a stolen key cannot impersonate other websites to
+them; remove the authority from a device when it no longer uses Fiscenvo.
+
+### Opening a program that is not code-signed yet
+
+The downloads are signed by the release workflow (the checksums below) but not yet by Apple or Microsoft,
+so the operating system warns the first time:
+
+- **macOS** (Gatekeeper): "fiscenvo cannot be opened because Apple cannot check it for malicious software".
+  Open **System Settings → Privacy & Security**, find the message about `fiscenvo` and choose **Open Anyway**
+  (on macOS 14 and older you can also Control-click the file, choose Open, then Open). In a terminal,
+  `xattr -d com.apple.quarantine fiscenvo` does the same.
+- **Windows** (SmartScreen): "Windows protected your PC". Choose **More info**, then **Run anyway**. The
+  firewall may also ask whether Fiscenvo may accept connections: in local mode it needs none (it listens on
+  this computer only), so allow private networks only if you open it to your network.
+- **Linux**: nothing; run `./fiscenvo` as your normal user (not root).
+
+Check the file before you open it (below): the warning says only that Apple or Microsoft do not know the
+publisher.
+
+**Adding operating-system signing later.** The archives are built by `.github/workflows/release.yml`, so
+signing is one more step before the checksums are made, with the vendor's certificates in GitHub secrets:
+
+- macOS: an Apple Developer ID Application certificate (Apple Developer Program), `codesign --options
+  runtime --timestamp` on the program, then `xcrun notarytool submit --wait` on the zip. A bare program
+  cannot carry a stapled ticket, so Gatekeeper checks it online the first time; a `.app` in a `.dmg` would
+  also allow stapling.
+- Windows: an Authenticode code-signing certificate (an OV or EV certificate on a hardware token, or
+  Azure Trusted Signing), `signtool sign /fd sha256 /tr <timestamp server> /td sha256 fiscenvo.exe`.
+  SmartScreen trusts a new certificate only after it has built a reputation; EV certificates start with more.
+
+Signing changes the program's bytes, so the checksums and the program SHA-256 shown in the app are those of
+the signed files.
+
 ## Build identity
 
 Every build carries:
@@ -57,17 +118,26 @@ matching the signed checksums of a release, below.
 
 ## What a release contains
 
-The workflow `.github/workflows/release.yml` runs when the vendor pushes a tag `v<version>`. It checks
-that the tag matches `backend/Cargo.toml`, builds the container image from the `Dockerfile` with the
-official build arguments, and attaches to the GitHub release:
+The workflow `.github/workflows/release.yml` runs when the vendor pushes a tag `v<version>`. It checks that
+the tag matches `backend/Cargo.toml`, builds the web app once, then on GitHub's own machines for each system
+(Linux x86_64 and ARM64, macOS Apple silicon and Intel, Windows x86_64) builds the program with the web app
+and PostgreSQL inside (cargo feature `desktop`) and the official build arguments, and builds the container
+image from the `Dockerfile`. It attaches to the GitHub release (a pre-release for versions like
+`0.1.0-beta.1`):
 
 | File | Content |
 | ---- | ------- |
-| `fiscenvo-v<version>-linux-x86_64` | The server program, taken out of the image |
-| `fiscenvo-v<version>-web.tar.gz` | The web app bundle (served from `WEB_DIR`) |
-| `fiscenvo-v<version>-image.tar.gz` | The container image (`docker load`), which contains the same program and bundle |
-| `SHA256SUMS` | SHA-256 of the three files |
+| `fiscenvo-v<version>-<system>.zip` / `.tar.gz` | The downloads above: the program and `README.txt` |
+| `fiscenvo-v<version>-server-linux-x86_64` | The server program, taken out of the image (to compare with a server's Program SHA-256) |
+| `fiscenvo-v<version>-image.tar.gz` | The container image (`docker load`) |
+| `SHA256SUMS` | SHA-256 of every file above |
 | `SHA256SUMS.sigstore.json` | The signature of `SHA256SUMS` (Sigstore bundle) |
+
+**The PostgreSQL inside the downloads** comes from [theseus-rs/postgresql-binaries](https://github.com/theseus-rs/postgresql-binaries)
+through the [postgresql_embedded](https://github.com/theseus-rs/postgresql-embedded) crate (Apache-2.0 or
+MIT; PostgreSQL itself is under the PostgreSQL License). Its version is pinned in `backend/.cargo/config.toml`
+and the SHA-256 of each system's archive in `backend/postgresql.sha256`; the workflow refuses to build when a
+downloaded archive does not match. Moving to a new version means changing both files in a reviewed commit.
 
 Signing is keyless ([Sigstore](https://www.sigstore.dev/), `cosign sign-blob`): GitHub gives the
 workflow run a short-lived identity token, Sigstore issues a certificate for "the release workflow of
@@ -75,11 +145,21 @@ workflow run a short-lived identity token, Sigstore issues a certificate for "th
 log. There is no long-lived signing key or secret to steal or rotate. The workflow verifies its own
 signature with the command below before it publishes.
 
+### Trying the build first
+
+The same workflow can be run by hand (**Actions → Release → Run workflow**, or
+`gh workflow run release.yml --repo pwn-all/Fiscenvo --ref main`). It builds every file the same way but
+publishes nothing: the files are workflow artifacts (one per system, and `fiscenvo-v<version>-<commit>` with
+all of them and `SHA256SUMS`), unsigned, named after the commit, and they say "Community build". Use it to see
+that every system builds before tagging.
+
 ### Making a release (vendor)
 
-1. Set the version in `backend/Cargo.toml` (and `web/package.json`), merge to `main`, and wait for CI.
-2. Tag that commit `v<version>` and push the tag. The workflow publishes the release.
-3. Deploy the hosted service from the release image ([HOSTING.md](HOSTING.md)).
+1. Set the version in `backend/Cargo.toml` and `web/package.json` (then `cargo update -w`), merge to `main`,
+   and wait for CI.
+2. Run the workflow by hand on `main` and check its artifacts (above).
+3. Tag that commit `v<version>` and push the tag. The workflow publishes the release.
+4. Deploy the hosted service from the release image ([HOSTING.md](HOSTING.md)).
 
 ## Verifying a release (users and auditors)
 
@@ -87,7 +167,7 @@ You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 
 `sha256sum`. Download the release files into an empty folder, then:
 
 ```bash
-V=v0.1.0   # the release you check
+V=v0.1.0-beta.1   # the release you check
 
 # 1. The checksums were signed by the release workflow of pwn-all/Fiscenvo for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -98,11 +178,15 @@ cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-Both must succeed (`Verified OK`, and `OK` for each file). Then check the server you use runs that
-program:
+Both must succeed (`Verified OK`, and `OK` for each file). On macOS without `sha256sum`, use
+`shasum -a 256 -c SHA256SUMS --ignore-missing`; on Windows, `certutil -hashfile <file> SHA256` and compare
+with the file's line. A download that passed is the signed program; **Settings → Preferences → About** then
+shows **Official build** and the SHA-256 of the program you unpacked.
+
+Then check the server you use runs that program:
 
 3. Open **Settings → Preferences → About** (or `GET /api/health`). It must say **Official build**, show
-   the version of the release, and its **Program SHA-256** must equal the `fiscenvo-$V-linux-x86_64`
+   the version of the release, and its **Program SHA-256** must equal the `fiscenvo-$V-server-linux-x86_64`
    line of `SHA256SUMS`.
 4. With access to the host, check the file itself rather than what the program reports (a modified
    program could report anything):

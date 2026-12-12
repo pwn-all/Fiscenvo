@@ -3,11 +3,15 @@
 	import { goto } from '$app/navigation';
 	import { loadMe, errorText } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
-	import { ApiError } from '#lib/api.ts';
+	import { ApiError, get } from '#lib/api.ts';
 
 	let error = $state('');
 
 	onMount(async () => {
+		// Local mode before its first account: the welcome screen (a server answers 404).
+		if (await get<{ first_run: boolean }>('/api/local').then((r) => r.first_run, () => false)) {
+			return goto('/welcome', { replaceState: true });
+		}
 		try {
 			const me = await loadMe();
 			if (!me.user.mfa) return goto('/mfa', { replaceState: true });
