@@ -207,6 +207,7 @@ export const en = {
 	'v.batch_not_payable': 'This batch is not approved or sent',
 	'v.wrong_account': 'Paid from another bank account',
 	'v.in_payment_batch': 'In a payment batch waiting for its approval',
+	'v.bill_changed': 'The bill changed or waits for approval since the batch was made',
 	'v.invalid_type': 'Not a PDF or XML file',
 	'v.invalid_document': 'Not a UBL invoice or credit note'
 } as const;
@@ -417,6 +418,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.batch_not_payable': 'هذه الدفعة لم تتم الموافقة عليها أو إرسالها',
 	'v.wrong_account': 'الدفع من حساب مصرفي آخر',
 	'v.in_payment_batch': 'في دفعة دفع تنتظر الموافقة عليها',
+	'v.bill_changed': 'تغيّرت الفاتورة أو أصبحت بانتظار الموافقة بعد إنشاء الدفعة',
 	'v.invalid_type': 'ليس ملف PDF أو XML',
 	'v.invalid_document': 'ليست فاتورة أو إشعار دائن وفقًا لمعيار UBL'
 };

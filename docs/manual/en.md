@@ -666,7 +666,8 @@ Owners and admins tailor records and routine follow-ups in **Settings → Custom
 
 The supplier's name, TRN and country are recorded on each expense and purchase order, and forms suggest
 suppliers you used before. **Purchases → Suppliers** lists them; open one to keep its email and **bank
-details** (IBAN, BIC) for paying it by bank file. Replacing bank details already on file needs an admin.
+details** (IBAN, BIC) for paying it by bank file. Replacing bank details already on file needs an admin, and so
+does deleting a supplier that has them or changing its TRN or name.
 
 On a supplier's page an owner, admin or accountant can create a **supplier portal** link (30 or 90 days, a
 year or until revoked) and email it. The supplier sees the purchase orders you sent it and acknowledges or
@@ -786,13 +787,16 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 6. When the statement shows the payment, open **Bank**, and accept the **Payment batch** suggestion on that
    line: each bill becomes paid on that date from that account.
 
-A batch the bank has not paid can be cancelled. Details: [SUPPLIERS.md](../SUPPLIERS.md#paying-suppliers).
+A batch the bank has not paid can be cancelled. If a bill or the supplier's bank details change after the batch
+was made, the file is refused: cancel the batch and make a new one. Details:
+[SUPPLIERS.md](../SUPPLIERS.md#paying-suppliers).
 
 ### 5.9 Credit cards
 
 Under **Bank**, add an account and choose **Credit card**. A card is a liability: what you buy on it is owed
 to the card company until you pay it. Import the card statement (CSV, OFX or QIF) and reconcile its lines like
-bank lines: create the expense from a purchase line, or match an expense already entered. When you pay the
+bank lines: create the expense from a purchase line, or match an expense already entered (it is then paid from
+the card). Money coming in on the card is categorised, not matched to invoices. When you pay the
 card from the bank, categorise the bank line to the card's account and the card's payment line to the bank
 account. Details: [BANK.md](../BANK.md#credit-cards).
 

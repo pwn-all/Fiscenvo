@@ -33,8 +33,13 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
 
 - **Matched to invoices** (money in): the payment is recorded on each invoice (method "credit
   transfer", reference = bank reference and the line id). One line can settle several invoices;
-  allocations must add up to the line. Undoing the match removes those payments again.
-- **Matched to expenses** (money out): linked; the expense posts itself. An open bill brought over
+  allocations must add up to the line. Undoing the match removes those payments again. Not on a credit
+  card: money in there is a refund or the card's payment (`422 links: card_money_in`; categorise it), and
+  its suggestions list no invoices or payouts.
+- **Matched to expenses** (money out): linked; the expense posts itself, paid from the line's account: an
+  expense whose payment posts to another bank code (one entered on its own posts to 1010) gets this
+  account's code (a credit card's 202x, a second bank account's), so it needs its dates in open periods
+  (`409 period_locked`); undoing the match restores it. An open bill brought over
   from another app ([MIGRATION.md](MIGRATION.md)) is paid by the match, in full: the line (or its
   allocation) must equal what the bill owes, in its currency (`422 links: bill_amount_mismatch`), and
   the bills plus the other expenses matched with them (at what the supplier is paid: self-assessed
@@ -57,7 +62,9 @@ reference: undoing the line removes it, and matching again reuses it instead of 
   accepting it (`{ links: [{ kind: "batch", id }] }`) matches the line to each bill of the batch for what the
   batch pays it, and each bill's payment date and bank account become the line's (undoing the match restores
   the planned ones). A bill of a batch can also be matched on its own (a bank that books each transfer as its
-  own line), for exactly what the batch pays it. A batch whose bills are all matched is paid.
+  own line), for exactly what the batch pays it. A batch whose bills are all matched is paid. A bill edited
+  since the batch was made (amount, supplier) or sent back for approval is not what the bank paid
+  (`422 links: bill_changed`), nor is a batch cancelled while the match ran (`batch_not_payable`).
 - **Matched to expense claims** (money out): an approved employee expense claim
   ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#by-bank-transfer)) is reimbursed by the line, which must equal
   the claims' total in AED and link only claims (`422 links: claims_only`). The claim posts Dr 2210,
@@ -102,7 +109,7 @@ imported like a bank statement (CSV, OFX and QIF are what card portals export; p
 payment money in), and its lines are reconciled the same way:
 
 - **A purchase** (money out): create the expense from the line (the expense is paid from the card's code:
-  Dr cost and VAT, Cr 202x), or match an expense already entered.
+  Dr cost and VAT, Cr 202x), or match an expense already entered (it then gets the card's code too).
 - **Paying the card** from the bank: categorise the bank line (money out) to the card's account and the card's
   payment line (money in) to the bank account. As for any transfer between own accounts, it posts once
   (Dr 202x, Cr 101x). The card shows "Owed on the card" as a positive amount.
@@ -164,7 +171,7 @@ All under `/api/companies/:cid/bank`.
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
 | GET | `/transactions?account_id&status&limit` | – | `{ total, items }` |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
-| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount? }] }` | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| bill_amount_mismatch \| duplicate \| …`; `409 already_reconciled` |
+| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount? }] }` | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
 | POST | `/transactions/:id/categorise` | `{ account, note? }` | line |
 | POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |

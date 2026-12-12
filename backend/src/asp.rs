@@ -442,9 +442,10 @@ mod flick {
         // Flick answers anything but its own UUIDs with a 500 HTML page.
         let id = Uuid::parse_str(asp_ref.trim()).map_err(|_| asp_error("Not a Flick document id"))?;
         let (code, b) = call(st.asp_http.get(url(st, s, &format!("/documents/{id}"))?), s).await?;
-        match code.is_success() {
-            true => Ok(parse(&b["data"], &id.to_string())),
-            false => Err(fail(code, &b)),
+        // A 2xx without a status (a proxy's HTML page, a cut-off body) says nothing: the stored state stays.
+        match nonblank(&b["data"]["status"]) {
+            Some(_) if code.is_success() => Ok(parse(&b["data"], &id.to_string())),
+            _ => Err(fail(code, &b)),
         }
     }
 

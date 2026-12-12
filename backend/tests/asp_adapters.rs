@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 const TIN: &str = "1001234567";
 const PARTICIPANT: &str = "019fc2bd-5623-7e33-aeca-a95afb39541a";
 
-/// What the fake providers hold. `lose` makes the next filing succeed while its answer is an error.
+/// What the fake providers hold. `lose` makes the next filing succeed while its answer is an error; `garble`
+/// answers the next Flick status with a proxy's HTML page (200).
 #[derive(Default)]
 struct Fake {
     acube: Vec<Value>,
@@ -27,6 +28,7 @@ struct Fake {
     flick: Vec<Value>,
     flick_posts: usize,
     lose: bool,
+    garble: bool,
 }
 type Shared = Arc<Mutex<Fake>>;
 
@@ -171,6 +173,9 @@ fn flick(fake: Shared) -> axum::Router {
                 async move {
                     if !authed(&h, &pid) {
                         return refused();
+                    }
+                    if std::mem::take(&mut fake.lock().unwrap().garble) {
+                        return (StatusCode::OK, "<html>Gateway</html>").into_response();
                     }
                     if !fake.lock().unwrap().flick.iter().any(|d| d["id"] == id.as_str()) {
                         return (StatusCode::NOT_FOUND, Json(json!({ "status": "not_found", "message": "Document not found" })))
@@ -327,6 +332,12 @@ async fn acube_and_flick_adapters() {
         (Some("failed"), Some("Flick: The FTA refused the tax data document.")),
         "{now}"
     );
+    // A 200 without Flick's answer in it (a proxy's page) changes nothing: the invoice stays failed.
+    fake.lock().unwrap().garble = true;
+    let (status, _) = ceo.call("POST", &format!("{base}/invoices/{inv}/refresh"), None).await;
+    assert_eq!(status, StatusCode::FAILED_DEPENDENCY);
+    let kept = ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(kept["einvoice"]["status"], "failed", "{kept}");
     // The credit note A-Cube rejected goes again, to Flick, whose Schematron refuses it too (warnings left out).
     let refused = ceo.ok("POST", &format!("{base}/invoices/{cn}/submit"), None).await;
     assert_eq!(

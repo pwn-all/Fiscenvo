@@ -394,11 +394,17 @@ pub async fn apply_answers(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> 
             Err(AppError::Api { code: "purchase_order_changed", .. }) => continue,
             Err(e) => return Err(e),
         }
-        sqlx::query("UPDATE supplier_portal_answers SET applied_at = now(), note_sealed = NULL WHERE id = $1")
-            .bind(id)
-            .execute(&st.db)
-            .await?;
-        // Each answer is applied once (`applied_at`): an acknowledged order is heard of once.
+        let first = sqlx::query(
+            "UPDATE supplier_portal_answers SET applied_at = now(), note_sealed = NULL WHERE id = $1 AND applied_at IS NULL",
+        )
+        .bind(id)
+        .execute(&st.db)
+        .await?;
+        // Each answer is applied once (`applied_at`), also by two requests at once: an acknowledged order is
+        // heard of once.
+        if first.rows_affected() == 0 {
+            continue;
+        }
         if r.get::<String, _>("decision") == "accepted" {
             crate::rules::emit(st, ctx.id, "purchase_order", po.id, "acknowledged", &[], &[]).await;
         }
@@ -910,8 +916,20 @@ async fn public_upload(
     let kind = kind_of(&bytes)?;
     let company: Uuid = r.get("company_id");
     let mut tx = st.db.begin().await?;
+    let closed = || AppError::conflict("order_closed", "This order no longer takes invoices");
     if !listed(&mut tx, id, "bill_orders", req.po_id).await? {
-        return Err(AppError::conflict("order_closed", "This order no longer takes invoices"));
+        return Err(closed());
+    }
+    // The list is as of the last refresh: the order may be billed, cancelled or deleted since.
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM purchase_orders WHERE id = $1 AND company_id = $2 FOR SHARE")
+            .bind(req.po_id)
+            .bind(company)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(closed)?;
+    if !purchasing::allowed(&status, "bill") {
+        return Err(closed());
     }
     let upload = Uuid::now_v7();
     let public: [u8; 32] =

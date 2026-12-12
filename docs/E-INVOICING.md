@@ -363,7 +363,8 @@ L.L.C. Its UAE API is public
   document instead, so a retry after a lost answer records the original and never files twice.
 - **Status**: `GET /v1/participants/{participant}/documents/{id}`. `completed` → *accepted*; `failed` →
   *failed* once the FTA-reporting or delivery track has settled without success (until then Flick is
-  retrying, so it stays *submitted*); the first live errors are shown. `400` on submit → *rejected* with the
+  retrying, so it stays *submitted*); the first live errors are shown. An answer without a status (a proxy's
+  page, a cut-off body) is an error (`424`) and the stored state stays. `400` on submit → *rejected* with the
   rule ids.
 - **Test**: `GET /v1/participants/{participant}`.
 - **Terms**: Flick's [terms and conditions](https://www.flick.network/en/terms-and-conditions) (updated

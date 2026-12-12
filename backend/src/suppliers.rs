@@ -83,6 +83,10 @@ impl SupplierData {
         e.finish()
     }
 
+    fn has_bank(&self) -> bool {
+        self.iban.is_some() || self.bic.is_some()
+    }
+
     pub fn is(&self, trn: Option<&str>, name: &str) -> bool {
         same(self.trn.as_deref(), &self.name, trn, name)
     }
@@ -116,10 +120,13 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Profile> {
 }
 
 pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Profile>> {
-    let rows = sqlx::query("SELECT id, data, created_at, updated_at FROM suppliers WHERE company_id = $1")
-        .bind(ctx.id)
-        .fetch_all(&st.db)
-        .await?;
+    // Oldest first: a document two profiles match keeps the one it had (`find`), a newer one cannot take it over.
+    let rows = sqlx::query(
+        "SELECT id, data, created_at, updated_at FROM suppliers WHERE company_id = $1 ORDER BY created_at, id",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
 }
 
@@ -232,7 +239,8 @@ async fn create(
 }
 
 /// Saves the profile. Bank details are where supplier payments go: replacing an IBAN or BIC already on file
-/// (a classic fraud: "our bank details changed") needs an admin, and every change is audited.
+/// (a classic fraud: "our bank details changed") needs an admin, and every change is audited. So does another
+/// TRN or name on a profile with bank details: documents it no longer matches would go to a new profile.
 async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -245,7 +253,11 @@ async fn update(
     let old = load(&st, &ctx, id).await?;
     let replaced = |a: &Option<String>, b: &Option<String>| a.is_some() && a != b;
     let bank_changed = old.data.iban != data.iban || old.data.bic != data.bic;
-    if replaced(&old.data.iban, &data.iban) || replaced(&old.data.bic, &data.bic) {
+    if replaced(&old.data.iban, &data.iban)
+        || replaced(&old.data.bic, &data.bic)
+        || (old.data.has_bank()
+            && (old.data.trn != data.trn || old.data.name.to_lowercase() != data.name.to_lowercase()))
+    {
         ctx.require(Role::Admin)?;
     }
     if find(&load_all(&st, &ctx).await?, data.trn.as_deref(), &data.name).is_some_and(|p| p.id != id) {
@@ -268,14 +280,19 @@ async fn update(
     Ok(Json(Profile { id, data, created_at: old.created_at, updated_at }.to_json()))
 }
 
-/// Deletes the profile and its portal link. Orders, bills and payment batches keep their own copies.
+/// Deletes the profile and its portal link. Orders, bills and payment batches keep their own copies. A profile
+/// with bank details needs an admin: deleting and adding it again would replace them (`update`).
 async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    // Invoices it sent through its portal land in the inbox before the link goes with the profile.
+    if load(&st, &ctx, id).await?.data.has_bank() {
+        ctx.require(Role::Admin)?;
+    }
+    // Its answers and the invoices it sent through its portal are kept before the link goes with the profile.
+    crate::supplier_portal::apply_answers(&st, &ctx).await?;
     crate::supplier_portal::open_uploads(&st, &ctx).await?;
     let done = sqlx::query("DELETE FROM suppliers WHERE id = $1 AND company_id = $2")
         .bind(id)

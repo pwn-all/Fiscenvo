@@ -275,6 +275,24 @@ pub struct BatchData {
     pub rate: Decimal,
 }
 
+impl Item {
+    /// Whether the bill is still what this item pays: approved, owing this amount in the batch currency, to this
+    /// supplier. An edit since (another supplier or amount, sent back for approval) would pay the wrong one.
+    pub fn pays(&self, e: &StoredExpense, currency: &str) -> bool {
+        let d = &e.data;
+        e.approval.is_none()
+            && !d.credit_note
+            && d.currency == currency
+            && payable(e) == self.amount
+            && suppliers::same(
+                self.supplier_trn.as_deref(),
+                &self.supplier_name,
+                d.supplier_trn.as_deref(),
+                &d.supplier_name,
+            )
+    }
+}
+
 impl BatchData {
     pub fn total(&self) -> Decimal {
         self.items.iter().map(|i| i.amount).sum()
@@ -443,7 +461,8 @@ pub struct LiveItem {
     pub number: String,
     pub status: String,
     pub account_id: Uuid,
-    pub amount: Decimal,
+    pub currency: String,
+    pub item: Item,
 }
 
 /// Bills in live batches, by expense id.
@@ -465,7 +484,8 @@ pub async fn live_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uu
                     number: b.number.clone(),
                     status: b.status.clone(),
                     account_id: b.account_id,
-                    amount: i.amount,
+                    currency: b.data.currency.clone(),
+                    item: i.clone(),
                 },
             );
         }
@@ -763,6 +783,8 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     // One transfer per supplier account, numbered in the order of the request.
     let mut transfer_of: BTreeMap<String, usize> = BTreeMap::new();
     let number_hint = "{number}";
+    // The bills at the rates they were booked at: the account's rate alone is a field any accountant edits.
+    let mut booked_aed = Decimal::ZERO;
     for (n, id) in req.expense_ids.iter().enumerate() {
         let f = format!("expense_ids.{n}");
         let Some(b) = rows.get(id) else {
@@ -784,6 +806,7 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         }
         let p = p.expect("checked above");
         let iban = p.data.iban.clone().expect("checked above");
+        booked_aed += round2(b.amount * b.e.data.fx());
         let next = transfer_of.len() + 1;
         let t = *transfer_of.entry(iban.clone()).or_insert(next);
         items.push(Item {
@@ -812,7 +835,8 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         rate: a.rate,
         ..Default::default()
     };
-    let status = if threshold.is_some_and(|t| data.total_aed() > t) { "pending" } else { "approved" };
+    let aed = data.total_aed().max(booked_aed);
+    let status = if threshold.is_some_and(|t| aed > t) { "pending" } else { "approved" };
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let seq: i64 = sqlx::query_scalar(
@@ -915,14 +939,21 @@ async fn debtor(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Debtor>
     Ok(Debtor { name: a.name, iban, bic: a.bic })
 }
 
-/// Before the first file: every bill is still owed the amount the batch pays (an edit since would pay the
-/// wrong amount: cancel the batch and make a new one).
+/// Before the first file: every bill is still what the batch pays (`Item::pays`) and its supplier's profile
+/// still has the bank details the batch pays to. An edit since would pay the wrong amount or payee: cancel the
+/// batch and make a new one.
 async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
     let rows: HashMap<Uuid, BillRow> = bills(st, ctx).await?.into_iter().map(|r| (r.e.id, r)).collect();
-    let stale =
-        b.data.items.iter().any(|i| {
-            rows.get(&i.expense_id).is_none_or(|r| r.amount != i.amount || r.e.data.currency != b.data.currency)
-        });
+    let profiles = suppliers::load_all(st, ctx).await?;
+    let stale = b.data.items.iter().any(|i| {
+        rows.get(&i.expense_id).is_none_or(|r| {
+            let p = suppliers::find(&profiles, r.e.data.supplier_trn.as_deref(), &r.e.data.supplier_name);
+            !i.pays(&r.e, &b.data.currency)
+                || p.is_none_or(|p| {
+                    Some(p.id) != i.supplier_id || p.data.iban.as_ref() != Some(&i.iban) || p.data.bic != i.bic
+                })
+        })
+    });
     if stale {
         return Err(AppError::conflict(
             "batch_changed",
@@ -990,7 +1021,8 @@ async fn mark_sent(
 }
 
 /// Cancels a batch the bank has not paid (none of its bills is matched to a bank line): its bills can be paid
-/// again.
+/// again. It holds its bills' match leases (`bank::match_locked` takes the same) so a bank line matched at once
+/// cannot pay a batch this cancels.
 async fn cancel(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -998,11 +1030,27 @@ async fn cancel(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut b = load_batch(&st, &ctx, id).await?;
-    let linked = crate::bank::linked_expenses(&st, &ctx).await?;
-    if b.data.items.iter().any(|i| linked.contains(&i.expense_id)) {
-        return Err(AppError::conflict("batch_paid", "A bank line paid bills of this batch; undo that match first"));
+    let mut held = Vec::with_capacity(b.data.items.len());
+    let done = async {
+        for i in &b.data.items {
+            held.push(crate::try_lock(&st.db, &format!("bank-doc:{}", i.expense_id)).await?.ok_or_else(|| {
+                AppError::conflict("already_reconciled", "A bill of this batch is being matched right now; reload it")
+            })?);
+        }
+        let linked = crate::bank::linked_expenses(&st, &ctx).await?;
+        if b.data.items.iter().any(|i| linked.contains(&i.expense_id)) {
+            return Err(AppError::conflict(
+                "batch_paid",
+                "A bank line paid bills of this batch; undo that match first",
+            ));
+        }
+        transition(&st, &ctx, &mut b, &["pending", "approved", "sent"], "cancelled").await
     }
-    transition(&st, &ctx, &mut b, &["pending", "approved", "sent"], "cancelled").await?;
+    .await;
+    for lease in held {
+        lease.release().await;
+    }
+    done?;
     ctx.audit(&st.db, "payment_batch.cancelled", json!({ "batch_id": id })).await;
     touch_portals(&st, &ctx, &b).await;
     let names = account_names(&st, &ctx).await?;
@@ -1122,13 +1170,18 @@ async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
     Ok(Json(settings(&st, &ctx).await?))
 }
 
-/// Admins set the CSV layout; only the owner sets or changes the approval amount.
+/// Admins set the CSV layout; only the owner sets or changes the approval amount. Plain `Json`: `Input` would trim
+/// a tab delimiter away; the texts are trimmed here instead.
 async fn put_settings(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(req): Input<Settings>,
+    Json(mut req): Json<Settings>,
 ) -> AppResult<Json<Settings>> {
     ctx.require(Role::Admin)?;
+    for c in &mut req.csv.columns {
+        c.header = c.header.trim().to_string();
+        c.value = c.value.take().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    }
     let current = settings(&st, &ctx).await?;
     if req.approval_threshold_aed != current.approval_threshold_aed {
         ctx.require(Role::Owner)?;

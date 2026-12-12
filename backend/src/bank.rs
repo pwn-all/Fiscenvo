@@ -1441,6 +1441,9 @@ async fn suggestions(
     let a = load_account(&st, &ctx, t.account_id).await?;
     let mut book = load_book(&st, &ctx).await?;
     book.batches.retain(|b| b.account_id == t.account_id); // a batch pays from its own account only
+    if a.card() {
+        (book.invoices, book.payouts) = (Vec::new(), Vec::new()); // `card_money_in`
+    }
     Ok(Json(json!(suggest(&t.data, t.date, &a.currency, &book))))
 }
 
@@ -1511,6 +1514,10 @@ async fn apply_match(
     ctx.require(Role::Accountant)?;
     need_areas(ctx, links.iter().map(|l| l.kind.as_str()))?;
     reconcilable(st, ctx, t).await?;
+    // Money in on a card is a refund or the card's payment, never a customer's: categorise it instead.
+    if a.card() && t.data.amount > Decimal::ZERO {
+        return Err(AppError::field("links", "card_money_in"));
+    }
     if links.iter().any(|l| l.kind == "payout") {
         return match links.as_slice() {
             [l] => match_payout(st, ctx, t, a, l.id).await,
@@ -1547,7 +1554,7 @@ async fn match_locked(
         return Err(AppError::field("links", "invalid"));
     }
     // A supplier payment batch stands for its bills, each for what the batch pays it.
-    let mut expanded = Vec::with_capacity(links.len());
+    let (mut expanded, mut from_batch) = (Vec::with_capacity(links.len()), HashMap::new());
     for l in links {
         if l.kind != "batch" {
             expanded.push(l);
@@ -1555,6 +1562,7 @@ async fn match_locked(
             return Err(AppError::field("links", "money_in_matches_invoices"));
         } else {
             let bills = crate::supplier_payments::batch_bills(st, ctx, l.id, t.account_id).await?;
+            from_batch.extend(bills.iter().map(|(id, _)| (*id, l.id)));
             expanded.extend(bills.into_iter().map(|(id, amount)| LinkIn {
                 kind: "expense".into(),
                 id,
@@ -1650,14 +1658,20 @@ async fn match_locked(
             let batch = match batched.get(&e.id) {
                 Some(i) if i.status == "pending" => return Err(AppError::field("links", "in_payment_batch")),
                 Some(i) if i.account_id != t.account_id => return Err(AppError::field("links", "wrong_account")),
+                // The bank paid what the batch froze: a bill edited since (amount, supplier, approval) is not it.
+                Some(i) if !i.item.pays(&e, &i.currency) => return Err(AppError::field("links", "bill_changed")),
                 i => i,
             };
+            // Read under the bills' leases: a batch cancelled since this match began pays nothing.
+            if from_batch.get(&e.id).is_some_and(|b| batch.is_none_or(|i| i.batch_id != *b)) {
+                return Err(AppError::field("links", "batch_not_payable"));
+            }
             // An imported bill posts only its payment, and only once it has a paid date: the match is it.
             let settle = batch.is_some() || (e.imported.is_some_and(|c| t.date > c) && e.data.paid_at.is_none());
             if settle {
                 // The ledger then pays what the bill owes out of this bank account: the money must be that.
                 // shortcut: no part payments of imported bills; add them when bills carry their own payments.
-                let owed = batch.map_or_else(|| round2(e.data.net_amount + e.data.vat_amount), |i| i.amount);
+                let owed = batch.map_or_else(|| round2(e.data.net_amount + e.data.vat_amount), |i| i.item.amount);
                 if e.data.credit_note || e.data.currency != a.currency || round2(l.amount.unwrap_or(paid)) != owed {
                     return Err(AppError::field("links", "bill_amount_mismatch"));
                 }
@@ -1670,6 +1684,14 @@ async fn match_locked(
                 let gross = round2(to_supplier(&e.data));
                 ordinary += if e.data.credit_note { -gross } else { gross };
             }
+            // An expense entered on its own posts its payment to 1010 Bank: the match moves it to this line's
+            // account (a card's liability, another bank account), undone with the match.
+            let moved = !settle
+                && books_on_bank(&e)
+                && e.data.paid_account.as_deref().filter(|c| bank_code_ok(c)).unwrap_or(acct::BANK) != a.ledger_code;
+            if moved {
+                expenses::ensure_open(st, ctx, &e.data, e.imported).await?;
+            }
             out.push(Link {
                 kind: "expense".into(),
                 id: e.id,
@@ -1678,7 +1700,7 @@ async fn match_locked(
                 label: format!("{} · {}", e.data.supplier_name, e.data.date),
                 settled: settle,
                 batch: batch.map(|i| i.batch_id),
-                before: batch.map(|_| expenses::Paid::of(&e.data)),
+                before: (batch.is_some() || moved).then(|| expenses::Paid::of(&e.data)),
             });
         }
         // Settling a bill pays it out of this line: the line must be fully accounted for, by the bills
@@ -1750,11 +1772,14 @@ async fn record_links(
         retired.extend(link);
         l.payment_id = saved.doc.payments.last().map(|p| p.id);
     }
-    for l in t.data.links.iter().filter(|l| l.settled) {
-        let paid = expenses::Paid {
-            at: Some(date.clone()),
-            method: Some("bank_transfer".into()),
-            account: Some(ledger_code.into()),
+    for l in t.data.links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())) {
+        let paid = match (&l.before, l.settled) {
+            (Some(b), false) => expenses::Paid { account: Some(ledger_code.into()), ..b.clone() },
+            _ => expenses::Paid {
+                at: Some(date.clone()),
+                method: Some("bank_transfer".into()),
+                account: Some(ledger_code.into()),
+            },
         };
         expenses::set_paid(st, ctx, l.id, paid, false).await?;
     }
@@ -1803,7 +1828,7 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
     if !claims.is_empty() {
         crate::claims::settle_bank(st, ctx, &claims, line, None).await?;
     }
-    for l in links.iter().filter(|l| l.kind == "expense" && l.settled) {
+    for l in links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())) {
         match expenses::set_paid(st, ctx, l.id, l.before.clone().unwrap_or_default(), true).await {
             Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill purged from the trash
             Err(e) => return Err(e),
@@ -2351,7 +2376,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             }
             continue;
         }
-        if t.data.amount <= Decimal::ZERO {
+        if t.data.amount <= Decimal::ZERO || a.card() {
             continue;
         }
         if book.is_none() {

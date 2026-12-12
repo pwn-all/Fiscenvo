@@ -639,3 +639,287 @@ async fn suppliers_portal_and_payments() {
         "{actions:?}"
     );
 }
+
+async fn member(app: &axum::Router, owner: &mut Browser, base: &str, role: &str, run: &str) -> Browser {
+    let email = format!("{role}-{run}@falcon.ae");
+    let invite = owner.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+    let mut b = Browser::new(app);
+    b.register(role, &email, "correct horse battery staple").await;
+    b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    b
+}
+
+/// The ways around the anti-fraud and reconciliation guards of supplier payments, each refused: bank details
+/// replaced by deleting a profile, the approval amount dodged with an account's rate, a batch exported or matched
+/// after its bills changed, a cancel racing a bank match, card lines posted to the bank; plus the tab separator
+/// and the supplier portal's stale lists.
+#[tokio::test]
+async fn supplier_payment_guards() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("guards-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100765432100003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let mut adm = member(&app, &mut ceo, &base, "admin", &run).await;
+    let mut acc = member(&app, &mut ceo, &base, "accountant", &run).await;
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let (gulf_name, gulf_trn) = ("Gulf Paper Trading LLC", "100123456700003");
+
+    // --- Bank details on file stay an admin's decision, whatever the way round ----------------------
+    let sup = format!("{base}/suppliers");
+    let gulf = acc
+        .ok(
+            "POST",
+            &sup,
+            Some(json!({ "name": gulf_name, "trn": gulf_trn, "iban": "AE580260001015333439201", "bic": "EBILAEAD" })),
+        )
+        .await;
+    let gulf_id = id(&gulf);
+    let ink = acc.ok("POST", &sup, Some(json!({ "name": "Desert Ink", "iban": "AE070331234567890123456" }))).await;
+    let ink_id = id(&ink);
+    assert_eq!(
+        acc.call("DELETE", &format!("{sup}/{gulf_id}"), None).await.0,
+        StatusCode::FORBIDDEN,
+        "delete, add again"
+    );
+    for (field, other) in [("trn", json!("100222333400003")), ("trn", Value::Null), ("name", json!("Gulf Paper Old"))] {
+        let mut renamed = gulf.clone();
+        renamed[field] = other; // its bills would no longer find it: a new profile would take them
+        assert_eq!(
+            acc.call("PUT", &format!("{sup}/{gulf_id}"), Some(renamed)).await.0,
+            StatusCode::FORBIDDEN,
+            "{field}"
+        );
+    }
+    // A newer profile matching the same bills (by TRN where the older one matches by name) never takes them over.
+    let evil = json!({ "name": "Desert Ink Trading", "trn": "100333444500003", "iban": "AE750350000000123456789" });
+    acc.ok("POST", &sup, Some(evil)).await;
+    let mut ink_mail = ink.clone();
+    ink_mail["email"] = json!("ap@desertink.ae");
+    acc.ok("PUT", &format!("{sup}/{ink_id}"), Some(ink_mail)).await; // other fields stay an accountant's
+
+    // --- Accounts, bills and the owner's approval amount ---------------------------------------------
+    let bank = format!("{base}/bank");
+    let account = |name: &str, currency: &str, iban: &str| {
+        let rate = if currency == "AED" { Value::Null } else { json!("3.6725") };
+        json!({ "name": name, "currency": currency, "exchange_rate": rate, "iban": iban })
+    };
+    let main_id = id(&ceo
+        .ok("POST", &format!("{bank}/accounts"), Some(account("Current", "AED", "AE950210000000693123456")))
+        .await);
+    let usd_id =
+        id(&ceo.ok("POST", &format!("{bank}/accounts"), Some(account("USD", "USD", "AE930440000000987654321"))).await);
+    let card = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Visa", "kind": "card" }))).await;
+    let card_id = id(&card);
+    assert_eq!(card["ledger_code"], "2020");
+    let settings = format!("{base}/payment-batches/settings");
+    ceo.ok("PUT", &settings, Some(json!({ "approval_threshold_aed": "1000" }))).await;
+    let exp = format!("{base}/expenses");
+    let bill = |supplier: &str, trn: Option<&str>, number: &str, currency: &str, net: &str, vat: &str| {
+        let rate = if currency == "AED" { Value::Null } else { json!("3.6725") };
+        json!({ "date": day(-3), "supplier_name": supplier, "supplier_trn": trn, "document_number": number, "description": "Supplies",
+                "category": "office", "currency": currency, "exchange_rate": rate, "net_amount": net, "vat_amount": vat,
+                "treatment": "standard", "paid_at": day(10), "payment_method": "bank_transfer" })
+    };
+    let ink_bill =
+        id(&ceo.ok("POST", &exp, Some(bill("Desert Ink", Some("100333444500003"), "DI-1", "AED", "10", "0.5"))).await);
+    let due = ceo.ok("GET", &format!("{base}/payment-batches/bills?account_id={main_id}"), None).await;
+    let row = due["bills"].as_array().unwrap().iter().find(|b| b["id"] == ink_bill.as_str()).unwrap().clone();
+    assert_eq!(row["iban"], "AE070331234567890123456", "the older profile keeps its bills: {row}");
+
+    // --- The approval amount is in AED at the bills' own rates, not the account's editable one ------
+    let batches = format!("{base}/payment-batches");
+    let usd_bill =
+        id(&ceo.ok("POST", &exp, Some(bill(gulf_name, Some(gulf_trn), "GP-USD", "USD", "1000", "50"))).await);
+    let mut cheap = account("USD", "USD", "AE930440000000987654321");
+    cheap["exchange_rate"] = json!("0.000001");
+    acc.ok("PUT", &format!("{bank}/accounts/{usd_id}"), Some(cheap)).await;
+    let b = acc.ok("POST", &batches, Some(json!({ "account_id": usd_id, "expense_ids": [usd_bill] }))).await;
+    assert_eq!(b["status"], "pending", "USD 1,050 is above AED 1,000 whatever the account's rate says: {b}");
+
+    // --- Before the file: the bill's supplier and the profile's bank details are still the batch's ----
+    let g1 = id(&ceo.ok("POST", &exp, Some(bill(gulf_name, Some(gulf_trn), "GP-1", "AED", "100", "5"))).await);
+    let small = acc.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [g1] }))).await;
+    assert_eq!(small["status"], "approved");
+    let small_id = id(&small);
+    let file = format!("{batches}/{small_id}/file?format=pain001");
+    // Moved to another supplier for the same amount: the file would pay Gulf Paper's account for it.
+    ceo.ok("PUT", &format!("{exp}/{g1}"), Some(bill("Desert Ink", None, "GP-1", "AED", "100", "5"))).await;
+    let (status, err) = acc.call("GET", &file, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("batch_changed")));
+    let (status, _) = acc.call("POST", &format!("{batches}/{small_id}/mark-sent"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    ceo.ok("PUT", &format!("{exp}/{g1}"), Some(bill(gulf_name, Some(gulf_trn), "GP-1", "AED", "100", "5"))).await;
+    assert_eq!(acc.call("GET", &file, None).await.0, StatusCode::OK);
+    // New bank details on the profile (an admin's change): the batch made with the old ones is made again.
+    let mut new_bank = gulf.clone();
+    new_bank["iban"] = json!("AE110300000000555666777");
+    adm.ok("PUT", &format!("{sup}/{gulf_id}"), Some(new_bank)).await;
+    let (status, err) = acc.call("GET", &file, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("batch_changed")));
+    acc.ok("POST", &format!("{batches}/{small_id}/cancel"), None).await;
+
+    // --- The bank line pays what the batch froze: an edited or unapproved bill is not it ------------
+    let g2 = id(&ceo.ok("POST", &exp, Some(bill(gulf_name, Some(gulf_trn), "GP-2", "AED", "200", "10"))).await);
+    let paid_batch = acc.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [g2] }))).await;
+    let paid_id = id(&paid_batch);
+    acc.ok("POST", &format!("{batches}/{paid_id}/mark-sent"), None).await;
+    let statement =
+        format!("Date,Description,Amount\n{},BULK {},-210.00\n", day(0), paid_batch["number"].as_str().unwrap());
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{main_id}/import"),
+        Some(json!({ "content": statement, "filename": "s.csv" })),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await;
+    let line = id(&lines["items"][0]);
+    let to_batch = json!({ "links": [{ "kind": "batch", "id": paid_id }] });
+    let matching = format!("{bank}/transactions/{line}/match");
+    acc.ok("PUT", &format!("{exp}/{g2}"), Some(bill(gulf_name, Some(gulf_trn), "GP-2", "AED", "300", "15"))).await;
+    let (status, err) = acc.call("POST", &matching, Some(to_batch.clone())).await;
+    assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_changed")));
+    ceo.ok("PUT", &format!("{exp}/{g2}"), Some(bill(gulf_name, Some(gulf_trn), "GP-2", "AED", "200", "10"))).await;
+    adm.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let mut noted = bill(gulf_name, Some(gulf_trn), "GP-2", "AED", "200", "10");
+    noted["notes"] = json!("Checked");
+    assert_eq!(acc.ok("PUT", &format!("{exp}/{g2}"), Some(noted)).await["approval"], "pending");
+    let (status, err) = acc.call("POST", &matching, Some(to_batch.clone())).await;
+    assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_changed")));
+    ceo.ok("POST", &format!("{exp}/{g2}/approve"), Some(json!({}))).await;
+    adm.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": false }))).await;
+    assert_eq!(acc.ok("POST", &matching, Some(to_batch)).await["status"], "matched");
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{paid_id}"), None).await["status"], "paid");
+
+    // --- A cancel waits for a bank match of its bills in progress (the match's lease) ---------------
+    let g3 = id(&ceo.ok("POST", &exp, Some(bill(gulf_name, Some(gulf_trn), "GP-3", "AED", "50", "2.5"))).await);
+    let racing = id(&acc.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [g3] }))).await);
+    let lease = format!("bank-doc:{g3}");
+    sqlx::query(
+        "INSERT INTO job_leases (key, until, owner) VALUES ($1, now() + interval '1 minute', gen_random_uuid())",
+    )
+    .bind(&lease)
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, err) = acc.call("POST", &format!("{batches}/{racing}/cancel"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("already_reconciled")));
+    sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(&lease).execute(&db).await.unwrap();
+    assert_eq!(acc.ok("POST", &format!("{batches}/{racing}/cancel"), None).await["status"], "cancelled");
+
+    // --- Card lines: an expense matched to a purchase is paid from the card; money in is no customer's --
+    let fuel = ceo
+        .ok("POST", &exp, Some(json!({ "date": day(0), "supplier_name": "ADNOC", "description": "Fuel", "category": "vehicles",
+                                        "currency": "AED", "net_amount": "200", "vat_amount": "10", "treatment": "standard",
+                                        "payment_method": "card" })))
+        .await;
+    let fuel_id = id(&fuel);
+    let statement = format!("Date,Description,Amount\n{d},ADNOC FUEL,-210.00\n{d},REFUND,25.00\n", d = day(0));
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{card_id}/import"),
+        Some(json!({ "content": statement, "filename": "v.csv" })),
+    )
+    .await;
+    let card_lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={card_id}"), None).await;
+    let card_line =
+        |amount: &str| id(card_lines["items"].as_array().unwrap().iter().find(|l| l["amount"] == amount).unwrap());
+    let purchase = format!("{bank}/transactions/{}", card_line("-210.00"));
+    acc.ok("POST", &format!("{purchase}/match"), Some(json!({ "links": [{ "kind": "expense", "id": fuel_id }] })))
+        .await;
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{fuel_id}"), None).await["paid_account"], "2020");
+    let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of={}", day(1)), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2020"), Decimal::new(210, 0), "owed on the card, not paid from the bank");
+    acc.ok("POST", &format!("{purchase}/reset"), None).await;
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{fuel_id}"), None).await["paid_account"], Value::Null, "undone");
+    let refund = format!("{bank}/transactions/{}", card_line("25.00"));
+    let invoice = json!({ "links": [{ "kind": "invoice", "id": uuid::Uuid::now_v7() }] });
+    let (status, err) = acc.call("POST", &format!("{refund}/match"), Some(invoice)).await;
+    assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("card_money_in")));
+    assert_eq!(acc.ok("GET", &format!("{refund}/suggestions"), None).await, json!([]));
+
+    // --- A tab separator is kept (whitespace of the other texts is trimmed) ---------------------------
+    let csv = json!({ "delimiter": "\t", "header": true, "columns": [
+        { "header": "IBAN", "field": "creditor_iban" }, { "header": " Amount ", "field": "amount" }] });
+    let saved = ceo.ok("PUT", &settings, Some(json!({ "approval_threshold_aed": "1000", "csv": csv }))).await;
+    assert_eq!(
+        (saved["csv"]["delimiter"].as_str(), saved["csv"]["columns"][1]["header"].as_str()),
+        (Some("\t"), Some("Amount"))
+    );
+    assert_eq!(ceo.ok("GET", &settings, None).await["csv"]["delimiter"], "\t");
+    let (_, body) = acc.call("GET", &format!("{batches}/{paid_id}/file?format=csv"), None).await;
+    assert!(body.as_str().unwrap().starts_with("\"IBAN\"\t\"Amount\"\r\n"), "{body}");
+
+    // --- Supplier portal: lists as of the last refresh are checked against the orders now ------------
+    let me = ceo.ok("GET", "/api/me", None).await["user"]["id"].clone();
+    let rule = json!({ "name": "ack", "object": "purchase_order", "event": "acknowledged",
+                       "actions": [{ "kind": "notify", "members": [me], "text": "{number} acknowledged" }] });
+    let rule = id(&ceo.ok("POST", &format!("{base}/automation-rules"), Some(rule)).await);
+    let pos = format!("{base}/purchase-orders");
+    let mut po_ids = Vec::new();
+    for _ in 0..3 {
+        let po = json!({ "supplier": { "name": gulf_name, "trn": gulf_trn, "country": "AE" }, "issue_date": day(0), "currency": "AED",
+                         "lines": [{ "description": "A4 paper, box", "quantity": "10", "unit_code": "C62", "unit_price": "10", "tax_category": "S" }] });
+        let po = id(&ceo.ok("POST", &pos, Some(po)).await);
+        ceo.ok("POST", &format!("{pos}/{po}/mark-sent"), None).await;
+        po_ids.push(po);
+    }
+    let g = link(ceo.ok("POST", &format!("{sup}/{gulf_id}/portal"), Some(json!({}))).await["url"].as_str().unwrap());
+    let (_, page, _) = view(&app, &g).await;
+    let page = page.unwrap();
+    let version = |po: &str| {
+        page["orders"].as_array().unwrap().iter().find(|o| o["id"] == po).unwrap()["version"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let pdf = data_url("application/pdf", b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n");
+    let upload = |po: &str| json!({ "po_id": po, "filename": "invoice.pdf", "file": pdf });
+    ceo.ok("POST", &format!("{pos}/{}/cancel", po_ids[2]), None).await;
+    let (status, err) = public(&app, &g, "POST", "/invoices", Some(upload(&po_ids[2])), &g.proof).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("order_closed")), "cancelled since");
+    assert_eq!(ceo.call("DELETE", &format!("{pos}/{}", po_ids[2]), None).await.0, StatusCode::NO_CONTENT);
+    let (status, err) = public(&app, &g, "POST", "/invoices", Some(upload(&po_ids[2])), &g.proof).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("order_closed")), "deleted since");
+    // An answer is written once, however many requests apply it at once.
+    let answer = |po: &str| json!({ "decision": "accepted", "version": version(po) });
+    assert_eq!(
+        public(&app, &g, "POST", &format!("/orders/{}", po_ids[0]), Some(answer(&po_ids[0])), &g.proof).await.0,
+        StatusCode::OK
+    );
+    let (mut t1, mut t2, mut t3) = (ceo.clone(), ceo.clone(), ceo.clone());
+    let _ = tokio::join!(
+        t1.call("GET", &pos, None),
+        t2.call("GET", &pos, None),
+        t3.call("GET", &pos, None),
+        ceo.call("GET", &pos, None)
+    );
+    for _ in 0..2 {
+        ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    }
+    let runs = ceo.ok("GET", &format!("{base}/automation-rules/{rule}"), None).await["runs"].clone();
+    assert_eq!(runs.as_array().unwrap().iter().filter(|r| r["status"] == "ok").count(), 1, "{runs}");
+    // Deleting the profile (an admin: it has bank details) keeps the answer not applied yet.
+    assert_eq!(
+        public(&app, &g, "POST", &format!("/orders/{}", po_ids[1]), Some(answer(&po_ids[1])), &g.proof).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(adm.call("DELETE", &format!("{sup}/{gulf_id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(ceo.ok("GET", &format!("{pos}/{}", po_ids[1]), None).await["supplier_ack"]["decision"], "accepted");
+}

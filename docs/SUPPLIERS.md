@@ -12,7 +12,10 @@ Files can be linked to it and show on its page (purchases area).
 
 Bank details are where supplier payments go. **Replacing** an IBAN or BIC already on file needs an admin (an
 accountant may add them), because "our bank details changed" is the classic supplier-payment fraud; every
-change is audited (`supplier.updated` with `bank_details_changed`, ids only).
+change is audited (`supplier.updated` with `bank_details_changed`, ids only). The ways round it need an admin
+too: **deleting** a profile with bank details (and adding it again with others), and another **TRN or name** on
+one (its documents would no longer find it, and a new profile would take them). When two profiles match a
+document (one by TRN, the other by name), the older one is its supplier.
 
 ## Supplier portal
 
@@ -43,7 +46,9 @@ revoked), email it (bilingual, to the profile's email), copy, update or revoke i
   the company key like any upload, so it is the same document in Files → *From records* ([FILES.md](FILES.md)):
   one store, no copy. A member converts it into an expense through those existing paths,
   and expense approvals apply as usual ([PURCHASING.md](PURCHASING.md)). Uploads move when a member next opens
-  the incoming e-invoices, deletes the supplier, or runs automation (every time the app is opened).
+  the incoming e-invoices, deletes the supplier, or runs automation (every time the app is opened). The order
+  is checked again when the file arrives: one billed, cancelled or deleted since the page was built takes
+  nothing (`409 order_closed`). Deleting the supplier writes its pending answers into the orders first.
 
 ### How it stays zero-knowledge
 
@@ -92,13 +97,17 @@ supplier).
    show it and cannot be picked twice (one live batch per bill, enforced by the database).
 3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`).
 
-**Maker-checker.** The owner sets an amount (Payment rules, AED). A batch whose total in AED is above it waits
+**Maker-checker.** The owner sets an amount (Payment rules, AED). A batch whose total in AED (at the paying
+account's rate, or at the rates its bills were booked at when that is more: an account's rate is any
+accountant's to edit) is above it waits
 for a **second approval** by an admin or the owner other than the member who made it (`409 own_batch`); no bank
 file is made before that. Without an amount, batches are approved when made. Only the owner sets or changes
 the amount; admins set the CSV layout.
 
-**Files** (approved, sent or paid batches; before the first send each bill is checked again and a changed or
-deleted bill refuses the file, `409 batch_changed`: cancel the batch and make a new one):
+**Files** (approved, sent or paid batches; before the first send each bill is checked again, and a bill
+deleted, sent back for approval, changed in amount or moved to another supplier, or a supplier's profile with
+other bank details than the batch's, refuses the file and the send, `409 batch_changed`: cancel the batch and
+make a new one):
 
 - **ISO 20022 `pain.001.001.03`** (customer credit transfer initiation), the version UAE banks' file upload
   and host-to-host channels commonly take: one payment information block with **batch booking** (one debit on
@@ -108,7 +117,8 @@ deleted bill refuses the file, `409 batch_changed`: cancel the batch and make a 
   references are cut to the schema's lengths and XML-escaped. The generator is tested against the official
   ISO 20022 schema (`PAIN001_XSD=…/pain.001.001.03.xsd cargo test pain001`, with `xmllint`) and, without it,
   by its structure.
-- **CSV** in the bank's own layout: Payment rules → CSV layout sets the separator, a header row and the
+- **CSV** in the bank's own layout: Payment rules → CSV layout sets the separator (comma, semicolon, tab or
+  pipe), a header row and the
   columns in order, each one of: supplier name, IBAN, BIC, country, TRN, amount (two decimals, a dot), currency,
   payment date (YYYY-MM-DD), payment reference, invoice numbers (text or list), our name, IBAN or BIC, batch
   number, supplier email, or a **fixed text** (for a purpose or product code the bank requires on every row).
@@ -117,7 +127,9 @@ deleted bill refuses the file, `409 batch_changed`: cancel the batch and make a 
 **Sent.** Upload the file in your online banking, then **Mark sent**: the bills show *payment in progress*
 (also on the supplier's portal) until the bank line is reconciled. **Email remittance advice** sends each
 supplier with an email on its profile what the batch pays it, bill by bill (bilingual by default; needs SMTP).
-A batch the bank has not paid can be **cancelled**; its bills can be batched again.
+A batch the bank has not paid can be **cancelled**; its bills can be batched again. A cancel while a bank line
+is being matched to its bills gets `409 already_reconciled` (and a match of a batch cancelled meanwhile `422
+links: batch_not_payable`), so a batch the bank paid is never cancelled.
 
 **Reconciliation** ([BANK.md](BANK.md#reconciliation)). When the statement shows the batch's debit, the bank
 line suggests the batch (exact total, near its date, its number in the text) and matching it pays **each bill
@@ -127,7 +139,8 @@ transfer separately: match each line to the bills it paid (each for what the bat
 bills are matched the batch is **paid**; undoing a match restores each bill's planned payment date and the
 batch is sent again. A bill in a batch waiting for its approval cannot be matched (`422 links:
 in_payment_batch`), nor from another account (`wrong_account`), nor for another amount
-(`bill_amount_mismatch`). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).
+(`bill_amount_mismatch`), nor once it is no longer what the batch paid (edited to another amount or supplier,
+or sent back for approval: `bill_changed`; restore or approve it first). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).
 
 **Audit** (ids and counts only): `payment_batch.created`, `.approved`, `.exported` (with the format), `.sent`,
 `.remittance_emailed`, `.cancelled`, `.paid`, `.unpaid`, `.settings_changed`. Automation rules hear
@@ -152,7 +165,8 @@ See [BANK.md](BANK.md#credit-cards).
 
 ## API
 
-Supplier profiles (viewer reads, accountant writes; replacing bank details: admin):
+Supplier profiles (viewer reads, accountant writes; replacing bank details, or deleting or giving another TRN
+or name to a profile with them: admin):
 
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
@@ -197,9 +211,9 @@ the rules):
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
 | GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban` |
-| POST | `/api/companies/:cid/payment-batches/:id/mark-sent` | – | `Batch` |
+| POST | `/api/companies/:cid/payment-batches/:id/mark-sent` | – | `Batch`; `409 batch_status \| batch_changed` |
 | POST | `/api/companies/:cid/payment-batches/:id/email` | `{ language? }` | `{ sent, skipped, failed }` |
-| POST | `/api/companies/:cid/payment-batches/:id/cancel` | – | `Batch`; `409 batch_paid` |
+| POST | `/api/companies/:cid/payment-batches/:id/cancel` | – | `Batch`; `409 batch_paid \| already_reconciled` |
 | GET / PUT | `/api/companies/:cid/payment-batches/settings` | `{ approval_threshold_aed?, csv: { delimiter, header, columns: { header, field, value? }[] } }` | settings |
 
 `Batch`: `{ id, number, status: "pending" | "approved" | "sent" | "paid" | "cancelled", account_id,
