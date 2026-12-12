@@ -917,8 +917,12 @@ async fn bundle_pdf(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     };
     let attachments: Vec<Attachment> = files
         .into_iter()
-        .map(|(name, mime, bytes)| {
-            if mime == "application/pdf" {
+        .enumerate()
+        .map(|(i, (name, mime, bytes))| {
+            // The invoices come first, rendered here.
+            if i < f.invoices.len() {
+                Attachment::Own { name, bytes }
+            } else if mime == "application/pdf" {
                 Attachment::Pdf { name, bytes }
             } else {
                 Attachment::Image { name, mime, bytes }

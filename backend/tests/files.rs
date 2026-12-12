@@ -968,7 +968,20 @@ async fn links_follow_access_and_the_trash() {
             Some(json!({ "filename": "deep.pdf", "file": data_url("application/pdf", deep.as_bytes()) })),
         )
         .await);
-    for id in [&broken, &nested] {
+    // A page tree 2,000 deep: the guard passes it, the probe (the reader in a child process) does not.
+    let tree: String =
+        (2..2_002).map(|i| format!("{i} 0 obj\n<< /Type /Pages /Kids [{} 0 R] /Count 1 >>\nendobj\n", i + 1)).collect();
+    let tree = format!(
+        "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n{tree}trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    );
+    let tree = sid(&omar
+        .ok(
+            "POST",
+            &at("files"),
+            Some(json!({ "filename": "tree.pdf", "file": data_url("application/pdf", tree.as_bytes()) })),
+        )
+        .await);
+    for id in [&broken, &nested, &tree] {
         let (status, err) =
             omar.call("POST", &at(&format!("files/{id}/signature")), Some(json!({ "name": "Khalid" }))).await;
         assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")));

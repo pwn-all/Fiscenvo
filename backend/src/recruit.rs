@@ -194,15 +194,16 @@ const OBJSTM_MAX: u64 = 32 * 1024 * 1024;
 /// (supplier_portal.rs), uploads through file request links (files/links.rs).
 // shortcut: nothing is virus-scanned; plug in a scanner (ClamAV) when the hosting has one.
 pub fn pdf_active(bytes: &[u8]) -> bool {
-    let active = |b: &[u8]| crate::pdf::names(b).any(|n| ACTIVE_NAMES.contains(&n.as_slice()));
+    let active = |b: &[u8]| crate::pdf::names(b).any(|(n, _)| ACTIVE_NAMES.contains(&n.as_slice()));
     // Reading the file's own streams once is on top.
     let mut budget = OBJSTM_MAX + bytes.len() as u64;
     // A plain object stream was read with the rest of the file.
     active(bytes)
         || crate::pdf::streams(bytes).any(|(d, data)| {
-            let filtered = d.flate || !d.ascii.is_empty();
             d.objstm
-                && (d.other || (filtered && crate::pdf::decode(&d, data, &mut budget).is_none_or(|out| active(&out))))
+                && (!d.plain()
+                    || (!d.filters.is_empty()
+                        && crate::pdf::decode(&d, data, &mut budget).is_none_or(|out| active(&out))))
         })
 }
 
