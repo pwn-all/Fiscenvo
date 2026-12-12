@@ -39,7 +39,9 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
 - **Matched to expenses** (money out): linked; the expense posts itself, paid from the line's account: an
   expense whose payment posts to another bank code (one entered on its own posts to 1010) gets this
   account's code (a credit card's 202x, a second bank account's), so it needs its dates in open periods
-  (`409 period_locked`); undoing the match restores it. An open bill brought over
+  (`409 period_locked`); undoing the match restores it. A bill planned to be paid later (its `paid_at` after
+  the line's date) is paid on the line's date the same way, so the books show the money leaving when the
+  statement does. An open bill brought over
   from another app ([MIGRATION.md](MIGRATION.md)) is paid by the match, in full: the line (or its
   allocation) must equal what the bill owes, in its currency (`422 links: bill_amount_mismatch`), and
   the bills plus the other expenses matched with them (at what the supplier is paid: self-assessed

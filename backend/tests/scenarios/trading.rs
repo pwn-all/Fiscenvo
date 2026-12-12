@@ -1,0 +1,570 @@
+//! Scenario 1: a Dubai trading company's month (November 2026, monthly VAT). Quote → sales order → deposit →
+//! partial deliveries with serials and batches → invoices from the deliveries → an online (Stripe) payment and
+//! bank transfers; purchase order → receipt → landed costs → supplier bill → payment batch (maker-checker) →
+//! the bank; a return, a credit note in USD, a stock count, the VAT return filed and the books closed. The
+//! ledger invariants are checked after every phase.
+
+use std::sync::{Arc, Mutex};
+
+use axum::http::StatusCode;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use crate::support::*;
+
+/// Stripe as the Payment Links flow uses it: one link, paid by the sessions in `paid`.
+async fn fake_stripe(paid: Arc<Mutex<Vec<Value>>>) -> String {
+    let stripe = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+        let paid = paid.clone();
+        async move {
+            let body = match (method.as_str(), uri.path()) {
+                ("GET", "/v1/checkout/sessions") => json!({ "data": paid.lock().unwrap().clone(), "has_more": false }),
+                ("POST", "/v1/prices") => json!({ "id": "price_1" }),
+                ("POST", "/v1/payment_links") => json!({ "id": "plink_1", "url": "https://buy.stripe.com/test_1" }),
+                ("POST", p) if p.starts_with("/v1/payment_links/") => json!({ "id": "plink_1", "active": false }),
+                _ => json!({ "data": [] }),
+            };
+            axum::Json(body)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, stripe).await.unwrap() });
+    url
+}
+
+/// Sets the dates of a draft (as the editor would) and issues it.
+async fn issue_on(u: &mut User, base: &str, doc: &str, issue_date: &str) -> Value {
+    let url = format!("{base}/invoices/{doc}");
+    let mut d = u.get(&url).await;
+    d["issue_date"] = json!(issue_date);
+    d["due_date"] = json!("2026-12-31");
+    u.put(&url, d).await;
+    u.post(&format!("{url}/issue"), json!({})).await
+}
+
+/// `n` serial numbers `SGS26-<from>`… as lot lines.
+fn serials(from: u32, n: u32) -> Value {
+    json!((from..from + n).map(|i| json!({ "lot": format!("SGS26-{i:04}"), "quantity": "1" })).collect::<Vec<_>>())
+}
+
+/// A bank statement (semicolon CSV, day-first dates) with running balances from `opening`.
+fn statement(opening: Decimal, lines: &[(&str, &str, &str, &str)]) -> (String, Decimal) {
+    let mut bal = opening;
+    let mut csv = "Emirates NBD Account Statement\nAccount;AE950210000000693123456\n\n\
+                   Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n"
+        .to_string();
+    for (date, text, reference, amount) in lines {
+        let a = dec(amount);
+        bal += a;
+        let (debit, credit) =
+            if a < Decimal::ZERO { ((-a).to_string(), String::new()) } else { (String::new(), a.to_string()) };
+        csv += &format!("{date};{text};{reference};{debit};{credit};{bal}\n");
+    }
+    (csv, bal)
+}
+
+/// The statement line with reference `r`.
+async fn line(u: &mut User, bank: &str, account: &str, r: &str) -> String {
+    let lines = u.get(&format!("{bank}/transactions?account_id={account}&limit=500")).await;
+    id(lines["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["reference"] == r)
+        .unwrap_or_else(|| panic!("{r}: {lines}")))
+}
+
+#[tokio::test]
+async fn trading_company_month() {
+    let paid = Arc::new(Mutex::new(Vec::new()));
+    let stripe = fake_stripe(paid.clone()).await;
+    let Some(mut co) = Co::start_with(
+        "عائشة المنصوري",
+        profile(
+            "Al Noor Electronics & Foodstuff Trading LLC",
+            "النور للإلكترونيات وتجارة المواد الغذائية ذ.م.م",
+            "100123456700003",
+        ),
+        |cfg| {
+            cfg.stripe_api_url = stripe;
+            cfg.plugins.key = None; // Stripe Payment Links (one completed session pays the link)
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let today = today().to_string();
+    let bank = co.p("bank");
+    let stock = co.p("stock");
+
+    // --- Phase 0: the company, its team and opening balances (31 October) -----------------------------------
+    co.owner
+        .put(
+            &co.p("tax-settings"),
+            json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 }),
+        )
+        .await;
+    // Khalid approves payments; Omar keeps the books but only views the bank; Fatima audits, without sales.
+    let mut khalid = co.member("خالد الهاشمي", "admin", None).await;
+    let mut omar = co.member("عمر حداد", "accountant", Some(json!({ "bank": "view" }))).await;
+    let mut fatima = co.member("فاطمة الزهراء", "viewer", Some(json!({ "sales": "none" }))).await;
+    let restricted = fatima.fails(StatusCode::FORBIDDEN, "GET", &co.p("invoices"), None).await;
+    assert_eq!(restricted["error"], "area_restricted");
+    fatima.get(&co.p("ledger/reports/trial-balance")).await;
+
+    let acc = co
+        .owner
+        .post(
+            &format!("{bank}/accounts"),
+            json!({ "name": "Emirates NBD Current", "bank": "Emirates NBD", "iban": "AE950210000000693123456",
+                    "bic": "EBILAEAD", "opening_balance": "150000", "opening_date": "2026-11-01" }),
+        )
+        .await;
+    let (acc_id, acc_code) = (id(&acc), acc["ledger_code"].as_str().unwrap().to_string());
+    co.owner
+        .post(
+            &co.p("ledger/journals"),
+            json!({ "date": "2026-10-31", "memo": "Opening balance: paid-up capital",
+                    "lines": [{ "account": acc_code, "debit": "150000" }, { "account": "3000", "credit": "150000" }] }),
+        )
+        .await;
+    let item = |name: &str, desc: &str, sku: &str, hs: &str, price: &str, cost: &str, tracking: &str| {
+        json!({ "name": name, "description": desc, "sku": sku, "item_type": "G", "unit_code": "H87", "price": price,
+                "hs_code": hs, "cost": cost, "track_stock": true, "tracking": tracking, "tax_category": "S" })
+    };
+    let phone = id(&omar
+        .post(
+            &co.p("items"),
+            item(
+                "Samsung Galaxy S26 256GB",
+                "Samsung Galaxy S26 256GB هاتف",
+                "SGS26",
+                "851713",
+                "3500",
+                "2400",
+                "serial",
+            ),
+        )
+        .await);
+    let dates = id(&omar
+        .post(
+            &co.p("items"),
+            item("Medjool dates 5 kg", "تمر مجدول ممتاز 5 كغ", "MDJ5", "080410", "120", "70", "batch"),
+        )
+        .await);
+    let charger = id(&omar
+        .post(
+            &co.p("items"),
+            item("USB-C charger 45W", "شاحن USB-C بقوة 45 واط", "CHG45", "850440", "45", "20", "none"),
+        )
+        .await);
+    omar.post(
+        &co.p(&format!("items/{dates}/movements")),
+        json!({ "kind": "opening", "date": "2026-10-31", "quantity": "300", "unit_cost": "70",
+                "lots": [{ "lot": "DT-2610", "quantity": "300", "expiry": "2029-10-31" }] }),
+    )
+    .await;
+    omar.post(
+        &co.p(&format!("items/{charger}/movements")),
+        json!({ "kind": "opening", "date": "2026-10-31", "quantity": "100", "unit_cost": "20" }),
+    )
+    .await;
+    let espresso = id(&omar
+        .post(
+            &co.p("items"),
+            item(
+                "De'Longhi Dedica espresso machine",
+                "ماكينة إسبريسو ديلونجي",
+                "DLD685",
+                "851671",
+                "1900",
+                "1200",
+                "none",
+            ),
+        )
+        .await);
+    let customer = |name: &str, ar: &str, trn: Option<&str>, city: &str, emirate: Option<&str>, country: &str| {
+        json!({ "kind": "business", "name": name, "legal_name": name, "legal_name_ar": ar, "trn": trn, "tin": trn.map(|t| &t[..10]), "email": "ap@example.ae",
+                "address": { "street": "King Faisal Rd", "city": city, "emirate": emirate, "region": city, "country": country } })
+    };
+    let oasis = id(&omar
+        .post(
+            &co.p("customers"),
+            customer(
+                "Oasis Trading Est",
+                "مؤسسة الواحة للتجارة",
+                Some("100765432100003"),
+                "Abu Dhabi",
+                Some("AUH"),
+                "AE",
+            ),
+        )
+        .await);
+    let horizon = id(&omar
+        .post(
+            &co.p("customers"),
+            customer("Gulf Horizon Trading Co", "شركة الأفق الخليجي للتجارة", None, "Riyadh", None, "SA"),
+        )
+        .await);
+    check_books(&mut omar, &base, &today, "opening balances", Expect::default()).await;
+
+    // --- Phase 1: purchase order → receipt with serials → landed costs (owed until billed) -------------------
+    let samsung = omar
+        .post(
+            &co.p("suppliers"),
+            json!({ "name": "Samsung Gulf Electronics FZE", "trn": "100345678900003", "email": "ar@samsung-gulf.ae",
+                    "country": "AE", "iban": "AE580260001015333439201", "bic": "EBILAEAD" }),
+        )
+        .await;
+    let po = omar
+        .post(
+            &co.p("purchase-orders"),
+            json!({ "supplier": { "name": "Samsung Gulf Electronics FZE", "trn": "100345678900003", "email": "ar@samsung-gulf.ae" },
+                    "issue_date": "2026-11-01", "expected_date": "2026-11-02", "currency": "AED",
+                    "lines": [{ "item_id": phone, "description": "Samsung Galaxy S26 256GB", "quantity": "10", "unit_code": "H87",
+                                "unit_price": "2400", "tax_category": "S" }] }),
+        )
+        .await;
+    let po_url = co.p(&format!("purchase-orders/{}", id(&po)));
+    omar.post(&format!("{po_url}/mark-sent"), json!({})).await;
+    omar.post(
+        &format!("{po_url}/receive"),
+        json!({ "date": "2026-11-02", "lines": [{ "line": 0, "quantity": "10", "lots": serials(1, 10) }] }),
+    )
+    .await;
+    let unbilled = |x: &str| Expect { unbilled: dec(x), ..Expect::default() };
+    check_books(&mut omar, &base, &today, "goods received, not billed", unbilled("24000")).await;
+
+    // Freight to bring them in (paid from the bank on its date) goes into their cost.
+    let freight = id(&omar
+        .post(
+            &co.p("expenses"),
+            json!({ "date": "2026-11-04", "supplier_name": "Aramex Emirates LLC", "supplier_trn": "100456789000003",
+                    "document_number": "AWB-55231", "description": "Inbound freight, Jebel Ali → Al Quoz", "category": "other",
+                    "currency": "AED", "net_amount": "400", "vat_amount": "20", "treatment": "standard" }),
+        )
+        .await);
+    let receipts = omar.get(&format!("{stock}/receipts")).await;
+    let receipt =
+        receipts["receipts"].as_array().unwrap().iter().find(|r| r["item_id"] == phone.as_str()).unwrap().clone();
+    let lc = omar
+        .post(
+            &format!("{stock}/landed-costs"),
+            json!({ "expense_id": freight, "charge": "freight", "method": "quantity", "movement_ids": [receipt["movement_id"]] }),
+        )
+        .await;
+    assert_eq!(lc["lines"][0]["amount"], "400.00", "{lc}");
+    check_books(&mut omar, &base, &today, "landed costs", unbilled("24000")).await;
+
+    // --- Phase 2: quote → sales order → deposit (2400) ----------------------------------------------------------
+    let order_lines = json!([
+        { "description": "Samsung Galaxy S26 256GB", "item_type": "G", "hs_code": "851713", "quantity": "10", "unit_code": "H87",
+          "unit_price": "3500", "tax_category": "S", "item_id": phone },
+        { "description": "Medjool dates 5 kg", "item_type": "G", "hs_code": "080410", "quantity": "200", "unit_code": "H87",
+          "unit_price": "120", "tax_category": "S", "item_id": dates },
+        { "description": "Device setup and staff training", "item_type": "S", "quantity": "1", "unit_code": "C62",
+          "unit_price": "1500", "tax_category": "S" }
+    ]);
+    let quote = omar
+        .post(
+            &co.p("quotes"),
+            json!({ "customer_id": oasis, "issue_date": "2026-11-02", "due_date": "2026-11-30", "currency": "AED",
+                    "payment_means": "30", "transaction_flags": "00000000", "lines": order_lines }),
+        )
+        .await;
+    let so = omar.post(&co.p(&format!("quotes/{}/order", id(&quote))), json!({})).await["order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let o = co.p(&format!("sales-orders/{so}"));
+    omar.post(&format!("{o}/status"), json!({ "status": "confirmed" })).await;
+    let dep = omar.post(&format!("{o}/deposit"), json!({ "percent": "20" })).await["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dep_doc = issue_on(&mut omar, &base, &dep, "2026-11-03").await;
+    assert_eq!(
+        (dep_doc["totals"]["tax_exclusive"].as_str(), dep_doc["totals"]["tax_inclusive"].as_str()),
+        (Some("12100.00"), Some("12705.00"))
+    );
+    check_books(&mut omar, &base, &today, "deposit invoiced", unbilled("24000")).await;
+
+    // --- Phase 3: partial deliveries with serials and batches → invoices -----------------------------------------
+    let dn1 = omar
+        .post(
+            &format!("{o}/deliver"),
+            json!({ "date": "2026-11-05", "deliver": true, "lines": [
+                { "line": 0, "quantity": "6", "lots": serials(1, 6) },
+                { "line": 1, "quantity": "120", "lots": [{ "lot": "DT-2610", "quantity": "120" }] } ] }),
+        )
+        .await;
+    assert_eq!(dn1["status"], "delivered", "{dn1}");
+    let inv1 = omar.post(&format!("{o}/invoice"), json!({})).await["invoice_id"].as_str().unwrap().to_string();
+    let inv1_doc = issue_on(&mut omar, &base, &inv1, "2026-11-06").await;
+    // 6 × 3,500 + 120 × 120 + 1,500 − 12,100 advance = 24,800 net.
+    assert_eq!(inv1_doc["totals"]["tax_inclusive"], "26040.00", "{inv1_doc}");
+    assert_eq!(inv1_doc["supply_date"], "2026-11-05");
+    check_books(&mut omar, &base, &today, "first delivery invoiced", unbilled("24000")).await;
+
+    let dn2 = omar
+        .post(
+            &format!("{o}/deliver"),
+            json!({ "date": "2026-11-12", "deliver": true, "lines": [
+                { "line": 0, "quantity": "4", "lots": serials(7, 4) },
+                { "line": 1, "quantity": "80", "lots": [{ "lot": "DT-2610", "quantity": "80" }] } ] }),
+        )
+        .await;
+    assert_eq!(dn2["status"], "delivered", "{dn2}");
+    let inv2 = omar.post(&format!("{o}/invoice"), json!({})).await["invoice_id"].as_str().unwrap().to_string();
+    let inv2_doc = issue_on(&mut omar, &base, &inv2, "2026-11-13").await;
+    assert_eq!(inv2_doc["totals"]["tax_inclusive"], "24780.00", "{inv2_doc}");
+    let order = omar.get(&o).await;
+    assert_eq!((order["delivered"].as_str(), order["invoiced"].as_str()), (Some("full"), Some("full")), "{order}");
+    check_books(&mut omar, &base, &today, "order delivered and invoiced", unbilled("24000")).await;
+
+    // --- Phase 4: the supplier's bill (paid later through a batch) --------------------------------------------
+    let billed =
+        omar.post(&format!("{po_url}/bill"), json!({ "date": "2026-11-08", "document_number": "SGE-INV-7781" })).await;
+    let bill = id(&billed["expense"]);
+    let bill_url = co.p(&format!("expenses/{bill}"));
+    let mut b = omar.get(&bill_url).await;
+    (b["paid_at"], b["payment_method"]) = (json!("2030-12-31"), json!("bank_transfer"));
+    let b = omar.put(&bill_url, b).await;
+    assert_eq!(b["totals"]["total_aed"], "25200.00");
+    check_books(&mut omar, &base, &today, "supplier bill", Expect::default()).await;
+
+    // Espresso machines from Italy, in EUR: received at the order's rate, billed (reverse charge), paid later.
+    let eur = omar
+        .post(
+            &co.p("purchase-orders"),
+            json!({ "supplier": { "name": "De'Longhi Appliances S.r.l.", "country": "IT", "email": "export@delonghi.it" },
+                    "issue_date": "2026-11-09", "currency": "EUR", "exchange_rate": "4.0123",
+                    "lines": [{ "item_id": espresso, "description": "De'Longhi Dedica EC685", "quantity": "5", "unit_code": "H87",
+                                "unit_price": "300", "tax_category": "S" }] }),
+        )
+        .await;
+    let eur_url = co.p(&format!("purchase-orders/{}", id(&eur)));
+    omar.post(&format!("{eur_url}/mark-sent"), json!({})).await;
+    omar.post(&format!("{eur_url}/receive"), json!({ "date": "2026-11-14" })).await;
+    check_books(&mut omar, &base, &today, "EUR goods received", unbilled("6018.45")).await;
+    let billed =
+        omar.post(&format!("{eur_url}/bill"), json!({ "date": "2026-11-15", "document_number": "DL-2026-8841" })).await;
+    assert_eq!(
+        (billed["expense"]["treatment"].as_str(), billed["expense"]["vat_amount"].as_str()),
+        (Some("reverse_charge"), Some("75.00"))
+    );
+    let eur_bill = co.p(&format!("expenses/{}", id(&billed["expense"])));
+    let mut b = omar.get(&eur_bill).await;
+    (b["paid_at"], b["payment_method"]) = (json!("2030-12-31"), json!("bank_transfer"));
+    omar.put(&eur_bill, b).await;
+    check_books(&mut omar, &base, &today, "EUR bill", Expect::default()).await;
+
+    // --- Phase 5: a USD export (zero rated) and its credit note; a USD purchase (reverse charge) --------------
+    let usd = omar
+        .post(
+            &co.p("invoices"),
+            json!({ "kind": "invoice", "customer_id": horizon, "issue_date": "2026-11-18", "due_date": "2026-12-18",
+                    "currency": "USD", "exchange_rate": "3.6725", "payment_means": "30", "transaction_flags": "00000001",
+                    "lines": [{ "description": "USB-C charger 45W", "item_type": "G", "hs_code": "850440", "quantity": "60",
+                                "unit_code": "H87", "unit_price": "12", "tax_category": "Z", "item_id": charger }] }),
+        )
+        .await;
+    let usd_id = id(&usd);
+    omar.post(&co.p(&format!("invoices/{usd_id}/issue")), json!({})).await;
+    let cn = omar.post(&co.p(&format!("invoices/{usd_id}/credit-note")), json!({})).await;
+    let cn_url = co.p(&format!("invoices/{}", id(&cn)));
+    let mut c = cn.clone();
+    c["issue_date"] = json!("2026-11-25");
+    c["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+    c["lines"] = json!([{ "description": "Volume discount 10%", "item_type": "G", "hs_code": "850440", "quantity": "1",
+                          "unit_code": "H87", "unit_price": "72", "tax_category": "Z" }]);
+    omar.put(&cn_url, c).await;
+    omar.post(&format!("{cn_url}/issue"), json!({})).await;
+    omar.post(
+        &co.p("expenses"),
+        json!({ "date": "2026-11-10", "supplier_name": "Shopify International Ltd", "supplier_country": "IE",
+                "document_number": "SHOP-118822", "description": "Online store subscription", "category": "software",
+                "currency": "USD", "exchange_rate": "3.6725", "net_amount": "299", "vat_amount": "14.95",
+                "treatment": "reverse_charge" }),
+    )
+    .await;
+    check_books(&mut omar, &base, &today, "USD sale, credit note and purchase", Expect::default()).await;
+
+    // --- Phase 6: a return (serial back in stock), credit applied; the online payment ------------------------------
+    let ret = omar.post(&co.p(&format!("invoices/{inv1}/credit-note")), json!({})).await;
+    let ret_url = co.p(&format!("invoices/{}", id(&ret)));
+    let mut r = ret.clone();
+    r["issue_date"] = json!("2026-11-09");
+    r["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    let phone_line = r["lines"].as_array().unwrap().iter().find(|l| l["item_id"] == phone.as_str()).unwrap().clone();
+    let mut back = phone_line.clone();
+    back["quantity"] = json!("1");
+    back["lots"] = json!([{ "lot": "SGS26-0003", "quantity": "1" }]);
+    let mut boxes = r["lines"].as_array().unwrap().iter().find(|l| l["item_id"] == dates.as_str()).unwrap().clone();
+    boxes["quantity"] = json!("2");
+    boxes["lots"] = json!([{ "lot": "DT-2610", "quantity": "2" }]);
+    r["lines"] = json!([back, boxes]);
+    omar.put(&ret_url, r).await;
+    let returned = omar.post(&format!("{ret_url}/issue"), json!({})).await;
+    assert_eq!(returned["totals"]["tax_inclusive"], "3927.00", "{returned}");
+    let trace = omar.get(&format!("{stock}/lots/trace?item_id={phone}&lot=SGS26-0003")).await;
+    assert_eq!(trace["on_hand"], "1", "the returned phone is back: {trace}");
+    let trace = omar.get(&format!("{stock}/lots/trace?item_id={dates}&lot=DT-2610")).await;
+    assert_eq!(trace["on_hand"], "102", "300 − 200 delivered + 2 returned: {trace}");
+    // Issued against an unpaid invoice, the credit note settles that much of it.
+    assert_eq!(returned["payments"][0]["applied_with"], inv1.as_str(), "{returned}");
+    assert_eq!(omar.get(&co.p(&format!("invoices/{inv1}"))).await["totals"]["due"], "22113.00");
+
+    co.owner.put(&co.p("payment-settings"), json!({ "provider": "stripe", "secret_key": "rk_test_123" })).await;
+    let link = omar.post(&co.p(&format!("invoices/{inv2}/payment-link")), json!({})).await;
+    assert_eq!(link["online_payment"]["active"], true, "{link}");
+    paid.lock()
+        .unwrap()
+        .push(json!({ "id": "cs_1", "payment_link": "plink_1", "payment_status": "paid", "status": "complete",
+        "amount_total": 2_478_000, "currency": "aed", "payment_intent": "pi_1", "created": 1_794_823_200 }));
+    assert_eq!(omar.post(&co.p("payments/sync"), json!({})).await["recorded"], 1);
+    let inv2_paid = omar.get(&co.p(&format!("invoices/{inv2}"))).await;
+    assert_eq!(
+        (inv2_paid["payment_status"].as_str(), inv2_paid["payments"][0]["date"].as_str()),
+        (Some("paid"), Some("2026-11-16"))
+    );
+    check_books(&mut omar, &base, &today, "return and online payment", Expect::default()).await;
+
+    // --- Phase 7: stock count with a shortage --------------------------------------------------------------
+    let main = omar.get(&format!("{stock}/locations")).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let count = omar
+        .post(&format!("{stock}/counts"), json!({ "location_id": main, "date": "2026-11-26", "item_ids": [charger] }))
+        .await;
+    assert_eq!(count["lines"][0]["expected"], "40", "{count}");
+    let count_url = format!("{stock}/counts/{}", id(&count));
+    omar.put(&count_url, json!({ "lines": [{ "item_id": charger, "counted": "38" }] })).await;
+    omar.post(&format!("{count_url}/submit"), json!({})).await;
+    omar.fails(StatusCode::FORBIDDEN, "POST", &format!("{count_url}/approve"), Some(json!({}))).await;
+    khalid.post(&format!("{count_url}/approve"), json!({})).await;
+    let t = check_books(&mut omar, &base, &today, "stock count", Expect::default()).await;
+    assert_eq!(t.get("5100"), dec("40"), "two chargers short at AED 20");
+
+    // --- Phase 8: the November statement, reconciled (Omar only views the bank) ------------------------------
+    let (csv, closing) = statement(
+        dec("150000"),
+        &[
+            ("03/11/2026", "TT FROM OASIS TRADING EST ADVANCE", "TT-1103", "12705.00"),
+            ("04/11/2026", "ARAMEX EMIRATES AWB-55231", "DD-1104", "-420.00"),
+            ("10/11/2026", "SHOPIFY* SUBSCRIPTION USD 299.00", "CARD-1110", "-1098.08"),
+            ("17/11/2026", "STRIPE PAYOUT PO-8812", "STR-1117", "24780.00"),
+            ("20/11/2026", "TT FROM OASIS TRADING EST INV", "TT-1120", "22113.00"),
+            ("30/11/2026", "MONTHLY ACCOUNT FEE", "FEE-1130", "-52.50"),
+        ],
+    );
+    let import = json!({ "content": csv, "filename": "enbd-november.csv" });
+    let denied = omar
+        .fails(StatusCode::FORBIDDEN, "POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import.clone()))
+        .await;
+    assert_eq!(denied["error"], "area_restricted");
+    let imported = co.owner.post(&format!("{bank}/accounts/{acc_id}/import"), import).await;
+    assert_eq!(imported["imported"], 6, "{imported}");
+    let m = |kind: &str, id: &str| json!({ "links": [{ "kind": kind, "id": id }] });
+    for (r, body) in
+        [("TT-1103", m("invoice", &dep)), ("DD-1104", m("expense", &freight)), ("TT-1120", m("invoice", &inv1))]
+    {
+        let l = line(&mut co.owner, &bank, &acc_id, r).await;
+        co.owner.post(&format!("{bank}/transactions/{l}/match"), body).await;
+    }
+    let shopify = co.owner.get(&co.p("expenses")).await;
+    let shopify = id(shopify.as_array().unwrap().iter().find(|e| e["document_number"] == "SHOP-118822").unwrap());
+    let l = line(&mut co.owner, &bank, &acc_id, "CARD-1110").await;
+    co.owner.post(&format!("{bank}/transactions/{l}/match"), m("expense", &shopify)).await;
+    // The card payment was booked when Stripe reported it: the payout is already in the books.
+    let l = line(&mut co.owner, &bank, &acc_id, "STR-1117").await;
+    co.owner.post(&format!("{bank}/transactions/{l}/ignore"), json!({ "ignored": true })).await;
+    let l = line(&mut co.owner, &bank, &acc_id, "FEE-1130").await;
+    co.owner
+        .post(&format!("{bank}/transactions/{l}/categorise"), json!({ "account": "7100", "note": "Account fee" }))
+        .await;
+    assert_eq!(closing, dec("208027.42"));
+    check_bank(&mut omar, &base, &acc_id, &today, closing, "November reconciled").await;
+    check_books(&mut omar, &base, &today, "November reconciled", Expect::default()).await;
+
+    // --- Phase 9: the November VAT return: prepared, reconciled, approved and filed; the books closed ---------------
+    let f = check_vat(&mut omar, &base, "2026-11-01", "2026-11-30", "November VAT").await;
+    // Dubai: 12,100 + 24,800 + 23,600 − 3,740 returned = 56,760; export 2,644.20 − 264.42; Shopify and the
+    // Italian supplier self-assessed (a foreign supplier's bill is booked as reverse charge, docs/PURCHASING.md).
+    assert_eq!(vat_box(&f, "1b"), (dec("56760"), dec("2838"), Decimal::ZERO));
+    assert_eq!(vat_box(&f, "4").0, dec("2379.78"));
+    assert_eq!(vat_box(&f, "3"), (dec("7116.53"), dec("355.82"), Decimal::ZERO));
+    assert_eq!(vat_box(&f, "10").1, dec("355.82"));
+    assert_eq!(vat_box(&f, "9").1, dec("1220"), "the phones' bill and the freight");
+    assert_eq!(vat_box(&f, "14").1, dec("1618"));
+    omar.fails(StatusCode::FORBIDDEN, "POST", &co.p("filings/vat/2026-11-01/approve"), Some(json!({}))).await;
+    let filed = file_vat(&mut co.owner, &base, "2026-11-01", "FTA-VAT-202611-0042", "2026-12-10").await;
+    assert_eq!(filed["status"], "filed");
+    khalid.put(&co.p("ledger/settings"), json!({ "books_closed_until": "2026-11-30" })).await;
+    let late = omar
+        .fails(
+            StatusCode::CONFLICT,
+            "POST",
+            &co.p("expenses"),
+            Some(json!({ "date": "2026-11-28", "supplier_name": "DEWA", "supplier_trn": "100222333444003", "document_number": "DW-1128",
+                         "description": "Electricity", "category": "utilities", "currency": "AED", "net_amount": "800",
+                         "vat_amount": "40", "treatment": "standard" })),
+        )
+        .await;
+    assert_eq!(late["error"], "period_locked");
+    let late = omar
+        .fails(
+            StatusCode::CONFLICT,
+            "POST",
+            &co.p(&format!("invoices/{usd_id}/payments")),
+            Some(json!({ "date": "2026-11-29", "amount": "100", "method": "30" })),
+        )
+        .await;
+    assert_eq!(late["error"], "period_locked");
+    check_books(&mut omar, &base, &today, "VAT filed, books closed", Expect::default()).await;
+
+    // --- Phase 10: the supplier is paid through a batch (maker-checker), the bank shows its debit ---------------
+    co.owner.put(&co.p("payment-batches/settings"), json!({ "approval_threshold_aed": "10000" })).await;
+    let due = omar.get(&co.p(&format!("payment-batches/bills?account_id={acc_id}"))).await;
+    let row = due["bills"].as_array().unwrap().iter().find(|b| b["id"] == bill.as_str()).unwrap().clone();
+    assert_eq!(
+        (row["amount"].as_str(), row["ready"].as_bool(), row["supplier_id"].as_str()),
+        (Some("25200.00"), Some(true), Some(id(&samsung).as_str()))
+    );
+    let batches = co.p("payment-batches");
+    let batch =
+        omar.post(&batches, json!({ "account_id": acc_id, "execution_date": today, "expense_ids": [bill] })).await;
+    let batch_id = id(&batch);
+    assert_eq!(batch["status"], "pending", "above the owner's amount: {batch}");
+    omar.fails(StatusCode::FORBIDDEN, "POST", &format!("{batches}/{batch_id}/approve"), None).await;
+    khalid.post(&format!("{batches}/{batch_id}/approve"), json!({})).await;
+    let (status, xml) = khalid.call("GET", &format!("{batches}/{batch_id}/file?format=pain001"), None).await;
+    assert!(status.is_success() && xml.as_str().unwrap().contains("<CtrlSum>25200.00</CtrlSum>"), "{xml}");
+    khalid.post(&format!("{batches}/{batch_id}/mark-sent"), json!({})).await;
+    check_books(&mut omar, &base, &today, "batch sent, not yet paid", Expect::default()).await;
+    let day = today.split('-').rev().collect::<Vec<_>>().join("/");
+    let (csv, closing) = statement(closing, &[(&day, "BULK PAYMENT PAY-00001 SAMSUNG GULF", "BULK-1", "-25200.00")]);
+    co.owner
+        .post(&format!("{bank}/accounts/{acc_id}/import"), json!({ "content": csv, "filename": "enbd-today.csv" }))
+        .await;
+    let l = line(&mut co.owner, &bank, &acc_id, "BULK-1").await;
+    let sugg = co.owner.get(&format!("{bank}/transactions/{l}/suggestions")).await;
+    assert_eq!((sugg[0]["kind"].as_str(), sugg[0]["id"].as_str()), (Some("batch"), Some(batch_id.as_str())), "{sugg}");
+    co.owner.post(&format!("{bank}/transactions/{l}/match"), m("batch", &batch_id)).await;
+    assert_eq!(omar.get(&format!("{batches}/{batch_id}")).await["status"], "paid");
+    // Matched by mistake and undone: the bill is owed again, the batch sent; then matched for good.
+    co.owner.post(&format!("{bank}/transactions/{l}/reset"), json!({})).await;
+    assert_eq!(omar.get(&format!("{batches}/{batch_id}")).await["status"], "sent");
+    check_books(&mut omar, &base, &today, "batch match undone", Expect::default()).await;
+    co.owner.post(&format!("{bank}/transactions/{l}/match"), m("batch", &batch_id)).await;
+    check_bank(&mut omar, &base, &acc_id, &today, closing, "supplier paid").await;
+    let t = check_books(&mut omar, &base, &today, "supplier paid", Expect::default()).await;
+    assert_eq!(t.get("2000"), dec("-6018.45"), "only the Italian bill is still owed (net: its VAT is self-assessed)");
+    assert_eq!(t.get("2400"), Decimal::ZERO, "the advance was deducted in full");
+    // What is still open: the Saudi customer's USD 648 at 3.6725.
+    assert_eq!(t.get("1100"), dec("2379.78"));
+    // December's payments leave the filed November return as it was approved.
+    let after = omar.get(&co.p("filings/vat/2026-11-01")).await;
+    assert_eq!((after["vat"].clone(), after["changed_since_approval"].as_bool()), (f["vat"].clone(), Some(false)));
+}

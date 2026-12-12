@@ -1,0 +1,22 @@
+//! Business scenarios end to end: companies used through the API the way UAE businesses use them, many modules
+//! at once, with the accounting invariants checked after every phase (`scenarios/support.rs`).
+//! `DATABASE_URL_TEST=postgres://… cargo test --test scenarios` (skipped when unset).
+
+mod common;
+#[path = "scenarios/support.rs"]
+mod support;
+
+#[path = "scenarios/agency.rs"]
+mod agency;
+#[path = "scenarios/backup.rs"]
+mod backup;
+#[path = "scenarios/concurrency.rs"]
+mod concurrency;
+#[path = "scenarios/hr.rs"]
+mod hr;
+#[path = "scenarios/retail.rs"]
+mod retail;
+#[path = "scenarios/services.rs"]
+mod services;
+#[path = "scenarios/trading.rs"]
+mod trading;

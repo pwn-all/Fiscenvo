@@ -1043,13 +1043,23 @@ pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInp
     Ok((s, customer))
 }
 
+/// A draft's new fields and the `updated_at` the editor read them at (optional).
+#[derive(Deserialize)]
+pub struct DraftEdit {
+    #[serde(flatten)]
+    pub input: InvoiceInput,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
 pub async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut input): Input<InvoiceInput>,
+    Input(edit): Input<DraftEdit>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    let (mut input, version) = (edit.input, v::version(&edit.updated_at)?);
     normalize(&mut input);
     let fx_source = vat_rate(&st, &ctx, &mut input).await?;
     validate(&input)?;
@@ -1066,6 +1076,8 @@ pub async fn update(
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     s.doc.input = input;
     s.doc.fx_source = fx_source;
+    // Saved against the version the editor read: another member's save since is not overwritten (409).
+    s.updated_at = version.unwrap_or(s.updated_at);
     save(&st, &ctx, &mut s).await?;
     ctx.audit(&st.db, "invoice.draft_updated", json!({ "invoice_id": id })).await;
     if s.kind != "self_billed" {

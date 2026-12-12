@@ -1,0 +1,435 @@
+//! Scenario 2: a services company. A Dubai consultancy that also lets a residential flat (exempt) recovers
+//! input tax by attribution through 2025, gets its yearly partial exemption correction in the first return of
+//! 2026, computes Corporate Tax for 2025 (9% against Small Business Relief), then runs a month of projects with
+//! time tracking, a foreign-currency retainer billed ahead, an order deposit, recurring invoices and employee
+//! expense claims reimbursed through the bank.
+
+use axum::http::StatusCode;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use crate::support::*;
+
+const TRN_LOGISTICS: &str = "100765432100003";
+const TRN_SUPPLIER: &str = "100222333444003";
+const TRN_HOTEL: &str = "100333444555003";
+
+fn line(desc: &str, qty: &str, price: &str, tax: &str) -> Value {
+    let mut l = json!({ "description": desc, "item_type": "S", "quantity": qty, "unit_code": "C62", "unit_price": price,
+                        "tax_category": tax });
+    if tax == "E" {
+        l["exemption_code"] = json!("DL8.46.2"); // residential rent
+    }
+    l
+}
+
+fn invoice(customer: &Value, date: &str, currency: &str, lines: Value) -> Value {
+    json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": currency,
+            "payment_means": "30", "transaction_flags": "00000000", "lines": lines })
+}
+
+/// Creates and issues an invoice; returns it as issued.
+async fn issue(u: &mut User, base: &str, body: Value) -> Value {
+    let d = u.post(&format!("{base}/invoices"), body).await;
+    issue_draft(u, base, d["id"].as_str().unwrap()).await
+}
+
+async fn issue_draft(u: &mut User, base: &str, id: &str) -> Value {
+    u.post(&format!("{base}/invoices/{id}/issue"), json!({})).await
+}
+
+/// A standard-rated purchase from a UAE supplier, paid on its date unless `paid_at` says otherwise.
+fn purchase(date: &str, desc: &str, category: &str, net: &str, vat: &str, attribution: &str) -> Value {
+    json!({ "date": date, "supplier_name": "Gulf Business Services LLC", "supplier_trn": TRN_SUPPLIER,
+            "supplier_country": "AE", "document_number": format!("GBS-{date}-{net}"), "description": desc,
+            "category": category, "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard",
+            "recoverable_percent": "100", "attribution": attribution })
+}
+
+#[tokio::test]
+async fn services_company_year() {
+    let Some(mut co) =
+        Co::start("عائشة المنصوري", profile("Al Noor Consulting LLC", "النور للاستشارات ذ.م.م", "100123456700003"))
+            .await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+
+    // --- Setup: monthly VAT (tax years are calendar years), exempt supplies, the team ---------------------
+    co.owner
+        .put(
+            &p("tax-settings"),
+            json!({ "vat_period_months": 1, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 }),
+        )
+        .await;
+    co.owner.put(&p("tax-settings/recovery"), json!({ "exempt_supplies": true })).await;
+    // Omar keeps the books but only looks at the bank; Layla consults and logs her time; Khalid claims expenses.
+    let mut omar = co.member("Omar Haddad عمر حداد", "accountant", Some(json!({ "bank": "view" }))).await;
+    let mut layla = co.member("Layla Al Suwaidi ليلى السويدي", "viewer", None).await;
+    let mut khalid = co.member("Khalid Rahman خالد رحمن", "employee", None).await;
+    // The general account takes payments recorded by hand (1010); the statement account is reconciled (1011).
+    co.owner.post(&p("bank/accounts"), json!({ "name": "Mashreq Business", "opening_balance": "0" })).await;
+
+    let logistics = omar
+        .post(
+            &p("customers"),
+            json!({ "kind": "business", "name": "Emirates Logistics", "legal_name": "Emirates Logistics LLC",
+                    "legal_name_ar": "الإمارات للخدمات اللوجستية ذ.م.م", "trn": TRN_LOGISTICS, "email": "ap@emlog.ae",
+                    "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } }),
+        )
+        .await;
+    let tenant = omar
+        .post(
+            &p("customers"),
+            json!({ "kind": "individual", "name": "Mariam Al Falasi مريم الفلاسي",
+                    "address": { "street": "Marina Walk", "city": "Dubai", "emirate": "DXB", "country": "AE" } }),
+        )
+        .await;
+    let bavaria = omar
+        .post(
+            &p("customers"),
+            json!({ "kind": "business", "name": "Bavaria Engineering", "legal_name": "Bavaria Engineering GmbH",
+                    "peppol_endpoint": "9900000099",
+                    "address": { "street": "Leopoldstrasse 1", "city": "Munich", "region": "Bavaria", "country": "DE" } }),
+        )
+        .await;
+
+    // --- Phase 1: the 2025 tax year with taxable and exempt supplies ------------------------------------
+    // March: input tax 2,000 taxable, 500 exempt, 1,000 shared → 2,000 / 2,500 = 80% of 1,000 recovered.
+    let march = issue(
+        &mut omar,
+        &base,
+        invoice(&logistics, "2025-03-10", "AED", json!([line("Warehouse process review", "1", "100000", "S")])),
+    )
+    .await;
+    let rent = issue(
+        &mut omar,
+        &base,
+        invoice(&tenant, "2025-03-01", "AED", json!([line("Flat 1204 rent, 2025", "1", "30000", "E")])),
+    )
+    .await;
+    for (net, vat, attr, desc) in [
+        ("40000", "2000", "taxable", "Subcontracted analysts"),
+        ("10000", "500", "exempt", "Flat 1204 maintenance"),
+        ("20000", "1000", "residual", "Office rent Q1"),
+    ] {
+        omar.post(&p("expenses"), purchase("2025-03-20", desc, "professional_fees", net, vat, attr)).await;
+    }
+    // September: 300 taxable, 700 exempt, 1,000 shared less a 50 credit note on March's rent (recovered at 80%
+    // there) → 30% of 950. A USD project for Bavaria (zero-rated export).
+    for (net, vat, attr, desc) in [
+        ("6000", "300", "taxable", "Software licences"),
+        ("14000", "700", "exempt", "Flat 1204 refurbishment"),
+        ("20000", "1000", "residual", "Office rent Q3"),
+    ] {
+        omar.post(&p("expenses"), purchase("2025-09-15", desc, "office", net, vat, attr)).await;
+    }
+    let mut rebate = purchase("2025-09-18", "Rent rebate on Q1", "professional_fees", "1000", "50", "residual");
+    rebate["credit_note"] = json!(true);
+    rebate["original_document"] = json!("GBS-2025-03-20-20000");
+    rebate["document_number"] = json!("GBS-CN-7");
+    omar.post(&p("expenses"), rebate).await;
+    let usd = issue(
+        &mut omar,
+        &base,
+        json!({ "kind": "invoice", "customer_id": bavaria["id"], "issue_date": "2025-09-25", "currency": "USD",
+                "exchange_rate": "3.6725", "payment_means": "30", "transaction_flags": "00000001",
+                "lines": [line("Plant digitisation study", "1", "150000", "Z")] }),
+    )
+    .await;
+    assert_eq!(usd["totals"]["tax_inclusive_aed"], "550875.00");
+    // Paid: March's invoice and the rent in full, the USD study half.
+    for (inv, amount, date) in
+        [(&march, "105000", "2025-04-05"), (&rent, "30000", "2025-03-01"), (&usd, "75000", "2025-10-20")]
+    {
+        omar.post(
+            &p(&format!("invoices/{}/payments", id(inv))),
+            json!({ "date": date, "amount": amount, "method": "30" }),
+        )
+        .await;
+    }
+    let as_2025 = "2025-12-31";
+    check_books(&mut omar, &base, as_2025, "2025 trading", Expect::default()).await;
+
+    let m = check_vat(&mut omar, &base, "2025-03-01", "2025-03-31", "March 2025").await;
+    let r = &m["vat"]["recovery"];
+    assert_eq!((d(&r["percent"]), d(&r["recoverable"])), (dec("80"), dec("800")), "{r}");
+    assert_eq!(vat_box(&m, "1b"), (dec("100000"), dec("5000"), dec("0")));
+    assert_eq!(vat_box(&m, "5").0, dec("30000"), "exempt rent");
+    assert_eq!(vat_box(&m, "9"), (dec("56000"), dec("2800"), dec("0")), "40,000 + 80% of 20,000; 2,000 + 800");
+    let s = check_vat(&mut omar, &base, "2025-09-01", "2025-09-30", "September 2025").await;
+    assert_eq!(d(&s["vat"]["recovery"]["percent"]), dec("30"));
+    assert_eq!(vat_box(&s, "4").0, dec("550875"), "zero-rated export of services");
+    assert_eq!(d(&s["vat"]["recovery"]["recoverable"]), dec("285"), "30% of 950");
+    assert_eq!(vat_box(&s, "9"), (dec("11700"), dec("585"), dec("0")), "6,000 + 30% of 19,000; 300 + 285");
+    for (start, reference) in [("2025-03-01", "FTA-VAT-2025-03"), ("2025-09-01", "FTA-VAT-2025-09")] {
+        let f = file_vat(&mut co.owner, &base, start, reference, "2025-10-25").await;
+        assert_eq!(f["status"], "filed");
+    }
+    // Filed periods are locked.
+    let late = purchase("2025-03-25", "Late invoice", "office", "100", "5", "taxable");
+    let err = omar.fails(StatusCode::CONFLICT, "POST", &p("expenses"), Some(late)).await;
+    assert_eq!(err["error"], "period_locked");
+    let t = tb(&mut omar, &base, as_2025).await;
+    assert_eq!(t.get("7260"), dec("865"), "200 not recovered in March, 665 in September");
+
+    // --- Phase 2: the yearly correction in January 2026's return -----------------------------------------
+    // The year: 2,300 / 3,500 = 65.7% → 66% of 1,950 = 1,287 against 1,085 recovered: 202 more.
+    omar.post(&p("expenses"), purchase("2026-01-12", "Office rent Jan", "rent", "8000", "400", "residual")).await;
+    let jan = check_vat(&mut omar, &base, "2026-01-01", "2026-01-31", "January 2026 with the wash-up").await;
+    let w = &jan["vat"]["recovery"]["annual"];
+    assert_eq!(
+        [&w["percent"], &w["recovered"], &w["recoverable"], &w["adjustment"]].map(d),
+        [dec("66"), dec("1085"), dec("1287"), dec("202")],
+        "{w}"
+    );
+    assert_eq!(vat_box(&jan, "9").2, dec("202"));
+    let before = tb(&mut omar, &base, "2025-12-31").await;
+    let after = tb(&mut omar, &base, "2026-01-01").await;
+    assert_eq!(before.get("7260") - after.get("7260"), dec("202"), "the correction posts on the next year's first day");
+    check_books(&mut omar, &base, "2026-01-31", "wash-up", Expect::default()).await;
+
+    // --- Phase 3: Corporate Tax for 2025, at 9% and with Small Business Relief ----------------------------
+    let ct = p("filings/ct/2025-01-01");
+    let c = omar.get(&ct).await["ct"].clone();
+    let pl = omar.get(&p("ledger/reports/profit-and-loss?from=2025-01-01&to=2025-12-31")).await;
+    assert_eq!(
+        d(&c["accounting_profit"]),
+        d(&pl["net_profit"]) + d(&pl["corporate_tax"]),
+        "CT starts from the books: {c}"
+    );
+    // 680,875 revenue less 109,000 net costs, 1,200 exempt-only input tax and 865 unrecovered residual tax.
+    assert_eq!(d(&c["accounting_profit"]), dec("569810"), "{c}");
+    assert_eq!(d(&c["tax_due"]), dec("17532.90"), "9% × (569,810 − 375,000)");
+    assert_eq!(c["sbr_eligible"], true, "revenue under AED 3m");
+    let c = co.owner.put(&ct, json!({ "sbr_elected": true, "adjustments": {} })).await["ct"].clone();
+    assert_eq!((d(&c["tax_due"]), d(&c["tax_without_sbr"])), (dec("0"), dec("17532.90")), "{c}");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        co.owner.post(&format!("{ct}/confirm"), json!({ "item": item })).await;
+    }
+    co.owner.post(&format!("{ct}/approve"), json!({})).await;
+    let filed = co
+        .owner
+        .post(&format!("{ct}/mark-filed"), json!({ "reference": "FTA-CT-2025", "filed_at": "2026-06-30" }))
+        .await;
+    assert_eq!(filed["status"], "filed");
+    check_books(&mut omar, &base, "2026-06-30", "Corporate Tax filed", Expect::default()).await;
+
+    // --- Phase 4: November 2026, projects and time ----------------------------------------------------
+    let erp = omar
+        .post(
+            &p("projects"),
+            json!({ "name": "ERP rollout", "code": "EL-ERP", "customer_id": logistics["id"], "billing": "project_rate",
+                    "hourly_rate": "450", "budget_hours": "40",
+                    "members": [{ "user_id": co.owner.id, "cost_rate": "250" }, { "user_id": layla.id, "cost_rate": "150" }] }),
+        )
+        .await;
+    let erp_id = id(&erp);
+    // Layla fills her own week in the timesheet and logs a workshop; the owner logs the steering meeting.
+    for (date, minutes) in [("2026-11-02", 240), ("2026-11-03", 180)] {
+        layla.put(&p("timesheet"), json!({ "project_id": erp_id, "date": date, "minutes": minutes })).await;
+    }
+    let week = layla.get(&p("timesheet?week=2026-11-02")).await;
+    assert_eq!(week["minutes"], 420, "{week}");
+    layla
+        .post(
+            &p("time-entries"),
+            json!({ "project_id": erp_id, "date": "2026-11-04", "minutes": 120, "task": "Workshop" }),
+        )
+        .await;
+    co.owner
+        .post(
+            &p("time-entries"),
+            json!({ "project_id": erp_id, "date": "2026-11-05", "minutes": 300, "task": "Steering" }),
+        )
+        .await;
+    // A viewer logs time but does not bill it.
+    layla.fails(StatusCode::FORBIDDEN, "POST", &p(&format!("projects/{erp_id}/invoice")), Some(json!({}))).await;
+    let detail = omar.get(&p(&format!("projects/{erp_id}"))).await;
+    assert_eq!(
+        (d(&detail["figures"]["unbilled_hours"]), d(&detail["figures"]["unbilled_time"])),
+        (dec("14"), dec("6300"))
+    );
+    let entries: Vec<Value> = detail["entries"].as_array().unwrap().iter().map(|e| e["id"].clone()).collect();
+    let billed = omar
+        .post(&p(&format!("projects/{erp_id}/invoice")), json!({ "entry_ids": entries, "issue_date": "2026-11-10" }))
+        .await;
+    let erp_inv = issue_draft(&mut omar, &base, &id(&billed)).await;
+    assert_eq!(erp_inv["totals"]["tax_inclusive"], "6615.00");
+    let f = omar.get(&p(&format!("projects/{erp_id}"))).await["figures"].clone();
+    assert_eq!(
+        [&f["revenue"], &f["time_cost"], &f["margin"]].map(d),
+        [dec("6300"), dec("2600"), dec("3700")],
+        "9 h × 150 + 5 h × 250 of cost: {f}"
+    );
+    check_books(&mut omar, &base, "2026-11-30", "project billed", Expect::default()).await;
+
+    // --- Recurring support invoices, October and November --------------------------------------------
+    let schedule = omar
+        .post(
+            &p("recurring"),
+            json!({ "name": "Support retainer", "frequency": "monthly", "interval": 1, "start_date": "2026-10-01",
+                    "end_date": "2026-11-30", "auto_issue": true, "auto_send": false, "send_to": [],
+                    "template": invoice(&logistics, "2026-10-01", "AED", json!([line("Monthly support", "1", "5000", "S")])) }),
+        )
+        .await;
+    // Automation runs for members who see every area: Omar's bank restriction skips it.
+    assert_eq!(omar.post(&p("automation/run"), json!({})).await["skipped"], "access");
+    co.owner.post(&p("automation/run"), json!({})).await;
+    co.owner.post(&p("automation/run"), json!({})).await; // a second call bills nothing twice
+    let history = omar.get(&p(&format!("recurring/{}", id(&schedule)))).await["history"].clone();
+    assert_eq!(history.as_array().unwrap().len(), 2, "{history}");
+    let support: Vec<Value> = omar
+        .get(&p("invoices"))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["total"] == "5250.00" && i["status"] == "issued")
+        .cloned()
+        .collect();
+    assert_eq!(support.len(), 2, "both runs issued");
+    check_books(&mut omar, &base, "2026-11-30", "recurring", Expect::default()).await;
+
+    // --- A fixed-fee order with a 25% deposit, then the final invoice deducts it ----------------------
+    let order = omar
+        .post(
+            &p("sales-orders"),
+            invoice(&logistics, "2026-11-01", "AED", json!([line("Data migration, fixed fee", "1", "20000", "S")])),
+        )
+        .await;
+    let so = format!("{base}/sales-orders/{}", id(&order));
+    omar.post(&format!("{so}/status"), json!({ "status": "confirmed" })).await;
+    let dep = id(&omar.post(&format!("{so}/deposit"), json!({ "percent": "25" })).await);
+    redate(&mut omar, &base, &dep, "2026-11-02").await;
+    let dep_doc = issue_draft(&mut omar, &base, &dep).await;
+    assert_eq!((d(&dep_doc["totals"]["tax_exclusive"]), d(&dep_doc["totals"]["tax_total"])), (dec("5000"), dec("250")));
+    let t = check_books(&mut omar, &base, "2026-11-30", "deposit issued", Expect::default()).await;
+    assert_eq!(t.get("2400"), dec("-5000"));
+
+    // --- A EUR retainer for December to February, billed ahead (zero-rated export) ---------------------
+    let retainer = issue(
+        &mut omar,
+        &base,
+        json!({ "kind": "invoice", "customer_id": bavaria["id"], "issue_date": "2026-11-25", "currency": "EUR",
+                "exchange_rate": "4.0", "payment_means": "30", "transaction_flags": "00000001",
+                "period_start": "2026-12-01", "period_end": "2027-02-28",
+                "lines": [line("Advisory retainer, Dec 2026 to Feb 2027", "3", "10000", "Z")] }),
+    )
+    .await;
+    assert_eq!(retainer["totals"]["tax_inclusive_aed"], "120000.00");
+    let deferred = Expect { deposits: false, ..Expect::default() };
+    let t = check_books(&mut omar, &base, "2026-11-30", "retainer billed ahead", deferred).await;
+    let advances_held = advances(&mut omar, &base).await;
+    assert_eq!(
+        t.get("2400"),
+        -(advances_held + dec("120000")),
+        "the order deposit and the whole retainer wait in 2400"
+    );
+    // Spread by days over 90 days: December and January take 41,333.33 each, February the rest.
+    assert_eq!(tb(&mut omar, &base, "2027-01-31").await.get("2400"), -(advances_held + dec("37333.34")));
+
+    // The order is invoiced: the deduction takes the advance back out of 2400.
+    let fin = id(&omar.post(&format!("{so}/invoice"), json!({})).await);
+    redate(&mut omar, &base, &fin, "2026-11-28").await;
+    let fin_doc = issue_draft(&mut omar, &base, &fin).await;
+    assert_eq!(
+        (d(&fin_doc["totals"]["tax_exclusive"]), d(&fin_doc["totals"]["tax_total"])),
+        (dec("15000"), dec("750"))
+    );
+    let t = check_books(&mut omar, &base, "2026-11-30", "order invoiced", deferred).await;
+    assert_eq!(advances(&mut omar, &base).await, Decimal::ZERO);
+    assert_eq!(t.get("2400"), dec("-120000"), "only the retainer is deferred now");
+
+    // --- Expense claims: Khalid's client visit, approved by the owner ----------------------------------
+    let claim = khalid.post(&p("claims"), json!({ "title": "Client visit, Abu Dhabi" })).await;
+    let c = format!("{base}/claims/{}", id(&claim));
+    for r in [
+        json!({ "date": "2026-11-11", "supplier_name": "Corniche Hotel", "supplier_trn": TRN_HOTEL, "document_number": "H-881",
+                "amount": "1050", "vat_amount": "50", "vat_document": "full", "category": "travel", "currency": "AED",
+                "notes": "Two nights" }),
+        json!({ "date": "2026-11-12", "supplier_name": "Careem", "amount": "105", "vat_amount": "5",
+                "vat_document": "simplified", "category": "travel", "currency": "AED" }),
+        json!({ "date": "2026-11-12", "supplier_name": "Miro", "supplier_country": "US", "amount": "16", "vat_amount": "0",
+                "vat_document": "none", "category": "software", "currency": "USD", "exchange_rate": "3.6725" }),
+    ] {
+        khalid.post(&format!("{c}/receipts"), r).await;
+    }
+    khalid.post(&format!("{c}/submit"), json!({})).await;
+    omar.fails(StatusCode::FORBIDDEN, "POST", &format!("{c}/approve"), Some(json!({}))).await;
+    let approved = co.owner.post(&format!("{c}/approve"), json!({ "comment": "موافق" })).await;
+    let claim_total = d(&approved["total_aed"]);
+    assert_eq!(claim_total, dec("1213.76"), "1,050 + 105 + 16 × 3.6725");
+    let t = check_books(&mut omar, &base, "2026-11-30", "claim approved", deferred).await;
+    assert_eq!(t.get("2210"), -claim_total, "owed to Khalid");
+
+    // --- The bank statement, reconciled by the owner (Omar only views the bank) ------------------------
+    let acct =
+        co.owner.post(&p("bank/accounts"), json!({ "name": "Emirates NBD Current", "opening_balance": "0" })).await;
+    let acct_id = id(&acct);
+    let rows = [
+        ("05/11/2026", "EMIRATES LOGISTICS SUPPORT OCT", "S1", "", "5250.00"),
+        ("12/11/2026", "EMIRATES LOGISTICS ERP", "S2", "", "6615.00"),
+        ("15/11/2026", "EMIRATES LOGISTICS DEPOSIT", "S3", "", "5250.00"),
+        ("20/11/2026", "TRANSFER KHALID RAHMAN CLAIM", "S4", "1213.76", ""),
+        ("28/11/2026", "MONTHLY ACCOUNT FEE", "S5", "52.50", ""),
+    ];
+    let mut csv = String::from("Date;Description;Reference;Debit;Credit;Balance\n");
+    let mut balance = Decimal::ZERO;
+    for (date, text, r, debit, credit) in rows {
+        let amount = |s: &str| if s.is_empty() { Decimal::ZERO } else { dec(s) };
+        balance += amount(credit) - amount(debit);
+        csv += &format!("{date};{text};{r};{debit};{credit};{balance}\n");
+    }
+    let import = json!({ "content": csv, "filename": "enbd-nov" });
+    let err = omar
+        .fails(StatusCode::FORBIDDEN, "POST", &p(&format!("bank/accounts/{acct_id}/import")), Some(import.clone()))
+        .await;
+    assert_eq!(err["error"], "area_restricted");
+    co.owner.post(&p(&format!("bank/accounts/{acct_id}/import")), import).await;
+    let lines = co.owner.get(&p(&format!("bank/transactions?account_id={acct_id}"))).await;
+    let line_id = |r: &str| id(lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == r).unwrap());
+    let oct = support.iter().find(|i| i["issue_date"] == "2026-10-01").unwrap();
+    for (r, kind, doc) in [
+        ("S1", "invoice", id(oct)),
+        ("S2", "invoice", id(&erp_inv)),
+        ("S3", "invoice", dep.clone()),
+        ("S4", "claim", id(&claim)),
+    ] {
+        let link = json!({ "links": [{ "kind": kind, "id": doc }] });
+        let path = p(&format!("bank/transactions/{}/match", line_id(r)));
+        let err = omar.fails(StatusCode::FORBIDDEN, "POST", &path, Some(link.clone())).await;
+        assert_eq!(err["error"], "area_restricted");
+        co.owner.post(&path, link).await;
+    }
+    co.owner.post(&p(&format!("bank/transactions/{}/categorise", line_id("S5"))), json!({ "account": "7100" })).await;
+    assert_eq!(khalid.get(&c).await["status"], "reimbursed");
+    check_bank(&mut omar, &base, &acct_id, "2026-11-30", balance, "November statement").await;
+    let t = check_books(&mut omar, &base, "2026-11-30", "reconciled", deferred).await;
+    assert_eq!(t.get("2210"), Decimal::ZERO, "Khalid is paid back");
+
+    // --- VAT for October and November 2026, filed -------------------------------------------------------
+    let oct_vat = check_vat(&mut omar, &base, "2026-10-01", "2026-10-31", "October 2026").await;
+    assert_eq!(
+        vat_box(&oct_vat, "1b"),
+        (dec("5000"), dec("250"), dec("0")),
+        "by our establishment (Dubai), not the customer's"
+    );
+    let nov = check_vat(&mut omar, &base, "2026-11-01", "2026-11-30", "November 2026").await;
+    // Support 5,000 + ERP 6,300 + deposit 5,000 + final 15,000 at 5%; the retainer zero-rated.
+    assert_eq!(vat_box(&nov, "8").1, dec("1565"), "{nov}");
+    assert_eq!(vat_box(&nov, "4").0, dec("120000"));
+    for (start, reference) in [("2026-10-01", "FTA-VAT-2026-10"), ("2026-11-01", "FTA-VAT-2026-11")] {
+        assert_eq!(file_vat(&mut co.owner, &base, start, reference, "2026-12-10").await["status"], "filed");
+    }
+    check_books(&mut omar, &base, "2026-11-30", "November filed", deferred).await;
+}
+
+/// Moves a draft drafted from an order to `date` (drafts start on today's date).
+async fn redate(u: &mut User, base: &str, id: &str, date: &str) {
+    let mut doc = u.get(&format!("{base}/invoices/{id}")).await;
+    doc["issue_date"] = json!(date);
+    u.put(&format!("{base}/invoices/{id}"), doc).await;
+}

@@ -56,6 +56,12 @@ Checklist:
 - [ ] New stored business data is encrypted with the company key (`seal_doc`), never as a plaintext column.
 - [ ] Docs updated (`docs/API.md` for API changes).
 
+`cargo test --test scenarios` runs whole business scenarios (a trading month, a services company, a shop,
+HR and payroll, special VAT schemes, a backup round trip, concurrent edits) and checks the accounting
+invariants after every phase: the trial balance balances, stock equals 1200, open invoices and bills equal
+1100 and 2000, advances equal 2400, the VAT return agrees with the ledger and the FAF, the bank with its
+statement, and nothing answers 5xx. A change that breaks one of them breaks the books somewhere.
+
 ## Live checks (optional, they cost money)
 
 Normal tests never call outside services. Two ignored tests run against real ones; credentials come

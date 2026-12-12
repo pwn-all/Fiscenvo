@@ -473,8 +473,15 @@ fn apply_account(a: &mut AccountData, req: AccountIn) -> AppResult<()> {
 }
 
 fn account_json(id: Uuid, a: &AccountData, lines: &[&Tx]) -> Value {
-    // Lines arrive newest first: the first one with a bank balance is the latest statement balance.
-    let statement = lines.iter().find_map(|t| t.data.balance);
+    // Lines arrive newest first, but one day's lines in no set order: the day's closing balance is the one
+    // no other line of that day starts from (its balance less its amount).
+    let last = lines.iter().find(|t| t.data.balance.is_some()).map(|t| t.date);
+    let day: Vec<&&Tx> = lines.iter().filter(|t| Some(t.date) == last && t.data.balance.is_some()).collect();
+    let statement = day
+        .iter()
+        .filter_map(|t| t.data.balance)
+        .find(|b| !day.iter().any(|o| o.data.balance.map(|ob| ob - o.data.amount) == Some(*b)))
+        .or_else(|| day.first().and_then(|t| t.data.balance));
     let unmatched = lines.iter().filter(|t| t.data.status() == "unmatched").count();
     json!({
         "id": id, "name": a.name, "kind": if a.card() { "card" } else { "bank" }, "bank": a.bank, "iban": a.iban,
@@ -1689,6 +1696,10 @@ async fn match_locked(
             let moved = !settle
                 && books_on_bank(&e)
                 && e.data.paid_account.as_deref().filter(|c| bank_code_ok(c)).unwrap_or(acct::BANK) != a.ledger_code;
+            // A bill planned to be paid later was paid by this line: its payment moves to the line's date.
+            let early =
+                !settle && books_on_bank(&e) && e.data.paid_at.as_deref().and_then(v::parse_date) > Some(t.date);
+            let moved = moved || early;
             if moved {
                 expenses::ensure_open(st, ctx, &e.data, e.imported).await?;
             }
@@ -1774,7 +1785,14 @@ async fn record_links(
     }
     for l in t.data.links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())) {
         let paid = match (&l.before, l.settled) {
-            (Some(b), false) => expenses::Paid { account: Some(ledger_code.into()), ..b.clone() },
+            (Some(b), false) => expenses::Paid {
+                at: match &b.at {
+                    Some(at) if *at > date => Some(date.clone()),
+                    at => at.clone(),
+                },
+                account: Some(ledger_code.into()),
+                ..b.clone()
+            },
             _ => expenses::Paid {
                 at: Some(date.clone()),
                 method: Some("bank_transfer".into()),

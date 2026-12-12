@@ -1,0 +1,352 @@
+//! What every business scenario shares: members that never see a 5xx, and the accounting invariants checked
+//! after each phase (trial balance, stock against 1200, receivables against 1100, open bills against 2000,
+//! advances against 2400, the VAT return against the ledger and the FAF, the bank against its statement,
+//! payroll against 2200).
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+use axum::Router;
+use axum::http::StatusCode;
+use fiscenvo::{AppState, app, config::Config, crypto};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use crate::common::{Browser, test_config};
+
+pub const PW: &str = "correct horse battery staple";
+
+pub fn dec(s: &str) -> Decimal {
+    Decimal::from_str(s.trim()).unwrap_or_else(|_| panic!("not a decimal: {s:?}"))
+}
+
+/// A JSON amount (`"12.50"`, a number or null) as a decimal.
+pub fn d(v: &Value) -> Decimal {
+    match v {
+        Value::String(s) => dec(s),
+        Value::Number(n) => dec(&n.to_string()),
+        Value::Null => Decimal::ZERO,
+        _ => panic!("not an amount: {v}"),
+    }
+}
+
+/// The `id` of a created record (`invoice_id` for the drafts orders and deposits answer with).
+pub fn id(v: &Value) -> String {
+    v["id"].as_str().or(v["invoice_id"].as_str()).unwrap_or_else(|| panic!("no id: {v}")).to_string()
+}
+
+/// UAE date today.
+pub fn today() -> time::Date {
+    time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date()
+}
+
+/// A signed-in member. Every request fails the test on a 5xx: each one is a bug.
+pub struct User {
+    pub b: Browser,
+    pub name: String,
+    pub email: String,
+    pub id: String,
+}
+
+impl User {
+    pub async fn call(&mut self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, res) = self.b.call(method, path, body).await;
+        assert!(!status.is_server_error(), "{} {method} {path} → {status}: {res}", self.name);
+        (status, res)
+    }
+
+    pub async fn ok(&mut self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let (status, res) = self.call(method, path, body).await;
+        assert!(status.is_success(), "{} {method} {path} → {status}: {res}", self.name);
+        res
+    }
+
+    /// The request must be refused with `status`; returns the error body.
+    pub async fn fails(&mut self, status: StatusCode, method: &str, path: &str, body: Option<Value>) -> Value {
+        let (got, res) = self.call(method, path, body).await;
+        assert_eq!(got, status, "{} {method} {path}: {res}", self.name);
+        res
+    }
+
+    pub async fn get(&mut self, path: &str) -> Value {
+        self.ok("GET", path, None).await
+    }
+
+    pub async fn post(&mut self, path: &str, body: Value) -> Value {
+        self.ok("POST", path, Some(body)).await
+    }
+
+    pub async fn put(&mut self, path: &str, body: Value) -> Value {
+        self.ok("PUT", path, Some(body)).await
+    }
+}
+
+/// A company with its owner, on a fresh app against `DATABASE_URL_TEST`.
+pub struct Co {
+    pub app: Router,
+    pub db: sqlx::PgPool,
+    pub cid: String,
+    pub base: String,
+    pub owner: User,
+    /// Random per run: emails and references never collide between runs.
+    pub run: String,
+}
+
+/// A UAE company profile (Dubai, VAT registered).
+pub fn profile(legal_name: &str, legal_name_ar: &str, trn: &str) -> Value {
+    json!({
+        "legal_name": legal_name, "legal_name_ar": legal_name_ar, "legal_form": "llc", "legal_id_type": "TL",
+        "legal_id": "1234567", "legal_id_authority": "Dubai DET", "vat_registered": true, "trn": trn,
+        "email": "accounts@example.ae",
+        "address": { "street": "Sheikh Zayed Road", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    })
+}
+
+impl Co {
+    /// `None` when `DATABASE_URL_TEST` is not set (the test is skipped).
+    pub async fn start(owner: &str, profile: Value) -> Option<Co> {
+        Self::start_with(owner, profile, |_| {}).await
+    }
+
+    pub async fn start_with(owner: &str, profile: Value, tweak: impl FnOnce(&mut Config)) -> Option<Co> {
+        let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+            eprintln!("DATABASE_URL_TEST not set, skipping");
+            return None;
+        };
+        let db = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let mut cfg = test_config(url);
+        tweak(&mut cfg);
+        let app = app(AppState::new(db.clone(), cfg));
+        let run = crypto::hex(&crypto::random_bytes::<4>());
+        let mut owner = new_user(&app, owner, &format!("owner-{run}@scenario.ae")).await;
+        let cid = owner.post("/api/companies", json!({ "profile": profile })).await["company"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        Some(Co { app, db, base: format!("/api/companies/{cid}"), cid, owner, run })
+    }
+
+    /// `base/path`.
+    pub fn p(&self, path: &str) -> String {
+        format!("{}/{}", self.base, path.trim_start_matches('/'))
+    }
+
+    /// Invites a member with `role`, who signs up (with TOTP) and accepts; `access` restricts areas
+    /// (`{"bank": "view", …}`).
+    pub async fn member(&mut self, name: &str, role: &str, access: Option<Value>) -> User {
+        let email = format!("{}-{}@scenario.ae", name.split_whitespace().next().unwrap().to_lowercase(), self.run);
+        let invite = self.owner.post(&self.p("invitations"), json!({ "email": email, "role": role })).await;
+        let mut u = new_user(&self.app, name, &email).await;
+        u.post("/api/invitations/accept", json!({ "token": invite["token"] })).await;
+        if let Some(access) = access {
+            let path = self.p(&format!("members/{}/access", u.id));
+            self.owner.put(&path, json!({ "access": access })).await;
+        }
+        u
+    }
+}
+
+async fn new_user(app: &Router, name: &str, email: &str) -> User {
+    let mut b = Browser::new(app);
+    b.register(name, email, PW).await;
+    let mut u = User { b, name: name.into(), email: email.into(), id: String::new() };
+    u.id = u.get("/api/me").await["user"]["id"].as_str().unwrap().to_string();
+    u
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Invariants
+// ---------------------------------------------------------------------------------------------------------
+
+/// A trial balance: debit minus credit per account code.
+pub struct Tb {
+    pub as_of: String,
+    pub bal: BTreeMap<String, Decimal>,
+}
+
+impl Tb {
+    pub fn get(&self, code: &str) -> Decimal {
+        self.bal.get(code).copied().unwrap_or_default()
+    }
+}
+
+/// The trial balance at `as_of` on `basis` (accrual or cash); it must balance.
+pub async fn tb_basis(u: &mut User, base: &str, as_of: &str, basis: &str) -> Tb {
+    let tb = u.get(&format!("{base}/ledger/reports/trial-balance?as_of={as_of}&basis={basis}")).await;
+    assert_eq!(d(&tb["total_debit"]), d(&tb["total_credit"]), "the {basis} trial balance balances at {as_of}: {tb}");
+    let bal = tb["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["code"].as_str().unwrap().to_string(), d(&r["debit"]) - d(&r["credit"])))
+        .collect();
+    Tb { as_of: as_of.into(), bal }
+}
+
+pub async fn tb(u: &mut User, base: &str, as_of: &str) -> Tb {
+    tb_basis(u, base, as_of, "accrual").await
+}
+
+/// Stock on hand at cost (the stock valuation report), AED.
+pub async fn stock_value(u: &mut User, base: &str, as_of: &str) -> Decimal {
+    d(&u.get(&format!("{base}/stock/valuation?date={as_of}")).await["total_value"])
+}
+
+/// A custom report preview summed over `field` (every record of the source, all periods).
+pub async fn report_sum(u: &mut User, base: &str, source: &str, field: &str) -> Decimal {
+    let out = u
+        .post(
+            &format!("{base}/custom-reports/preview"),
+            json!({ "name": "check", "source": source, "columns": [field], "filters": { "period": "all" } }),
+        )
+        .await;
+    assert_ne!(out["truncated"], true, "{out}");
+    out["rows"].as_array().unwrap().iter().map(|r| row_value(r, field)).sum()
+}
+
+fn row_value(r: &Value, field: &str) -> Decimal {
+    match r {
+        Value::Array(a) => d(&a[0]),
+        Value::Object(o) => d(o.get(field).unwrap_or(&Value::Null)),
+        _ => panic!("row {r}"),
+    }
+}
+
+/// Receivables by document: what issued invoices still owe less open credit notes, in AED at their rates.
+pub async fn receivables(u: &mut User, base: &str) -> Decimal {
+    report_sum(u, base, "invoices", "balance_aed").await
+}
+
+/// Payables by document at `as_of`: approved purchases dated by then and paid (`paid_at`) after it, at what
+/// the supplier is owed (`totals.total_aed`: self-assessed VAT is not), as the bills list counts them.
+pub async fn payables(u: &mut User, base: &str, as_of: &str) -> Decimal {
+    let mut total = Decimal::ZERO;
+    for e in u.get(&format!("{base}/expenses")).await.as_array().unwrap() {
+        let not_bill = ["cash", "employee", "marketplace", "card", "credit_card"];
+        if !e["approval"].is_null() || e["payment_method"].as_str().is_some_and(|m| not_bill.contains(&m)) {
+            continue;
+        }
+        let (date, paid) = (e["date"].as_str().unwrap(), e["paid_at"].as_str().unwrap_or(""));
+        if date <= as_of && paid > as_of {
+            total += d(&e["totals"]["total_aed"]);
+        }
+    }
+    total
+}
+
+/// What issued deposit invoices still hold in advances (AED; deposits in AED only).
+pub async fn advances(u: &mut User, base: &str) -> Decimal {
+    let mut total = Decimal::ZERO;
+    let orders = u.get(&format!("{base}/sales-orders")).await;
+    for o in orders.as_array().cloned().unwrap_or_default() {
+        let order = u.get(&format!("{base}/sales-orders/{}", o["id"].as_str().unwrap())).await;
+        for i in order["invoices"].as_array().unwrap() {
+            if i["deposit"] == true && i["status"] == "issued" && i["kind"] == "invoice" {
+                assert_eq!(i["currency"], "AED", "advances() sums AED deposits only");
+                total += d(&i["remaining"]);
+            }
+        }
+    }
+    total
+}
+
+/// Which ledger checks a phase expects. `Default`: all of them, no goods received unbilled.
+#[derive(Clone, Copy)]
+pub struct Expect {
+    pub stock: bool,
+    pub ar: bool,
+    pub ap: bool,
+    /// Goods (and landed costs) received but not billed yet: in 2000 on top of the open bills.
+    pub unbilled: Decimal,
+    /// 2400 holds only advances of sales orders (no invoices issued ahead of their service period).
+    pub deposits: bool,
+    /// The accrual and cash trial balances both balance (always checked); payroll 2200 must be clear.
+    pub payroll_clear: bool,
+}
+
+impl Default for Expect {
+    fn default() -> Self {
+        Expect { stock: true, ar: true, ap: true, unbilled: Decimal::ZERO, deposits: true, payroll_clear: false }
+    }
+}
+
+/// Checks the books at `as_of` after `phase`: both trial balances balance; stock, receivables, payables and
+/// advances agree with their control accounts. Returns the accrual trial balance.
+pub async fn check_books(u: &mut User, base: &str, as_of: &str, phase: &str, x: Expect) -> Tb {
+    let t = tb(u, base, as_of).await;
+    tb_basis(u, base, as_of, "cash").await;
+    if x.stock {
+        let stock = stock_value(u, base, as_of).await;
+        assert_eq!(stock, t.get("1200"), "{phase}: the stock register equals 1200 Inventory");
+    }
+    if x.ar {
+        let ar = receivables(u, base).await;
+        assert_eq!(ar, t.get("1100"), "{phase}: open invoices less open credit notes equal 1100 Receivables");
+    }
+    if x.ap {
+        let ap = payables(u, base, as_of).await;
+        assert_eq!(ap + x.unbilled, -t.get("2000"), "{phase}: open bills (+ unbilled receipts) equal 2000 Payables");
+    }
+    if x.deposits {
+        let adv = advances(u, base).await;
+        assert_eq!(adv, -t.get("2400"), "{phase}: advances still held equal 2400");
+    }
+    if x.payroll_clear {
+        assert_eq!(t.get("2200"), Decimal::ZERO, "{phase}: salaries payable clear once the run is paid");
+    }
+    t
+}
+
+/// A VAT 201 box `(amount, vat, adjustment)`.
+pub fn vat_box(filing: &Value, id: &str) -> (Decimal, Decimal, Decimal) {
+    let b = filing["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == id).unwrap();
+    (d(&b["amount"]), d(&b["vat"]), d(&b["adjustment"]))
+}
+
+/// The day before `date` (`YYYY-MM-DD`).
+pub fn day_before(date: &str) -> String {
+    let f = time::macros::format_description!("[year]-[month]-[day]");
+    (time::Date::parse(date, f).unwrap() - time::Duration::days(1)).format(f).unwrap()
+}
+
+/// The VAT return of the period starting `start` (to `end`) reconciles: box 12 is what 2100 VAT payable gained
+/// in the period, box 13 what 1300 VAT recoverable gained (no VAT paid or refunded inside the period), and
+/// the FAF's own check passes (supplies, purchases and ledger agree with the return). Returns the filing.
+pub async fn check_vat(u: &mut User, base: &str, start: &str, end: &str, phase: &str) -> Value {
+    let f = u.get(&format!("{base}/filings/vat/{start}")).await;
+    let before = tb(u, base, &day_before(start)).await;
+    let after = tb(u, base, end).await;
+    let output = before.get("2100") - after.get("2100");
+    let input = after.get("1300") - before.get("1300");
+    assert_eq!(vat_box(&f, "12").1, output, "{phase}: box 12 equals the VAT payable booked in {start}..{end}");
+    assert_eq!(vat_box(&f, "13").1, input, "{phase}: box 13 equals the VAT recoverable booked in {start}..{end}");
+    let faf = u.get(&format!("{base}/faf/check?from={start}&to={end}")).await;
+    assert_eq!(faf["ok"], true, "{phase}: the FAF self-check passes: {faf}");
+    f
+}
+
+/// Prepares, approves and marks filed the VAT return starting `start`.
+pub async fn file_vat(u: &mut User, base: &str, start: &str, reference: &str, filed_at: &str) -> Value {
+    let p = format!("{base}/filings/vat/{start}");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        u.post(&format!("{p}/confirm"), json!({ "item": item })).await;
+    }
+    u.post(&format!("{p}/approve"), json!({})).await;
+    u.post(&format!("{p}/mark-filed"), json!({ "reference": reference, "filed_at": filed_at })).await
+}
+
+/// The ledger balance of the bank account `id` (its own code) equals `statement` (the statement's closing
+/// balance) once every line is reconciled.
+pub async fn check_bank(u: &mut User, base: &str, account_id: &str, as_of: &str, statement: Decimal, phase: &str) {
+    let accounts = u.get(&format!("{base}/bank/accounts")).await;
+    let acc = accounts["accounts"].as_array().unwrap().iter().find(|a| a["id"] == account_id).unwrap().clone();
+    let code = acc["ledger_code"].as_str().unwrap_or_else(|| panic!("{acc}")).to_string();
+    assert_eq!(acc["counts"]["unmatched"], 0, "{phase}: every statement line is reconciled: {acc}");
+    assert_eq!(d(&acc["statement_balance"]), statement, "{phase}: the statement's closing balance: {acc}");
+    let t = tb(u, base, as_of).await;
+    assert_eq!(t.get(&code), statement, "{phase}: bank {code} equals the statement's closing balance");
+    assert_eq!(d(&acc["balance"]), statement, "{phase}: the account's balance equals its statement: {acc}");
+}

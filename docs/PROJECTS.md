@@ -107,7 +107,7 @@ All routes are under `/api/companies/:cid`.
 | POST | `/timer` | `{ project_id, task?, description? }` | `{ running, stopped }` |
 | POST | `/timer/stop` | – | `{ running: null, stopped }` |
 | GET | `/timesheet?week=YYYY-MM-DD` | – | the caller's Monday–Sunday week: `{ start, days, rows, totals, minutes, projects }` |
-| PUT | `/timesheet` | `{ project_id, date, minutes }` | the week; creates, changes or removes the single entry of that day (`409 several_entries` when there are more) |
+| PUT | `/timesheet` | `{ project_id, date, minutes }` | the week; creates, changes or removes the single entry of that day (`409 several_entries` when there are more; `409 timesheet_busy` while another save of that day runs, e.g. in a second tab) |
 
 Errors: `422` with field codes (`project_id: project_closed` for time on a project that is not active,
 `minutes: out_of_range` outside 1–1440); `409 billed` / `running` for entries that are on an invoice
