@@ -6123,4 +6123,6 @@ export const es: Record<string, string> = {
   "pos.no_terminal_link": "Configuración → Complementos",
   "err.bridge_changed":
     "El puente bancario ha cambiado mientras se realizaba la conexión. Vuelva a conectarse.",
+  "err.overpayment_refunded":
+    "Este pago no se puede eliminar: parte del importe abonado en esta factura se ha reembolsado al cliente por haber pagado de más.",
 };

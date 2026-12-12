@@ -5588,4 +5588,6 @@ export const zh: Record<string, string> = {
   "pos.no_terminal_link": "设置 → 插件",
   "err.bridge_changed":
     "在您建立连接期间，银行桥接服务发生了变更。请重新连接。",
+  "err.overpayment_refunded":
+    "无法删除此笔付款：该发票中已支付的部分金额已作为多付金额退还给客户。",
 };
