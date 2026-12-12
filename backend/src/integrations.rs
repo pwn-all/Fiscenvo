@@ -401,7 +401,7 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
     }
     let last = tail.rsplit('/').next().unwrap_or("");
     // Automation issues and emails due invoices and syncs bank feeds; a new inbox URL breaks deliveries
-    // and reveals its secret; a REST hook sends events out; the point of sale issues documents and moves
+    // and reveals its secret; a REST hook sends events out; a careers page publishes to the world; the point of sale issues documents and moves
     // the cash drawer; a marketplace settlement issues its summary invoices: all need the full scope.
     let critical = *method == Method::DELETE
         || (*method == Method::POST
@@ -409,6 +409,7 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "automation/run"
                 || tail == "inbox"
                 || tail == "hooks"
+                || tail == "recruitment/careers"
                 || first == "pos"
                 || tail == "marketplaces/import"))
         || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));

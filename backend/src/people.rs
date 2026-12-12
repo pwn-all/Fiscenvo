@@ -1,0 +1,1298 @@
+//! People (HR): the HR profile of each payroll employee, the org chart, UAE documents with expiry reminders,
+//! employee self-service, light onboarding/offboarding checklists and assigned assets (docs/PEOPLE.md).
+//!
+//! One employee record serves both areas: `employees.data` keeps the person and the pay (Payroll), the new
+//! `employees.hr_enc` the HR profile. People shows and edits the person and the HR profile, never the pay;
+//! an employee People adds has no pay yet, and Payroll refuses a pay run while someone employed in the month
+//! lacks it (`payroll::create_run`). Owners and admins only, like Payroll (`access::role_level`).
+//!
+//! Expiry reminders run in the hourly housekeeping without any company key, from plaintext calendar metadata
+//! (a document's kind, status and expiry date), like contract reminders: the email holds a count only.
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::payroll::EmployeeData;
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, crypto, rfc3339};
+
+/// Document kinds. Residence visa, Emirates ID and work permit are what the law requires of every foreign
+/// employee (docs/PEOPLE.md "Why these documents"); a newer document of a kind replaces the older, except `other`.
+pub const KINDS: &[&str] =
+    &["passport", "residence_visa", "emirates_id", "work_permit", "health_insurance", "driving_licence", "other"];
+/// Work patterns: Federal Decree-Law No. 33 of 2021, Art. 7(1) (full-time, part-time, temporary, flexible) and
+/// those its Executive Regulation adds (Cabinet Resolution No. 1 of 2022, Art. 5: remote work, job sharing).
+pub const CONTRACT_TYPES: &[&str] = &["full_time", "part_time", "temporary", "flexible", "remote", "job_sharing"];
+const ASSET_KINDS: &[&str] = &["laptop", "phone", "car", "sim", "access_card", "other"];
+const DEFAULT_REMINDERS: [i32; 3] = [60, 30, 7];
+const DEFAULT_RETENTION: i32 = 180;
+
+// ---------------------------------------------------------------------------
+// Data
+// ---------------------------------------------------------------------------
+
+/// The employee's own contacts, which they update themselves (self-service).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Contact {
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub address: Option<String>,
+    pub emergency_name: Option<String>,
+    pub emergency_relation: Option<String>,
+    pub emergency_phone: Option<String>,
+}
+
+/// One onboarding or offboarding step. `settlement`: the final settlement step, which links to Payroll's
+/// end-of-service gratuity for the last working day (computed there, never here).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Task {
+    pub kind: String,
+    pub title: String,
+    pub done: bool,
+    pub settlement: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Asset {
+    pub kind: String,
+    pub description: String,
+    pub serial: Option<String>,
+    pub assigned_on: Option<String>,
+    pub returned_on: Option<String>,
+}
+
+/// The HR profile (`employees.hr_enc`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct HrData {
+    pub department: Option<String>,
+    pub manager_id: Option<Uuid>,
+    pub work_email: Option<String>,
+    pub work_phone: Option<String>,
+    pub contract_type: Option<String>,
+    pub contract_end: Option<String>,
+    pub probation_end: Option<String>,
+    pub notice_days: Option<u16>,
+    pub personal: Contact,
+    pub checklist: Vec<Task>,
+    pub assets: Vec<Asset>,
+}
+
+fn check_contact(c: &Contact, e: &mut Errors, p: &str) {
+    e.opt(&format!("{p}email"), &c.email, v::is_email, "invalid_email");
+    e.opt(&format!("{p}phone"), &c.phone, v::is_phone, "invalid");
+    e.opt_text(&format!("{p}address"), &c.address, 300);
+    e.opt_text(&format!("{p}emergency_name"), &c.emergency_name, 120);
+    e.opt_text(&format!("{p}emergency_relation"), &c.emergency_relation, 60);
+    e.opt(&format!("{p}emergency_phone"), &c.emergency_phone, v::is_phone, "invalid");
+}
+
+fn date_after(e: &mut Errors, field: &str, value: &Option<String>, from: Option<Date>) -> Option<Date> {
+    let d = value.as_deref().map(v::parse_date)?;
+    match (d, from) {
+        (None, _) => e.add(field, "invalid_date"),
+        (Some(d), Some(f)) if d < f => e.add(field, "before_joining"),
+        _ => {}
+    }
+    d
+}
+
+impl HrData {
+    fn check(&self, joining: Option<Date>, e: &mut Errors) {
+        e.opt_text("department", &self.department, 120);
+        e.opt("work_email", &self.work_email, v::is_email, "invalid_email");
+        e.opt("work_phone", &self.work_phone, v::is_phone, "invalid");
+        if self.contract_type.as_deref().is_some_and(|t| !CONTRACT_TYPES.contains(&t)) {
+            e.add("contract_type", "invalid");
+        }
+        date_after(e, "contract_end", &self.contract_end, joining);
+        // Probation may not exceed six months (Federal Decree-Law No. 33 of 2021, Art. 9(1)).
+        let probation = date_after(e, "probation_end", &self.probation_end, joining);
+        if let (Some(p), Some(j)) = (probation, joining.and_then(|j| crate::sales::add_months(j, 6))) {
+            if p > j {
+                e.add("probation_end", "probation_too_long");
+            }
+        }
+        // Notice is at least 30 and at most 90 days (Art. 43(1)).
+        if self.notice_days.is_some_and(|n| !(30..=90).contains(&n)) {
+            e.add("notice_days", "out_of_range");
+        }
+        check_contact(&self.personal, e, "personal.");
+        if self.checklist.len() > 100 {
+            e.add("checklist", "too_long");
+        }
+        for (i, t) in self.checklist.iter().enumerate() {
+            if !["onboarding", "offboarding"].contains(&t.kind.as_str()) {
+                e.add(format!("checklist.{i}.kind"), "invalid");
+            }
+            e.text(&format!("checklist.{i}.title"), &t.title, 1, 200);
+        }
+        if self.assets.len() > 50 {
+            e.add("assets", "too_long");
+        }
+        for (i, a) in self.assets.iter().enumerate() {
+            if !ASSET_KINDS.contains(&a.kind.as_str()) {
+                e.add(format!("assets.{i}.kind"), "invalid");
+            }
+            e.text(&format!("assets.{i}.description"), &a.description, 1, 200);
+            e.opt_text(&format!("assets.{i}.serial"), &a.serial, 100);
+            let given = date_after(e, &format!("assets.{i}.assigned_on"), &a.assigned_on, None);
+            if let Some(r) = date_after(e, &format!("assets.{i}.returned_on"), &a.returned_on, None) {
+                if given.is_some_and(|g| r < g) {
+                    e.add(format!("assets.{i}.returned_on"), "invalid_date");
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct Person {
+    pub id: Uuid,
+    pub data: EmployeeData,
+    pub hr: HrData,
+    pub user_id: Option<Uuid>,
+}
+
+impl Person {
+    fn left(&self, today: Date) -> bool {
+        self.data.end_date.as_deref().and_then(v::parse_date).is_some_and(|d| d < today)
+    }
+
+    /// The profile without the pay: People never shows wages or bank details.
+    pub(crate) fn to_json(&self) -> Value {
+        let d = &self.data;
+        let mut o = serde_json::to_value(&self.hr).expect("serialises");
+        let person = json!({
+            "id": self.id, "user_id": self.user_id, "name": d.name, "nationality": d.nationality,
+            "emirates_id": d.emirates_id, "person_id": Some(&d.person_id).filter(|p| !p.is_empty()),
+            "designation": d.designation, "joining_date": d.joining_date, "end_date": d.end_date,
+            "payroll_ready": d.validate().is_ok(),
+        });
+        o.as_object_mut().expect("object").extend(person.as_object().expect("object").clone());
+        o
+    }
+}
+
+/// A profile as People edits it: the person (shared with Payroll) and the HR profile.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ProfileIn {
+    pub name: String,
+    pub nationality: String,
+    pub emirates_id: Option<String>,
+    pub person_id: Option<String>,
+    pub designation: Option<String>,
+    pub joining_date: String,
+    pub end_date: Option<String>,
+    pub user_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub hr: HrData,
+}
+
+impl ProfileIn {
+    /// Writes the person's fields over `d`, keeping its pay.
+    fn apply(&self, d: &mut EmployeeData) {
+        d.name = self.name.clone();
+        d.nationality = self.nationality.clone();
+        d.emirates_id = self.emirates_id.clone();
+        d.person_id = self.person_id.clone().unwrap_or_default();
+        d.designation = self.designation.clone();
+        d.joining_date = self.joining_date.clone();
+        d.end_date = self.end_date.clone();
+        d.normalize();
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Stage {
+    pub id: String,
+    pub name: String,
+}
+
+/// People settings: reminder stages and applicant retention are plaintext columns (the key-less housekeeping
+/// reads them), the recruitment pipeline is sealed.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Settings {
+    /// Days before expiry at which HR is reminded, largest first.
+    pub reminder_days: Vec<i32>,
+    /// Days after rejection at which an applicant is deleted (UAE PDPL Art. 5(7): kept no longer than needed).
+    pub retention_days: i32,
+    pub stages: Vec<Stage>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let stage = |id: &str, name: &str| Stage { id: id.into(), name: name.into() };
+        Self {
+            reminder_days: DEFAULT_REMINDERS.to_vec(),
+            retention_days: DEFAULT_RETENTION,
+            stages: vec![
+                stage("new", "New"),
+                stage("screening", "Screening"),
+                stage("interview", "Interview"),
+                stage("offer", "Offer"),
+            ],
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Sealed {
+    stages: Vec<Stage>,
+}
+
+// ---------------------------------------------------------------------------
+// Pure logic
+// ---------------------------------------------------------------------------
+
+/// The reminder stage a document reaches with `days_left` (negative once expired): the smallest configured
+/// stage at or above it, if it is earlier than the stage already emailed. `reminded = 0`: no reminders (the
+/// employee is leaving).
+pub fn due_stage(days_left: i64, stages: &[i32], reminded: Option<i32>) -> Option<i32> {
+    let stage = stages.iter().copied().filter(|s| i64::from(*s) >= days_left).min()?;
+    reminded.is_none_or(|r| stage < r).then_some(stage)
+}
+
+/// Whether making `manager` the manager of `id` would close a loop (`managers`: each person's manager).
+pub fn creates_cycle(managers: &HashMap<Uuid, Option<Uuid>>, id: Uuid, manager: Uuid) -> bool {
+    let mut at = Some(manager);
+    let mut seen = HashSet::new();
+    while let Some(m) = at {
+        if m == id || !seen.insert(m) {
+            return true;
+        }
+        at = managers.get(&m).copied().flatten();
+    }
+    false
+}
+
+/// The org chart: each person (`(id, manager, card)`) under their manager; people whose manager is unknown
+/// are at the top. Anyone left over (a loop written by two saves at once) is put at the top too.
+pub fn org_tree(people: &[(Uuid, Option<Uuid>, Value)]) -> Vec<Value> {
+    let ids: HashSet<Uuid> = people.iter().map(|p| p.0).collect();
+    let mut seen = HashSet::new();
+    fn node(i: usize, people: &[(Uuid, Option<Uuid>, Value)], seen: &mut HashSet<Uuid>) -> Value {
+        seen.insert(people[i].0);
+        let reports: Vec<Value> = (0..people.len())
+            .filter(|&k| people[k].1 == Some(people[i].0) && !seen.contains(&people[k].0))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|k| node(k, people, seen))
+            .collect();
+        let mut card = people[i].2.clone();
+        card["reports"] = json!(reports);
+        card
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for i in 0..people.len() {
+        if people[i].1.is_none_or(|m| !ids.contains(&m)) {
+            out.push(node(i, people, &mut seen));
+        }
+    }
+    for i in 0..people.len() {
+        if !seen.contains(&people[i].0) {
+            out.push(node(i, people, &mut seen));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Person> {
+    let id: Uuid = r.get("id");
+    let hr: Option<Vec<u8>> = r.get("hr_enc");
+    Ok(Person {
+        id,
+        data: open_doc(&ctx.dek, "employees", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        hr: hr.map(|h| open_doc(&ctx.dek, "employees-hr", id, &h)).transpose()?.unwrap_or_default(),
+        user_id: r.get("user_id"),
+    })
+}
+
+pub(crate) async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Person>> {
+    let rows = sqlx::query("SELECT id, data, hr_enc, user_id FROM employees WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    let mut all = rows.iter().map(|r| decode(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    all.sort_by_key(|p| p.data.name.to_lowercase());
+    Ok(all)
+}
+
+async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Person> {
+    let r = sqlx::query("SELECT id, data, hr_enc, user_id FROM employees WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
+/// The employee record linked to this member's login.
+async fn load_mine(st: &AppState, ctx: &CompanyCtx) -> AppResult<Person> {
+    let r = sqlx::query("SELECT id, data, hr_enc, user_id FROM employees WHERE company_id = $1 AND user_id = $2")
+        .bind(ctx.id)
+        .bind(ctx.auth.user_id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no_profile", "No employee profile is linked to you"))?;
+    decode(ctx, &r)
+}
+
+pub async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
+    let Some(r) = sqlx::query("SELECT reminder_days, retention_days, data FROM people_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+    else {
+        return Ok(Settings::default());
+    };
+    let sealed: Option<Vec<u8>> = r.get("data");
+    let stages = match sealed {
+        Some(s) => open_doc::<Sealed>(&ctx.dek, "people_settings", ctx.id, &s)?.stages,
+        None => Settings::default().stages,
+    };
+    Ok(Settings { reminder_days: r.get("reminder_days"), retention_days: r.get("retention_days"), stages })
+}
+
+/// Validates a profile for employee `id` (`None`: a new one) against everyone else: a manager that exists
+/// and closes no loop, a login that is a member here and linked to nobody else.
+pub(crate) async fn check_profile(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, p: &ProfileIn) -> AppResult<()> {
+    let mut d = EmployeeData::default();
+    p.apply(&mut d);
+    let mut e = Errors::default();
+    d.check_person(&mut e);
+    p.hr.check(v::parse_date(&d.joining_date), &mut e);
+    if let Some(m) = p.hr.manager_id {
+        let managers: HashMap<Uuid, Option<Uuid>> =
+            load_all(st, ctx).await?.into_iter().map(|x| (x.id, x.hr.manager_id)).collect();
+        if !managers.contains_key(&m) {
+            e.add("manager_id", "not_found");
+        } else if id.is_some_and(|me| creates_cycle(&managers, me, m)) {
+            e.add("manager_id", "cycle");
+        }
+    }
+    if let Some(u) = p.user_id {
+        let member: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1 AND user_id = $2)")
+                .bind(ctx.id)
+                .bind(u)
+                .fetch_one(&st.db)
+                .await?;
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM employees WHERE company_id = $1 AND user_id = $2 AND id IS DISTINCT FROM $3)",
+        )
+        .bind(ctx.id)
+        .bind(u)
+        .bind(id)
+        .fetch_one(&st.db)
+        .await?;
+        if !member {
+            e.add("user_id", "not_found");
+        } else if taken {
+            e.add("user_id", "taken");
+        }
+    }
+    e.finish()
+}
+
+/// Writes a checked profile: a new employee (no pay yet), or the person and HR profile of an existing one,
+/// whose pay is kept from the row as locked here. A leaver's documents stop reminding (`reminded = 0`).
+pub(crate) async fn store_profile(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+    p: &ProfileIn,
+) -> AppResult<Person> {
+    let (id, mut data) = match id {
+        Some(id) => {
+            let enc: Vec<u8> =
+                sqlx::query_scalar("SELECT data FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
+                    .bind(id)
+                    .bind(ctx.id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .ok_or_else(AppError::not_found)?;
+            (id, open_doc::<EmployeeData>(&ctx.dek, "employees", id, &enc)?)
+        }
+        None => (Uuid::now_v7(), EmployeeData::default()),
+    };
+    p.apply(&mut data);
+    sqlx::query(
+        "INSERT INTO employees (id, company_id, data, hr_enc, user_id) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, hr_enc = EXCLUDED.hr_enc, user_id = EXCLUDED.user_id, \
+         updated_at = now()",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "employees", id, &data))
+    .bind(seal_doc(&ctx.dek, "employees-hr", id, &p.hr))
+    .bind(p.user_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(d) if d.constraint() == Some("employees_user_idx") => AppError::field("user_id", "taken"),
+        _ => e.into(),
+    })?;
+    sqlx::query(
+        "UPDATE employee_documents SET reminded = CASE WHEN $2 THEN 0 END \
+         WHERE employee_id = $1 AND status = 'current' AND (reminded IS NOT DISTINCT FROM 0) <> $2",
+    )
+    .bind(id)
+    .bind(data.end_date.is_some())
+    .execute(&mut *conn)
+    .await?;
+    Ok(Person { id, data, hr: p.hr.clone(), user_id: p.user_id })
+}
+
+// ---------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct DocData {
+    pub number: Option<String>,
+    pub issued_on: Option<String>,
+    /// The issuer (country or emirate) or, on a rejected upload, HR's reason.
+    pub note: Option<String>,
+    pub filename: Option<String>,
+    pub mime: Option<String>,
+    pub added_by: String,
+    pub decided_by: Option<String>,
+}
+
+struct Doc {
+    id: Uuid,
+    employee_id: Uuid,
+    kind: String,
+    status: String,
+    expires_on: Option<Date>,
+    data: DocData,
+    has_file: bool,
+    created_at: OffsetDateTime,
+}
+
+impl Doc {
+    fn to_json(&self, today: Date) -> Value {
+        json!({
+            "id": self.id, "employee_id": self.employee_id, "kind": self.kind, "status": self.status,
+            "expires_on": self.expires_on, "days_left": self.expires_on.map(|d| (d - today).whole_days()),
+            "number": self.data.number, "issued_on": self.data.issued_on, "note": self.data.note,
+            "filename": self.data.filename, "mime": self.data.mime, "has_file": self.has_file,
+            "added_by": self.data.added_by, "decided_by": self.data.decided_by, "created_at": rfc3339(self.created_at),
+        })
+    }
+}
+
+const DOC_COLS: &str = "id, employee_id, kind, status, expires_on, data, file_enc IS NOT NULL AS has_file, created_at";
+
+fn decode_doc(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Doc> {
+    let id: Uuid = r.get("id");
+    Ok(Doc {
+        id,
+        employee_id: r.get("employee_id"),
+        kind: r.get("kind"),
+        status: r.get("status"),
+        expires_on: r.get("expires_on"),
+        data: open_doc(&ctx.dek, "employee_documents", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        has_file: r.get("has_file"),
+        created_at: r.get("created_at"),
+    })
+}
+
+/// Documents of the company, or of one employee; replaced ones only for one employee (their history).
+async fn load_docs(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>) -> AppResult<Vec<Doc>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {DOC_COLS} FROM employee_documents WHERE company_id = $1 \
+         AND ($2::uuid IS NULL AND status <> 'replaced' OR employee_id = $2) ORDER BY created_at DESC"
+    )))
+    .bind(ctx.id)
+    .bind(employee)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode_doc(ctx, r)).collect()
+}
+
+async fn load_doc(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Doc> {
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {DOC_COLS} FROM employee_documents WHERE id = $1 AND company_id = $2"
+    )))
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode_doc(ctx, &r)
+}
+
+type File = (Vec<u8>, &'static str);
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DocIn {
+    kind: String,
+    number: Option<String>,
+    issued_on: Option<String>,
+    expires_on: Option<String>,
+    note: Option<String>,
+    filename: Option<String>,
+    /// A data URL (PDF, PNG, JPEG or WebP, up to 5 MB).
+    file: Option<String>,
+}
+
+impl DocIn {
+    /// The expiry date and the file (bytes, sniffed type), once valid.
+    fn check(&self) -> AppResult<(Option<Date>, Option<File>)> {
+        let mut e = Errors::default();
+        if !KINDS.contains(&self.kind.as_str()) {
+            e.add("kind", if self.kind.is_empty() { "required" } else { "invalid" });
+        }
+        e.opt_text("number", &self.number, 60);
+        e.opt_text("note", &self.note, 500);
+        e.opt_text("filename", &self.filename, 200);
+        let issued = date_after(&mut e, "issued_on", &self.issued_on, None);
+        let expires = self.expires_on.as_deref().map(v::parse_date);
+        match (expires, issued) {
+            (Some(None), _) => e.add("expires_on", "invalid_date"),
+            (Some(Some(x)), Some(i)) if x < i => e.add("expires_on", "before_issue"),
+            _ => {}
+        }
+        e.finish()?;
+        let file = self.file.as_deref().map(crate::expenses::parse_file).transpose()?;
+        Ok((expires.flatten(), file))
+    }
+
+    fn data(&self, mime: Option<&str>, by: &str) -> DocData {
+        DocData {
+            number: self.number.clone(),
+            issued_on: self.issued_on.clone(),
+            note: self.note.clone(),
+            // Keep only the base name: clients may send a path.
+            filename: self.filename.as_deref().and_then(|f| f.rsplit(['/', '\\']).next()).map(str::to_string),
+            mime: mime.map(str::to_string),
+            added_by: by.to_string(),
+            decided_by: None,
+        }
+    }
+}
+
+/// A newer document of a kind is the one that counts: the older ones of that kind are kept as history.
+async fn replace_older(conn: &mut sqlx::PgConnection, employee: Uuid, kind: &str, keep: Uuid) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE employee_documents SET status = 'replaced', updated_at = now() \
+         WHERE employee_id = $1 AND kind = $2 AND kind <> 'other' AND status = 'current' AND id <> $3",
+    )
+    .bind(employee)
+    .bind(kind)
+    .bind(keep)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Adds a document: `current` when HR adds it, `pending` when the employee uploads it (HR approves it).
+async fn add_doc(st: &AppState, ctx: &CompanyCtx, who: &Person, input: &DocIn, status: &str) -> AppResult<Doc> {
+    let (expires, file) = input.check()?;
+    if status == "pending" && file.is_none() {
+        return Err(AppError::field("file", "required"));
+    }
+    let id = Uuid::now_v7();
+    let data = input.data(file.as_ref().map(|f| f.1), &ctx.auth.name);
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO employee_documents (id, company_id, employee_id, kind, status, expires_on, reminded, data, file_enc) \
+         VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7 THEN 0 END, $8, $9)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(who.id)
+    .bind(&input.kind)
+    .bind(status)
+    .bind(expires)
+    .bind(who.data.end_date.is_some())
+    .bind(seal_doc(&ctx.dek, "employee_documents", id, &data))
+    .bind(file.as_ref().map(|(b, _)| crypto::encrypt(&ctx.dek, format!("employee_documents-file:{id}").as_bytes(), b)))
+    .execute(&mut *tx)
+    .await?;
+    if status == "current" {
+        replace_older(&mut tx, who.id, &input.kind, id).await?;
+    }
+    tx.commit().await?;
+    Ok(Doc {
+        id,
+        employee_id: who.id,
+        kind: input.kind.clone(),
+        status: status.into(),
+        expires_on: expires,
+        data,
+        has_file: file.is_some(),
+        created_at: OffsetDateTime::now_utc(),
+    })
+}
+
+async fn doc_file(st: &AppState, ctx: &CompanyCtx, d: &Doc) -> AppResult<Response> {
+    let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT file_enc FROM employee_documents WHERE id = $1")
+        .bind(d.id)
+        .fetch_one(&st.db)
+        .await?;
+    let enc = enc.ok_or_else(AppError::not_found)?;
+    let bytes = crypto::decrypt(&ctx.dek, format!("employee_documents-file:{}", d.id).as_bytes(), &enc)?.to_vec();
+    Ok((
+        [
+            (header::CONTENT_TYPE, d.data.mime.clone().unwrap_or_else(|| "application/octet-stream".into())),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, "inline".into()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Reminders (hourly housekeeping, no company key) and the bell
+// ---------------------------------------------------------------------------
+
+/// Emails owners and admins (unless People is closed to them) once per document and stage: how many documents
+/// reached a reminder stage. A count only: the server holds no key to read names.
+pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
+    let today = crate::invoices::today();
+    let rows = sqlx::query(
+        "SELECT d.id, d.company_id, (d.expires_on - $1)::int8 AS days_left, d.reminded, \
+                COALESCE(s.reminder_days, $2) AS stages \
+         FROM employee_documents d LEFT JOIN people_settings s USING (company_id) \
+         WHERE d.status = 'current' AND d.expires_on <= $1 + 366 AND d.reminded IS DISTINCT FROM 0",
+    )
+    .bind(today)
+    .bind(DEFAULT_REMINDERS.to_vec())
+    .fetch_all(&st.db)
+    .await?;
+    let mut due: HashMap<Uuid, Vec<(Uuid, i32)>> = HashMap::new();
+    for r in &rows {
+        let stages: Vec<i32> = r.get("stages");
+        if let Some(stage) = due_stage(r.get("days_left"), &stages, r.get("reminded")) {
+            due.entry(r.get("company_id")).or_default().push((r.get("id"), stage));
+        }
+    }
+    let mut sent = 0;
+    for (company, docs) in due {
+        let to: Vec<String> = sqlx::query_scalar(
+            "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+             AND (m.role = 'owner' OR m.role = 'admin' AND m.access->>'people' IS DISTINCT FROM 'none')",
+        )
+        .bind(company)
+        .fetch_all(&st.db)
+        .await?;
+        let n = docs.len();
+        let body = format!(
+            "{n} employee document(s) (passports, residence visas, Emirates IDs, work permits, insurance…) expire soon \
+             or have expired. Open Fiscenvo → People → Documents to see which and to renew them.\n\n\
+             {n} من مستندات الموظفين (جوازات السفر، الإقامات، الهويات الإماراتية، تصاريح العمل، التأمين…) تنتهي قريبًا \
+             أو انتهت. افتح Fiscenvo ← الموظفون ← المستندات لمعرفتها وتجديدها.{}",
+            crate::mail::FOOTER
+        );
+        if crate::mail::send_later(st, to, "Employee documents expiring / مستندات موظفين تنتهي".into(), body)
+        {
+            sent += 1;
+        }
+        for (id, stage) in docs {
+            sqlx::query("UPDATE employee_documents SET reminded = $2 WHERE id = $1")
+                .bind(id)
+                .bind(stage)
+                .execute(&st.db)
+                .await?;
+        }
+        crate::audit(&st.db, Some(company), None, "people.expiry_reminder", json!({ "documents": n }), "").await;
+    }
+    Ok(sent)
+}
+
+/// For the bell: documents within the largest reminder stage or expired, and uploads waiting for HR.
+pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    if ctx.role < Role::Admin || !ctx.reaches(crate::access::Area::People, false) {
+        return Ok(Value::Null);
+    }
+    let (expiring, pending): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE d.status = 'current' AND d.reminded IS DISTINCT FROM 0 AND d.expires_on <= $2 + m.days), \
+                count(*) FILTER (WHERE d.status = 'pending') \
+         FROM employee_documents d LEFT JOIN people_settings s USING (company_id) \
+         CROSS JOIN LATERAL (SELECT max(x) AS days FROM unnest(COALESCE(s.reminder_days, $3)) x) m \
+         WHERE d.company_id = $1",
+    )
+    .bind(ctx.id)
+    .bind(crate::invoices::today())
+    .bind(DEFAULT_REMINDERS.to_vec())
+    .fetch_one(&st.db)
+    .await?;
+    Ok(json!({ "expiring": expiring, "pending": pending }))
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    let p = "/api/companies/{cid}/people";
+    Router::new()
+        .route(p, get(list).post(create))
+        .route(&format!("{p}/org-chart"), get(org_chart))
+        .route(&format!("{p}/settings"), get(get_settings).put(put_settings))
+        .route(&format!("{p}/documents"), get(list_docs))
+        .route(&format!("{p}/documents/{{doc}}"), axum::routing::put(update_doc).delete(delete_doc))
+        .route(&format!("{p}/documents/{{doc}}/file"), get(get_doc_file))
+        .route(&format!("{p}/documents/{{doc}}/approve"), post(approve_doc))
+        .route(&format!("{p}/documents/{{doc}}/reject"), post(reject_doc))
+        .route(&format!("{p}/me"), get(read_me).put(update_me))
+        .route(&format!("{p}/me/documents"), post(upload_mine))
+        .route(&format!("{p}/me/documents/{{doc}}/file"), get(my_doc_file))
+        .route(&format!("{p}/{{id}}"), get(read).put(update).delete(remove))
+        .route(&format!("{p}/{{id}}/documents"), post(add_document))
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    ctx.require(Role::Admin)?;
+    Ok(Json(load_all(&st, &ctx).await?.iter().map(Person::to_json).collect()))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut out = load_one(&st, &ctx, id).await?.to_json();
+    let today = crate::invoices::today();
+    out["documents"] =
+        json!(load_docs(&st, &ctx, Some(id)).await?.iter().map(|d| d.to_json(today)).collect::<Vec<_>>());
+    Ok(Json(out))
+}
+
+async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(p): Input<ProfileIn>) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    check_profile(&st, &ctx, None, &p).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let person = store_profile(&mut tx, &ctx, None, &p).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "people.profile_created", json!({ "employee_id": person.id })).await;
+    Ok((StatusCode::CREATED, Json(person.to_json())).into_response())
+}
+
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(p): Input<ProfileIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    check_profile(&st, &ctx, Some(id), &p).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let person = store_profile(&mut tx, &ctx, Some(id), &p).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "people.profile_updated", json!({ "employee_id": id, "user_id": p.user_id })).await;
+    Ok(Json(person.to_json()))
+}
+
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    crate::payroll::remove_employee(&st, &ctx, id).await?;
+    ctx.audit(&st.db, "people.profile_deleted", json!({ "employee_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn org_chart(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let today = crate::invoices::today();
+    let people: Vec<(Uuid, Option<Uuid>, Value)> = load_all(&st, &ctx)
+        .await?
+        .into_iter()
+        .filter(|p| !p.left(today))
+        .map(|p| {
+            let card = json!({ "id": p.id, "name": p.data.name, "designation": p.data.designation,
+                               "department": p.hr.department });
+            (p.id, p.hr.manager_id, card)
+        })
+        .collect();
+    Ok(Json(json!({ "roots": org_tree(&people) })))
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Settings>> {
+    ctx.require(Role::Admin)?;
+    Ok(Json(load_settings(&st, &ctx).await?))
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut s): Input<Settings>,
+) -> AppResult<Json<Settings>> {
+    ctx.require(Role::Admin)?;
+    s.reminder_days.sort_unstable_by(|a, b| b.cmp(a));
+    s.reminder_days.dedup();
+    let mut e = Errors::default();
+    if !(1..=5).contains(&s.reminder_days.len()) || s.reminder_days.iter().any(|d| !(1..=365).contains(d)) {
+        e.add("reminder_days", "invalid");
+    }
+    // At least a month, so a rejected applicant can still be reached; three years at most (PDPL Art. 5(7)).
+    if !(30..=1095).contains(&s.retention_days) {
+        e.add("retention_days", "out_of_range");
+    }
+    if !(2..=12).contains(&s.stages.len()) {
+        e.add("stages", "invalid");
+    }
+    let mut ids = HashSet::new();
+    for (i, x) in s.stages.iter().enumerate() {
+        let ok = (1..=30).contains(&x.id.len())
+            && x.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !ok || !ids.insert(x.id.clone()) {
+            e.add(format!("stages.{i}.id"), "invalid");
+        }
+        e.text(&format!("stages.{i}.name"), &x.name, 1, 60);
+    }
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // Active applicants keep a stage that still exists.
+    let used: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT stage FROM applicants WHERE company_id = $1 AND status = 'active' AND stage <> ''",
+    )
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if used.iter().any(|u| !ids.contains(u)) {
+        return Err(AppError::field("stages", "stage_has_applicants"));
+    }
+    sqlx::query(
+        "INSERT INTO people_settings (company_id, reminder_days, retention_days, data) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (company_id) DO UPDATE SET reminder_days = $2, retention_days = $3, data = $4",
+    )
+    .bind(ctx.id)
+    .bind(&s.reminder_days)
+    .bind(s.retention_days)
+    .bind(seal_doc(&ctx.dek, "people_settings", ctx.id, &Sealed { stages: s.stages.clone() }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "people.settings_updated",
+        json!({ "reminder_days": s.reminder_days, "retention_days": s.retention_days }),
+    )
+    .await;
+    crate::recruit::refresh_careers(&st, &ctx).await; // the consent text names the retention period
+    Ok(Json(s))
+}
+
+/// Every document that counts (current and pending), with its employee, for the expiry report and approvals.
+async fn list_docs(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    ctx.require(Role::Admin)?;
+    Ok(Json(docs_report(&st, &ctx, None).await?))
+}
+
+/// Current and pending documents with the employee's name, soonest expiry first; `within`: only those
+/// expiring within that many days (or expired). Leavers' documents are left out.
+async fn docs_report(st: &AppState, ctx: &CompanyCtx, within: Option<i64>) -> AppResult<Vec<Value>> {
+    let today = crate::invoices::today();
+    let people: HashMap<Uuid, Person> = load_all(st, ctx).await?.into_iter().map(|p| (p.id, p)).collect();
+    let mut docs: Vec<Doc> = load_docs(st, ctx, None)
+        .await?
+        .into_iter()
+        .filter(|d| d.status == "current" || d.status == "pending")
+        .filter(|d| people.get(&d.employee_id).is_some_and(|p| !p.left(today)))
+        .filter(|d| within.is_none_or(|w| d.expires_on.is_some_and(|x| (x - today).whole_days() <= w)))
+        .collect();
+    docs.sort_by_key(|d| d.expires_on.unwrap_or(Date::MAX));
+    Ok(docs
+        .iter()
+        .map(|d| {
+            let mut o = d.to_json(today);
+            o["employee_name"] = json!(people[&d.employee_id].data.name);
+            o
+        })
+        .collect())
+}
+
+async fn add_document(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DocIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    let who = load_one(&st, &ctx, id).await?;
+    let d = add_doc(&st, &ctx, &who, &req, "current").await?;
+    ctx.audit(&st.db, "people.document_added", json!({ "employee_id": id, "document_id": d.id, "kind": d.kind })).await;
+    Ok((StatusCode::CREATED, Json(d.to_json(crate::invoices::today()))).into_response())
+}
+
+async fn update_doc(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, doc)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DocIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut d = load_doc(&st, &ctx, doc).await?;
+    let input = DocIn { kind: d.kind.clone(), ..req }; // the kind stays
+    let (expires, file) = input.check()?;
+    let mut data = input.data(file.as_ref().map(|f| f.1).or(d.data.mime.as_deref()), &d.data.added_by);
+    data.decided_by = d.data.decided_by.clone();
+    if file.is_none() {
+        data.filename = d.data.filename.clone();
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    // A new expiry date starts the reminders again (none for a leaver's: `store_profile`).
+    sqlx::query(
+        "UPDATE employee_documents SET data = $3, expires_on = $4, file_enc = COALESCE($5, file_enc), updated_at = now(), \
+         reminded = CASE WHEN expires_on IS NOT DISTINCT FROM $4 OR reminded = 0 THEN reminded END \
+         WHERE id = $1 AND company_id = $2",
+    )
+    .bind(doc)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "employee_documents", doc, &data))
+    .bind(expires)
+    .bind(file.as_ref().map(|(b, _)| crypto::encrypt(&ctx.dek, format!("employee_documents-file:{doc}").as_bytes(), b)))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "people.document_updated", json!({ "document_id": doc })).await;
+    (d.data, d.expires_on, d.has_file) = (data, expires, d.has_file || file.is_some());
+    Ok(Json(d.to_json(crate::invoices::today())))
+}
+
+async fn delete_doc(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, doc)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    let done = sqlx::query("DELETE FROM employee_documents WHERE id = $1 AND company_id = $2")
+        .bind(doc)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, "people.document_deleted", json!({ "document_id": doc })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_doc_file(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, doc)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    let d = load_doc(&st, &ctx, doc).await?;
+    doc_file(&st, &ctx, &d).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DecisionIn {
+    note: Option<String>,
+}
+
+/// HR accepts (`approve`) or refuses an upload of the employee's; an accepted one replaces the older of its kind.
+async fn decide(st: &AppState, ctx: &CompanyCtx, doc: Uuid, approve: bool, note: Option<String>) -> AppResult<Value> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    e.opt_text("note", &note, 500);
+    e.finish()?;
+    let mut d = load_doc(st, ctx, doc).await?;
+    if d.status != "pending" {
+        return Err(AppError::conflict("not_pending", "This document was already decided"));
+    }
+    d.status = if approve { "current" } else { "rejected" }.into();
+    d.data.decided_by = Some(ctx.auth.name.clone());
+    if !approve {
+        d.data.note = note;
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    let done = sqlx::query(
+        "UPDATE employee_documents SET status = $3, data = $4, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND status = 'pending'",
+    )
+    .bind(doc)
+    .bind(ctx.id)
+    .bind(&d.status)
+    .bind(seal_doc(&ctx.dek, "employee_documents", doc, &d.data))
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::conflict("not_pending", "This document was already decided"));
+    }
+    if approve {
+        replace_older(&mut tx, d.employee_id, &d.kind, doc).await?;
+    }
+    tx.commit().await?;
+    let action = if approve { "people.document_approved" } else { "people.document_rejected" };
+    ctx.audit(&st.db, action, json!({ "document_id": doc, "employee_id": d.employee_id })).await;
+    Ok(d.to_json(crate::invoices::today()))
+}
+
+async fn approve_doc(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, doc)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, doc, true, None).await?))
+}
+
+async fn reject_doc(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, doc)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, doc, false, req.note).await?))
+}
+
+// --- Self-service: a member linked to an employee sees and updates their own record only --------------------
+
+async fn read_me(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let me = load_mine(&st, &ctx).await?;
+    let mut out = me.to_json();
+    let manager = match me.hr.manager_id {
+        Some(m) => load_one(&st, &ctx, m).await.ok().map(|p| p.data.name),
+        None => None,
+    };
+    out["manager_name"] = json!(manager);
+    let today = crate::invoices::today();
+    out["documents"] =
+        json!(load_docs(&st, &ctx, Some(me.id)).await?.iter().map(|d| d.to_json(today)).collect::<Vec<_>>());
+    Ok(Json(out))
+}
+
+async fn update_me(State(st): State<AppState>, ctx: CompanyCtx, Input(c): Input<Contact>) -> AppResult<Json<Value>> {
+    let mut e = Errors::default();
+    check_contact(&c, &mut e, "");
+    e.finish()?;
+    let id = load_mine(&st, &ctx).await?.id;
+    let mut tx = ctx.begin(&st.db).await?;
+    let enc: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT hr_enc FROM employees WHERE id = $1 AND company_id = $2 AND user_id = $3 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let mut hr: HrData = enc.map(|h| open_doc(&ctx.dek, "employees-hr", id, &h)).transpose()?.unwrap_or_default();
+    hr.personal = c;
+    sqlx::query("UPDATE employees SET hr_enc = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(seal_doc(&ctx.dek, "employees-hr", id, &hr))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "people.self_updated", json!({ "employee_id": id })).await;
+    read_me(State(st), ctx).await
+}
+
+async fn upload_mine(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<DocIn>) -> AppResult<Response> {
+    st.guard.hit(&format!("people-upload:{}", ctx.auth.user_id), 30, 3600).await?;
+    let me = load_mine(&st, &ctx).await?;
+    let d = add_doc(&st, &ctx, &me, &req, "pending").await?;
+    ctx.audit(
+        &st.db,
+        "people.document_submitted",
+        json!({ "employee_id": me.id, "document_id": d.id, "kind": d.kind }),
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(d.to_json(crate::invoices::today()))).into_response())
+}
+
+async fn my_doc_file(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, doc)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let me = load_mine(&st, &ctx).await?;
+    let d = load_doc(&st, &ctx, doc).await?;
+    if d.employee_id != me.id {
+        return Err(AppError::not_found());
+    }
+    doc_file(&st, &ctx, &d).await
+}
+
+// ---------------------------------------------------------------------------
+// Agent and MCP tools
+// ---------------------------------------------------------------------------
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_people",
+        description: "Employees' HR profiles: job title, department, manager, contract type and dates, probation end, \
+                      notice period, work contacts. No pay (that is payroll). Admins only.",
+        access: Access::Read,
+        min_role: Role::Admin,
+        schema: || json!({ "type": "object", "properties": { "include_leavers": { "type": "boolean" } }, "required": [] }),
+    },
+    Tool {
+        name: "list_expiring_documents",
+        description: "Employee documents (passport, residence visa, Emirates ID, work permit, health insurance, driving \
+                      licence) that expire within a number of days or have expired, soonest first, plus uploads waiting \
+                      for HR approval.",
+        access: Access::Read,
+        min_role: Role::Admin,
+        schema: || json!({ "type": "object", "properties": { "days": { "type": "integer", "description": "Default 60" } }, "required": [] }),
+    },
+    Tool {
+        name: "list_applicants",
+        description: "Recruitment: job positions and their applicants with stage, status, rating and next interview.",
+        access: Access::Read,
+        min_role: Role::Admin,
+        schema: || json!({ "type": "object", "properties": { "status": { "type": "string", "enum": ["active", "hired", "rejected"] } }, "required": [] }),
+    },
+];
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "employees.hr_enc",
+        aad: "employees-hr",
+        select: "SELECT id, hr_enc AS data FROM employees WHERE company_id = $1 AND hr_enc IS NOT NULL",
+        update: "UPDATE employees SET hr_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "employee_documents.data",
+        aad: "employee_documents",
+        select: "SELECT id, data FROM employee_documents WHERE company_id = $1",
+        update: "UPDATE employee_documents SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "employee_documents.file_enc",
+        aad: "employee_documents-file",
+        select: "SELECT id, file_enc AS data FROM employee_documents WHERE company_id = $1 AND file_enc IS NOT NULL",
+        update: "UPDATE employee_documents SET file_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "people_settings.data",
+        aad: "people_settings",
+        select: "SELECT company_id AS id, data FROM people_settings WHERE company_id = $1 AND data IS NOT NULL",
+        update: "UPDATE people_settings SET data = $2 WHERE company_id = $1",
+    },
+];
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    let tool = TOOLS.iter().find(|t| t.name == name)?;
+    if let Err(e) = ctx.require(tool.min_role) {
+        return Some(Err(e));
+    }
+    Some(run_tool(st, ctx, name, input).await)
+}
+
+async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> AppResult<ToolOutput> {
+    match name {
+        "list_people" => {
+            let today = crate::invoices::today();
+            let all = load_all(st, ctx).await?;
+            let names: HashMap<Uuid, String> = all.iter().map(|p| (p.id, p.data.name.clone())).collect();
+            let list: Vec<Value> = all
+                .iter()
+                .filter(|p| input["include_leavers"] == true || !p.left(today))
+                .map(|p| {
+                    let h = &p.hr;
+                    json!({ "id": p.id, "name": p.data.name, "designation": p.data.designation, "department": h.department,
+                            "manager": h.manager_id.and_then(|m| names.get(&m)), "nationality": p.data.nationality,
+                            "joining_date": p.data.joining_date, "end_date": p.data.end_date, "contract_type": h.contract_type,
+                            "contract_end": h.contract_end, "probation_end": h.probation_end, "notice_days": h.notice_days,
+                            "work_email": h.work_email, "work_phone": h.work_phone })
+                })
+                .collect();
+            Ok((json!({ "people": list }), None))
+        }
+        "list_expiring_documents" => {
+            let days = input["days"].as_i64().unwrap_or(60).clamp(0, 3650);
+            let expiring = docs_report(st, ctx, Some(days)).await?;
+            let pending: Vec<Value> =
+                docs_report(st, ctx, None).await?.into_iter().filter(|d| d["status"] == "pending").collect();
+            Ok((json!({ "within_days": days, "expiring": expiring, "pending_approval": pending }), None))
+        }
+        "list_applicants" => Ok((crate::recruit::summary(st, ctx, input["status"].as_str()).await?, None)),
+        _ => Ok((json!({ "error": "unknown tool" }), None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reminders_fire_once_per_stage() {
+        let stages = [60, 30, 7];
+        assert_eq!(due_stage(90, &stages, None), None, "not yet");
+        assert_eq!(due_stage(60, &stages, None), Some(60));
+        assert_eq!(due_stage(45, &stages, Some(60)), None, "60 was sent");
+        assert_eq!(due_stage(30, &stages, Some(60)), Some(30));
+        assert_eq!(due_stage(5, &stages, Some(60)), Some(7), "a missed stage is not sent twice");
+        assert_eq!(due_stage(-3, &stages, None), Some(7), "added already expired: one reminder");
+        assert_eq!(due_stage(-3, &stages, Some(7)), None);
+        assert_eq!(due_stage(10, &stages, Some(0)), None, "a leaver's documents stay quiet");
+    }
+
+    #[test]
+    fn managers_form_a_tree() {
+        let [a, b, c, d] = [1u128, 2, 3, 4].map(Uuid::from_u128);
+        let managers = HashMap::from([(a, None), (b, Some(a)), (c, Some(b)), (d, None)]);
+        assert!(creates_cycle(&managers, a, c), "a under its own report");
+        assert!(creates_cycle(&managers, a, a));
+        assert!(!creates_cycle(&managers, d, c));
+        let card = |id: Uuid| json!({ "id": id });
+        let tree = org_tree(&[
+            (a, None, card(a)),
+            (b, Some(a), card(b)),
+            (c, Some(b), card(c)),
+            (d, Some(Uuid::nil()), card(d)),
+        ]);
+        assert_eq!(tree.len(), 2, "the top and someone whose manager is gone");
+        assert_eq!(tree[0]["reports"][0]["reports"][0]["id"], json!(c));
+        let looped = org_tree(&[(a, Some(b), card(a)), (b, Some(a), card(b))]);
+        assert_eq!(looped.len(), 1, "a loop still shows everyone once");
+        assert_eq!(looped[0]["reports"][0]["id"], json!(b));
+    }
+
+    #[test]
+    fn contract_terms_follow_the_labour_law() {
+        let mut e = Errors::default();
+        let hr = HrData {
+            probation_end: Some("2026-08-02".into()),
+            notice_days: Some(20),
+            contract_type: Some("full_time".into()),
+            ..Default::default()
+        };
+        hr.check(v::parse_date("2026-02-01"), &mut e);
+        let fields: Vec<&str> = e.0.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(fields, ["probation_end", "notice_days"]);
+        let mut e = Errors::default();
+        let hr = HrData { probation_end: Some("2026-08-01".into()), notice_days: Some(90), ..Default::default() };
+        hr.check(v::parse_date("2026-02-01"), &mut e);
+        assert!(e.0.is_empty(), "six months and 90 days are the limits");
+    }
+}

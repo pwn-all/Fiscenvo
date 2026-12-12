@@ -70,9 +70,9 @@ with its adapters distributed under their own terms.<br>
 ⁸ Every version of a module counts separately.<br>
 ⁹ Not yet independently audited.</sub>
 
-**Scope.** Fiscenvo covers invoicing and e-invoicing, VAT and Corporate Tax, the books, bank, payroll,
-purchasing, projects and a CRM with AI outreach, for small and medium businesses. It is not an ERP: there is
-no manufacturing or HR beyond payroll. Those connect through the API, MCP and webhooks.
+**Scope.** Fiscenvo covers invoicing and e-invoicing, VAT and Corporate Tax, the books, bank, payroll, HR
+and recruitment, purchasing, projects and a CRM with AI outreach, for small and medium businesses. It is not
+an ERP: there is no manufacturing. That connects through the API, MCP and webhooks.
 
 ## Features
 
@@ -219,6 +219,13 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   - employees and monthly runs;
   - **WPS salary files (SIF)**;
   - end-of-service gratuity (Art. 51), with ledger postings.
+- **People (HR) and recruitment** ([details](docs/PEOPLE.md)):
+  - employee profiles and an org chart, kept apart from pay (HR can work without seeing salaries);
+  - UAE documents (passport, residence visa, Emirates ID, work permit, insurance) with expiry reminders in
+    the bell and by email;
+  - employee self-service, onboarding and offboarding checklists and assigned assets;
+  - job positions, a public careers page with a sealed apply form, an applicant pipeline with interviews,
+    hiring into a profile, and automatic deletion of rejected applicants (UAE PDPL).
 - **Incoming supplier e-invoices** ([details](docs/INBOUND.md)):
   - UBL / PINT AE import with arithmetic checks and duplicate detection;
   - a **sealed inbox** for providers that the server cannot read until a member opens it.
@@ -595,6 +602,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/ledger.rs                       double-entry books, accruals, fixed assets, reports
   src/bank.rs                         statement import, reconciliation, rules
   src/payroll.rs                      payroll runs, WPS files, gratuity
+  src/people.rs, recruit.rs           HR profiles, documents, self-service; recruitment, careers page
   src/projects.rs                     projects, time tracking, timesheets
   src/budgets.rs, consolidation.rs    budgets, group consolidation
   src/filings.rs                      tax calendar, VAT 201 prefill, review workflow, reminders

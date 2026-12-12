@@ -104,6 +104,8 @@
 	const documents = $derived(link('/documents', t('nav.documents'), 'upload'));
 	const customers = $derived(link('/customers', t('nav.customers'), 'users'));
 	const claims = $derived<NavItem>({ ...link('/claims', t('nav.claims'), 'wallet'), badge: claimCount });
+	// Self-service: the member's own HR record (docs/PEOPLE.md), when HR linked one to their login.
+	const profile = $derived(link('/profile', t('hr.me_title'), 'id'));
 	// A cashier sees no books: the till and its sessions are all there is (docs/POS.md).
 	const cashier = $derived(app.company?.role === 'cashier');
 	const till = $derived(link('/pos', t('pos.nav'), 'cart'));
@@ -111,8 +113,8 @@
 	const reachable = (i: NavItem) => areasOf(i.href).every((a) => level(a) !== 'none');
 	const withAccess = (entries: (NavItem | NavGroup)[]) =>
 		entries.flatMap((e): (NavItem | NavGroup)[] => ('items' in e ? (e.items.some(reachable) ? [{ ...e, items: e.items.filter(reachable) }] : []) : reachable(e) ? [e] : []));
-	// An employee reaches only their own claims and their own security settings; a cashier only the till.
-	const nav = $derived<(NavItem | NavGroup)[]>(isEmployee() ? [claims] : cashier ? [till] : withAccess([
+	// An employee reaches only their own claims, their own profile and their own security settings; a cashier only the till.
+	const nav = $derived<(NavItem | NavGroup)[]>(isEmployee() ? [claims, profile] : cashier ? [till] : withAccess([
 		home,
 		{
 			key: 'sales',
@@ -137,7 +139,12 @@
 		link('/bank', t('nav.bank'), 'bank'),
 		link('/tax', t('nav.tax'), 'chart'),
 		link('/accounting', t('nav.accounting'), 'book'),
-		link('/payroll', t('nav.payroll'), 'wallet')
+		{
+			key: 'people',
+			label: t('nav.people'),
+			icon: 'users',
+			items: [link('/people', t('hr.nav'), 'users'), link('/recruitment', t('rcr.nav'), 'briefcase'), link('/payroll', t('nav.payroll'), 'wallet')]
+		}
 	]));
 	const settings = $derived(link('/settings', t('nav.settings'), 'sliders'));
 	const team = $derived(link('/team', t('nav.team'), 'shield'));
@@ -157,7 +164,7 @@
 	}
 
 	// Phone tab bar: four destinations plus "More"; More takes over the pill on any other section.
-	const tabs = $derived(isEmployee() ? [claims] : cashier ? [till] : [{ ...home, label: t('nav.home') }, invoices, documents, customers].filter(reachable));
+	const tabs = $derived(isEmployee() ? [claims, profile] : cashier ? [till] : [{ ...home, label: t('nav.home') }, invoices, documents, customers].filter(reachable));
 	const elsewhere = $derived(pages.find((i) => active(i) && !tabs.some((x) => x.href === i.href)));
 
 	const name = $derived(app.company?.profile.trade_name || app.company?.profile.legal_name || app.me?.companies.find((c) => c.id === cid)?.name || '');
@@ -177,7 +184,7 @@
 		if (status === 'ready') untrack(() => refreshApprovals(cid));
 	});
 	// Employees land on their claims: every other page would only show refusals (and is never rendered).
-	const offLimits = $derived(isEmployee() && !['claims', 'settings'].some((p) => page.url.pathname.startsWith(`/c/${cid}/${p}`)));
+	const offLimits = $derived(isEmployee() && !['claims', 'settings', 'profile'].some((p) => page.url.pathname.startsWith(`/c/${cid}/${p}`)));
 	$effect(() => {
 		if (status === 'ready' && offLimits) untrack(() => goto(`/c/${cid}/claims`, { replaceState: true }));
 	});
@@ -289,6 +296,7 @@
 			</div>
 		{/if}
 		{#if !isEmployee() && !cashier && reachable(team)}<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>{/if}
+		{#if !isEmployee() && !cashier}<a class="menu-item" href={profile.href} aria-current={active(profile) ? 'page' : undefined}><Icon name={profile.icon} />{profile.label}</a>{/if}
 		{#if !cashier}<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>{/if}
 		{#if !isEmployee() && !cashier}<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>{/if}
 		{#if (app.me?.companies.filter((c) => !readOnly(c.role) && c.has_key).length ?? 0) >= 2}

@@ -1039,14 +1039,31 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.deepEqual(choices('sales', 'none'), ['none']);
 	assert.deepEqual(choices('payroll', 'full'), ['full', 'view', 'none'], 'an admin has no totals level');
 	assert.deepEqual(choices('payroll', 'none'), ['totals', 'none'], 'the one grant: payroll totals');
-	assert.equal(AREAS.length, 13);
+	assert.equal(AREAS.length, 14);
+	assert.deepEqual([areaOf(`${c}/people`), areaOf(`${c}/recruitment`), areaOf(`${c}/profile`)], ['people', 'people', null], 'self-service is every member\'s');
 	// Every area has a label in the access editor.
 	for (const a of AREAS) assert.ok(`acc.area.${a}` in en, a);
 	// Whole-company copies: payroll closed by an accountant's role is no restriction, an admin's is (review agy#3).
 	const levels = (set: Partial<Record<Area, Level>>) => (a: Area): Level => set[a] ?? 'full';
-	assert.equal(seesAll(levels({ payroll: 'none', team: 'view' }), false), true, 'an unrestricted accountant');
+	assert.equal(seesAll(levels({ payroll: 'none', people: 'none', team: 'view' }), false), true, 'an unrestricted accountant');
+	assert.equal(seesAll(levels({ people: 'none' }), true), false, 'an admin without people');
 	assert.equal(seesAll(levels({ payroll: 'totals' }), false), true);
 	assert.equal(seesAll(levels({ payroll: 'none' }), true), false, 'an admin without payroll');
 	assert.equal(seesAll(levels({ payroll: 'none', sales: 'none' }), false), false);
 	assert.equal(seesAll(levels({ settings: 'view' }), true), true, 'a view of settings is enough to read');
+});
+
+import { byStage, expiryTone, reminderDays, stageId, type Applicant } from './people.ts';
+
+test('people: document urgency, reminder days, stage ids and the pipeline columns', () => {
+	assert.deepEqual([expiryTone(-1), expiryTone(0), expiryTone(60), expiryTone(61), expiryTone(null)], ['danger', 'warn', 'warn', 'ok', '']);
+	assert.equal(expiryTone(45, 30), 'ok', 'the first reminder stage is the company\'s');
+	assert.deepEqual(reminderDays('7, 60,30 ; 30'), [60, 30, 7]);
+	assert.deepEqual(reminderDays(''), []);
+	assert.equal(stageId('Technical interview', ['new']), 'technical_interview');
+	assert.equal(stageId('New', ['new']), 'new_2');
+	assert.equal(stageId('مقابلة', []), 'stage', 'a name without Latin letters still gets a valid id');
+	const a = (id: string, stage: string, status: Applicant['status'] = 'active') => ({ id, stage, status }) as Applicant;
+	const cols = byStage([a('1', 'new'), a('2', 'offer'), a('3', 'gone'), a('4', 'new', 'hired')], [{ id: 'new', name: 'New' }, { id: 'offer', name: 'Offer' }]);
+	assert.deepEqual([...cols.entries()].map(([k, v]) => [k, v.map((x) => x.id)]), [['new', ['1', '3']], ['offer', ['2']]]);
 });

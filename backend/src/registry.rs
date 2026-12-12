@@ -73,6 +73,7 @@ const TOOLSETS: &[&[Tool]] = &[
     crm::TOOLS,
     contracts::TOOLS,
     crate::fx::TOOLS,
+    crate::people::TOOLS,
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static Tool> {
@@ -125,6 +126,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = Box::pin(payroll::call(st, ctx, name, input)).await {
+        return r;
+    }
+    if let Some(r) = Box::pin(crate::people::call(st, ctx, name, input)).await {
         return r;
     }
     if let Some(r) = Box::pin(inbound::call(st, ctx, name, input)).await {
@@ -224,6 +228,8 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     bank::ROTATED,
     bankfeeds::ROTATED,
     payroll::ROTATED,
+    crate::people::ROTATED,
+    crate::recruit::ROTATED,
     inbound::ROTATED,
     integrations::ROTATED,
     corporate_tax::ROTATED,
@@ -335,6 +341,8 @@ pub fn private_routes() -> Router<AppState> {
         .merge(bank::routes())
         .merge(bankfeeds::routes())
         .merge(payroll::routes())
+        .merge(crate::people::routes())
+        .merge(crate::recruit::routes())
         .merge(faf::routes())
         .merge(excise::routes())
         .merge(inbound::routes())
@@ -379,6 +387,7 @@ pub fn public_routes() -> Router<AppState> {
         .merge(crate::calls::public_routes())
         .merge(crate::plugins::public_routes())
         .merge(crate::payments::public_routes())
+        .merge(crate::recruit::public_routes())
 }
 
 #[cfg(test)]

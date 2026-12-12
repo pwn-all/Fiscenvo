@@ -1,0 +1,613 @@
+<script lang="ts">
+	// People (HR, docs/PEOPLE.md): employee profiles without the pay, the org chart, UAE documents with expiry
+	// dates and uploads to approve, onboarding/offboarding checklists and assets. Owners and admins only.
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { del, get, getBlob, post, put } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, today } from '#lib/format.ts';
+	import { dataUrl } from '#lib/crm.ts';
+	import { ASSET_KINDS, blankPerson, CONTRACT_TYPES, expiryTone, KINDS, reminderDays, type Doc, type OrgNode, type PeopleSettings, type Person, type Task } from '#lib/people.ts';
+	import type { Member } from '#lib/types.ts';
+	import Field from '#lib/components/Field.svelte';
+	import CountrySelect from '#lib/components/CountrySelect.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+
+	type Tab = 'employees' | 'chart' | 'documents' | 'settings';
+	const cid = $derived(page.params.cid!);
+	const base = $derived(`/api/companies/${cid}`);
+	let tab = $state<Tab>((page.url.searchParams.get('tab') as Tab) || 'employees');
+	const tabs = $derived<{ id: Tab; label: string }[]>([
+		{ id: 'employees', label: t('hr.tab_employees') },
+		{ id: 'chart', label: t('hr.tab_chart') },
+		{ id: 'documents', label: t('hr.tab_documents') },
+		{ id: 'settings', label: t('hr.tab_settings') }
+	]);
+	const write = $derived(canWrite('people'));
+
+	let error = $state('');
+	let people = $state<Person[] | null>(null);
+	let chart = $state<OrgNode[] | null>(null);
+	let docs = $state<Doc[] | null>(null);
+	let settings = $state<PeopleSettings | null>(null);
+	let members = $state<Member[]>([]);
+	let busy = $state('');
+
+	async function load<T>(path: string, set: (v: T) => void) {
+		try {
+			set(await get<T>(`${base}${path}`));
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+	const reloadPeople = () => load<Person[]>('/people', (v) => (people = v));
+	$effect(() => {
+		const current = tab;
+		cid;
+		if (!isAdmin()) return;
+		untrack(() => {
+			if (!people) reloadPeople();
+			if (!members.length) load<{ members: Member[] }>('/members', (v) => (members = v.members));
+			if (!settings) load<PeopleSettings>('/people/settings', (v) => ((settings = v), (daysText = v.reminder_days.join(', '))));
+			if (current === 'chart') load<{ roots: OrgNode[] }>('/people/org-chart', (v) => (chart = v.roots));
+			if (current === 'documents') load<Doc[]>('/people/documents', (v) => (docs = v));
+		});
+	});
+	const firstStage = $derived(settings?.reminder_days[0] ?? 60);
+	const left = (p: Person) => !!p.end_date && p.end_date < today();
+	const nameOf = (id: string | null | undefined) => people?.find((p) => p.id === id)?.name ?? '';
+
+	// --- The profile ---------------------------------------------------------------------------------------
+	let person = $state<Person>(blankPerson(today()));
+	let open = $state(false);
+	let section = $state<'profile' | 'documents' | 'checklist'>('profile');
+	let errors = $state<Record<string, string>>({});
+
+	async function edit(p: Person | null) {
+		errors = {};
+		section = 'profile';
+		if (!p) {
+			person = blankPerson(today());
+			return void (open = true);
+		}
+		try {
+			person = await get<Person>(`${base}/people/${p.id}`);
+			open = true;
+		} catch (e) {
+			toastError(e);
+		}
+	}
+	// A deep link from the bell or the expiry report: `?open={id}`.
+	$effect(() => {
+		const id = page.url.searchParams.get('open');
+		if (id && isAdmin()) untrack(() => edit({ id } as Person));
+	});
+
+	async function save(e?: SubmitEvent) {
+		e?.preventDefault();
+		busy = 'save';
+		errors = {};
+		try {
+			const { id, documents, payroll_ready, ...body } = person;
+			void documents, void payroll_ready;
+			const saved = id ? await put<Person>(`${base}/people/${id}`, body) : await post<Person>(`${base}/people`, body);
+			person = { ...saved, documents: person.documents ?? [] };
+			toast(t('hr.saved'));
+			chart = null;
+			reloadPeople();
+		} catch (err) {
+			errors = fieldErrors(err);
+			if (Object.keys(errors).some((k) => k.startsWith('checklist') || k.startsWith('assets'))) section = 'checklist';
+			else if (Object.keys(errors).length) section = 'profile';
+			toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function remove() {
+		if (!person.id || !(await ask({ title: t('hr.delete_title'), body: t('hr.delete_body'), confirm: t('common.delete'), danger: true }))) return;
+		try {
+			await del(`${base}/people/${person.id}`);
+			open = false;
+			toast(t('hr.deleted'));
+			reloadPeople();
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	// Checklists: the standard UAE steps, added in the user's language; the settlement step links to Payroll.
+	const STANDARD = { onboarding: 6, offboarding: 6 } as const;
+	function addStandard(kind: Task['kind']) {
+		const steps = Array.from({ length: STANDARD[kind] }, (_, i) => ({ kind, title: t(`hr.std_${kind}_${i + 1}` as 'hr.std_onboarding_1'), done: false, settlement: kind === 'offboarding' && i === STANDARD[kind] - 1 }));
+		person.checklist = [...person.checklist, ...steps.filter((s) => !person.checklist.some((x) => x.kind === kind && x.title === s.title))];
+	}
+	let newTask = $state<Record<Task['kind'], string>>({ onboarding: '', offboarding: '' });
+	function addTask(kind: Task['kind']) {
+		if (!newTask[kind].trim()) return;
+		person.checklist = [...person.checklist, { kind, title: newTask[kind].trim(), done: false }];
+		newTask[kind] = '';
+	}
+	const settlementHref = $derived(`/c/${cid}/payroll?tab=gratuity&as_of=${person.end_date || today()}`);
+
+	// --- Documents -------------------------------------------------------------------------------------------
+	const blankDoc = () => ({ kind: 'passport', number: '', issued_on: '', expires_on: '', note: '', file: null as File | null });
+	let doc = $state(blankDoc());
+	let docErrors = $state<Record<string, string>>({});
+
+	async function addDoc(e: SubmitEvent) {
+		e.preventDefault();
+		if (!person.id) return;
+		busy = 'doc';
+		docErrors = {};
+		try {
+			const { file, ...rest } = doc;
+			const body = { ...rest, ...(file ? { file: await dataUrl(file), filename: file.name } : {}) };
+			const added = await post<Doc>(`${base}/people/${person.id}/documents`, body);
+			person.documents = [added, ...(person.documents ?? []).map((d) => (d.kind === added.kind && d.kind !== 'other' && d.status === 'current' ? { ...d, status: 'replaced' as const } : d))];
+			doc = blankDoc();
+			docs = null;
+			toast(t('hr.doc_added'));
+		} catch (err) {
+			docErrors = fieldErrors(err);
+			toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function viewFile(d: Doc) {
+		try {
+			const url = URL.createObjectURL(await getBlob(`${base}/people/documents/${d.id}/file`));
+			window.open(url, '_blank', 'noopener');
+			setTimeout(() => URL.revokeObjectURL(url), 60_000);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	// Refusing an upload asks for the reason, which the employee sees.
+	let rejecting = $state<Doc | null>(null);
+	let rejectNote = $state('');
+	async function decide(d: Doc, approve: boolean, note = '') {
+		try {
+			await post(`${base}/people/documents/${d.id}/${approve ? 'approve' : 'reject'}`, approve ? {} : { note });
+			rejecting = null;
+			toast(approve ? t('hr.doc_approved') : t('hr.doc_rejected'));
+			docs = null;
+			load<Doc[]>('/people/documents', (v) => (docs = v));
+			if (open && person.id) person = await get<Person>(`${base}/people/${person.id}`);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	async function removeDoc(d: Doc) {
+		if (!(await ask({ title: t('hr.doc_delete'), confirm: t('common.delete'), danger: true }))) return;
+		try {
+			await del(`${base}/people/documents/${d.id}`);
+			person.documents = (person.documents ?? []).filter((x) => x.id !== d.id);
+			docs = null;
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	// --- Expiry report ---------------------------------------------------------------------------------------
+	let within = $state('60');
+	const pending = $derived((docs ?? []).filter((d) => d.status === 'pending'));
+	const expiring = $derived((docs ?? []).filter((d) => d.status === 'current' && d.days_left !== null && (within === 'all' || d.days_left <= Number(within))));
+
+	// --- Settings ---------------------------------------------------------------------------------------------
+	let daysText = $state('60, 30, 7');
+	let setErrors = $state<Record<string, string>>({});
+	async function saveSettings(e: SubmitEvent) {
+		e.preventDefault();
+		if (!settings) return;
+		busy = 'settings';
+		setErrors = {};
+		try {
+			settings = await put<PeopleSettings>(`${base}/people/settings`, { ...settings, reminder_days: reminderDays(daysText) });
+			daysText = settings.reminder_days.join(', ');
+			toast(t('hr.settings_saved'));
+		} catch (err) {
+			setErrors = fieldErrors(err);
+			toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
+	const kindOptions = $derived(KINDS.map((k) => ({ value: k, label: tc('hrdoc', k) })));
+	const contractOptions = $derived([{ value: '', label: '—' }, ...CONTRACT_TYPES.map((c) => ({ value: c, label: tc('hrct', c) }))]);
+	const managerOptions = $derived([{ value: '', label: t('hr.no_manager') }, ...(people ?? []).filter((p) => p.id !== person.id && !left(p)).map((p) => ({ value: p.id!, label: p.name }))]);
+	const loginOptions = $derived([{ value: '', label: t('hr.no_login') }, ...members.map((m) => ({ value: m.user_id, label: `${m.name} · ${tc('role', m.role)}` }))]);
+	const daysBadge = (d: Doc) => (d.days_left === null ? '' : d.days_left < 0 ? t('hr.expired_ago', { n: -d.days_left }) : t('hr.days_left', { n: d.days_left }));
+</script>
+
+{#snippet docRow(d: Doc, withName: boolean)}
+	<li class="doc">
+		<span class="grow stack tight">
+			<span class="strong">{tc('hrdoc', d.kind)}{#if withName}{' · '}<button type="button" class="linkish" onclick={() => edit({ id: d.employee_id } as Person)}>{d.employee_name}</button>{/if}</span>
+			<span class="small muted">
+				{#if d.number}<span class="mono" dir="ltr">{d.number}</span>{' · '}{/if}{#if d.expires_on}{t('hr.expires', { date: date(d.expires_on) })}{:else}{t('hr.no_expiry')}{/if}
+				{#if d.status === 'pending'}{' · '}{t('hr.uploaded_by', { name: d.added_by })}{/if}
+				{#if d.status === 'rejected' && d.note}{' · '}{d.note}{/if}
+			</span>
+		</span>
+		<span class="row end">
+			{#if d.status === 'pending'}<span class="badge info">{tc('hrst', d.status)}</span>{:else if d.status !== 'current'}<span class="badge">{tc('hrst', d.status)}</span>{:else if d.days_left !== null}<span class="badge {expiryTone(d.days_left, firstStage)}">{daysBadge(d)}</span>{/if}
+			{#if d.has_file}<button type="button" class="btn sm ghost" onclick={() => viewFile(d)} aria-label={t('hr.view_file')}><Icon name="file" size={16} /></button>{/if}
+			{#if write && d.status === 'pending'}
+				<button type="button" class="btn sm" onclick={() => decide(d, true)}><Icon name="check" size={16} />{t('hr.approve')}</button>
+				<button type="button" class="btn sm ghost" onclick={() => ((rejecting = d), (rejectNote = ''))}>{t('hr.reject')}</button>
+			{:else if write && !withName}
+				<button type="button" class="btn sm ghost" onclick={() => removeDoc(d)} aria-label={t('common.delete')}><Icon name="trash" size={16} /></button>
+			{/if}
+		</span>
+	</li>
+{/snippet}
+
+{#snippet node(n: OrgNode)}
+	<li>
+		<button type="button" class="org-card" onclick={() => edit({ id: n.id } as Person)}>
+			<span class="avatar" aria-hidden="true">{n.name.slice(0, 1).toUpperCase()}</span>
+			<span class="stack tight">
+				<span class="strong">{n.name}</span>
+				<span class="small muted">{[n.designation, n.department].filter(Boolean).join(' · ')}</span>
+			</span>
+		</button>
+		{#if n.reports.length}<ul class="org">{#each n.reports as r (r.id)}{@render node(r)}{/each}</ul>{/if}
+	</li>
+{/snippet}
+
+<svelte:head><title>{t('hr.title')} · {t('app.name')}</title></svelte:head>
+
+<div class="page">
+	<div class="page-head">
+		<div class="stack tight">
+			<h1>{t('hr.title')}</h1>
+			<p class="muted small">{t('hr.intro')}</p>
+		</div>
+		{#if isAdmin() && write && tab === 'employees'}<button class="btn primary" onclick={() => edit(null)}><Icon name="plus" size={18} />{t('hr.new')}</button>{/if}
+	</div>
+
+	{#if !isAdmin()}
+		<div class="alert" role="status">{t('hr.admins_only')}</div>
+	{:else}
+		<div class="tabs" role="tablist">
+			{#each tabs as x (x.id)}
+				<button role="tab" aria-selected={tab === x.id} onclick={() => (tab = x.id)}>{x.label}</button>
+			{/each}
+		</div>
+		{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+
+		{#if tab === 'employees'}
+			<section class="card flush" aria-live="polite">
+				{#if !people}
+					<div class="stack pad">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 48px"></div>{/each}</div>
+				{:else if !people.length}
+					<div class="empty"><h3>{t('hr.empty')}</h3><p>{t('hr.empty_sub')}</p></div>
+				{:else}
+					<ul class="list">
+						{#each people as p (p.id)}
+							<li>
+								<button type="button" class="list-item item" onclick={() => edit(p)}>
+									<span class="avatar" aria-hidden="true">{p.name.slice(0, 1).toUpperCase()}</span>
+									<span class="grow stack tight">
+										<span class="strong">{p.name}</span>
+										<span class="small muted">{[p.designation, p.department, p.manager_id ? t('hr.reports_to', { name: nameOf(p.manager_id) }) : ''].filter(Boolean).join(' · ')}</span>
+									</span>
+									<span class="row end">
+										{#if p.user_id}<span class="badge" title={t('hr.login_linked')}><Icon name="user" size={14} /></span>{/if}
+										{#if !p.payroll_ready && !left(p)}<span class="badge info">{t('hr.pay_missing')}</span>{/if}
+										<span class="badge {left(p) ? '' : 'ok'}">{left(p) ? t('hr.left') : t('hr.active')}</span>
+									</span>
+									<Icon name="chevron" size={18} />
+								</button>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			</section>
+		{:else if tab === 'chart'}
+			<section class="card" aria-live="polite">
+				{#if !chart}
+					<div class="skeleton" style="height: 160px"></div>
+				{:else if !chart.length}
+					<p class="empty">{t('hr.empty')}</p>
+				{:else}
+					<ul class="org root">{#each chart as n (n.id)}{@render node(n)}{/each}</ul>
+				{/if}
+			</section>
+		{:else if tab === 'documents'}
+			<div class="stack">
+				{#if pending.length}
+					<section class="card stack">
+						<h2 class="section-title">{t('hr.pending_title', { n: pending.length })}</h2>
+						<ul class="list">{#each pending as d (d.id)}{@render docRow(d, true)}{/each}</ul>
+					</section>
+				{/if}
+				<section class="card stack">
+					<div class="row between">
+						<h2 class="section-title">{t('hr.expiring_title')}</h2>
+						<div class="within">
+							<Field id="hr-within" label={t('hr.within')} bind:value={within} options={[30, 60, 90].map((n) => ({ value: String(n), label: t('hr.within_days', { n }) })).concat([{ value: 'all', label: t('hr.within_all') }])} />
+						</div>
+					</div>
+					<p class="small muted">{t('hr.expiring_hint')}</p>
+					{#if !docs}
+						<div class="skeleton" style="height: 120px"></div>
+					{:else if !expiring.length}
+						<p class="empty">{t('hr.expiring_empty')}</p>
+					{:else}
+						<ul class="list">{#each expiring as d (d.id)}{@render docRow(d, true)}{/each}</ul>
+					{/if}
+				</section>
+			</div>
+		{:else}
+			<form class="card stack" onsubmit={saveSettings} novalidate>
+				{#if !settings}
+					<div class="skeleton" style="height: 160px"></div>
+				{:else}
+					<h2 class="section-title">{t('hr.reminders_title')}</h2>
+					<div class="grid c2">
+						<Field id="hr-days" label={t('hr.f_reminder_days')} bind:value={daysText} inputmode="numeric" dir="ltr" hint={t('hr.f_reminder_days_hint')} error={setErrors.reminder_days} />
+					</div>
+					<p class="small muted">{t('hr.reminders_hint')}</p>
+					<div class="row end"><button class="btn primary" type="submit" disabled={!!busy || !write}>{t('common.save')}</button></div>
+				{/if}
+			</form>
+		{/if}
+	{/if}
+</div>
+
+<Modal bind:open title={person.id ? person.name || t('hr.edit') : t('hr.new')} wide>
+	<div class="stack">
+		{#if person.id}
+			<div class="tabs" role="tablist">
+				<button role="tab" aria-selected={section === 'profile'} onclick={() => (section = 'profile')}>{t('hr.sec_profile')}</button>
+				<button role="tab" aria-selected={section === 'documents'} onclick={() => (section = 'documents')}>{t('hr.sec_documents')}{#if person.documents?.some((d) => d.status === 'pending')}{' '}<span class="badge info">{person.documents.filter((d) => d.status === 'pending').length}</span>{/if}</button>
+				<button role="tab" aria-selected={section === 'checklist'} onclick={() => (section = 'checklist')}>{t('hr.sec_checklist')}</button>
+			</div>
+		{/if}
+
+		{#if section === 'documents' && person.id}
+			<ul class="list">
+				{#each person.documents ?? [] as d (d.id)}{@render docRow(d, false)}{:else}<li class="muted small">{t('hr.no_documents')}</li>{/each}
+			</ul>
+			{#if write}
+				<form class="card stack inset" onsubmit={addDoc} novalidate>
+					<span class="section-title">{t('hr.add_document')}</span>
+					<div class="grid c2">
+						<Field id="doc-kind" label={t('hr.f_kind')} bind:value={doc.kind} options={kindOptions} error={docErrors.kind} />
+						<Field id="doc-number" label={t('hr.f_number')} bind:value={doc.number} optional dir="ltr" error={docErrors.number} />
+						<Field id="doc-issued" label={t('hr.f_issued')} type="date" bind:value={doc.issued_on} optional error={docErrors.issued_on} />
+						<Field id="doc-expires" label={t('hr.f_expires')} type="date" bind:value={doc.expires_on} optional error={docErrors.expires_on} />
+					</div>
+					<label class="stack tight small" for="doc-file">
+						<span>{t('hr.f_file')} <span class="muted">({t('common.optional')})</span></span>
+						<input id="doc-file" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" onchange={(e) => (doc.file = (e.currentTarget as HTMLInputElement).files?.[0] ?? null)} />
+						{#if docErrors.file}<span class="err" role="alert">{tc('v', docErrors.file)}</span>{/if}
+					</label>
+					<p class="small muted">{t('hr.why_documents')}</p>
+					<div class="row end"><button class="btn" type="submit" disabled={!!busy}><Icon name="upload" size={18} />{t('hr.add_document')}</button></div>
+				</form>
+			{/if}
+		{:else if section === 'checklist' && person.id}
+			{#each ['onboarding', 'offboarding'] as const as kind (kind)}
+				<section class="stack tight">
+					<div class="row between">
+						<span class="section-title">{t(`hr.${kind}`)}</span>
+						{#if write}<button type="button" class="btn sm ghost" onclick={() => addStandard(kind)}><Icon name="plus" size={16} />{t('hr.add_standard')}</button>{/if}
+					</div>
+					<ul class="list tasks">
+						{#each person.checklist as task, i (i)}
+							{#if task.kind === kind}
+								<li class="row" class:settle={task.settlement}>
+									<label class="check grow"><input type="checkbox" bind:checked={task.done} disabled={!write} /><span class:done={task.done}>{task.title}</span></label>
+									{#if task.settlement && level('payroll') !== 'none'}<a class="btn sm" href={settlementHref}><Icon name="wallet" size={16} />{t('hr.settlement_link')}</a>{/if}
+									{#if write}<button type="button" class="btn sm ghost" aria-label={t('common.delete')} onclick={() => (person.checklist = person.checklist.filter((_, k) => k !== i))}><Icon name="x" size={16} /></button>{/if}
+								</li>
+							{/if}
+						{/each}
+					</ul>
+					{#if write}
+						<div class="row add-row">
+							<input class="grow" aria-label={t('hr.new_task')} placeholder={t('hr.new_task')} bind:value={newTask[kind]} onkeydown={(e) => e.key === 'Enter' && (e.preventDefault(), addTask(kind))} />
+							<button type="button" class="btn sm" onclick={() => addTask(kind)}>{t('hr.add')}</button>
+						</div>
+					{/if}
+					{#if kind === 'offboarding'}<p class="small muted">{t('hr.settlement_hint')}</p>{/if}
+				</section>
+			{/each}
+			<section class="stack tight">
+				<div class="row between">
+					<span class="section-title">{t('hr.assets')}</span>
+					{#if write}<button type="button" class="btn sm ghost" onclick={() => (person.assets = [...person.assets, { kind: 'laptop', description: '', assigned_on: today() }])}><Icon name="plus" size={16} />{t('hr.add_asset')}</button>{/if}
+				</div>
+				{#each person.assets as a, i (i)}
+					<div class="card inset asset">
+						<div class="grid c3">
+							<Field id="as-kind-{i}" label={t('hr.f_asset_kind')} bind:value={a.kind} options={ASSET_KINDS.map((k) => ({ value: k, label: tc('hrasset', k) }))} />
+							<Field id="as-desc-{i}" label={t('hr.f_asset_desc')} bind:value={a.description} error={errors[`assets.${i}.description`]} />
+							<Field id="as-serial-{i}" label={t('hr.f_serial')} bind:value={a.serial} optional dir="ltr" />
+							<Field id="as-given-{i}" label={t('hr.f_assigned')} type="date" bind:value={a.assigned_on} optional />
+							<Field id="as-back-{i}" label={t('hr.f_returned')} type="date" bind:value={a.returned_on} optional error={errors[`assets.${i}.returned_on`]} />
+						</div>
+						{#if write}<div class="row end"><button type="button" class="btn sm ghost danger" onclick={() => (person.assets = person.assets.filter((_, k) => k !== i))}><Icon name="trash" size={16} />{t('common.delete')}</button></div>{/if}
+					</div>
+				{:else}
+					<p class="small muted">{t('hr.no_assets')}</p>
+				{/each}
+			</section>
+			{#if write}<div class="row end"><button type="button" class="btn primary" onclick={() => save()} disabled={!!busy}>{t('common.save')}</button></div>{/if}
+		{:else}
+			<form class="stack" onsubmit={save} novalidate>
+				<span class="section-title">{t('hr.sec_identity')}</span>
+				<div class="grid c2">
+					<Field id="hr-name" label={t('hr.f_name')} bind:value={person.name} error={errors.name} />
+					<CountrySelect id="hr-nat" label={t('hr.f_nationality')} bind:value={person.nationality} error={errors.nationality} />
+					<Field id="hr-eid" label={t('hr.f_emirates_id')} bind:value={person.emirates_id} optional inputmode="numeric" dir="ltr" placeholder="784-XXXX-XXXXXXX-X" error={errors.emirates_id} />
+					<Field id="hr-pid" label={t('hr.f_person_id')} bind:value={person.person_id} optional inputmode="numeric" dir="ltr" hint={t('hr.f_person_id_hint')} error={errors.person_id} />
+				</div>
+				<span class="section-title">{t('hr.sec_job')}</span>
+				<div class="grid c2">
+					<Field id="hr-title" label={t('hr.f_designation')} bind:value={person.designation} optional error={errors.designation} />
+					<Field id="hr-dept" label={t('hr.f_department')} bind:value={person.department} optional error={errors.department} />
+					<Field id="hr-manager" label={t('hr.f_manager')} bind:value={person.manager_id} options={managerOptions} error={errors.manager_id} />
+					<Field id="hr-ctype" label={t('hr.f_contract_type')} bind:value={person.contract_type} options={contractOptions} error={errors.contract_type} />
+					<Field id="hr-join" label={t('hr.f_joining')} type="date" bind:value={person.joining_date} error={errors.joining_date} />
+					<Field id="hr-cend" label={t('hr.f_contract_end')} type="date" bind:value={person.contract_end} optional error={errors.contract_end} />
+					<Field id="hr-prob" label={t('hr.f_probation_end')} type="date" bind:value={person.probation_end} optional hint={t('hr.f_probation_hint')} error={errors.probation_end} />
+					<Field id="hr-notice" label={t('hr.f_notice_days')} type="number" min="30" max="90" bind:value={person.notice_days} optional hint={t('hr.f_notice_hint')} error={errors.notice_days} />
+					<Field id="hr-end" label={t('hr.f_end')} type="date" bind:value={person.end_date} optional hint={t('hr.f_end_hint')} error={errors.end_date} />
+				</div>
+				<span class="section-title">{t('hr.sec_contacts')}</span>
+				<div class="grid c2">
+					<Field id="hr-wemail" label={t('hr.f_work_email')} type="email" bind:value={person.work_email} optional dir="ltr" error={errors.work_email} />
+					<Field id="hr-wphone" label={t('hr.f_work_phone')} type="tel" bind:value={person.work_phone} optional dir="ltr" error={errors.work_phone} />
+					<Field id="hr-pemail" label={t('hr.f_personal_email')} type="email" bind:value={person.personal.email} optional dir="ltr" error={errors['personal.email']} />
+					<Field id="hr-pphone" label={t('hr.f_personal_phone')} type="tel" bind:value={person.personal.phone} optional dir="ltr" error={errors['personal.phone']} />
+					<Field id="hr-addr" label={t('hr.f_address')} bind:value={person.personal.address} optional error={errors['personal.address']} />
+					<Field id="hr-ename" label={t('hr.f_emergency_name')} bind:value={person.personal.emergency_name} optional error={errors['personal.emergency_name']} />
+					<Field id="hr-erel" label={t('hr.f_emergency_relation')} bind:value={person.personal.emergency_relation} optional />
+					<Field id="hr-ephone" label={t('hr.f_emergency_phone')} type="tel" bind:value={person.personal.emergency_phone} optional dir="ltr" error={errors['personal.emergency_phone']} />
+				</div>
+				<span class="section-title">{t('hr.sec_login')}</span>
+				<Field id="hr-login" label={t('hr.f_login')} bind:value={person.user_id} options={loginOptions} hint={t('hr.f_login_hint')} error={errors.user_id} />
+				{#if write}
+					<div class="row between">
+						{#if person.id}<button type="button" class="btn ghost danger" onclick={remove}><Icon name="trash" size={18} />{t('common.delete')}</button>{:else}<span></span>{/if}
+						<span class="row">
+							<button type="button" class="btn" onclick={() => (open = false)}>{t('common.cancel')}</button>
+							<button type="submit" class="btn primary" disabled={!!busy}>{t('common.save')}</button>
+						</span>
+					</div>
+				{/if}
+			</form>
+		{/if}
+	</div>
+</Modal>
+
+<Modal open={!!rejecting} title={t('hr.reject_title')} onclose={() => (rejecting = null)}>
+	<form class="stack" onsubmit={(e) => (e.preventDefault(), rejecting && decide(rejecting, false, rejectNote))}>
+		<Field id="hr-reject-note" label={t('hr.reject_reason')} type="textarea" bind:value={rejectNote} optional />
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (rejecting = null)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary">{t('hr.reject')}</button>
+		</div>
+	</form>
+</Modal>
+
+<style>
+	.pad {
+		padding: var(--s2);
+	}
+	.item {
+		width: 100%;
+		border: 0;
+		background: none;
+		font: inherit;
+		color: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.avatar {
+		display: grid;
+		place-items: center;
+		width: 44px;
+		height: 44px;
+		flex: none;
+		border-radius: 14px;
+		background: var(--surface-2);
+		font-weight: 600;
+	}
+	.doc {
+		display: flex;
+		align-items: center;
+		gap: var(--s2);
+		flex-wrap: wrap;
+		padding-block: var(--s1);
+	}
+	.linkish {
+		border: 0;
+		background: none;
+		padding: 0;
+		font: inherit;
+		color: var(--accent);
+		cursor: pointer;
+	}
+	.within {
+		min-width: 160px;
+	}
+	.inset {
+		background: none;
+		border: 1px solid var(--border);
+		box-shadow: none;
+	}
+	.add-row {
+		flex-wrap: nowrap;
+	}
+	.tasks li {
+		align-items: center;
+		flex-wrap: nowrap;
+	}
+	.tasks .check {
+		min-width: 0;
+		flex: 1 1 12rem;
+	}
+	/* The settlement step's link to Payroll goes under its title on a phone. */
+	.tasks li.settle {
+		flex-wrap: wrap;
+	}
+	.done {
+		text-decoration: line-through;
+		color: var(--muted);
+	}
+	.org {
+		list-style: none;
+		margin: 0;
+		padding-inline-start: var(--s3);
+		border-inline-start: 2px solid var(--border);
+		display: flex;
+		flex-direction: column;
+		gap: var(--s1);
+	}
+	.org.root {
+		padding-inline-start: 0;
+		border: 0;
+	}
+	.org li > .org {
+		margin-block-start: var(--s1);
+		margin-inline-start: 22px;
+	}
+	.org-card {
+		display: flex;
+		align-items: center;
+		gap: var(--s2);
+		padding: var(--s1) var(--s2);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		background: var(--surface);
+		color: inherit;
+		font: inherit;
+		text-align: start;
+		cursor: pointer;
+		max-width: 420px;
+		width: 100%;
+	}
+	.org-card:hover,
+	.org-card:focus-visible {
+		border-color: var(--accent);
+	}
+	.org-card .avatar {
+		width: 36px;
+		height: 36px;
+		border-radius: 12px;
+	}
+</style>

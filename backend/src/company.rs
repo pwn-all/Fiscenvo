@@ -136,8 +136,9 @@ impl FromRequestParts<AppState> for CompanyCtx {
     }
 }
 
-/// The only company routes an employee reaches: the company's name and logo, and their own expense
-/// claims (`claims.rs` shows each member only their own; reading receipts with cloud AI is not theirs).
+/// The only company routes an employee reaches: the company's name and logo, their own expense claims
+/// (`claims.rs` shows each member only their own; reading receipts with cloud AI is not theirs) and their own
+/// HR profile (`people.rs` self-service: the record linked to their login, nobody else's).
 /// Every other company route is refused here, whatever its handler checks, so a route added later is
 /// closed to employees by default.
 fn employee_route(method: &axum::http::Method, path: &str) -> bool {
@@ -145,7 +146,7 @@ fn employee_route(method: &axum::http::Method, path: &str) -> bool {
     match tail {
         "" | "logo" => method == axum::http::Method::GET,
         "claims/extract" => false,
-        t => t == "claims" || t.starts_with("claims/"),
+        t => t == "claims" || t.starts_with("claims/") || t == "people/me" || t.starts_with("people/me/"),
     }
 }
 

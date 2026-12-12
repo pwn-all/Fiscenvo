@@ -9,6 +9,13 @@ accountant or a viewer the payroll totals in their books (Team → Access, payro
 Employees, pay runs and the employer WPS settings are encrypted with the company key, like all other
 business records, and re-encrypted on key rotation.
 
+The same employee record carries the HR profile kept in **People** ([PEOPLE.md](PEOPLE.md)): department,
+manager, contract, documents. People never shows the pay and Payroll never shows the HR profile. Someone
+People added before their pay was known shows **Pay details missing**; a run for a month they are employed
+in is refused (`409 payroll_details_missing`) until their pay, labour card number and bank details are
+added here, and a register import refuses their row (`employee: payroll_details_missing`). People's
+offboarding links to the gratuity below for the last working day (`?tab=gratuity&as_of=`).
+
 ## Pay runs
 
 1. **Create** a run for a salary month. It includes everyone employed in that month (joining date

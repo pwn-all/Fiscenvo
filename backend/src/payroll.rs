@@ -62,7 +62,7 @@ fn digits(s: &str, min: usize, max: usize) -> bool {
 }
 
 impl EmployeeData {
-    fn normalize(&mut self) {
+    pub(crate) fn normalize(&mut self) {
         self.emirates_id = self.emirates_id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
         self.person_id = v::compact_upper(&self.person_id);
         self.routing_code = v::compact_upper(&self.routing_code);
@@ -75,12 +75,13 @@ impl EmployeeData {
         self.basic + self.housing + self.transport + self.other_allowances
     }
 
-    fn validate(&self) -> AppResult<()> {
-        let mut e = Errors::default();
+    /// The person as People (HR) keeps them, without the pay (docs/PEOPLE.md): the labour card number may
+    /// come later, once the work permit is issued.
+    pub(crate) fn check_person(&self, e: &mut Errors) {
         e.text("name", &self.name, 1, 200);
         e.opt("emirates_id", &self.emirates_id, |x| digits(x, 15, 15) && x.starts_with("784"), "invalid");
-        if !digits(&self.person_id, 1, 14) {
-            e.add("person_id", if self.person_id.is_empty() { "required" } else { "invalid" });
+        if !self.person_id.is_empty() && !digits(&self.person_id, 1, 14) {
+            e.add("person_id", "invalid");
         }
         if !v::is_country(&self.nationality) {
             e.add("nationality", "invalid");
@@ -96,6 +97,15 @@ impl EmployeeData {
                 (Some(end), Some(join)) if end < join => e.add("end_date", "before_joining"),
                 _ => {}
             }
+        }
+    }
+
+    /// Everything a pay run and the WPS file need. An employee People added without pay fails it.
+    pub(crate) fn validate(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        self.check_person(&mut e);
+        if self.person_id.is_empty() {
+            e.add("person_id", "required");
         }
         if !digits(&self.routing_code, 9, 9) {
             e.add("routing_code", if self.routing_code.is_empty() { "required" } else { "invalid" });
@@ -342,6 +352,7 @@ impl Employee {
         let mut o = serde_json::to_value(&self.data).expect("serialises");
         o["id"] = json!(self.id);
         o["fixed_monthly"] = json!(self.data.fixed());
+        o["payroll_ready"] = json!(self.data.validate().is_ok());
         o
     }
 }
@@ -528,8 +539,16 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     let (start, end) = month_bounds(first);
     // Approval books the month at its end: a run for a filed or closed month could never be approved.
     crate::filings::ensure_unlocked(&st.db, ctx.id, end).await?;
-    let lines: Vec<RunLine> = load_employees(st, ctx)
-        .await?
+    let employees = load_employees(st, ctx).await?;
+    // People (HR) adds employees before their pay is set (docs/PEOPLE.md): nobody employed in the month is left
+    // out unseen, nor paid without a labour card number and bank details.
+    if let Some(e) = employees.iter().find(|e| e.data.active_in(start, end).is_some() && e.data.validate().is_err()) {
+        return Err(AppError::conflict(
+            "payroll_details_missing",
+            format!("Add the pay and bank details of {} in Payroll → Employees first", e.data.name),
+        ));
+    }
+    let lines: Vec<RunLine> = employees
         .into_iter()
         .filter_map(|e| {
             let (from, to) = e.data.active_in(start, end)?;
@@ -893,9 +912,16 @@ async fn delete_employee(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
-    load_employee(&st, &ctx, id).await?;
-    // People with payroll history are kept for the records: set an end date instead.
-    if load_runs(&st, &ctx).await?.iter().any(|r| r.data.lines.iter().any(|l| l.employee_id == id)) {
+    remove_employee(&st, &ctx, id).await?;
+    ctx.audit(&st.db, "payroll.employee_deleted", json!({ "employee_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes an employee (with their HR documents), unless they have payroll history: those are kept for the
+/// records, with an end date. Payroll and People (HR) both delete through here.
+pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    load_employee(st, ctx, id).await?;
+    if load_runs(st, ctx).await?.iter().any(|r| r.data.lines.iter().any(|l| l.employee_id == id)) {
         return Err(AppError::conflict(
             "employee_has_payroll",
             "Employees with payroll history cannot be deleted; set an end date",
@@ -906,8 +932,7 @@ async fn delete_employee(
         .bind(ctx.id)
         .execute(&st.db)
         .await?;
-    ctx.audit(&st.db, "payroll.employee_deleted", json!({ "employee_id": id })).await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn list_runs(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {

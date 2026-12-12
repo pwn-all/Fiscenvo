@@ -19,7 +19,7 @@
 
 	type BellTask = Task & { customer_name?: string | null; deal_title?: string | null };
 	let tasks = $state<BellTask[]>([]);
-	let server = $state<{ notices: Notice[]; low_stock: number }>({ notices: [], low_stock: 0 });
+	let server = $state<{ notices: Notice[]; low_stock: number; hr?: { expiring: number; pending: number } | null }>({ notices: [], low_stock: 0 });
 	const read = () => dismissedNotices(cid); // mounted once per company ({#key cid} in the layout)
 	let hidden = $state<string[]>(read());
 	let now = $state(Date.now());
@@ -30,11 +30,11 @@
 
 	async function refresh(notices: boolean) {
 		try {
-			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number }>(
+			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number; hr_documents?: { expiring: number; pending: number } | null }>(
 				`/api/companies/${cid}/notifications${notices ? '?notices=true' : ''}`
 			);
 			tasks = r.tasks;
-			if (r.notices) server = { notices: r.notices, low_stock: r.low_stock ?? 0 };
+			if (r.notices) server = { notices: r.notices, low_stock: r.low_stock ?? 0, hr: r.hr_documents };
 		} catch {
 			// Offline or a passing error: the bell keeps what it showed.
 		}
@@ -66,6 +66,10 @@
 		[
 			licenceNotice(app.company?.profile.licence_expiry, today(), isAdmin() ? `/c/${cid}/settings?tab=company#co-licence_expiry` : undefined),
 			lowStockNotice(server.low_stock, today(), `/c/${cid}/inventory?tab=reorder`, t('stk.view_reorder')),
+			// Employee documents (People, docs/PEOPLE.md): expiring within the reminder window, and uploads to approve.
+			...(['expiring', 'pending'] as const).map((k): Notice | null =>
+				server.hr?.[k] ? { code: `hr_${k}`, date: today(), n: server.hr[k], href: `/c/${cid}/people?tab=documents`, cta: t('hr.view_documents'), key: `hr_${k}:${today()}:${server.hr[k]}`, tone: k === 'expiring' ? 'warn' : 'info' } : null
+			),
 			...server.notices
 		].filter((n): n is Notice => n !== null && !hidden.includes(noticeId(n)))
 	);

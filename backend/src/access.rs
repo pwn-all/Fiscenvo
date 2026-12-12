@@ -39,6 +39,8 @@ pub enum Area {
     Bank,
     Accounting,
     Tax,
+    /// HR: employee profiles, documents, recruitment (docs/PEOPLE.md); the pay is `Payroll`.
+    People,
     Payroll,
     Reports,
     Settings,
@@ -46,7 +48,7 @@ pub enum Area {
 }
 
 impl Area {
-    pub const ALL: [Area; 13] = [
+    pub const ALL: [Area; 14] = [
         Area::Sales,
         Area::Purchases,
         Area::Inventory,
@@ -56,6 +58,7 @@ impl Area {
         Area::Bank,
         Area::Accounting,
         Area::Tax,
+        Area::People,
         Area::Payroll,
         Area::Reports,
         Area::Settings,
@@ -81,7 +84,8 @@ pub fn role_level(role: Role, area: Area) -> Level {
     match (role, area) {
         (Role::Owner | Role::Admin, _) => Level::Full,
         (Role::Cashier, Area::Pos) => Level::Full,
-        (Role::Cashier | Role::Employee, _) | (_, Area::Payroll) => Level::None,
+        // Personal data of employees and applicants, like pay, is for owners and admins only.
+        (Role::Cashier | Role::Employee, _) | (_, Area::Payroll | Area::People) => Level::None,
         (Role::Viewer, _) | (Role::Accountant, Area::Team) => Level::View,
         (Role::Accountant, _) => Level::Full,
     }
@@ -209,6 +213,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["ledger" | "budgets", ..] => one(Accounting),
         ["filings" | "tax-settings" | "ct-profile" | "excise" | "filing-provider" | "reports", ..] => one(Tax),
         ["payroll" | "employees", ..] => one(Payroll),
+        // Self-service: the employee record linked to the member's own login, nobody else's (people.rs).
+        ["people", "me", ..] => Some(Scope::Shell),
+        ["people" | "recruitment", ..] => one(People),
         _ => None,
     }
 }
@@ -245,7 +252,7 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "get_vat_return" | "get_tax_deadlines" | "request_tax_review" | "approve_tax_return" => one(Tax),
         "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
         _ => {
-            let modules: [(&[Tool], Area); 14] = [
+            let modules: [(&[Tool], Area); 15] = [
                 (crate::agent::TOOLS, Sales),
                 (crate::items::TOOLS, Sales),
                 (crate::sales::TOOLS, Sales),
@@ -260,6 +267,7 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
                 (crate::ledger::TOOLS, Accounting),
                 (crate::budgets::TOOLS, Accounting),
                 (crate::payroll::TOOLS, Payroll),
+                (crate::people::TOOLS, People),
             ];
             modules.iter().find(|(set, _)| set.iter().any(|t| t.name == name)).and_then(|(_, a)| one(*a))
         }
@@ -417,11 +425,25 @@ mod tests {
         assert!(route_allowed(&no_team, &Method::GET, &path("fx")), "public exchange rates, for every area's forms");
         assert!(!route_allowed(&no_team, &Method::GET, &path("fx-settings")), "the provider is a setting");
         assert!(!route_allowed(&no_team, &Method::POST, &path("fx-settings/test")));
+        // HR and pay are separate areas; an employee's own record is not HR's area.
+        let hr_only = limits_of(&[(Area::Payroll, Level::None)]);
+        assert!(
+            route_allowed(&hr_only, &Method::PUT, &path("people/x"))
+                && !route_allowed(&hr_only, &Method::GET, &path("employees"))
+        );
+        let no_people = limits_of(&[(Area::People, Level::None)]);
+        assert!(!route_allowed(&no_people, &Method::GET, &path("people")));
+        assert!(!route_allowed(&no_people, &Method::GET, &path("recruitment/applicants")));
+        assert!(route_allowed(&no_people, &Method::GET, &path("people/me")), "self-service");
+        assert!(route_allowed(&no_people, &Method::GET, &path("payroll/runs")));
+        assert_eq!(tool_scope("list_expiring_documents"), Some(Scope::In(Area::People, &[])));
     }
 
     #[test]
     fn role_ceilings() {
         assert_eq!(role_level(Role::Accountant, Area::Payroll), Level::None);
+        assert_eq!(role_level(Role::Accountant, Area::People), Level::None);
+        assert_eq!(role_level(Role::Admin, Area::People), Level::Full);
         assert_eq!(role_level(Role::Accountant, Area::Team), Level::View);
         assert_eq!(role_level(Role::Accountant, Area::Bank), Level::Full);
         assert_eq!(role_level(Role::Viewer, Area::Sales), Level::View);

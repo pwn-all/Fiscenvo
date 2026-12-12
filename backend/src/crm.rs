@@ -1065,6 +1065,8 @@ async fn notifications(
         let low =
             if ctx.reaches(Area::Inventory, false) { crate::inventory::low_stock_count(&st, &ctx).await? } else { 0 };
         body["low_stock"] = json!(low);
+        // Employee documents expiring and uploads to approve (owners and admins with People: people.rs).
+        body["hr_documents"] = crate::people::bell(&st, &ctx).await?;
     }
     Ok(Json(body))
 }

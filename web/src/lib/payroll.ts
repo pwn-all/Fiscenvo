@@ -15,7 +15,7 @@ export type EmployeeInput = {
 	other_allowances: string;
 	notes?: string;
 };
-export type Employee = EmployeeInput & { id: string; fixed_monthly: string };
+export type Employee = EmployeeInput & { id: string; fixed_monthly: string; /** False for someone People (HR) added whose pay and bank details are still missing. */ payroll_ready?: boolean };
 
 export type RunStatus = 'draft' | 'approved' | 'paid';
 export type RunLine = {

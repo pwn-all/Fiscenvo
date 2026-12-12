@@ -87,7 +87,7 @@ flowchart TD
 | Accountant | Reads everything except payroll, and writes the books (payroll totals only if granted, see below) |
 | Viewer | Reads everything except payroll (payroll totals only if granted, see below) |
 | Cashier | The point of sale only: its own register sessions and receipts ([POS.md](POS.md)); no books |
-| Employee | The company's name and their own expense claims ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)); nothing else |
+| Employee | The company's name, their own expense claims ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)) and their own HR record once HR linked it ([PEOPLE.md](PEOPLE.md#self-service)); nothing else |
 
 **How the employee role is enforced.** The employee restriction is **access control on the server,
 not cryptography**.
@@ -95,7 +95,8 @@ not cryptography**.
 - An employee holds the company key, wrapped for them like any other member's. They need it: their
   claims and receipts are sealed with it, and the server opens it from their session for each request.
 - Every company request is checked before any handler runs. For an employee, `CompanyCtx` allows only
-  the company name, the logo and `/claims`, and refuses everything else with `403`. A route added later
+  the company name, the logo, `/claims` and `/people/me` (their own HR record), and refuses everything
+  else with `403`. A route added later
   is therefore closed to employees by default.
 - Every non-HTTP way into a company refuses employees (and cashiers, the other role below viewer):
   `CompanyCtx::load` serves consolidation, the practice view, MCP, messengers, assistants and plugin grants.
@@ -111,7 +112,7 @@ employee role, not viewer, when they only need to claim expenses.
 ### Access per area
 
 Within a role, an owner or admin can lower one member's access to each functional area (FTA checklist
-2.12): sales, purchases, inventory, point of sale, CRM, projects, bank, accounting, tax, payroll, reports,
+2.12): sales, purchases, inventory, point of sale, CRM, projects, bank, accounting, tax, people (HR), payroll, reports,
 settings, team. Each area is **full** (the role's own access, the default), **view** or **none**, and
 payroll can also be **totals** (`memberships.access`, migration 0074; code in `backend/src/access.rs`).
 
@@ -162,6 +163,11 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   team area the member list (`GET members`, for pickers) gives names only.
   Restricted members receive no management packs, and their visits do not run the company's automation,
   except an admin whose only restriction is payroll (automation touches no payroll).
+- **People (HR) apart from pay.** Employee profiles, their UAE documents and applicants are the `people`
+  area, which only owners and admins reach, like payroll; neither shows the other's data (People never
+  returns pay, Payroll never the HR profile). An HR manager is an admin with payroll set to **none**.
+  Self-service (`/people/me`) is outside every area: it returns only the employee record linked to the
+  caller's login, and it is the one HR route the employee role reaches ([PEOPLE.md](PEOPLE.md#who-sees-what)).
 - **Records written through another area.** A write that changes another area's records needs full
   access there too: a self-billed invoice is our purchase, so creating, editing, issuing, submitting or
   deleting one also needs purchases (reading it, and the self-billed list, a view of purchases); bank
