@@ -37,7 +37,8 @@
 		save,
 		onsaved,
 		oncancel,
-		ondelete
+		ondelete,
+		correcting = false
 	}: {
 		cid: string;
 		expense?: Expense | null;
@@ -49,6 +50,8 @@
 		onsaved: (e: Expense) => void;
 		oncancel?: () => void;
 		ondelete?: () => void;
+		/** The corrected copy of `expense`, entered with its reversal (`save` posts both). */
+		correcting?: boolean;
 	} = $props();
 
 	// Ledger / tax fields live in `more` (booleans and numbers), the rest of the form is text.
@@ -106,12 +109,14 @@
 	let busy = $state(false);
 	// The form is remounted per expense ({#key} in the parent), so reading the initial prop is intended.
 	const init = () => ({
-		readOnly: !!expense?.locked || !canWrite(),
+		readOnly: !!expense?.locked || !!expense?.reversal || !canWrite(),
+		// Posted under "corrections by adjusting entries only": what reaches the books stays (docs/LEDGER.md).
+		frozen: !!expense?.adjusting_only && !correcting,
 		// Suggestions only fill fields the user hasn't typed into; existing values count as typed.
 		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs) : filledFrom(prefill).includes('vat_amount'),
 		recTouched: !!expense || filledFrom(prefill).includes('recoverable_percent')
 	});
-	const { readOnly } = init();
+	const { readOnly, frozen } = init();
 	let { vatTouched, recTouched } = init();
 	let lastVatKey = `${x.net_amount}|${x.treatment}|${x.customs}`;
 	let lastCategory = x.category;
@@ -383,12 +388,14 @@
 <form class="stack loose" onsubmit={submit} novalidate>
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 	{#if expense?.locked}<div class="alert warn"><Icon name="lock" size={18} /> {t('exp.locked')}</div>{/if}
+	{#if frozen}<div class="alert"><Icon name="lock" size={18} /> {t('exp.adjusting_banner')}</div>{/if}
+	{#if correcting}<div class="alert warn">{t('exp.correcting_banner')}</div>{/if}
 	{#if expense?.approval === 'pending'}<div class="alert warn">{t('apr.pending_banner')}</div>{/if}
 	{#if expense?.approval === 'rejected'}
 		<div class="alert danger">{t('apr.rejected_banner', { name: expense.decision?.by_name ?? '', comment: expense.decision?.comment ?? '' })}</div>
 	{/if}
 
-	{#if !readOnly && !save}
+	{#if !readOnly && !save && !frozen}
 		<div class="card soft stack tight">
 			<div class="row between wrap">
 				<div class="row wrap">
@@ -424,12 +431,13 @@
 
 	<fieldset class="stack loose" disabled={readOnly}>
 		<div class="grid c2">
-			<div class:ai={ai('date')}><Field id="ex-date" label={t('exp.date')} type="date" bind:value={x.date} error={errors.date} /></div>
-			<div class:ai={ai('document_number')}><Field id="ex-doc" label={t('exp.document_number')} bind:value={x.document_number} optional dir="ltr" error={errors.document_number} /></div>
-			<div class:ai={ai('supplier_name')}><Field id="ex-supplier" label={t('exp.supplier_name')} bind:value={x.supplier_name} error={errors.supplier_name} /></div>
+			<div class:ai={ai('date')}><Field id="ex-date" disabled={frozen} label={t('exp.date')} type="date" bind:value={x.date} error={errors.date} /></div>
+			<div class:ai={ai('document_number')}><Field id="ex-doc" disabled={frozen} label={t('exp.document_number')} bind:value={x.document_number} optional dir="ltr" error={errors.document_number} /></div>
+			<div class:ai={ai('supplier_name')}><Field id="ex-supplier" disabled={frozen} label={t('exp.supplier_name')} bind:value={x.supplier_name} error={errors.supplier_name} /></div>
 			<div class:ai={ai('supplier_trn')}>
 				<Field
 					id="ex-trn"
+					disabled={frozen}
 					label={t('exp.supplier_trn')}
 					bind:value={x.supplier_trn}
 					optional
@@ -440,9 +448,9 @@
 					error={errors.supplier_trn}
 				/>
 			</div>
-			<div class:ai={ai('supplier_country')}><CountrySelect id="ex-country" label={t('exp.supplier_country')} bind:value={x.supplier_country} error={errors.supplier_country} /></div>
-			<div class:ai={ai('category')}><Field id="ex-category" label={t('exp.category')} bind:value={x.category} options={categories} /></div>
-			<div class="span2" class:ai={ai('description')}><Field id="ex-desc" label={t('exp.description')} bind:value={x.description} error={errors.description} /></div>
+			<div class:ai={ai('supplier_country')}><CountrySelect id="ex-country" disabled={frozen} label={t('exp.supplier_country')} bind:value={x.supplier_country} error={errors.supplier_country} /></div>
+			<div class:ai={ai('category')}><Field id="ex-category" disabled={frozen} label={t('exp.category')} bind:value={x.category} options={categories} /></div>
+			<div class="span2" class:ai={ai('description')}><Field id="ex-desc" disabled={frozen} label={t('exp.description')} bind:value={x.description} error={errors.description} /></div>
 			{#if projects.length || more.project_id}
 				<div>
 					<Field
@@ -453,27 +461,28 @@
 					/>
 				</div>
 			{/if}
-			<div class:ai={ai('treatment')}><Field id="ex-treatment" label={t('exp.treatment')} bind:value={x.treatment} options={treatments} /></div>
+			<div class:ai={ai('treatment')}><Field id="ex-treatment" disabled={frozen} label={t('exp.treatment')} bind:value={x.treatment} options={treatments} /></div>
 			{#if imported}
-				<div><Field id="ex-permit" label={t('exp.permit_no')} bind:value={x.permit_no} optional maxlength={20} dir="ltr" hint={t('exp.permit_no_hint')} error={errors.permit_no} /></div>
+				<div><Field id="ex-permit" disabled={frozen} label={t('exp.permit_no')} bind:value={x.permit_no} optional maxlength={20} dir="ltr" hint={t('exp.permit_no_hint')} error={errors.permit_no} /></div>
 				<div class="span2 stack tight">
-					<Picker id="ex-customs" label={t('vr.customs')} bind:value={x.customs} options={customsOptions} error={errors.customs} />
+					<Picker id="ex-customs" disabled={frozen} label={t('vr.customs')} bind:value={x.customs} options={customsOptions} error={errors.customs} />
 					{#if x.customs !== 'suspended'}
-						<label class="check"><input type="checkbox" bind:checked={more.customs_release} /><span>{t('vr.release')}</span></label>
+						<label class="check"><input type="checkbox" bind:checked={more.customs_release} disabled={frozen} /><span>{t('vr.release')}</span></label>
 						<span class="hint">{t('vr.release_hint')}</span>
 					{/if}
 				</div>
 			{/if}
-			<div class:ai={ai('currency')}><Field id="ex-currency" label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
+			<div class:ai={ai('currency')}><Field id="ex-currency" disabled={frozen} label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
 			{#if x.currency !== 'AED'}
 				<div class:ai={ai('exchange_rate')}>
-					<FxRate {cid} id="ex-fx" label={t('ed.exchange_rate')} currency={x.currency} date={x.date} bind:value={x.exchange_rate} error={errors.exchange_rate} />
+					<FxRate {cid} id="ex-fx" disabled={frozen} label={t('ed.exchange_rate')} currency={x.currency} date={x.date} bind:value={x.exchange_rate} error={errors.exchange_rate} />
 				</div>
 			{/if}
-			<div class:ai={ai('net_amount')}><Field id="ex-net" label={t('exp.net_amount')} bind:value={x.net_amount} inputmode="decimal" dir="ltr" error={errors.net_amount} /></div>
+			<div class:ai={ai('net_amount')}><Field id="ex-net" disabled={frozen} label={t('exp.net_amount')} bind:value={x.net_amount} inputmode="decimal" dir="ltr" error={errors.net_amount} /></div>
 			<div class:ai={ai('vat_amount')}>
 				<Field
 					id="ex-vat"
+					disabled={frozen}
 					label={t('exp.vat_amount')}
 					bind:value={x.vat_amount}
 					inputmode="decimal"
@@ -486,6 +495,7 @@
 			<div class:ai={ai('recoverable_percent')}>
 				<Field
 					id="ex-rec"
+					disabled={frozen}
 					label={t('exp.recoverable')}
 					bind:value={x.recoverable_percent}
 					inputmode="decimal"
@@ -497,7 +507,7 @@
 			</div>
 			{#if showAttribution}
 				<div class="span2" class:ai={ai('attribution')}>
-					<Picker id="ex-attribution" label={t('vr.attribution')} bind:value={x.attribution} options={attributions} error={errors.attribution} />
+					<Picker id="ex-attribution" disabled={frozen} label={t('vr.attribution')} bind:value={x.attribution} options={attributions} error={errors.attribution} />
 				</div>
 			{/if}
 		</div>
@@ -519,25 +529,25 @@
 				</div>
 			</div>
 			{#if !more.capitalize && !release}
-				<label class="check"><input type="checkbox" bind:checked={more.period} /><span>{t('lg.exp.period')}</span></label>
+				<label class="check"><input type="checkbox" bind:checked={more.period} disabled={frozen} /><span>{t('lg.exp.period')}</span></label>
 				{#if more.period}
 					<div class="grid c2">
-						<Field id="ex-svc-start" label={t('lg.exp.service_start')} type="date" bind:value={more.service_start} error={errors.service_start} />
-						<Field id="ex-svc-end" label={t('lg.exp.service_end')} type="date" bind:value={more.service_end} error={errors.service_end} />
+						<Field id="ex-svc-start" disabled={frozen} label={t('lg.exp.service_start')} type="date" bind:value={more.service_start} error={errors.service_start} />
+						<Field id="ex-svc-end" disabled={frozen} label={t('lg.exp.service_end')} type="date" bind:value={more.service_end} error={errors.service_end} />
 					</div>
 				{/if}
 				<span class="hint">{t('lg.exp.period_hint')}</span>
 			{/if}
 			<div class="grid c2">
-				<Picker id="ex-doc-kind" label={t('exp.doc_kind')} bind:value={more.doc} options={docKinds} />
+				<Picker id="ex-doc-kind" disabled={frozen} label={t('exp.doc_kind')} bind:value={more.doc} options={docKinds} />
 				{#if more.doc !== 'invoice'}
-					<Field id="ex-original" label={t('exp.original_document')} bind:value={x.original_document} optional dir="ltr" error={errors.original_document} />
+					<Field id="ex-original" disabled={frozen} label={t('exp.original_document')} bind:value={x.original_document} optional dir="ltr" error={errors.original_document} />
 				{/if}
 			</div>
 			{#if more.doc !== 'credit_note' && !release}
-				<label class="check"><input type="checkbox" bind:checked={more.capitalize} /><span>{t('lg.exp.capitalize')}</span></label>
+				<label class="check"><input type="checkbox" bind:checked={more.capitalize} disabled={frozen} /><span>{t('lg.exp.capitalize')}</span></label>
 				{#if more.capitalize}
-					<Field id="ex-life" label={t('lg.exp.useful_life')} bind:value={more.useful_life_months} inputmode="numeric" dir="ltr" error={errors.useful_life_months} />
+					<Field id="ex-life" disabled={frozen} label={t('lg.exp.useful_life')} bind:value={more.useful_life_months} inputmode="numeric" dir="ltr" error={errors.useful_life_months} />
 				{/if}
 				<span class="hint">{t('lg.exp.capitalize_hint')}</span>
 			{/if}

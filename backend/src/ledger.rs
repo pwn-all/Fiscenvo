@@ -407,6 +407,36 @@ fn flipped(mut p: Posting) -> Posting {
     p
 }
 
+/// A posted record reversed by an adjusting entry (docs/LEDGER.md "Corrections by adjusting entries"): it leaves
+/// the register, the returns and the reports, and the books keep its entries with their reversal.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Reversal {
+    /// When, RFC 3339.
+    pub at: String,
+    pub by: Uuid,
+    /// The corrected copy entered with the reversal.
+    pub replaced_by: Option<Uuid>,
+}
+
+impl Reversal {
+    pub fn now(ctx: &CompanyCtx, replaced_by: Option<Uuid>) -> Self {
+        Self { at: crate::rfc3339(time::OffsetDateTime::now_utc()), by: ctx.auth.user_id, replaced_by }
+    }
+}
+
+/// `409 already_reversed`.
+pub fn already_reversed(what: &str) -> AppError {
+    AppError::conflict("already_reversed", format!("This {what} is reversed: it is kept as it is"))
+}
+
+/// A reversed record's entries followed by their reversal, dated as they were: a purchase stays in the VAT period of
+/// its tax invoice (an adjustment dated today would move it into another).
+fn with_reversal(posted: Vec<Posting>) -> Vec<Posting> {
+    let reversal: Vec<Posting> =
+        posted.iter().cloned().map(|p| Posting { memo: format!("Reversal: {}", p.memo), ..flipped(p) }).collect();
+    posted.into_iter().chain(reversal).collect()
+}
+
 /// The bank account a reconciliation recorded the payment from; else cash for payment means code 10 (or
 /// "cash"), 1160 for money a marketplace collected, the bank for every other means.
 fn payment_account(p: &crate::invoices::Payment) -> &str {
@@ -803,6 +833,12 @@ pub struct AssetData {
     pub disposed: Option<String>,
     pub proceeds: Option<Decimal>,
     pub notes: Option<String>,
+    /// Set by the server only (`reverse_asset`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reversal: Option<Reversal>,
+    /// The reversed asset this one corrects; set by the server only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<Uuid>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -821,6 +857,10 @@ pub struct Asset {
     pub disposed: Option<Date>,
     pub proceeds: Decimal,
     pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reversal: Option<Reversal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<Uuid>,
 }
 
 /// Straight-line monthly depreciation from the month of acquisition, dated at month ends; the last
@@ -953,8 +993,8 @@ pub(crate) async fn capital_disposals(st: &AppState, ctx: &CompanyCtx) -> AppRes
 
 /// The register: manual assets plus every capitalised expense (with its overlay, if any).
 fn assets(stored: &[StoredAsset], expenses: &[StoredExpense]) -> Vec<Asset> {
-    let mut out: Vec<Asset> =
-        stored.iter().filter(|s| s.expense_id.is_none()).filter_map(|s| manual_asset(s.id, &s.data)).collect();
+    let manual = stored.iter().filter(|s| s.expense_id.is_none() && s.data.reversal.is_none());
+    let mut out: Vec<Asset> = manual.filter_map(|s| manual_asset(s.id, &s.data)).collect();
     for e in expenses.iter().filter(|e| e.data.capitalize) {
         let overlay = stored.iter().find(|s| s.expense_id == Some(e.id)).map(|s| &s.data);
         out.extend(expense_asset(e, overlay));
@@ -980,7 +1020,39 @@ fn manual_asset(id: Uuid, d: &AssetData) -> Option<Asset> {
         disposed: opt_day(&d.disposed),
         proceeds: d.proceeds.unwrap_or_default(),
         notes: d.notes.clone(),
+        reversal: d.reversal.clone(),
+        corrects: d.corrects,
     })
+}
+
+/// Register entries reversed: manual assets, and the assets of reversed capitalised purchases.
+fn reversed_assets(stored: &[StoredAsset], reversed: &[StoredExpense]) -> Vec<Asset> {
+    let manual = stored.iter().filter(|s| s.expense_id.is_none() && s.data.reversal.is_some());
+    let overlay = |e: &StoredExpense| stored.iter().find(|s| s.expense_id == Some(e.id)).map(|s| &s.data);
+    let capital = reversed.iter().filter(|e| e.data.capitalize).filter_map(|e| expense_asset(e, overlay(e)));
+    manual.filter_map(|s| manual_asset(s.id, &s.data)).chain(capital).collect()
+}
+
+/// The dates of a capitalised purchase's register entries (acquisition, depreciation, disposal): its reversal posts
+/// on each of them.
+pub(crate) async fn register_dates(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Vec<Date>> {
+    let register = assets(&load_assets(st, ctx).await?, std::slice::from_ref(e));
+    Ok(changed_dates(register.iter().find(|a| a.id == e.id), None))
+}
+
+/// Under "corrections by adjusting entries only" a posted asset keeps its acquisition, depreciation and a recorded
+/// disposal: only its notes change, and a disposal is recorded once (docs/LEDGER.md).
+fn posted_changed(before: &Asset, after: &Asset) -> bool {
+    let recorded = before.disposed.is_some();
+    let keep = |a: &Asset| Asset {
+        notes: None,
+        cost: a.cost.normalize(),
+        residual: a.residual.normalize(),
+        disposed: a.disposed.filter(|_| recorded),
+        proceeds: if recorded { a.proceeds.normalize() } else { Decimal::ZERO },
+        ..a.clone()
+    };
+    json!(keep(before)) != json!(keep(after))
 }
 
 fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset> {
@@ -999,6 +1071,8 @@ fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset
         disposed: overlay.and_then(|o| opt_day(&o.disposed)),
         proceeds: overlay.and_then(|o| o.proceeds).unwrap_or_default(),
         notes: overlay.and_then(|o| o.notes.clone()),
+        reversal: e.data.reversal.clone(),
+        corrects: None,
     })
 }
 
@@ -1135,6 +1209,8 @@ async fn insert_journal(st: &AppState, ctx: &CompanyCtx, data: &JournalData) -> 
 pub struct Sources {
     invoices: Vec<Stored>,
     expenses: Vec<StoredExpense>,
+    /// Reversed purchases: out of `expenses`, their entries and the reversal stay in the books.
+    reversed: Vec<StoredExpense>,
     assets: Vec<StoredAsset>,
     journals: Vec<Journal>,
     /// Module postings with the only basis each belongs to (`None`: both).
@@ -1147,6 +1223,7 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
     Ok(Sources {
         invoices: invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect(),
         expenses: expenses::load_range(st, ctx, None, None).await?,
+        reversed: expenses::load_reversed(st, ctx).await?,
         assets: load_assets(st, ctx).await?,
         journals: load_journals(st, ctx).await?,
         module: registry::module_postings(st, ctx).await?,
@@ -1165,8 +1242,11 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
 pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     let mut out: Vec<Posting> = src.invoices.iter().flat_map(|s| invoice_postings(s, basis)).collect();
     out.extend(src.expenses.iter().flat_map(|e| expense_postings(e, basis)));
+    out.extend(src.reversed.iter().flat_map(|e| with_reversal(expense_postings(e, basis))));
     let register = assets(&src.assets, &src.expenses);
     out.extend(register.iter().flat_map(|a| asset_postings(a, basis)));
+    let reversed = reversed_assets(&src.assets, &src.reversed);
+    out.extend(reversed.iter().flat_map(|a| with_reversal(asset_postings(a, basis))));
     out.extend(src.journals.iter().filter_map(journal_posting));
     out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
     if let Some((cal, s)) = src.recovery.as_deref() {
@@ -1467,6 +1547,10 @@ impl Books {
     pub fn expenses(&self) -> &[StoredExpense] {
         &self.src.expenses
     }
+    /// Reversed purchases (their entries and the reversal are in `postings`).
+    pub fn reversed(&self) -> &[StoredExpense] {
+        &self.src.reversed
+    }
 }
 
 fn profit_and_loss_of(src: &Sources, chart: &Chart, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
@@ -1709,9 +1793,10 @@ async fn report_ctx(st: &AppState, ctx: &CompanyCtx, q: &ReportQuery) -> AppResu
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let s = settings(&st, &ctx).await?;
     let closed = crate::filings::books_closed_until(&st.db, ctx.id).await?;
+    let adjusting = crate::filings::adjusting_only(&st.db, ctx.id).await?;
     Ok(Json(
         json!({ "basis": s.basis, "accounts": full_chart(&st, &ctx, &s).await?, "cash_basis_limit": CASH_BASIS_REVENUE_LIMIT,
-                    "books_closed_until": closed.map(|d| d.to_string()) }),
+                    "books_closed_until": closed.map(|d| d.to_string()), "adjusting_entries_only": adjusting }),
     ))
 }
 
@@ -1723,6 +1808,8 @@ struct SettingsIn {
     books_closed_until: Option<String>,
     /// Why closed books are reopened (moving the date back).
     reason: Option<String>,
+    /// "Corrections by adjusting entries only" (docs/LEDGER.md "Corrections by adjusting entries").
+    adjusting_entries_only: Option<bool>,
 }
 
 /// Closes the books up to `until` (`None` reopens them all): nothing dated on or before it can be added,
@@ -1765,6 +1852,27 @@ async fn close_books(
     Ok(Some((action, json!({ "from": before["books_closed_until"], "until": after["books_closed_until"] }))))
 }
 
+/// Switches "corrections by adjusting entries only", kept in the accounting settings' history; `Some(on)` when it
+/// changed (the audit entry to write once committed).
+async fn set_adjusting_only(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, on: bool) -> AppResult<Option<bool>> {
+    let before: bool =
+        sqlx::query_scalar("SELECT adjusting_entries_only FROM companies WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(ctx.id)
+            .fetch_one(&mut *db)
+            .await?;
+    if before == on {
+        return Ok(None);
+    }
+    sqlx::query("UPDATE companies SET adjusting_entries_only = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(on)
+        .execute(&mut *db)
+        .await?;
+    let (before, after) = (json!({ "adjusting_entries_only": before }), json!({ "adjusting_entries_only": on }));
+    crate::revisions::record(db, ctx, "ledger_settings", ctx.id, Some(&before), &after).await?;
+    Ok(Some(on))
+}
+
 /// Income measured on the cash basis over the last 12 months, for the cash-basis limit.
 async fn recent_cash_income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Decimal> {
     let (chart, today) = (Chart::load(st, ctx).await?, invoices::today());
@@ -1796,7 +1904,14 @@ async fn put_settings(
         s.basis = basis;
         save_settings(&mut tx, &ctx, &s).await?;
     }
+    let adjusting = match body.adjusting_entries_only {
+        Some(on) => set_adjusting_only(&mut tx, &ctx, on).await?,
+        None => None,
+    };
     tx.commit().await?;
+    if let Some(on) = adjusting {
+        ctx.audit(&st.db, "ledger.adjusting_entries_only", json!({ "on": on })).await;
+    }
     if let Some(basis) = body.basis {
         ctx.audit(&st.db, "ledger.settings_updated", json!({ "basis": basis })).await;
     }
@@ -1989,10 +2104,12 @@ fn asset_json(a: &Asset, today: Date) -> Value {
     out
 }
 
+/// The register, then the reversed manual assets (`reversal` set) the history keeps.
 async fn list_assets(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     let expenses = expenses::load_range(&st, &ctx, None, None).await?;
-    let today = invoices::today();
-    Ok(Json(assets(&load_assets(&st, &ctx).await?, &expenses).iter().map(|a| asset_json(a, today)).collect()))
+    let (today, stored) = (invoices::today(), load_assets(&st, &ctx).await?);
+    let reversed = reversed_assets(&stored, &[]);
+    Ok(Json(assets(&stored, &expenses).iter().chain(&reversed).map(|a| asset_json(a, today)).collect()))
 }
 
 fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal)>) -> AppResult<()> {
@@ -2036,6 +2153,7 @@ async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -
     if a.paid_from.is_empty() {
         a.paid_from = acct::BANK.into();
     }
+    (a.reversal, a.corrects) = (None, None);
     validate_asset(&a, &Chart::load(st, ctx).await?, None)?;
     let id = Uuid::now_v7();
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(None, manual_asset(id, &a).as_ref())).await?;
@@ -2069,13 +2187,18 @@ async fn update_asset(
     let stored = load_assets(&st, &ctx).await?;
     let expenses = expenses::load_range(&st, &ctx, None, None).await?;
     let (row_id, expense_id, after) = if let Some(s) = stored.iter().find(|s| s.id == id && s.expense_id.is_none()) {
+        if s.data.reversal.is_some() {
+            return Err(already_reversed("asset"));
+        }
         if a.paid_from.is_empty() {
             a.paid_from = s.data.paid_from.clone();
         }
+        (a.reversal, a.corrects) = (None, s.data.corrects);
         validate_asset(&a, &chart, None)?;
         (s.id, None, manual_asset(id, &a))
     } else {
         let e = expenses.iter().find(|e| e.id == id && e.data.capitalize).ok_or_else(AppError::not_found)?;
+        (a.reversal, a.corrects) = (None, None);
         let acquired = v::parse_date(&e.data.date).ok_or_else(AppError::not_found)?;
         validate_asset(&a, &chart, Some((acquired, expense_cost(e))))?;
         let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
@@ -2083,6 +2206,12 @@ async fn update_asset(
     };
     // Acquisition, depreciation and disposal dated in a filed VAT period or closed books stay as they were.
     let before_asset = assets(&stored, &expenses).into_iter().find(|x| x.id == id);
+    if let (Some(b), Some(a)) = (&before_asset, &after)
+        && posted_changed(b, a)
+        && crate::filings::adjusting_only(&st.db, ctx.id).await?
+    {
+        return Err(crate::filings::adjusting_entries_only("asset"));
+    }
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(before_asset.as_ref(), after.as_ref())).await?;
     let before = stored.iter().find(|s| s.id == row_id).map(|s| &s.data);
     let mut tx = ctx.begin(&st.db).await?;
@@ -2103,6 +2232,80 @@ async fn update_asset(
     Ok(Json(json!({ "id": id })))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReverseAssetIn {
+    /// The corrected asset, entered with the reversal.
+    replacement: Option<AssetData>,
+}
+
+/// Reverses a manual asset: it leaves the register and the books keep its entries with their reversal; with a
+/// `replacement`, the corrected asset is entered in the same transaction (docs/LEDGER.md "Corrections by adjusting
+/// entries"). An asset capitalised from a purchase is corrected by reversing the purchase.
+async fn reverse_asset(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(body): Input<ReverseAssetIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let stored = load_assets(&st, &ctx).await?;
+    let s = stored.iter().find(|s| s.id == id || s.expense_id == Some(id)).ok_or_else(AppError::not_found)?;
+    if s.expense_id.is_some() {
+        return Err(AppError::conflict(
+            "from_purchase",
+            "This asset was capitalised from a purchase: reverse the purchase",
+        ));
+    }
+    let mut dates = changed_dates(manual_asset(id, &s.data).as_ref(), None);
+    let replacement = match body.replacement {
+        Some(mut r) => {
+            if r.paid_from.is_empty() {
+                r.paid_from = s.data.paid_from.clone();
+            }
+            (r.reversal, r.corrects) = (None, Some(id));
+            validate_asset(&r, &Chart::load(&st, &ctx).await?, None)?;
+            let rid = Uuid::now_v7();
+            dates.extend(changed_dates(None, manual_asset(rid, &r).as_ref()));
+            Some((rid, r))
+        }
+        None => None,
+    };
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // Read again under the row lock: a second reversal at once finds this one.
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM fixed_assets WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let before: AssetData = open_doc(&ctx.dek, "fixed_assets", id, &sealed)?;
+    if before.reversal.is_some() {
+        return Err(already_reversed("asset"));
+    }
+    let replaced_by = replacement.as_ref().map(|r| r.0);
+    let after = AssetData { reversal: Some(Reversal::now(&ctx, replaced_by)), ..before.clone() };
+    crate::revisions::record(&mut tx, &ctx, "fixed_assets", id, Some(&before), &after).await?;
+    sqlx::query("UPDATE fixed_assets SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "fixed_assets", id, &after))
+        .execute(&mut *tx)
+        .await?;
+    if let Some((rid, r)) = &replacement {
+        sqlx::query("INSERT INTO fixed_assets (id, company_id, data) VALUES ($1, $2, $3)")
+            .bind(rid)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "fixed_assets", *rid, r))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    ctx.audit(&st.db, "ledger.asset_reversed", json!({ "asset_id": id, "replaced_by": replaced_by })).await;
+    Ok((StatusCode::CREATED, Json(json!({ "id": id, "replaced_by": replaced_by }))).into_response())
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/ledger/settings", get(get_settings).put(put_settings))
@@ -2112,6 +2315,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/ledger/postings", get(list_postings))
         .route("/api/companies/{cid}/ledger/fixed-assets", get(list_assets).post(create_asset))
         .route("/api/companies/{cid}/ledger/fixed-assets/{id}", put(update_asset))
+        .route("/api/companies/{cid}/ledger/fixed-assets/{id}/reverse", post(reverse_asset))
         .route("/api/companies/{cid}/ledger/reports/trial-balance", get(trial_balance_report))
         .route("/api/companies/{cid}/ledger/reports/profit-and-loss", get(profit_and_loss_report))
         .route("/api/companies/{cid}/ledger/reports/balance-sheet", get(balance_sheet_report))
@@ -2781,6 +2985,8 @@ mod tests {
             disposed: None,
             proceeds: Decimal::ZERO,
             notes: None,
+            reversal: None,
+            corrects: None,
         };
         let s = depreciation(&a);
         assert_eq!(s.len(), 36);
@@ -3065,7 +3271,15 @@ mod tests {
     }
 
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {
-        Sources { invoices, expenses, assets: vec![], journals: vec![], module: vec![], recovery: None }
+        Sources {
+            invoices,
+            expenses,
+            reversed: vec![],
+            assets: vec![],
+            journals: vec![],
+            module: vec![],
+            recovery: None,
+        }
     }
 
     #[test]

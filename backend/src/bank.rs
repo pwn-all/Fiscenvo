@@ -1268,9 +1268,9 @@ pub(crate) fn to_supplier(d: &ExpenseData) -> Decimal {
 }
 
 /// Whether the ledger books the expense's payment on the bank (`ledger::expense_postings`): not while it
-/// waits for approval or was rejected, nor when it was paid in cash.
+/// waits for approval, was rejected or reversed, nor when it was paid in cash.
 fn books_on_bank(e: &expenses::StoredExpense) -> bool {
-    e.approval.is_none()
+    e.booked()
         && ledger::expense_postings(e, ledger::Basis::Cash)
             .iter()
             .flat_map(|p| &p.lines)

@@ -165,7 +165,7 @@ pub fn payable(e: &StoredExpense) -> Decimal {
 /// When a bill is still owed by the books: `Some(due date)` (none for a bill brought over without one).
 pub fn owed(e: &StoredExpense, today: Date) -> Option<Option<String>> {
     let d = &e.data;
-    if e.approval.is_some()
+    if !e.booked()
         || d.credit_note
         || matches!(d.payment_method.as_deref(), Some("cash" | "employee" | "marketplace" | "card" | "credit_card"))
     {
@@ -299,11 +299,7 @@ impl Item {
     /// link) would pay the wrong one.
     pub fn pays(&self, e: &StoredExpense, currency: &str) -> bool {
         let d = &e.data;
-        e.approval.is_none()
-            && !d.credit_note
-            && d.currency == currency
-            && payable(e) == self.amount
-            && self.same_supplier(d)
+        e.booked() && !d.credit_note && d.currency == currency && payable(e) == self.amount && self.same_supplier(d)
     }
 
     /// The bill is linked to this item's profile; one from before links (none yet) is still the supplier the batch

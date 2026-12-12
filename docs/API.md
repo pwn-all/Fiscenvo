@@ -189,9 +189,9 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | ------ | ------------- |
 | 400 | `bad_request` (also a JSON body with a NUL character, `\u0000`, in any text) |
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
-| 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
+| 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `password_change_required` (an owner or admin asked this user for a new password: only `GET /api/me`, `POST /api/auth/logout` and `POST /api/auth/password` answer, and no API token of theirs works, until it is changed), `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
-| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed`, `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `period_locked` (the date is in a filed VAT period or in closed books), `exchange_rate_mismatch`, `online_payment` (a payment or refund recorded from the payment provider cannot be removed), `opening_settlement` (settled before a migration cut-over: part of the opening balance) |
+| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed` (a reversed journal, purchase or fixed asset is kept as it is), `adjusting_entries_only` (corrections by adjusting entries only is on: a posted purchase or fixed asset is reversed and entered again instead of edited or deleted; [Expenses](#expenses-purchases-input-vat)), `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `period_locked` (the date is in a filed VAT period or in closed books), `exchange_rate_mismatch`, `online_payment` (a payment or refund recorded from the payment provider cannot be removed), `opening_settlement` (settled before a migration cut-over: part of the opening balance) |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
 | 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `payment_not_found`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason); `payment_not_found`: Stripe does not know the invoice's payment link (another Stripe account or mode since). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
@@ -230,7 +230,7 @@ bound network (`SESSION_IP_BINDING=strict|subnet|off`). A binding mismatch revok
 | POST | `/api/auth/recover` | `{email, recovery_key, new_password, email_code?, device_key, fingerprint}` | `200 {user}` + cookie, or `401 email_code_required` |
 | POST | `/api/auth/logout` | – | `204` |
 | GET | `/api/me` | – | `{user, companies: [CompanyRef]}` (`companies` is empty while `user.mfa` is false) |
-| POST | `/api/auth/password` | `{current_password, new_password}` | `204` (other sessions revoked) |
+| POST | `/api/auth/password` | `{current_password, new_password}` | `204` (other sessions revoked; clears `password_change_required`) |
 | GET | `/api/auth/sessions` | – | `[Session]`, the 100 most recently used |
 | DELETE | `/api/auth/sessions/:id` | – | `204` |
 | POST | `/api/auth/totp/setup` | – | `{secret, otpauth_url, qr_svg}` (nothing stored yet) |
@@ -260,7 +260,8 @@ already has a factor cannot enrol another (`403 mfa_reauth_required`): sign in a
   SMTP these steps return `403 email_code_unavailable`: there is no single-factor fallback.
 
 ```ts
-type User = { id: string; name: string; email: string; totp_enabled: boolean; email_verified: boolean; passkeys: number; mfa: boolean };
+type User = { id: string; name: string; email: string; totp_enabled: boolean; email_verified: boolean; passkeys: number; mfa: boolean;
+              password_change_required: boolean }; // true: change the password before anything else (403 password_change_required)
 type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean; ai_enabled: boolean };
 type Role = "owner" | "admin" | "accountant" | "viewer" | "cashier";
 type Session = { id: string; created_at: string; last_seen_at: string; ip: string; user_agent: string; current: boolean };
@@ -797,6 +798,7 @@ notifications go through it, and `email_enabled` on sales cards and settings is 
 | POST | `/api/invitations/accept` | `{token}` | `{company_id}` (signed; the user's email must match) |
 | DELETE | `/api/companies/:cid/members/:uid` | – | `204` (revokes access **and rotates the company key**) |
 | POST | `/api/companies/:cid/members/:uid/regrant` | – | `204` |
+| POST | `/api/companies/:cid/members/:uid/require-password-change` | – | `204`: the member must change their password at the next sign-in (FTA checklist 2.14): their sessions end now, and until they change it their sessions get `403 password_change_required` except for `/api/me`, sign-out and the password change, and their API tokens the same. The password is the account's, so this reaches all their companies. Owner or admin, for members they manage (`403` otherwise, `400` for yourself); audited as `member.password_change_required` `{user_id, role}` |
 | GET | `/api/companies/:cid/members/:uid/access` | – | `MemberAccess` (owner or admin) |
 | PUT | `/api/companies/:cid/members/:uid/access` | `{access: {area: "none" \| "view" \| "totals" \| "full" \| "default"}}` | `MemberAccess`; replaces every restriction and the payroll totals grant (areas left out keep the role's access); `422` with `access.<area>` for an unknown area or level (`totals` only for an accountant's or a viewer's payroll); `403` when the member cannot be restricted by you. Audited as `member.access_changed` `{user_id, role, access}` |
 | POST | `/api/companies/:cid/rotate-key` | – | `{key_version}` |
@@ -805,7 +807,8 @@ notifications go through it, and `email_enabled` on sales cards and settings is 
 
 ```ts
 type Member = { user_id: string; name: string; email: string; role: Role; joined_at: string; has_key: boolean;
-                access: Partial<Record<Area, 'view' | 'none' | 'totals'>> | null }; // restrictions and grant; {} for none
+                access: Partial<Record<Area, 'view' | 'none' | 'totals'>> | null; // restrictions and grant; {} for none
+                password_change_required: boolean };                              // asked for a new password, not changed yet
 type MemberAccess = { user_id: string; role: Role; editable: boolean;
                       defaults: Record<Area, Level>;                    // what the role reaches
                       access: Partial<Record<Area, 'view' | 'none' | 'totals'>> }; // stored restrictions and grant
@@ -967,6 +970,10 @@ type Expense = ExpenseInput & {
   imported_cutover: string | null; // brought over from another app (MIGRATION.md): no input VAT, posts only payments after it
   paid_account?: string;        // ledger code of the bank account a bank line paid it from (set by the reconciliation only;
                                 // ignored on create, kept by an edit that leaves paid_at as it was)
+  adjusting_only: boolean;      // posted while corrections by adjusting entries only is on: see below
+  reversal?: { at: string; by: string; replaced_by: string | null }; // reversed: out of returns and reports, read-only
+  corrects?: string;            // the reversed purchase this one corrects
+  // `reversal` and `corrects` are set by the server only (ignored in a body)
 };
 ```
 
@@ -975,6 +982,7 @@ type Expense = ExpenseInput & {
 | GET | `/api/companies/:cid/expenses?from=&to=` | – | `[Expense]` newest first |
 | POST | `/api/companies/:cid/expenses` | `ExpenseInput & { allow_duplicate? }` | `201 Expense` |
 | GET / PUT / DELETE | `/api/companies/:cid/expenses/:id` | `ExpenseInput & { updated_at?, allow_duplicate? }` | `Expense` / `204`. `409 landed_cost`: an edit would leave less cost than the posted landed costs and billed receipts took (or make it capitalised or a credit note); cancel the landed costs first ([ITEMS.md](ITEMS.md#landed-costs)) |
+| POST | `/api/companies/:cid/expenses/:id/reverse` | `{ updated_at?, replacement?: ExpenseInput & { allow_duplicate? } }` | `201 { reversed: Expense, replacement: Expense \| null }`: reverses a posted purchase and, with `replacement`, enters the corrected copy in the same transaction (see below) |
 | PUT | `/api/companies/:cid/expenses/:id/attachment` | `{file: dataUrl \| null}` | `204` (png, jpeg, webp, pdf; max 5 MiB) |
 | GET | `/api/companies/:cid/expenses/:id/attachment` | – | file bytes |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin: `Expense` paid to another supplier profile ([SUPPLIERS.md](SUPPLIERS.md)) |
@@ -1014,6 +1022,27 @@ fixed asset changes that would alter an entry dated in it, and to payroll runs w
 
 An expense booked from an approved expense claim keeps its AED total and `payment_method: "employee"`, and
 cannot be deleted (`409 claim_expense`, [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#approval-and-booking)).
+
+**Corrections by adjusting entries only** (`PUT /ledger/settings { adjusting_entries_only }`, owner or admin;
+[LEDGER.md](LEDGER.md#corrections-by-adjusting-entries)). While it is on, a posted purchase (in the books: not
+waiting for approval, not rejected) is refused with `409 adjusting_entries_only` when an edit changes anything
+but `notes`, `project_id`, `custom_fields`, the Corporate Tax tags (`deductibility`, `private_percent`,
+`connected_person`) and the payment (`paid_at`, `payment_method`), and when it is deleted; the attachment and
+the supplier profile link (`PUT …/supplier`) still change. Such an edit never sends it back for approval.
+Purchases waiting for approval or rejected stay editable and deletable. The same refusal reaches the AI
+assistant and MCP tools (they call these routes), and bank matching, payment batches and expense claim
+reimbursements still record payments.
+
+`POST /expenses/:id/reverse` (with the setting on or off) takes a posted purchase out of the VAT return, the
+FAF purchase listing and the reports; the general ledger keeps its entries and their reversal, both on the
+original dates. With `replacement`, the corrected copy is checked as a new purchase (`422`, `409 duplicate`
+unless `allow_duplicate`; the original does not count), keeps the original's file, its supplier profile while
+the supplier stays and its bank account while `paid_at` stays, and needs approval like any new purchase. The
+original gets `reversal.replaced_by`, the copy `corrects`, the original's History the change, and the audit log
+`expense.reversed`. `409 already_reversed`, `not_posted` (waiting for approval or rejected: edit or delete it),
+`opening_balance` (brought over at a cut-over: correct it with a journal), `reconciled` (a bank line is matched
+to it: reset the line first), `claim_expense`, `landed_cost`, `period_locked` (any entry of it, or of the register
+entries of a capital purchase, is dated in a closed period), `expense_changed`.
 
 ## Tax settings (compliance calendar)
 

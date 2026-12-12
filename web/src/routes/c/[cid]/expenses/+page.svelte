@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, get } from '#lib/api.ts';
+	import { del, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -59,6 +59,7 @@
 
 	function edit(e: Expense | null) {
 		editing = e;
+		correcting = false;
 		open = true;
 		if (e && isAdmin()) get<Supplier[]>(`/api/companies/${cid}/suppliers`).then((l) => (profiles = l.filter((s) => s.id)), () => {});
 	}
@@ -93,8 +94,34 @@
 		}
 	}
 
-	// Pending and rejected expenses (approvals) are listed but not counted.
-	const booked = $derived((items ?? []).filter((e) => !e.approval));
+	// Reverse and re-enter (docs/LEDGER.md "Corrections by adjusting entries"): the form opens a copy of the purchase,
+	// and saving it reverses the purchase and enters the copy in one request.
+	let correcting = $state(false);
+	type Reversed = { reversed: Expense; replacement: Expense | null };
+	function replaced(r: Reversed) {
+		const list = (items ?? []).map((x) => (x.id === r.reversed.id ? r.reversed : x));
+		items = r.replacement ? [r.replacement, ...list] : list;
+	}
+	async function correct(body: unknown): Promise<Expense> {
+		const e = editing!;
+		const r = await post<Reversed>(`/api/companies/${cid}/expenses/${e.id}/reverse`, { updated_at: e.updated_at, replacement: body });
+		replaced(r);
+		return r.replacement!;
+	}
+	async function reverseOnly(e: Expense) {
+		if (!(await ask({ title: t('exp.reverse_title'), body: t('exp.reverse_body'), confirm: t('exp.reverse'), danger: true }))) return;
+		try {
+			replaced(await post<Reversed>(`/api/companies/${cid}/expenses/${e.id}/reverse`, { updated_at: e.updated_at }));
+			open = false;
+			toast(t('exp.reversed_done'));
+		} catch (err) {
+			toastError(err);
+		}
+	}
+	const byId = (id: string | null | undefined) => (items ?? []).find((x) => x.id === id);
+
+	// Pending, rejected and reversed expenses are listed but not counted.
+	const booked = $derived((items ?? []).filter((e) => !e.approval && !e.reversal));
 	const net = $derived(sumAmounts(booked.map((e) => e.totals.net_aed)));
 	const recoverable = $derived(sumAmounts(booked.map((e) => e.totals.recoverable_vat_aed)));
 </script>
@@ -152,6 +179,8 @@
 									<span class="badge">{tc('cat', e.category)}</span>
 									<span class="badge info">{tc('treat', e.treatment)}</span>
 									{#if e.approval}<span class="badge {e.approval === 'pending' ? 'warn' : 'danger'}">{tc('aprs', e.approval)}</span>{/if}
+									{#if e.reversal}<span class="badge">{t('exp.reversed_badge')}</span>{/if}
+									{#if e.corrects}<span class="badge info">{t('exp.correction_badge')}</span>{/if}
 								</span>
 							</span>
 							<span class="stack tight amounts">
@@ -166,16 +195,34 @@
 	</section>
 </div>
 
-<Modal bind:open title={!editing ? t('exp.new') : editing.locked || !canWrite() ? t('exp.view') : t('exp.edit')} wide>
-	{#if editing}<div class="row end"><PluginActions {cid} context="expense" recordId={editing.id} /></div>{/if}
-	{#key editing}
+<Modal bind:open title={!editing ? t('exp.new') : correcting ? t('exp.correct_title') : editing.locked || editing.reversal || !canWrite() ? t('exp.view') : t('exp.edit')} wide>
+	{#if editing}
+		<div class="row between wrap">
+			<div class="row wrap">
+				{#if editing.reversal}
+					<span class="small muted">{t('exp.reversed_on', { date: date(editing.reversal.at.slice(0, 10)) })}</span>
+					{#if byId(editing.reversal.replaced_by)}<button class="btn sm ghost" onclick={() => edit(byId(editing!.reversal!.replaced_by)!)}>{t('exp.open_correction')}</button>{/if}
+				{:else if editing.corrects && byId(editing.corrects)}
+					<button class="btn sm ghost" onclick={() => edit(byId(editing!.corrects)!)}>{t('exp.open_reversed')}</button>
+				{/if}
+				{#if editing.adjusting_only && !correcting && canWrite() && !editing.locked}
+					<button class="btn sm" onclick={() => (correcting = true)}>{t('exp.reenter')}</button>
+					<button class="btn sm ghost" onclick={() => reverseOnly(editing!)}>{t('exp.reverse')}</button>
+				{/if}
+			</div>
+			<PluginActions {cid} context="expense" recordId={editing.id} />
+		</div>
+	{/if}
+	{#key [editing, correcting]}
 		<ExpenseForm
 			{cid}
 			expense={editing}
 			{aiEnabled}
+			{correcting}
+			save={correcting ? correct : undefined}
 			onsaved={saved}
 			oncancel={() => (open = false)}
-			ondelete={editing && canWrite() && !editing.locked ? () => remove(editing!) : undefined}
+			ondelete={editing && canWrite() && !editing.locked && !editing.reversal && !editing.adjusting_only ? () => remove(editing!) : undefined}
 		/>
 		{#if editing && payee && !payee.linked && payee.fits.length}
 			<div class="card stack tight">

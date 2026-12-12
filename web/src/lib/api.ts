@@ -82,6 +82,10 @@ async function request(method: string, path: string, body?: unknown, retried = f
 		if (res.status === 403 && err.error === 'mfa_setup_required' && location.pathname !== '/mfa') {
 			await goto('/mfa');
 		}
+		// An owner or admin asked for a new password: nothing else answers until it is changed.
+		if (res.status === 403 && err.error === 'password_change_required' && location.pathname !== '/password') {
+			await goto('/password');
+		}
 		if (res.status === 401 && SESSION_ERRORS.has(err.error)) {
 			unauthorizedHook?.();
 			const here = location.pathname;

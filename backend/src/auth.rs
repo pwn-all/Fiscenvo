@@ -146,6 +146,14 @@ pub struct Session {
     pub mfa: bool,
 }
 
+/// Everything a session of a user who must change their password may reach (`users.password_change_required`).
+const PASSWORD_CHANGE_PATHS: &[&str] = &["/api/me", "/api/auth/logout", "/api/auth/password"];
+
+/// `403 password_change_required`.
+pub fn password_change_required() -> AppError {
+    AppError::new(StatusCode::FORBIDDEN, "password_change_required", "Change your password first")
+}
+
 /// Everything a session without a second factor may reach: enough to enrol one, nothing with company data.
 const MFA_SETUP_PATHS: &[&str] = &[
     "/api/me",
@@ -257,7 +265,7 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
 
     let row = sqlx::query(
         "SELECT s.user_id, s.secret_enc, s.device_key, s.fingerprint, s.user_agent, s.ip, s.last_seen_at, \
-                s.expires_at, s.mfa, u.email, u.name, u.public_key \
+                s.expires_at, s.mfa, u.email, u.name, u.public_key, u.password_change_required \
          FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = $1",
     )
     .bind(&id_hash)
@@ -325,6 +333,10 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
             "mfa_setup_required",
             "Set up a passkey or an authenticator app first",
         ));
+    }
+    // An owner or admin asked for a new password (`team::require_password_change`): nothing else until then.
+    if mfa && row.get::<bool, _>("password_change_required") && !PASSWORD_CHANGE_PATHS.contains(&parts.uri.path()) {
+        return Err(password_change_required());
     }
 
     let secret = crypto::decrypt_key(&skey, &session_aad(&id_hash), row.get::<Vec<u8>, _>("secret_enc").as_slice())
@@ -828,7 +840,7 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     remember_password(&mut tx, user.id).await?;
     sqlx::query(
         "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, public_key = $5, secret_key_enc = $6, \
-         totp_enc = NULL, totp_last_step = 0 WHERE id = $1",
+         totp_enc = NULL, totp_last_step = 0, password_change_required = false WHERE id = $1",
     )
     .bind(user.id)
     .bind(salt.as_slice())
@@ -945,7 +957,7 @@ async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Rese
     remember_password(&mut tx, user).await?;
     sqlx::query(
         "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, public_key = $5, secret_key_enc = $6, \
-         totp_enc = NULL, totp_last_step = 0 WHERE id = $1",
+         totp_enc = NULL, totp_last_step = 0, password_change_required = false WHERE id = $1",
     )
     .bind(user)
     .bind(salt.as_slice())
@@ -1001,15 +1013,17 @@ async fn logout(State(st): State<AppState>, auth: Auth) -> AppResult<Response> {
 }
 
 async fn me(State(st): State<AppState>, auth: Auth) -> AppResult<Json<serde_json::Value>> {
-    let totp_enabled: bool = sqlx::query_scalar("SELECT totp_enc IS NOT NULL FROM users WHERE id = $1")
-        .bind(auth.user_id)
-        .fetch_one(&st.db)
-        .await?;
+    let (totp_enabled, password_change_required): (bool, bool) =
+        sqlx::query_as("SELECT totp_enc IS NOT NULL, password_change_required FROM users WHERE id = $1")
+            .bind(auth.user_id)
+            .fetch_one(&st.db)
+            .await?;
     // Company names are company data: a session without a second factor sees none.
     let companies = if auth.mfa { json!(crate::company::list_for_user(&st, &auth).await?) } else { json!([]) };
     let mut user =
         json!(UserOut { id: auth.user_id, name: auth.name.clone(), email: auth.email.clone(), totp_enabled });
     user["mfa"] = json!(auth.mfa);
+    user["password_change_required"] = json!(password_change_required);
     user["email_verified"] = json!(crate::passkeys::email_verified(&st, auth.user_id).await?);
     user["passkeys"] = json!(crate::passkeys::count(&st, auth.user_id).await?);
     Ok(Json(json!({
@@ -1054,8 +1068,8 @@ async fn change_password(
     remember_password(&mut tx, user.id).await?;
     // Only over what was read: a reset, recovery or TOTP change meanwhile must not get stale keys written back.
     let done = sqlx::query(
-        "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, secret_key_enc = $5, totp_enc = $6 \
-         WHERE id = $1 AND auth_hash = $7 AND totp_enc IS NOT DISTINCT FROM $8",
+        "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, secret_key_enc = $5, totp_enc = $6, \
+         password_change_required = false WHERE id = $1 AND auth_hash = $7 AND totp_enc IS NOT DISTINCT FROM $8",
     )
     .bind(user.id)
     .bind(salt.as_slice())

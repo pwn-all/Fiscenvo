@@ -212,7 +212,22 @@ export const en = {
 	'lg.close.reason': 'Reason for reopening',
 	'lg.close.reopen_hint': 'Moving the date back or clearing it reopens closed periods: only the owner can, with a reason. The reason is kept in the history below and the change in the audit log.',
 	'lg.close.owner_only': 'Only the owner can reopen closed books.',
-	'lg.close.filed_note': 'Filed VAT returns lock their periods as well, whatever this date.'
+	'lg.close.filed_note': 'Filed VAT returns lock their periods as well, whatever this date.',
+	'lg.reenter': 'Reverse and re-enter',
+	'lg.reenter_title': 'Reverse and enter it again?',
+	'lg.reenter_body': 'A new entry dated today cancels "{memo}", then a copy opens for you to correct and save. Both stay in the journal.',
+	'lg.adjusting.title': 'Corrections by adjusting entries only',
+	'lg.adjusting.intro': 'When on, a purchase or fixed asset in the books is no longer changed in its amounts, tax, dates, supplier or accounts, nor deleted: it is corrected by reversing it and entering it again, by a supplier credit or debit note, or by a journal. Notes, project, payment, Corporate Tax tags, custom fields and files stay editable, and so do purchases waiting for approval.',
+	'lg.adjusting.label': 'Correct posted records by adjusting entries only',
+	'lg.adjusting.recommended': 'Recommended for FTA-accredited use (Tax Accounting Software checklist 2.23). Each change is kept in the history below and in the audit log.',
+	'lg.adjusting.state_on': 'On',
+	'lg.adjusting.state_off': 'Off',
+	'lg.adjusting.saved_on': 'Posted records are now corrected by adjusting entries',
+	'lg.adjusting.saved_off': 'Posted records can be edited again',
+	'lg.assets.reverse_title': 'Reverse this asset?',
+	'lg.assets.reverse_body': 'It leaves the register. Its acquisition, depreciation and disposal stay in the books with their reversal, on the same dates. This cannot be undone.',
+	'lg.assets.adjusting_banner': 'Corrections by adjusting entries only is on: the acquisition and depreciation of this asset stay as they are. You can edit the notes, record a disposal once, or reverse it and enter it again.',
+	'lg.assets.correcting_banner': 'Correct the copy below. Saving reverses the asset and enters the corrected one.'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -428,5 +443,20 @@ export const ar: Record<keyof typeof en, string> = {
 	'lg.close.reason': 'سبب إعادة الفتح',
 	'lg.close.reopen_hint': 'يؤدي إرجاع التاريخ إلى الوراء أو مسحه إلى إعادة فتح الفترات المغلقة: ولا يمكن ذلك إلا للمالك، مع ذكر سبب. ويتم الاحتفاظ بالسبب في السجل أدناه، كما يتم تسجيل التغيير في سجل التدقيق.',
 	'lg.close.owner_only': 'لا يمكن إعادة فتح الدفاتر المغلقة إلا من قبل المالك.',
-	'lg.close.filed_note': 'كما أن الإقرارات الضريبية المقدمة تُقفل الفترات التي تغطيها، بغض النظر عن هذا التاريخ.'
+	'lg.close.filed_note': 'كما أن الإقرارات الضريبية المقدمة تُقفل الفترات التي تغطيها، بغض النظر عن هذا التاريخ.',
+	'lg.reenter': 'عكس وإعادة الإدخال',
+	'lg.reenter_title': 'عكس القيد وإدخاله مجددًا؟',
+	'lg.reenter_body': 'قيد جديد بتاريخ اليوم يلغي "{memo}"، ثم تُفتح نسخة منه لتصحيحها وحفظها. يبقى القيدان في دفتر اليومية.',
+	'lg.adjusting.title': 'التصحيح بقيود التسوية فقط',
+	'lg.adjusting.intro': 'عند التفعيل، لا يعود بالإمكان تغيير مبالغ المشتريات أو الأصول الثابتة المسجلة في الدفاتر أو ضريبتها أو تواريخها أو المورد أو الحسابات، ولا حذفها: يتم تصحيحها بعكسها وإدخالها مجددًا، أو بإشعار دائن أو مدين من المورد، أو بقيد يومية. تبقى الملاحظات والمشروع والدفع وعلامات ضريبة الشركات والحقول المخصصة والملفات قابلة للتعديل، وكذلك المشتريات بانتظار الموافقة.',
+	'lg.adjusting.label': 'تصحيح السجلات المرحّلة بقيود التسوية فقط',
+	'lg.adjusting.recommended': 'موصى به للاستخدام المعتمد من الهيئة الاتحادية للضرائب (قائمة التحقق لبرامج المحاسبة الضريبية 2.23). يُحفظ كل تغيير في السجل أدناه وفي سجل التدقيق.',
+	'lg.adjusting.state_on': 'مفعّل',
+	'lg.adjusting.state_off': 'غير مفعّل',
+	'lg.adjusting.saved_on': 'أصبحت السجلات المرحّلة تُصحَّح بقيود التسوية',
+	'lg.adjusting.saved_off': 'يمكن تعديل السجلات المرحّلة مجددًا',
+	'lg.assets.reverse_title': 'عكس هذا الأصل؟',
+	'lg.assets.reverse_body': 'يخرج من السجل. تبقى قيود اقتنائه واستهلاكه واستبعاده في الدفاتر مع عكسها، بالتواريخ نفسها. لا يمكن التراجع عن ذلك.',
+	'lg.assets.adjusting_banner': 'التصحيح بقيود التسوية فقط مفعّل: يبقى اقتناء هذا الأصل واستهلاكه كما هما. يمكنك تعديل الملاحظات، أو تسجيل الاستبعاد مرة واحدة، أو عكسه وإدخاله مجددًا.',
+	'lg.assets.correcting_banner': 'صحّح النسخة أدناه. الحفظ يعكس الأصل ويُدخل الأصل المصحّح.'
 };

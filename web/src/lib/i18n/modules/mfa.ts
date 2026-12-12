@@ -31,7 +31,15 @@ export const en = {
 	'err.email_code_required': 'Enter the code we emailed you.',
 	'err.invalid_email_code': 'Wrong or expired code. Use the latest email, or start again to get a new code.',
 	'err.email_code_unavailable': 'This step needs a code by email, but this server cannot send email. Ask your administrator to set up email.',
-	'err.last_factor': 'This is your only second step. Add another passkey or an authenticator app first.'
+	'err.last_factor': 'This is your only second step. Add another passkey or an authenticator app first.',
+	'pwc.title': 'Choose a new password',
+	'pwc.sub': 'An owner or admin of a company you belong to asked you to change your password. Until you do, nothing else is available.',
+	'team.pw_require': 'Require password change',
+	'team.pw_title': 'Require {name} to change their password?',
+	'team.pw_body': 'Use it after a suspected compromise. They are signed out everywhere now. At their next sign-in they must choose a new password before anything else, and their API tokens and connectors stop until then. It is recorded in the audit log.',
+	'team.pw_required': 'They must change their password at their next sign-in',
+	'team.pw_pending': 'Password change pending',
+	'err.password_change_required': 'Change your password first.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -66,5 +74,13 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.email_code_required': 'أدخل الرمز الذي أرسلناه إلى بريدك الإلكتروني.',
 	'err.invalid_email_code': 'الرمز خاطئ أو منتهي الصلاحية. استخدم أحدث رسالة، أو ابدأ من جديد للحصول على رمز جديد.',
 	'err.email_code_unavailable': 'تتطلب هذه الخطوة رمزًا بالبريد الإلكتروني، لكن هذا الخادم لا يستطيع إرسال البريد. اطلب من المسؤول إعداد البريد الإلكتروني.',
-	'err.last_factor': 'هذه هي خطوتك الثانية الوحيدة. أضف مفتاح مرور آخر أو تطبيق مصادقة أولًا.'
+	'err.last_factor': 'هذه هي خطوتك الثانية الوحيدة. أضف مفتاح مرور آخر أو تطبيق مصادقة أولًا.',
+	'pwc.title': 'اختر كلمة مرور جديدة',
+	'pwc.sub': 'طلب منك مالك أو مسؤول في إحدى شركاتك تغيير كلمة المرور. لن يتاح أي شيء آخر حتى تقوم بذلك.',
+	'team.pw_require': 'طلب تغيير كلمة المرور',
+	'team.pw_title': 'هل تطلب من {name} تغيير كلمة المرور؟',
+	'team.pw_body': 'استخدمه عند الاشتباه في اختراق الحساب. يتم تسجيل خروجه من كل مكان الآن. عند تسجيل دخوله التالي يجب أن يختار كلمة مرور جديدة قبل أي شيء آخر، وتتوقف رموز الواجهة البرمجية والموصلات الخاصة به حتى ذلك الحين. يُسجَّل ذلك في سجل التدقيق.',
+	'team.pw_required': 'يجب عليه تغيير كلمة المرور عند تسجيل دخوله التالي',
+	'team.pw_pending': 'تغيير كلمة المرور معلّق',
+	'err.password_change_required': 'غيّر كلمة المرور أولًا.'
 };

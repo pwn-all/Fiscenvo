@@ -155,6 +155,23 @@ pub async fn books_closed_until(db: &PgPool, company: Uuid) -> AppResult<Option<
         .flatten())
 }
 
+/// "Corrections by adjusting entries only" is on (docs/LEDGER.md "Corrections by adjusting entries").
+pub async fn adjusting_only(db: &PgPool, company: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar("SELECT adjusting_entries_only FROM companies WHERE id = $1")
+        .bind(company)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or(false))
+}
+
+/// `409 adjusting_entries_only`: a posted `what` is corrected by reversing it, not by an edit or a deletion.
+pub fn adjusting_entries_only(what: &str) -> AppError {
+    AppError::conflict(
+        "adjusting_entries_only",
+        format!("Corrections by adjusting entries only is on: reverse this {what} and enter it again"),
+    )
+}
+
 /// The first day from `d` on outside the closed `ranges` ([`filed_vat_periods`]): where money that moved on a
 /// closed day but is only learnt of now (a provider's charge or refund) is booked.
 pub fn first_open_day(ranges: &[(Date, Date)], mut d: Date) -> Date {

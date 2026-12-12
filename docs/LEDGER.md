@@ -175,7 +175,8 @@ Postings for the scenarios of [E-INVOICING.md](E-INVOICING.md#profit-margin-sche
 Balanced manual entries (opening balances, accruals, corrections). They are never edited or deleted:
 **Reverse** posts the opposite entry, so the audit trail stays complete (once: a second reversal, also
 one sent at the same moment, gets `409 already_reversed`). Neither a journal nor its
-reversal can be dated in a filed VAT period (`409 period_locked`).
+reversal can be dated in a filed VAT period (`409 period_locked`). **Reverse and re-enter** in the
+journal list reverses the entry and opens a copy of it to correct and save as a new journal.
 
 ## Amendments
 
@@ -188,7 +189,7 @@ line at **posting**:
 |---|---|---|---|
 | Invoice, credit note | Draft: editable | Issued: immutable | Credit note (or a new invoice) |
 | Journal | – | On save: immutable | Reverse, then a new journal, both dated in an open period |
-| Expense, supplier credit note | Editable until its VAT period is filed or the books are closed over it (an edit that needs approval goes back to the approvers) | Locked (`409 period_locked`, also for trash and restore) | Supplier credit note, a new expense or a journal dated in an open period |
+| Expense, supplier credit note | Editable until its VAT period is filed or the books are closed over it (an edit that needs approval goes back to the approvers); with [corrections by adjusting entries only](#corrections-by-adjusting-entries) on, only its non-posting fields | Locked (`409 period_locked`, also for trash and restore) | Supplier credit or debit note, **reverse and re-enter**, or a journal dated in an open period |
 | Anything else dated in a closed period | – | Locked: invoice payments and applied credit (added or removed; a card payment or refund a provider reports for a closed day is booked on the first open day after it), bank reconciliation (match, categorise, reset), stock movements, landed costs, assembly orders, the per-location costing date and (with costs per location) transfers, stamp range costs, POS session close (today), fixed asset entries (acquisition, depreciation, disposal), payroll runs (create, import, approve: the month end; paid: the payment date) | As above |
 
 A period is **closed** when its VAT return is filed, or when it lies on or before the "close the books"
@@ -217,6 +218,64 @@ period of its tax date. An adjustment dated on the day of the edit would move pa
 another period than its invoice, which the return must not do. A correction after filing belongs in a
 later return or a voluntary disclosure ([TAX-FILING.md](TAX-FILING.md), "Corrections after filing"),
 which the lock enforces.
+
+## Corrections by adjusting entries
+
+FTA checklist 2.23 asks that amendments to recorded entries are made only through adjusting entries. An
+owner or admin can make Fiscenvo work that way: **Accounting → Settings → Corrections by adjusting entries
+only** (`PUT /ledger/settings { adjusting_entries_only }`). It is off by default, so existing companies
+work as before; **switch it on for FTA-accredited use**. Each switch is kept in the accounting settings'
+History and in the audit log (`ledger.adjusting_entries_only`).
+
+While it is on:
+
+- **A posted purchase** (an expense, supplier credit note or debit note in the books: approved, or approvals
+  off) keeps everything that reaches the books, the VAT return or the FAF: date, supplier (name, TRN,
+  country), document number and the document it adjusts, description, category (its account), currency and
+  rate, amounts, VAT treatment, recoverable share, attribution, customs fields, service period and
+  capitalisation. An edit of any of these, and deleting it, answers `409 adjusting_entries_only`.
+- **Still editable** (they post nothing): notes, project, custom fields (none of them posts), the Corporate
+  Tax tags (`deductibility`, `private_percent`, `connected_person`: see
+  [below](#corporate-tax-tags-on-expenses)), the attached file and the supplier profile it is paid to. Such
+  an edit never sends the purchase back for approval.
+- **The payment is not a correction.** The paid date and payment method record the settlement of the bill,
+  not the purchase: they can still be set or changed in the form, by a bank match (and its undo), by a
+  supplier payment batch and by an expense claim's reimbursement, each with history. They move only the
+  payment entry (and, on the cash basis, the cost) and never the VAT return, which follows the tax date.
+  Invoice payments and applied credit are recorded and removed as before.
+- **Drafts** stay editable and deletable: purchases waiting for approval or rejected are not in the books.
+- **A fixed asset** keeps its acquisition (date, cost, account paid from) and depreciation (residual value,
+  useful life) and its name; a disposal is recorded once and then kept; notes stay editable. A capitalised
+  purchase's asset is corrected through the purchase.
+
+The correction is **Reverse and re-enter** (also available with the setting off). `POST
+/expenses/:id/reverse` with the corrected purchase as `replacement`, in one transaction: the purchase leaves
+the VAT return, the FAF purchase listing, Corporate Tax and the reports (like a deleted one), while the general
+ledger (and the FAF General Ledger) keeps its entries and adds their **reversal, dated as the entries it
+reverses**, memo `Reversal: …`. Dated so, purchase, reversal and correction stay in the VAT period of the tax
+invoice, where input tax is recovered (Decree-Law 8/2017 Art. 55(1)), instead of moving part of it into the
+period of the correction (the reason given above for not posting edits as dated adjustments). The corrected copy is a
+new purchase (checked, numbered against duplicates and sent for approval as any), keeps the file, and the two
+link both ways: `reversal: { at, by, replaced_by }` on the original (also in its History) and `corrects` on the
+copy; the audit log has `expense.reversed`. Without `replacement` it is the reversal alone (what a deletion
+was). A reversed purchase is never edited, deleted or reversed again (`409 already_reversed`). A reversed
+capital purchase leaves the register; its acquisition, depreciation and disposal stay in the ledger with their
+reversal. Manual fixed assets have the same action (`POST /fixed-assets/:id/reverse`). A journal is reversed and
+entered again ([Journals](#journals)). Every entry of the reversal must be in an open period
+(`409 period_locked`); a closed period is corrected by an entry dated in an open one.
+
+Not reversed so, and why: a purchase matched to a bank line (`409 reconciled`: reset the line, reverse and
+re-enter, match the copy), one booked from an approved expense claim (`409 claim_expense`: the claim fixes
+what the employee is owed; a journal records a difference), one whose cost landed costs took into stock
+(`409 landed_cost`: cancel them first), and an open bill brought over at a cut-over (`409 opening_balance`: the
+opening journal holds it; correct it with a journal).
+
+Every write path goes through these checks: the API, the AI assistant and MCP tools (they call the same
+handlers), imports (they only add purchases), bank matching, payment batches and claims (payment fields only),
+the supplier link, automation rules (custom fields only) and the trash (nothing posted can be deleted while it
+is on). Issued invoices and credit notes were already immutable; draft documents, stock counts and transfers,
+and payroll runs before approval are drafts. Assembly orders, landed costs and point of sale sessions keep
+their own cancel or void (dated, under the period lock).
 
 ## Closing the books
 
@@ -265,17 +324,18 @@ of the financial year of `to`/`as_of` (which default to today).
 
 | Method | Path | Role | Body / query → result |
 |---|---|---|---|
-| GET | `/settings` | viewer | `{ basis, accounts: Account[], cash_basis_limit, books_closed_until }` |
-| PUT | `/settings` | admin | `{ basis?, books_closed_until?, reason? }`; cash refused (`cash_basis_over_limit`) when the last 12 months' cash-basis income exceeds AED 3m. `books_closed_until`: close the books up to a date (not in the future); an earlier date or `null` reopens, owner only, with `reason` ([Closing the books](#closing-the-books)) |
+| GET | `/settings` | viewer | `{ basis, accounts: Account[], cash_basis_limit, books_closed_until, adjusting_entries_only }` |
+| PUT | `/settings` | admin | `{ basis?, books_closed_until?, reason?, adjusting_entries_only? }`; `adjusting_entries_only`: [corrections by adjusting entries only](#corrections-by-adjusting-entries), audited; cash refused (`cash_basis_over_limit`) when the last 12 months' cash-basis income exceeds AED 3m. `books_closed_until`: close the books up to a date (not in the future); an earlier date or `null` reopens, owner only, with `reason` ([Closing the books](#closing-the-books)) |
 | GET | `/accounts?as_of` | viewer | `Account[]` with `balance` in the account's natural direction |
 | POST | `/accounts` | admin | `{ code, name, type }` → chart |
 | GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`) |
 | POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `{ id }` |
 | POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }`; `409 period_locked` for a date in a closed period (also on create) |
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
-| GET | `/fixed-assets` | viewer | assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule` |
+| GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
 | POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes? }` |
-| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes` apply. `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do |
+| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes` apply. `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes and a first disposal |
+| POST | `/fixed-assets/:id/reverse` | accountant | `{ replacement?: { name, acquired, cost, … } }` → `201 { id, replaced_by }`: a manual asset leaves the register, its entries stay with their reversal; the replacement is entered in the same transaction. `409 from_purchase` (reverse the purchase), `already_reversed`, `period_locked` |
 | GET | `/reports/profit-and-loss?from&to&basis` | viewer | `ProfitAndLoss` |
 | GET | `/reports/balance-sheet?as_of&basis` | viewer | `BalanceSheet` (earnings of earlier and current financial years shown separately) |
 | GET | `/reports/trial-balance?as_of&basis` | viewer | `TrialBalance` |
