@@ -715,14 +715,8 @@ pub async fn all_json(st: &AppState, ctx: &CompanyCtx, o: &Object) -> AppResult<
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    let mut out = Vec::new();
-    for r in &rows {
-        let rec = row_json(ctx, o, r)?;
-        let id = rec["id"].as_str().and_then(|s| s.parse().ok()).unwrap_or_default();
-        if o.key != "file" || visible(st, ctx, o, id, false).await? {
-            out.push(rec);
-        }
-    }
+    // Not filtered by the visitor: the scheduled rule keeps the files its saver may see (rules.rs).
+    let out = rows.iter().map(|r| row_json(ctx, o, r)).collect::<AppResult<Vec<_>>>()?;
     with_employee(st, ctx, out).await
 }
 
