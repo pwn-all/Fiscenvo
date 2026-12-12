@@ -70,6 +70,8 @@ pub struct ProjectData {
     pub notes: Option<String>,
     /// VAT category of the invoice lines this project creates.
     pub tax_category: String,
+    /// Exemption reason of an exempt (`E`) project's lines (`invoices::EXEMPTION_CODES`).
+    pub exemption_code: Option<String>,
     pub members: Vec<MemberRate>,
 }
 
@@ -90,6 +92,7 @@ impl Default for ProjectData {
             end_date: None,
             notes: None,
             tax_category: "S".into(),
+            exemption_code: None,
             members: Vec::new(),
         }
     }
@@ -99,6 +102,9 @@ impl ProjectData {
     fn normalize(&mut self) {
         self.currency = self.currency.to_ascii_uppercase();
         self.tax_category = self.tax_category.to_ascii_uppercase();
+        if self.tax_category != "E" {
+            self.exemption_code = None;
+        }
         if !self.hourly() {
             self.members.iter_mut().for_each(|m| m.rate = None);
         }
@@ -121,8 +127,14 @@ impl ProjectData {
         if !v::is_currency(&self.currency) {
             e.add("currency", "invalid");
         }
-        if !calc::CATEGORIES.contains(&self.tax_category.as_str()) {
+        // The domestic reverse charge covers listed goods only (Decree-Law Art. 48), never project work.
+        if !calc::CATEGORIES.contains(&self.tax_category.as_str()) || self.tax_category == "AE" {
             e.add("tax_category", "invalid");
+        }
+        if self.tax_category == "E"
+            && !self.exemption_code.as_deref().is_some_and(|c| invoices::EXEMPTION_CODES.contains(&c))
+        {
+            e.add("exemption_code", "required");
         }
         if self.billing != "non_billable" && self.customer_id.is_none() {
             e.add("customer_id", "required");
@@ -427,9 +439,20 @@ fn check_owner(ctx: &CompanyCtx, user: Option<Uuid>) -> AppResult<()> {
     if user == Some(ctx.auth.user_id) { Ok(()) } else { ctx.require(Role::Accountant) }
 }
 
+/// SQL: entry `t` is on no live invoice (a trashed invoice releases it).
+macro_rules! open_entry {
+    () => {
+        "(t.invoice_id IS NULL OR EXISTS (SELECT 1 FROM invoices i WHERE i.id = t.invoice_id AND i.deleted_at IS NOT NULL))"
+    };
+}
+
+fn billed() -> AppError {
+    AppError::conflict("billed", "This time is on an invoice; delete that draft or credit it first")
+}
+
 fn check_open(e: &Entry) -> AppResult<()> {
     if e.invoice_id.is_some() {
-        return Err(AppError::conflict("billed", "This time is on an invoice; delete that draft or credit it first"));
+        return Err(billed());
     }
     if e.running_since.is_some() {
         return Err(AppError::conflict("running", "Stop the timer first"));
@@ -521,15 +544,20 @@ async fn update_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -
     let data = entry_data(&project, old.user_id, &req);
     data.validate()?;
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query(
-        "UPDATE time_entries SET project_id = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
-    )
+    let done = sqlx::query(concat!(
+        "UPDATE time_entries t SET project_id = $3, data = $4, updated_at = now() \
+         WHERE t.id = $1 AND t.company_id = $2 AND t.running_since IS NULL AND ",
+        open_entry!()
+    ))
     .bind(id)
     .bind(ctx.id)
     .bind(project.id)
     .bind(seal_doc(&ctx.dek, "time_entries", id, &data))
     .execute(&mut *tx)
     .await?;
+    if done.rows_affected() == 0 {
+        return Err(billed());
+    }
     tx.commit().await?;
     ctx.audit(&st.db, "time.updated", json!({ "entry_id": id })).await;
     Ok(Entry { project_id: project.id, data, ..old })
@@ -541,11 +569,16 @@ async fn delete_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()
     if old.invoice_id.is_some() {
         check_open(&old)?;
     }
-    sqlx::query("DELETE FROM time_entries WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&st.db)
-        .await?;
+    // Billed meanwhile by a concurrent invoice: the entry stays with that invoice.
+    let done =
+        sqlx::query(concat!("DELETE FROM time_entries t WHERE t.id = $1 AND t.company_id = $2 AND ", open_entry!()))
+            .bind(id)
+            .bind(ctx.id)
+            .execute(&st.db)
+            .await?;
+    if done.rows_affected() == 0 {
+        return Err(billed());
+    }
     ctx.audit(&st.db, "time.deleted", json!({ "entry_id": id })).await;
     Ok(())
 }
@@ -788,6 +821,7 @@ pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>
                 unit_code: "HUR".into(),
                 unit_price: rate,
                 tax_category: p.data.tax_category.clone(),
+                exemption_code: p.data.exemption_code.clone(),
                 project_id: Some(p.id),
                 ..Default::default()
             }
@@ -817,7 +851,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     let mut chosen: Vec<&Entry> = Vec::new();
     for eid in &req.entry_ids {
         match entries.iter().find(|e| e.id == *eid) {
-            Some(e) if e.unbilled() && p.data.hourly() => chosen.push(e),
+            Some(e) if e.unbilled() && p.data.hourly() && !chosen.iter().any(|c| c.id == e.id) => chosen.push(e),
             _ => return Err(AppError::field("entry_ids", "invalid")),
         }
     }
@@ -826,7 +860,15 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     let mut costs = Vec::new();
     for eid in &req.expense_ids {
         match all_expenses.iter().find(|e| e.id == *eid) {
-            Some(e) if e.data.project_id == Some(id) && !billed.contains_key(&e.id) => costs.push(e),
+            // A supplier credit note lowers the project's cost but is not re-billed.
+            Some(e)
+                if e.data.project_id == Some(id)
+                    && !e.data.credit_note
+                    && !billed.contains_key(&e.id)
+                    && !costs.iter().any(|c: &&expenses::StoredExpense| c.id == e.id) =>
+            {
+                costs.push(e)
+            }
             _ => return Err(AppError::field("expense_ids", "invalid")),
         }
     }
@@ -845,6 +887,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             // A zero or absurdly small rate gives no price here; the invoice's own checks refuse the rate.
             unit_price: e.data.totals().net_aed.checked_div(fx).map(round2).unwrap_or_default(),
             tax_category: p.data.tax_category.clone(),
+            exemption_code: p.data.exemption_code.clone(),
             project_id: Some(id),
             ..Default::default()
         });
@@ -860,6 +903,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             unit_code: "C62".into(),
             unit_price: round2(a),
             tax_category: p.data.tax_category.clone(),
+            exemption_code: p.data.exemption_code.clone(),
             project_id: Some(id),
             ..Default::default()
         });
@@ -875,19 +919,20 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
         lines,
         ..Default::default()
     };
-    let (inv, _) = invoices::insert_draft(st, ctx, input).await?;
-    // Concurrent requests may bill the same work: every row must still be unbilled when marked.
+    // The draft and the billing marks commit together: work billed elsewhere meanwhile leaves no draft behind.
     let entry_ids: Vec<Uuid> = chosen.iter().map(|e| e.id).collect();
     let expense_ids: Vec<Uuid> = costs.iter().map(|e| e.id).collect();
     let mut tx = ctx.begin(&st.db).await?;
-    let marked = sqlx::query(
+    let invoice_id = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    // Concurrent requests may bill the same work: every row must still be unbilled when marked.
+    let marked = sqlx::query(concat!(
         "UPDATE time_entries t SET invoice_id = $3, updated_at = now() \
-         WHERE t.company_id = $1 AND t.id = ANY($2) AND t.running_since IS NULL AND (t.invoice_id IS NULL \
-           OR EXISTS (SELECT 1 FROM invoices i WHERE i.id = t.invoice_id AND i.deleted_at IS NOT NULL))",
-    )
+         WHERE t.company_id = $1 AND t.id = ANY($2) AND t.running_since IS NULL AND ",
+        open_entry!()
+    ))
     .bind(ctx.id)
     .bind(&entry_ids)
-    .bind(inv.id)
+    .bind(invoice_id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -898,20 +943,16 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     )
     .bind(ctx.id)
     .bind(&expense_ids)
-    .bind(inv.id)
+    .bind(invoice_id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
     if marked != entry_ids.len() as u64 || linked != expense_ids.len() as u64 {
-        drop(tx);
-        sqlx::query("DELETE FROM invoices WHERE id = $1 AND company_id = $2 AND status = 'draft'")
-            .bind(inv.id)
-            .bind(ctx.id)
-            .execute(&st.db)
-            .await?;
         return Err(AppError::conflict("already_billed", "Some of this work was just billed elsewhere"));
     }
     tx.commit().await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": invoice_id, "kind": "invoice" })).await;
+    let inv = invoices::load(st, ctx, invoice_id).await?;
     ctx.audit(
         &st.db,
         "project.invoiced",
@@ -1098,7 +1139,7 @@ async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
             .filter(|e| e.data.project_id == Some(id))
             .map(|e| json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
                              "description": e.data.description, "net_aed": e.data.totals().net_aed,
-                             "invoice_id": book.billed_expenses.get(&e.id) }))
+                             "credit_note": e.data.credit_note, "invoice_id": book.billed_expenses.get(&e.id) }))
             .collect::<Vec<_>>()
     );
     out["invoices"] = json!(
@@ -1490,7 +1531,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                         expenses::load_range(st, ctx, None, None)
                             .await?
                             .iter()
-                            .filter(|e| e.data.project_id == Some(p.id) && !billed.contains_key(&e.id))
+                            .filter(|e| e.data.project_id == Some(p.id) && !e.data.credit_note && !billed.contains_key(&e.id))
                             .map(|e| e.id)
                             .collect()
                     } else {

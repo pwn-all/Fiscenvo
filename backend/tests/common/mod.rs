@@ -457,3 +457,23 @@ pub async fn verify_email(b: &mut Browser, inbox: &Arc<Mutex<Vec<String>>>, emai
     }
     panic!("no valid verification email for {email}");
 }
+
+/// Waits until `n` sessions are blocked on a row lock in a statement containing `needle`: a test holding
+/// that lock then releases it exactly while the requests under test are between their read and their write.
+pub async fn wait_blocked(db: &sqlx::PgPool, n: i64, needle: &str) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' \
+             AND strpos(query, $1) > 0",
+        )
+        .bind(needle)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{n} sessions never blocked on {needle:?}");
+}

@@ -239,6 +239,17 @@ impl InvoiceDoc {
     pub fn totals(&self) -> Totals {
         calc::compute(&self.input.lines, &self.payments, self.fx())
     }
+    /// Our revenue and output VAT in AED (unsigned) as the ledger books them, for reports that read documents:
+    /// none on a disclosed agent's invoice (the principal's supply, Decree-Law Art. 9(1)); on a margin-scheme
+    /// sale the VAT is on its margins and the rest of the price is revenue (Executive Regulation Art. 29).
+    pub fn booked_aed(&self) -> (Decimal, Decimal) {
+        if self.input.agent() {
+            return (round2(Decimal::ZERO), round2(Decimal::ZERO));
+        }
+        let t = self.totals();
+        let vat = t.tax_total_aed + t.margin_vat_aed;
+        (t.tax_inclusive_aed - vat, vat)
+    }
 }
 
 /// A decrypted invoice row.

@@ -91,9 +91,11 @@ fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<((Option<Str
             .or_else(|| rule(rules, "item_type", &l.item_type))
             .or_else(|| rule(rules, "account", account))
             .unwrap_or((None, "none"));
+        // A margin-scheme line's revenue is its price less the VAT on its margin, as the ledger books it.
+        let revenue = t.net_aed - t.margin_vat_aed;
         match out.iter_mut().find(|(c, _)| *c == class) {
-            Some((_, n)) => *n += t.net_aed,
-            None => out.push((class, t.net_aed)),
+            Some((_, n)) => *n += revenue,
+            None => out.push((class, revenue)),
         }
     }
     out
@@ -199,8 +201,15 @@ pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>,
     let met = numerator <= limit;
     let all = total + ex;
     let taxed = numerator + ex;
-    // Credit notes can make a class negative: the taxed share stays within 0-100%.
-    let share = if all.is_zero() { Decimal::ZERO } else { (taxed / all).clamp(Decimal::ZERO, Decimal::ONE) };
+    // Credit notes can make a class or the total negative: the taxed share stays within 0-100% and never flips
+    // sign (taxed revenue with a negative total is all of the income; a negative taxed part is none of it).
+    let share = if taxed <= Decimal::ZERO {
+        Decimal::ZERO
+    } else if all <= Decimal::ZERO {
+        Decimal::ONE
+    } else {
+        (taxed / all).min(Decimal::ONE)
+    };
     let ti = taxable_income.max(Decimal::ZERO);
     let taxable_nq = round2(match manual {
         Some(m) => m.max(Decimal::ZERO).min(ti),
@@ -310,6 +319,18 @@ mod tests {
         let r =
             compute(&[line(Some("qualifying"), "-100000"), line(Some("excluded"), "500000")], d("200000"), None, end);
         assert_eq!((r.taxable_non_qualifying, r.tax), (d("200000.00"), Some(d("18000.00"))));
+        // A negative total must not flip the split: excluded income with qualifying credit notes is taxed...
+        let r =
+            compute(&[line(Some("qualifying"), "-200000"), line(Some("excluded"), "100000")], d("80000"), None, end);
+        assert_eq!((r.non_qualifying_share, r.tax), (d("100.00"), Some(d("7200.00"))));
+        // ...and qualifying income is not taxed because non-qualifying credit notes exceed it.
+        let r = compute(
+            &[line(Some("qualifying"), "100000"), line(Some("non_qualifying"), "-200000")],
+            d("80000"),
+            None,
+            end,
+        );
+        assert_eq!((r.non_qualifying_share, r.tax), (d("0.00"), Some(d("0.00"))));
         // 5% of 1,000,000.11 is 50,000.0055: 50,000.01 exceeds it.
         let r = compute(
             &[line(Some("qualifying"), "950000.10"), line(Some("non_qualifying"), "50000.01")],
@@ -318,6 +339,70 @@ mod tests {
             end,
         );
         assert_eq!((r.de_minimis_limit, r.de_minimis_met), (d("50000.00"), false));
+    }
+
+    /// A margin-scheme sale is booked at its price less the VAT on its margins: each line weighs its own.
+    #[test]
+    fn margin_lines_weigh_their_revenue() {
+        use crate::invoices::{InvoiceDoc, InvoiceInput, Line as InvLine};
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let line = |item: Uuid, bought: &str| InvLine {
+            description: "Used car".into(),
+            item_type: "G".into(),
+            quantity: Decimal::ONE,
+            unit_code: "H87".into(),
+            unit_price: d("1000"),
+            tax_category: "N".into(),
+            item_id: Some(item),
+            purchase_price: Some(d(bought)),
+            ..Default::default()
+        };
+        let mut inv = Stored {
+            id: Uuid::now_v7(),
+            kind: "invoice".into(),
+            status: "issued".into(),
+            number: Some("INV-2".into()),
+            doc: InvoiceDoc {
+                input: InvoiceInput {
+                    transaction_flags: "00100000".into(),
+                    lines: vec![line(a, "900"), line(b, "0")],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            imported: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        // Margin VAT 100 × 5/105 = 4.76 and 1,000 × 5/105 = 47.62: revenue 995.24 + 952.38.
+        assert_eq!(inv.doc.booked_aed(), (d("1947.62"), d("52.38")));
+        let day = date!(2026 - 03 - 01);
+        let posting = Posting {
+            date: day,
+            source: "invoice",
+            source_id: Some(inv.id),
+            reference: "INV-2".into(),
+            memo: String::new(),
+            lines: vec![
+                PostLine::debit("1100", d("2000")),
+                PostLine::credit("2100", d("52.38")),
+                PostLine::credit("4000", d("1947.62")),
+            ],
+        };
+        let rules = vec![
+            Rule { by: "item".into(), key: a.to_string(), class: "qualifying".into() },
+            Rule { by: "item".into(), key: b.to_string(), class: "non_qualifying".into() },
+        ];
+        let income = |x: &str| x.starts_with('4');
+        let ls = classify(&[posting], std::slice::from_ref(&inv), income, day, day, &rules, &BTreeMap::new());
+        let got: Vec<(Option<&str>, Decimal)> = ls.iter().map(|l| (l.class.as_deref(), l.amount)).collect();
+        assert!(
+            got.contains(&(Some("qualifying"), d("995.24"))) && got.contains(&(Some("non_qualifying"), d("952.38"))),
+            "{got:?}"
+        );
+        // Billed as a disclosed agent it is the principal's sale: no revenue or VAT of ours.
+        inv.doc.input.transaction_flags = "00000100".into();
+        assert_eq!(inv.doc.booked_aed(), (d("0.00"), d("0.00")));
     }
 
     #[test]

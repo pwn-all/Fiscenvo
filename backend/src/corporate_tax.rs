@@ -357,8 +357,9 @@ pub fn compute(inp: &Input) -> Result {
         out.taxable_income = zero;
         out.losses_used = zero;
         out.loss_created = zero;
-        out.losses_forfeited = zero;
-        out.losses_after = inp.losses.clone();
+        // Earlier losses are kept only while continuity holds (CTL Art. 39), relief year or not.
+        out.losses_forfeited = forfeited;
+        out.losses_after = if forfeited.is_zero() { inp.losses.clone() } else { Vec::new() };
         out.tax = zero;
     } else {
         out.taxable_income = taxable;
@@ -513,9 +514,6 @@ async fn put_profile(
     Body(mut p): Body<Profile>,
 ) -> AppResult<Json<Profile>> {
     ctx.require(Role::Admin)?;
-    // The tags and classification rules have their own endpoints (and role).
-    let old = load_profile(&st, &ctx).await?;
-    (p.related_parties, p.qfzp_rules) = (old.related_parties, old.qfzp_rules);
     let mut e = Errors::default();
     let max = Decimal::from(1_000_000_000_000i64);
     if p.opening_losses.len() > 20 {
@@ -534,15 +532,31 @@ async fn put_profile(
         e.decimal(&format!("history.{i}.revenue"), h.revenue, Decimal::ZERO, max, 2);
     }
     e.finish()?;
-    store_profile(&st, &ctx, &p).await?;
+    // The tags and classification rules have their own endpoints (and role).
+    let p = update_profile(&st, &ctx, |old| {
+        (p.related_parties, p.qfzp_rules) =
+            (std::mem::take(&mut old.related_parties), std::mem::take(&mut old.qfzp_rules));
+        *old = p;
+    })
+    .await?;
     ctx.audit(&st.db, "tax.ct_profile_updated", json!({})).await;
     Ok(Json(p))
 }
 
-async fn store_profile(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResult<()> {
-    let enc = seal_doc(&ctx.dek, "ct-profiles", ctx.id, p);
+/// Changes the profile under the company row's lock (also when there is no profile yet): the profile, the
+/// related parties and the QFZP rules are saved on separate routes, and none may overwrite a change another
+/// made meanwhile.
+async fn update_profile(st: &AppState, ctx: &CompanyCtx, change: impl FnOnce(&mut Profile)) -> AppResult<Profile> {
     let mut tx = ctx.begin(&st.db).await?;
-    crate::revisions::track(&mut tx, ctx, "ct_profiles", ctx.id, p).await?;
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM ct_profiles WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let mut p: Profile = data.map(|d| open_doc(&ctx.dek, "ct-profiles", ctx.id, &d)).transpose()?.unwrap_or_default();
+    change(&mut p);
+    let enc = seal_doc(&ctx.dek, "ct-profiles", ctx.id, &p);
+    crate::revisions::track(&mut tx, ctx, "ct_profiles", ctx.id, &p).await?;
     sqlx::query(
         "INSERT INTO ct_profiles (company_id, data) VALUES ($1, $2)          ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
     )
@@ -551,7 +565,7 @@ async fn store_profile(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResul
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(p)
 }
 
 #[derive(Deserialize, Default)]
@@ -570,9 +584,7 @@ async fn put_related_parties(
     let mut e = Errors::default();
     transfer_pricing::validate(&mut req.parties, &mut e);
     e.finish()?;
-    let mut p = load_profile(&st, &ctx).await?;
-    p.related_parties = req.parties;
-    store_profile(&st, &ctx, &p).await?;
+    let p = update_profile(&st, &ctx, |p| p.related_parties = req.parties).await?;
     ctx.audit(&st.db, "tax.related_parties_updated", json!({ "count": p.related_parties.len() })).await;
     Ok(Json(p))
 }
@@ -592,9 +604,7 @@ async fn put_qfzp_rules(
     let mut e = Errors::default();
     qfzp::validate(&req.rules, &mut e);
     e.finish()?;
-    let mut p = load_profile(&st, &ctx).await?;
-    p.qfzp_rules = req.rules;
-    store_profile(&st, &ctx, &p).await?;
+    let p = update_profile(&st, &ctx, |p| p.qfzp_rules = req.rules).await?;
     ctx.audit(&st.db, "tax.qfzp_rules_updated", json!({ "count": p.qfzp_rules.len() })).await;
     Ok(Json(p))
 }
@@ -832,6 +842,12 @@ mod tests {
         assert_eq!((r.loss_created, r.losses_used), (d("0.00"), d("0.00")));
         assert_eq!(r.losses_after, i.losses, "earlier losses are kept");
         assert!(r.warnings.contains(&"sbr_forfeits_loss".to_string()));
+        // A change of ownership in the relief year still ends the earlier losses (Art. 39).
+        i.loss_continuity = false;
+        let r = compute(&i);
+        assert!(r.sbr_applied && r.losses_after.is_empty(), "{:?}", r.losses_after);
+        assert_eq!(r.losses_forfeited, d("100000.00"));
+        assert!(r.warnings.contains(&"losses_forfeited_continuity".to_string()));
     }
 
     #[test]

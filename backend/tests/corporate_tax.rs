@@ -172,3 +172,62 @@ async fn corporate_tax_from_the_books() {
         .await;
     assert_eq!((status.as_u16(), err["fields"]["ct_first_period_end"].as_str()), (422, Some("first_period_length")));
 }
+
+/// The profile, the related parties and the QFZP rules are saved on separate routes: saved at the same
+/// time, none of them overwrites the others.
+#[tokio::test]
+async fn ct_profile_parts_saved_together_all_stay() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ctrace-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": false, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}/ct-profile");
+    ceo.ok("PUT", &base, Some(json!({ "resident": true }))).await;
+
+    // Hold the stored profile while three saves start, so each reads it before any of them writes.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM ct_profiles WHERE company_id = $1::uuid FOR UPDATE")
+        .bind(&cid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (mut a, mut b, mut c) = (ceo.clone(), ceo.clone(), ceo.clone());
+    let parties = json!({ "parties": [{ "name": "Omar Al Falasi", "country": "AE", "connected_person": true, "basis": "director" }] });
+    let rules = json!({ "rules": [{ "by": "item_type", "key": "S", "class": "qualifying" }] });
+    let (parties_url, rules_url) = (format!("{base}/related-parties"), format!("{base}/qfzp-rules"));
+    let db = &db;
+    let (p, r, s, _) = tokio::join!(
+        a.call("PUT", &parties_url, Some(parties)),
+        b.call("PUT", &rules_url, Some(rules)),
+        c.call("PUT", &base, Some(json!({ "resident": true, "mne_member": true }))),
+        async move {
+            common::wait_blocked(db, 3, "").await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert_eq!((p.0.as_u16(), r.0.as_u16(), s.0.as_u16()), (200, 200, 200));
+    let saved = ceo.ok("GET", &base, None).await;
+    assert_eq!(
+        (
+            saved["related_parties"].as_array().map(Vec::len),
+            saved["qfzp_rules"].as_array().map(Vec::len),
+            &saved["mne_member"]
+        ),
+        (Some(1), Some(1), &json!(true)),
+        "{saved}"
+    );
+}

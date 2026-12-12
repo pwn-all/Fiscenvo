@@ -148,6 +148,29 @@ async fn profit_margin_scheme_taxes_the_margin_and_shows_no_vat() {
     let check = ceo.ok("GET", &format!("{base}/faf/check?from=2027-01-01&to=2027-03-31"), None).await;
     assert_eq!(check["supplies"]["ok"], true, "{check}");
     assert_eq!(num(&check["supplies"]["reported_vat"]), dec("476.19"));
+
+    // Reports that read the documents count revenue and VAT as the ledger books them.
+    let (net, vat, revenue) = reported(&mut ceo, &base, "Oasis Motors").await;
+    assert_eq!((net, vat, revenue), (dec("24523.81"), dec("476.19"), dec("24523.81")));
+}
+
+/// Net and VAT of the invoices listing, VAT of the VAT rows and revenue of the customer listing, for `customer`.
+async fn reported(ceo: &mut Browser, base: &str, customer: &str) -> (Decimal, Decimal, Decimal) {
+    let preview = format!("{base}/custom-reports/preview");
+    let sum = |rows: &Value, i: usize| rows.as_array().unwrap().iter().map(|r| num(&r[i])).sum::<Decimal>();
+    let issued = json!({ "name": "x", "source": "invoices", "columns": ["customer", "net_aed", "vat_aed", "status"] });
+    let rows = ceo.ok("POST", &preview, Some(issued)).await["rows"].clone();
+    let mine: Vec<Value> =
+        rows.as_array().unwrap().iter().filter(|r| r[0] == customer && r[3] != "draft").cloned().collect();
+    let (net, vat) = (sum(&json!(mine), 1), sum(&json!(mine), 2));
+    let vat_rows = json!({ "name": "x", "source": "vat", "columns": ["party", "taxable_aed", "vat_aed"] });
+    let rows = ceo.ok("POST", &preview, Some(vat_rows)).await["rows"].clone();
+    let mine: Vec<Value> = rows.as_array().unwrap().iter().filter(|r| r[0] == customer).cloned().collect();
+    assert_eq!((sum(&json!(mine), 1), sum(&json!(mine), 2)), (net, vat), "the VAT rows agree: {rows}");
+    let customers = json!({ "name": "x", "source": "customers", "columns": ["customer", "revenue_aed"] });
+    let rows = ceo.ok("POST", &preview, Some(customers)).await["rows"].clone();
+    let revenue = rows.as_array().unwrap().iter().find(|r| r[0] == customer).map(|r| num(&r[1])).unwrap();
+    (net, vat, revenue)
 }
 
 #[tokio::test]
@@ -210,6 +233,8 @@ async fn disclosed_agent_bills_for_its_principal_without_booking_its_sale() {
     let b1 = vat_box(&vat, "1b");
     assert_eq!((num(&b1["amount"]), num(&b1["vat"])), (dec("0"), dec("0")), "{vat}");
     assert_eq!(vat["vat"]["documents"]["invoices"], 0);
+    // Nor in the reports that read the documents: no revenue or VAT of ours.
+    assert_eq!(reported(&mut ceo, &base, "Oasis Retail").await, (dec("0"), dec("0"), dec("0")));
 }
 
 #[tokio::test]

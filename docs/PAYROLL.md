@@ -20,7 +20,8 @@ business records, and re-encrypted on key rotation.
 4. **Mark as paid** with the payment date.
 
 Only draft runs can be edited or deleted. Employees who appear in a run cannot be deleted; set their
-last working day instead.
+last working day instead. A run changed by someone else since it was opened (edited, approved, paid or
+replaced by an import) is not saved, approved or deleted: `409 run_changed`, reload it.
 
 **Closed periods.** Approval books salaries, employer costs and the gratuity provision at the month end,
 and the payment on its date. A run for a month that ends in a closed period (a filed VAT period, or on
@@ -97,7 +98,8 @@ SCR,<employer id, 13 digits>,<employer bank routing code>,<creation date YYYY-MM
   off the fixed part, so `fixed + variable` equals the net pay actually transferred.
 - **File name.** The file name is `<employer id><YYMMDDHHMMSS>.SIF` and matches the `SCR` creation
   date and time (UAE time). The API returns the name and the content together, for that reason.
-- **Employer reference.** If you set no reference, `NONE` is used.
+- **Employer reference.** If you set no reference, `NONE` is used. It cannot contain commas or line
+  breaks, which would split the `SCR` record.
 - **Expense claims** paid with a run ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#with-a-payroll-run)) are not
   wages and stay out of the SIF and the run's net pay. The run lists them separately
   (`reimbursements`, `totals.reimbursements`); marking the run paid marks them reimbursed and posts
@@ -134,7 +136,8 @@ Federal Decree-Law No. 33 of 2021, Article 51, as implemented:
   no gratuity.
 
 The **accounting provision** uses the same formula without the one-year minimum. It accrues from the
-first day, as IAS 19 expects. Each approved pay run re-measures it at the month end.
+first day, as IAS 19 expects. Each approved pay run re-measures it at the month end. Gratuity counts on
+the last basic wage, so after a pay cut the provision falls: the excess is released (Dr 2300, Cr 6310).
 
 **Not verified:** the official law text could not be retrieved (uaelegislation.gov.ae returned 403).
 The rules above match several secondary sources that quote the article. Other points:
@@ -148,8 +151,9 @@ The rules above match several secondary sources that quote the article. Other po
 | Event | Debit | Credit |
 | ----- | ----- | ------ |
 | Run approved (month end) | 6300 Salaries (gross) | 2200 Salaries payable (net), 6300 Salaries (deductions) |
-| Run paid (payment date) | 2200 Salaries payable | payment account (default 1010 Bank) |
-| Gratuity provision (month end) | 6310 End-of-service gratuity | 2300 Gratuity provision |
+| Run paid (payment date) | 2200 Salaries payable | payment account when it was marked paid (default 1010 Bank) |
+| Gratuity provision rises (month end) | 6310 End-of-service gratuity | 2300 Gratuity provision |
+| Gratuity provision falls (month end) | 2300 Gratuity provision | 6310 End-of-service gratuity |
 | Employer costs on imported runs (month end) | 6300 Salaries | 2500 Accrued expenses |
 
 These are the accrual-basis postings. On the cash basis a paid run books only 6300 Salaries (net pay)
@@ -171,7 +175,7 @@ All routes require Owner or Admin.
 | GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, notes?` |
 | GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid |
 | GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`) |
-| GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ lines: [{ employee_id, variable, deductions, leave_days }] }` (drafts only) |
+| GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ lines: [{ employee_id, variable, deductions, leave_days }] }` (drafts only; `409 run_changed` when changed meanwhile) |
 | POST | `/api/companies/:cid/payroll/runs/:id/approve` | draft → approved |
 | POST | `/api/companies/:cid/payroll/runs/:id/paid` | `{ date }`, approved → paid |
 | GET | `/api/companies/:cid/payroll/runs/:id/sif` | `{ name, content }` (approved or paid; `409 payroll_settings_missing`) |

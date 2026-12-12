@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    Employee, EmployeeData, Run, RunData, RunLine, load_employees, load_settings, month_bounds, month_key, parse_month,
+    Employee, EmployeeData, Run, RunData, RunLine, load_employees, month_bounds, month_key, parse_month,
+    update_settings,
 };
 use crate::AppState;
 use crate::calc::round2;
@@ -61,15 +62,7 @@ pub async fn put_presets(
         }
     }
     e.finish()?;
-    let mut s = load_settings(&st, &ctx).await?;
-    s.import_presets = req.presets;
-    let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE companies SET payroll_enc = $2 WHERE id = $1")
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "companies-payroll", ctx.id, &s))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    let s = update_settings(&st, &ctx, |s| s.import_presets = req.presets).await?;
     ctx.audit(&st.db, "payroll.import_presets_saved", json!({ "presets": s.import_presets.len() })).await;
     Ok(Json(json!({ "presets": s.import_presets })))
 }
@@ -376,12 +369,7 @@ pub async fn import_register(
         return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(report)).into_response());
     }
 
-    let run = Run {
-        id: Uuid::now_v7(),
-        month: start,
-        status: "draft".into(),
-        data: RunData { lines, source: Some("imported".into()), ..Default::default() },
-    };
+    let (id, data) = (Uuid::now_v7(), RunData { lines, source: Some("imported".into()), ..Default::default() });
     let mut tx = ctx.begin(&st.db).await?;
     for x in new_employees {
         sqlx::query("INSERT INTO employees (id, company_id, data) VALUES ($1, $2, $3)")
@@ -399,19 +387,18 @@ pub async fn import_register(
         .await?
         .rows_affected()
         > 0;
-    let inserted = sqlx::query(
+    let updated_at = sqlx::query_scalar(
         "INSERT INTO payroll_runs (id, company_id, month, status, data) VALUES ($1, $2, $3, 'draft', $4) \
-         ON CONFLICT (company_id, month) DO NOTHING",
+         ON CONFLICT (company_id, month) DO NOTHING RETURNING updated_at",
     )
-    .bind(run.id)
+    .bind(id)
     .bind(ctx.id)
     .bind(start)
-    .bind(seal_doc(&ctx.dek, "payroll_runs", run.id, &run.data))
-    .execute(&mut *tx)
-    .await?;
-    if inserted.rows_affected() == 0 {
-        return Err(AppError::conflict("run_locked", "This month's payroll run is already approved or paid"));
-    }
+    .bind(seal_doc(&ctx.dek, "payroll_runs", id, &data))
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::conflict("run_locked", "This month's payroll run is already approved or paid"))?;
+    let run = Run { id, month: start, status: "draft".into(), data, updated_at };
     tx.commit().await?;
     ctx.audit(
         &st.db,

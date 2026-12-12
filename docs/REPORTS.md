@@ -22,12 +22,12 @@ against that list on the server (`reports::check`); anything else is a `422` fie
 
 | Source | One row per | Notes |
 | --- | --- | --- |
-| `invoices` | invoice or credit note (drafts included) | status `draft`, `unpaid`, `partial`, `paid`, `overdue`; credit notes count negative; AED at the document's rate, net (AED) = total (AED) − VAT (AED) as the ledger posts it |
+| `invoices` | invoice or credit note (drafts included) | status `draft`, `unpaid`, `partial`, `paid`, `overdue`; credit notes count negative; AED at the document's rate; net (AED) and VAT (AED) as the ledger posts them: on a margin-scheme sale the VAT on its margins and the rest of the price, on a disclosed agent's invoice none (the principal's sale, so net + VAT is less than the total there) |
 | `expenses` | booked expense | expenses waiting for approval or rejected stay out, as in the books; supplier credit notes count negative |
 | `payments` | payment received on an issued invoice | applied credit notes are not payments |
-| `customers` | customer | issued invoices, revenue (net of VAT and credit notes, as posted) and balance due (open invoices less open credit notes, so negative when the customer is in credit); no dates |
+| `customers` | customer | issued invoices, revenue (net of VAT and credit notes, as posted: nothing from an agent's invoices) and balance due (open invoices less open credit notes, so negative when the customer is in credit); no dates |
 | `postings` | debit or credit line of the ledger | on the company's accounting basis; payroll postings only for owners and admins, as in every ledger report |
-| `vat` | VAT category of an issued document, or an expense | documents by tax point, expenses by date, without documents brought over from another app (as the VAT return counts them) |
+| `vat` | VAT category of an issued document, or an expense | documents by tax point, expenses by date, without documents brought over from another app or billed as a disclosed agent, and a margin-scheme sale at its price less the VAT on its margins and that VAT (as the VAT return counts them) |
 | `time` | time entry | hours, billable value (project currency), cost (AED), status `unbilled`, `billed`, `non_billable`, `running` |
 | `payroll` | pay run line | **owners and admins only**, like the payroll pages |
 
@@ -118,8 +118,8 @@ formats. Owners and admins manage packs under **Settings → Management packs**.
 | --- | --- |
 | `profit_and_loss` | accounts by P&L group with subtotals, gross profit, profit before tax, net profit |
 | `balance_sheet` | at the period end; earnings of the current and of earlier financial years shown apart |
-| `cash_flow` | a direct-method cash summary: opening cash and bank (accounts `10xx`), money in and out by activity (customers, refunds, suppliers and expenses, salaries, fixed assets, other bank lines, journals), closing balance; moves between cash accounts cancel out |
-| `aged_receivables` | open invoice balances at the period end by customer: not yet due, 1–30, 31–60, 61–90 and over 90 days past due; payments dated after the period end are ignored |
+| `cash_flow` | a direct-method cash summary: opening cash and bank (accounts `10xx`), money in and out by activity (customers, refunds, suppliers and expenses including bills paid later and expense claims reimbursed, salaries, fixed assets, other bank lines, journals), closing balance; moves between cash accounts cancel out |
+| `aged_receivables` | open invoice balances at the period end by customer: not yet due, 1–30, 31–60, 61–90 and over 90 days past due, less credit notes not yet applied or refunded (as "not yet due"), so the total matches receivables; payments dated after the period end are ignored |
 | `vat_summary` | the VAT 201 boxes as the return would prefill them for the period (Federal Decree-Law No. 8 of 2017 on VAT and its Executive Regulation; box layout as in EmaraTax), before return adjustments; a summary, not a filed return |
 
 **Period** of a pack sent on day *D*: `last_month` and `last_quarter` are the last full calendar month or

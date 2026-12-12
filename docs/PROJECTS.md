@@ -25,7 +25,7 @@ rate later does not reprice old work. Billable projects need a customer.
 
 | Table | Plaintext | Encrypted (`data`, company key, AAD `table:id`) |
 | ----- | --------- | ----------------------------------------------- |
-| `projects` | id, company, timestamps | name, code, customer, status, billing, currency, rates, fee, budgets, dates, notes, VAT category, member rates |
+| `projects` | id, company, timestamps | name, code, customer, status, billing, currency, rates, fee, budgets, dates, notes, VAT category and exemption reason, member rates |
 | `time_entries` | id, company, project, member, billing invoice, timer start, timestamps | date, minutes, task, description, billable, rate and cost rate snapshots |
 | `project_expense_billings` | expense id, company, invoice id | – |
 
@@ -60,12 +60,15 @@ currency:
 - one line per **task and rate** (on `member_rate` projects also per member), in the order the work
   was first done, quantity in hours (2 decimals), unit `HUR`;
 - one line per selected expense at its net AED amount (converted at `exchange_rate` for non-AED
-  projects);
+  projects); supplier credit notes lower the project's cost but are not re-billed;
 - for fixed-fee projects, one line for `fixed_amount`.
 
-Lines carry the project's VAT category and `project_id`. The entries and expenses are marked billed in
-the same step; if another request billed some of them first, the draft is removed and the call fails
-with `409 already_billed`.
+Lines carry the project's VAT category (with its exemption reason on an exempt `E` project) and
+`project_id`. A project cannot use the domestic reverse charge (`AE`), which covers listed goods only
+(Decree-Law Art. 48). The draft is created and the entries and expenses are marked billed in one
+transaction; if another request billed some of them first, nothing is created and the call fails with
+`409 already_billed`. A repeated id is `422 entry_ids/expense_ids invalid`. An entry billed while it is
+being edited or deleted keeps its invoice (`409 billed`).
 
 ## Profitability
 

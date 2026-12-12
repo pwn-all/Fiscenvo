@@ -189,7 +189,9 @@ fn activity(source: &str) -> (usize, &'static str) {
     match source {
         "invoice" | "payment" => (0, "Received from customers"),
         "refund" | "credit_note" => (1, "Refunded to customers"),
-        "expense" | "stock" | "upload" => (2, "Paid to suppliers and for expenses"),
+        "expense" | "expense_payment" | "expense_claim" | "stock" | "upload" => {
+            (2, "Paid to suppliers and for expenses")
+        }
         "payroll" => (3, "Salaries"),
         "fixed_asset" | "disposal" => (4, "Fixed assets"),
         "bank" => (5, "Other bank transactions"),
@@ -227,11 +229,12 @@ fn cash_sheet(postings: &[Posting], from: Date, to: Date, note: String) -> Sheet
     s
 }
 
-/// Open invoice balances at `as_of` by customer and days past due (payments dated after it ignored).
+/// Open invoice balances at `as_of` by customer and days past due (payments dated after it ignored), less
+/// the credit notes not yet applied or refunded, so the total matches receivables on the balance sheet.
 fn aged_sheet(docs: &[Stored], as_of: Date, note: String) -> Sheet {
     let mut by: BTreeMap<String, [Decimal; 6]> = BTreeMap::new();
     let none = std::collections::HashMap::new(); // issued invoices carry their customer
-    for s in docs.iter().filter(|s| s.issued() && s.kind == "invoice") {
+    for s in docs.iter().filter(|s| s.issued() && matches!(s.kind.as_str(), "invoice" | "credit_note")) {
         if v::parse_date(&s.doc.input.issue_date).is_none_or(|d| d > as_of) {
             continue;
         }
@@ -246,7 +249,10 @@ fn aged_sheet(docs: &[Stored], as_of: Date, note: String) -> Sheet {
         if open <= Decimal::ZERO {
             continue;
         }
-        let late = s.doc.input.due_date.as_deref().and_then(v::parse_date).map_or(0, |d| (as_of - d).whole_days());
+        // An open credit note is a credit of the customer, not past due.
+        let open = if s.kind == "credit_note" { -open } else { open };
+        let due = s.doc.input.due_date.as_deref().and_then(v::parse_date).filter(|_| s.kind == "invoice");
+        let late = due.map_or(0, |d| (as_of - d).whole_days());
         let bucket = match late {
             ..=0 => 0,
             1..=30 => 1,
@@ -874,19 +880,85 @@ mod tests {
                 "payment",
                 vec![PostLine::debit("1010", amt("99")), PostLine::credit("1100", amt("99"))],
             ),
+            // A bill paid after its date and an expense claim reimbursed are payments for expenses too.
+            p(
+                date!(2026 - 11 - 20),
+                "expense_payment",
+                vec![PostLine::debit("2000", amt("300")), PostLine::credit("1010", amt("300"))],
+            ),
+            p(
+                date!(2026 - 11 - 25),
+                "expense_claim",
+                vec![PostLine::debit("2210", amt("40")), PostLine::credit("1010", amt("40"))],
+            ),
         ];
         let s = cash_sheet(&postings, date!(2026 - 11 - 01), date!(2026 - 11 - 30), String::new());
         let col = |label: &str, i: usize| s.rows.iter().find(|r| r[0] == label).map(|r| r[i].clone()).unwrap();
         assert_eq!(col("Opening cash and bank", 3), "1000.00");
         assert_eq!(
             (col("Received from customers", 1), col("Paid to suppliers and for expenses", 2)),
-            ("525.00".into(), "200.00".into())
+            ("525.00".into(), "540.00".into())
         );
         assert!(
             s.rows.iter().all(|r| r[0] != "Journals and other"),
             "a transfer between cash accounts is no cash flow"
         );
-        assert_eq!(col("Closing cash and bank", 3), "1325.00");
+        assert_eq!(col("Closing cash and bank", 3), "985.00");
         assert_eq!(s.strong.len(), 3);
+    }
+
+    #[test]
+    fn aged_receivables_net_open_credit_notes() {
+        use crate::customers::{Customer, CustomerData};
+        use crate::invoices::{InvoiceDoc, InvoiceInput, Line, Payment};
+        let customer = Customer {
+            id: uuid::Uuid::now_v7(),
+            data: CustomerData { name: "Oasis".into(), ..Default::default() },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let doc = |kind: &str, price: &str, due: Option<&str>, paid: &str| Stored {
+            id: uuid::Uuid::now_v7(),
+            kind: kind.into(),
+            status: "issued".into(),
+            number: None,
+            doc: InvoiceDoc {
+                input: InvoiceInput {
+                    kind: kind.into(),
+                    issue_date: "2026-10-01".into(),
+                    due_date: due.map(str::to_string),
+                    lines: vec![Line {
+                        description: "x".into(),
+                        item_type: "S".into(),
+                        quantity: Decimal::ONE,
+                        unit_code: "C62".into(),
+                        unit_price: price.parse().unwrap(),
+                        tax_category: "S".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                customer: Some(customer.clone()),
+                payments: vec![Payment {
+                    date: "2026-10-15".into(),
+                    amount: paid.parse().unwrap(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            imported: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        // 1,050 owed 31-60 days late, less a 210 credit note of which 105 was applied or refunded.
+        let docs =
+            [doc("invoice", "1000", Some("2026-10-01"), "0"), doc("credit_note", "200", Some("2026-09-01"), "105")];
+        let s = aged_sheet(&docs, date!(2026 - 11 - 15), String::new());
+        let oasis = s.rows.iter().find(|r| r[0] == "Oasis").unwrap();
+        assert_eq!(
+            (oasis[1].as_str(), oasis[3].as_str(), oasis[6].as_str()),
+            ("-105.00", "1050.00", "945.00"),
+            "{oasis:?}"
+        );
     }
 }

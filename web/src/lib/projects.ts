@@ -22,6 +22,8 @@ export type ProjectData = {
 	end_date?: string | null;
 	notes?: string | null;
 	tax_category: TaxCategory;
+	/** Exemption reason of an exempt (E) project. */
+	exemption_code?: string | null;
 	members: MemberRate[];
 };
 export type Figures = {
@@ -60,7 +62,7 @@ export type TimeEntry = {
 	invoice_id: string | null;
 	running_since: string | null;
 };
-export type ProjectExpense = { id: string; date: string; supplier_name: string; description: string; net_aed: string; invoice_id: string | null };
+export type ProjectExpense = { id: string; date: string; supplier_name: string; description: string; net_aed: string; credit_note: boolean; invoice_id: string | null };
 export type ProjectInvoice = { id: string; kind: string; number: string | null; status: string; issue_date: string; currency: string; total: string };
 /** `team`: the company's members (for rate pickers). */
 export type ProjectDetail = Project & { entries: TimeEntry[]; expenses: ProjectExpense[]; invoices: ProjectInvoice[]; team: Member[] };

@@ -187,3 +187,107 @@ async fn projects_time_and_billing() {
     assert_eq!(v["result"]["structuredContent"]["minutes"], 90);
     assert_eq!(ceo.ok("GET", &project, None).await["figures"]["unbilled_hours"], "1.5");
 }
+
+/// Exempt projects invoice with their exemption reason, the domestic reverse charge is refused, a supplier
+/// credit note or a repeated id is never billed, a refused invoice leaves no draft behind, and time billed
+/// while it is being edited or deleted stays as billed.
+#[tokio::test]
+async fn exempt_projects_and_billing_races() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pmx-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Finance LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let project = |tax: &str, code: Option<&str>| {
+        json!({ "name": "Loan advisory", "customer_id": customer["id"], "billing": "project_rate", "hourly_rate": "500",
+                "tax_category": tax, "exemption_code": code })
+    };
+    let (status, err) = ceo.call("POST", &format!("{base}/projects"), Some(project("E", None))).await;
+    assert_eq!((status.as_u16(), err["fields"]["exemption_code"].as_str()), (422, Some("required")));
+    let (status, err) = ceo.call("POST", &format!("{base}/projects"), Some(project("AE", None))).await;
+    assert_eq!((status.as_u16(), err["fields"]["tax_category"].as_str()), (422, Some("invalid")), "goods only");
+    let p = ceo.ok("POST", &format!("{base}/projects"), Some(project("E", Some("DL8.46.1")))).await;
+    let pid = p["id"].as_str().unwrap().to_string();
+    let invoice_url = format!("{base}/projects/{pid}/invoice");
+    let log = |date: &str| json!({ "project_id": pid, "date": date, "minutes": 60, "task": "Advice" });
+    let first = ceo.ok("POST", &format!("{base}/time-entries"), Some(log("2026-12-07"))).await;
+    let expense = |credit_note: bool| {
+        json!({ "date": "2026-12-08", "supplier_name": "Data Co", "supplier_country": "AE", "description": "Credit report",
+                "category": "other", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard",
+                "recoverable_percent": "0", "project_id": pid, "credit_note": credit_note })
+    };
+    let cost = ceo.ok("POST", &format!("{base}/expenses"), Some(expense(false))).await;
+    let refund = ceo.ok("POST", &format!("{base}/expenses"), Some(expense(true))).await;
+
+    // A repeated expense or a supplier credit note is refused, and nothing is left behind.
+    let drafts = async |b: &mut Browser| b.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len();
+    for ids in [json!([cost["id"], cost["id"]]), json!([refund["id"]])] {
+        let (status, err) = ceo.call("POST", &invoice_url, Some(json!({ "expense_ids": ids }))).await;
+        assert_eq!((status.as_u16(), err["fields"]["expense_ids"].as_str()), (422, Some("invalid")), "{ids}");
+    }
+    assert_eq!(drafts(&mut ceo).await, 0, "no orphaned draft");
+    let out = ceo
+        .ok(
+            "POST",
+            &invoice_url,
+            Some(json!({ "entry_ids": [first["id"]], "expense_ids": [cost["id"]], "issue_date": "2026-12-10" })),
+        )
+        .await;
+    let iid = out["invoice_id"].as_str().unwrap().to_string();
+    let inv = ceo.ok("GET", &format!("{base}/invoices/{iid}"), None).await;
+    assert!(
+        inv["lines"].as_array().unwrap().iter().all(|l| l["tax_category"] == "E" && l["exemption_code"] == "DL8.46.1"),
+        "{inv}"
+    );
+
+    // Time billed by another request while it is being edited or deleted stays as billed.
+    for method in ["PUT", "DELETE"] {
+        let entry = ceo.ok("POST", &format!("{base}/time-entries"), Some(log("2026-12-09"))).await;
+        let eid = entry["id"].as_str().unwrap().to_string();
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("UPDATE time_entries SET invoice_id = $2::uuid WHERE id = $1::uuid")
+            .bind(&eid)
+            .bind(&iid)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (mut tab, url, pool) = (ceo.clone(), format!("{base}/time-entries/{eid}"), &db);
+        let body = (method == "PUT").then(|| log("2026-12-09"));
+        let (res, _) = tokio::join!(tab.call(method, &url, body), async move {
+            common::wait_blocked(pool, 1, "time_entries").await;
+            tx.commit().await.unwrap();
+        });
+        assert_eq!((res.0.as_u16(), res.1["error"].as_str()), (409, Some("billed")), "{method}");
+        let billed: Option<String> =
+            sqlx::query_scalar("SELECT invoice_id::text FROM time_entries WHERE id = $1::uuid")
+                .bind(&eid)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(billed.as_deref(), Some(iid.as_str()), "{method}");
+    }
+}
