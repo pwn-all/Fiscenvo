@@ -318,7 +318,7 @@ async fn register_options(
 ) -> AppResult<Json<Value>> {
     st.guard.hit(&format!("passkey-options:{}", auth.user_id), 10, 3600).await?;
     confirm_password(&st, auth.user_id, &req.password).await?;
-    crate::auth::may_enrol(&st, &auth).await?;
+    crate::auth::may_enrol(&st.db, &auth).await?;
     let rp = rp(&st)?;
     let existing: Vec<Vec<u8>> = sqlx::query_scalar("SELECT credential_id FROM passkeys WHERE user_id = $1")
         .bind(auth.user_id)
@@ -390,7 +390,18 @@ async fn register(
         return Err(invalid("passkey_invalid"));
     }
     let (alg, _) = parse_cose(&cose)?;
-    crate::auth::may_enrol(&st, &auth).await?;
+    let mut tx = st.db.begin().await?;
+    // Under the user's row lock: the key wrapped below is still the account's (no reset meanwhile), and
+    // the first-factor rule still holds.
+    let current: bool = sqlx::query_scalar("SELECT public_key = $2 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(auth.user_id)
+        .bind(auth.public_key.as_slice())
+        .fetch_one(&mut *tx)
+        .await?;
+    if !current {
+        return Err(crate::auth::account_changed());
+    }
+    crate::auth::may_enrol(&mut *tx, &auth).await?;
 
     let id = Uuid::now_v7();
     let wrapped = crypto::encrypt(
@@ -410,11 +421,12 @@ async fn register(
     .bind(i64::from(parsed.sign_count))
     .bind(wrapped)
     .bind(name)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
         return Err(AppError::conflict("passkey_exists", "This passkey is already registered"));
     }
+    tx.commit().await?;
     audit(&st.db, None, Some(auth.user_id), "user.passkey_added", json!({ "passkey_id": id, "name": name }), &auth.ip)
         .await;
     crate::auth::enrolled_factor(&st, &auth).await?;
@@ -584,11 +596,19 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
         .ok_or_else(|| {
             AppError::new(StatusCode::UNAUTHORIZED, "passkey_unlock_failed", "This passkey could not unlock your keys")
         })?;
-    sqlx::query("UPDATE passkeys SET sign_count = $2, last_used_at = now() WHERE id = $1")
-        .bind(passkey_id)
-        .bind(count)
-        .execute(&st.db)
-        .await?;
+    // Only over a lower stored counter: of two assertions read against the same counter, one loses here.
+    let moved = sqlx::query(
+        "UPDATE passkeys SET sign_count = $2, last_used_at = now() \
+         WHERE id = $1 AND (sign_count < $2 OR (sign_count = 0 AND $2 = 0))",
+    )
+    .bind(passkey_id)
+    .bind(count)
+    .execute(&st.db)
+    .await?;
+    if moved.rows_affected() == 0 {
+        audit(&st.db, None, Some(user), "user.passkey_failed", json!({ "reason": "counter" }), &meta.ip).await;
+        return Err(invalid("passkey_cloned"));
+    }
     // A passkey with user verification is two factors at once, so TOTP is not asked.
     let cookie = create_session(&st, user, &secret, &device_key, &req.device.fingerprint, &meta, true).await?;
     let details = json!({ "method": "passkey", "passkey_id": passkey_id });

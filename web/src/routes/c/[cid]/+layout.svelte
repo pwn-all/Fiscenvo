@@ -4,6 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { ApiError, get, logoUrl, post } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
+	import { hasDeviceKey } from '#lib/device.ts';
 	import { app, errorText, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
 	import { areaOf } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -42,17 +43,25 @@
 		logo = null;
 		try {
 			if (!app.me) await loadMe();
-			app.company = await get<Company>(`/api/companies/${id}`);
+			const company = await get<Company>(`/api/companies/${id}`);
+			if (id !== cid) return; // a slower answer for the company left meanwhile
+			app.company = company;
 			localStorage.setItem('last_company', id);
 			status = 'ready';
 			// Due automation (recurring invoices, bank rules…) needs the company key, so it runs while a member is here.
 			if (!readOnly(app.company.role)) post(`/api/companies/${id}/automation/run`).catch(() => {});
 			refreshApprovals(id);
-			if (app.me?.companies.find((c) => c.id === id)?.has_logo) logo = await logoUrl(id);
+			if (app.me?.companies.find((c) => c.id === id)?.has_logo) {
+				const url = await logoUrl(id);
+				if (id === cid) logo = url;
+			}
 		} catch (e) {
-			// The till sells offline (docs/POS.md): without the network it opens on the company it last kept.
+			if (id !== cid) return;
+			// The till sells offline (docs/POS.md): without the network it opens on the company it last kept,
+			// for the browser that is still signed in (signing out drops the device key).
 			const shell = localStorage.getItem(`pos-shell:${id}`);
-			if (e instanceof ApiError && e.status === 0 && shell && page.url.pathname.startsWith(`/c/${id}/pos`)) {
+			const offline = e instanceof ApiError && e.status === 0 && shell && page.url.pathname.startsWith(`/c/${id}/pos`);
+			if (offline && (await hasDeviceKey())) {
 				app.company = JSON.parse(shell);
 				status = 'ready';
 				return;
@@ -77,12 +86,12 @@
 		// A cashier reaches the till only; everyone else has their own claims at least.
 		if (app.company?.role !== 'cashier')
 			get<{ to_decide: number; rejected: number }>(`/api/companies/${id}/claims/count`).then(
-				(c) => (claimCount = c.to_decide + c.rejected),
+				(c) => void (id === cid && (claimCount = c.to_decide + c.rejected)),
 				() => {}
 			);
 		if (!app.company || readOnly(app.company.role)) return void (approvalCount = 0);
 		get<{ pending: number; rejected: number }>(`/api/companies/${id}/expense-approvals/count`).then(
-			(c) => (approvalCount = c.pending + c.rejected),
+			(c) => void (id === cid && (approvalCount = c.pending + c.rejected)),
 			() => {}
 		);
 	}

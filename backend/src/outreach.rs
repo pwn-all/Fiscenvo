@@ -60,6 +60,8 @@ const LOCAL: UtcOffset = match UtcOffset::from_hms(4, 0, 0) {
 const IMAP_AAD: &str = "companies-imap";
 /// Bytes read of one message from the mailbox.
 const FETCH_MAX: usize = 2 * 1024 * 1024;
+/// Bytes one IMAP command may collect before its tagged answer (a fetched message, a long SEARCH).
+const COMMAND_MAX: usize = 4 * FETCH_MAX;
 /// Phrases that mean "stop writing to me" (English and Arabic).
 const OPT_OUT: [&str; 10] = [
     "unsubscribe",
@@ -577,9 +579,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Imap<S> {
         self.tag += 1;
         let tag = format!("A{:03}", self.tag);
         self.io.get_mut().write_all(format!("{tag} {cmd}\r\n").as_bytes()).await.map_err(|_| "connect_failed")?;
-        let mut out = Vec::new();
+        let (mut out, mut size) = (Vec::new(), 0);
         loop {
             let line = self.read_line().await?;
+            // Capped: a hostile server could stream untagged responses until the timeout.
+            size += line.len();
+            if size > COMMAND_MAX {
+                return Err("too_large");
+            }
             if let Some(rest) = line.strip_prefix(&format!("{tag} ")) {
                 return if rest.starts_with("OK") { Ok(out) } else { Err(failure) };
             }
@@ -588,6 +595,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Imap<S> {
                 Some(at) => {
                     let n: usize = line[at + 1..line.len() - 1].parse().map_err(|_| "protocol")?;
                     if n > FETCH_MAX {
+                        return Err("too_large");
+                    }
+                    size += n;
+                    if size > COMMAND_MAX {
                         return Err("too_large");
                     }
                     let mut data = vec![0u8; n];
@@ -628,11 +639,12 @@ async fn imap_session<S: AsyncRead + AsyncWrite + Unpin>(
             Some((validity, uid)) if validity == uid_validity => uid,
             _ => 0,
         };
-        let found = c.command(&format!("UID SEARCH UID {}:*", after + 1), "protocol").await?;
+        let found = c.command(&format!("UID SEARCH UID {}:*", after.saturating_add(1)), "protocol").await?;
         let mut uids: Vec<u64> = found
             .iter()
             .filter_map(|u| u.line.strip_prefix("* SEARCH"))
-            .flat_map(|l| l.split_whitespace().filter_map(|x| x.parse::<u64>().ok()).collect::<Vec<_>>())
+            // UIDs are 32-bit (RFC 9051): anything larger is not one.
+            .flat_map(|l| l.split_whitespace().filter_map(|x| x.parse::<u32>().ok().map(u64::from)).collect::<Vec<_>>())
             .filter(|&u| u > after) // "n:*" also returns the last message when n is past it
             .collect();
         uids.sort_unstable();

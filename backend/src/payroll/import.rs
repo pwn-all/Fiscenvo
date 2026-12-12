@@ -227,12 +227,14 @@ pub async fn import_register(
         ] {
             e.decimal(k, val, Decimal::ZERO, max, 2);
         }
-        let fixed = r.basic + r.housing + r.transport + r.other_allowances;
-        let (gross, net) = (fixed + r.overtime, fixed + r.overtime - r.deductions);
+        // An amount out of range is an error above; clamped here, the sums cannot overflow on it.
+        let c = |x: Decimal| x.clamp(Decimal::ZERO, max);
+        let fixed = c(r.basic) + c(r.housing) + c(r.transport) + c(r.other_allowances);
+        let (gross, net) = (fixed + c(r.overtime), fixed + c(r.overtime) - c(r.deductions));
         if net < Decimal::ZERO {
             e.add("deductions", "exceeds_pay");
         }
-        if r.net.is_some_and(|n| (n - net).abs() > Decimal::new(1, 2)) {
+        if r.net.is_some_and(|n| n.checked_sub(net).is_none_or(|d| d.abs() > Decimal::new(1, 2))) {
             e.add("net", "net_mismatch");
         }
         // Who.
@@ -290,6 +292,7 @@ pub async fn import_register(
             if p != (start, end) {
                 match r.monthly_gross.filter(|g| *g > Decimal::ZERO) {
                     None => e.add("employee.monthly_gross", "required"),
+                    Some(g) if g > max => e.add("employee.monthly_gross", "out_of_range"),
                     Some(g) => {
                         let d = &mut employees[k].data;
                         let fixed = d.basic + d.housing + d.transport + d.other_allowances;
@@ -301,6 +304,10 @@ pub async fn import_register(
                         // The basic takes the rounding, so the parts add up to the contract.
                         (d.basic, d.housing, d.transport, d.other_allowances) =
                             (g - housing - transport - other, housing, transport, other);
+                        // A gross of a few fils can round the allowances up to all of it (or past it).
+                        if d.basic < Decimal::new(1, 2) {
+                            e.add("employee.monthly_gross", "out_of_range");
+                        }
                     }
                 }
             }

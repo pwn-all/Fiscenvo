@@ -169,11 +169,15 @@ impl<S: Send + Sync> FromRequestParts<S> for Auth {
     }
 }
 
-/// Client IP: the socket peer, or the last `X-Forwarded-For` hop when behind a trusted proxy.
+/// Client IP: the socket peer, or the last `X-Forwarded-For` hop when behind a trusted proxy (in the last
+/// header line: a proxy may append its own line after one the client sent).
 pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, cfg: &Config) -> String {
     let forwarded = cfg
         .trust_proxy
-        .then(|| headers.get("x-forwarded-for")?.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok())
+        .then(|| {
+            let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+            last.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok()
+        })
         .flatten();
     forwarded.or(peer.map(|p| p.ip())).map(|ip| ip.to_canonical().to_string()).unwrap_or_else(|| "127.0.0.1".into())
 }
@@ -191,6 +195,11 @@ fn ip_matches(binding: IpBinding, a: &str, b: &str) -> bool {
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+/// The User-Agent as sessions store and compare it (at most 512 characters).
+fn user_agent(headers: &HeaderMap) -> String {
+    header_str(headers, "user-agent").chars().take(512).collect()
 }
 
 fn read_cookie(headers: &HeaderMap, name: &str) -> Option<([u8; 32], Secret32)> {
@@ -261,7 +270,7 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
     }
 
     // Requests without device headers (e.g. an address-bar visit) are refused but do not burn the session.
-    let ua = header_str(&parts.headers, "user-agent");
+    let ua = user_agent(&parts.headers);
     let fp = header_str(&parts.headers, "x-einv-fp");
     if fp.is_empty() || !parts.headers.contains_key("x-einv-sig") {
         return Err(AppError::unauthorized("bad_signature"));
@@ -511,10 +520,7 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let st = <AppState as axum::extract::FromRef<S>>::from_ref(state);
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-        Ok(Self {
-            ip: client_ip(&parts.headers, peer, &st.cfg),
-            user_agent: header_str(&parts.headers, "user-agent").chars().take(512).collect(),
-        })
+        Ok(Self { ip: client_ip(&parts.headers, peer, &st.cfg), user_agent: user_agent(&parts.headers) })
     }
 }
 
@@ -777,15 +783,15 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     .bind(user.id)
     .fetch_all(&st.db)
     .await?;
-    let recovered: Vec<(Uuid, i32, Secret32)> = owned
+    let open = |cid: Uuid, version: i32, wrapped: &[u8]| {
+        crypto::open_sealed_key(&recovery_secret, &crate::company::recovery_aad(cid, version), wrapped)
+    };
+    let recovered: Vec<Uuid> = owned
         .iter()
-        .filter_map(|r| {
-            let (cid, version): (Uuid, i32) = (r.get("id"), r.get("key_version"));
-            let aad = crate::company::recovery_aad(cid, version);
-            crypto::open_sealed_key(&recovery_secret, &aad, r.get::<Vec<u8>, _>("recovery_wrapped_dek").as_slice())
-                .ok()
-                .map(|dek| (cid, version, dek))
+        .filter(|r| {
+            open(r.get("id"), r.get("key_version"), r.get::<Vec<u8>, _>("recovery_wrapped_dek").as_slice()).is_ok()
         })
+        .map(|r| r.get("id"))
         .collect();
     if recovered.is_empty() {
         audit(&st.db, None, Some(user.id), "user.recover_failed", json!({}), &meta.ip).await;
@@ -800,6 +806,20 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     let keys = derive_keys(&st, &req.new_password, &salt, st.cfg.kdf).await?;
     let (secret, public) = crypto::keypair();
     let mut tx = st.db.begin().await?;
+    // The companies are locked first, as key rotation does, and their keys opened again under the lock: a
+    // rotation since the check above sealed a new key version.
+    let mut deks = Vec::new();
+    for r in sqlx::query(
+        "SELECT id, key_version, recovery_wrapped_dek FROM companies WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
+    )
+    .bind(&recovered)
+    .fetch_all(&mut *tx)
+    .await?
+    {
+        let (cid, version): (Uuid, i32) = (r.get("id"), r.get("key_version"));
+        let dek = open(cid, version, r.get::<Vec<u8>, _>("recovery_wrapped_dek").as_slice()).map_err(|_| invalid())?;
+        deks.push((cid, version, dek));
+    }
     remember_password(&mut tx, user.id).await?;
     sqlx::query(
         "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, public_key = $5, secret_key_enc = $6, \
@@ -816,7 +836,7 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     // The old private key is gone, so every wrapped company key for this user is unreadable now.
     sqlx::query("UPDATE memberships SET wrapped_dek = NULL WHERE user_id = $1").bind(user.id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM passkeys WHERE user_id = $1").bind(user.id).execute(&mut *tx).await?; // they wrap the old key
-    for (cid, version, dek) in &recovered {
+    for (cid, version, dek) in &deks {
         let wrapped = crypto::seal(&public, &crate::company::member_aad(*cid, user.id, *version), dek.as_ref())?;
         sqlx::query("UPDATE memberships SET wrapped_dek = $3 WHERE company_id = $1 AND user_id = $2")
             .bind(cid)
@@ -830,7 +850,7 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     sqlx::query("DELETE FROM api_tokens WHERE user_id = $1").bind(user.id).execute(&mut *tx).await?;
     tx.commit().await?;
 
-    for (cid, ..) in &recovered {
+    for cid in &recovered {
         audit(&st.db, Some(*cid), Some(user.id), "user.recovered", json!({}), &meta.ip).await;
     }
     // TOTP and passkeys were bound to the old keys and are gone: the session must enrol a new factor.
@@ -946,6 +966,10 @@ async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Rese
     tx.commit().await?;
 
     let who = format!("{} <{}>", stored.name, stored.email);
+    if companies.is_empty() {
+        // Still recorded (and the user alerted) without a company to file it under.
+        audit(&st.db, None, Some(user), "user.password_reset", json!({}), &meta.ip).await;
+    }
     for cid in &companies {
         audit(&st.db, Some(*cid), Some(user), "user.password_reset", json!({}), &meta.ip).await;
         let admins: Vec<String> = sqlx::query_scalar(
@@ -1023,8 +1047,10 @@ async fn change_password(
     };
     let mut tx = st.db.begin().await?;
     remember_password(&mut tx, user.id).await?;
-    sqlx::query(
-        "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, secret_key_enc = $5, totp_enc = $6 WHERE id = $1",
+    // Only over what was read: a reset, recovery or TOTP change meanwhile must not get stale keys written back.
+    let done = sqlx::query(
+        "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, secret_key_enc = $5, totp_enc = $6 \
+         WHERE id = $1 AND auth_hash = $7 AND totp_enc IS NOT DISTINCT FROM $8",
     )
     .bind(user.id)
     .bind(salt.as_slice())
@@ -1032,8 +1058,13 @@ async fn change_password(
     .bind(new.auth_hash.as_slice())
     .bind(crypto::encrypt(&new.kek, &user_secret_aad(user.id), auth.secret.as_ref()))
     .bind(totp_enc)
+    .bind(&user.auth_hash)
+    .bind(&user.totp_enc)
     .execute(&mut *tx)
     .await?;
+    if done.rows_affected() == 0 {
+        return Err(account_changed());
+    }
     sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id_hash <> $2")
         .bind(user.id)
         .bind(&auth.id_hash)
@@ -1110,7 +1141,7 @@ async fn totp_enable(
     Input(req): Input<TotpIn>,
 ) -> AppResult<StatusCode> {
     st.guard.hit(&format!("totp:{}", auth.user_id), 10, 900).await?;
-    may_enrol(&st, &auth).await?;
+    may_enrol(&st.db, &auth).await?;
     let secret = data_encoding::BASE32_NOPAD
         .decode(req.secret.to_ascii_uppercase().as_bytes())
         .ok()
@@ -1123,11 +1154,24 @@ async fn totp_enable(
     check_totp(&st, user.id, &secret, &req.code, user.totp_last_step)
         .await
         .map_err(|_| AppError::field("code", "invalid"))?;
+    let mut tx = st.db.begin().await?;
+    // Under the user's row lock: the password (so the KEK) is still the one checked, and the first-factor
+    // rule still holds.
+    let current: bool = sqlx::query_scalar("SELECT auth_hash = $2 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user.id)
+        .bind(&user.auth_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !current {
+        return Err(account_changed());
+    }
+    may_enrol(&mut *tx, &auth).await?;
     sqlx::query("UPDATE users SET totp_enc = $2 WHERE id = $1")
         .bind(user.id)
         .bind(crypto::encrypt(&keys.kek, &totp_aad(user.id), &secret))
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     audit(&st.db, None, Some(user.id), "user.totp_enabled", json!({}), &meta.ip).await;
     enrolled_factor(&st, &auth).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1169,6 +1213,11 @@ async fn totp_disable(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The account's password or keys changed while the request ran (a reset or recovery elsewhere).
+pub(crate) fn account_changed() -> AppError {
+    AppError::conflict("account_changed", "Your account changed meanwhile. Sign in again and retry.")
+}
+
 pub(crate) fn last_factor() -> AppError {
     AppError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -1187,7 +1236,7 @@ async fn holds_keys(st: &AppState, user: Uuid) -> AppResult<bool> {
 
 /// A session without a second factor may enrol a first one only: a user who already has a factor must
 /// sign in again with it instead of adding another.
-pub(crate) async fn may_enrol(st: &AppState, auth: &Auth) -> AppResult<()> {
+pub(crate) async fn may_enrol(db: impl sqlx::PgExecutor<'_>, auth: &Auth) -> AppResult<()> {
     if auth.mfa {
         return Ok(());
     }
@@ -1195,7 +1244,7 @@ pub(crate) async fn may_enrol(st: &AppState, auth: &Auth) -> AppResult<()> {
         "SELECT totp_enc IS NOT NULL OR EXISTS (SELECT 1 FROM passkeys WHERE user_id = $1) FROM users WHERE id = $1",
     )
     .bind(auth.user_id)
-    .fetch_one(&st.db)
+    .fetch_one(db)
     .await?;
     if has_factor {
         return Err(AppError::new(

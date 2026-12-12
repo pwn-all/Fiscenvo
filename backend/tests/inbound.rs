@@ -7,6 +7,7 @@ use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
 use sqlx::Row;
+use tower::ServiceExt;
 
 async fn company(b: &mut Browser, name: &str, trn: &str) -> String {
     let profile = json!({
@@ -212,4 +213,32 @@ async fn inbound_e_invoices() {
     assert_eq!(deliver(&mut provider, &new_url, &xml_d).await.0, StatusCode::NOT_FOUND);
     let after = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
     assert_eq!(after.as_array().unwrap().iter().filter(|x| x["source"] == "inbox").count(), 3);
+
+    // A delivery racing the inbox's removal waits for it and is refused: nothing is ever sealed to a key
+    // that is gone (which would break the inbox list for good).
+    let url = ceo.ok("POST", &format!("{buyer}/inbox"), None).await["url"].as_str().unwrap()
+        ["https://books.test".len()..]
+        .to_string();
+    let xml_e = seller_invoice(&mut ceo, &seller, "E").await;
+    let mut removing = db.begin().await.unwrap();
+    sqlx::query("DELETE FROM inboxes WHERE company_id = $1::uuid")
+        .bind(&buyer["/api/companies/".len()..])
+        .execute(&mut *removing)
+        .await
+        .unwrap();
+    let mut late = provider.clone();
+    let delivery = tokio::spawn(async move { deliver(&mut late, &url, &xml_e).await.0 });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    removing.commit().await.unwrap();
+    assert_eq!(delivery.await.unwrap(), StatusCode::NOT_FOUND);
+    ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
+
+    // A supplier's number that is no header value (a line break, Cyrillic) still downloads, under a safe name.
+    let odd = xml.replacen("<cbc:ID>", "<cbc:ID>Ж&#10;", 1);
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": odd }))).await;
+    let path = format!("{buyer}/inbound/{}/xml", up["id"].as_str().unwrap());
+    let res = ceo.app.clone().oneshot(ceo.request("GET", &path, "", true)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let name = res.headers()["content-disposition"].to_str().unwrap();
+    assert!(name.starts_with("attachment; filename=\"__INV-") && name.ends_with(".xml\""), "{name}");
 }

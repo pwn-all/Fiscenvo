@@ -656,7 +656,7 @@ async fn find_invoice(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<i
 /// the series keeps every earlier digit ("INV-02-00001" and "INV-2-00001" stay different).
 fn number_key(n: &str) -> Option<(String, u64)> {
     let n = n.trim().to_ascii_uppercase();
-    let start = n.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+    let start = n.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     let (series, seq) = n.split_at(start);
     let series: String = series.chars().filter(char::is_ascii_alphanumeric).collect();
     let letters = series.chars().any(|c| c.is_ascii_alphabetic());
@@ -1665,6 +1665,10 @@ pub(crate) async fn decide_action(
     }
     p.state = if req.confirm { "confirmed" } else { "cancelled" }.into();
     let (name, input) = (p.tool.clone(), p.input.clone());
+    // The decision is saved before the action runs: no lock or connection is held over its outside calls,
+    // and a failure after it ran cannot leave it pending for a second run.
+    let mut updated = save_chat(&mut tx, ctx, id, &data).await?;
+    tx.commit().await?;
     if req.confirm {
         let card = match registry::tools_for(ctx, Access::Critical).into_iter().find(|t| t.name == name) {
             Some(tool) => run_tool(st, ctx, tool, &name, &input).await.1,
@@ -1676,24 +1680,41 @@ pub(crate) async fn decide_action(
             summary: format!("{name}: not permitted"),
             link: None,
         });
+        let mut tx = ctx.begin(&st.db).await?;
+        let enc: Vec<u8> = sqlx::query_scalar("SELECT data FROM chats WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+        data = open_doc(&ctx.dek, "chats", id, &enc)?;
         data.messages.push(ChatMessage {
             role: "assistant".into(),
             at: rfc3339(OffsetDateTime::now_utc()),
             actions: vec![card],
             ..Default::default()
         });
+        updated = save_chat(&mut tx, ctx, id, &data).await?;
+        tx.commit().await?;
     }
-    let updated: OffsetDateTime = sqlx::query_scalar(
+    ctx.audit(&st.db, "ai.action_decided", json!({ "tool": name, "confirmed": req.confirm })).await;
+    Ok((data, r.get("created_at"), updated))
+}
+
+async fn save_chat(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    data: &ChatData,
+) -> AppResult<OffsetDateTime> {
+    Ok(sqlx::query_scalar(
         "UPDATE chats SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "chats", id, &data))
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "ai.action_decided", json!({ "tool": name, "confirmed": req.confirm })).await;
-    Ok((data, r.get("created_at"), updated))
+    .bind(seal_doc(&ctx.dek, "chats", id, data))
+    .fetch_one(tx)
+    .await?)
 }
 
 async fn remove(
@@ -1762,6 +1783,8 @@ mod tests {
         assert_eq!(k("00012"), None, "a prefix is needed");
         assert_ne!(k("INV-02-00001"), k("INV-2-00001"), "series digits are kept");
         assert_eq!(k("INV-02-00001"), k("inv 02 1"));
+        assert_eq!(k("فاتورة"), None, "non-ASCII text is no number (and no panic)");
+        assert_eq!(k("INV فاتورة12"), k("INV-12"), "only ASCII letters make the series");
     }
 
     use super::*;

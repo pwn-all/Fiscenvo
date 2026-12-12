@@ -50,7 +50,8 @@ afterwards. Audited as `ai.disabled`.
 - **Never reachable with a token:** account endpoints (`/api/auth/*`), company creation, team and
   key management (`members`, `invitations`, `rotate-key`, `recovery-key`), token management itself
   (`tokens`), the AI switch (`ai/enabled`), backup export/import, and the in-app chat (`chats`, whose
-  confirmations are for people).
+  confirmations are for people). A path with a `%` escape is refused too (`403 token_not_allowed`): the
+  scope rules above read the path as sent.
 - Tokens are shown once (`einv_<id>_<secret>`), can expire after 30, 90 or 365 days or never, record
   last use (time and IP), and can be revoked by their owner everywhere. Owners and admins see every
   token that reaches their company and can cut it off from that company. Every action through a token
@@ -115,6 +116,8 @@ Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
   audited as `mcp.tool`.
 - The in-app assistant and MCP tools act in one company per call; no tool reads across companies
   (group consolidation is not offered to AI).
+- A JSON-RPC batch holds at most 20 messages (more: `-32600`), and every `tools/call`, `list_companies`
+  included, counts against the connection's 120 calls a minute.
 
 ## In-app assistant: critical actions
 

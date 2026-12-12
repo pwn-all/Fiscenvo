@@ -1606,7 +1606,7 @@ pub mod tally {
                 continue;
             }
             let raw_date = child(*vch, "DATE");
-            let date = if raw_date.len() == 8 {
+            let date = if raw_date.len() == 8 && raw_date.bytes().all(|b| b.is_ascii_digit()) {
                 format!("{}-{}-{}", &raw_date[..4], &raw_date[4..6], &raw_date[6..])
             } else {
                 raw_date
@@ -2631,5 +2631,13 @@ mod tests {
     #[test]
     fn url_encoding() {
         assert_eq!(url_encode("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+    }
+
+    #[test]
+    fn a_tally_date_with_a_multibyte_character_is_skipped() {
+        let xml = "<ENVELOPE><TALLYMESSAGE><VOUCHER VCHTYPE=\"Sales\"><DATE>123é567</DATE></VOUCHER>\
+                   </TALLYMESSAGE></ENVELOPE>";
+        let cutover = Date::from_calendar_date(2026, time::Month::January, 1).unwrap();
+        let _ = tally::parse(xml, cutover); // eight bytes, not eight digits: no panic
     }
 }

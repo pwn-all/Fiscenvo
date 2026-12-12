@@ -13,6 +13,16 @@ use fiscenvo::crypto;
 use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
 
+#[test]
+fn the_client_address_is_the_last_forwarded_hop() {
+    let cfg = test_config(String::new());
+    let mut headers = axum::http::HeaderMap::new();
+    // A client's own header line first, the trusted proxy's appended after it.
+    headers.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
+    headers.append("x-forwarded-for", "198.51.100.1, 192.0.2.7".parse().unwrap());
+    assert_eq!(fiscenvo::auth::client_ip(&headers, None, &cfg), "192.0.2.7");
+}
+
 fn company_profile() -> Value {
     json!({
         "legal_name": "Falcon Trading L.L.C",
@@ -131,6 +141,13 @@ async fn full_business_and_security_flow() {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "plain-http endpoints are refused");
+    // The write-only key stays with the URL it was given for: another URL without a key starts without one.
+    let asp = |url: &str, key: Option<&str>| Some(json!({ "provider": "http", "endpoint_url": url, "api_key": key }));
+    let settings = format!("{base}/einvoicing");
+    assert_eq!(ceo.ok("PUT", &settings, asp("https://asp.example.ae", Some("k-1"))).await["has_api_key"], true);
+    assert_eq!(ceo.ok("PUT", &settings, asp("https://asp.example.ae", None)).await["has_api_key"], true);
+    assert_eq!(ceo.ok("PUT", &settings, asp("https://elsewhere.example", None)).await["has_api_key"], false);
+    ceo.ok("PUT", &settings, Some(json!({ "provider": "sandbox" }))).await;
     let submitted = ceo.ok("POST", &format!("{base}/invoices/{inv}/submit"), None).await;
     assert_eq!(submitted["einvoice"]["status"], "accepted");
 
@@ -249,6 +266,24 @@ async fn full_business_and_security_flow() {
     let (status, _) = acct.call("POST", "/api/invitations/accept", Some(json!({ "token": again["token"] }))).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(acct.call("GET", &base, None).await.0, StatusCode::NOT_FOUND, "still not a member");
+    // Only an owner grants (or withdraws the grant of) admin: an admin cannot cancel an admin's invitation.
+    let adm_email = format!("adm-{run}@falcon.ae");
+    let adm_invite =
+        ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": adm_email, "role": "admin" }))).await;
+    let mut adm = Browser::new(&app);
+    adm.register("Hamad", &adm_email, "correct horse battery staple").await;
+    verify_email(&mut adm, &inbox, &adm_email).await;
+    adm.ok("POST", "/api/invitations/accept", Some(json!({ "token": adm_invite["token"] }))).await;
+    let other = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("adm2-{run}@falcon.ae"), "role": "admin" })),
+        )
+        .await;
+    let cancel = format!("{base}/invitations/{}", other["invitation"]["id"].as_str().unwrap());
+    assert_eq!(adm.call("DELETE", &cancel, None).await.0, StatusCode::FORBIDDEN);
+    ceo.ok("DELETE", &cancel, None).await; // still there for the owner
     // Data was re-encrypted under the new key and is still readable by the remaining members.
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await["number"], "INV-00001");
     assert_eq!(ceo.ok("GET", &format!("{base}/customers"), None).await[0]["name"], "Oasis Retail");

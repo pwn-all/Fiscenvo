@@ -49,6 +49,8 @@ const GRANT_DAYS: i32 = 365;
 /// refresh or a retry after a lost response: refused, but the grant survives.
 const REUSE_GRACE_SECS: i32 = 60;
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+/// JSON-RPC messages in one MCP batch (docs/SECURITY-MODEL.md).
+const MCP_BATCH_MAX: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
@@ -371,6 +373,11 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
     let denied = || AppError::new(StatusCode::FORBIDDEN, "token_not_allowed", "API tokens cannot use this endpoint");
     if path == "/api/me" {
         return if read { Ok(()) } else { Err(denied()) };
+    }
+    // The rules below read the raw path while routes see it decoded (`%61pprove` is `approve`); no API
+    // path needs an escape.
+    if path.contains('%') {
+        return Err(denied());
     }
     let rest = path.strip_prefix("/api/companies/").ok_or_else(denied)?;
     let (cid, tail) = rest.split_once('/').unwrap_or((rest, ""));
@@ -1125,6 +1132,9 @@ fn pick_company(token: &TokenInfo, args: &mut Value) -> Result<Uuid, &'static st
 async fn tools_call(st: &AppState, auth: &Auth, token: &TokenInfo, params: &Value) -> Result<Value, (i64, String)> {
     let name = params["name"].as_str().ok_or((-32602, "Missing tool name".to_string()))?;
     let mut args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
+    if st.guard.hit(&format!("mcp:{}", token.id), 120, 60).await.is_err() {
+        return Ok(tool_error("Too many tool calls; wait a minute"));
+    }
     if name == LIST_COMPANIES {
         let list = crate::company::list_for_user(st, auth).await.map_err(|_| (-32603, "Internal error".to_string()))?;
         let list: Vec<Value> =
@@ -1153,9 +1163,6 @@ async fn tools_call(st: &AppState, auth: &Auth, token: &TokenInfo, params: &Valu
             "This connection's scope ({}) does not allow {name}; reconnect with the full scope to allow critical actions",
             token.scope.as_str()
         )));
-    }
-    if st.guard.hit(&format!("mcp:{}", token.id), 120, 60).await.is_err() {
-        return Ok(tool_error("Too many tool calls; wait a minute"));
     }
     let (value, is_error) = match registry::call(st, ctx, name, &args).await {
         Ok((v, _)) => {
@@ -1228,6 +1235,11 @@ async fn mcp(State(st): State<AppState>, meta: ReqMeta, headers: HeaderMap, body
         return Json(rpc_error(Value::Null, -32700, "Parse error")).into_response();
     };
     let reply = match msg.as_array() {
+        // Each entry may list every tool or run one: a request carries a few, not thousands.
+        Some(batch) if batch.len() > MCP_BATCH_MAX => {
+            return Json(rpc_error(Value::Null, -32600, &format!("A batch holds at most {MCP_BATCH_MAX} messages")))
+                .into_response();
+        }
         Some(batch) => {
             let mut out = Vec::new();
             for m in batch {

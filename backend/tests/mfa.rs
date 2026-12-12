@@ -219,6 +219,28 @@ async fn mfa_is_mandatory() {
     assert_eq!(fresh.send(fresh.request("POST", "/api/auth/reset", &body.to_string(), false)).await.0, StatusCode::OK);
     assert_eq!(fresh.ok("GET", "/api/me", None).await["user"]["mfa"], false);
     assert_err(fresh.call("GET", "/api/auth/sessions", None).await, StatusCode::FORBIDDEN, "mfa_setup_required");
+    // Dana belongs to no company: the reset is still recorded, and alerted, at user level.
+    let resets: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log a JOIN users u ON u.id = a.user_id WHERE u.email = $1 AND a.action = 'user.password_reset'",
+    )
+    .bind(&other)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(resets, 1);
+
+    // A User-Agent longer than the 512 characters a session keeps still matches it on the next request.
+    let ua = axum::http::HeaderValue::from_str(&format!("Mozilla/5.0 {}", "x".repeat(600))).unwrap();
+    let mut u = Browser::new(&app);
+    let mut body = u.device();
+    (body["name"], body["email"], body["password"]) =
+        (json!("Uma"), json!(format!("mfa-ua-{run}@falcon.ae")), json!(PW));
+    let mut req = u.request("POST", "/api/auth/register", &body.to_string(), false);
+    req.headers_mut().insert("user-agent", ua.clone());
+    assert_eq!(u.send(req).await.0, StatusCode::CREATED);
+    let mut req = u.request("GET", "/api/me", "", true);
+    req.headers_mut().insert("user-agent", ua);
+    assert_eq!(u.send(req).await.0, StatusCode::OK, "the session is not revoked as a stolen one");
 
     // --- Audit trail ------------------------------------------------------------------------------------
     let actions: Vec<String> =

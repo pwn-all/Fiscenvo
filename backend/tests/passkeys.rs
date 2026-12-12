@@ -192,6 +192,24 @@ async fn passkeys_unlock_keys_and_reject_forgeries() {
     let challenge = login_options(&mut eve).await;
     let (_, res) = passkey_login(&mut eve, authn.get(&challenge, ORIGIN, 0x05)).await;
     assert_eq!(res["error"], "passkey_cloned");
+    // Two assertions read against the same stored counter: the real one (higher) is saved first, the copy's
+    // lower one then finds the counter past it and is refused too.
+    authn.counter += 2; // above the stored counter, so the copy passes the first check
+    let mut real = db.begin().await.unwrap();
+    sqlx::query("UPDATE passkeys SET sign_count = $2 WHERE credential_id = $1")
+        .bind(&authn.id)
+        .bind(i64::from(authn.counter + 10))
+        .execute(&mut *real)
+        .await
+        .unwrap();
+    let challenge = login_options(&mut eve).await;
+    let (copy, mut tab) = (authn.get(&challenge, ORIGIN, 0x05), eve.clone());
+    let login = tokio::spawn(async move { passkey_login(&mut tab, copy).await });
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    real.commit().await.unwrap();
+    let (_, res) = login.await.unwrap();
+    assert_eq!(res["error"], "passkey_cloned", "{res}");
+    authn.counter += 20;
 
     // Rename, list, delete: a deleted passkey no longer signs in.
     let id = created["id"].as_str().unwrap();

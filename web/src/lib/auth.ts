@@ -51,6 +51,8 @@ export async function logout() {
 	}
 	const { clearDeviceKey } = await import('./device');
 	await clearDeviceKey();
+	// Signed out, the till no longer opens offline here (its queued sales stay, sealed, for the next sign-in).
+	for (const k of Object.keys(localStorage)) if (k.startsWith('pos-shell:')) localStorage.removeItem(k);
 	const { app } = await import('./state.svelte');
 	app.me = null;
 	app.company = null;

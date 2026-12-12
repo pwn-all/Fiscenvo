@@ -638,6 +638,7 @@
 			await till?.shred(); // nothing waits any more: the session's records and key go
 			till = null;
 			localStorage.removeItem(lastSession(cid));
+			localStorage.removeItem(`pos-shell:${cid}`); // nothing left to sell offline
 			closeOpen = false;
 			counted = closeNote = '';
 			toast(t('pos.closed'));

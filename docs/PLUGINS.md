@@ -219,6 +219,12 @@ template grants one named site) or private network access, and acting as a membe
 - **Limits** per call: 32 MiB of memory, 20 seconds (host calls included: none starts after them, and
   `http` and `ai` end at them, so a background job's 2-minute lease outlives every call), 1 MiB of output; a fresh
   sandbox (Extism on Wasmtime, no WASI: no files, clock, environment or sockets) per call and company.
+  Start-up code may run 10^8 WebAssembly instructions and a call 5×10^10 (a backstop: the 20 seconds end it
+  first). A module is refused before it loads ("The plugin module does not load") when it has a start
+  function, exports `_initialize`, declares types other than functions (garbage-collected structs or
+  arrays), more than one memory or one above 32 MiB, or tables without a maximum or above 100,000
+  elements in all: such code would run or allocate before these limits apply. A plugin built with the SDK
+  for `wasm32-unknown-unknown` has none of them.
   The plugin's own storage holds 256 KiB.
 - **Background work** needs `PLUGIN_KEY` on the server: the company key is sealed for the plugin when an
   owner or admin grants `jobs.background`, `events.receive` or `webhooks.receive`, as for the autonomous

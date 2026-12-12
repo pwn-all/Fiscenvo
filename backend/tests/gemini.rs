@@ -194,6 +194,13 @@ async fn gemini_reads_documents_runs_tools_and_speaks() {
     let (status, err) = ceo.call("POST", &format!("{base}/chats"), Some(json!({ "message": "Hi" }))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("ai_error")), "{err}");
     assert!(err["message"].as_str().unwrap().contains("is not found"));
+    // The model name is a segment of the URL path: one that would leave it is refused before any request.
+    let calls = seen.lock().unwrap().len();
+    let other = json!({ "provider": "google", "consent": true, "model": "x/../../v1/files?alt=1" });
+    ceo.ok("PUT", &format!("{base}/ai"), Some(other)).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/chats"), Some(json!({ "message": "Hi" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(seen.lock().unwrap().len(), calls);
     let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action LIKE 'ai.%' AND details->>'provider' = 'google'")
         .bind(&cid)
         .fetch_one(&db)

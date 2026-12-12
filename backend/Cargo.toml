@@ -19,6 +19,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 ed25519-dalek = { version = "3", default-features = false }
 # Plugins (docs/PLUGINS.md): WebAssembly sandbox without WASI or the built-in HTTP host function.
 extism = { version = "1.42", default-features = false, features = ["wasmtime-default-features"] }
+# The parser Wasmtime already uses: modules are checked before Extism links them (plugins/runtime.rs).
+wasmparser = { version = "0.261", default-features = false, features = ["std"] }
 getrandom = "0.4"
 hkdf = "0.13"
 hmac = "0.13" # WhatsApp webhook signatures (X-Hub-Signature-256)

@@ -241,6 +241,16 @@ data or keys.
 - **Uploads:** logos are limited to 512 KiB, the type is sniffed from magic bytes (PNG/JPEG/WebP only;
   SVG is refused), and they are encrypted like any other data. The client re-encodes images through a
   canvas, which also strips metadata.
+- **Resource limits on what others send.** An MCP request carries at most 20 JSON-RPC messages. A
+  response from an endpoint an admin configured is read up to a cap (an e-invoicing provider 1 MiB, the
+  bank bridge 16 MiB); one IMAP command of the outreach mailbox collects at most 8 MiB, and UIDs above
+  32 bits are ignored. An API token is refused (`403 token_not_allowed`) on any path with a `%` escape, as
+  its scope rules read the raw path while the routes see it decoded. Plugin modules: see [Plugins](#plugins).
+- **Concurrent account changes:** changing the password, enabling TOTP and adding a passkey write only over
+  the account state they read (`409 account_changed` when a reset or recovery came in between); a key
+  rotation never re-seals a member key that a reset cleared, a re-grant locks the member's public key, a
+  recovery re-opens each company key under the company lock, and removing a member locks the company first,
+  so a token the member is creating meanwhile never receives the rotated key.
 - **SSRF:** admin-configured e-invoicing endpoints must be public `https` URLs. The outgoing client
   resolves DNS through a filter that drops private, loopback, link-local, CGNAT and multicast
   addresses, so DNS rebinding cannot reach internal services. Redirects are disabled.
@@ -375,10 +385,15 @@ in by the host, not trusted:
   update's new permissions wait (`pending`) until an owner or admin accepts them; removed ones end at once.
   Installs, updates asking for more and new grants are audited and emailed to owners and admins.
 - **Sandbox.** WebAssembly (Wasmtime through Extism) without WASI: no files, clock, environment or
-  sockets. A fresh instance per call and company, 32 MiB of memory, 20 seconds, 1 MiB of output.
+  sockets. A fresh instance per call and company, 32 MiB of memory, 20 seconds, 1 MiB of output. Extism
+  instantiates a module before it starts the clock and the memory limit, so instructions are metered too
+  (10^8 for start-up code, 5×10^10 a call), and a module that could run or allocate in that gap is refused
+  before it loads: a start function or `_initialize` export, garbage-collected types, more than one memory
+  or one above 32 MiB, tables without a maximum or above 100,000 elements ([PLUGINS.md](PLUGINS.md)).
 - **Host functions re-check every call:** the grant as it is now (switched off, revoked or killed takes
   effect at the next call), the permission of the function, and for a member's button that member's role
-  (the effective right is the intersection). Reads and writes go through the app's own functions, so
+  (the effective right is the intersection; a cashier's till call reads no payments or files). Reads and
+  writes go through the app's own functions, so
   validation, roles and audit apply as for a person. Critical changes from a button need the member's
   confirmation each time (`409 confirmation_required` with a summary), from background work they are
   audited as `plugin.critical`.
@@ -396,7 +411,8 @@ in by the host, not trusted:
   with a key fingerprint, as for the autonomous assistant. It does not need AI switched on (granting
   background work is its own consent), acts with the granting member's role capped at accountant, and
   stops when that member leaves. The kill switch, revoking the background permissions or uninstalling
-  deletes the grant and rotates the company key; replacing `PLUGIN_KEY` revokes every grant at start-up.
+  deletes the grant and rotates the company key; replacing `PLUGIN_KEY` revokes every grant at start-up,
+  and their webhook addresses (a new grant gets new ones).
   Queued work holds identifiers only (thin events as webhooks send them); a received webhook body is
   encrypted under HKDF(`PLUGIN_KEY`, job id) and deleted once handled. Webhook addresses carry a secret
   derived from `PLUGIN_KEY`; only its hash is stored.

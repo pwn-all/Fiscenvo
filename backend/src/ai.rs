@@ -835,6 +835,10 @@ pub async fn google_post(
     model: &str,
     body: &Value,
 ) -> AppResult<Value> {
+    // The model name goes into the URL path: no `/`, `?` or `#` may steer the request elsewhere.
+    if model.is_empty() || !model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return Err(AppError::field("model", "invalid"));
+    }
     let res = st
         .outbound(Method::POST, &format!("{}/v1beta/models/{model}:generateContent", st.cfg.ai_google_url))?
         .header("x-goog-api-key", key)

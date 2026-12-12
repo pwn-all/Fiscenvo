@@ -48,7 +48,7 @@ impl CustomerData {
             *id = id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
         }
         if self.tin.is_none() {
-            self.tin = self.trn.as_ref().filter(|t| t.len() >= 10).map(|t| t[..10].to_string());
+            self.tin = self.trn.as_deref().and_then(|t| t.get(..10)).map(str::to_string);
         }
         self.legal_id_type = self.legal_id_type.take().map(|t| t.to_ascii_uppercase());
         self.passport_country = self.passport_country.take().map(|c| c.to_ascii_uppercase());

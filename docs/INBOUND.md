@@ -87,7 +87,7 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |
 | POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, allow_duplicate? }` → `{ inbound, expense }`. Errors: `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 credit_note`. |
 | POST | `/api/companies/:cid/inbound/:id/dismiss` | Accountant+. |
-| GET, POST, DELETE | `/api/companies/:cid/inbox` | Admin+. Status; create or replace the address (returns `{ url }` once); turn off. |
+| GET, POST, DELETE | `/api/companies/:cid/inbox` | Admin+. Status; create or replace the address (returns `{ url }` once); turn off (`409 conflict` if a delivery arrived meanwhile: retry, it is opened first). |
 | POST | `/api/inbound/:token` | Public delivery endpoint. Raw XML body. |
 
 Assistant and MCP tools:
