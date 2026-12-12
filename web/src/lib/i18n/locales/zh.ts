@@ -5585,4 +5585,5 @@ export const zh: Record<string, string> = {
   "onb.hidden": "隐藏。所有服务均位于“设置”中。",
   "pos.no_terminal": "由于未连接刷卡终端，因此需手动录入卡片信息。刷卡终端插件（Adyen Terminal）会将金额发送至终端，并记录终端的响应结果。",
   "pos.no_terminal_link": "设置 → 插件",
+  "err.bridge_changed": "在您建立连接期间，银行桥接服务发生了变更。请重新连接。",
 };
