@@ -315,11 +315,18 @@ for an accountant's or a viewer's `payroll` also `totals`.
 - Areas of note: the dashboard needs `reports`, `sales` and `purchases`; `/faf` needs `tax`, `sales`,
   `purchases`, `accounting`; `/export`, `/import`, `/archive`, `/migrate`, `/custom-reports` and
   `/report-packs` need every area; `/customers/:id/timeline` needs `crm` and `sales`; `/history/:kind/:id`
-  the kind's area. `GET /members` (the names for pickers) stays readable; invitations, revocations, the
-  audit log and the access editor are the `team` area. Plugin buttons and widgets
+  the kind's area; `/projects` needs `projects`, `sales` and `purchases` (`/projects/:id/invoice` `sales`,
+  `projects`, `purchases`), time entries, the timer and the timesheet `projects` only. `GET /members` (the
+  names for pickers) stays readable, as `{user_id, name}` only without the `team` area; invitations,
+  revocations, the audit log and the access editor are the `team` area. Plugin buttons and widgets
   (`/plugins/actions`, `/plugins/widgets`, `/plugins/:id/actions/:action`) stay open: the plugin runs with
   the member's access. `GET /trash` and `GET /notifications` leave out the restricted areas' records;
-  `POST /automation/run` answers `{skipped: "access"}` for a restricted member.
+  `POST /automation/run` answers `{skipped: "access"}` for a restricted member (not for an admin restricted
+  in payroll only). Writes that change another area's records need `full` there too: self-billed invoices
+  need `purchases` (`view` to read them or `?kind=self_billed`); bank matches and resets need `sales` for
+  invoice links and `purchases` for expense and claim links, `POST /bank/transactions/:id/expense`
+  `purchases`; `POST /tokens` with `company_ids` and `POST /api/oauth/authorize` need `settings` in every
+  company granted.
 - API tokens, OAuth/MCP connections, messenger links, the assistant and plugin grants act with their
   member's restrictions. Agent and MCP tools have areas too: the assistant is not offered a restricted
   tool, and an MCP or plugin call to one fails ("Your access in this company does not include …").

@@ -267,11 +267,12 @@
 			notes: length(x.notes, 0, 2000, false),
 			original_document: more.doc !== 'invoice' ? length(x.original_document, 0, 100, false) : null,
 			permit_no: x.treatment === 'import_goods' ? length(x.permit_no, 0, 20, false) : null,
-			service_start: more.period && !more.capitalize && !isDate(more.service_start) ? 'invalid_date' : null,
+			// Only what is shown and sent (`submit`): a customs release hides the period and the asset.
+			service_start: more.period && !more.capitalize && !release && !isDate(more.service_start) ? 'invalid_date' : null,
 			service_end:
-				more.period && !more.capitalize && (!isDate(more.service_end) || more.service_end < more.service_start) ? 'out_of_range' : null,
+				more.period && !more.capitalize && !release && (!isDate(more.service_end) || more.service_end < more.service_start) ? 'out_of_range' : null,
 			useful_life_months:
-				more.capitalize && !(/^\d+$/.test(more.useful_life_months) && +more.useful_life_months >= 1 && +more.useful_life_months <= 600)
+				more.capitalize && more.doc !== 'credit_note' && !release && !(/^\d+$/.test(more.useful_life_months) && +more.useful_life_months >= 1 && +more.useful_life_months <= 600)
 					? 'out_of_range'
 					: null,
 			paid_at: more.paid_later && !isDate(more.paid_at) ? 'invalid_date' : null,

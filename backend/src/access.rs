@@ -188,7 +188,10 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["members" | "invitations" | "audit" | "rotate-key" | "recovery-key", ..] => one(Team),
         ["customers", _, "timeline"] => Some(Scope::In(Crm, &[Sales])),
         ["items", _, "movements"] => Some(Scope::In(Inventory, &[Sales])),
-        ["projects", _, "invoice"] => Some(Scope::In(Sales, &[Projects])),
+        // A project shows its invoices, expenses and the profit figures made of them; billing it can add
+        // its expenses to the invoice.
+        ["projects", _, "invoice"] => Some(Scope::In(Sales, &[Projects, Purchases])),
+        ["projects", ..] => Some(Scope::In(Projects, &[Sales, Purchases])),
         ["claims", _, "payroll"] => Some(Scope::In(Payroll, &[Purchases])),
         ["invoices" | "quotes" | "recurring" | "customers" | "items" | "shares" | "sales" | "marketplaces", ..] => {
             one(Sales)
@@ -200,7 +203,7 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["stock", ..] => one(Inventory),
         ["pos", ..] => one(Pos),
         ["crm" | "contracts" | "outreach" | "calls" | "do-not-call", ..] => one(Crm),
-        ["projects" | "time-entries" | "timer" | "timesheet", ..] => one(Projects),
+        ["time-entries" | "timer" | "timesheet", ..] => one(Projects),
         ["bank" | "bank-feeds", ..] => one(Bank),
         ["justification", ..] => Some(Scope::In(Bank, &[Sales, Crm])),
         ["ledger" | "budgets", ..] => one(Accounting),
@@ -236,7 +239,8 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "get_dashboard" => Some(Scope::In(Reports, &[Sales, Purchases])),
         "list_customer_timeline" => Some(Scope::In(Crm, &[Sales])),
         "prepare_payment_justification" => Some(Scope::In(Bank, &[Sales, Crm])),
-        "invoice_project" => Some(Scope::In(Sales, &[Projects])),
+        "invoice_project" => Some(Scope::In(Sales, &[Projects, Purchases])),
+        "list_projects" | "get_project" | "create_project" => Some(Scope::In(Projects, &[Sales, Purchases])),
         "list_expenses" | "create_expense" | "update_expense" | "delete_expense" => one(Purchases),
         "get_vat_return" | "get_tax_deadlines" | "request_tax_review" | "approve_tax_return" => one(Tax),
         "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
@@ -401,6 +405,9 @@ mod tests {
         assert!(!route_allowed(&no_sales, &Method::GET, &path("history/invoices/x")));
         assert!(!route_allowed(&no_sales, &Method::GET, &path("dashboard")));
         assert!(!route_allowed(&no_sales, &Method::GET, &path("customers/x/timeline")));
+        assert!(!route_allowed(&no_sales, &Method::GET, &path("projects/x")), "a project shows its invoices");
+        assert!(route_allowed(&no_sales, &Method::GET, &path("timesheet")), "time tracking shows none");
+        assert_eq!(tool_scope("get_project"), Some(Scope::In(Area::Projects, &[Area::Sales, Area::Purchases])));
         let no_team = limits_of(&[(Area::Team, Level::None), (Area::Settings, Level::None)]);
         assert!(route_allowed(&no_team, &Method::GET, &path("members")), "names for pickers");
         assert!(!route_allowed(&no_team, &Method::GET, &path("members/x/access")));

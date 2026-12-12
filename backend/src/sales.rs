@@ -730,7 +730,7 @@ async fn invoice_pdf(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
-    let s = invoices::load_any(&st, &ctx, id).await?;
+    let s = invoices::load_any(&st, &ctx, id, false).await?;
     pdf_response(invoice_print(&st, &ctx, &s).await?).await
 }
 
@@ -744,11 +744,25 @@ async fn quote_pdf(
 }
 
 /// A document as its customer may see it (a share link's snapshot): staff-only fields out, the contact's
-/// notes, the payment provider's state and errors, refund handling, e-invoice messages.
+/// notes, the payment provider's state and errors, refund handling, e-invoice messages, and a margin-scheme
+/// sale's purchase prices and margin VAT (Executive Regulation Art. 29(7): the buyer is shown no VAT).
 fn for_customer(mut json: Value) -> Value {
     let o = json.as_object_mut().expect("document is an object");
-    for k in ["created_by", "online_refunds", "expense_id", "imported_cutover", "location_id"] {
+    for k in ["created_by", "online_refunds", "expense_id", "imported_cutover", "location_id", "margin_confirmed"] {
         o.remove(k);
+    }
+    for line in o.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut)
+    {
+        line.remove("purchase_price");
+    }
+    if let Some(t) = o.get_mut("totals").and_then(Value::as_object_mut) {
+        t.remove("margin_vat");
+        t.remove("margin_vat_aed");
+        for l in t.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut)
+        {
+            l.remove("margin_vat");
+            l.remove("margin_vat_aed");
+        }
     }
     for party in ["customer", "principal"] {
         if let Some(p) = o.get_mut(party).and_then(Value::as_object_mut) {

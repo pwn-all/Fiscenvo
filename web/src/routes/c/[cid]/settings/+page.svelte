@@ -27,6 +27,7 @@
 	import Pager from '#lib/components/Pager.svelte';
 	import SecurityEvents from '#lib/components/SecurityEvents.svelte';
 	import { paginate } from '#lib/paging.ts';
+	import { AREAS } from '#lib/access.ts';
 
 	import SmtpSettings from '#lib/components/SmtpSettings.svelte';
 	import AgentSettings from '#lib/components/AgentSettings.svelte';
@@ -49,9 +50,12 @@
 	// Company settings need the settings area (docs/SECURITY-MODEL.md "Access per area"); the tax tab, the tax area.
 	const manage = $derived(isAdmin() && level('settings') === 'full');
 	const manageTax = $derived(isAdmin() && level('tax') === 'full');
+	// Management packs span every area, as custom reports do.
+	const managePacks = $derived(manage && AREAS.every((a) => level(a) !== 'none'));
 	// An employee, or a member without the settings area, has only their own security settings and preferences here.
 	const personal = isEmployee() || level('settings') === 'none';
-	let tab = $state<Tab>(personal ? (page.url.searchParams.get('tab') === 'preferences' ? 'preferences' : 'security') : (page.url.searchParams.get('tab') as Tab) || 'company');
+	const asked = page.url.searchParams.get('tab') as Tab | null;
+	let tab = $state<Tab>(personal ? (asked === 'preferences' ? 'preferences' : 'security') : asked && (asked !== 'tax' || level('tax') !== 'none') ? asked : 'company');
 	let tabBar = $state<HTMLElement>();
 	// The bar scrolls sideways on narrow screens: keep the open tab in sight.
 	$effect(() => {
@@ -252,7 +256,7 @@
 		{ id: 'payments', label: t('set.tab_payments') },
 		{ id: 'tax', label: t('set.tab_tax') },
 		{ id: 'ai', label: t('set.tab_ai') },
-		...(manage ? [{ id: 'packs' as const, label: t('mp.tab') }] : []),
+		...(managePacks ? [{ id: 'packs' as const, label: t('mp.tab') }] : []),
 		{ id: 'integrations', label: t('intg.tab') },
 		...(manage ? [{ id: 'services' as const, label: t('svc.tab') }] : []),
 		...(manage ? [{ id: 'plugins' as const, label: t('plg.tab') }] : []),
@@ -394,7 +398,7 @@
 			</div>
 		{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
 	{:else if tab === 'packs'}
-		{#if manage}<ReportPacks {cid} />{:else}<div class="alert">{t('mp.admin_only')}</div>{/if}
+		{#if managePacks}<ReportPacks {cid} />{:else}<div class="alert">{t('mp.admin_only')}</div>{/if}
 	{:else if tab === 'integrations'}
 		<div class="stack loose">
 			<Integrations {cid} />

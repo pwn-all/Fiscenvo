@@ -44,6 +44,15 @@ export function areaOf(path: string): Area | null {
 	return Object.hasOwn(PAGES, seg) ? PAGES[seg]! : null;
 }
 
+// Pages that also show other areas' records need a view of those (`access::route_scope`).
+const ALSO: Record<string, Area[]> = { '': ['sales', 'purchases'], projects: ['sales', 'purchases'] };
+
+/** Every area a page needs: its own, and those whose records it shows; none for pages every member reaches. */
+export function areasOf(path: string): Area[] {
+	const own = areaOf(path);
+	return own ? [own, ...(ALSO[path.split('/')[3] ?? ''] ?? [])] : [];
+}
+
 /** The levels an owner or admin can choose for an area: the role's own, then everything below it; payroll
  * closed by the role (accountant, viewer) can be raised to its totals in the books. */
 export const choices = (area: Area, roleLevel: Level): Level[] =>

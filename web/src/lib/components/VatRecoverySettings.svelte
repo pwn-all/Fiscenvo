@@ -3,7 +3,7 @@
 	// (docs/TAX-FILING.md "Partial exemption"). Admins edit; everyone else reads the status.
 	import { onMount } from 'svelte';
 	import { get, put } from '#lib/api.ts';
-	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
 	import { isDate } from '#lib/validators.ts';
@@ -112,7 +112,7 @@
 
 {#if saved}
 	<SetupCard id="vat-recovery" icon="receipt" title={t('vr.title')} {status} done={saved.exempt_supplies} bind:open>
-		{#if !isAdmin()}
+		{#if !isAdmin() || level('tax') !== 'full'}
 			<p class="muted small">{status}</p>
 		{:else}
 			<Stepper steps={STEPS.map((k, i) => ({ label: t(k), done: i + 1 < step, disabled: form.exempt !== 'yes' && i === 1 }))} current={step} onpick={jump} />

@@ -141,7 +141,9 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   from the map is refused to a restricted member, and a unit test fails when a route in the source has no
   area. The role checks in the handlers still apply on top.
 - **Every way in.** API tokens and OAuth/MCP connections act as their member, so the same restrictions
-  apply to them. Agent and MCP tools have areas too (`access::tool_scope`, a test checks every tool):
+  apply to them. Creating one is the settings area of every company it is granted
+  (`integrations::grant_targets`), not only of the company the request names. Agent and MCP tools have
+  areas too (`access::tool_scope`, a test checks every tool):
   the in-app assistant is not offered a restricted tool, MCP and plugins refuse to run one, and plugin
   grants carry the granting member's restrictions as of each run. Messenger links, calls and AI outreach
   open the member's context, so their tools follow.
@@ -149,8 +151,17 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   archive, migration), custom reports and management packs need every area visible. The trash, the
   amendment history and the notification bell show only the areas the member reaches; the dashboard needs
   sales and purchases, the FTA Audit File sales, purchases and accounting, the practice view's figures
-  sales, purchases, tax and bank, a consolidation group accounting in every member. Restricted members
-  receive no management packs, and their visits do not run the company's automation.
+  sales, purchases, tax and bank, a consolidation group accounting in every member, and a project (its
+  invoices, expenses and profit) sales and purchases; time entries, the timer and the timesheet need only
+  projects. Without the team area the member list (`GET members`, for pickers) gives names only.
+  Restricted members receive no management packs, and their visits do not run the company's automation,
+  except an admin whose only restriction is payroll (automation touches no payroll).
+- **Records written through another area.** A write that changes another area's records needs full
+  access there too: a self-billed invoice is our purchase, so creating, editing, issuing, submitting or
+  deleting one also needs purchases (reading it, and the self-billed list, a view of purchases); bank
+  reconciliation that records or removes invoice payments needs sales, and one that creates, matches or
+  settles expenses or expense claims needs purchases (`bank::need_areas`, for the app, the assistant and
+  bank rules alike).
 - **Audited, immediate.** A change is audited as `member.access_changed` with the member's id, role and
   the stored levels only. Restrictions are read from the membership on each request, so a change applies
   to the next request, including requests through existing tokens.

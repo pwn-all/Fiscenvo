@@ -363,9 +363,17 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored
     fetch(st, ctx, id, false).await
 }
 
-/// A sales document or a self-billed invoice.
-pub async fn load_any(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
-    fetch(st, ctx, id, true).await
+/// A sales document or a self-billed invoice; `write`: the caller changes it.
+pub async fn load_any(st: &AppState, ctx: &CompanyCtx, id: Uuid, write: bool) -> AppResult<Stored> {
+    let s = fetch(st, ctx, id, true).await?;
+    need_purchases(ctx, &s.kind, write)?;
+    Ok(s)
+}
+
+/// A self-billed invoice is our purchase (docs/E-INVOICING.md "Self-billing"): beyond the sales area of its
+/// routes, it needs the purchases area too (`access.rs`).
+fn need_purchases(ctx: &CompanyCtx, kind: &str, write: bool) -> AppResult<()> {
+    if kind == "self_billed" { ctx.need(crate::access::Area::Purchases, write) } else { Ok(()) }
 }
 
 async fn fetch(st: &AppState, ctx: &CompanyCtx, id: Uuid, self_billed: bool) -> AppResult<Stored> {
@@ -433,7 +441,7 @@ async fn store_einvoice(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, state: 
         s.doc.einvoice = state.clone();
         match save(st, ctx, s).await {
             Err(AppError::Api { code: "invoice_changed", .. }) => {
-                *s = load_any(st, ctx, s.id).await?;
+                *s = load_any(st, ctx, s.id, true).await?;
                 // Another submit or refresh recorded a newer answer meanwhile (even with the same status,
                 // its reference may be newer): keep it.
                 if s.doc.einvoice != from {
@@ -755,7 +763,9 @@ struct ListQuery {
 }
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
-    let all = load_kinds(&st, &ctx, q.kind.as_deref() == Some("self_billed")).await?;
+    let self_billed = q.kind.as_deref() == Some("self_billed");
+    need_purchases(&ctx, q.kind.as_deref().unwrap_or_default(), false)?;
+    let all = load_kinds(&st, &ctx, self_billed).await?;
     let (customers, today) = (customer_map(&st, &ctx).await?, today());
     Ok(Json(
         all.iter()
@@ -770,7 +780,7 @@ async fn read(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
-    let mut s = load_any(&st, &ctx, id).await?;
+    let mut s = load_any(&st, &ctx, id, false).await?;
     // Pick up card payments made through the invoice's payment link (at most once a minute).
     if let Err(e) = crate::payments::sync_one(&st, &ctx, &mut s, false).await {
         tracing::warn!("payment link sync failed for invoice {id}: {e:?}");
@@ -788,7 +798,7 @@ async fn read(
         Ok(false)
     };
     match synced {
-        Ok(true) => s = load_any(&st, &ctx, id).await?,
+        Ok(true) => s = load_any(&st, &ctx, id, false).await?,
         Ok(false) => {}
         Err(e) => tracing::warn!("refund check failed for invoice {id}: {e:?}"),
     }
@@ -822,6 +832,7 @@ pub async fn insert_draft_in(
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
     validate(&input)?;
+    need_purchases(ctx, &input.kind, true)?;
     // On the caller's connection: asking the pool for a second one while holding the run's row lock can
     // starve the pool when many companies automate at once.
     let exists: bool = sqlx::query_scalar(
@@ -860,6 +871,7 @@ async fn vat_rate(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> 
 pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput) -> AppResult<(Stored, Customer)> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
+    need_purchases(ctx, &input.kind, true)?;
     let fx_source = vat_rate(st, ctx, &mut input).await?;
     validate(&input)?;
     let customer = customers::load(&st.db, ctx, input.customer_id.unwrap())
@@ -902,7 +914,7 @@ pub async fn update(
     normalize(&mut input);
     let fx_source = vat_rate(&st, &ctx, &mut input).await?;
     validate(&input)?;
-    let mut s = load_any(&st, &ctx, id).await?;
+    let mut s = load_any(&st, &ctx, id, true).await?;
     if s.issued() {
         return Err(AppError::conflict("conflict", "Issued documents cannot be edited; issue a credit note instead"));
     }
@@ -925,7 +937,7 @@ pub async fn remove(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    if load_any(&st, &ctx, id).await?.issued() {
+    if load_any(&st, &ctx, id, true).await?.issued() {
         return Err(AppError::conflict("conflict", "Only drafts can be deleted"));
     }
     crate::trash::move_to_trash(&st, &ctx, "invoice", id).await?;
@@ -952,7 +964,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
 /// Credit notes always use the credit note series.
 pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: Option<&str>) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
-    let mut s = load_any(st, ctx, id).await?;
+    let mut s = load_any(st, ctx, id, true).await?;
     if s.issued() {
         return Err(AppError::conflict("conflict", "Already issued"));
     }
@@ -1546,7 +1558,7 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
 }
 
 async fn xml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
-    let s = load_any(&st, &ctx, id).await?;
+    let s = load_any(&st, &ctx, id, false).await?;
     if !s.issued() {
         return Err(AppError::conflict("conflict", "Only issued documents have an e-invoice"));
     }
@@ -1570,7 +1582,7 @@ pub async fn submit(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut s = load_any(&st, &ctx, id).await?;
+    let mut s = load_any(&st, &ctx, id, true).await?;
     if !s.issued() {
         return Err(AppError::conflict("conflict", "Issue the document before submitting it"));
     }
@@ -1601,7 +1613,7 @@ async fn refresh(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut s = load_any(&st, &ctx, id).await?;
+    let mut s = load_any(&st, &ctx, id, true).await?;
     let asp_ref = s.doc.einvoice.asp_ref.clone().ok_or_else(|| AppError::conflict("conflict", "Not submitted yet"))?;
     let settings = load_asp(&st, &ctx).await?;
     let state = asp::status(&st, &settings, &asp_ref).await?;

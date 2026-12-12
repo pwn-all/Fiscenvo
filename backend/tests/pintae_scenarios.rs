@@ -65,13 +65,28 @@ fn contact(name: &str, trn: Option<&str>) -> Value {
             "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })
 }
 
+/// What a share link's visitor decrypts: the snapshot from `/api/share/{id}`, with the key in the URL fragment.
+async fn open_share(app: &Router, url: &str) -> Value {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let (path, key) = url.split_once('#').unwrap();
+    let id = path.rsplit('/').next().unwrap();
+    let (status, body) = Browser::new(app).call("GET", &format!("/api/share/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let b64 = |v: &Value| crypto::b64u_decode(v.as_str().unwrap()).unwrap();
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &crypto::b64u_decode(key).unwrap()).unwrap());
+    let mut data = b64(&body["data"]);
+    let nonce = Nonce::try_assume_unique_for_key(&b64(&body["nonce"])).unwrap();
+    let plain = key.open_in_place(nonce, Aad::from(format!("share:{id}").as_bytes()), &mut data).unwrap();
+    serde_json::from_slice(plain).unwrap()
+}
+
 async fn add_contact(ceo: &mut Browser, base: &str, body: Value) -> String {
     ceo.ok("POST", &format!("{base}/customers"), Some(body)).await["id"].as_str().unwrap().to_string()
 }
 
 #[tokio::test]
 async fn profit_margin_scheme_taxes_the_margin_and_shows_no_vat() {
-    let Some((_app, mut ceo, base)) = company("margin").await else { return };
+    let Some((app, mut ceo, base)) = company("margin").await else { return };
     let buyer = add_contact(&mut ceo, &base, contact("Oasis Motors", Some("100765432100003"))).await;
     let car = |desc: &str, price: &str, bought: Option<&str>| {
         json!({ "description": desc, "item_type": "G", "hs_code": "870323", "quantity": "1", "unit_code": "H87",
@@ -105,6 +120,13 @@ async fn profit_margin_scheme_taxes_the_margin_and_shows_no_vat() {
     assert_eq!(num(&saved["totals"]["margin_vat"]), dec("476.19"), "10,000 margin × 5/105; the loss owes nothing");
     let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
     assert_eq!((issued["status"].as_str(), issued["type_code"].as_str()), (Some("issued"), Some("380")));
+    // Its share link gives the buyer neither our purchase prices nor the margin VAT (Art. 29(7)).
+    let link = ceo.ok("POST", &format!("{base}/invoices/{id}/share"), None).await;
+    let snap = open_share(&app, link["url"].as_str().unwrap()).await.to_string();
+    assert!(snap.contains("Used Nissan Patrol"), "{snap}");
+    for leak in ["purchase_price", "margin_vat", "margin_confirmed"] {
+        assert!(!snap.contains(leak), "{leak}: {snap}");
+    }
 
     // `N` without the margin flag is not a category of its own.
     let wrong = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2027-01-10",

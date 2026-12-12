@@ -197,6 +197,8 @@ async fn access_per_area() {
     assert!(restricted(sara.call("POST", &format!("{base}/export"), Some(json!({}))).await));
     assert_eq!(sara.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
     assert_eq!(sara.call("GET", &format!("{base}/dashboard"), None).await.0, StatusCode::OK);
+    // Closed payroll pages are no restriction for automation, which never touches payroll (review grok#5).
+    assert_ne!(sara.ok("POST", &format!("{base}/automation/run"), None).await["skipped"], "access");
 
     // --- API tokens, MCP and the in-app agent act with the member's access ---------------------------
     ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
@@ -270,4 +272,97 @@ async fn access_per_area() {
         let (status, err) = omar.call("GET", &format!("{base}/{path}"), None).await;
         assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "{path}");
     }
+
+    // --- Records of another area, read or written through this one ----------------------------------
+    let set = |limits: Value| json!({ "access": limits });
+    ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "team": "none", "purchases": "view" })))).await;
+    // Without the team area the member list is names for pickers, nothing more.
+    let names = omar.ok("GET", &format!("{base}/members"), None).await;
+    assert!(names["members"].as_array().unwrap().iter().all(|m| m.as_object().unwrap().len() == 2), "{names}");
+    assert!(!names.to_string().contains('@'), "{names}");
+    assert!(ceo.ok("GET", &format!("{base}/members"), None).await.to_string().contains('@'));
+
+    // A self-billed invoice is a purchase: reading it needs the purchases area, changing it full access.
+    let supplier = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Copper", "legal_name": "Copper LLC", "trn": "100765432100003",
+                         "self_billing_agreed": "2026-01-01",
+                         "address": { "street": "x", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let self_billed = json!({ "kind": "self_billed", "customer_id": supplier["id"], "issue_date": "2026-06-01",
+        "payment_means": "42", "lines": [{ "description": "Scrap collection", "item_type": "S", "quantity": "1",
+                                           "unit_price": "1000", "tax_category": "S" }] });
+    let sb = ceo.ok("POST", &format!("{base}/invoices"), Some(self_billed.clone())).await;
+    let sb_path = format!("{base}/invoices/{}", sb["id"].as_str().unwrap());
+    assert_eq!(omar.call("GET", &sb_path, None).await.0, StatusCode::OK);
+    assert_eq!(omar.call("GET", &format!("{base}/invoices?kind=self_billed"), None).await.0, StatusCode::OK);
+    assert!(restricted(omar.call("POST", &format!("{base}/invoices"), Some(self_billed.clone())).await));
+    assert!(restricted(omar.call("PUT", &sb_path, Some(self_billed)).await));
+    assert!(restricted(omar.call("POST", &format!("{sb_path}/issue"), None).await));
+    assert!(restricted(omar.call("DELETE", &sb_path, None).await));
+
+    // Reconciling a bank line writes the documents it links: an expense needs purchases, an invoice sales.
+    let account = ceo.ok("GET", &format!("{base}/bank/accounts"), None).await["accounts"][0]["id"].clone();
+    let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n\
+                     15/11/2026;CAREEM RIDES;Q1;52.50;\n16/11/2026;TRANSFER FROM CLIENT;Q2;;105.00\n";
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", account.as_str().unwrap()),
+        Some(json!({ "content": statement, "filename": "statement" })),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions?status=unmatched"), None).await;
+    let line = |r: &str| {
+        let items = lines["items"].as_array().unwrap();
+        format!(
+            "{base}/bank/transactions/{}",
+            items.iter().find(|t| t["reference"] == r).unwrap()["id"].as_str().unwrap()
+        )
+    };
+    let rides = json!({ "date": "2026-11-15", "supplier_name": "Careem", "description": "Rides", "category": "travel",
+                        "currency": "AED", "net_amount": "50", "vat_amount": "2.50", "treatment": "standard" });
+    assert!(restricted(omar.call("POST", &format!("{}/expense", line("Q1")), Some(rides)).await));
+    let invoice = json!({ "kind": "invoice", "customer_id": customer_id, "issue_date": "2026-11-10", "currency": "AED",
+        "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_price": "100", "tax_category": "S" }] });
+    let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice)).await;
+    let inv_id = inv["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv_id}/issue"), None).await;
+    let pay = json!({ "links": [{ "kind": "invoice", "id": inv_id }] });
+    ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "sales": "view" })))).await;
+    assert!(restricted(omar.call("POST", &format!("{}/match", line("Q2")), Some(pay.clone())).await));
+    assert_eq!(ceo.ok("POST", &format!("{}/match", line("Q2")), Some(pay)).await["status"], "matched");
+    assert!(restricted(omar.call("POST", &format!("{}/reset", line("Q2")), None).await), "the payment stays");
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{inv_id}"), None).await["payment_status"], "paid");
+
+    // A project shows its invoices, expenses and profit: it needs sales and purchases; time tracking does not.
+    ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "sales": "none" })))).await;
+    assert!(restricted(omar.call("GET", &format!("{base}/projects"), None).await));
+    assert_eq!(omar.call("GET", &format!("{base}/time-entries"), None).await.0, StatusCode::OK);
+
+    // With purchases closed, a self-billed invoice is closed too, while sales stay open.
+    ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "purchases": "none" })))).await;
+    assert!(restricted(omar.call("GET", &sb_path, None).await));
+    assert!(restricted(omar.call("GET", &format!("{base}/invoices?kind=self_billed"), None).await));
+    assert_eq!(omar.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
+
+    // A token granted another company needs the settings area there too, as creating one there does.
+    let profile = json!({ "legal_name": "Falcon Two LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2",
+        "legal_id_authority": "DET", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let other = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"].clone();
+    let other_base = format!("/api/companies/{}", other.as_str().unwrap());
+    let invite = ceo
+        .ok(
+            "POST",
+            &format!("{other_base}/invitations"),
+            Some(json!({ "email": format!("omar-{run}@access.ae"), "role": "accountant" })),
+        )
+        .await;
+    omar.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    ceo.ok("PUT", &format!("{other_base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    ceo.ok("PUT", &format!("{other_base}/members/{omar_id}/access"), Some(set(json!({ "settings": "none" })))).await;
+    let both = json!({ "name": "Both", "scope": "read", "company_ids": [cid, other] });
+    assert!(restricted(omar.call("POST", &format!("{base}/tokens"), Some(both)).await));
 }

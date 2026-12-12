@@ -157,6 +157,8 @@ async fn grant_targets(st: &AppState, auth: &Auth, ids: &[Uuid]) -> AppResult<Ve
     for id in ids {
         let ctx = CompanyCtx::load(st, auth.clone(), id).await?;
         ctx.require(Role::Viewer)?; // a cashier's access is the till in the app, never a token
+        // Tokens are the settings area (`access.rs`), in every company granted as in the one of the request.
+        ctx.need(crate::access::Area::Settings, true)?;
         if !ctx.ai_enabled {
             return Err(AppError::field("company_ids", "ai_disabled"));
         }
