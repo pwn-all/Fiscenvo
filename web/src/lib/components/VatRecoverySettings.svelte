@@ -1,27 +1,33 @@
 <script lang="ts">
-	// Partial exemption, step by step: exempt supplies or not, an FTA-approved percentage, review
-	// (docs/TAX-FILING.md "Partial exemption"). Admins edit; everyone else reads the status.
+	// Partial exemption, step by step: exempt supplies or not, an FTA-approved percentage, tax years that end early
+	// and the actual use of a year, review (docs/TAX-FILING.md "Partial exemption"). Admins edit; everyone else reads
+	// the status.
 	import { onMount } from 'svelte';
 	import { get, put } from '#lib/api.ts';
 	import { fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
 	import { isDate } from '#lib/validators.ts';
-	import type { VatRecoverySettings } from '#lib/types.ts';
+	import type { ActualUseMethod, VatRecoverySettings, VatYearEndReason } from '#lib/types.ts';
 	import Field from './Field.svelte';
+	import Icon from './Icon.svelte';
 	import Picker from './Picker.svelte';
 	import SetupCard from './SetupCard.svelte';
 	import Stepper from './Stepper.svelte';
 
 	let { cid }: { cid: string } = $props();
 
-	const STEPS = ['vr.step_supplies', 'vr.step_approval', 'vr.step_review'] as const;
+	const STEPS = ['vr.step_supplies', 'vr.step_approval', 'vr.step_years', 'vr.step_review'] as const;
+	const REASONS: VatYearEndReason[] = ['deregistration', 'tax_group_joined', 'tax_group_left', 'business_transfer', 'fta'];
+	const METHODS: ActualUseMethod[] = ['outputs', 'transaction_count', 'floorspace', 'sectoral'];
 	let saved = $state<VatRecoverySettings | null>(null);
 	let open = $state(false);
 	let step = $state(1);
 	let busy = $state(false);
 	let errs = $state<Record<string, string>>({});
 	let form = $state({ exempt: 'no', kind: 'none', reference: '', percent: '', from: '', until: '' });
+	let yearEnds = $state<VatRecoverySettings['year_ends']>([]);
+	let actualUse = $state<{ year_end: string; method: ActualUseMethod; percent: string }[]>([]);
 
 	function reset(s: VatRecoverySettings) {
 		form = {
@@ -32,6 +38,8 @@
 			from: s.special?.from ?? '',
 			until: s.special?.until ?? ''
 		};
+		yearEnds = s.year_ends.map((y) => ({ ...y }));
+		actualUse = s.actual_use.map((a) => ({ ...a, percent: a.percent ?? '' }));
 	}
 
 	onMount(async () => {
@@ -72,6 +80,16 @@
 			else if (!form.from.endsWith('-01')) e['special.from'] = 'invalid';
 			if (form.until && (!isDate(form.until) || form.until < form.from)) e['special.until'] = 'out_of_range';
 		}
+		if (n === 3) {
+			yearEnds.forEach((y, i) => {
+				if (!isDate(y.date)) e[`year_ends.${i}.date`] = y.date ? 'invalid_date' : 'required';
+			});
+			if (form.exempt === 'yes')
+				actualUse.forEach((a, i) => {
+					if (!isDate(a.year_end)) e[`actual_use.${i}.year_end`] = a.year_end ? 'invalid_date' : 'required';
+					if (a.percent.trim() ? !/^\d{1,3}$/.test(a.percent.trim()) || Number(a.percent) > 100 : a.method !== 'outputs') e[`actual_use.${i}.percent`] = a.percent.trim() ? 'out_of_range' : 'required';
+				});
+		}
 		errs = e;
 		return !Object.keys(e).length;
 	}
@@ -79,7 +97,7 @@
 	function next() {
 		if (!check(step)) return;
 		// Only taxable supplies: there is nothing to approve.
-		step = form.exempt === 'yes' ? step + 1 : STEPS.length;
+		step = form.exempt !== 'yes' && step === 1 ? 3 : step + 1;
 	}
 
 	function jump(n: number) {
@@ -93,7 +111,10 @@
 				exempt_supplies: form.exempt === 'yes',
 				special: special
 					? { kind: form.kind as 'specified' | 'alternative', reference: form.reference.trim(), percent: form.percent.trim(), from: form.from, until: form.until || null }
-					: null
+					: null,
+				year_ends: yearEnds,
+				// Actual use only adjusts the recovery of a company with exempt supplies.
+				actual_use: form.exempt === 'yes' ? actualUse.map((a) => ({ ...a, percent: a.percent.trim() || null })) : []
 			};
 			saved = await put<VatRecoverySettings>(`/api/companies/${cid}/tax-settings/recovery`, body);
 			reset(saved);
@@ -104,6 +125,7 @@
 			errs = fieldErrors(e);
 			toastError(e);
 			if (Object.keys(errs).some((k) => k.startsWith('special.'))) step = 2;
+			else if (Object.keys(errs).some((k) => k.startsWith('year_ends') || k.startsWith('actual_use'))) step = 3;
 		} finally {
 			busy = false;
 		}
@@ -138,6 +160,30 @@
 							<Field id="vr-until" label={t('vr.until')} type="date" bind:value={form.until} optional hint={t('vr.until_hint')} error={errs['special.until']} />
 						</div>
 					{/if}
+				{:else if step === 3}
+					<p class="small muted">{t('vr.years_how')}</p>
+					<h3>{t('vr.year_ends')}</h3>
+					{#each yearEnds as y, i (i)}
+						<div class="row line">
+							<Field id="vr-ye-{i}" label={t('vr.year_end_date')} type="date" bind:value={y.date} error={errs[`year_ends.${i}.date`]} />
+							<Field id="vr-yr-{i}" label={t('vr.year_end_reason')} bind:value={y.reason} options={REASONS.map((r) => ({ value: r, label: t(`vr.reason.${r}`) }))} error={errs[`year_ends.${i}.reason`]} />
+							<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (yearEnds = yearEnds.filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
+						</div>
+					{/each}
+					<div><button type="button" class="btn" onclick={() => yearEnds.push({ date: '', reason: 'deregistration' })}><Icon name="plus" size={18} />{t('vr.add_year_end')}</button></div>
+					{#if form.exempt === 'yes'}
+						<h3>{t('vr.au_title')}</h3>
+						<p class="small muted">{t('vr.au_how')}</p>
+						{#each actualUse as a, i (i)}
+							<div class="row line">
+								<Field id="vr-au-{i}" label={t('vr.au_year_end')} type="date" bind:value={a.year_end} error={errs[`actual_use.${i}.year_end`]} />
+								<Field id="vr-am-{i}" label={t('vr.au_method')} bind:value={a.method} options={METHODS.map((m) => ({ value: m, label: t(`vr.au.${m}`) }))} error={errs[`actual_use.${i}.method`]} />
+								<Field id="vr-ap-{i}" label={t('vr.au_percent')} bind:value={a.percent} inputmode="numeric" dir="ltr" maxlength={3} optional={a.method === 'outputs'} error={errs[`actual_use.${i}.percent`]} />
+								<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (actualUse = actualUse.filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
+							</div>
+						{/each}
+						<div><button type="button" class="btn" onclick={() => actualUse.push({ year_end: '', method: 'outputs', percent: '' })}><Icon name="plus" size={18} />{t('vr.au_add')}</button></div>
+					{/if}
 				{:else}
 					<dl class="review">
 						<dt>{t('vr.q_exempt')}</dt>
@@ -154,10 +200,20 @@
 								<dd>{date(form.from)}{#if form.until} – {date(form.until)}{/if}</dd>
 							{/if}
 						{/if}
+						{#each yearEnds as y, i (i)}
+							<dt>{t('vr.year_ends')}</dt>
+							<dd>{date(y.date)} · {t(`vr.reason.${y.reason}`)}</dd>
+						{/each}
+						{#if form.exempt === 'yes'}
+							{#each actualUse as a, i (i)}
+								<dt>{t('vr.au_title')}</dt>
+								<dd>{date(a.year_end)} · {t(`vr.au.${a.method}`)}{#if a.percent.trim()} · {a.percent.trim()}%{/if}</dd>
+							{/each}
+						{/if}
 					</dl>
 				{/if}
 				<div class="row end">
-					{#if step > 1}<button type="button" class="btn" onclick={() => (step = form.exempt === 'yes' ? step - 1 : 1)}>{t('common.back')}</button>{/if}
+					{#if step > 1}<button type="button" class="btn" onclick={() => (step = form.exempt !== 'yes' && step === 3 ? 1 : step - 1)}>{t('common.back')}</button>{/if}
 					<button type="submit" class="btn primary" disabled={busy}>{step < STEPS.length ? t('common.next') : busy ? t('common.loading') : t('common.save')}</button>
 				</div>
 			</form>
@@ -177,5 +233,13 @@
 	}
 	.review dd {
 		margin: 0;
+	}
+	h3 {
+		margin: 0;
+		font-size: 1rem;
+	}
+	.line {
+		align-items: flex-end;
+		flex-wrap: wrap;
 	}
 </style>

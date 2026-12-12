@@ -56,8 +56,8 @@
 		f = next;
 		const a: Record<string, string> = { ...next.adjustments };
 		// Box 7 is entered in its VAT column: the form has no adjustment column there. Box 9's input is the
-		// manual part only: the yearly partial exemption correction is added by the server.
-		const washUp = next.vat?.recovery?.annual?.adjustment;
+		// manual part only: the partial exemption and capital assets adjustments are added by the server.
+		const washUp = next.vat?.recovery?.adjustment;
 		for (const b of next.vat?.boxes ?? []) {
 			const v = b.box === '7' ? b.vat : b.box === '9' && washUp ? '0.00' : b.adjustment;
 			if (VAT_ADJUSTABLE_BOXES.includes(b.box) && v !== null) a[b.box] ??= v;
@@ -102,7 +102,7 @@
 		{ title: 'fw.group_net', ids: ['12', '13', '14'] }
 	];
 	const payable = $derived(Number(f?.vat?.payable ?? 0));
-	const washUp = $derived(f?.vat?.recovery?.annual?.adjustment ?? null);
+	const washUp = $derived(Number(f?.vat?.recovery?.adjustment) ? f!.vat!.recovery!.adjustment : null);
 
 	async function act(name: string, fn: () => Promise<Filing | void>, msg?: string) {
 		busy = name;

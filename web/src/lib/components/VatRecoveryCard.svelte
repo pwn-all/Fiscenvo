@@ -45,10 +45,41 @@
 					<tr><td>{t('vr.annual_recovered')}</td><td class="num">{money(w.recovered)}</td></tr>
 					<tr><td>{t('vr.annual_recoverable', { percent: w.computed ? String(Number(w.percent)) : '—' })}</td><td class="num">{money(w.recoverable)}</td></tr>
 					<tr class="total"><td>{t('vr.annual_adjustment')}</td><td class="num">{money(w.adjustment)}</td></tr>
+					{#if w.actual_use}
+						{@const u = w.actual_use}
+						<tr><td>{t('vr.au_recoverable', { method: t(`vr.au.${u.method}`), percent: u.percent === null ? '—' : String(Number(u.percent)) })}</td><td class="num">{money(u.recoverable)}</td></tr>
+						<tr class="total"><td>{t('vr.au_adjustment', { threshold: money(u.threshold) })}</td><td class="num">{money(u.adjustment)}</td></tr>
+					{/if}
 				</tbody>
 			</table>
 		</div>
-		<p class="small muted">{t('vr.actual_use')}</p>
+		{#if !w.actual_use}<p class="small muted">{t('vr.actual_use')}</p>{/if}
+	{/if}
+
+	{#if r.capital_assets.length}
+		<h3>{t('vr.cas_section')}</h3>
+		<div class="table-wrap">
+			<table class="table">
+				<thead>
+					<tr><th>{t('lg.assets.name')}</th><th class="num">{t('vr.cas_w')}</th><th class="num">X</th><th class="num">Q</th><th class="num">{t('vr.cas_adjustment')}</th></tr>
+				</thead>
+				<tbody>
+					{#each r.capital_assets as c (c.asset_id + c.year)}
+						<tr>
+							<td>
+								{c.name}
+								<span class="hint block">{c.after_disposal ? t('vr.cas_after_disposal', { year: c.year, n: c.intervals }) : t('vr.cas_year', { year: c.year, n: c.intervals, from: date(c.year_start), to: date(c.year_end) })}</span>
+							</td>
+							<td class="num">{money(c.input_tax)}</td>
+							<td class="num">{Number(c.initial_percent)}%</td>
+							<td class="num">{Number(c.percent)}%</td>
+							<td class="num strong">{money(c.adjustment)}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
+		<p class="small muted">{t('vr.cas_how')}</p>
 	{/if}
 </section>
 

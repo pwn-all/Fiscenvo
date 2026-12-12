@@ -960,8 +960,36 @@ services), only the VAT on costs for your taxable supplies is recoverable.
 4. In the first return of each tax year, Fiscenvo recalculates the past year as a whole and puts the difference in
    **box 9, adjustment column**. Your own box 9 adjustment is added to it.
 
-If a calculation based on the actual use of your costs differs by more than AED 250,000 for the year, add that
-difference to box 9's adjustment yourself. The rules and sources are in TAX-FILING.md, "Partial exemption".
+**Tax years that end early.** Your tax year follows your VAT periods. If you deregister, join or leave a tax group,
+transfer your business, or the FTA sets another year end, open the same settings, go to the step **Tax years** and
+add the last day of the shortened year (the last day of a VAT period) with the reason. The yearly correction then
+covers the shorter year and goes in the first return after it; after deregistration it goes in your final return.
+
+**Actual use.** After a tax year, compare the standard result with a calculation that reflects the actual use of your
+shared costs, using one of the FTA's special methods (outputs, transaction count, floor space or sectors). In the
+step **Tax years**, add an actual use: the last day of the tax year, the method and the percentage it gives (for
+outputs, leave the percentage empty and Fiscenvo divides the year's taxable supplies by all supplies). When the two
+differ by more than AED 250,000 (less for a shorter year), Fiscenvo adds the difference to box 9's adjustment with
+the yearly correction, and the **Partial exemption** card shows both.
+
+**Capital assets scheme.** A business asset that costs AED 5,000,000 or more without VAT and lasts 5 years or more
+(10 for a building) is a capital asset: its VAT recovery is corrected each tax year for 5 years (10 for a building)
+when its use changes.
+
+1. Record it as a capital purchase (or add it in **Accounting → Fixed assets**), then open it in the fixed asset
+   register and tick **Under the VAT capital assets scheme**. The register suggests it when the cost and life
+   qualify. Tick **A building** for 10 years.
+2. For a purchase, the VAT on the asset and the percentage recovered in the first year come from the purchase. For
+   an asset added by hand, enter both.
+3. When the asset's use changes (for example a commercial building let as housing from year 3), add a **change of
+   use** from that year.
+4. If you sell or dispose of it before the end, say how the sale is taxed: the remaining years count as that use,
+   and their correction goes in the return of the sale.
+
+Each year's correction (a tenth or a fifth of the VAT, times the change in the recovery percentage) is added to box
+9's adjustment in the first return of the next tax year and listed in the **Partial exemption** card; the ledger
+books it on the same day. The rules and sources are in TAX-FILING.md, "Partial exemption" and "Capital assets
+scheme".
 
 ---
 

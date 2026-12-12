@@ -1020,8 +1020,16 @@ type TaxSettings = {
 Input VAT recovery (partial exemption, sealed), `GET/PUT /api/companies/:cid/tax-settings/recovery` (PUT admin+,
 API tokens need `full`): `{ exempt_supplies: boolean; special: null | { kind: "specified" | "alternative";
 reference: string; percent: string /* whole number 0..100 */; from: string /* the 1st of a month */; until?: string
-| null } }`. `422` field errors on `special.*`; `special.from: period_locked` when the change would alter a filed VAT
-period or closed books. Kept in the `tax_settings` history; audited as `tax.recovery_updated`. See
+| null }; year_ends: { date: string /* last day of a VAT period */; reason: "deregistration" | "tax_group_joined" |
+"tax_group_left" | "business_transfer" | "fta" }[]; actual_use: { year_end: string /* last day of a tax year */;
+method: "outputs" | "transaction_count" | "floorspace" | "sectoral"; percent?: string | null /* whole number; empty
+with "outputs": taxable over all supplies of the year */ }[] }`. `422` field errors on `special.*`,
+`year_ends.N.date` (`invalid_date`, `not_period_end`, `duplicate`), `year_ends.N.reason`, `actual_use.N.year_end`
+(`invalid_date`, `not_year_end`, `duplicate`), `actual_use.N.method`, `actual_use.N.percent` (`required`,
+`out_of_range`, `invalid_decimal`), `year_ends` / `actual_use: too_many` (more than 50); `special.from`, `year_ends`
+or `actual_use: period_locked` when the change would alter a filed VAT period or closed books; `409 not_configured`
+when year ends or actual use are sent before the VAT calendar is set. Kept in the `tax_settings` history; audited as
+`tax.recovery_updated` (with the counts of year ends and actual uses). See
 [TAX-FILING.md](TAX-FILING.md#partial-exemption).
 
 Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/filing-provider`:
@@ -1087,7 +1095,11 @@ type Filing = {
     // ("standard" | "specified" | "alternative", reference), basis ("input_tax" | "supplies"), input_tax
     // { taxable, exempt, residual, residual_box10 }, supplies { taxable, total, capital_assets } | null, percent,
     // computed, recoverable, recoverable_box10, and annual: the yearly correction in box 9's adjustment column
-    // ({ year_start, year_end, basis, input_tax, supplies, percent, computed, recovered, recoverable, adjustment }) | null
+    // ({ year_start, year_end, basis, input_tax, supplies, percent, computed, recovered, recoverable, adjustment,
+    // actual_use: { method, percent, recoverable, threshold, adjustment } | null }) | null, capital_assets: the capital
+    // assets scheme years it reports ([{ asset_id, name, year, intervals, year_start, year_end, input_tax,
+    // initial_percent, percent, after_disposal, adjustment }]), and adjustment: all of them, box 9's computed adjustment.
+    // Also present (without exempt supplies) when the period reports a capital assets scheme year.
     recovery?: object;
   };
   ct?: {

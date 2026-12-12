@@ -428,7 +428,15 @@ pub async fn load_range(
     from: Option<Date>,
     to: Option<Date>,
 ) -> AppResult<Vec<StoredExpense>> {
-    load(&st.db, ctx, from, to, false).await
+    load(&st.db, ctx, from, to, false, None).await
+}
+
+/// Booked expenses with these ids, whatever their date (the purchases behind fixed assets).
+pub async fn load_ids(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<Vec<StoredExpense>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    load(&st.db, ctx, None, None, false, Some(ids)).await
 }
 
 /// Every expense, including those pending approval or rejected (lists, backups).
@@ -438,7 +446,7 @@ pub async fn load_range_all(
     from: Option<Date>,
     to: Option<Date>,
 ) -> AppResult<Vec<StoredExpense>> {
-    load(&st.db, ctx, from, to, true).await
+    load(&st.db, ctx, from, to, true, None).await
 }
 
 async fn load(
@@ -447,15 +455,17 @@ async fn load(
     from: Option<Date>,
     to: Option<Date>,
     all: bool,
+    ids: Option<&[Uuid]>,
 ) -> AppResult<Vec<StoredExpense>> {
     let rows = sqlx::query(
         "SELECT id, data, attachment_type, approval, ever_booked, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND ($4 OR approval IS NULL) \
-         AND ($2::date IS NULL OR date >= $2) AND ($3::date IS NULL OR date <= $3) ORDER BY date DESC, created_at DESC"
+         AND ($2::date IS NULL OR date >= $2) AND ($3::date IS NULL OR date <= $3) AND ($5::uuid[] IS NULL OR id = ANY($5)) ORDER BY date DESC, created_at DESC"
     )
     .bind(ctx.id)
     .bind(from)
     .bind(to)
     .bind(all)
+    .bind(ids)
     .fetch_all(db)
     .await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
@@ -524,7 +534,7 @@ async fn ensure_not_recorded(
         .execute(&mut *tx)
         .await?;
     // On the lock's own connection: saves waiting for the lock may hold every other one of the pool.
-    let all = load(tx, ctx, None, None, true).await?;
+    let all = load(tx, ctx, None, None, true, None).await?;
     if all.iter().any(|e| Some(e.id) != except && same_document(document_of(d), document_of(&e.data))) {
         return Err(AppError::conflict(
             "duplicate",

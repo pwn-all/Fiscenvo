@@ -803,6 +803,8 @@ pub struct AssetData {
     pub disposed: Option<String>,
     pub proceeds: Option<Decimal>,
     pub notes: Option<String>,
+    /// Under the capital assets scheme (docs/TAX-FILING.md "Capital assets scheme").
+    pub capital_scheme: Option<crate::recovery::CapitalScheme>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -821,6 +823,7 @@ pub struct Asset {
     pub disposed: Option<Date>,
     pub proceeds: Decimal,
     pub notes: Option<String>,
+    pub capital_scheme: Option<crate::recovery::CapitalScheme>,
 }
 
 /// Straight-line monthly depreciation from the month of acquisition, dated at month ends; the last
@@ -946,9 +949,77 @@ fn disposals(assets: &[Asset]) -> Vec<(Date, Decimal)> {
     assets.iter().filter_map(|a| Some((a.disposed?, a.proceeds))).collect()
 }
 
-pub(crate) async fn capital_disposals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Date, Decimal)>> {
-    let expenses = expenses::load_range(st, ctx, None, None).await?;
-    Ok(disposals(&assets(&load_assets(st, ctx).await?, &expenses)))
+/// The register's assets under the capital assets scheme, W and Year 1's use taken from their purchase unless entered.
+fn capital(assets: &[Asset], expenses: &[StoredExpense]) -> Vec<crate::recovery::CapitalAsset> {
+    assets
+        .iter()
+        .filter_map(|a| {
+            let scheme = a.capital_scheme.clone()?;
+            let purchase = expenses.iter().find(|e| a.source == "expense" && e.id == a.id);
+            Some(crate::recovery::CapitalAsset {
+                id: a.id,
+                name: a.name.clone(),
+                first_use: opt_day(&scheme.first_use).unwrap_or(a.acquired),
+                input_tax: scheme
+                    .input_tax
+                    .or_else(|| purchase.map(|e| e.data.claimable_vat_aed()))
+                    .unwrap_or_default(),
+                attribution: purchase.map(|e| e.data.attribution.clone()),
+                disposed: a.disposed,
+                scheme,
+            })
+        })
+        .collect()
+}
+
+/// The expenses of `[from, to]`, the assets sold and the assets under the capital assets scheme, for `recovery::Docs`.
+pub(crate) type RecoverySources = (Vec<StoredExpense>, Vec<(Date, Decimal)>, Vec<crate::recovery::CapitalAsset>);
+
+pub(crate) async fn recovery_sources(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+) -> AppResult<RecoverySources> {
+    let expenses = expenses::load_range(st, ctx, Some(from), Some(to)).await?;
+    let stored = load_assets(st, ctx).await?;
+    // Only a register entry carries a disposal or the scheme: just the purchases behind those, whatever their date.
+    let ids: Vec<Uuid> = stored
+        .iter()
+        .filter(|s| s.data.disposed.is_some() || s.data.capital_scheme.is_some())
+        .filter_map(|s| s.expense_id)
+        .collect();
+    let purchases = expenses::load_ids(st, ctx, &ids).await?;
+    let register = assets(&stored, &purchases);
+    let (disposals, capital) = (disposals(&register), capital(&register, &purchases));
+    Ok((expenses, disposals, capital))
+}
+
+/// `409 period_locked` when replacing the register `before` with `after` would change an input tax entry
+/// (`recovery::postings`: the capital assets scheme and asset sales) dated in a closed period.
+async fn ensure_recovery_unlocked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    expenses: &[StoredExpense],
+    before: &[Asset],
+    after: &[Asset],
+) -> AppResult<()> {
+    let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(()) };
+    let s = crate::recovery::load(st, ctx).await?;
+    let invoices: Vec<Stored> = invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect();
+    let entries = |register: &[Asset]| -> std::collections::BTreeSet<(Date, String)> {
+        let (disposals, capital) = (disposals(register), capital(register, expenses));
+        let docs = crate::recovery::Docs {
+            invoices: invoices.iter().collect(),
+            expenses,
+            disposals: &disposals,
+            capital: &capital,
+        };
+        let postings = crate::recovery::postings(&s, &cal, &docs, crate::filings::today());
+        postings.into_iter().map(|p| (p.date, format!("{:?}", p.lines))).collect()
+    };
+    let (old, new) = (entries(before), entries(after));
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, old.symmetric_difference(&new).map(|e| e.0)).await
 }
 
 /// The register: manual assets plus every capitalised expense (with its overlay, if any).
@@ -980,6 +1051,7 @@ fn manual_asset(id: Uuid, d: &AssetData) -> Option<Asset> {
         disposed: opt_day(&d.disposed),
         proceeds: d.proceeds.unwrap_or_default(),
         notes: d.notes.clone(),
+        capital_scheme: d.capital_scheme.clone(),
     })
 }
 
@@ -999,6 +1071,7 @@ fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset
         disposed: overlay.and_then(|o| opt_day(&o.disposed)),
         proceeds: overlay.and_then(|o| o.proceeds).unwrap_or_default(),
         notes: overlay.and_then(|o| o.notes.clone()),
+        capital_scheme: overlay.and_then(|o| o.capital_scheme.clone()),
     })
 }
 
@@ -1170,9 +1243,10 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     out.extend(src.journals.iter().filter_map(journal_posting));
     out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
     if let Some((cal, s)) = src.recovery.as_deref() {
-        let disposals = disposals(&register);
+        let (disposals, capital) = (disposals(&register), capital(&register, &src.expenses));
         let invoices = src.invoices.iter().collect();
-        let docs = crate::recovery::Docs { invoices, expenses: &src.expenses, disposals: &disposals };
+        let docs =
+            crate::recovery::Docs { invoices, expenses: &src.expenses, disposals: &disposals, capital: &capital };
         out.extend(crate::recovery::postings(s, cal, &docs, crate::filings::today()));
     }
     out.sort_by_key(|p| p.date);
@@ -1995,7 +2069,8 @@ async fn list_assets(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
     Ok(Json(assets(&load_assets(&st, &ctx).await?, &expenses).iter().map(|a| asset_json(a, today)).collect()))
 }
 
-fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal)>) -> AppResult<()> {
+/// `linked`: the acquisition date, cost and use (`ATTRIBUTIONS`) of the capitalised purchase an overlay belongs to.
+fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal, &str)>) -> AppResult<()> {
     let mut e = Errors::default();
     let max = Decimal::from(1_000_000_000_000_i64);
     let (acquired, cost) = match linked {
@@ -2029,6 +2104,9 @@ fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal)>)
         e.decimal("proceeds", a.proceeds.unwrap_or_default(), Decimal::ZERO, max, 2);
     }
     e.opt_text("notes", &a.notes, 1000);
+    if let Some(c) = &a.capital_scheme {
+        c.validate(&mut e, acquired, linked.map(|l| l.2), a.disposed.is_some());
+    }
     e.finish()
 }
 
@@ -2038,7 +2116,14 @@ async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -
     }
     validate_asset(&a, &Chart::load(st, ctx).await?, None)?;
     let id = Uuid::now_v7();
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(None, manual_asset(id, &a).as_ref())).await?;
+    let asset = manual_asset(id, &a);
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(None, asset.as_ref())).await?;
+    if a.capital_scheme.is_some() {
+        let expenses = expenses::load_range(st, ctx, None, None).await?;
+        let before = assets(&load_assets(st, ctx).await?, &expenses);
+        let after: Vec<Asset> = before.iter().cloned().chain(asset).collect();
+        ensure_recovery_unlocked(st, ctx, &expenses, &before, &after).await?;
+    }
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO fixed_assets (id, company_id, data) VALUES ($1, $2, $3)")
         .bind(id)
@@ -2077,13 +2162,19 @@ async fn update_asset(
     } else {
         let e = expenses.iter().find(|e| e.id == id && e.data.capitalize).ok_or_else(AppError::not_found)?;
         let acquired = v::parse_date(&e.data.date).ok_or_else(AppError::not_found)?;
-        validate_asset(&a, &chart, Some((acquired, expense_cost(e))))?;
+        validate_asset(&a, &chart, Some((acquired, expense_cost(e), e.data.attribution.as_str())))?;
         let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
         (row, Some(id), expense_asset(e, Some(&a)))
     };
     // Acquisition, depreciation and disposal dated in a filed VAT period or closed books stay as they were.
-    let before_asset = assets(&stored, &expenses).into_iter().find(|x| x.id == id);
+    let register = assets(&stored, &expenses);
+    let before_asset = register.iter().find(|x| x.id == id).cloned();
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(before_asset.as_ref(), after.as_ref())).await?;
+    // So do the capital assets scheme adjustments of the asset (and the input tax figures its sale changes).
+    if before_asset.as_ref().is_some_and(|b| b.capital_scheme.is_some()) || a.capital_scheme.is_some() {
+        let next: Vec<Asset> = register.iter().filter(|x| x.id != id).cloned().chain(after.clone()).collect();
+        ensure_recovery_unlocked(&st, &ctx, &expenses, &register, &next).await?;
+    }
     let before = stored.iter().find(|s| s.id == row_id).map(|s| &s.data);
     let mut tx = ctx.begin(&st.db).await?;
     // Under the asset id the register shows (the expense id for a capitalised expense).
@@ -2781,6 +2872,7 @@ mod tests {
             disposed: None,
             proceeds: Decimal::ZERO,
             notes: None,
+            capital_scheme: None,
         };
         let s = depreciation(&a);
         assert_eq!(s.len(), 36);
