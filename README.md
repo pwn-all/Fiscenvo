@@ -333,9 +333,12 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - A **mandatory 30-day trash** for customers, drafts, expenses and documents: restore anytime, purged
   automatically. An expense that was already in the books is voided instead and kept with its history,
   as UAE record keeping requires.
-- **Import/export:** full JSON backup (it holds decrypted data, so it asks for your password; store it safely), CSV exports, and
-  import of customers and expenses from **Zoho Books, QuickBooks, Xero** or any spreadsheet, with column
-  mapping and a dry run.
+- **Full backup and restore:** every module and file of a company as AES-256 encrypted zip parts of the
+  size you choose (100 MB to 1 GB, opened by 7-Zip, WinZip or Keka with your backup password), with a
+  manifest of SHA-256 checksums and an HMAC; restore checks every part and file, then brings everything
+  back into a new company with the same numbers, books and VAT figures ([details](docs/BACKUP.md)).
+- **Import/export:** CSV exports, and import of customers and expenses from **Zoho Books, QuickBooks, Xero**
+  or any spreadsheet, with column mapping and a dry run.
 
 **Company setup and teams**
 
@@ -561,7 +564,8 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/payments.rs                     Stripe and plugin payment links, on-demand pay page, payment sync
   src/pint_ae.rs                      PINT AE / UBL 2.1 generation and compliance check
   src/asp.rs                          e-invoicing provider connectors
-  src/mail.rs, trash.rs, io.rs        email, 30-day trash, backup and imports
+  src/mail.rs, trash.rs, io.rs        email, 30-day trash, imports and exports
+  src/backup/                         full backup and restore (encrypted zip parts)
   src/crm.rs, contracts.rs            CRM timeline, deals, tasks; contracts and bank response packs
   src/outreach.rs, calls.rs           AI campaigns (email, replies); AI phone calls and the audio bridge
   src/plugins/, bin/fiscenvo-plugin.rs  plugin packages, consent, sandbox and jobs; the packaging tool
@@ -610,7 +614,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Expenses and input VAT → complete VAT 201 prefill with review workflow; Corporate Tax pack
 - [x] SMTP email: invitations, password reset, deadline reminders, review requests
 - [x] AI assistant (Claude / ChatGPT / Grok / Gemini / Qwen / DeepSeek): receipt reading and pre-filing review
-- [x] Document inbox, 30-day trash, import from Zoho Books / QuickBooks / Xero CSV, backups
+- [x] Document inbox, 30-day trash, import from Zoho Books / QuickBooks / Xero CSV, full encrypted backup and restore
 - [x] Online payments (Stripe payment links), chat agent with 90-day history, economy AI models by default
 - [x] Inbound e-invoices (accounts payable) with a sealed provider inbox
 - [x] Quotes, recurring invoices, item catalogue with AI, emailing invoices to customers, payment reminders

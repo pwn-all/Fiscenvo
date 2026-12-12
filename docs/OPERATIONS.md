@@ -135,9 +135,15 @@ archive_timeout = 60
   weeks of point-in-time recovery; keep monthly full backups for as long as your policy requires.
 - Backup files contain business data only as ciphertext. Restoring them is useless without a
   member's password or the company recovery key, which is why recovery keys need custody (below).
-- The in-app backup (Settings → Import / Export, password-confirmed JSON) is a portable copy per company, not a
-  replacement for database backups. It leaves out live connector secrets (bank feed connections and
-  migration source credentials): after a restore, connect those again.
+- The in-app full backup (Settings → Import / Export, [BACKUP.md](BACKUP.md)) is a portable copy of one company:
+  every module and file as AES-256 zip parts under a password the user chooses, checked by SHA-256 and an
+  HMAC on restore. It is not a replacement for database backups: it is made by a member when they choose,
+  and it leaves out credentials of connected services, members and the audit log. After a restore, enter
+  the credentials again and invite the members.
+- The full backup needs temporary disk space for the backup's size on the instance that runs the job
+  (`TMPDIR`, by default `/tmp`), and stores the parts in PostgreSQL (`backup_chunks`) until they are
+  downloaded or an hour has passed. Size the database volume for the largest company backup that may be
+  waiting, and keep `/tmp` on a disk with room for it. A restore runs in one transaction.
 - The audit log is never purged by the application. Keep it in backups for at least as long as tax
   records (5 years for VAT, 15 years for VAT records related to real estate, Executive Regulation
   Art. 71(2); 7 years for Corporate Tax).

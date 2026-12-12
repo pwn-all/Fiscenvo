@@ -462,8 +462,11 @@ in by the host, not trusted:
 - **Upstream errors** from AI, Stripe, the ASP or the integrator return `424` with the provider's message
   (for example "credit balance is too low"), not `502`, which reverse proxies such as Cloudflare replace
   with their own page.
-- **Full backup export** decrypts everything, so it requires an owner or admin and their password, and
-  it is audited. Store backups like the data they contain.
+- **Full backup export** decrypts everything, so it requires an owner or admin and their account password,
+  is audited, and is never available to API tokens. The parts are AES-256 zips (WinZip AE-2) under a backup
+  password of at least 12 characters that the server does not keep; the manifest carries the SHA-256 of
+  every entry and an HMAC keyed by that password, so a damaged or altered part is refused on restore.
+  Credentials of connected services are never in a backup ([BACKUP.md](BACKUP.md)).
 - **Trash:** deleted records stay encrypted for 30 days, are re-encrypted on key rotation like live
   data, and are then purged automatically. There is no immediate hard delete, so an attacker with a
   stolen session cannot silently destroy data. Issued invoices can never be deleted.

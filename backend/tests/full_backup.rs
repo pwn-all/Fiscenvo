@@ -1,0 +1,821 @@
+//! Full backup (docs/BACKUP.md): a company with data in every module and its files is exported into several
+//! encrypted zip parts and restored into a new company; every table, the trial balance, the VAT return and
+//! the files must come back identical. Refusals: wrong password, a missing part, an altered entry, an
+//! altered manifest, a company in use. And the guard that keeps the backup complete as the schema grows.
+//! `DATABASE_URL_TEST=postgres://… cargo test --test full_backup` (skipped when unset).
+
+mod common;
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
+use axum::http::StatusCode;
+use base64::Engine;
+use common::*;
+use fiscenvo::backup::archive::{self, PartsReader};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const PW: &str = "correct horse battery staple";
+const ZIP_PW: &str = "Tawny owl over the harbour 2026";
+const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const CSV: &str = "Emirates NBD Account Statement\nAccount;AE070331234567890123456\n\n\
+Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+05/12/2026;\"TT FROM OASIS RETAIL INV-00001\";R1;;1,050.00;2,050.00\n\
+06/12/2026;DEWA ELECTRICITY;R2;1,050.00;;1,000.00\n\
+07/12/2026;SALIK TOPUP;R3;100.00;;900.00\n";
+
+fn profile(name: &str) -> Value {
+    json!({
+        "legal_name": name, "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1234567", "legal_id_authority": "Dubai DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "Sheikh Zayed Road", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    })
+}
+
+/// A PDF data URL of `n` pseudo-random (incompressible) bytes, so the export spans several parts.
+fn pdf(n: usize, seed: u64) -> String {
+    let mut x = seed | 1;
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    bytes.extend((0..n).map(|_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x as u8
+    }));
+    format!("data:application/pdf;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+async fn bytes(b: &Browser, path: &str) -> (StatusCode, Vec<u8>) {
+    let res = tower::ServiceExt::oneshot(b.app.clone(), b.request("GET", path, "", true)).await.unwrap();
+    let status = res.status();
+    (status, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec())
+}
+
+/// Polls a backup job until it stops running.
+async fn wait(b: &mut Browser, base: &str, id: &str) -> Value {
+    for _ in 0..600 {
+        let j = b.ok("GET", &format!("{base}/backup/jobs/{id}"), None).await;
+        if !["running", "checking", "restoring"].contains(&j["status"].as_str().unwrap()) {
+            return j;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("backup job {id} did not finish");
+}
+
+/// Exports and downloads every part; returns `(name, bytes)` per part.
+async fn export(b: &mut Browser, base: &str, part_mb: u64) -> Vec<(String, Vec<u8>)> {
+    let job = b
+        .ok(
+            "POST",
+            &format!("{base}/backup/export"),
+            Some(json!({ "password": PW, "zip_password": ZIP_PW, "part_size_mb": part_mb })),
+        )
+        .await;
+    let id = job["id"].as_str().unwrap().to_string();
+    let done = wait(b, base, &id).await;
+    assert_eq!(done["status"], "ready", "{done}");
+    let mut out = Vec::new();
+    for p in done["info"]["parts"].as_array().unwrap() {
+        let (status, body) = bytes(b, &format!("{base}/backup/jobs/{id}/parts/{}", p["n"])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.len() as u64, p["size"].as_u64().unwrap());
+        out.push((p["name"].as_str().unwrap().to_string(), body));
+    }
+    // Downloaded parts are gone from the server.
+    let (status, _) = bytes(b, &format!("{base}/backup/jobs/{id}/parts/1")).await;
+    assert_eq!(status, StatusCode::GONE);
+    let after = b.ok("GET", &format!("{base}/backup/jobs/{id}"), None).await;
+    assert!(after["info"]["parts"].as_array().unwrap().iter().all(|p| p["downloaded"] == true), "{after}");
+    out
+}
+
+/// Uploads `parts` (in 3 chunks each, any order) and runs the check or the restore.
+async fn restore(b: &mut Browser, base: &str, parts: &[Vec<u8>], password: &str, apply: bool) -> Value {
+    let job = b.ok("POST", &format!("{base}/backup/restore"), None).await;
+    let id = job["id"].as_str().unwrap().to_string();
+    for (i, part) in parts.iter().enumerate() {
+        let size = part.len().div_ceil(3).max(1);
+        for (seq, chunk) in part.chunks(size).enumerate() {
+            let data = base64::engine::general_purpose::STANDARD.encode(chunk);
+            b.ok(
+                "POST",
+                &format!("{base}/backup/jobs/{id}/chunks"),
+                Some(json!({ "file": i + 1, "seq": seq, "data": data })),
+            )
+            .await;
+        }
+    }
+    let run = |dry: bool| json!({ "password": password, "dry_run": dry });
+    b.ok("POST", &format!("{base}/backup/jobs/{id}/run"), Some(run(true))).await;
+    let checked = wait(b, base, &id).await;
+    if !apply || checked["status"] != "checked" {
+        return checked;
+    }
+    b.ok("POST", &format!("{base}/backup/jobs/{id}/run"), Some(run(false))).await;
+    wait(b, base, &id).await
+}
+
+fn scratch(parts: &[Vec<u8>]) -> (PathBuf, Vec<PathBuf>) {
+    let dir = std::env::temp_dir().join(format!("fiscenvo-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let path = dir.join(format!("{i}.zip"));
+            std::fs::write(&path, p).unwrap();
+            path
+        })
+        .collect();
+    (dir, paths)
+}
+
+/// Every table of a backup with ids replaced by their table and position, and files by their SHA-256:
+/// two backups of the same data compare equal whatever ids each company gave its records.
+fn canonical(parts: &[Vec<u8>]) -> BTreeMap<String, Vec<String>> {
+    let (dir, paths) = scratch(parts);
+    let mut r = PartsReader::open(&paths, ZIP_PW).unwrap();
+    let m = r.manifest.clone();
+    let mut tables: BTreeMap<String, Vec<serde_json::Map<String, Value>>> = BTreeMap::new();
+    let mut names: Vec<&archive::Entry> = m.entries.iter().filter(|e| e.name.starts_with("data/")).collect();
+    names.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in names {
+        let table = e.name.split('/').nth(1).unwrap().to_string();
+        for line in r.read(&e.name).unwrap().split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            tables.entry(table.clone()).or_default().push(serde_json::from_slice(line).unwrap());
+        }
+    }
+    let mut labels: HashMap<String, String> = HashMap::from([(m.company_id.to_string(), "company".to_string())]);
+    for (t, rows) in &tables {
+        for (i, row) in rows.iter().enumerate() {
+            if let Some(id) = row.get("id").and_then(Value::as_str) {
+                labels.insert(id.to_string(), format!("{t}#{i}"));
+            }
+        }
+    }
+    fn walk(v: &mut Value, labels: &HashMap<String, String>, r: &mut PartsReader) {
+        match v {
+            Value::String(s) => {
+                if let Some(l) = labels.get(s.as_str()) {
+                    *s = l.clone();
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, labels, r)),
+            Value::Object(o) => {
+                if let Some(Value::String(f)) = o.get("file") {
+                    let sha = archive::sha256_hex(&r.read(f).unwrap());
+                    *v = json!({ "file_sha256": sha });
+                    return;
+                }
+                *o = std::mem::take(o).into_iter().map(|(k, v)| (labels.get(&k).cloned().unwrap_or(k), v)).collect();
+                o.values_mut().for_each(|x| walk(x, labels, r));
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (t, rows) in tables {
+        let mut list: Vec<String> = rows
+            .into_iter()
+            .map(|row| {
+                let mut v = Value::Object(row);
+                walk(&mut v, &labels, &mut r);
+                v.to_string()
+            })
+            .collect();
+        list.sort();
+        out.insert(t, list);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    out
+}
+
+/// A copy of `part` with entry `name` replaced (`None`: the manifest's body edited, its HMAC kept).
+fn forge(part: &[u8], name: &str, data: Option<&[u8]>) -> Vec<u8> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(part.to_vec())).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::FileOptions::<'_, '_, ()>::default().with_aes_encryption(zip::AesMode::Aes256, ZIP_PW);
+    for i in 0..zip.len() {
+        let entry_name = zip.by_index_raw(i).unwrap().name().unwrap().to_string();
+        let mut body = Vec::new();
+        zip.by_name_decrypt(&entry_name, ZIP_PW.as_bytes()).unwrap().read_to_end(&mut body).unwrap();
+        if entry_name == name {
+            body = match data {
+                Some(d) => d.to_vec(),
+                None => String::from_utf8(body).unwrap().replacen("\"files\":", "\"files\":1", 1).into_bytes(),
+            };
+        }
+        out.start_file(entry_name, opts).unwrap();
+        out.write_all(&body).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// Every part rewritten with `edit` applied to entry `name` and the manifest updated and signed again with
+/// the password: an edit by someone who knows the password passes the integrity checks.
+fn resign(parts: &[Vec<u8>], name: &str, edit: impl Fn(Vec<u8>) -> Vec<u8>) -> Vec<Vec<u8>> {
+    let (dir, paths) = scratch(parts);
+    let mut r = PartsReader::open(&paths, ZIP_PW).unwrap();
+    let mut m = r.manifest.clone();
+    let mut contents = Vec::new();
+    for e in m.entries.iter_mut() {
+        let mut body = r.read(&e.name).unwrap();
+        if e.name == name {
+            body = edit(body);
+            (e.size, e.sha256) = (body.len() as u64, archive::sha256_hex(&body));
+        }
+        contents.push((e.part, e.name.clone(), body));
+    }
+    let signed = archive::sign(&m, ZIP_PW).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let opts = zip::write::FileOptions::<'_, '_, ()>::default().with_aes_encryption(zip::AesMode::Aes256, ZIP_PW);
+    (1..=m.parts)
+        .map(|p| {
+            let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (_, n, body) in contents.iter().filter(|(part, ..)| *part == p) {
+                out.start_file(n.as_str(), opts).unwrap();
+                out.write_all(body).unwrap();
+            }
+            out.start_file(archive::MANIFEST, opts).unwrap();
+            out.write_all(&signed).unwrap();
+            out.finish().unwrap().into_inner()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn full_backup_round_trip() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+
+    // --- The backup accounts for every table and company column of the schema -------------------------
+    let problems = fiscenvo::backup::tables::coverage_problems(&db).await.unwrap();
+    assert!(problems.is_empty(), "{problems:#?}");
+
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("backup-{run}@falcon.ae"), PW).await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile("Falcon Trading LLC") }))).await["company"]
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let me = ceo.ok("GET", "/api/me", None).await["user"]["id"].clone();
+
+    // --- A company with data in every module -----------------------------------------------------------
+    let put = |path: &str| format!("{base}/{path}");
+    ceo.ok("PUT", &put("logo"), Some(json!({ "logo": PNG }))).await;
+    ceo.ok(
+        "PUT",
+        &put("tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    ceo.ok("PUT", &put("ct-profile"), Some(json!({ "qualifying_free_zone": true }))).await;
+    let oasis = ceo
+        .ok(
+            "POST",
+            &put("customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .clone();
+    let paper = ceo
+        .ok(
+            "POST",
+            &put("items"),
+            Some(json!({ "name": "Paper A4", "sku": "PA4", "item_type": "G", "unit_code": "H87", "price": "25",
+                         "hs_code": "480256", "cost": "10", "track_stock": true, "tax_category": "S" })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok(
+        "POST",
+        &put(&format!("items/{paper}/movements")),
+        Some(json!({ "kind": "opening", "date": "2026-10-01", "quantity": "100", "unit_cost": "10" })),
+    )
+    .await;
+    ceo.ok("POST", &put("stock/locations"), Some(json!({ "name": "Dubai Mall shop", "code": "DXB" }))).await;
+
+    let line = json!([{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }]);
+    let invoice = json!({ "kind": "invoice", "customer_id": oasis, "issue_date": "2026-12-01", "currency": "AED",
+                          "payment_means": "30", "transaction_flags": "00000000", "lines": line });
+    let draft = ceo.ok("POST", &put("invoices"), Some(invoice.clone())).await;
+    let inv1 = draft["id"].as_str().unwrap().to_string();
+    let issued = ceo.ok("POST", &put(&format!("invoices/{inv1}/issue")), None).await;
+    let draft2 = ceo.ok("POST", &put("invoices"), Some(invoice.clone())).await;
+    let inv2 = draft2["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &put(&format!("invoices/{inv2}/issue")), None).await;
+    let cn = ceo.ok("POST", &put(&format!("invoices/{inv2}/credit-note")), None).await;
+    ceo.ok("POST", &put(&format!("invoices/{}/issue", cn["id"].as_str().unwrap())), None).await;
+    ceo.ok(
+        "POST",
+        &put(&format!("invoices/{inv1}/payments")),
+        Some(json!({ "date": "2026-12-05", "amount": issued["totals"]["tax_inclusive"], "method": "30" })),
+    )
+    .await;
+    ceo.ok("POST", &put("invoices"), Some(invoice.clone())).await; // a draft
+    // An issued invoice whose customer was deleted since: both come back (the customer in the trash).
+    let gone = ceo
+        .ok(
+            "POST",
+            &put("customers"),
+            Some(json!({ "kind": "business", "name": "Gone Trading", "legal_name": "Gone Trading LLC", "trn": "100222333444003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .clone();
+    let mut for_gone = invoice.clone();
+    for_gone["customer_id"] = gone.clone();
+    let g = ceo.ok("POST", &put("invoices"), Some(for_gone)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &put(&format!("invoices/{g}/issue")), None).await;
+    ceo.ok("DELETE", &put(&format!("customers/{}", gone.as_str().unwrap())), None).await;
+    ceo.ok("POST", &put("quotes"), Some(invoice.clone())).await;
+    ceo.ok(
+        "POST",
+        &put("recurring"),
+        Some(json!({ "template": invoice, "frequency": "monthly", "start_date": "2026-12-01" })),
+    )
+    .await;
+    ceo.ok("POST", &put("automation/run"), None).await; // the recurring invoice's first run
+    ceo.ok("POST", &put("inbound"), Some(json!({ "xml": "<nope/>", "filename": "junk.xml" }))).await;
+
+    let expense = |n: &str| {
+        json!({ "date": "2026-11-20", "supplier_name": "DEWA", "document_number": n, "description": "Electricity",
+                "category": "utilities", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" })
+    };
+    let mut expense_ids = Vec::new();
+    for (i, n) in ["DW-1", "DW-2"].iter().enumerate() {
+        let id = ceo.ok("POST", &put("expenses"), Some(expense(n))).await["id"].as_str().unwrap().to_string();
+        ceo.ok("PUT", &put(&format!("expenses/{id}/attachment")), Some(json!({ "file": pdf(600_000, i as u64 + 7) })))
+            .await;
+        expense_ids.push(id);
+    }
+    ceo.ok(
+        "POST",
+        &put("purchase-orders"),
+        Some(json!({ "supplier": { "name": "Gulf Office Supplies LLC", "trn": "100222333444003", "email": "po@gulf.ae" },
+                     "issue_date": "2026-12-01", "expected_date": "2026-12-15", "currency": "AED",
+                     "lines": [{ "item_id": paper, "description": "Paper", "quantity": "10", "unit_code": "H87", "unit_price": "10", "tax_category": "S" }] })),
+    )
+    .await;
+    ceo.ok("POST", &put("documents"), Some(json!({ "filename": "dewa.png", "file": PNG }))).await;
+    ceo.ok(
+        "POST",
+        &put("contracts"),
+        Some(json!({ "file": pdf(600_000, 3), "filename": "oasis.pdf", "customer_id": oasis })),
+    )
+    .await;
+
+    let ledger = put("ledger");
+    ceo.ok(
+        "POST",
+        &format!("{ledger}/journals"),
+        Some(json!({ "date": "2026-10-01", "memo": "Opening balance",
+                     "lines": [{ "account": "1010", "debit": "200000" }, { "account": "3000", "credit": "200000" }] })),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("{ledger}/fixed-assets"),
+        Some(json!({ "name": "Van", "acquired": "2026-10-10", "cost": "60000", "residual": "0", "useful_life_months": 60 })),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &put("budgets"),
+        Some(json!({ "name": "2026 plan", "start": "2026-01-01", "from_actuals_percent": "10" })),
+    )
+    .await;
+
+    let bank = put("bank");
+    let acc = ceo
+        .ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current", "opening_balance": "1000" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("POST", &format!("{bank}/rules"), Some(json!({ "contains": "salik", "account": "6600", "auto": true })))
+        .await;
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{acc}/import"),
+        Some(json!({ "content": CSV, "format": null, "filename": "statement" })),
+    )
+    .await;
+
+    ceo.ok(
+        "POST",
+        &put("employees"),
+        Some(json!({ "name": "Ravi Kumar", "person_id": "12345678", "nationality": "IN", "designation": "Clerk",
+                     "joining_date": "2023-01-01", "routing_code": "803320101", "iban": "AE070331234567890123456",
+                     "basic": "6000", "housing": "2000", "transport": "500", "other_allowances": "0" })),
+    )
+    .await;
+    ceo.ok("POST", &put("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let claim = ceo.ok("POST", &put("claims"), Some(json!({ "title": "Client visit" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok(
+        "POST",
+        &put(&format!("claims/{claim}/receipts")),
+        Some(json!({ "date": "2026-12-02", "supplier_name": "Taxi", "amount": "105", "vat_amount": "5",
+                     "vat_document": "simplified", "category": "travel", "file": PNG })),
+    )
+    .await;
+
+    let deal = ceo
+        .ok(
+            "POST",
+            &put("crm/deals"),
+            Some(json!({ "title": "Annual contract", "customer_id": oasis, "value": "48000" })),
+        )
+        .await["id"]
+        .clone();
+    ceo.ok("POST", &put("crm/notes"), Some(json!({ "deal_id": deal, "text": "Called the buyer" }))).await;
+    ceo.ok(
+        "POST",
+        &put("crm/tasks"),
+        Some(json!({ "title": "Send proposal", "due_date": "2026-12-20", "customer_id": oasis, "deal_id": deal })),
+    )
+    .await;
+    ceo.ok("POST", &put("do-not-call"), Some(json!({ "phone": "+971 50 999 0000" }))).await;
+    let member = ceo.ok("GET", &put("projects"), None).await["members"][0]["id"].clone();
+    let project = ceo
+        .ok(
+            "POST",
+            &put("projects"),
+            Some(json!({ "name": "Website", "customer_id": oasis, "billing": "project_rate", "hourly_rate": "400",
+                         "members": [{ "user_id": member, "cost_rate": "150" }] })),
+        )
+        .await["id"]
+        .clone();
+    ceo.ok(
+        "POST",
+        &put("time-entries"),
+        Some(json!({ "project_id": project, "date": "2026-12-07", "minutes": 120, "task": "Design", "description": "Work" })),
+    )
+    .await;
+    ceo.ok("POST", &put("pos/sessions"), Some(json!({ "float": "100", "device": "dev-A" }))).await;
+    ceo.ok(
+        "POST",
+        &put("pos/sales"),
+        Some(json!({ "lines": [{ "item_id": paper, "quantity": "1" }], "payments": [{ "method": "cash", "amount": "26.25" }], "device": "dev-A" })),
+    )
+    .await;
+    ceo.ok(
+        "PUT",
+        &put("excise/settings"),
+        Some(json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01", "activities": ["importer"] })),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &put("marketplaces/import"),
+        Some(json!({ "marketplace": "other", "supplier_name": "Souk Online FZ LLC",
+                     "rows": [{ "date": "2026-12-02", "order": "S-1", "kind": "sale", "amount": "52.50" },
+                              { "date": "2026-12-02", "kind": "fee", "amount": "-5.00" }] })),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &put("custom-reports"),
+        Some(json!({ "name": "By customer", "source": "invoices", "group_by": "customer", "aggregates": [{ "func": "sum", "field": "net_aed" }] })),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &put("report-packs"),
+        Some(json!({ "name": "Weekly", "standard": ["vat_summary"], "period": "last_month",
+                     "schedule": { "every": "week", "weekday": 1 }, "members": [me], "formats": ["xlsx"] })),
+    )
+    .await;
+
+    // A filed (nil) VAT return: filings are sealed under their period, not a row id.
+    let q3 = put("filings/vat/2026-07-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{q3}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{q3}/approve"), None).await;
+    ceo.ok("POST", &format!("{q3}/mark-filed"), Some(json!({ "reference": "FTA-VAT-Q3", "filed_at": "2026-10-20" })))
+        .await;
+
+    let tb_path = |b: &str| format!("{b}/ledger/reports/trial-balance?as_of=2026-12-31");
+    let vat_path = |b: &str| format!("{b}/filings/vat/2026-10-01");
+    let tb = ceo.ok("GET", &tb_path(&base), None).await;
+    let vat = ceo.ok("GET", &vat_path(&base), None).await;
+    assert_ne!(tb["total_debit"], "0.00", "{tb}");
+
+    // --- Export: three incompressible files in 1 MB parts make several independent parts ----------------
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &put("backup/export"),
+            Some(json!({ "password": PW, "zip_password": "short", "part_size_mb": 1 })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["zip_password"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_short")));
+    let (status, _) = ceo
+        .call(
+            "POST",
+            &put("backup/export"),
+            Some(json!({ "password": "wrong password!!", "zip_password": ZIP_PW, "part_size_mb": 1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "the account password confirms the export");
+    let parts = export(&mut ceo, &base, 1).await;
+    assert!(parts.len() >= 3, "{} parts", parts.len());
+    assert!(
+        parts[0].0.starts_with("falcon-trading-llc-")
+            && parts[0].0.ends_with(&format!("-part-01-of-{:02}.zip", parts.len()))
+    );
+    let parts: Vec<Vec<u8>> = parts.into_iter().map(|(_, b)| b).collect();
+    for p in &parts {
+        assert!(p.len() <= 1024 * 1024 + 64 * 1024, "a part stays near the chosen size: {}", p.len());
+        assert!(
+            !p.windows(9).any(|w| w == b"DEWA-DW-1") && !p.windows(5).any(|w| w == b"Oasis"),
+            "entries are encrypted"
+        );
+    }
+    // Each part opens on its own and carries the whole manifest.
+    let (dir, paths) = scratch(&parts[1..2]);
+    let lone = zip::ZipArchive::new(std::fs::File::open(&paths[0]).unwrap()).unwrap();
+    assert!(lone.file_names().any(|n| n.unwrap() == archive::MANIFEST));
+    std::fs::remove_dir_all(dir).unwrap();
+    let original = canonical(&parts);
+    for t in [
+        "filings",
+        "recurring_runs",
+        "inbound_invoices",
+        "customers",
+        "invoices",
+        "expenses",
+        "journals",
+        "bank_transactions",
+        "employees",
+        "crm_deals",
+        "time_entries",
+        "pos_sales",
+        "marketplace_settlements",
+        "contracts",
+        "expense_claim_receipts",
+        "documents",
+    ] {
+        assert!(original.get(t).is_some_and(|rows| !rows.is_empty()), "{t} is in the backup");
+    }
+
+    // --- Refusals ------------------------------------------------------------------------------------------
+    let fresh = async |b: &mut Browser, name: &str| {
+        let id = b.ok("POST", "/api/companies", Some(json!({ "profile": profile(name) }))).await["company"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        format!("/api/companies/{id}")
+    };
+    let target = fresh(&mut ceo, "Falcon Restored LLC").await;
+    let refused =
+        |j: &Value| (j["status"].as_str().unwrap().to_string(), j["info"]["error"].as_str().unwrap_or("").to_string());
+    let j = restore(&mut ceo, &target, &parts, "not the backup password", false).await;
+    assert_eq!(refused(&j), ("failed".into(), "wrong_password".into()), "{j}");
+    let without_second: Vec<Vec<u8>> =
+        parts.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, p)| p.clone()).collect();
+    let j = restore(&mut ceo, &target, &without_second, ZIP_PW, false).await;
+    assert_eq!((refused(&j).1.as_str(), j["info"]["detail"].as_str()), ("missing_part", Some("2")), "{j}");
+    let mut altered = parts.clone();
+    altered[0] = forge(&parts[0], "data/companies/000001.jsonl", Some(b"{\"setup\":{}}\n"));
+    let j = restore(&mut ceo, &target, &altered, ZIP_PW, false).await;
+    assert_eq!(refused(&j).1, "entry_altered", "{j}");
+    let mut altered = parts.clone();
+    altered[0] = forge(&parts[0], archive::MANIFEST, None);
+    let j = restore(&mut ceo, &target, &altered, ZIP_PW, false).await;
+    assert_eq!(refused(&j).1, "manifest_altered", "{j}");
+    // Re-signed with the password, the file passes the integrity checks, but records are still checked:
+    // an invoice row holding a credit note's document is refused.
+    let (dir, paths) = scratch(&parts);
+    let first = PartsReader::open(&paths, ZIP_PW)
+        .unwrap()
+        .manifest
+        .entries
+        .into_iter()
+        .find(|e| e.name.starts_with("data/invoices/"))
+        .unwrap()
+        .name;
+    std::fs::remove_dir_all(dir).unwrap();
+    let invalid = resign(&parts, &first, |b| {
+        String::from_utf8(b).unwrap().replacen("\"kind\":\"invoice\"", "\"kind\":\"credit_note\"", 1).into_bytes()
+    });
+    let j = restore(&mut ceo, &target, &invalid, ZIP_PW, false).await;
+    assert_eq!((refused(&j).1.as_str(), j["info"]["detail"].as_str()), ("invalid_record", Some(first.as_str())), "{j}");
+    // A company in use is never overwritten.
+    let j = restore(&mut ceo, &base, &parts, ZIP_PW, false).await;
+    assert_eq!(j["status"], "checked", "checking works anywhere: {j}");
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/backup/jobs/{}/run", j["id"].as_str().unwrap()),
+            Some(json!({ "password": ZIP_PW })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("company_not_empty")));
+    let audit: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'data.import_refused'")
+            .bind(target.rsplit('/').next().unwrap().parse::<Uuid>().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(audit, 5, "refusals are audited");
+
+    // --- Dry run, then restore into the new, empty company (parts in reverse order) -----------------------
+    ceo.ok("GET", &format!("{target}/stock/locations"), None).await; // a default row a new company gets on first use
+    let reversed: Vec<Vec<u8>> = parts.iter().rev().cloned().collect();
+    let overview = ceo.ok("GET", &format!("{target}/backup"), None).await;
+    assert_eq!(overview["empty"], true);
+    let done = restore(&mut ceo, &target, &reversed, ZIP_PW, true).await;
+    assert_eq!(done["status"], "restored", "{done}");
+    let summary = &done["info"]["summary"];
+    assert_eq!(summary["company"], "Falcon Trading LLC");
+    assert!(summary["modules"]["sales"].as_u64().unwrap() >= 5, "{summary}");
+    assert!(summary["excluded"]["secrets"].as_array().unwrap().len() > 5, "{summary}");
+    assert_eq!(ceo.ok("GET", &format!("{target}/backup"), None).await["empty"], false);
+
+    // Every table, file and number is the same; only the ids are new.
+    let restored = canonical(&export(&mut ceo, &target, 1).await.into_iter().map(|(_, b)| b).collect::<Vec<_>>());
+    assert_eq!(original.keys().collect::<Vec<_>>(), restored.keys().collect::<Vec<_>>());
+    for (t, rows) in &original {
+        assert_eq!(rows, &restored[t], "table {t} differs after the restore");
+    }
+    assert_eq!(ceo.ok("GET", &tb_path(&target), None).await, tb, "trial balance");
+    assert_eq!(ceo.ok("GET", &vat_path(&target), None).await["vat"], vat["vat"], "VAT return");
+    let filed = ceo.ok("GET", &format!("{target}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(filed["status"], "filed", "the filed return and its lock come back: {filed}");
+    let (_, logo) = bytes(&ceo, &format!("{target}/logo")).await;
+    assert_eq!(logo, bytes(&ceo, &format!("{base}/logo")).await.1, "logo");
+    let list = ceo.ok("GET", &format!("{target}/expenses"), None).await;
+    let dw1 = list.as_array().unwrap().iter().find(|e| e["document_number"] == "DW-1").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(dw1, expense_ids[0], "new ids");
+    assert_eq!(
+        bytes(&ceo, &format!("{target}/expenses/{dw1}/attachment")).await.1,
+        bytes(&ceo, &format!("{base}/expenses/{}/attachment", expense_ids[0])).await.1,
+        "attachments byte for byte"
+    );
+    // Numbering continues after the restored documents.
+    let next = ceo.ok("POST", &format!("{target}/invoices"), Some(invoice_for(&ceo, &target).await)).await;
+    let next = ceo.ok("POST", &format!("{target}/invoices/{}/issue", next["id"].as_str().unwrap()), None).await;
+    let numbers = ceo.ok("GET", &format!("{base}/invoices"), None).await;
+    let highest = numbers
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["number"].as_str())
+        .filter(|n| n.starts_with("INV"))
+        .max()
+        .unwrap()
+        .to_string();
+    assert!(next["number"].as_str().unwrap() > highest.as_str(), "{} after {highest}", next["number"]);
+
+    // The finished restore stays listed for the member until it expires.
+    let page = ceo.ok("GET", &format!("{target}/backup"), None).await;
+    assert!(page["jobs"].as_array().unwrap().iter().any(|j| j["status"] == "restored"));
+}
+
+/// A new invoice for the first customer of a company.
+async fn invoice_for(b: &Browser, base: &str) -> Value {
+    let mut b = b.clone();
+    let customer = b.ok("GET", &format!("{base}/customers"), None).await;
+    let customer = customer.as_array().map(|a| a[0].clone()).unwrap_or_else(|| customer["items"][0].clone());
+    json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-10", "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000",
+            "lines": [{ "description": "More work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] })
+}
+
+/// The JSON backup of earlier versions (`POST /import/backup`): an issued document whose customer was
+/// deleted comes back with its frozen buyer; a row whose kind disagrees with its document, payments on a
+/// draft or inside a filed VAT period are refused; expenses without a document number are told apart by
+/// amount and description.
+#[tokio::test]
+async fn legacy_json_backup_rules() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("legacy-{run}@falcon.ae"), PW).await;
+    let company = async |b: &mut Browser, name: &str| {
+        let id = b.ok("POST", "/api/companies", Some(json!({ "profile": profile(name) }))).await["company"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let base = format!("/api/companies/{id}");
+        let tax = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+        b.ok("PUT", &format!("{base}/tax-settings"), Some(tax)).await;
+        base
+    };
+    let a = company(&mut ceo, "Falcon Trading LLC").await;
+    let customer = async |b: &mut Browser, name: &str, trn: &str| {
+        b.ok(
+            "POST",
+            &format!("{a}/customers"),
+            Some(json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": trn,
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let gone = customer(&mut ceo, "Gone Trading", "100765432100003").await;
+    let stays = customer(&mut ceo, "Stays Trading", "100222333444003").await;
+    let invoice = |c: &str| {
+        json!({ "kind": "invoice", "customer_id": c, "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000",
+                "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] })
+    };
+    let issued =
+        ceo.ok("POST", &format!("{a}/invoices"), Some(invoice(&gone))).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{a}/invoices/{issued}/issue"), None).await;
+    ceo.ok("DELETE", &format!("{a}/customers/{gone}"), None).await;
+    ceo.ok("POST", &format!("{a}/invoices"), Some(invoice(&stays))).await;
+    for amount in ["50", "70"] {
+        let e = json!({ "date": "2026-12-02", "supplier_name": "City Taxi", "description": format!("Ride {amount}"),
+                        "category": "travel", "currency": "AED", "net_amount": amount, "vat_amount": "0", "treatment": "out_of_scope" });
+        ceo.ok("POST", &format!("{a}/expenses"), Some(e)).await;
+    }
+    let mut backup = ceo.ok("POST", &format!("{a}/export"), Some(json!({ "password": PW }))).await;
+    assert!(
+        backup["customers"].as_array().unwrap().iter().all(|c| c["id"] != gone.as_str()),
+        "deleted customers are not exported"
+    );
+
+    // Rows only a hand-edited file has.
+    let rows = backup["invoices"].as_array().unwrap().clone();
+    let issued_row = rows.iter().find(|r| r["status"] == "issued").unwrap().clone();
+    let mut draft_row = rows.iter().find(|r| r["status"] == "draft").unwrap().clone();
+    let payment = |date: &str| json!({ "id": Uuid::new_v4(), "date": date, "amount": "10", "method": "10" });
+    draft_row["doc"]["payments"] = json!([payment("2026-12-03")]);
+    let mut wrong_kind = issued_row.clone();
+    (wrong_kind["id"], wrong_kind["kind"], wrong_kind["number"]) =
+        (json!(Uuid::new_v4()), json!("credit_note"), json!("CN-X1"));
+    let mut locked = issued_row.clone();
+    (locked["id"], locked["number"]) = (json!(Uuid::new_v4()), json!("INV-X2"));
+    locked["doc"]["payments"] = json!([payment("2026-08-15")]);
+    backup["invoices"] = json!([issued_row, draft_row, wrong_kind, locked]);
+
+    // The target has a filed VAT return for July to September 2026.
+    let b = company(&mut ceo, "Falcon Restored LLC").await;
+    let q3 = format!("{b}/filings/vat/2026-07-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{q3}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{q3}/approve"), None).await;
+    ceo.ok("POST", &format!("{q3}/mark-filed"), Some(json!({ "reference": "FTA-VAT-Q3", "filed_at": "2026-10-20" })))
+        .await;
+
+    let r = ceo.ok("POST", &format!("{b}/import/backup"), Some(json!({ "backup": backup }))).await;
+    let errors: Vec<(u64, Value)> = r["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["section"] == "invoices")
+        .map(|e| (e["row"].as_u64().unwrap(), e["fields"].clone()))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (1, json!({ "payments": "invalid" })),
+            (2, json!({ "kind": "invalid" })),
+            (3, json!({ "payments": "period_locked" }))
+        ],
+        "{r}"
+    );
+    assert_eq!(r["created"]["invoices"], 1, "the issued invoice of a deleted customer is restored: {r}");
+    assert_eq!(r["created"]["expenses"], 2, "same supplier and day without a number, different amounts: {r}");
+    let list = ceo.ok("GET", &format!("{b}/invoices"), None).await;
+    let restored = list.as_array().unwrap().iter().find(|i| i["status"] == "issued").unwrap();
+    assert_eq!(
+        (restored["customer_name"].as_str(), restored["customer_id"].as_str()),
+        (Some("Gone Trading"), None),
+        "{restored}"
+    );
+}

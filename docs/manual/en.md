@@ -219,7 +219,8 @@ role cannot be given by invitation.
 | Payroll (employees, pay runs, WPS files) | Yes | Yes | | |
 | Company settings: profile, e-invoicing, tax and filing, email server, AI, accounting basis, chart of accounts | Yes | Yes | | |
 | Read the company audit log | Yes | Yes | | |
-| Full backup export and restore | Yes | Yes | | |
+| Full backup export | Yes | Yes | | |
+| Restore a full backup into a new company | Yes | | | |
 | Invite and revoke accountants, viewers, cashiers and employees | Yes | Yes | | |
 | Restore a member's access after a password reset | Yes | Yes | | |
 | Invite and revoke admins | Yes | | | |
@@ -880,30 +881,61 @@ application. Before filing, an owner or admin can **Reopen** an approved or subm
 
 Open **Settings → Import / Export**.
 
-**Full backup (JSON)** (owner or admin):
+**Full backup** (owner or admin):
 
-1. Choose **Full backup (JSON)**.
-2. Enter your password.
-3. Store the file safely. It contains your company data **unencrypted**.
+1. Choose a **part size** (100 MB, 250 MB, 500 MB or 1 GB). The backup is split into parts of about
+   that size; each part is a complete zip, so a lost part loses only its own files.
+2. Keep the suggested **backup password** or type your own (at least 12 characters, not a common
+   password). Choose **Create backup** and enter your account password to confirm.
+3. **Save the backup password** shown on the screen (copy it to a password manager). It is shown once and
+   is not kept anywhere: without it nobody can open or restore the backup.
+4. When the backup is ready, download **every part**. Each part is deleted from the server once
+   downloaded; parts not downloaded are deleted after an hour.
 
-The backup contains the company profile, the tax settings, customers, invoices with their frozen
-details, expenses with their approval state, and the records of the other modules (ledger, items,
-quotes, bank, payroll and others). It does **not** contain the logo, receipt files and uploaded
-documents, chats, or the passwords of live connections (bank feeds, migrations). Each backup is
-recorded in the audit log as `data.exported`.
+The parts are named `<company>-<date>-part-01-of-03.zip` and open in 7-Zip, WinZip or Keka with the
+backup password (AES-256). Inside are a `manifest.json` (contents, sizes, checksums), one JSON Lines
+file per table (`data/…`) and the files (`files/…`). The format is described in
+[BACKUP.md](../BACKUP.md).
+
+The backup contains every module: the company profile and the settings of every module, customers,
+items and stock, invoices and credit notes with their frozen details and XML, quotes, expenses, received
+e-invoices, the ledger, fixed assets, budgets, tax returns, bank, payroll, expense claims, CRM, projects,
+purchasing, point of sale, excise, marketplaces, reports, plugin data and the history of changes. It also
+contains the files: the logo, receipts and attachments, inbox documents, contract files and claim receipts.
+
+It does **not** contain the passwords and keys of connected services (e-invoicing provider, AI, payment
+providers, mail server, bank feeds, phone, API tokens, webhooks, messenger bots, the e-invoice inbox
+address), the members, public share and portal links, or the audit log, which stays on the server. Each
+backup is recorded in the audit log as `data.exported`.
 
 **CSV exports** (accountant and above): customers, invoices and expenses, readable in Excel.
 
 ### 11.2 Restoring from a backup
 
-1. Open **Settings → Import / Export** and find **Restore from a backup** (owner or admin).
-2. Choose the backup file. Fiscenvo checks it first and shows what will be imported, what is a
-   duplicate and what has errors.
-3. Choose **Confirm import**.
+A backup is restored into a **new, empty company**, never over a company in use.
 
-The restore imports customers, invoices and expenses. Duplicates (same number, same TRN or name, same
-supplier, document number and date) are skipped. Issued invoices keep their numbers. The other parts
-of the backup file are not restored by this function. Nothing can be imported into a filed VAT period.
+1. Create a new company (it gets its own recovery key: keep it safe, 2.7).
+2. In the new company open **Settings → Import / Export** and find **Restore a full backup** (owner).
+3. Choose **all the parts** at once, in any order, and enter the backup password.
+4. Choose **Check backup**. Fiscenvo uploads the parts and checks every one: the password, that no part
+   is missing, and that no file was changed or damaged (each file's SHA-256 and the manifest's signature).
+   It then shows what the backup holds per module and what is not in it.
+5. Choose **Restore into this company**.
+
+The restored company has every record and file of the backup, with the same document numbers, frozen
+details and XML; the ledger and the VAT figures are the same as in the original. Numbering continues
+after the restored documents. Afterwards enter the passwords of connected services again (Settings) and
+invite the members.
+
+A backup is refused, and nothing is restored, when the password is wrong, a part is missing, a file was
+changed or damaged, or the company already has records. Each refusal is recorded in the audit log as
+`data.import_refused`.
+
+**Backup files from an earlier version** (a single `.json` file) are restored under **Backup file from an
+earlier version**: customers, invoices and expenses are added, and duplicates (same number, same TRN or
+name, same supplier, document number and date; without a document number, also the same amounts and
+description) are skipped. An issued invoice whose customer was deleted keeps the buyer printed on it.
+Nothing can be imported into a filed VAT period, payments included.
 
 ### 11.3 Database backups (for the operator)
 
@@ -931,7 +963,7 @@ The operator runs a **restore drill** every quarter and after major upgrades:
 4. Compare the number of invoices, expenses and audit entries with production at that time.
 5. Record the time it took and the newest restored audit entry. Destroy the restored copy.
 
-After you restore a JSON backup yourself, open the VAT return and run the FAF **Check** for a filed
+After you restore a backup yourself, open the VAT return and run the FAF **Check** for a filed
 period, and compare the figures with what was filed.
 
 ---
@@ -985,11 +1017,9 @@ dispute or refund claim is open.
   backups and the company recovery key for that period. Without the recovery key or a member's
   password, nobody can read the data.
 - Before you close an account or stop using Fiscenvo, download:
-  - the **Full backup (JSON)**;
+  - the **Full backup** (all parts) and its password: it includes the receipt and document files;
   - the FAF for each year;
-  - the VAT return exports for each period;
-  - the receipt and document files. The backup does not include them, so keep the originals or
-    download them from each expense.
+  - the VAT return exports for each period.
 - The FTA may ask for records in Arabic (Federal Decree-Law No. 28 of 2022, Article 5). Fiscenvo prints
   invoices in English and Arabic; other records may need a translation.
 

@@ -321,8 +321,8 @@ pub(crate) async fn open_token(st: &AppState, id: Uuid, secret: &[u8], ip: &str,
 // ---------------------------------------------------------------------------
 
 /// Company paths a token never reaches: team, keys, tokens, the company's mail server, bank feeds, and
-/// the in-app chat (whose confirmations are meant for a person), phone calls, plugins and the first-setup
-/// checklist.
+/// the in-app chat (whose confirmations are meant for a person), phone calls, plugins, the first-setup
+/// checklist and the full backup (a decrypted copy of everything, confirmed with a person's password).
 const SESSION_ONLY: &[&str] = &[
     "members",
     "invitations",
@@ -339,6 +339,7 @@ const SESSION_ONLY: &[&str] = &[
     "outreach",
     "plugins",
     "setup",
+    "backup",
 ];
 /// Settings, changed with PUT, need the full scope (so does any PUT to a path ending in `/settings`).
 const SETTINGS: &[&str] =
