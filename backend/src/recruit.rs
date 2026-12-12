@@ -184,36 +184,8 @@ struct Application {
 /// file's object streams cannot be read, so it cannot be checked).
 const ACTIVE_NAMES: [&[u8]; 8] =
     [b"JavaScript", b"JS", b"Launch", b"EmbeddedFile", b"EmbeddedFiles", b"RichMedia", b"XFA", b"Encrypt"];
-/// Most bytes inflated from a PDF's object streams: more is a crafted file (a deflate bomb).
+/// The most work inflating a PDF's object streams (see `pdf::inflate`): more is a crafted file (a deflate bomb).
 const OBJSTM_MAX: u64 = 32 * 1024 * 1024;
-
-/// Name tokens of PDF bytes with `#xx` escapes decoded (ISO 32000-1 7.3.5: `/J#61vaScript` is `/JavaScript`). A
-/// name ends at a delimiter or whitespace (7.2.2); longer ones than any checked name are cut, not kept whole.
-fn pdf_names(bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
-    const END: &[u8] = b"\x00 \t\r\n\x0c()<>[]{}/%";
-    let hex = |b: u8| (b as char).to_digit(16);
-    let mut i = 0;
-    std::iter::from_fn(move || {
-        let start = i + bytes.get(i..)?.iter().position(|b| *b == b'/')? + 1;
-        let mut name = Vec::new();
-        let mut j = start;
-        while let Some(&b) = bytes.get(j).filter(|b| !END.contains(b)) {
-            let decoded = match (b, bytes.get(j + 1).and_then(|h| hex(*h)), bytes.get(j + 2).and_then(|l| hex(*l))) {
-                (b'#', Some(h), Some(l)) => {
-                    j += 2;
-                    (h * 16 + l) as u8
-                }
-                _ => b,
-            };
-            if name.len() <= 16 {
-                name.push(decoded);
-            }
-            j += 1;
-        }
-        i = j;
-        Some(name)
-    })
-}
 
 /// Whether the PDF runs code or carries other files when it is opened: one of `ACTIVE_NAMES` as a name token,
 /// in the file or inside a compressed object stream. An object stream that cannot be read (another filter, a
@@ -222,42 +194,14 @@ fn pdf_names(bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
 /// (supplier_portal.rs), uploads through file request links (files/links.rs).
 // shortcut: nothing is virus-scanned; plug in a scanner (ClamAV) when the hosting has one.
 pub fn pdf_active(bytes: &[u8]) -> bool {
-    use std::io::Read;
-    let active = |b: &[u8]| pdf_names(b).any(|n| ACTIVE_NAMES.contains(&n.as_slice()));
-    if active(bytes) {
-        return true;
-    }
-    let mut budget = OBJSTM_MAX;
-    let (mut at, mut prev) = (0, 0);
-    while let Some(kw) = bytes.get(at..).and_then(|b| b.windows(6).position(|w| w == b"stream")).map(|p| p + at) {
-        // The dictionary is after the last `obj` before the keyword; never before the previous keyword (linear).
-        let region = &bytes[prev..kw];
-        (prev, at) = (kw, kw + 6);
-        // `stream` then an end of line; not the end of `endstream`.
-        let Some(eol) = [b"\r\n".as_slice(), b"\n"].into_iter().find(|e| bytes[at..].starts_with(e)) else { continue };
-        if bytes[..kw].ends_with(b"end") {
-            continue;
-        }
-        let dict = &region[region.windows(3).rposition(|w| w == b"obj").unwrap_or(0)..];
-        let names: Vec<Vec<u8>> = pdf_names(dict).collect();
-        let has = |n: &[u8]| names.iter().any(|x| x == n);
-        // A plain object stream was read with the rest of the file.
-        if !has(b"ObjStm") || !has(b"Filter") {
-            continue;
-        }
-        let other_filter = names.iter().any(|n| n != b"FlateDecode" && (n.ends_with(b"Decode") || n == b"Crypt"));
-        if !has(b"FlateDecode") || other_filter || has(b"DecodeParms") {
-            return true;
-        }
-        // The decoder stops at the end of the zlib data; the budget bounds the work on overlapping streams.
-        let mut out = Vec::new();
-        let read = flate2::read::ZlibDecoder::new(&bytes[at + eol.len()..]).take(budget + 1).read_to_end(&mut out);
-        if read.is_err() || out.len() as u64 > budget || active(&out) {
-            return true;
-        }
-        budget -= out.len() as u64;
-    }
-    false
+    let active = |b: &[u8]| crate::pdf::names(b).any(|n| ACTIVE_NAMES.contains(&n.as_slice()));
+    // Reading the file's own streams once is on top.
+    let mut budget = OBJSTM_MAX + bytes.len() as u64;
+    // A plain object stream was read with the rest of the file.
+    active(bytes)
+        || crate::pdf::streams(bytes).any(|(d, data)| {
+            d.objstm && (d.other || (d.flate && crate::pdf::inflate(data, &mut budget).is_none_or(|out| active(&out))))
+        })
 }
 
 /// A CV from a data URL: PDF, PNG, JPEG or WebP by its first bytes (never by its name), at most 3 MB, and no

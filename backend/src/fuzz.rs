@@ -627,6 +627,11 @@ mod xml {
                 "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2",
                 "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2 ",
             ),
+            // A quote in a comment once hid an attribute flood from the attribute cap.
+            format!(
+                "<Invoice xmlns=\"{invoice_ns}\"><!-- Seller's copy --><a{}/></Invoice>",
+                (0..50_000).map(|i| format!(" a{i}=\"1\"")).collect::<String>()
+            ),
         ];
         let started = Instant::now();
         for (i, a) in attacks.iter().enumerate() {
@@ -814,6 +819,94 @@ mod files {
 
     fn pdf_target(b: &[u8]) {
         let _ = crate::recruit::pdf_active(b);
+        let _ = crate::pdf::embeddable(b);
+    }
+
+    /// An object stream of `body`, its dictionary ending in `dict` and its data after `stream` and `eol`.
+    fn objstm(body: &[u8], dict: &str, eol: &str) -> Vec<u8> {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(body).unwrap();
+        let data = z.finish().unwrap();
+        let mut out = format!(
+            "4 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode {dict} /Length {} >>\nstream{eol}",
+            data.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(&data);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        with_objects(&[out])
+    }
+
+    /// The PDF reader's guard (`pdf::embeddable`) counts nesting as the reader does: not by brackets inside
+    /// strings or comments, and inside object streams however their dictionary is written; a Flate stream that
+    /// does not inflate is refused rather than counted as nothing.
+    #[test]
+    fn fuzz_pdf_reader_guard() {
+        use crate::pdf::embeddable;
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let obj = |body: &str| with_objects(&[format!("4 0 obj\n<< /Deep {body} >>\nendobj\n").into_bytes()]);
+        let nested = format!("5 0 {}", deep(100));
+        let o = "[".repeat(50);
+        let c = "]".repeat(50);
+        let refused = [
+            obj(&deep(100)),
+            // Closing brackets in a string, an escaped string, a hexadecimal string or a comment close nothing.
+            obj(&format!("{o}({c}){o}{c}{c}")),
+            obj(&format!("{o}(\\({c}){o}{c}{c}")),
+            obj(&format!("{o}(a\\){c}){o}{c}{c}")),
+            obj(&format!("{o}<{c}>{o}{c}{c}")),
+            obj(&format!("{o}%{c}\n{o}{c}{c}")),
+            // Opening brackets in a comment or a string an offset may send the reader into.
+            with_objects(&[format!("% 9 0 obj {}\n", "[".repeat(100)).into_bytes()]),
+            with_objects(&[format!("4 0 obj\n<< /T ({}) >>\nendobj\n", "<<".repeat(100)).into_bytes()]),
+            // The object stream's dictionary behind #-escapes, a `%obj` comment, `(stream)` or `%stream `.
+            {
+                let mut p = objstm(nested.as_bytes(), "", "\n");
+                let at = p.windows(7).position(|w| w == b"/ObjStm").unwrap();
+                p.splice(at..at + 7, b"/Obj#53tm".iter().copied());
+                let at = p.windows(12).position(|w| w == b"/FlateDecode").unwrap();
+                p.splice(at..at + 12, b"/Fl#61teDecode".iter().copied());
+                p
+            },
+            objstm(nested.as_bytes(), "%obj\n", "\n"),
+            objstm(nested.as_bytes(), "(stream)", "\n"),
+            objstm(nested.as_bytes(), "%stream \n", "\n"),
+            // `stream` and a lone CR; the rest of the keyword's line skipped (as browsers do).
+            objstm(nested.as_bytes(), "", "\r"),
+            objstm(nested.as_bytes(), "", " x\r\n"),
+            // Object streams the check cannot read: uncompressed, another filter, a predictor, a stream inside.
+            with_objects(&[format!(
+                "4 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 9 >>\nstream\n{nested}\nendstream\nendobj\n"
+            )
+            .into_bytes()]),
+            objstm(b"5 0 << >>", "/DecodeParms << /Predictor 12 >>", "\n"),
+            objstm(format!("5 0 stream\n{}", deep(100)).as_bytes(), "", "\n"),
+            // A Flate stream that does not inflate here.
+            with_objects(&[
+                b"4 0 obj\n<< /Filter /FlateDecode /Length 8 >>\nstream\nnot zlib\nendstream\nendobj\n".to_vec()
+            ]),
+        ];
+        let passed: Vec<usize> = (0..refused.len()).filter(|i| embeddable(&refused[*i])).collect();
+        assert!(passed.is_empty(), "these should be refused: {passed:?}");
+        // A Flate bomb behind `stream` and a lone CR.
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        for _ in 0..65 {
+            z.write_all(&[0; 1 << 20]).unwrap();
+        }
+        let mut bomb = b"4 0 obj\n<< /Filter /FlateDecode >>\nstream\r".to_vec();
+        bomb.extend_from_slice(&z.finish().unwrap());
+        bomb.extend_from_slice(b"\nendstream\nendobj\n");
+        assert!(!embeddable(&with_objects(&[bomb])), "a bomb behind stream and CR");
+        let benign = [
+            PDF.to_vec(),
+            obj(&deep(20)),
+            with_objects(&[b"4 0 obj\n<< /Title (See [1] and <<2>>, or \\(3\\]) /Subject <5B5B> >>\nendobj\n%\xe2\xe3\xcf\xd3 ]]\n".to_vec()]),
+            objstm(b"5 0 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "", "\r\n"),
+            objstm(b"5 0 << /Kids [[1 2] [3 4]] >>", "", "\r"),
+            with_objects(&[flate_object(4, b"BT /F1 12 Tf ([[[[ is text) Tj ET", false)]),
+        ];
+        let refused: Vec<usize> = (0..benign.len()).filter(|i| !embeddable(&benign[*i])).collect();
+        assert!(refused.is_empty(), "benign PDFs refused: {refused:?}");
     }
 
     #[test]
@@ -829,6 +922,12 @@ mod files {
         corpus.push(with_objects(&[
             b"7 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /Length 9999999 >>\nstream\n".to_vec()
         ]));
+        let js = b"5 0 << /S /JavaScript /JS (app.alert(1)) >>";
+        for (dict, eol) in [("%obj\n", "\n"), ("(stream)", "\n"), ("%stream \n", "\n"), ("", "\r"), ("", " x\n")] {
+            corpus.push(objstm(js, dict, eol));
+        }
+        corpus
+            .push(with_objects(&[format!("4 0 obj\n<< (a\\) {} (b) % (\n>>\nendobj\n", "[".repeat(100)).into_bytes()]));
         fuzz("pdf active content", s, DICT, corpus, 3000, pdf_target);
     }
 
@@ -914,6 +1013,22 @@ mod files {
         assert_eq!(check(&docm, "a.docm"), None);
         let clean = zip(&[("[Content_Types].xml", b"<Types/>"), ("word/document.xml", b"<w/>")], true);
         assert!(check(&clean, "a.docx").is_some());
+        // The content types as Office reads them: whole (not cut after 1 MiB), UTF-8, references decoded.
+        let vba = "<Override PartName=\"/word/x.dat\" ContentType=\"application/vnd.ms-office.vbaProject\"/>";
+        let hidden = [
+            format!("<Types><!--{}-->{vba}</Types>", " ".repeat(1 << 20)).into_bytes(),
+            format!("<Types>{}</Types>", vba.replace("vbaProject", "&#x76;baProject")).into_bytes(),
+            format!("\u{feff}<Types>{vba}</Types>").encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        ];
+        for (i, ct) in hidden.iter().enumerate() {
+            let renamed = zip(
+                &[("[Content_Types].xml", ct.as_slice()), ("word/document.xml", b"<w/>"), ("word/x.dat", b"\xd0\xcf")],
+                true,
+            );
+            assert_eq!(check(&renamed, "a.docx"), None, "content types {i}");
+        }
+        let ct = b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>";
+        assert!(check(&zip(&[("[Content_Types].xml", ct), ("word/document.xml", b"<w/>")], true), "a.docx").is_some());
         // PDFs: active content in plain sight, behind #-escapes, inside compressed object streams, encrypted.
         let pdf = |extra: &[u8]| with_objects(&[extra.to_vec()]);
         let active = [
@@ -926,15 +1041,35 @@ mod files {
             with_objects(&[flate_object(4, b"5 0 << /S /J#61vaScript >>", true)]),
             pdf(b"4 0 obj\n<< /Filter /Standard /V 2 /R 3 /O <00> /U <00> /P -4 >>\nendobj\ntrailer\n<< /Encrypt 4 0 R >>\n"),
             pdf(b"4 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /LZWDecode /Length 3 >>\nstream\nabc\nendstream\nendobj\n"),
+            // The object stream's dictionary behind a `%obj` comment, `(stream)` or `%stream `; `stream` and a lone
+            // CR, or more on its line (browsers skip the rest of the line).
+            objstm(b"5 0 << /S /JavaScript /JS (app.alert(1)) >>", "%obj\n", "\n"),
+            objstm(b"5 0 << /S /JavaScript /JS (app.alert(1)) >>", "(stream)", "\n"),
+            objstm(b"5 0 << /S /JavaScript /JS (app.alert(1)) >>", "%stream \n", "\n"),
+            objstm(b"5 0 << /S /JavaScript /JS (app.alert(1)) >>", "", "\r"),
+            objstm(b"5 0 << /S /JavaScript /JS (app.alert(1)) >>", "", " x\r\n"),
+            // A reader that finds no `stream` right after the dictionary takes the first one after it, even in
+            // a string or in `endstream`.
+            {
+                let p = objstm(b"5 0 << /S /Launch /F (calc.exe) >>", "", "\n");
+                let at = p.windows(7).position(|w| w == b">>\nstre").unwrap() + 3;
+                [&p[..at], b"(", &p[at..]].concat()
+            },
+            {
+                let p = objstm(b"5 0 << /S /Launch /F (calc.exe) >>", "", "\n");
+                let at = p.windows(7).position(|w| w == b">>\nstre").unwrap() + 3;
+                [&p[..at], b"end", &p[at..]].concat()
+            },
         ];
-        for (i, a) in active.iter().enumerate() {
-            assert!(crate::recruit::pdf_active(a), "active PDF {i} passed");
-        }
+        let passed: Vec<usize> = (0..active.len()).filter(|i| !crate::recruit::pdf_active(&active[*i])).collect();
+        assert!(passed.is_empty(), "active PDFs passed: {passed:?}");
         let benign = [
             PDF.to_vec(),
             with_objects(&[flate_object(4, b"5 0 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", true)]),
             with_objects(&[flate_object(4, b"BT /F1 12 Tf (JavaScript /JS is just text) Tj ET", false)]),
             pdf(b"4 0 obj\n<< /JSON 1 /Launcher 2 /XFAX 3 >>\nendobj\n"),
+            pdf(b"4 0 obj\n<< /Title (stream) /Subject (obj) %obj stream\n>>\nendobj\n"),
+            objstm(b"5 0 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "%obj\n", "\r"),
         ];
         for (i, b) in benign.iter().enumerate() {
             assert!(!crate::recruit::pdf_active(b), "benign PDF {i} refused");

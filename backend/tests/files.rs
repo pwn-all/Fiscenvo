@@ -955,9 +955,24 @@ async fn links_follow_access_and_the_trash() {
             Some(json!({ "filename": "scan.pdf", "file": data_url("application/pdf", b"%PDF-1.7 not really") })),
         )
         .await);
-    let (status, err) =
-        omar.call("POST", &at(&format!("files/{broken}/signature")), Some(json!({ "name": "Khalid" }))).await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")));
+    // Nesting the PDF reader would recurse through until the stack overflows (it stopped the server).
+    let deep = format!(
+        "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Deep {}{} >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
+        "[".repeat(200_000),
+        "]".repeat(200_000)
+    );
+    let nested = sid(&omar
+        .ok(
+            "POST",
+            &at("files"),
+            Some(json!({ "filename": "deep.pdf", "file": data_url("application/pdf", deep.as_bytes()) })),
+        )
+        .await);
+    for id in [&broken, &nested] {
+        let (status, err) =
+            omar.call("POST", &at(&format!("files/{id}/signature")), Some(json!({ "name": "Khalid" }))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")));
+    }
     let sign = omar.ok("POST", &at(&format!("files/{png}/signature")), Some(json!({ "name": "Khalid" }))).await;
     let sl = link_of(sign["url"].as_str().unwrap());
     let spath = format!("/api/file-links/{}", sl.id);

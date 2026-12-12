@@ -364,8 +364,9 @@ async fn sign(
     if !super::previewable(&mime) {
         return Err(AppError::conflict("file_type", "Only a PDF or an image can be signed"));
     }
-    // The signed copy certifies that the document follows its audit trail page: one it could not embed fails here.
-    if mime == "application/pdf" && krilla::pdf::Pdf::new(bytes.clone()).is_err() {
+    // The signed copy certifies that the document follows its audit trail page: one it could not embed fails here
+    // (checked before the reader, which a crafted file would stop the server in).
+    if mime == "application/pdf" && !(crate::pdf::embeddable(&bytes) && krilla::pdf::Pdf::new(bytes.clone()).is_ok()) {
         return Err(AppError::conflict("file_type", "This PDF cannot be read; save it again as a PDF and retry"));
     }
     let hash = crypto::hex(&crypto::sha256(&bytes));

@@ -316,9 +316,14 @@ pub fn sniff(bytes: &[u8], filename: &str) -> Option<&'static str> {
         // Macros are refused: a VBA project, also under another part name the content types point at.
         let types = match zip.by_name("[Content_Types].xml") {
             Ok(f) => {
+                // Read as Office reads it: whole (padding would push a type past a cut), with references decoded.
                 let mut t = Vec::new();
-                std::io::Read::read_to_end(&mut std::io::Read::take(f, 1 << 20), &mut t).ok()?;
-                String::from_utf8_lossy(&t).to_ascii_lowercase()
+                std::io::Read::read_to_end(&mut std::io::Read::take(f, (1 << 20) + 1), &mut t).ok()?;
+                let text = String::from_utf8(t).ok().filter(|t| t.len() <= 1 << 20)?;
+                let doc = crate::validate::xml(&text).ok()?;
+                let values: Vec<String> =
+                    doc.descendants().flat_map(|n| n.attributes()).map(|a| a.value().to_ascii_lowercase()).collect();
+                values.join(" ")
             }
             Err(zip::result::ZipError::FileNotFound) => String::new(),
             Err(_) => return None, // encrypted or broken

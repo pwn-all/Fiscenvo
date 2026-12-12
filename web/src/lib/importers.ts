@@ -304,12 +304,13 @@ export async function unzip(
 }
 
 /** Text with XML's character references decoded (and `&nbsp;` for HTML tables); any other entity stays
- * as written: DTD entities are never expanded. A code point outside Unicode becomes U+FFFD. */
+ * as written: DTD entities are never expanded. A code point outside Unicode, or a surrogate (no character:
+ * the server would refuse the JSON it ends up in), becomes U+FFFD. */
 export const xmlText = (s: string) =>
 	s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/g, (_, e: string) => {
 		if (e[0] !== '#') return ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' } as Record<string, string>)[e]!;
 		const n = e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1));
-		return n <= 0x10ffff ? String.fromCodePoint(n) : '\uFFFD'; // NaN fails the test too
+		return n <= 0x10ffff && (n < 0xd800 || n > 0xdfff) ? String.fromCodePoint(n) : '\uFFFD'; // NaN fails the test too
 	});
 
 /** `[attributes, body]` of each `<tag …>…</tag>` or `<tag …/>` in `src` (`tag` a regex source; any case).

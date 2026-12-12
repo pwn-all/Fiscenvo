@@ -943,11 +943,7 @@ async fn bundle_zip(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     let (letter_en, letter_ar) = letters(&f, &req);
     let mut files: Vec<(String, Vec<u8>)> =
         vec![("letter.txt".into(), format!("{letter_en}\n\n\n{letter_ar}\n").into_bytes())];
-    for (name, _, bytes) in originals(&st, &ctx, &f).await? {
-        // Two files with one name would overwrite each other when unpacked.
-        let name = if files.iter().any(|(n, _)| *n == name) { format!("{}-{name}", files.len()) } else { name };
-        files.push((name, bytes));
-    }
+    files.extend(originals(&st, &ctx, &f).await?.into_iter().map(|(name, _, bytes)| (name, bytes)));
     ctx.audit(
         &st.db,
         "justification.prepared",
@@ -969,14 +965,18 @@ pub(crate) fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
         }
         !crc
     }
-    let (mut out, mut central) = (Vec::new(), Vec::new());
-    for (name, data) in files {
+    let (mut out, mut central, mut used) = (Vec::new(), Vec::new(), std::collections::HashSet::new());
+    for (i, (name, data)) in files.iter().enumerate() {
         // Entry names come from invoice numbers and uploads: a path in one (`../x`, `/etc/x`, `C:\\x`) would be
         // unpacked outside the folder (zip slip).
-        let name = match crate::files::base_name(&name.replace(['/', '\\'], "_")) {
+        let mut name = match crate::files::base_name(&name.replace(['/', '\\'], "_")) {
             n if n.is_empty() => "file".to_string(),
             n => n,
         };
+        // Two entries of one name as unpacked (where case often does not count) would overwrite each other.
+        while !used.insert(name.to_lowercase()) {
+            name = format!("{i}-{name}");
+        }
         let (offset, crc, size, name_len) = (out.len() as u32, crc32(data), data.len() as u32, name.len() as u16);
         // Local header: version 2.0, UTF-8 names (flag 0x0800), stored, no time.
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
@@ -1137,6 +1137,20 @@ mod tests {
             "{en}"
         );
         assert!(!en.contains("received") && !ar.contains("مستلمة") && !en.contains("[date]"), "{en}\n{ar}");
+    }
+
+    #[test]
+    fn zip_names_are_unique_as_unpacked() {
+        let files: Vec<(String, Vec<u8>)> =
+            ["letter.txt", "letter.txt.", "INV/00001.pdf", "INV_00001.pdf", "inv_00001.PDF"]
+                .into_iter()
+                .map(|n| (n.to_string(), n.as_bytes().to_vec()))
+                .collect();
+        let z = zip(&files);
+        let mut a = ::zip::ZipArchive::new(std::io::Cursor::new(z)).unwrap();
+        let names: Vec<String> = (0..a.len()).map(|i| a.by_index(i).unwrap().name().unwrap().to_lowercase()).collect();
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), files.len(), "{names:?}");
+        assert_eq!(names[..3], ["letter.txt", "1-letter.txt", "inv_00001.pdf"]);
     }
 
     #[test]
