@@ -57,6 +57,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 webpki-roots = "1"
 mail-parser = "0.11"
 # Full backup (backup/): AES-256 zip parts (WinZip AE-2) readable by 7-Zip, WinZip and Keka. MIT, zip-rs/zip2.
+# PDFs from outside (recruit::pdf_active): compressed object streams are inflated and checked too; already used by zip.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 zip = { version = "9.9", default-features = false, features = ["aes-crypto", "deflate-flate2-zlib-rs"] }
 # Local mode (docs/OPERATIONS.md "Local mode"): the install's own certificate authority for other devices on the
 # network, this computer's name, and (feature `desktop`) PostgreSQL and the web app inside the program.
@@ -82,4 +84,6 @@ curve25519-dalek = { opt-level = 3 }
 p256 = { opt-level = 3 }
 chacha20 = { opt-level = 3 }
 rustybuzz = { opt-level = 3 }
+# Its string parser recurses once per digit: unoptimised, a long run of zeros in an amount overflows the stack.
+rust_decimal = { opt-level = 3 }
 

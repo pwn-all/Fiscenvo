@@ -1349,7 +1349,7 @@ fn shorten(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// The assistant writes plain text with **bold**; Telegram gets HTML with everything else escaped.
-fn telegram_html(text: &str) -> String {
+pub(crate) fn telegram_html(text: &str) -> String {
     let escaped = shorten(text).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let parts: Vec<&str> = escaped.split("**").collect();
     if parts.len() % 2 == 0 {
@@ -1416,7 +1416,7 @@ async fn tg_download(st: &AppState, tg: &Telegram, file_id: &str) -> AppResult<V
 }
 
 /// The private chat an update belongs to (a button press or a message); group chats have none.
-fn telegram_chat(u: &Value) -> Option<i64> {
+pub(crate) fn telegram_chat(u: &Value) -> Option<i64> {
     if let Some(cb) = u.get("callback_query") {
         return cb["message"]["chat"]["id"].as_i64();
     }

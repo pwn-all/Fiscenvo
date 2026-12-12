@@ -7,6 +7,7 @@
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
+	import { safeUrl } from '#lib/validators.ts';
 	import { answer, link, openPortal, pdfOf, PortalError, statement, type Link, type Portal, type PortalDoc, type PortalQuote } from '#lib/portal.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import LangSwitch from '#lib/components/LangSwitch.svelte';
@@ -170,7 +171,7 @@
 										{#if Number(d.due) > 0 && d.status !== 'unpaid'}<span class="num small muted">{t(d.kind === 'credit_note' ? 'portal.left' : 'portal.to_pay', { amount: money(d.due, d.currency) })}</span>{/if}
 									</span>
 									<span class="row actions">
-										{#if payable(d)}<a class="btn sm primary" href={d.pay_url} rel="noopener noreferrer">{t('pub.pay')}</a>{/if}
+										{#if payable(d)}<a class="btn sm primary" href={safeUrl(d.pay_url)} rel="noopener noreferrer">{t('pub.pay')}</a>{/if}
 										<button class="btn sm" onclick={() => download(d.id, d.number)} disabled={busy === d.id} aria-label={t('portal.pdf_of', { number: d.number })}>
 											<Icon name="download" size={16} />PDF
 										</button>

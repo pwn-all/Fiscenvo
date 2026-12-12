@@ -138,7 +138,7 @@ export type DateFormat = 'DMY' | 'MDY' | 'YMD';
 
 /** Normalises a date to YYYY-MM-DD; `fmt` decides how ambiguous dd/mm vs mm/dd input is read. */
 export function normDate(input: string, fmt: DateFormat): string | null {
-	const s = input.trim().replace(/[T ].*$/, '');
+	const s = input.trim().replace(/[T ][\s\S]*$/, ''); // not .*$: a later newline made that retry from every space
 	let y: string;
 	let mo: string;
 	let d: string;
@@ -159,7 +159,9 @@ export function normDate(input: string, fmt: DateFormat): string | null {
 export function normDecimal(input: string): string | null {
 	let s = input.trim();
 	// A minus anywhere (before or after a currency, trailing, U+2212) or the amount in brackets.
-	const negative = /\(.*\d.*\)/.test(s) || /[-\u2212]/.test(s);
+	// Indexes, not /\(.*\d.*\)/: that regex backtracks cubically on a long "(1(1(1..." cell.
+	const [open, close] = [s.indexOf('('), s.lastIndexOf(')')];
+	const negative = (open >= 0 && close > open && /\d/.test(s.slice(open, close))) || /[-\u2212]/.test(s);
 	s = s.replace(/[^\d.,]/g, '');
 	if (!s) return null;
 	const dot = s.lastIndexOf('.');
@@ -253,8 +255,11 @@ export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): Payr
 // read as they are stored; use CSV export from the payroll system if a column comes out wrong.
 const u16 = (b: Uint8Array, o: number) => b[o]! | (b[o + 1]! << 8);
 const u32 = (b: Uint8Array, o: number) => (u16(b, o) | (u16(b, o + 2) << 16)) >>> 0;
+// What one archive may unpack to: a few KB of deflate, or many entries over the same bytes, can claim gigabytes.
+const MAX_UNZIPPED = 64 << 20;
 
-/** The text files of a zip whose names pass `keep` (XLSX parts; the CSVs of a CRM's export archive). */
+/** The text files of a zip whose names pass `keep` (XLSX parts; the CSVs of a CRM's export archive).
+ * Names are map keys only: nothing is written anywhere, so `../` or absolute names cannot escape. */
 export async function unzip(
 	buf: ArrayBuffer,
 	keep: (name: string) => boolean = (n) => n.endsWith('.xml'),
@@ -270,55 +275,92 @@ export async function unzip(
 	}
 	if (eocd < 0) throw new Error('not a zip file');
 	const out = new Map<string, string>();
+	let total = 0;
 	let p = u32(b, eocd + 16);
 	for (let n = u16(b, eocd + 10); n > 0; n--) {
 		if (u32(b, p) !== 0x02014b50) throw new Error('bad zip directory');
-		const method = u16(b, p + 10);
+		const [encrypted, method] = [u16(b, p + 8) & 1, u16(b, p + 10)];
 		const size = u32(b, p + 20);
 		const [nameLen, extraLen, commentLen] = [u16(b, p + 28), u16(b, p + 30), u16(b, p + 32)];
 		const local = u32(b, p + 42);
 		const name = new TextDecoder().decode(b.subarray(p + 46, p + 46 + nameLen));
 		p += 46 + nameLen + extraLen + commentLen;
-		if (!keep(name)) continue;
+		if (!keep(name) || encrypted) continue;
 		const start = local + 30 + u16(b, local + 26) + u16(b, local + 28);
 		const raw = b.slice(start, start + size);
 		let data: Uint8Array = raw;
 		if (method === 8) {
-			const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+			let left = MAX_UNZIPPED - total;
+			const cap = new TransformStream<Uint8Array, Uint8Array>({
+				transform: (chunk, c) => ((left -= chunk.length) < 0 ? c.error(new Error('zip too large')) : c.enqueue(chunk))
+			});
+			const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw')).pipeThrough(cap);
 			data = new Uint8Array(await new Response(stream).arrayBuffer());
 		} else if (method !== 0) continue;
+		if ((total += data.length) > MAX_UNZIPPED) throw new Error('zip too large');
 		out.set(name, text(data));
 	}
 	return out;
 }
 
-const xmlText = (s: string) =>
-	s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (_, e: string) =>
-		e[0] === '#' ? String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1))) : ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" } as Record<string, string>)[e]!
-	);
-const runs = (s: string) => [...s.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map((m) => xmlText(m[1]!)).join('');
+/** Text with XML's character references decoded (and `&nbsp;` for HTML tables); any other entity stays
+ * as written: DTD entities are never expanded. A code point outside Unicode becomes U+FFFD. */
+export const xmlText = (s: string) =>
+	s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/g, (_, e: string) => {
+		if (e[0] !== '#') return ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' } as Record<string, string>)[e]!;
+		const n = e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+		return n <= 0x10ffff ? String.fromCodePoint(n) : '\uFFFD'; // NaN fails the test too
+	});
+
+/** `[attributes, body]` of each `<tag …>…</tag>` or `<tag …/>` in `src` (`tag` a regex source; any case).
+ * One forward pass: a lazy `<tag>([\s\S]*?)</tag>` regex rescans to the end from every later open tag when
+ * a close tag is missing, quadratic on a hostile file. A missing `>` or close tag ends the scan. */
+export function* elements(src: string, tag: string): Generator<[string, string]> {
+	const open = new RegExp(`<(?:${tag})(?=[\\s/>])`, 'gi');
+	const close = new RegExp(`</(?:${tag})\\s*>`, 'gi');
+	while (open.exec(src)) {
+		const gt = src.indexOf('>', open.lastIndex);
+		if (gt < 0) return;
+		const attrs = src.slice(open.lastIndex, gt);
+		if (attrs.endsWith('/')) {
+			open.lastIndex = gt + 1;
+			yield [attrs.slice(0, -1), ''];
+			continue;
+		}
+		close.lastIndex = gt + 1;
+		const end = close.exec(src);
+		if (!end) return;
+		open.lastIndex = close.lastIndex;
+		yield [attrs, src.slice(gt + 1, end.index)];
+	}
+}
+
+const runs = (s: string) => [...elements(s, 't')].map(([, body]) => xmlText(body)).join('');
 
 /** The first worksheet of an XLSX file as rows of text, like `parseCsv`. */
 export async function readXlsx(buf: ArrayBuffer): Promise<Csv> {
 	const files = await unzip(buf);
-	const shared = [...(files.get('xl/sharedStrings.xml') ?? '').matchAll(/<si>([\s\S]*?)<\/si>/g)].map((m) => runs(m[1]!));
+	const shared = [...elements(files.get('xl/sharedStrings.xml') ?? '', 'si')].map(([, body]) => runs(body));
 	const sheet = [...files.keys()].filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/.test(k)).sort((a, b) => a.length - b.length || a.localeCompare(b))[0];
 	if (!sheet) throw new Error('no worksheet');
+	const xml = files.get(sheet)!;
+	// Gaps before a far-right cell are filled in: never more cells than the sheet has characters.
+	let budget = xml.length;
 	const records: CsvRow[] = [];
-	for (const row of files.get(sheet)!.matchAll(/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g)) {
+	for (const [rowAttrs, rowBody] of elements(xml, 'row')) {
 		const cells: string[] = [];
-		for (const c of (row[1] ?? '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
-			const attrs = c[1]!;
+		for (const [attrs, body] of elements(rowBody, 'c')) {
 			const ref = /\br="([A-Z]+)\d+"/.exec(attrs)?.[1] ?? '';
 			const col = ref ? [...ref].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1 : cells.length;
+			if (col > 16383) continue; // past Excel's last column (XFD)
 			const type = /\bt="(\w+)"/.exec(attrs)?.[1];
-			const body = c[2] ?? '';
-			const v = /<v>([\s\S]*?)<\/v>/.exec(body)?.[1];
+			const v = elements(body, 'v').next().value?.[1];
 			const value = type === 's' ? (shared[Number(v)] ?? '') : type === 'inlineStr' ? runs(body) : xmlText(v ?? '');
 			cells[col] = value;
 		}
+		if ((budget -= cells.length) < 0) throw new Error('sheet too large');
 		const filled = Array.from(cells, (x) => x ?? '');
-		if (filled.some((x) => x.trim() !== '')) records.push({ line: Number(/\br="(\d+)"/.exec(row[0])?.[1] ?? records.length + 1), cells: filled });
+		if (filled.some((x) => x.trim() !== '')) records.push({ line: Number(/\br="(\d+)"/.exec(rowAttrs)?.[1] ?? records.length + 1), cells: filled });
 	}
 	const [head, ...rows] = records;
 	return { headers: (head?.cells ?? []).map((h) => h.trim()), rows };

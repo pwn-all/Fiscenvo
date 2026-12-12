@@ -104,7 +104,7 @@ fn token_string(prefix: &str, id: Uuid, secret: &[u8]) -> String {
     format!("{prefix}{}_{}", id.simple(), crypto::b64u(secret))
 }
 
-fn parse_token(prefix: &str, raw: &str) -> Option<(Uuid, Secret32)> {
+pub(crate) fn parse_token(prefix: &str, raw: &str) -> Option<(Uuid, Secret32)> {
     let (id, secret) = raw.strip_prefix(prefix)?.split_once('_')?;
     let secret: [u8; 32] = crypto::b64u_decode(secret)?.try_into().ok()?;
     Some((Uuid::parse_str(id).ok()?, zeroize::Zeroizing::new(secret)))
@@ -112,7 +112,7 @@ fn parse_token(prefix: &str, raw: &str) -> Option<(Uuid, Secret32)> {
 
 /// The token in an Authorization header: `Bearer einv_…`, or the bare token (some API connectors
 /// pass their `authorization` value through without the scheme).
-fn header_token(value: &str) -> Option<&str> {
+pub(crate) fn header_token(value: &str) -> Option<&str> {
     value.strip_prefix("Bearer ").or_else(|| value.starts_with(PREFIX).then_some(value)).map(str::trim)
 }
 

@@ -657,4 +657,45 @@ mod tests {
         d[32] = FLAG_UP;
         assert!(parse_auth_data(&d, "books.test").is_err(), "user verification is mandatory");
     }
+
+    /// The authenticator data and COSE key of a login are attacker-controlled (docs/SECURITY-MODEL.md "Security tests").
+    #[test]
+    fn fuzz_passkey_auth_data() {
+        let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let point = sk.verifying_key().to_sec1_point(false);
+        let p = point.as_bytes();
+        let cose = Cbor::Map(vec![
+            (Cbor::from(1), Cbor::from(2)),
+            (Cbor::from(3), Cbor::from(-7)),
+            (Cbor::from(-1), Cbor::from(1)),
+            (Cbor::from(-2), Cbor::Bytes(p[1..33].to_vec())),
+            (Cbor::from(-3), Cbor::Bytes(p[33..].to_vec())),
+        ]);
+        let mut key = Vec::new();
+        ciborium::ser::into_writer(&cose, &mut key).unwrap();
+        let mut auth = crate::crypto::sha256(b"books.test").to_vec();
+        auth.push(0x45);
+        auth.extend_from_slice(&5u32.to_be_bytes());
+        auth.extend_from_slice(&[0; 16]);
+        auth.extend_from_slice(&4u16.to_be_bytes());
+        auth.extend_from_slice(b"cred");
+        auth.extend_from_slice(&key);
+        const D: &[&[u8]] = &[
+            b"\x9f",
+            b"\xbf",
+            b"\xff",
+            b"\x5b\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"\x9b\xff\xff\xff\xff",
+            b"\xa1\x01",
+            b"\xd8\x18",
+        ];
+        let mut corpus = crate::fuzz::nasty_texts();
+        corpus.push([&auth[..53], &[0xff, 0xff][..]].concat());
+        corpus.push([&auth[..55], &b"\x9f".repeat(100_000)[..]].concat());
+        corpus.push([&auth[..55], &b"\x5b\xff\xff\xff\xff\xff\xff\xff\xff"[..]].concat());
+        crate::fuzz::fuzz("passkey auth data", vec![auth, key], D, corpus, 3000, |b| {
+            let _ = parse_auth_data(b, "books.test");
+            let _ = parse_cose(b);
+        });
+    }
 }

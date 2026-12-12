@@ -32,8 +32,8 @@ answer 404. Files at the top level follow the files area alone.
 
 - **Upload**: drag and drop or pick several at once; each file is one request of at most **5 MB**. The type
   comes from the bytes, never from the browser: PDF, PNG, JPEG and WebP by their signature; Word, Excel and
-  PowerPoint (`.docx`, `.xlsx`, `.pptx`) only when the zip holds that format's main part; CSV and plain
-  text only as UTF-8 without NUL bytes. Anything else is refused (`422 file: file_type`). Files are stored
+  PowerPoint (`.docx`, `.xlsx`, `.pptx`) only when the zip holds that format's main part and no macros (a VBA
+  project, or a macro-enabled content type); CSV and plain text only as UTF-8 without NUL bytes. Anything else is refused (`422 file: file_type`). Files are stored
   encrypted with the company key (`file_versions.file_enc`, the same sealed storage as receipts and
   contracts).
 - **Preview** in the browser for PDFs and images; other types download (`Content-Disposition: attachment`).

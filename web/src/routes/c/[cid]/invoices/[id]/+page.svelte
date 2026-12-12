@@ -7,7 +7,7 @@
 	import { app, canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
-	import { isDecimal } from '#lib/validators.ts';
+	import { isDecimal, safeUrl } from '#lib/validators.ts';
 	import { PAYMENT_MEANS, type Invoice, type InvoiceSummary, type OnlineRefund, type Payment } from '#lib/types.ts';
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
 	import StatusBadges from '#lib/components/StatusBadges.svelte';
@@ -474,7 +474,7 @@
 									<input class="mono" readonly value={link.url} dir="ltr" aria-label={t('olp.title')} onfocus={(e) => e.currentTarget.select()} />
 									<div class="row wrap">
 										<button class="btn sm" onclick={() => copyLink(link.url)}><Icon name="copy" size={16} />{t('common.copy')}</button>
-										<a class="btn sm" href={link.url} target="_blank" rel="noopener noreferrer">{t('olp.open')}</a>
+										<a class="btn sm" href={safeUrl(link.url)} target="_blank" rel="noopener noreferrer">{t('olp.open')}</a>
 										{#if canShare}<button class="btn sm" onclick={() => shareLink(link.url)}><Icon name="send" size={16} />{t('olp.share')}</button>{/if}
 										{#if canWrite()}<button class="btn sm ghost danger" onclick={deactivateLink} disabled={!!busy}>{t('olp.deactivate')}</button>{/if}
 									</div>

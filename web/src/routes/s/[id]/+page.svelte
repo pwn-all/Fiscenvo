@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { t } from '#lib/i18n/index.svelte.ts';
+	import { safeUrl } from '#lib/validators.ts';
 	import { openShare, ShareError, type Snapshot } from '#lib/sales.ts';
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
 	import DeliveryDocument from '#lib/components/DeliveryDocument.svelte';
@@ -39,7 +40,7 @@
 		<span class="strong">{snap ? t('pub.from', { company }) : t('app.name')}</span>
 		<span class="row">
 			{#if snap}
-				{#if payable}<a class="btn primary" href={snap.pay_url} rel="noopener noreferrer"><Icon name="send" size={18} />{t('pub.pay')}</a>{/if}
+				{#if payable}<a class="btn primary" href={safeUrl(snap.pay_url)} rel="noopener noreferrer"><Icon name="send" size={18} />{t('pub.pay')}</a>{/if}
 				<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('pub.print')}</button>
 			{/if}
 			<LangSwitch compact />

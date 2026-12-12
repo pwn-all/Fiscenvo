@@ -2,7 +2,7 @@
 // HTML ".xls", Salesforce's ZIP), recognising each file and its columns by preset, and turning the rows
 // into the bundle POST /crm/import takes. Pure functions; the server checks everything again.
 import { countryCode } from './countries.ts';
-import { excelDate, normDate, normDecimal, parseCsv, readXlsx, unzip, type Csv, type DateFormat } from './importers.ts';
+import { elements, excelDate, normDate, normDecimal, parseCsv, readXlsx, unzip, xmlText, type Csv, type DateFormat } from './importers.ts';
 
 export type CrmSource = 'salesforce' | 'hubspot' | 'zoho' | 'pipedrive' | 'dynamics' | 'freshsales' | 'bitrix24' | 'kommo' | 'other';
 export const CRM_SOURCES: CrmSource[] = ['salesforce', 'hubspot', 'zoho', 'pipedrive', 'dynamics', 'freshsales', 'bitrix24', 'kommo', 'other'];
@@ -369,16 +369,12 @@ export function decode(bytes: Uint8Array, legacy: Preset['legacy']): string {
 	}
 }
 
-const entity = (s: string) =>
-	s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/g, (_, e: string) =>
-		e[0] === '#' ? String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1))) : ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' } as Record<string, string>)[e]!
-	);
-
 /** An HTML table (Bitrix24's "Excel" export is one, saved as .xls) as rows of text. */
 export function readHtmlTable(html: string): Csv {
-	const rows = [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map((r, i) => ({
+	const rows = [...elements(html, 'tr')].map(([, tr], i) => ({
 		line: i + 1,
-		cells: [...r[1]!.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((c) => entity(c[1]!.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')).trim())
+		// [^<>]: a run of "<" without ">" must not make every one of them rescan the cell.
+		cells: [...elements(tr, 't[dh]')].map(([, td]) => xmlText(td.replace(/<br\s*\/?>/gi, '\n').replace(/<[^<>]+>/g, '')).trim())
 	}));
 	const filled = rows.filter((r) => r.cells.some((c) => c));
 	const [head, ...rest] = filled;

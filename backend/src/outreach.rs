@@ -499,11 +499,11 @@ fn imap_error(code: &'static str) -> AppError {
 
 // --- A minimal IMAP4rev1 client: LOGIN, SELECT, UID SEARCH, UID FETCH BODY.PEEK[], LOGOUT -----------
 
-struct Fetched {
+pub(crate) struct Fetched {
     uid_validity: u64,
     exists: u64,
     /// (uid, raw RFC 5322 message)
-    messages: Vec<(u64, Vec<u8>)>,
+    pub(crate) messages: Vec<(u64, Vec<u8>)>,
 }
 
 /// Reads up to `limit` messages after `last_uid` (all of them when the folder's UIDVALIDITY changed).
@@ -614,7 +614,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Imap<S> {
     }
 }
 
-async fn imap_session<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn imap_session<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     m: &MailboxSettings,
     password: &str,
@@ -2374,7 +2374,7 @@ pub async fn classify(st: &AppState, ctx: &CompanyCtx, c: &CampaignData, reply: 
 }
 
 /// The text a person wrote: the plain part (else the HTML without tags), without the quoted thread.
-fn reply_text(m: &mail_parser::Message) -> String {
+pub(crate) fn reply_text(m: &mail_parser::Message) -> String {
     let body =
         m.body_text(0).map(|t| t.to_string()).or_else(|| m.body_html(0).map(|h| strip_tags(&h))).unwrap_or_default();
     strip_quoted(&body)
@@ -2421,7 +2421,7 @@ pub fn is_opt_out(text: &str) -> bool {
     lower.trim() == "stop" || OPT_OUT.iter().any(|p| lower.contains(p))
 }
 
-fn is_bounce(m: &mail_parser::Message) -> bool {
+pub(crate) fn is_bounce(m: &mail_parser::Message) -> bool {
     let from = m.from().and_then(|f| f.first()).and_then(|a| a.address()).unwrap_or_default().to_ascii_lowercase();
     let report = m.content_type().is_some_and(|ct| {
         ct.ctype().eq_ignore_ascii_case("multipart") && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("report"))
@@ -2429,7 +2429,7 @@ fn is_bounce(m: &mail_parser::Message) -> bool {
     report || from.starts_with("mailer-daemon@") || from.starts_with("postmaster@")
 }
 
-fn is_auto_reply(m: &mail_parser::Message) -> bool {
+pub(crate) fn is_auto_reply(m: &mail_parser::Message) -> bool {
     let auto = m.header_raw("Auto-Submitted").is_some_and(|v| !v.trim().eq_ignore_ascii_case("no"));
     let subject = m.subject().unwrap_or_default().to_ascii_lowercase();
     auto || m.header_raw("X-Autoreply").is_some()

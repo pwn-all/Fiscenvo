@@ -335,9 +335,9 @@ pub struct Sheet {
 pub const XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 fn xml_text(s: &str) -> String {
-    // XML 1.0 forbids most control characters, even escaped.
+    // XML 1.0 forbids most control characters (even escaped) and U+FFFE/U+FFFF.
     s.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+        .filter(|c| (!c.is_control() || matches!(c, '\t' | '\n')) && !matches!(c, '\u{fffe}' | '\u{ffff}'))
         .collect::<String>()
         .replace('&', "&amp;")
         .replace('<', "&lt;")

@@ -580,7 +580,7 @@ pub(crate) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn parse_logo(data_url: &str, e: &mut Errors) -> Option<Vec<u8>> {
+pub(crate) fn parse_logo(data_url: &str, e: &mut Errors) -> Option<Vec<u8>> {
     let b64 = data_url
         .strip_prefix("data:")
         .and_then(|rest| rest.split_once(";base64,"))

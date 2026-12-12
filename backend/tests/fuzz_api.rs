@@ -1,0 +1,230 @@
+//! Robustness of the import endpoints against hostile JSON (docs/SECURITY-MODEL.md, "Security tests"): bank
+//! statements, payroll registers, marketplace settlements, CRM bundles, Tally exports and supplier e-invoices.
+//! Seeded mutations replace values with wrong types, extreme numbers, long or malformed text and deep nesting;
+//! every answer must be a clean 2xx or 4xx (a handler panic fails the test). The parsers themselves are fuzzed in
+//! `src/fuzz.rs`. `SECURITY_ITERATIONS=<n>` raises the per-endpoint count.
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+
+const PW: &str = "correct horse battery staple";
+
+/// xorshift64*, as in `src/fuzz.rs`.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+    }
+}
+
+fn iterations(default: usize) -> usize {
+    std::env::var("SECURITY_ITERATIONS").ok().and_then(|v| v.parse::<usize>().ok()).map_or(default, |n| n.max(default))
+}
+
+fn hostile(rng: &mut Rng) -> Value {
+    let deep = (0..200).fold(json!(1), |v, _| json!([v]));
+    let all = [
+        json!(null),
+        json!(true),
+        json!(-1),
+        json!(1e308),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!("79228162514264337593543950335"),
+        json!("-79228162514264337593543950335"),
+        json!("0.0000000000000000000000000001"),
+        json!(format!("{}1", "0".repeat(100_000))),
+        json!("x".repeat(100_000)),
+        json!(""),
+        json!("9999-12-31"),
+        json!("0000-01-01"),
+        json!("2026-02-30"),
+        json!("2026-13"),
+        json!("=cmd|' /C calc'!A0"),
+        json!("<script>alert(1)</script>"),
+        json!("\u{0}\u{fffe}\u{202e}"),
+        json!("../../etc/passwd"),
+        json!([]),
+        json!({}),
+        deep,
+    ];
+    all[rng.below(all.len())].clone()
+}
+
+/// Replaces, removes or multiplies one value somewhere in `v`.
+fn mutate(rng: &mut Rng, v: &mut Value) {
+    match v {
+        Value::Object(m) if !m.is_empty() && rng.below(4) != 0 => {
+            let k = m.keys().nth(rng.below(m.len())).unwrap().clone();
+            match rng.below(8) {
+                0 => {
+                    m.remove(&k);
+                }
+                1 => *m.get_mut(&k).unwrap() = hostile(rng),
+                _ => mutate(rng, m.get_mut(&k).unwrap()),
+            }
+        }
+        Value::Array(a) if !a.is_empty() && rng.below(4) != 0 => {
+            let i = rng.below(a.len());
+            match rng.below(8) {
+                0 => {
+                    let copy = a[i].clone();
+                    a.extend(std::iter::repeat_n(copy, 1 + rng.below(300)));
+                }
+                1 => a[i] = hostile(rng),
+                _ => mutate(rng, &mut a[i]),
+            }
+        }
+        Value::String(s) if rng.below(2) == 0 && !s.is_empty() => {
+            let at = s.char_indices().nth(rng.below(s.chars().count())).map_or(0, |(i, _)| i);
+            let junk = [
+                "\"",
+                "<",
+                "&",
+                "\u{0}",
+                ";",
+                ",",
+                "\n",
+                "-",
+                ".",
+                "9",
+                "(",
+                "€",
+                "<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]>",
+            ];
+            s.insert_str(at, junk[rng.below(junk.len())]);
+            if rng.below(3) == 0 {
+                s.truncate(s.char_indices().nth(rng.below(s.chars().count() + 1)).map_or(s.len(), |(i, _)| i));
+            }
+        }
+        _ => *v = hostile(rng),
+    }
+}
+
+async fn company(ceo: &mut Browser) -> String {
+    let profile = json!({
+        "legal_name": "Falcon Fuzz LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+const CSV: &str = "Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+    01/12/2026;\"Salary; December\";R1;;10,000.00;10,000.00\n02/12/2026;DEWA;R2;1,050.00;;8,950.00\n";
+const MT940: &str =
+    ":20:X\n:25:AE070331234567890123456\n:60F:C261130AED1000,00\n:61:2612011201C1050,00NTRFINV-1//B1\n:86:PAYMENT\n-";
+const CAMT: &str = r#"<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.02"><BkToCstmrStmt><Stmt><Acct><Id><IBAN>AE070331234567890123456</IBAN></Id></Acct>
+<Ntry><Amt Ccy="AED">1050.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><BookgDt><Dt>2026-12-01</Dt></BookgDt></Ntry></Stmt></BkToCstmrStmt></Document>"#;
+const UBL: &str = r#"<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+<cbc:ID>SUP-1</cbc:ID><cbc:IssueDate>2026-11-20</cbc:IssueDate><cac:AccountingSupplierParty><cac:Party><cac:PartyLegalEntity><cbc:RegistrationName>Cloud FZ LLC</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>
+<cac:TaxTotal><cbc:TaxAmount currencyID="AED">5</cbc:TaxAmount></cac:TaxTotal><cac:LegalMonetaryTotal><cbc:PayableAmount currencyID="AED">105</cbc:PayableAmount></cac:LegalMonetaryTotal>
+<cac:InvoiceLine><cbc:InvoicedQuantity>1</cbc:InvoicedQuantity><cbc:LineExtensionAmount currencyID="AED">100</cbc:LineExtensionAmount><cac:Item><cbc:Name>Hosting</cbc:Name></cac:Item></cac:InvoiceLine></Invoice>"#;
+const TALLY: &str = r#"<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE><LEDGER NAME="Oasis"><PARENT>Sundry Debtors</PARENT><OPENINGBALANCE>-1500.00</OPENINGBALANCE></LEDGER></TALLYMESSAGE>
+<TALLYMESSAGE><VOUCHER VCHTYPE="Sales"><DATE>20260515</DATE><VOUCHERNUMBER>S-1</VOUCHERNUMBER><PARTYLEDGERNAME>Oasis</PARTYLEDGERNAME>
+<ALLLEDGERENTRIES.LIST><LEDGERNAME>Oasis</LEDGERNAME><AMOUNT>-105.00</AMOUNT></ALLLEDGERENTRIES.LIST><ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>100.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>W</STOCKITEMNAME><ACTUALQTY>8 Nos</ACTUALQTY><AMOUNT>100.00</AMOUNT></ALLINVENTORYENTRIES.LIST></VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"#;
+
+#[tokio::test]
+async fn fuzz_api_imports() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("fuzz-{run}@falcon.ae"), PW).await;
+    let cid = company(&mut ceo).await;
+    let base = format!("/api/companies/{cid}");
+    let account = ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tally = ceo
+        .ok("POST", &format!("{base}/migrate"), Some(json!({ "source": "tally", "cutover": "2026-06-30" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let row = json!({ "name": "Ravi", "person_id": "0012345", "emirates_id": "784-1990-1234567-1", "iban": "AE070331234567890123456",
+        "nationality": "IN", "joining_date": "2025-01-01", "routing_code": "803320101", "basic": "8000", "housing": "2000",
+        "transport": "500", "overtime": "0", "deductions": "100", "net": "10400", "leave_days": 2, "start": "2026-11-01",
+        "end": "2026-11-30", "monthly_gross": "10500" });
+    let bundle = json!({
+        "accounts": [{ "id": "A1", "name": "Oasis <b>Retail</b>", "trn": "100111222333003", "phone": "050 123 4567", "country": "UAE" }],
+        "contacts": [{ "id": "C1", "first_name": "Aisha", "account": "A1", "email": "x@y.ae" }],
+        "deals": [{ "id": "D1", "title": "Renewal", "account": "A1", "amount": "12,500.50", "stage": "Closed Won", "close_date": "2026-12-31" }],
+        "notes": [{ "id": "N1", "kind": "call", "body": "<p>Called &amp; agreed</p>", "date": "2026-11-02", "deal": "D1" }],
+        "tasks": [{ "id": "T1", "subject": "Follow up", "date": "2026-12-05", "contact": "C1" }],
+        "stages": [{ "id": "S1", "name": "Closed Won", "kind": "won" }]
+    });
+    let rows = json!([{ "date": "2026-11-01", "order": "N-1", "kind": "sale", "amount": "105.00" },
+        { "date": "2026-11-03", "kind": "fee", "amount": "-10.00" }, { "date": "2026-11-03", "kind": "fee_vat", "amount": "-0.50" }]);
+    let mapping = json!({ "header_row": 0, "date": 0, "description": [1], "debit": 3, "credit": 4, "balance": 5, "date_format": "dmy" });
+    let targets: Vec<(&str, String, Value)> = vec![
+        (
+            "bank csv",
+            format!("{base}/bank/accounts/{account}/preview"),
+            json!({ "content": CSV, "format": "csv", "mapping": mapping }),
+        ),
+        ("bank mt940", format!("{base}/bank/accounts/{account}/preview"), json!({ "content": MT940 })),
+        (
+            "bank camt",
+            format!("{base}/bank/accounts/{account}/preview"),
+            json!({ "content": CAMT, "format": "camt053" }),
+        ),
+        (
+            "payroll",
+            format!("{base}/payroll/import"),
+            json!({ "month": "2026-11", "dry_run": true, "create_unknown": true, "rows": [row] }),
+        ),
+        (
+            "marketplace",
+            format!("{base}/marketplaces/preview"),
+            json!({ "marketplace": "noon", "rows": rows,
+            "payouts": [{ "date": "2026-11-30", "amount": "94.50" }], "fee_invoice": "F-1" }),
+        ),
+        ("crm", format!("{base}/crm/import"), json!({ "source": "hubspot", "bundle": bundle, "dry_run": true })),
+        ("tally", format!("{base}/migrate/{tally}/tally"), json!({ "xml": TALLY })),
+        ("inbound", format!("{base}/inbound"), json!({ "xml": UBL, "filename": "a.xml" })),
+    ];
+    let n = iterations(60);
+    let mut rng = Rng(0x00f0_22a9_1d00_0001);
+    let started = std::time::Instant::now();
+    for (name, path, seed) in &targets {
+        let (status, body) = ceo.call("POST", path, Some(seed.clone())).await;
+        assert!(status.is_success(), "{name}: the seed itself is accepted: {status} {body}");
+        for i in 0..n {
+            let mut v = seed.clone();
+            for _ in 0..1 + rng.below(3) {
+                mutate(&mut rng, &mut v);
+            }
+            let (status, res) = ceo.call("POST", path, Some(v.clone())).await;
+            assert!(
+                status.is_success() || status.is_client_error() && status != StatusCode::NOT_FOUND,
+                "{name} #{i}: {status} {res}\nrequest: {}",
+                v.to_string().chars().take(2000).collect::<String>()
+            );
+        }
+    }
+    eprintln!("api imports: {} endpoints x {n} requests in {:.2?}", targets.len(), started.elapsed());
+}

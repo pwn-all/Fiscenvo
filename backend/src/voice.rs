@@ -53,7 +53,7 @@ pub fn sniff_audio(b: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn parse_audio(data_url: &str) -> AppResult<(Vec<u8>, &'static str, &'static str)> {
+pub(crate) fn parse_audio(data_url: &str) -> AppResult<(Vec<u8>, &'static str, &'static str)> {
     let bytes = data_url
         .strip_prefix("data:")
         .and_then(|rest| rest.split_once(";base64,"))

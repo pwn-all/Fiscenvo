@@ -200,7 +200,8 @@ key, so applications already sent stay readable.
 - **The apply form.** Name, email, optional phone and message, a CV, and the consent checkbox.
   - **CV.** PDF, PNG or JPEG, at most 3 MB, recognised by its first bytes and never by its name. A PDF with
     JavaScript, launch actions, embedded files, rich media or XFA forms is refused
-    (`cv: active_content`).
+    (`cv: active_content`), also when the name is written with `#` escapes or sits in a compressed object
+    stream; so is an encrypted PDF, or one whose object streams cannot be read, since it cannot be checked.
   - **Download only.** The app never shows a CV inline; it downloads it as an attachment, under the app's
     strict Content-Security-Policy and `nosniff`. There is no antivirus scanning (see Limitations).
 - **Spam.**

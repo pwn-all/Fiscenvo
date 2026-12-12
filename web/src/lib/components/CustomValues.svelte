@@ -3,6 +3,7 @@
 	// how an issued invoice changes the fields it did not print.
 	import { untrack } from 'svelte';
 	import { put } from '#lib/api.ts';
+	import { safeUrl } from '#lib/validators.ts';
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { i18n, t } from '#lib/i18n/index.svelte.ts';
 	import { display, fieldsOf, labelOf, linkNames, loadFields, pruneValues, RECORD_OF, type FieldDef, type ObjectKey, type RecordType, type Values } from '#lib/custom.ts';
@@ -85,7 +86,7 @@
 				{#each filled as f (f.key)}
 					<dt>{labelOf(f, i18n.locale)}</dt>
 					<dd dir="auto">
-						{#if f.type === 'url'}<a href={String(shown[f.key])} target="_blank" rel="noopener noreferrer" dir="ltr">{shown[f.key]}</a>
+						{#if f.type === 'url'}<a href={safeUrl(String(shown[f.key]))} target="_blank" rel="noopener noreferrer" dir="ltr">{shown[f.key]}</a>
 						{:else}{display(f, shown[f.key], (b) => t(b ? 'cf.yes' : 'cf.no'), names)}{/if}
 					</dd>
 				{/each}

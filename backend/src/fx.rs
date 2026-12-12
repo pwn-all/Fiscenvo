@@ -299,7 +299,7 @@ fn cell_text(cell: &str) -> String {
 /// ("Last updated: Thursday 10 December 2026 06:05:20 PM") and AED per unit of each currency, as published.
 /// `Ok(None)`: nothing published that day (the page comes back without a date and rows). `Err`: the page is
 /// not the one this reads (its layout changed).
-fn parse_cbuae(html: &str) -> Result<Option<(Date, Rates)>, ()> {
+pub(crate) fn parse_cbuae(html: &str) -> Result<Option<(Date, Rates)>, ()> {
     let at = html.find("Last updated:").ok_or(())?;
     let rest = &html[at + "Last updated:".len()..];
     let words: Vec<&str> = rest[..rest.find('<').unwrap_or(rest.len())].split_whitespace().collect();
@@ -326,7 +326,7 @@ fn parse_cbuae(html: &str) -> Result<Option<(Date, Rates)>, ()> {
 /// The ECB Data Portal's `csvdata` (`detail=dataonly`) for the euro reference rates: one row per currency and
 /// day, foreign currency per euro. An empty body is a range without publications.
 // shortcut: splits on commas, which `detail=dataonly` never quotes; use a CSV reader if more columns are asked.
-fn parse_ecb(csv: &str) -> Result<Vec<(Date, Rates)>, ()> {
+pub(crate) fn parse_ecb(csv: &str) -> Result<Vec<(Date, Rates)>, ()> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
     let Some(head) = lines.next() else { return Ok(Vec::new()) };
     let head: Vec<&str> = head.split(',').map(str::trim).collect();

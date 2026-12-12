@@ -32,6 +32,8 @@ pub mod expenses;
 pub mod faf;
 pub mod files;
 pub mod filings;
+#[cfg(test)]
+mod fuzz;
 pub mod fx;
 pub mod inbound;
 pub mod integrations;

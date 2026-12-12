@@ -5,7 +5,7 @@
 //! the invoices, and matching it to expenses links them: those documents post to the ledger
 //! themselves. Only lines categorised straight to an account post from here (`postings`).
 //! Automation (rules, unambiguous invoice matches) runs whenever a member opens the app.
-mod statement;
+pub(crate) mod statement;
 
 use std::collections::{HashMap, HashSet};
 

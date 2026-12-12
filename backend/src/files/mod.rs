@@ -313,6 +313,20 @@ pub fn sniff(bytes: &[u8], filename: &str) -> Option<&'static str> {
             _ => return None,
         };
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+        // Macros are refused: a VBA project, also under another part name the content types point at.
+        let types = match zip.by_name("[Content_Types].xml") {
+            Ok(f) => {
+                let mut t = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::Read::take(f, 1 << 20), &mut t).ok()?;
+                String::from_utf8_lossy(&t).to_ascii_lowercase()
+            }
+            Err(zip::result::ZipError::FileNotFound) => String::new(),
+            Err(_) => return None, // encrypted or broken
+        };
+        let vba = zip.file_names().filter_map(Result::ok).any(|n| n.to_ascii_lowercase().contains("vbaproject"));
+        if vba || types.contains("vbaproject") || types.contains("macroenabled") {
+            return None;
+        }
         return zip.by_name(main).is_ok().then_some(mime);
     }
     if matches!(ext.as_str(), "txt" | "csv") && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {

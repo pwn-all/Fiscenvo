@@ -753,7 +753,7 @@ fn by_id<T: Copy>(map: &HashMap<String, T>, id: &str) -> Option<T> {
 
 /// The other app's id, or a fingerprint of the whole row when the export has no ids: a second run of the
 /// same file still finds it, and rows that differ in any field (a link, an owner) stay two records.
-fn key(id: &str, row: &impl Serialize) -> String {
+pub(crate) fn key(id: &str, row: &impl Serialize) -> String {
     let id = id.trim();
     if !id.is_empty() {
         return id.chars().take(200).collect();
@@ -772,19 +772,19 @@ fn opt(s: &str) -> Option<String> {
 }
 
 /// A date or timestamp in the forms the apps write (RFC 3339, or a date first).
-fn when(s: &str) -> Option<OffsetDateTime> {
+pub(crate) fn when(s: &str) -> Option<OffsetDateTime> {
     let s = s.trim();
     OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
         .ok()
         .or_else(|| Some(v::parse_date(s.get(..10)?)?.midnight().assume_utc()))
 }
 
-fn day(s: &str) -> Option<Date> {
+pub(crate) fn day(s: &str) -> Option<Date> {
     v::parse_date(s.trim().get(..10)?)
 }
 
 /// Phone numbers to E.164; UAE numbers written the local way (050…, 04…) get +971.
-fn phone(s: &str) -> Option<String> {
+pub(crate) fn phone(s: &str) -> Option<String> {
     let mut p: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
     if let Some(rest) = p.strip_prefix("00") {
         p = format!("+{rest}");
@@ -797,7 +797,7 @@ fn phone(s: &str) -> Option<String> {
 }
 
 /// ISO country code from a code or an English name; None when unknown (the user picks it).
-fn country(s: &str) -> Option<String> {
+pub(crate) fn country(s: &str) -> Option<String> {
     let t = s.trim();
     if t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Some(t.to_ascii_uppercase());
@@ -915,7 +915,7 @@ fn finish(mut d: CustomerData, raw_country: &str) -> CustomerData {
     d
 }
 
-fn account_customer(a: &Account) -> Option<CustomerData> {
+pub(crate) fn account_customer(a: &Account) -> Option<CustomerData> {
     let name = cut(&a.name, 200);
     if name.is_empty() {
         return None;
@@ -948,7 +948,7 @@ fn full_name(c: &Contact) -> String {
 }
 
 /// HTML from notes (HubSpot, Pipedrive) as text: line breaks kept, tags dropped, common entities decoded.
-fn plain(s: &str) -> String {
+pub(crate) fn plain(s: &str) -> String {
     if !s.contains('<') && !s.contains('&') {
         return s.trim().to_string();
     }

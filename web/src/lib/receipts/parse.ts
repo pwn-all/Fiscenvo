@@ -161,7 +161,8 @@ function lastAmount(lines: string[], i: number): bigint | null {
 export function parseReceiptText(text: string, today = new Date().toISOString().slice(0, 10)): RawReceipt {
 	const lines = normalizeDigits(text)
 		.split(/\r?\n/)
-		.map((l) => l.replace(/\s+/g, ' ').trim())
+		// OCR of a photo scaled to 2400 px never makes longer lines; the amount regexes are quadratic on longer ones.
+		.map((l) => l.replace(/\s+/g, ' ').trim().slice(0, 1000))
 		.filter(Boolean);
 	const issues: Issue[] = [];
 	const letters = lines.join(' ').replace(/[^a-z؀-ۿ]/gi, '').length;
