@@ -263,7 +263,7 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
         "deliver_sales_order" => Some(Scope::In(Sales, &[Inventory])),
         _ => {
-            let modules: [(&[Tool], Area); 15] = [
+            let modules: &[(&[Tool], Area)] = &[
                 (crate::agent::TOOLS, Sales),
                 (crate::items::TOOLS, Sales),
                 (crate::sales::TOOLS, Sales),
