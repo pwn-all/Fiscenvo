@@ -9,6 +9,7 @@
 	import { CURRENCIES } from '#lib/types.ts';
 	import type { CrmSettings, Deal, Member } from '#lib/crm.ts';
 	import Field from './Field.svelte';
+	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -156,7 +157,7 @@
 			<section class="won stack tight">
 				<p class="small">{t('crm.won_hint')}</p>
 				{#if d.currency !== 'AED'}
-					<Field id="deal-rate" label={t('crm.exchange_rate')} bind:value={rate} inputmode="decimal" dir="ltr" error={errors.exchange_rate} />
+					<FxRate {cid} id="deal-rate" label={t('crm.exchange_rate')} currency={d.currency} bind:value={rate} error={errors.exchange_rate} />
 				{/if}
 				<div class="row">
 					<button type="button" class="btn sm" disabled={busy} onclick={() => createDocument('quote')}><Icon name="clipboard" size={16} />{t('crm.create_quote')}</button>

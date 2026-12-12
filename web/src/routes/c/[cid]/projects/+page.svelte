@@ -118,7 +118,7 @@
 						</div>
 					{:else if p.budget_amount}
 						<div class="stack tiny">
-							<span class="row between small muted"><span>{t('pj.budget')}</span><span>{t('pj.used_of', { used: money(p.figures.used_amount), budget: money(p.budget_amount) })}</span></span>
+							<span class="row between small muted"><span>{t('pj.budget')}</span><span>{t('pj.used_of', { used: p.figures.used_amount === null ? '—' : money(p.figures.used_amount), budget: money(p.budget_amount) })}</span></span>
 							<span class="bar" class:over={Number(p.figures.amount_used_percent) > 100}><span style="width: {pct(p.figures.amount_used_percent)}%"></span></span>
 						</div>
 					{/if}

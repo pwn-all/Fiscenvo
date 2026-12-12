@@ -52,6 +52,7 @@ only.
 | Telegram bot, WhatsApp Cloud API number | Settings → Services → Telegram and WhatsApp bots | `TELEGRAM_*`, `WHATSAPP_*` | Wrapped under `MESSENGER_KEY`, like link secrets ([MESSENGERS.md](MESSENGERS.md#a-companys-own-bot)) |
 | OAuth apps for moving from Zoho Books, QuickBooks Online, Xero | Settings → Services → Apps for moving | `ZOHO_*`, `QBO_*`, `XERO_*` | Sealed with the company key ([MIGRATION.md](MIGRATION.md#server-setup-operator)) |
 | Bank bridge URL and token | Settings → Services → Bank bridge | `BANK_BRIDGE_URL`, `BANK_BRIDGE_TOKEN` | Sealed with the company key; public https addresses only ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#setup)) |
+| Exchange-rate provider for conversions outside VAT and its API key (tax documents always use the Central Bank of the UAE) | Settings → Services → Exchange rates | `FX_PROVIDER` (`cbuae` when unset; or `ecb`, `openexchangerates`, `exchangerate_api`, `fixer`, `currencylayer`), `FX_API_KEY` (for a keyed `FX_PROVIDER` only) | Sealed with the company key; write-only, tried before it is saved ([FX-RATES.md](FX-RATES.md#settings)) |
 | Company SMTP server, AI provider keys, ASP endpoint, payment providers | Settings → Email, AI assistant, E-invoicing, Payments | `SMTP_URL`/`MAIL_FROM` is the instance mailer only | Sealed with the company key |
 
 These stay on the server, because putting them in the database (or in a company's hands) would defeat
@@ -64,7 +65,7 @@ their purpose:
 | `COOKIE_SECURE`, `TRUST_PROXY`, `SESSION_*`, `ARGON2_*` | Security settings of every sign-in on the instance, not of one company. |
 | `DATA_RESIDENCY`, `RESIDENCY_ALLOWED_HOSTS` | The operator's compliance policy: it limits what every company's settings may reach (each host entered in the panel is checked against it). |
 | `PLUGINS`, `PLUGIN_TRUSTED_KEYS`, `PLUGIN_REVOKED` | The operator's trust policy for code that runs on the server. |
-| `AI_*_URL`, `STRIPE_API_URL`, `TWILIO_API_URL`, `TELEGRAM_API_URL`, `WHATSAPP_API_URL` | Gateway and test overrides of fixed provider hosts; a company-set URL would let any admin point the server at internal services. |
+| `AI_*_URL`, `STRIPE_API_URL`, `TWILIO_API_URL`, `TELEGRAM_API_URL`, `WHATSAPP_API_URL`, `FX_API_URL` | Gateway and test overrides of fixed provider hosts; a company-set URL would let any admin point the server at internal services. |
 | `ALLOW_*` switches | Development switches that relax transport and network checks for the whole instance. |
 | `LOG_FORMAT`, `RUST_LOG` | Process logging. |
 | `SMTP_URL`, `MAIL_FROM` | The instance mailer for sign-in, verification and security mail; companies already set their own server in Settings → Email. |

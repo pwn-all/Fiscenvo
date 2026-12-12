@@ -1,0 +1,187 @@
+# Exchange rates
+
+Every amount in another currency is converted to AED at a rate. The app fetches the day's rates from public
+providers and fills in the rate wherever one is typed: invoices, quotes, recurring templates, expenses,
+purchase orders, won deals, bank accounts, project billing and the point of sale's currencies. The user can
+still type another rate. Tax documents record where their rate came from.
+
+## Which rate VAT law requires
+
+- **Federal Decree-Law 8/2017 on VAT, Art. 69**: when a supply is in a currency other than the dirham, the
+  amount on the tax invoice is converted to AED "according to the exchange rate approved by the Central Bank
+  at the date of supply" ([FTA text](https://tax.gov.ae/-/media/Files/FTA/links/Legislation/VAT/01-VAT-Decree-Law-No-8-of-2017.pdf)).
+- **Executive Regulation (Cabinet Decision 52/2017), Art. 59(1)(k)**: the tax invoice shows the tax payable
+  in AED "together with the rate of exchange applied".
+- **FTA public clarification VATP004, Use of exchange rates for VAT purposes**: use the rates published by the
+  Central Bank of the UAE (CBUAE), exactly as published, with the same decimals. The CBUAE publishes each
+  business day's rates on or after 18:00; an invoice issued before then may use the rate on the CBUAE
+  website at that time, which is the previous day's. For imported services under the reverse charge, use the
+  CBUAE rate of the date of supply. For imported goods, the rate Customs applied may be used for the import
+  VAT.
+
+What the app does:
+
+- Tax documents (invoices, debit notes, self-billed invoices, expenses, and quotes and templates that become
+  invoices) **always default to the CBUAE rate**, whatever provider the company chose for the rest. The date is
+  the date of supply (an invoice's supply date, else its issue date; an expense's date).
+- A day without a publication takes **the latest publication on or before it**, up to a week back: a weekend,
+  a public holiday, or today before 18:00. The form says which day the rate is from ("CBUAE, 15 Mar 2019
+  (latest before 17 Mar 2019)").
+- The rate is stored as the CBUAE published it, never rounded or crossed.
+- A user can keep another rate (for example the Customs rate for imported goods, or an agreed rate). The
+  form then shows the CBUAE rate with a button to use it and a note that VAT needs the CBUAE rate of the date
+  of supply. The app cannot tell whether a different rate is justified, so it asks, and does not refuse.
+- A credit note keeps its invoice's rate (the issue check refuses another), so it is not pre-filled.
+
+## Providers
+
+Chosen by popularity and by terms that allow this use. Checked on 12 December 2026.
+
+| Provider | Key | Use in the app | Terms |
+| --- | --- | --- | --- |
+| **Central Bank of the UAE** (`cbuae`) | none | VAT (always); default for everything else | The official publication "Exchange rates against UAE Dirham for VAT related obligations" ([page](https://centralbank.ae/en/forex-eibor/exchange-rates/)). About 76 currencies, AED per unit, business days. |
+| **European Central Bank** (`ecb`) | none | Company provider | Euro reference rates, about 30 currencies, business days around 16:00 CET, through the [ECB Data Portal API](https://data.ecb.europa.eu/help/api/overview). Free reuse, commercial included, with "Source: ECB statistics." credited and the figures unmodified ([usage policy](https://www.ecb.europa.eu/stats/ecb_statistics/governance_and_quality_framework/html/usage_policy.en.html)). The ECB publishes no AED: the app crosses through the dollar at the dirham's peg (3.6725 AED per USD, fixed by the CBUAE), so AED rates from the ECB are **derived**. The ECB calls its rates "for information purposes only". |
+| **Open Exchange Rates** (`openexchangerates`) | App ID | Company provider | About 170 currencies, USD base. The free plan is for "personal, small-scale and open source use"; business use needs a paid plan ([FAQ](https://openexchangerates.org/faq), [terms](https://openexchangerates.org/terms)). |
+| **ExchangeRate-API** (`exchangerate_api`) | key | Company provider | Commercial use allowed on free and paid plans; caching "for customer end-use only", no redistribution ([terms](https://www.exchangerate-api.com/terms)). The free plan has today's rates only; past dates need a paid plan ([historical data](https://www.exchangerate-api.com/docs/historical-data-requests)). |
+| **Fixer** (`fixer`, apilayer) | access key | Company provider | EUR base on the free plan; apilayer's free plans are for testing and evaluation ([docs](https://docs.apilayer.com/fixer/docs/getting-started), [legal](https://www.ideracorp.com/legal/APILayer)). |
+| **currencylayer** (`currencylayer`, apilayer) | access key | Company provider | USD source; same apilayer terms ([pricing](https://currencylayer.com/pricing)). |
+
+Left out:
+
+- **XE Currency Data API** and **OANDA Exchange Rates API**: paid licences only (no free tier). XE's terms bar
+  embedding its data in accounting and payroll systems without written permission
+  ([XE terms](https://www.xe.com/en-us/legal/)); OANDA's data terms are not public.
+- **Frankfurter**: a free API over the ECB's data. The ECB's own API is used instead. Frankfurter's v1 has no
+  AED, and its v2 blends several sources into one rate.
+- **apilayer Exchange Rates Data API**: the same data as Fixer.
+- **ExchangeRate-API's keyless endpoint, CurrencyFreaks, currencyapi.com**: attribution and redistribution
+  limits, or free plans for private use only.
+
+Keyed services license their data to the key's holder. The company enters its own key, and the rates fetched
+with it serve only that company (see "Cache" below). Check that the plan covers business use: most free plans
+do not.
+
+## How rates are fetched
+
+- **CBUAE**: `GET https://centralbank.ae/umbraco/Surface/Exchange/GetExchangeRateAllCurrencyDate?dateTime=YYYY-MM-DD`,
+  the HTML table the CBUAE's own rates page loads. The app reads the publication date ("Last updated:
+  Thursday 10 December 2026 06:05:20 PM") and each row (an English currency name and AED per unit, sometimes
+  in scientific notation, e.g. `4.1E-05`). Names are mapped to ISO 4217 codes (`fx.rs` `CBUAE_NAMES`). A
+  name the CBUAE adds later is skipped until it is listed there. A day without a publication comes back
+  without a date and rows. A page the app cannot read (layout changed, or the website's bot challenge, which
+  today guards only the human-facing page) fails as `fx_unavailable` and logs a warning: it is never read as
+  "no rates".
+- **ECB**: `GET https://data-api.ecb.europa.eu/service/data/EXR/D..EUR.SP00.A?startPeriod=…&endPeriod=…&format=csvdata&detail=dataonly`,
+  the ten days up to the asked one in one request.
+- **Open Exchange Rates**: `/api/historical/YYYY-MM-DD.json`, the App ID in the `Authorization: Token` header.
+- **ExchangeRate-API**: `/v6/KEY/latest/USD` for today, `/v6/KEY/history/USD/Y/M/D` for a past date.
+- **Fixer**: `https://data.fixer.io/api/YYYY-MM-DD?access_key=…`. **currencylayer**:
+  `https://api.currencylayer.com/historical?access_key=…&date=…`.
+
+Every call has a 10-second timeout and reads at most 1 MB and 2,000 rates. It is https only, follows no
+redirects, and is checked against data residency. Provider errors come back as clear codes (below). A key is
+never logged: the HTTP error is dropped because its URL can hold the key.
+
+A rate in AED for one unit of a currency is either published as such (CBUAE), the inverse of a rate with AED
+as base, or crossed through the provider's base (AED per base ÷ currency per base). Rates that are not
+published as such are rounded to the 6 decimals a document's rate takes.
+
+## Cache
+
+`fx_rates (provider, date, base, currency, rate, fetched_at)`: what each provider published, by publication
+day. One row says one unit of `base` was worth `rate` units of `currency`. The CBUAE's rows are stored as
+published (base = the currency, currency = AED).
+
+- **Keyless providers** (CBUAE, ECB) are public data: one cache for every company, no company data, no
+  secrets. The hourly housekeeping fetches today's rates until they are published, and forms fetch any day
+  on demand.
+- **Keyed services** are fetched only on demand, in a member's request with the company key open (the server
+  holds no company key on its own; see [API.md](API.md#feature-modules) "automation"). Their rows are stored
+  under `provider:company-id`, so one company's licence never serves another. The key itself is never stored
+  there.
+- A day a provider answered without rates is not asked again for an hour, and a keyless provider that failed
+  is not asked for five minutes. These marks are per server instance. After a provider error, a lookup
+  reads only the cache. Each company's members may cause at most 120 provider calls an hour; cache hits
+  are free.
+- Backups leave the cache out: it is not company data, and it is fetched again when needed
+  ([BACKUP.md](BACKUP.md)).
+
+## Settings
+
+**Settings → Services → Exchange rates** (owners and admins, browser sessions only), and the optional
+**Exchange rates** step of the onboarding's "Set up services":
+
+- the provider for conversions outside VAT (bank accounts, projects, reports), with a short note on each
+  provider's coverage and free plan;
+- its API key, write-only, sealed with the company key (`companies.fx_enc`, re-encrypted on key rotation). A
+  new key is tried against the provider before it is saved (`422 fx_key_rejected`). Saving again without a
+  key keeps it. Another provider needs its own key;
+- **Test connection**: today's dollar rate straight from the provider;
+- the fixed line "Tax documents: Central Bank of the UAE (required by VAT law)".
+
+Changes are audited as `fx.settings_updated` with the provider and whether a new key was given, never the
+key. A company that chose nothing uses the server's default: `FX_PROVIDER` (the CBUAE when unset), with
+`FX_API_KEY` for a keyed default ([OPERATIONS.md](OPERATIONS.md#set-in-the-panel-vs-set-on-the-server)).
+
+## Where rates are used
+
+| Where | Rate | Recorded |
+| --- | --- | --- |
+| Invoice, debit note, self-billed invoice, quote, recurring template, won deal → document | CBUAE, date of supply (supply date, else issue date) | `fx_source` on the invoice |
+| Expense (purchase) | CBUAE, the expense's date | `fx_source` on the expense |
+| Purchase order | CBUAE, its date (it becomes the bill's rate) | – |
+| Project billing (non-AED project) | CBUAE, the invoice date | `fx_source` on the invoice |
+| Point of sale currencies | CBUAE, today ("Use today's Central Bank rates" in the till settings); each sale still takes the rate of its own day ([POS.md](POS.md#other-currencies)) | – |
+| Bank account in another currency | the company's provider, the opening date | – |
+| Project figures (amount used against the budget) | the company's provider, today | `fx` on the project |
+
+- `fx_source` (`{provider, date}`) is set by the server when a draft is saved. It is set only when the
+  document's rate is exactly a CBUAE publication of the week up to its date of supply, read from the cache
+  (nothing is fetched while saving). Without it, the rate was typed. The invoice shows it next to the rate
+  ("1 USD = 3.6725 AED · CBUAE 14/03/2019"), and a credit or debit note made from an invoice copies it.
+- **No rate given** (the API, the assistant, imports through the API): an invoice or expense in another
+  currency takes the CBUAE rate of its date of supply. When none can be had, validation asks for it as before
+  (`exchange_rate: required`).
+- **Project figures** (review finding agy#42): billable time is valued in the project currency, but costs and
+  expenses are AED. The amount used now converts the time at the company provider's rate of the day before
+  adding them. Without a rate, `used_amount` and `amount_used_percent` are `null`: never a sum of two
+  currencies ([PROJECTS.md](PROJECTS.md)).
+
+## API and assistant
+
+- `GET /api/companies/:cid/fx?currency=USD&date=2026-12-12&purpose=vat|books`: every member (viewer and up),
+  in any area (public data; [API.md](API.md#exchange-rates)).
+- `GET|PUT /api/companies/:cid/fx-settings`, `POST /api/companies/:cid/fx-settings/test`: owners and admins,
+  the settings area, browser sessions only.
+- Assistant and MCP tool `get_exchange_rate` (`currency`, `date`, `purpose`): read-only, viewers and up.
+
+Errors: `422 fx_currency_unsupported` (the provider publishes no rate for that currency), `404
+fx_not_published` (nothing in the week up to the date), `502 fx_unavailable` (no answer, a timeout, an
+unreadable page), `409 fx_key_missing`, `422 fx_key_rejected`, `422 fx_provider_refused` (plan, quota or
+request refused, with the provider's reason), `429 rate_limited`, `403 residency_blocked`.
+
+## Data residency
+
+A rate request carries only a date and a currency, and for a keyed service the company's key. With
+`DATA_RESIDENCY=ae`, the providers' hosts must still be in `RESIDENCY_ALLOWED_HOSTS` (`centralbank.ae`,
+`data-api.ecb.europa.eu`, `openexchangerates.org`, `v6.exchangerate-api.com`, `data.fixer.io`,
+`api.currencylayer.com`). Otherwise their lookups fail with `403 residency_blocked`, and the settings refuse
+or grey out providers that are not allowed. Forms then show the error and the user types the rate.
+
+## Checking the live providers
+
+`DATABASE_URL_TEST=… cargo test --test fx -- --ignored` fetches the last week from the CBUAE and the ECB
+through the app's own code, and prints the latest USD rate of each. The other tests use recorded answers
+(`backend/tests/fixtures/fx/`) and make no live calls.
+
+## Limits
+
+- The CBUAE publishes no machine-readable feed, so the app reads the HTML table that its rates page loads. A
+  change of layout or currency names shows as `fx_unavailable` (logged) until `fx.rs` is updated. Users can
+  still type the rate meanwhile.
+- Keyed services' rates for today are cached for the day once fetched; there is no intraday refresh.
+- The point of sale's rates are filled in by a button, not refreshed automatically: an admin still saves the
+  day's rates (the till refuses a rate older than the day before the sale).
+- Employee expense claims keep the card statement's rate and the receipt's tax rate as typed.
+- Unrealised gains and losses on foreign-currency balances (revaluation) are not computed yet; the rates are
+  ready for it.

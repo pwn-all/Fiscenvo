@@ -299,7 +299,7 @@ What can make data leave the country is processing by outside services. With `DA
 server sends company data only to the hosts listed in `RESIDENCY_ALLOWED_HOSTS` (exact host names, for
 example an in-country AI gateway, your ASP and your SMTP server):
 
-- every outgoing call (AI, speech, Stripe, GLEIF, ASP, filing bridge, email, plugins) is checked against the list
+- every outgoing call (AI, speech, Stripe, GLEIF, ASP, filing bridge, email, plugins, exchange rates) is checked against the list
   in one place (`Config::residency_check`); a call to any other host fails with `403 residency_blocked`
   before a connection is opened;
 - settings refuse such providers when saved (`422`, field error `residency_blocked`), and the web app
@@ -454,7 +454,7 @@ in by the host, not trusted:
     `smtp_rejected`), never as the server's own text. Test messages are rate-limited, and changes are
     audited (`smtp.settings_updated`, `smtp.settings_removed`, `smtp.test_sent`) without secrets.
 - **Service accounts in the panel.** Owners and admins set the company's own Twilio account, Telegram
-  and WhatsApp bots, OAuth apps for moving and bank bridge in Settings → Services; the operator's
+  and WhatsApp bots, OAuth apps for moving, bank bridge and exchange-rate provider in Settings → Services; the operator's
   environment stays the default ([OPERATIONS.md](OPERATIONS.md#set-in-the-panel-vs-set-on-the-server)).
   Secrets are write-only, session only (no API token), audited with identifiers only.
   - Twilio, OAuth apps and the bridge are sealed with the company key (`companies.calls_enc`,
@@ -466,6 +466,10 @@ in by the host, not trusted:
     `MESSENGER_KEY` like link secrets (`messenger_bots`): the database alone opens nothing.
   - A bridge URL is dialled only at public https addresses (like ASP endpoints); every host entered is
     checked against data residency.
+  - The exchange-rate provider's API key (`companies.fx_enc`, sealed and rotated with the company key) is
+    used only in a member's request. Rates it fetched are cached under the company's id, never served to
+    another company, and the cache (`fx_rates`) holds no key. Provider errors never log the request URL,
+    which can carry the key ([FX-RATES.md](FX-RATES.md#cache)).
 - **Password reset by email cannot unlock company data.** The old private key is gone, so every
   membership of that user is paused until an owner or admin uses *Restore access*. Those owners and
   admins get an email telling them to verify the person out of band first: this human check is the

@@ -83,7 +83,7 @@ All amounts in AED, net of VAT, except where noted.
 | `expenses` | all tagged expenses |
 | `time_cost` | hours × each entry's cost rate |
 | `margin` | `revenue − expenses − time_cost` (`margin_percent` of revenue) |
-| `used_amount` | time at its billing rate (or its cost rate when not billed hourly) plus expenses, compared with `budget_amount` |
+| `used_amount` | time at its billing rate (or its cost rate when not billed hourly) plus expenses, in AED, compared with `budget_amount`. On a project in another currency the billable time is converted at the company's exchange-rate provider's rate of the day (the project's `fx`, [FX-RATES.md](FX-RATES.md)); `null` when no rate could be had, never a sum of two currencies |
 | `hours_used_percent`, `amount_used_percent` | budget burn |
 | `fee_remaining` | fixed fee minus project lines invoiced so far, drafts included (project currency) |
 

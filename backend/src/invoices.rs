@@ -220,6 +220,9 @@ pub struct InvoiceDoc {
     /// A self-billed invoice: the purchase it was booked as when issued (docs/E-INVOICING.md "Self-billing").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expense_id: Option<Uuid>,
+    /// The Central Bank publication its exchange rate is (docs/FX-RATES.md); `None`: typed by hand or AED.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fx_source: Option<crate::fx::Source>,
 }
 
 /// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
@@ -839,16 +842,27 @@ pub async fn insert_draft_in(
     Ok(id)
 }
 
+/// A document in another currency without a rate takes the Central Bank's for its date of supply; returns
+/// where its rate came from (docs/FX-RATES.md). A credit note keeps its invoice's rate, given by the caller.
+async fn vat_rate(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> AppResult<Option<crate::fx::Source>> {
+    if input.kind == "credit_note" {
+        return Ok(None);
+    }
+    let date = input.supply_date.clone().unwrap_or_else(|| input.issue_date.clone());
+    crate::fx::vat_rate(st, ctx, &input.currency, &date, &mut input.exchange_rate).await
+}
+
 /// Validates and stores a new draft (used by the API and the AI agent).
 pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput) -> AppResult<(Stored, Customer)> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
+    let fx_source = vat_rate(st, ctx, &mut input).await?;
     validate(&input)?;
     let customer = customers::load(&st.db, ctx, input.customer_id.unwrap())
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     let id = Uuid::now_v7();
-    let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
+    let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), fx_source, ..Default::default() };
     let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(
         "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4) RETURNING created_at, updated_at",
@@ -882,6 +896,7 @@ pub async fn update(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
+    let fx_source = vat_rate(&st, &ctx, &mut input).await?;
     validate(&input)?;
     let mut s = load_any(&st, &ctx, id).await?;
     if s.issued() {
@@ -894,6 +909,7 @@ pub async fn update(
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     s.doc.input = input;
+    s.doc.fx_source = fx_source;
     save(&st, &ctx, &mut s).await?;
     ctx.audit(&st.db, "invoice.draft_updated", json!({ "invoice_id": id })).await;
     Ok(Json(s.to_json(Some(&customer))))
@@ -1175,7 +1191,12 @@ async fn note_draft(
     normalize(&mut input);
     validate(&input)?;
     let new_id = Uuid::now_v7();
-    let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
+    let doc = InvoiceDoc {
+        input,
+        created_by: Some(ctx.auth.user_id),
+        fx_source: orig.doc.fx_source.clone(),
+        ..Default::default()
+    };
     let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(
         "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4) RETURNING created_at, updated_at",

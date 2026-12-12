@@ -44,7 +44,7 @@ async fn setup_checklist() {
     let fresh = owner.ok("GET", &url, None).await;
     assert_eq!(fresh["dismissed"], false);
     let steps = fresh["steps"].as_object().unwrap();
-    assert_eq!(steps.len(), 10);
+    assert_eq!(steps.len(), 11);
     assert!(steps.values().all(|s| s == "todo"), "{fresh}");
 
     // Marks: skipped, done, back to do.

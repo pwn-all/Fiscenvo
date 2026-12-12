@@ -24,6 +24,7 @@
 		type Line
 	} from '#lib/types.ts';
 	import Field from './Field.svelte';
+	import FxRate from './FxRate.svelte';
 	import Modal from './Modal.svelte';
 	import CustomerForm from './CustomerForm.svelte';
 	import Icon from './Icon.svelte';
@@ -345,7 +346,12 @@
 				{/if}
 				<Field id="inv-currency" label={t('ed.currency')} bind:value={inv.currency} options={currencyOpts} error={errors.currency} />
 				{#if inv.currency !== 'AED'}
-					<Field id="inv-fx" label={t('ed.exchange_rate')} bind:value={inv.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: inv.currency })} error={errors.exchange_rate} />
+					{#if isCredit}
+						<Field id="inv-fx" label={t('ed.exchange_rate')} bind:value={inv.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: inv.currency })} error={errors.exchange_rate} />
+					{:else}
+						<!-- The Central Bank's rate on the date of supply (docs/FX-RATES.md); a credit note keeps its invoice's. -->
+						<FxRate {cid} id="inv-fx" label={t('ed.exchange_rate')} currency={inv.currency} date={inv.supply_date || inv.issue_date} bind:value={inv.exchange_rate} error={errors.exchange_rate} />
+					{/if}
 				{/if}
 				<Field id="inv-pm" label={t('ed.payment_means')} bind:value={inv.payment_means} options={opts(PAYMENT_MEANS, 'pm')} />
 				{#if askLocation}

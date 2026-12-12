@@ -19,7 +19,7 @@ use crate::validate::{Errors, Input};
 
 /// In the order the wizard shows them; `web/src/lib/setup.ts` keeps the same list.
 pub const STEPS: &[&str] =
-    &["email", "einvoicing", "ai", "payments", "phone", "messengers", "bank", "migrate", "crm", "team"];
+    &["email", "einvoicing", "ai", "payments", "phone", "messengers", "bank", "fx", "migrate", "crm", "team"];
 const MARKS: &[&str] = &["done", "skipped"];
 
 /// `companies.setup`: what owners and admins marked, by step, and the dashboard reminder dismissed.
@@ -41,7 +41,7 @@ async fn configured(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<&'static s
                 EXISTS (SELECT 1 FROM plugin_installs p WHERE p.company_id = c.id AND p.enabled \
                         AND 'payments.provider' = ANY(p.granted)) AS pay_plugin, \
                 c.messenger_enabled OR EXISTS (SELECT 1 FROM messenger_bots b WHERE b.company_id = c.id) AS messengers, \
-                EXISTS (SELECT 1 FROM bank_accounts a WHERE a.company_id = c.id) AS bank, \
+                EXISTS (SELECT 1 FROM bank_accounts a WHERE a.company_id = c.id) AS bank, c.fx_enc IS NOT NULL AS fx, \
                 EXISTS (SELECT 1 FROM migration_records m WHERE m.company_id = c.id \
                         AND m.source IN ('zoho', 'qbo', 'xero', 'tally')) AS migrate, \
                 EXISTS (SELECT 1 FROM customers k WHERE k.company_id = c.id AND k.deleted_at IS NULL) AS crm, \
@@ -61,6 +61,7 @@ async fn configured(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<&'static s
         ("phone", r.get("phone")),
         ("messengers", r.get("messengers")),
         ("bank", r.get("bank")),
+        ("fx", r.get("fx")),
         ("migrate", r.get("migrate")),
         ("crm", r.get("crm")),
         ("team", r.get("team")),

@@ -5,7 +5,7 @@
 	import { downloadBlob, get, getBlob, put } from '#lib/api.ts';
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { dateTime, money } from '#lib/format.ts';
+	import { date, dateTime, money } from '#lib/format.ts';
 	import { reportFile, zNumber, type PosCurrency, type PosRegister, type PosState, type SessionSummary } from '#lib/pos.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import { today } from '#lib/format.ts';
@@ -60,6 +60,24 @@
 		} catch (err) {
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	// Today's Central Bank rates into every currency row (docs/FX-RATES.md): the published rate and its day, as
+	// VAT law requires; saved like a typed rate, and each sale still takes the rate of its own day.
+	async function fillRates() {
+		busy = true;
+		try {
+			let day = '';
+			for (const c of currencies.filter((c) => /^[A-Za-z]{3}$/.test(c.code.trim()))) {
+				const q = await get<{ rate: string; rate_date: string }>(`/api/companies/${cid}/fx?currency=${c.code.trim().toUpperCase()}&purpose=vat`);
+				[c.rate, c.date, day] = [q.rate, q.rate_date, q.rate_date];
+			}
+			if (day) toast(t('fx.pos_filled', { date: date(day) }));
+		} catch (err) {
+			toastError(err);
 		} finally {
 			busy = false;
 		}
@@ -141,7 +159,10 @@
 								<button type="button" class="btn ghost sm icon" onclick={() => currencies.splice(i, 1)} aria-label={t('pos.remove')}><Icon name="trash" size={16} /></button>
 							</div>
 						{/each}
-						<div><button type="button" class="btn sm" onclick={() => currencies.push({ code: '', rate: '', date: today() })}><Icon name="plus" size={16} />{t('pos.add_currency')}</button></div>
+						<div class="row">
+							<button type="button" class="btn sm" onclick={() => currencies.push({ code: '', rate: '', date: today() })}><Icon name="plus" size={16} />{t('pos.add_currency')}</button>
+							{#if currencies.length}<button type="button" class="btn sm ghost" onclick={fillRates} disabled={busy}><Icon name="refresh" size={16} />{t('fx.pos_fill')}</button>{/if}
+						</div>
 					</div>
 					{#if locations.length}
 						<div class="stack tight">

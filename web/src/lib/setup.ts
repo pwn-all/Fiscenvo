@@ -2,7 +2,7 @@
 // onboarding wizard and the dashboard reminder show. Plain TypeScript so the self-checks can import it.
 
 /** In wizard order; backend/src/setup.rs keeps the same list. */
-export const SETUP_STEPS = ['email', 'einvoicing', 'ai', 'payments', 'phone', 'messengers', 'bank', 'migrate', 'crm', 'team'] as const;
+export const SETUP_STEPS = ['email', 'einvoicing', 'ai', 'payments', 'phone', 'messengers', 'bank', 'fx', 'migrate', 'crm', 'team'] as const;
 export type SetupStep = (typeof SETUP_STEPS)[number];
 export type StepState = 'done' | 'skipped' | 'todo';
 export type SetupStatus = { steps: Record<SetupStep, StepState>; dismissed: boolean };

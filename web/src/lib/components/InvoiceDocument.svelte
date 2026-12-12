@@ -104,7 +104,11 @@
 				<dt>{@render L('p.reason')}</dt>
 				<dd>{en[`cr.${ref.reason_code}` as keyof typeof en]} / <span lang="ar">{ar[`cr.${ref.reason_code}` as keyof typeof en]}</span>{#if ref.reason}<br />{ref.reason}{/if}</dd>
 			{/if}
-			{#if foreign}<dt>{@render L('p.exchange_rate')}</dt><dd class="mono">1 {invoice.currency} = {invoice.exchange_rate} AED</dd>{/if}
+			{#if foreign}
+				<dt>{@render L('p.exchange_rate')}</dt>
+				<!-- The Central Bank's publication the rate is (Decree-Law Art. 69), when it is one (docs/FX-RATES.md). -->
+				<dd class="mono">1 {invoice.currency} = {invoice.exchange_rate} AED{#if invoice.fx_source} · CBUAE {day(invoice.fx_source.date)}{/if}</dd>
+			{/if}
 		</dl>
 	</section>
 

@@ -11,6 +11,7 @@
 	import type { PoInput, PoLine, PurchaseOrder, Supplier } from '#lib/purchasing.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import Field from './Field.svelte';
+	import FxRate from './FxRate.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
 
@@ -121,7 +122,7 @@
 			<Field id="po-expected" label={t('po.expected_date')} type="date" bind:value={f.expected_date} error={errs.expected_date} optional />
 			<Field id="po-currency" label={t('po.currency')} bind:value={f.currency} error={errs.currency} maxlength={3} dir="ltr" />
 			{#if f.currency.trim().toUpperCase() !== 'AED'}
-				<Field id="po-rate" label={t('po.exchange_rate')} bind:value={f.exchange_rate} error={errs.exchange_rate} inputmode="decimal" dir="ltr" />
+				<FxRate {cid} id="po-rate" label={t('po.exchange_rate')} currency={f.currency.trim().toUpperCase()} date={f.issue_date} bind:value={f.exchange_rate} error={errs.exchange_rate} />
 			{/if}
 			{#if tracked && (locs?.locations.filter((l) => !l.archived).length ?? 0) > 1}
 				<Field

@@ -11,6 +11,7 @@
 	import ProjectTimer from '#lib/components/ProjectTimer.svelte';
 	import TimeEntryForm from '#lib/components/TimeEntryForm.svelte';
 	import Field from '#lib/components/Field.svelte';
+	import FxRate from '#lib/components/FxRate.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
@@ -153,8 +154,11 @@
 			{/if}
 			{#if p.budget_amount}
 				<div class="stack tiny">
-					<span class="row between small"><span>{t('pj.budget_amount')}</span><span>{t('pj.used_of', { used: money(p.figures.used_amount), budget: money(p.budget_amount) })}</span></span>
+					<span class="row between small"><span>{t('pj.budget_amount')}</span><span>{t('pj.used_of', { used: p.figures.used_amount === null ? '—' : money(p.figures.used_amount), budget: money(p.budget_amount) })}</span></span>
 					<span class="bar" class:over={Number(p.figures.amount_used_percent) > 100}><span style="width: {pct(p.figures.amount_used_percent)}%"></span></span>
+					{#if p.currency !== 'AED'}
+						<span class="small muted">{p.fx ? t('fx.used_at', { rate: p.fx.rate, source: t('fx.from', { source: p.fx.short, date: date(p.fx.rate_date) }) }) : t('fx.no_rate', { currency: p.currency })}</span>
+					{/if}
 				</div>
 			{/if}
 			{#if p.fixed_fee}<p class="small">{t('pj.fee_remaining', { amount: money(p.figures.fee_remaining, p.currency) })}</p>{/if}
@@ -271,7 +275,7 @@
 			{/if}
 			<div class="grid c2">
 				{#if p.billing === 'fixed_fee'}<Field id="bill-fixed" label={t('pj.fixed_amount')} bind:value={fixedAmount} inputmode="decimal" dir="ltr" error={billErrors.fixed_amount} />{/if}
-				{#if p.currency !== 'AED'}<Field id="bill-fx" label={t('ed.exchange_rate')} bind:value={rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: p.currency })} error={billErrors.exchange_rate} />{/if}
+				{#if p.currency !== 'AED'}<FxRate {cid} id="bill-fx" label={t('ed.exchange_rate')} currency={p.currency} date={issueDate} bind:value={rate} error={billErrors.exchange_rate} />{/if}
 				<Field id="bill-date" label={t('ed.issue_date')} type="date" bind:value={issueDate} error={billErrors.issue_date} />
 			</div>
 			<div class="row end">

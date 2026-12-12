@@ -1,0 +1,16 @@
+{
+  "result": "success",
+  "documentation": "https://www.exchangerate-api.com/docs",
+  "terms_of_use": "https://www.exchangerate-api.com/terms",
+  "year": 2026,
+  "month": 12,
+  "day": 4,
+  "base_code": "USD",
+  "conversion_rates": {
+    "AED": 3.6725,
+    "EUR": 0.92584,
+    "GBP": 0.772271,
+    "INR": 92.979354,
+    "USD": 1
+  }
+}

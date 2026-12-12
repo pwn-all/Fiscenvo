@@ -83,6 +83,9 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - Correct UAE VAT: standard 5%, zero-rated, exempt (with FTA reason codes), out of scope, and domestic
   reverse charge. `Decimal` arithmetic with per-line and per-category rounding.
 - Foreign-currency invoices with AED tax totals and an exchange rate of up to 6 decimals.
+- **Exchange rates** filled in for the document's date: the Central Bank of the UAE's rate on tax documents,
+  as VAT law requires (Decree-Law 8/2017 Art. 69), with its source recorded; the ECB, Open Exchange Rates,
+  ExchangeRate-API, Fixer or currencylayer for bank accounts and projects ([details](docs/FX-RATES.md)).
 - Line discounts, goods vs services, HS codes, units, purchase-order and buyer references.
 - Transaction types: free zone, deemed supply, summary, continuous supply, e-commerce, export.
 - Partial payments, receivables, overdue tracking, a 12-month revenue chart.
@@ -484,6 +487,7 @@ stay on the server ([why](docs/OPERATIONS.md#set-in-the-panel-vs-set-on-the-serv
 | `PLUGINS` / `PLUGIN_TRUSTED_KEYS` / `PLUGIN_REVOKED` / `PLUGIN_KEY` | `any` / – / – / – (no background work) | Which plugins may install (`off`, `verified`, `any`), extra trusted publisher keys, revoked keys or packages, and 32 bytes in hex for plugins' background work ([details](docs/PLUGINS.md#configuration)). |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | – (off) | Default Twilio account for phone calls by the AI (several caller numbers comma-separated); `CALL_HOURS` (default `9-18`, UAE time) and `CALL_MAX_MINUTES` (default `10`, also the cap on this account) limit them ([details](docs/CALLS.md)). Companies can set their own account and rules. |
 | `BANK_BRIDGE_URL` / `BANK_BRIDGE_TOKEN` | – (off) | Default bank bridge for live bank feeds ([protocol](docs/BANK-CONNECTORS.md)); companies can set their own. |
+| `FX_PROVIDER` / `FX_API_KEY` | `cbuae` / – | Default exchange-rate provider for conversions outside VAT (`cbuae`, `ecb`, `openexchangerates`, `exchangerate_api`, `fixer`, `currencylayer`) and the key of a keyed one ([details](docs/FX-RATES.md)); tax documents always use the Central Bank of the UAE. Companies can choose their own. |
 | `RUST_LOG` | `info` | Log filter. |
 | `LOG_FORMAT` | text | `json`: one JSON object per line for a SIEM; security events use the `security` target. |
 
@@ -646,6 +650,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Assistant in Telegram and WhatsApp
 - [x] Moving from Zoho Books, QuickBooks Online, Xero and Tally with opening balances and history
 - [x] Live bank feeds through a bank bridge (provider adapters are distributed separately)
+- [x] Exchange rates from the Central Bank of the UAE (the VAT rate), the ECB and four keyed services
 - [x] Webhooks for Zapier, Make and n8n; practice view for accountants; payroll register import; FAF
 - [x] Excise Tax: designated zones, EX200 return, digital tax stamp records, Excise FAF
 - [x] Zapier and Make apps with instant triggers (REST hooks) and actions

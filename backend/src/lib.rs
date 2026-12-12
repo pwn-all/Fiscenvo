@@ -28,6 +28,7 @@ pub mod excise;
 pub mod expenses;
 pub mod faf;
 pub mod filings;
+pub mod fx;
 pub mod inbound;
 pub mod integrations;
 pub mod inventory;
@@ -130,15 +131,20 @@ impl AppState {
 
 /// A JSON response body of at most `max` bytes (`Null` when longer or not JSON): an endpoint an admin
 /// configured cannot fill the server's memory.
-pub async fn json_capped(mut res: reqwest::Response, max: usize) -> serde_json::Value {
+pub async fn json_capped(res: reqwest::Response, max: usize) -> serde_json::Value {
+    body_capped(res, max).await.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// A response body of at most `max` bytes: `None` when longer or cut off.
+pub async fn body_capped(mut res: reqwest::Response, max: usize) -> Option<Vec<u8>> {
     let mut body = Vec::new();
-    while let Ok(Some(chunk)) = res.chunk().await {
+    while let Some(chunk) = res.chunk().await.ok()? {
         body.extend_from_slice(&chunk);
         if body.len() > max {
-            return serde_json::Value::Null;
+            return None;
         }
     }
-    serde_json::from_slice(&body).unwrap_or_default()
+    Some(body)
 }
 
 pub fn rfc3339(t: OffsetDateTime) -> String {
@@ -351,5 +357,7 @@ async fn housekeeping_round(st: &AppState) {
         Ok(n) => tracing::info!("sent {n} contract reminder(s)"),
         Err(e) => tracing::warn!("contract reminders failed: {e:?}"),
     }
+    // Today's public exchange rates of the keyless providers, once published (docs/FX-RATES.md).
+    fx::refresh(st).await;
     st.guard.purge().await;
 }

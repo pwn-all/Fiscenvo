@@ -1,0 +1,16 @@
+{
+  "success": true,
+  "terms": "https://currencylayer.com/terms",
+  "privacy": "https://currencylayer.com/privacy",
+  "historical": true,
+  "date": "2026-12-04",
+  "timestamp": 1796428799,
+  "source": "USD",
+  "quotes": {
+    "USDAED": 3.6725,
+    "USDEUR": 0.92584,
+    "USDGBP": 0.772271,
+    "USDINR": 92.979354,
+    "USDUSD": 1
+  }
+}
