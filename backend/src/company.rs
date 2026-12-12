@@ -137,8 +137,9 @@ impl FromRequestParts<AppState> for CompanyCtx {
     }
 }
 
-/// The only company routes an employee reaches: the company's name and logo, and their own expense
-/// claims (`claims.rs` shows each member only their own; reading receipts with cloud AI is not theirs).
+/// The only company routes an employee reaches: the company's name and logo, their own expense claims
+/// (`claims.rs` shows each member only their own; reading receipts with cloud AI is not theirs) and their own
+/// time (`own_time`).
 /// Every other company route is refused here, whatever its handler checks, so a route added later is
 /// closed to employees by default.
 fn employee_route(method: &axum::http::Method, path: &str) -> bool {
@@ -146,8 +147,16 @@ fn employee_route(method: &axum::http::Method, path: &str) -> bool {
     match tail {
         "" | "logo" => method == axum::http::Method::GET,
         "claims/extract" => false,
-        t => t == "claims" || t.starts_with("claims/"),
+        t => t == "claims" || t.starts_with("claims/") || own_time(method, t),
     }
+}
+
+/// Every member's own clock, leave and timesheet (attendance.rs answers only with the member's own employee
+/// record), and the bell, which shows a member below viewer only their own clock-out reminder (crm.rs).
+pub fn own_time(method: &axum::http::Method, tail: &str) -> bool {
+    tail == "attendance/me"
+        || tail.starts_with("attendance/me/")
+        || (tail == "notifications" && method == axum::http::Method::GET)
 }
 
 impl CompanyCtx {
@@ -541,6 +550,9 @@ pub struct CompanyOut {
     profile: CompanyProfile,
     /// What this member reaches in each area (`access.rs`), for the app's navigation.
     access: std::collections::BTreeMap<crate::access::Area, crate::access::Level>,
+    /// This member clocks in as one of the company's employees (attendance.rs).
+    #[serde(default)]
+    clocks: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -716,7 +728,8 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
     audit(&st.db, Some(id), Some(auth.user_id), "company.created", json!({}), &auth.ip).await;
 
     let access = crate::access::effective(Role::Owner, &Default::default());
-    let company = CompanyOut { id, role: Role::Owner, key_version: 1, created_at, profile: req.profile, access };
+    let company =
+        CompanyOut { id, role: Role::Owner, key_version: 1, created_at, profile: req.profile, access, clocks: false };
     Ok((
         StatusCode::CREATED,
         Json(json!({ "company": company, "recovery_key": crypto::format_recovery_key(&recovery_raw) })),
@@ -741,6 +754,7 @@ async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
         created_at: row.get("created_at"),
         profile,
         access: crate::access::effective(ctx.role, &ctx.limits),
+        clocks: crate::attendance::linked(&st, &ctx).await?,
     }))
 }
 
@@ -778,6 +792,7 @@ async fn update(
         created_at,
         profile: req.profile,
         access,
+        clocks: crate::attendance::linked(&st, &ctx).await?,
     }))
 }
 

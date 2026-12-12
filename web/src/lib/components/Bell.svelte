@@ -162,7 +162,7 @@
 						<span class="badge {tone[it.severity]}"><Icon name={it.severity === 'info' ? 'check' : 'alert'} size={14} />{t(`ntf.${it.severity}`)}</span>
 						<p>{tc('notice', n.code, { date: date(n.date), n: n.n ?? 0 })}</p>
 						<div class="row">
-							{#if n.href}<a class="btn sm" href={n.href}>{n.cta ?? t('notice.update_date')}</a>{/if}
+							{#if n.href}<a class="btn sm" href={n.href}>{n.cta ?? (tc('notice_cta', n.code) === n.code ? t('notice.update_date') : tc('notice_cta', n.code))}</a>{/if}
 							<button type="button" class="btn sm ghost" onclick={() => dismiss(n)}><Icon name="x" size={14} />{t('notice.dismiss')}</button>
 						</div>
 					{/if}

@@ -1,0 +1,829 @@
+//! Time and attendance arithmetic, without storage: a day's plan from the schedule and the calendar
+//! exceptions, worked time from punches, a day's and a month's figures, leave entitlements and overtime pay.
+//! Legal sources are cited where each rule is applied; docs/ATTENDANCE.md lists them with what was verified.
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
+use time::{Date, Duration, OffsetDateTime, Time, UtcOffset};
+use uuid::Uuid;
+
+use crate::calc::round2;
+use crate::validate as v;
+
+/// Gulf Standard Time, all year (no daylight saving): every working day is a UAE calendar day.
+pub const UAE: UtcOffset = time::macros::offset!(+4);
+
+// ---------------------------------------------------------------------------
+// Schedules and calendar exceptions
+// ---------------------------------------------------------------------------
+
+/// A working day of a schedule. `end` at or before `start` ends the next day (a night shift).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Hours {
+    pub start: String,
+    pub end: String,
+    /// Unpaid rest during the day, not working time (Decree-Law 33/2021 Art. 18).
+    pub break_minutes: u32,
+}
+
+pub fn parse_time(s: &str) -> Option<Time> {
+    let (h, m) = s.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 {
+        return None;
+    }
+    Time::from_hms(h.parse().ok()?, m.parse().ok()?, 0).ok()
+}
+
+impl Hours {
+    /// Start and end on `date`, in UAE time.
+    pub fn span(&self, date: Date) -> Option<(OffsetDateTime, OffsetDateTime)> {
+        let (s, e) = (parse_time(&self.start)?, parse_time(&self.end)?);
+        let start = date.with_time(s).assume_offset(UAE);
+        let mut end = date.with_time(e).assume_offset(UAE);
+        if end <= start {
+            end += Duration::days(1);
+        }
+        Some((start, end))
+    }
+
+    /// Normal working minutes: start to end less the break.
+    pub fn normal(&self) -> u32 {
+        self.span(Date::MIN.next_day().expect("a day"))
+            .map_or(0, |(s, e)| minutes(e - s).saturating_sub(self.break_minutes))
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Schedule {
+    pub id: Uuid,
+    pub name: String,
+    /// Monday first; `None` is a rest day.
+    pub days: [Option<Hours>; 7],
+    /// Rotating shifts: the night-work premium does not apply to shift workers (Decree-Law Art. 19(3)).
+    pub shifts: bool,
+}
+
+impl Schedule {
+    pub fn hours(&self, date: Date) -> Option<&Hours> {
+        self.days[usize::from(date.weekday().number_days_from_monday())].as_ref()
+    }
+
+    /// Normal minutes of an average working day: the hourly wage divides the daily wage by it.
+    pub fn daily_normal(&self) -> u32 {
+        let days: Vec<u32> = self.days.iter().flatten().map(Hours::normal).filter(|m| *m > 0).collect();
+        if days.is_empty() { 8 * 60 } else { days.iter().sum::<u32>() / days.len() as u32 }
+    }
+
+    pub fn weekly_normal(&self) -> u32 {
+        self.days.iter().flatten().map(Hours::normal).sum()
+    }
+}
+
+pub const EXCEPTION_KINDS: [&str; 5] = ["holiday", "day_off", "short_day", "ramadan", "event"];
+
+/// A change to the schedules for a date range, for everyone or for chosen employees.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Exception {
+    pub id: Uuid,
+    /// `holiday` (a public holiday), `day_off`, `short_day`, `ramadan` or `event`.
+    pub kind: String,
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    /// Empty: the whole company.
+    pub employees: Vec<Uuid>,
+    /// `short_day`: the day's normal hours; `ramadan`: hours less per day (at least 2).
+    pub hours: Option<Decimal>,
+    /// `event`: its time on each day of the range.
+    pub start: Option<String>,
+    pub end: Option<String>,
+    /// `event`: required on top of the normal day (so worked, it is overtime); otherwise inside it.
+    pub extra: bool,
+}
+
+impl Exception {
+    fn covers(&self, employee: Uuid, date: Date) -> bool {
+        let inside = matches!((v::parse_date(&self.from), v::parse_date(&self.to)), (Some(f), Some(t)) if f <= date && date <= t);
+        inside && (self.employees.is_empty() || self.employees.contains(&employee))
+    }
+
+    fn hours_minutes(&self) -> Option<u32> {
+        self.hours.and_then(|h| (h * Decimal::from(60)).round().to_u32())
+    }
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Event {
+    pub name: String,
+    pub start: String,
+    pub end: String,
+    pub extra: bool,
+}
+
+/// What a day asks of an employee.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct DayPlan {
+    #[serde(skip)]
+    pub date: Date,
+    /// `work`, `rest` (the weekly rest day), `holiday` or `day_off`.
+    pub kind: &'static str,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub start: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub end: Option<OffsetDateTime>,
+    pub break_minutes: u32,
+    /// Normal working minutes: beyond them is overtime.
+    pub normal: u32,
+    /// Normal minutes plus events required on top.
+    pub required: u32,
+    /// The holiday's or exception's name.
+    pub label: Option<String>,
+    /// A short day or a Ramadan day.
+    pub reduced: bool,
+    pub events: Vec<Event>,
+}
+
+/// Resolves a day: the schedule's weekday, then a holiday or a day off (no work), then a short day or the
+/// Ramadan reduction (the lowest normal hours win; the day ends earlier by the difference), then events.
+pub fn plan(schedule: Option<&Schedule>, exceptions: &[Exception], employee: Uuid, date: Date) -> DayPlan {
+    let hours = schedule.and_then(|s| s.hours(date)).filter(|h| h.normal() > 0);
+    let span = hours.and_then(|h| h.span(date));
+    let mut p = DayPlan {
+        date,
+        kind: if hours.is_some() { "work" } else { "rest" },
+        start: span.map(|s| s.0),
+        end: span.map(|s| s.1),
+        break_minutes: hours.map_or(0, |h| h.break_minutes),
+        normal: hours.map_or(0, Hours::normal),
+        required: 0,
+        label: None,
+        reduced: false,
+        events: Vec::new(),
+    };
+    let here: Vec<&Exception> = exceptions.iter().filter(|x| x.covers(employee, date)).collect();
+    let first = |kind: &str| here.iter().find(|x| x.kind == kind);
+    if let Some(x) = first("holiday").or_else(|| first("day_off")) {
+        p.kind = if x.kind == "holiday" { "holiday" } else { "day_off" };
+        (p.start, p.end, p.normal, p.break_minutes, p.label) = (None, None, 0, 0, Some(x.name.clone()));
+    } else if p.kind == "work" {
+        let normal = p.normal;
+        let reduced = here
+            .iter()
+            .filter_map(|x| match x.kind.as_str() {
+                "short_day" => x.hours_minutes(),
+                // Executive Regulation (Cabinet Resolution 1/2022) Art. 15(2): two hours less a day in Ramadan.
+                "ramadan" => Some(normal.saturating_sub(x.hours_minutes().unwrap_or(120).max(120))),
+                _ => None,
+            })
+            .min();
+        if let Some(r) = reduced.filter(|r| *r < normal) {
+            p.normal = r;
+            p.end = p.end.map(|e| e - Duration::minutes(i64::from(normal - r)));
+            p.reduced = true;
+            p.label = here.iter().find(|x| x.kind == "short_day" || x.kind == "ramadan").map(|x| x.name.clone());
+        }
+    }
+    let mut extra = 0;
+    for x in here.iter().filter(|x| x.kind == "event") {
+        let (Some(s), Some(e)) = (x.start.clone(), x.end.clone()) else { continue };
+        if x.extra {
+            extra += Hours { start: s.clone(), end: e.clone(), break_minutes: 0 }.normal();
+        }
+        p.events.push(Event { name: x.name.clone(), start: s, end: e, extra: x.extra });
+    }
+    p.required = p.normal + extra;
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Punches
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PunchKind {
+    In,
+    BreakStart,
+    BreakEnd,
+    Out,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Punch {
+    pub kind: PunchKind,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// `app` (the employee), `api`, `manager` (a correction), `request` (an approved edit request) or `auto`
+    /// (a forgotten clock-out closed at the planned end).
+    #[serde(default)]
+    pub source: String,
+    /// The employee's own note, e.g. where they work today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The network the punch came from, as a prefix (IPv4 /24, IPv6 /48), when the company records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// What a shift's punches leave the employee in: `in`, `break` or `out`.
+pub fn state(punches: &[Punch]) -> &'static str {
+    match punches.last().map(|p| p.kind) {
+        Some(PunchKind::In | PunchKind::BreakEnd) => "in",
+        Some(PunchKind::BreakStart) => "break",
+        _ => "out",
+    }
+}
+
+/// Punches must run in, (break start, break end)…, out, in time order, within 24 hours. A shift without the
+/// out punch is open. Returns whether it is open.
+pub fn check(punches: &[Punch]) -> Result<bool, &'static str> {
+    use PunchKind::*;
+    let Some(first) = punches.first() else { return Err("required") };
+    if first.kind != In {
+        return Err("invalid_order");
+    }
+    for w in punches.windows(2) {
+        let ok = matches!((w[0].kind, w[1].kind), (In | BreakEnd, BreakStart | Out) | (BreakStart, BreakEnd));
+        if !ok {
+            return Err("invalid_order");
+        }
+        if w[1].at < w[0].at {
+            return Err("not_chronological");
+        }
+    }
+    if punches.last().expect("not empty").at - first.at > Duration::hours(24) {
+        return Err("too_long");
+    }
+    Ok(punches.last().expect("not empty").kind != Out)
+}
+
+/// Worked intervals (in to out, without breaks); an open shift counts until `until`.
+pub fn intervals(punches: &[Punch], until: OffsetDateTime) -> Vec<(OffsetDateTime, OffsetDateTime)> {
+    let mut out = Vec::new();
+    let mut from: Option<OffsetDateTime> = None;
+    for p in punches {
+        match p.kind {
+            PunchKind::In | PunchKind::BreakEnd => from = Some(p.at),
+            PunchKind::BreakStart | PunchKind::Out => {
+                if let Some(f) = from.take() {
+                    out.push((f, p.at));
+                }
+            }
+        }
+    }
+    if let Some(f) = from.filter(|f| *f < until) {
+        out.push((f, until));
+    }
+    out
+}
+
+pub fn minutes(d: Duration) -> u32 {
+    u32::try_from(d.whole_minutes()).unwrap_or(0)
+}
+
+fn breaks(punches: &[Punch]) -> u32 {
+    punches.windows(2).filter(|w| w[0].kind == PunchKind::BreakStart).map(|w| minutes(w[1].at - w[0].at)).sum()
+}
+
+/// Minutes of `(from, to)` between 22:00 and 04:00 UAE time (Decree-Law Art. 19(3)).
+fn night(from: OffsetDateTime, to: OffsetDateTime) -> u32 {
+    let mut total = 0;
+    let mut day = from.to_offset(UAE).date().previous_day().expect("a day");
+    while day <= to.to_offset(UAE).date() {
+        let start = day.with_time(time::macros::time!(22:00)).assume_offset(UAE);
+        let end = start + Duration::hours(6);
+        if from.max(start) < to.min(end) {
+            total += minutes(to.min(end) - from.max(start));
+        }
+        day = day.next_day().expect("a day");
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// A day's figures
+// ---------------------------------------------------------------------------
+
+/// How an approved leave day is paid.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Pay {
+    Full,
+    Half,
+    Unpaid,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeaveDay {
+    pub kind: String,
+    pub pay: Pay,
+}
+
+/// A shift as the day's figures need it.
+pub struct ShiftIn<'a> {
+    pub punches: &'a [Punch],
+    /// Open on a day that has ended: the clock-out was forgotten.
+    pub forgotten: bool,
+    pub pending: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct DayLine {
+    pub date: String,
+    pub kind: String,
+    pub label: Option<String>,
+    /// Required minutes (normal plus required events).
+    pub expected: u32,
+    pub worked: u32,
+    /// Overtime on a working day or a day off, outside 22:00–04:00.
+    pub overtime: u32,
+    /// Overtime between 22:00 and 04:00.
+    pub night: u32,
+    /// Work on the weekly rest day.
+    pub rest_day: u32,
+    /// Work on a public holiday.
+    pub holiday: u32,
+    pub late: u32,
+    pub early: u32,
+    pub absent: bool,
+    pub leave: Option<String>,
+    pub leave_pay: Option<Pay>,
+    pub missing_out: bool,
+    pub pending: bool,
+    pub first_in: Option<String>,
+    pub last_out: Option<String>,
+}
+
+pub struct DayRules {
+    pub grace_minutes: u32,
+    /// Shift workers have no night premium (Decree-Law Art. 19(3)).
+    pub shifts: bool,
+}
+
+/// A day's figures. `now` ends a running shift; a forgotten one counts to the planned end (never before its
+/// clock-in) and is flagged. Without a clocked break, the schedule's break is taken off a day of more than
+/// 5 hours worked (Decree-Law Art. 18: no more than 5 consecutive hours without breaks, which are not working
+/// time).
+pub fn day(
+    plan: &DayPlan,
+    shifts: &[ShiftIn],
+    leave: Option<&LeaveDay>,
+    rules: &DayRules,
+    now: OffsetDateTime,
+) -> DayLine {
+    let mut ivs = Vec::new();
+    let mut clocked_breaks = 0;
+    let mut line = DayLine {
+        date: plan.date.to_string(),
+        kind: plan.kind.into(),
+        label: plan.label.clone(),
+        expected: if leave.is_some() { 0 } else { plan.required },
+        leave: leave.map(|l| l.kind.clone()),
+        leave_pay: leave.map(|l| l.pay),
+        ..Default::default()
+    };
+    for s in shifts {
+        let until = if s.forgotten {
+            let start = s.punches.first().map_or(now, |p| p.at);
+            plan.end.unwrap_or(start).max(start)
+        } else {
+            now
+        };
+        ivs.extend(intervals(s.punches, until));
+        clocked_breaks += breaks(s.punches);
+        line.missing_out |= s.forgotten;
+        line.pending |= s.pending;
+    }
+    ivs.sort();
+    let span: u32 = ivs.iter().map(|(a, b)| minutes(*b - *a)).sum();
+    let auto_break = if clocked_breaks == 0 && span > 5 * 60 { plan.break_minutes.min(span) } else { 0 };
+    let worked = span - auto_break;
+    line.worked = worked;
+    line.first_in = ivs.first().map(|i| crate::rfc3339(i.0));
+    line.last_out =
+        ivs.last().filter(|_| shifts.iter().all(|s| state(s.punches) == "out")).map(|i| crate::rfc3339(i.1));
+    match plan.kind {
+        // Decree-Law Art. 19(4) and Art. 28(2): work on the rest day or a public holiday has its own premium.
+        "rest" => line.rest_day = worked,
+        "holiday" => line.holiday = worked,
+        _ => {
+            let normal = if leave.is_some() { 0 } else { plan.normal };
+            let over = worked.saturating_sub(normal);
+            // The overtime is the last minutes worked: find how many of them fall at night.
+            let mut left = over;
+            let mut at_night = 0;
+            for (a, b) in ivs.iter().rev() {
+                if left == 0 {
+                    break;
+                }
+                let take = left.min(minutes(*b - *a));
+                at_night += night(*b - Duration::minutes(i64::from(take)), *b);
+                left -= take;
+            }
+            let at_night = if rules.shifts { 0 } else { at_night.min(over) };
+            (line.overtime, line.night) = (over - at_night, at_night);
+        }
+    }
+    if plan.kind == "work" && leave.is_none() {
+        let past = plan.end.is_some_and(|e| e <= now) || plan.date < now.to_offset(UAE).date();
+        line.absent = worked == 0 && plan.required > 0 && past && !line.pending;
+        if let (Some(start), Some(first)) = (plan.start, ivs.first()) {
+            let late = minutes(first.0 - start);
+            line.late = if late > rules.grace_minutes { late } else { 0 };
+        }
+        if let (Some(end), Some(last), true) = (plan.end, ivs.last(), line.last_out.is_some()) {
+            line.early = minutes(end - last.1);
+        }
+    }
+    line
+}
+
+/// A period's totals, in minutes and days.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Totals {
+    pub expected: u32,
+    pub worked: u32,
+    pub overtime: u32,
+    pub night: u32,
+    pub rest_day: u32,
+    pub holiday: u32,
+    pub late: u32,
+    pub early: u32,
+    pub absent_days: u32,
+    pub paid_leave_days: u32,
+    pub half_pay_days: u32,
+    pub unpaid_leave_days: u32,
+    pub missing_out: u32,
+    pub pending: u32,
+    /// Days with more than 2 hours of overtime (Decree-Law Art. 19(1)).
+    pub over_daily_cap: u32,
+    /// Normal minutes of the schedule's average working day, for the hourly wage.
+    pub daily_normal: u32,
+}
+
+pub fn totals(days: &[DayLine], daily_normal: u32) -> Totals {
+    let mut t = Totals { daily_normal, ..Default::default() };
+    for d in days {
+        t.expected += d.expected;
+        t.worked += d.worked;
+        t.overtime += d.overtime;
+        t.night += d.night;
+        t.rest_day += d.rest_day;
+        t.holiday += d.holiday;
+        t.late += d.late;
+        t.early += d.early;
+        t.absent_days += u32::from(d.absent);
+        match d.leave_pay {
+            Some(Pay::Full) => t.paid_leave_days += 1,
+            Some(Pay::Half) => t.half_pay_days += 1,
+            Some(Pay::Unpaid) => t.unpaid_leave_days += 1,
+            None => {}
+        }
+        t.missing_out += u32::from(d.missing_out);
+        t.pending += u32::from(d.pending);
+        t.over_daily_cap += u32::from(d.overtime + d.night > 120);
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Overtime pay (payroll only)
+// ---------------------------------------------------------------------------
+
+/// Overtime premiums as multiples of the hourly wage, and the wage they apply to. The company may pay more
+/// than the law's minimum, never less (`MINIMUM`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Rates {
+    pub overtime: Decimal,
+    pub night: Decimal,
+    pub rest_day: Decimal,
+    pub holiday: Decimal,
+    /// `basic` (the law's wage for overtime) or `fixed` (basic plus fixed allowances: more generous).
+    pub basis: String,
+    /// Work on a rest day or a public holiday is paid (`true`) or given back as another day off (`false`).
+    pub pay_rest_days: bool,
+}
+
+/// Decree-Law 33/2021 Art. 19(2) +25%, Art. 19(3) night +50%, Art. 19(4) rest day +50%, Art. 28(2) public
+/// holiday +50%, each on the basic wage.
+pub fn minimum() -> Rates {
+    Rates {
+        overtime: Decimal::new(125, 2),
+        night: Decimal::new(150, 2),
+        rest_day: Decimal::new(150, 2),
+        holiday: Decimal::new(150, 2),
+        basis: "basic".into(),
+        pay_rest_days: true,
+    }
+}
+
+impl Default for Rates {
+    fn default() -> Self {
+        minimum()
+    }
+}
+
+/// The hourly wage: the monthly wage over 30 days (Decree-Law Art. 67: a month is 30 days), over the normal
+/// hours of the schedule's working day. The law has no formula; basic ÷ 30 ÷ 8 is common practice.
+pub fn hourly(monthly: Decimal, daily_normal: u32) -> Decimal {
+    monthly / Decimal::from(30) / (Decimal::from(daily_normal.max(1)) / Decimal::from(60))
+}
+
+/// Overtime pay for a period's minutes. Overtime-exempt employees get none.
+pub fn overtime_pay(t: &Totals, rates: &Rates, basic: Decimal, fixed: Decimal, exempt: bool) -> Decimal {
+    if exempt {
+        return round2(Decimal::ZERO);
+    }
+    let wage = hourly(if rates.basis == "fixed" { fixed } else { basic }, t.daily_normal);
+    let h = |m: u32| Decimal::from(m) / Decimal::from(60);
+    let mut pay = h(t.overtime) * rates.overtime + h(t.night) * rates.night;
+    if rates.pay_rest_days {
+        pay += h(t.rest_day) * rates.rest_day + h(t.holiday) * rates.holiday;
+    }
+    round2(wage * pay)
+}
+
+// ---------------------------------------------------------------------------
+// Leave
+// ---------------------------------------------------------------------------
+
+/// Decree-Law Arts. 29–33. Hajj, marriage and Umrah leave are not in the Decree-Law: use `other` (paid or not,
+/// as agreed) or `unpaid`.
+pub const LEAVE_KINDS: [&str; 9] =
+    ["annual", "sick", "maternity", "parental", "bereavement", "study", "national_service", "unpaid", "other"];
+
+/// Completed months between two dates (`to` inclusive of its day).
+fn months_between(from: Date, to: Date) -> i32 {
+    let mut m = (to.year() - from.year()) * 12 + i32::from(u8::from(to.month())) - i32::from(u8::from(from.month()));
+    if to.day() < from.day() {
+        m -= 1;
+    }
+    m.max(0)
+}
+
+/// Annual leave accrued from `joining` to `as_of` (Decree-Law Art. 29(1)): nothing in the first six months,
+/// two days for each month of service from six months to a year, then 30 days a year, the last part-year pro
+/// rata. Unpaid leave is not service (Art. 33(2)); unpaid absence is treated alike (as Art. 51(4) does for the
+/// gratuity: the law has no express rule for leave).
+pub fn annual_accrued(joining: Date, as_of: Date, unpaid_days: u32) -> Decimal {
+    if as_of < joining {
+        return Decimal::ZERO;
+    }
+    let service_end = as_of - Duration::days(i64::from(unpaid_days));
+    if service_end < joining {
+        return Decimal::ZERO;
+    }
+    let months = months_between(joining, service_end.next_day().expect("a day"));
+    if months < 6 {
+        return Decimal::ZERO;
+    }
+    if months < 12 {
+        return Decimal::from(2 * months);
+    }
+    let days = (service_end - joining).whole_days() + 1;
+    round2(Decimal::from(30) * Decimal::from(days) / Decimal::from(365))
+}
+
+/// The service year (from the joining anniversary) a date falls in, from 0.
+pub fn service_year(joining: Date, date: Date) -> i32 {
+    months_between(joining, date.next_day().expect("a day")) / 12
+}
+
+/// Pay of the `nth` sick day (from 1) in a service year (Decree-Law Art. 31(3)): 15 days full, 30 half, then
+/// unpaid (90 days a year at most); none paid during probation (Art. 31(2)). The law does not say which
+/// "year": the service year is used.
+pub fn sick_pay(nth: u32, probation: bool) -> Pay {
+    match nth {
+        _ if probation => Pay::Unpaid,
+        1..=15 => Pay::Full,
+        16..=45 => Pay::Half,
+        _ => Pay::Unpaid,
+    }
+}
+
+/// Pay of the `nth` day of maternity leave (Decree-Law Art. 30(1)): 45 days full, 15 half; further leave
+/// for illness of the mother or child is unpaid (Art. 30(2)).
+pub fn maternity_pay(nth: u32) -> Pay {
+    match nth {
+        1..=45 => Pay::Full,
+        46..=60 => Pay::Half,
+        _ => Pay::Unpaid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+    use time::macros::{date, datetime};
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn office() -> Schedule {
+        let h = || Some(Hours { start: "08:00".into(), end: "17:00".into(), break_minutes: 60 });
+        // Monday to Friday, 8 hours a day after a one-hour break; Saturday and Sunday off.
+        Schedule { id: Uuid::nil(), name: "Office".into(), days: [h(), h(), h(), h(), h(), None, None], shifts: false }
+    }
+
+    fn exc(kind: &str, from: &str, to: &str) -> Exception {
+        Exception {
+            id: Uuid::now_v7(),
+            kind: kind.into(),
+            name: kind.into(),
+            from: from.into(),
+            to: to.into(),
+            ..Default::default()
+        }
+    }
+
+    fn p(kind: PunchKind, at: OffsetDateTime) -> Punch {
+        Punch { kind, at, source: "app".into(), note: None, network: None }
+    }
+
+    #[test]
+    fn a_day_resolves_holidays_short_days_and_ramadan() {
+        let s = office();
+        let who = Uuid::now_v7();
+        let monday = date!(2027 - 03 - 01);
+        let plain = plan(Some(&s), &[], who, monday);
+        assert_eq!((plain.kind, plain.normal, plain.required), ("work", 480, 480));
+        assert_eq!(plan(Some(&s), &[], who, date!(2027 - 03 - 06)).kind, "rest", "Saturday");
+
+        let holiday = exc("holiday", "2027-03-01", "2027-03-01");
+        let h = plan(Some(&s), std::slice::from_ref(&holiday), who, monday);
+        assert_eq!((h.kind, h.normal, h.label.as_deref()), ("holiday", 0, Some("holiday")));
+
+        let mut short = exc("short_day", "2027-03-01", "2027-03-01");
+        short.hours = Some(d("5"));
+        let sd = plan(Some(&s), &[short.clone()], who, monday);
+        assert_eq!((sd.normal, sd.end), (300, Some(datetime!(2027-03-01 14:00 +4))));
+
+        // Ramadan: two hours less (Executive Regulation Art. 15(2)); a short day inside Ramadan takes the lower.
+        let ramadan = exc("ramadan", "2027-02-08", "2027-03-09");
+        let r = plan(Some(&s), std::slice::from_ref(&ramadan), who, monday);
+        assert_eq!((r.normal, r.end, r.reduced), (360, Some(datetime!(2027-03-01 15:00 +4)), true));
+        assert_eq!(plan(Some(&s), &[ramadan.clone(), short], who, monday).normal, 300);
+        let mut less = ramadan.clone();
+        less.hours = Some(d("1"));
+        assert_eq!(plan(Some(&s), &[less], who, monday).normal, 360, "never less than the law's two hours");
+        // A holiday beats Ramadan; an exception for someone else does not apply.
+        assert_eq!(plan(Some(&s), &[ramadan, holiday.clone()], who, monday).kind, "holiday");
+        let mut theirs = holiday;
+        theirs.employees = vec![Uuid::now_v7()];
+        assert_eq!(plan(Some(&s), &[theirs], who, monday).kind, "work");
+
+        // A training on top of the day is required time; a meeting inside it is not.
+        let mut training = exc("event", "2027-03-01", "2027-03-01");
+        (training.start, training.end, training.extra) = (Some("17:00".into()), Some("19:00".into()), true);
+        let mut meeting = exc("event", "2027-03-01", "2027-03-01");
+        (meeting.start, meeting.end) = (Some("10:00".into()), Some("11:00".into()));
+        let e = plan(Some(&s), &[training, meeting], who, monday);
+        assert_eq!((e.normal, e.required, e.events.len()), (480, 600, 2));
+    }
+
+    #[test]
+    fn punches_must_be_in_order() {
+        let t = datetime!(2027-03-01 08:00 +4);
+        let ok = [
+            p(PunchKind::In, t),
+            p(PunchKind::BreakStart, t + Duration::hours(4)),
+            p(PunchKind::BreakEnd, t + Duration::hours(5)),
+            p(PunchKind::Out, t + Duration::hours(9)),
+        ];
+        assert_eq!(check(&ok), Ok(false));
+        assert_eq!(check(&ok[..3]), Ok(true), "open, back from the break");
+        assert_eq!(state(&ok[..2]), "break");
+        assert_eq!(check(&ok[1..]), Err("invalid_order"));
+        assert_eq!(
+            check(&[p(PunchKind::In, t), p(PunchKind::Out, t - Duration::minutes(1))]),
+            Err("not_chronological")
+        );
+        assert_eq!(check(&[p(PunchKind::In, t), p(PunchKind::Out, t + Duration::hours(25))]), Err("too_long"));
+        assert_eq!(check(&[]), Err("required"));
+        let worked: u32 = intervals(&ok, t).iter().map(|(a, b)| minutes(*b - *a)).sum();
+        assert_eq!(worked, 8 * 60);
+    }
+
+    fn rules() -> DayRules {
+        DayRules { grace_minutes: 5, shifts: false }
+    }
+
+    #[test]
+    fn a_day_counts_overtime_night_lateness_and_a_forgotten_clock_out() {
+        let s = office();
+        let who = Uuid::now_v7();
+        let monday = date!(2027 - 03 - 01);
+        let later = datetime!(2027-03-10 12:00 +4);
+        let pl = plan(Some(&s), &[], who, monday);
+        // 08:20 to 23:00 with a one-hour break: 13h40 worked, 5h40 over; 22:00–23:00 at night.
+        let punches = [
+            p(PunchKind::In, datetime!(2027-03-01 08:20 +4)),
+            p(PunchKind::BreakStart, datetime!(2027-03-01 13:00 +4)),
+            p(PunchKind::BreakEnd, datetime!(2027-03-01 14:00 +4)),
+            p(PunchKind::Out, datetime!(2027-03-01 23:00 +4)),
+        ];
+        let l = day(&pl, &[ShiftIn { punches: &punches, forgotten: false, pending: false }], None, &rules(), later);
+        assert_eq!((l.worked, l.overtime, l.night, l.late, l.early, l.absent), (820, 280, 60, 20, 0, false));
+        let shift = DayRules { shifts: true, ..rules() };
+        assert_eq!(
+            day(&pl, &[ShiftIn { punches: &punches, forgotten: false, pending: false }], None, &shift, later).night,
+            0
+        );
+
+        // No clocked break: the schedule's hour comes off a long day. Leaving at 16:00 is an hour early.
+        let short =
+            [p(PunchKind::In, datetime!(2027-03-01 08:00 +4)), p(PunchKind::Out, datetime!(2027-03-01 16:00 +4))];
+        let l = day(&pl, &[ShiftIn { punches: &short, forgotten: false, pending: false }], None, &rules(), later);
+        assert_eq!((l.worked, l.overtime, l.early, l.late), (420, 0, 60, 0));
+
+        // Forgotten: counted to the planned end (17:00), flagged.
+        let open = [p(PunchKind::In, datetime!(2027-03-01 08:00 +4))];
+        let l = day(&pl, &[ShiftIn { punches: &open, forgotten: true, pending: false }], None, &rules(), later);
+        assert_eq!((l.worked, l.missing_out, l.last_out), (480, true, None));
+
+        // Nobody came: absent; on leave: not expected; on Saturday: rest-day work.
+        assert!(day(&pl, &[], None, &rules(), later).absent);
+        let leave = LeaveDay { kind: "annual".into(), pay: Pay::Full };
+        let l = day(&pl, &[], Some(&leave), &rules(), later);
+        assert_eq!((l.absent, l.expected, l.leave_pay), (false, 0, Some(Pay::Full)));
+        let sat = plan(Some(&s), &[], who, date!(2027 - 03 - 06));
+        let work =
+            [p(PunchKind::In, datetime!(2027-03-06 09:00 +4)), p(PunchKind::Out, datetime!(2027-03-06 13:00 +4))];
+        let l = day(&sat, &[ShiftIn { punches: &work, forgotten: false, pending: false }], None, &rules(), later);
+        assert_eq!((l.rest_day, l.overtime), (240, 0));
+        // Today, before the planned end: not absent yet.
+        assert!(!day(&pl, &[], None, &rules(), datetime!(2027-03-01 09:00 +4)).absent);
+    }
+
+    /// Decree-Law Art. 19 applied to a basic wage of AED 6,000 and an 8-hour day: the hourly wage is
+    /// 6,000 / 30 / 8 = 25. Two hours of overtime at +25% are 62.50; two night hours at +50% are 75; a rest day
+    /// of 8 hours at +50% is 300; a public holiday of 8 hours at +50% is 300.
+    #[test]
+    fn overtime_pay_follows_article_19() {
+        let r = minimum();
+        let t = |overtime, night, rest_day, holiday| Totals {
+            overtime,
+            night,
+            rest_day,
+            holiday,
+            daily_normal: 480,
+            ..Default::default()
+        };
+        assert_eq!(hourly(d("6000"), 480), d("25"));
+        assert_eq!(overtime_pay(&t(120, 0, 0, 0), &r, d("6000"), d("9000"), false), d("62.50"));
+        assert_eq!(overtime_pay(&t(0, 120, 0, 0), &r, d("6000"), d("9000"), false), d("75.00"));
+        assert_eq!(overtime_pay(&t(0, 0, 480, 0), &r, d("6000"), d("9000"), false), d("300.00"));
+        assert_eq!(overtime_pay(&t(0, 0, 0, 480), &r, d("6000"), d("9000"), false), d("300.00"));
+        assert_eq!(overtime_pay(&t(120, 0, 0, 0), &r, d("6000"), d("9000"), true), d("0.00"), "exempt");
+        let generous = Rates { basis: "fixed".into(), ..minimum() };
+        assert_eq!(overtime_pay(&t(120, 0, 0, 0), &generous, d("6000"), d("9000"), false), d("93.75"));
+        let time_off = Rates { pay_rest_days: false, ..minimum() };
+        assert_eq!(overtime_pay(&t(0, 0, 480, 480), &time_off, d("6000"), d("9000"), false), d("0.00"));
+    }
+
+    #[test]
+    fn annual_leave_accrues_per_article_29() {
+        let join = date!(2026 - 01 - 15);
+        assert_eq!(annual_accrued(join, date!(2026 - 07 - 13), 0), d("0"), "under six months");
+        assert_eq!(annual_accrued(join, date!(2026 - 07 - 14), 0), d("12"), "six months: 2 days a month");
+        assert_eq!(annual_accrued(join, date!(2026 - 12 - 31), 0), d("22"));
+        assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 0), d("30.00"), "a full year");
+        assert_eq!(annual_accrued(join, date!(2028 - 01 - 14), 0), d("60.00"), "two years");
+        assert_eq!(
+            annual_accrued(join, date!(2027 - 04 - 14), 0),
+            d("37.40"),
+            "the last part-year pro rata: 30 × 455 / 365"
+        );
+        assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 10), d("22"), "unpaid days are not service");
+        assert_eq!(service_year(join, date!(2027 - 01 - 13)), 0);
+        assert_eq!(service_year(join, date!(2027 - 01 - 14)), 1);
+    }
+
+    #[test]
+    fn sick_and_maternity_pay_tiers() {
+        let tiers: Vec<Pay> = [1, 15, 16, 45, 46, 90].into_iter().map(|n| sick_pay(n, false)).collect();
+        assert_eq!(tiers, [Pay::Full, Pay::Full, Pay::Half, Pay::Half, Pay::Unpaid, Pay::Unpaid]);
+        assert_eq!(sick_pay(1, true), Pay::Unpaid, "probation");
+        assert_eq!([maternity_pay(45), maternity_pay(46), maternity_pay(60)], [Pay::Full, Pay::Half, Pay::Half]);
+    }
+
+    #[test]
+    fn totals_add_up() {
+        let a = DayLine { worked: 600, overtime: 100, night: 30, absent: false, leave_pay: None, ..Default::default() };
+        let b = DayLine { absent: true, ..Default::default() };
+        let c = DayLine { leave_pay: Some(Pay::Half), ..Default::default() };
+        let t = totals(&[a, b, c], 480);
+        assert_eq!(
+            (t.worked, t.overtime, t.night, t.absent_days, t.half_pay_days, t.over_daily_cap),
+            (600, 100, 30, 1, 1, 1)
+        );
+    }
+}

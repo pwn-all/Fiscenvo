@@ -19,9 +19,10 @@ Each module documents its own endpoints and behaviour:
 | Items and inventory: locations, transfers, stock counts, reorder points, stock valuation | [ITEMS.md](ITEMS.md) (`/items`, `/stock`, `/stock/locations`, `/stock/settings`, `/stock/transfers`, `/stock/counts`, `/stock/reorder`, `/stock/reorder/orders`, `/stock/valuation?date=&location=&format=csv\|xlsx\|pdf`, `/items/:id/movements?location=&format=`) |
 | Point of sale: register sessions, sales (other currencies, offline sync), refunds, card terminals, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/items`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,void,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
+| Time and attendance: schedules, calendar exceptions, clocking, corrections, leave and balances, monthly timesheets, payroll suggestions, reports | [ATTENDANCE.md](ATTENDANCE.md#api) (`/attendance/me`, `/attendance/me/{punch,requests,leave}`, `/attendance/{settings,people/:id,holidays,team,shifts,leave,timesheets,report}`, `POST /payroll/runs/:id/attendance`) |
 | Exchange rates: the Central Bank of the UAE's rate for VAT, the company's provider for the rest | [FX-RATES.md](FX-RATES.md) ([endpoints](#exchange-rates): `GET /fx`, `GET/PUT /fx-settings`, `POST /fx-settings/test`) |
 | CRM (deals, pipeline, tasks due on a day or at a time, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
-| Notification bell: the member's tasks due today or earlier, dashboard notices, deliveries to invoice (`to_invoice: { count, overdue }`) | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`) |
+| Notification bell: the member's tasks due today or earlier, dashboard notices, deliveries to invoice (`to_invoice: { count, overdue }`), attendance reminders and requests | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`; [ATTENDANCE.md](ATTENDANCE.md#notification-bell)) |
 | Importing a CRM from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24, Kommo or CSV | [CRM-IMPORT.md](CRM-IMPORT.md#api) (`/crm/import`, `/crm/import/connect`, `/crm/import/jobs/:id`, `/crm/import/jobs/:id/callback`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
 | Sales orders, delivery notes (proof of delivery, 14-day VAT invoice deadline), deposits (tax invoices for advances) | [SALES-ORDERS.md](SALES-ORDERS.md#api) (`/sales-orders`, `/sales-orders/:id/{status,deliver,invoice,deposit,pdf,share,email,sales}`, `/sales-orders/report?view=open\|backlog\|uninvoiced&format=`, `/quotes/:id/order`, `/delivery-notes`, `/delivery-notes/:id/{deliver,cancel,proof,invoice,pdf,share,email,sales}`) |
@@ -276,6 +277,8 @@ re-grant by one of their admins.
 | Edit company profile and e-invoicing settings, invite and revoke accountant/viewer/cashier/employee, audit log | ✓ | ✓ | | | | |
 | Invite and revoke admins, rotate keys, new recovery key | ✓ | | | | | |
 | Submit own expense claims (seeing only their own); approve others' claims: admin and owner ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)) | ✓ | ✓ | ✓ | ✓ | | ✓ |
+| Clock in and out, ask for corrections and leave, own timesheet, when linked to an employee record ([ATTENDANCE.md](ATTENDANCE.md)) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Everyone's attendance: schedules, corrections, leave and timesheet approval, reports | ✓ | ✓ | | | | |
 
 Roles are ordered `employee < cashier < viewer < accountant < admin < owner`. The two below viewer see no
 books, and `CompanyCtx` checks the path for them before any handler runs, so every other company route
@@ -283,9 +286,12 @@ answers `403`, whatever role check its handler makes:
 
 - A **cashier** reaches only `GET /api/companies/:cid` (the app shell), its logo and
   `/api/companies/:cid/pos/*`; there it sees only its own sessions and receipts (any POS sale too when it
-  may refund), a till catalogue without cost and a customer search by name or TRN.
+  may refund), a till catalogue without cost and a customer search by name or TRN. Linked to an employee
+  record, it also reaches its own time (`/attendance/me/**`) and `GET /notifications`.
 - An **employee** reaches only `GET /api/companies/:cid` (the company's name; the rest of the profile is
-  left out), `GET /logo` and `/claims/**` (except `/claims/extract`, which uses cloud AI).
+  left out), `GET /logo`, `/claims/**` (except `/claims/extract`, which uses cloud AI), its own time
+  (`/attendance/me/**`, [ATTENDANCE.md](ATTENDANCE.md)) and `GET /notifications` (its own clock-out
+  reminder only). `GET /api/companies/:cid` says whether the member clocks (`clocks: true`).
 
 The same applies everywhere else, for both:
 
@@ -300,7 +306,7 @@ The same applies everywhere else, for both:
 An owner or admin can lower a viewer's, accountant's or admin's access to each functional area below
 what their role allows (FTA checklist 2.12; [SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area)).
 Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `bank`, `accounting`, `tax`,
-`payroll`, `reports`, `settings`, `team`. Levels: `full` (the role's own access), `view`, `none`, and
+`payroll`, `attendance`, `reports`, `settings`, `team`. Levels: `full` (the role's own access), `view`, `none`, and
 for an accountant's or a viewer's `payroll` also `totals`.
 
 - Restrict-only: a stored level is always below the role's own; `full` and `default` store nothing.
@@ -327,7 +333,8 @@ for an accountant's or a viewer's `payroll` also `totals`.
   (`/plugins/actions`, `/plugins/widgets`, `/plugins/:id/actions/:action`) stay open: the plugin runs with
   the member's access. `GET /trash` and `GET /notifications` leave out the restricted areas' records;
   `POST /automation/run` answers `{skipped: "access"}` for a restricted member (not for an admin restricted
-  in payroll only). Writes that change another area's records need `full` there too: self-billed invoices
+  in payroll or attendance only). `/attendance/me/**` (a member's own clock) belongs to no area; the rest of
+  `/attendance` is the `attendance` area, which, like `payroll`, only owners and admins reach. Writes that change another area's records need `full` there too: self-billed invoices
   need `purchases` (`view` to read them or `?kind=self_billed`); bank matches and resets need `sales` for
   invoice links and `purchases` for expense and claim links, `POST /bank/transactions/:id/expense`
   `purchases`; `POST /tokens` with `company_ids` and `POST /api/oauth/authorize` need `settings` in every

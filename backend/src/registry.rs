@@ -14,9 +14,9 @@ use crate::company::{CompanyCtx, Role};
 use crate::error::AppResult;
 use crate::ledger::{Basis, Posting};
 use crate::{
-    AppState, agent, bank, bankfeeds, budgets, claims, consolidation, contracts, corporate_tax, crm, excise, faf,
-    inbound, integrations, inventory, items, ledger, migrate, packs, passkeys, payroll, projects, purchasing, reports,
-    sales, smtp, voice,
+    AppState, agent, attendance, bank, bankfeeds, budgets, claims, consolidation, contracts, corporate_tax, crm,
+    excise, faf, inbound, integrations, inventory, items, ledger, migrate, packs, passkeys, payroll, projects,
+    purchasing, reports, sales, smtp, voice,
 };
 
 // ---------------------------------------------------------------------------
@@ -66,6 +66,7 @@ const TOOLSETS: &[&[Tool]] = &[
     crate::orders::TOOLS,
     bank::TOOLS,
     payroll::TOOLS,
+    attendance::TOOLS,
     inbound::TOOLS,
     budgets::TOOLS,
     projects::TOOLS,
@@ -130,6 +131,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = Box::pin(payroll::call(st, ctx, name, input)).await {
+        return r;
+    }
+    if let Some(r) = Box::pin(attendance::call(st, ctx, name, input)).await {
         return r;
     }
     if let Some(r) = Box::pin(inbound::call(st, ctx, name, input)).await {
@@ -233,6 +237,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     bank::ROTATED,
     bankfeeds::ROTATED,
     payroll::ROTATED,
+    attendance::ROTATED,
     inbound::ROTATED,
     integrations::ROTATED,
     corporate_tax::ROTATED,
@@ -324,8 +329,9 @@ async fn automation_run(State(st): State<AppState>, ctx: CompanyCtx) -> AppResul
         return Ok(Json(json!({ "skipped": "role" })));
     }
     // It issues, emails and matches across areas: a member with restricted access never triggers it. Payroll
-    // is not among them, so an admin with only payroll pages closed still does (`access::split`).
-    if ctx.limits.keys().any(|a| *a != crate::access::Area::Payroll) {
+    // and attendance are not among them, so an admin with only those closed still does (`access::split`).
+    use crate::access::Area;
+    if ctx.limits.keys().any(|a| !matches!(a, Area::Payroll | Area::Attendance)) {
         return Ok(Json(json!({ "skipped": "access" })));
     }
     // Messenger links of a replaced MESSENGER_KEY were revoked at start-up; the key rotates here, once.
@@ -350,6 +356,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(bank::routes())
         .merge(bankfeeds::routes())
         .merge(payroll::routes())
+        .merge(attendance::routes())
         .merge(faf::routes())
         .merge(excise::routes())
         .merge(inbound::routes())

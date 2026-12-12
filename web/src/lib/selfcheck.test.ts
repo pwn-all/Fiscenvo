@@ -9,6 +9,7 @@ import { addMonths, licenceNotice, lowStockNotice, type Notice } from './notices
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { formatDuration, parseDuration } from './projects.ts';
+import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
 import { byCode, cardDue, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
@@ -1023,6 +1024,7 @@ test('decimal input: commas are thousands separators and dropped, only "." is th
 
 import { AREAS, areaOf, areasOf, choices, seesAll, type Area, type Level } from './access.ts';
 
+const levels0 = (set: Partial<Record<Area, Level>>) => (a: Area): Level => set[a] ?? 'full';
 test('access per area: pages map to the server areas; only levels up to the role (and payroll totals) are offered', () => {
 	const c = '/c/0190a1b2-0000-7000-8000-000000000001';
 	assert.equal(areaOf(c), 'reports', 'the dashboard');
@@ -1048,7 +1050,10 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.deepEqual(choices('sales', 'none'), ['none']);
 	assert.deepEqual(choices('payroll', 'full'), ['full', 'view', 'none'], 'an admin has no totals level');
 	assert.deepEqual(choices('payroll', 'none'), ['totals', 'none'], 'the one grant: payroll totals');
-	assert.equal(AREAS.length, 13);
+	assert.equal(AREAS.length, 14);
+	assert.equal(areaOf(`${c}/time`), null, 'everyone keeps their own clock');
+	assert.equal(seesAll(levels0({ payroll: 'none', attendance: 'none' }), false), true, 'closed by an accountant role');
+	assert.equal(seesAll(levels0({ attendance: 'none' }), true), false, 'an admin without attendance');
 	// Every area has a label in the access editor.
 	for (const a of AREAS) assert.ok(`acc.area.${a}` in en, a);
 	// Whole-company copies: payroll closed by an accountant's role is no restriction, an admin's is (review agy#3).
@@ -1087,4 +1092,23 @@ test('sales orders: deposit lines per VAT category, the deadline of delivered go
 	assert.deepEqual(areasOf(`${c}/orders/x`), ['sales']);
 	assert.deepEqual(areasOf(`${c}/deliveries`), ['sales', 'inventory'], 'delivery notes move stock');
 	assert.deepEqual(areasOf(`${c}/deliveries/x`), ['sales', 'inventory']);
+});
+
+test('attendance clock: one tap per state, the running total, typed punches in UAE time', () => {
+	assert.deepEqual(nextActions('out'), { main: 'in' });
+	assert.deepEqual(nextActions('in'), { main: 'out', other: 'break_start' });
+	assert.deepEqual(nextActions('break'), { main: 'break_end' });
+	const p = (kind: Punch['kind'], at: string): Punch => ({ kind, at, source: 'app' });
+	const day = [p('in', '2026-12-01T08:00:00+04:00'), p('break_start', '2026-12-01T12:00:00+04:00'), p('break_end', '2026-12-01T13:00:00+04:00')];
+	assert.equal(workedSoFar(day, Date.parse('2026-12-01T15:30:00+04:00')), 6 * 60 + 30, 'four hours, the break, then 2:30 running');
+	assert.equal(workedSoFar(day.slice(0, 2), Date.parse('2026-12-01T15:30:00+04:00')), 4 * 60, 'on a break the total stops');
+	assert.deepEqual(punchesFrom('2026-12-01', { in: '22:00', out: '06:00' }), [
+		{ kind: 'in', at: '2026-12-01T22:00:00+04:00' },
+		{ kind: 'out', at: '2026-12-02T06:00:00+04:00' }
+	], 'a night shift ends the next day');
+	assert.deepEqual(punchesFrom('2026-12-01', { in: '08:00', break_start: '', out: '' }).map((x) => x.kind), ['in'], 'empty times are left out');
+	assert.equal(uaeTime('2026-12-01T04:05:00Z'), '08:05', 'UAE time whatever the browser zone');
+	assert.deepEqual(timesOf(day), { in: '08:00', break_start: '12:00', break_end: '13:00', out: '' });
+	assert.equal(shiftMonth('2026-12', 1), '2027-01');
+	assert.equal(shiftMonth('2026-01', -1), '2025-12');
 });

@@ -21,8 +21,14 @@ business records, and re-encrypted on key rotation.
 3. **Approve**: the run is locked and booked in the ledger. The WPS file can now be created.
 4. **Mark as paid** with the payment date.
 
-Only draft runs can be edited or deleted. Employees who appear in a run cannot be deleted; set their
-last working day instead. A run changed by someone else since it was opened (edited, approved, paid or
+Only draft runs can be edited or deleted. Employees who appear in a run, or who have attendance or leave
+records, cannot be deleted; set their last working day instead.
+
+**Attendance.** A draft run lists what each employee's approved attendance timesheets suggest: overtime
+pay (variable pay), unpaid leave and absence (unpaid leave days, in the WPS file) and half-pay sick days
+(deductions). An admin adds them per employee with **Add to the run**; nothing is added silently, applying
+again never counts twice, and **Take out** reverses them. Rules and legal sources:
+[ATTENDANCE.md → Payroll](ATTENDANCE.md#payroll). A run changed by someone else since it was opened (edited, approved, paid or
 replaced by an import) is not saved, approved or deleted: `409 run_changed`, reload it.
 
 **Closed periods.** Approval books salaries, employer costs and the gratuity provision at the month end,
@@ -177,13 +183,14 @@ All routes require Owner or Admin.
 | GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, payment_account?, import_presets? }` (PUT keeps the presets) |
 | PUT | `/api/companies/:cid/payroll/import-presets` | `{ presets: [{ name, columns: { field: header }, date_format }] }`, at most 20 |
 | POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
-| GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, notes?` |
-| GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid |
+| GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?` |
+| GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
 | GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`) |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ lines: [{ employee_id, variable, deductions, leave_days }] }` (drafts only; `409 run_changed` when changed meanwhile) |
 | POST | `/api/companies/:cid/payroll/runs/:id/approve` | draft → approved |
 | POST | `/api/companies/:cid/payroll/runs/:id/paid` | `{ date }`, approved → paid |
 | GET | `/api/companies/:cid/payroll/runs/:id/sif` | `{ name, content }` (approved or paid; `409 payroll_settings_missing`) |
+| POST | `/api/companies/:cid/payroll/runs/:id/attendance` | `{ employee_ids, remove? }`: adds (or takes out) approved attendance timesheets' suggestions on a draft run; a draft run's `GET` lists them as `attendance: [{ employee_id, suggested }]` |
 | GET | `/api/companies/:cid/payroll/gratuity?as_of=YYYY-MM-DD` | per-employee years, entitlement and provision |
 
 Assistant and MCP tools (Owner or Admin only):

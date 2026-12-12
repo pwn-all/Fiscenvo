@@ -5,7 +5,7 @@
 	import { ApiError, get, logoUrl, post } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { hasDeviceKey } from '#lib/device.ts';
-	import { app, errorText, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
+	import { app, errorText, isAdmin, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
 	import { areasOf } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { applyTheme, ui } from '#lib/theme.svelte.ts';
@@ -107,12 +107,18 @@
 	// A cashier sees no books: the till and its sessions are all there is (docs/POS.md).
 	const cashier = $derived(app.company?.role === 'cashier');
 	const till = $derived(link('/pos', t('pos.nav'), 'cart'));
+	// Time and attendance: everyone's own clock (any role linked to an employee record), and the team's for owners
+	// and admins with the attendance area (docs/ATTENDANCE.md).
+	const time = $derived(link('/time', t('att.nav'), 'clock'));
+	const clocks = $derived(!!app.company?.clocks);
+	const showTime = $derived(clocks || (isAdmin() && level('attendance') !== 'none'));
 	// Areas an owner or admin closed to this member are left out (docs/SECURITY-MODEL.md "Access per area").
 	const reachable = (i: NavItem) => areasOf(i.href).every((a) => level(a) !== 'none');
 	const withAccess = (entries: (NavItem | NavGroup)[]) =>
 		entries.flatMap((e): (NavItem | NavGroup)[] => ('items' in e ? (e.items.some(reachable) ? [{ ...e, items: e.items.filter(reachable) }] : []) : reachable(e) ? [e] : []));
-	// An employee reaches only their own claims and their own security settings; a cashier only the till.
-	const nav = $derived<(NavItem | NavGroup)[]>(isEmployee() ? [claims] : cashier ? [till] : withAccess([
+	// An employee reaches only their own claims, time and security settings; a cashier only the till (and time).
+	const own = $derived(isEmployee() ? (clocks ? [time, claims] : [claims]) : cashier ? (clocks ? [till, time] : [till]) : null);
+	const nav = $derived<(NavItem | NavGroup)[]>(own ?? withAccess([
 		home,
 		{
 			key: 'sales',
@@ -139,7 +145,8 @@
 		link('/bank', t('nav.bank'), 'bank'),
 		link('/tax', t('nav.tax'), 'chart'),
 		link('/accounting', t('nav.accounting'), 'book'),
-		link('/payroll', t('nav.payroll'), 'wallet')
+		link('/payroll', t('nav.payroll'), 'wallet'),
+		...(showTime ? [time] : [])
 	]));
 	const settings = $derived(link('/settings', t('nav.settings'), 'sliders'));
 	const team = $derived(link('/team', t('nav.team'), 'shield'));
@@ -159,7 +166,7 @@
 	}
 
 	// Phone tab bar: four destinations plus "More"; More takes over the pill on any other section.
-	const tabs = $derived(isEmployee() ? [claims] : cashier ? [till] : [{ ...home, label: t('nav.home') }, invoices, documents, customers].filter(reachable));
+	const tabs = $derived(own ?? [{ ...home, label: t('nav.home') }, invoices, documents, customers].filter(reachable));
 	const elsewhere = $derived(pages.find((i) => active(i) && !tabs.some((x) => x.href === i.href)));
 
 	const name = $derived(app.company?.profile.trade_name || app.company?.profile.legal_name || app.me?.companies.find((c) => c.id === cid)?.name || '');
@@ -178,10 +185,10 @@
 		page.url.pathname;
 		if (status === 'ready') untrack(() => refreshApprovals(cid));
 	});
-	// Employees land on their claims: every other page would only show refusals (and is never rendered).
-	const offLimits = $derived(isEmployee() && !['claims', 'settings'].some((p) => page.url.pathname.startsWith(`/c/${cid}/${p}`)));
+	// Employees land on their time (or their claims): every other page would only show refusals (and is never rendered).
+	const offLimits = $derived(isEmployee() && !['claims', 'settings', 'time'].some((p) => page.url.pathname.startsWith(`/c/${cid}/${p}`)));
 	$effect(() => {
-		if (status === 'ready' && offLimits) untrack(() => goto(`/c/${cid}/claims`, { replaceState: true }));
+		if (status === 'ready' && offLimits) untrack(() => goto(`/c/${cid}/${clocks ? 'time' : 'claims'}`, { replaceState: true }));
 	});
 
 	// A page of an area closed to this member shows a "no access" card instead; the dashboard (reports) is
@@ -192,9 +199,10 @@
 		if (noAccess && page.url.pathname === `/c/${cid}` && first && first !== `/c/${cid}`) untrack(() => goto(first, { replaceState: true }));
 	});
 
-	// A cashier lands on the till, wherever a link or the last visit points.
+	// A cashier lands on the till, wherever a link or the last visit points (their own time stays open).
 	$effect(() => {
-		if (status === 'ready' && cashier && !page.url.pathname.startsWith(`/c/${cid}/pos`)) goto(`/c/${cid}/pos`, { replaceState: true });
+		const away = !page.url.pathname.startsWith(`/c/${cid}/pos`) && !(clocks && page.url.pathname.startsWith(`/c/${cid}/time`));
+		if (status === 'ready' && cashier && away) goto(`/c/${cid}/pos`, { replaceState: true });
 	});
 
 	// Close menus and the sheet whenever navigation happens (only then: not when loading finishes).
@@ -256,8 +264,8 @@
 		{/each}
 
 		<div class="actions">
-			<!-- Employees and cashiers reach no CRM or company notices: no bell. -->
-			{#if status === 'ready' && !isEmployee() && !cashier}{#key cid}<Bell {cid} />{/key}{/if}
+			<!-- Employees and cashiers reach no CRM or company notices: a bell only for their own clock-out reminder. -->
+			{#if status === 'ready' && ((!isEmployee() && !cashier) || clocks)}{#key cid}<Bell {cid} />{/key}{/if}
 			<button type="button" class="avatar" popovertarget="account-menu" aria-label={app.me?.user.name ?? t('nav.account')}>{initials}</button>
 		</div>
 	</header>

@@ -102,6 +102,8 @@ A bell next to the avatar (top right, also on phones) lists what needs the membe
 - for members with the sales area, delivery notes with goods not yet invoiced (`to_invoice: { count,
   overdue }`), critical once past the 14-day tax invoice deadline (Decree-Law Art. 67(1),
   [SALES-ORDERS.md](SALES-ORDERS.md#vat-the-14-day-invoice-deadline)).
+- time and attendance ([ATTENDANCE.md](ATTENDANCE.md#notification-bell)): the member's own forgotten or
+  overdue clock-out, and for owners and admins the edit and leave requests waiting for them.
 
 Every item has a severity, shown as a badge with an icon and a word, and the list is sorted by it, then by
 time (the most overdue first; a date counts from the end of its day):
@@ -116,7 +118,8 @@ The bell shows the number of tasks due or overdue, else a dot when anything else
 the most severe item. It refreshes on every navigation (with the notices) and every minute (tasks only).
 When a timed task comes due while the app is open, a toast says so, and, if the member switched on
 **Browser alerts** in the panel (stored on the device; the browser asks for permission), a system
-notification with the task's title shows too. Employees and cashiers have no bell.
+notification with the task's title shows too. Employees and cashiers have a bell only when they clock in as an
+employee, and it shows them only their own clock-out reminder.
 
 There is no web push: nothing arrives while the app is closed (the email reminder covers that).
 

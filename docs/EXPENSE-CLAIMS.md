@@ -16,9 +16,10 @@ UI: **Purchases → Expense claims** (`/c/:cid/claims`). Code: `backend/src/clai
 | Can | Create, fill, submit and delete their drafts; change and resubmit a rejected claim | Approve or reject (a reason is required to reject); pay a claim with a payroll run |
 
 - **The employee role** is for staff who only claim expenses. Owners and admins invite with it.
-  - An employee reaches the company's name, their own claims, and their own account security settings.
-    Nothing else: no customers, invoices, books, reports, payroll, bank, documents, exports, members, AI,
-    API tokens or messenger links.
+  - An employee reaches the company's name, their own claims, their own time and leave when linked to an
+    employee record ([ATTENDANCE.md](ATTENDANCE.md)), and their own account security settings. Nothing
+    else: no customers, invoices, books, reports, payroll, bank, documents, exports, members, AI, API tokens
+    or messenger links.
   - The app opens Claims for them; receipts are read on the device only (no cloud AI) and no project
     is offered.
   - Enforcement is described in [SECURITY-MODEL.md](SECURITY-MODEL.md#roles).

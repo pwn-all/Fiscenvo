@@ -72,7 +72,7 @@ with its adapters distributed under their own terms.<br>
 
 **Scope.** Fiscenvo covers invoicing and e-invoicing, VAT and Corporate Tax, the books, bank, payroll,
 purchasing, projects and a CRM with AI outreach, for small and medium businesses. It is not an ERP: there is
-no manufacturing or HR beyond payroll. Those connect through the API, MCP and webhooks.
+no manufacturing or HR beyond payroll and time and attendance. Those connect through the API, MCP and webhooks.
 
 ## Features
 
@@ -232,6 +232,12 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   - employees and monthly runs;
   - **WPS salary files (SIF)**;
   - end-of-service gratuity (Art. 51), with ledger postings.
+- **Time and attendance** ([details](docs/ATTENDANCE.md)):
+  - work schedules and a calendar of UAE public holidays, days off, short days and Ramadan hours;
+  - one-tap clocking for staff, with corrections and leave approved by a manager;
+  - leave balances and overtime (night, rest day, public holiday) under the UAE Labour Law;
+  - approved monthly timesheets that suggest overtime and unpaid days to the payroll run, with CSV and
+    Excel reports.
 - **Incoming supplier e-invoices** ([details](docs/INBOUND.md)):
   - UBL / PINT AE import with arithmetic checks and duplicate detection;
   - a **sealed inbox** for providers that the server cannot read until a member opens it.
@@ -612,6 +618,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/ledger.rs                       double-entry books, accruals, fixed assets, reports
   src/bank.rs                         statement import, reconciliation, rules
   src/payroll.rs                      payroll runs, WPS files, gratuity
+  src/attendance.rs                   schedules, clocking, leave, timesheets, overtime
   src/projects.rs                     projects, time tracking, timesheets
   src/budgets.rs, consolidation.rs    budgets, group consolidation
   src/filings.rs                      tax calendar, VAT 201 prefill, review workflow, reminders

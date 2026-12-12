@@ -5,6 +5,7 @@ pub mod agent;
 pub mod ai;
 pub mod alerts;
 pub mod asp;
+pub mod attendance;
 pub mod auth;
 pub mod backup;
 pub mod bank;
