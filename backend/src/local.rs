@@ -239,7 +239,7 @@ pub fn check_public_url(url: &str) -> Result<String, &'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// API: who may open this install (local mode only; 404 on a server)
+// API: who may open this install (local mode only; on a server `/api/local` says there is no first run)
 // ---------------------------------------------------------------------------
 
 pub fn public_routes() -> Router<AppState> {
@@ -258,7 +258,10 @@ fn local_dir(st: &AppState) -> AppResult<&Path> {
 
 /// The welcome screen shows before the first account exists.
 async fn first_run(State(st): State<AppState>) -> AppResult<Json<Value>> {
-    local_dir(&st)?;
+    if st.cfg.local.is_none() {
+        // A server has no welcome screen; answering keeps the browser console clean on every visit to `/`.
+        return Ok(Json(json!({ "first_run": false })));
+    }
     let none: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&st.db).await?;
     Ok(Json(json!({ "first_run": none })))
 }

@@ -27,7 +27,8 @@ async fn local_mode_access_setting() {
     let server = app(AppState::new(shared.clone(), test_config(url.clone())));
     let mut someone = Browser::new(&server);
     someone.register("Omar", &format!("local-srv-{run}@falcon.ae"), PW).await;
-    assert_eq!(someone.call("GET", "/api/local", None).await.0, StatusCode::NOT_FOUND);
+    let (status, body) = someone.call("GET", "/api/local", None).await;
+    assert_eq!((status, &body["first_run"]), (StatusCode::OK, &json!(false)), "a server has no welcome screen");
     assert_eq!(someone.call("GET", "/api/local/access", None).await.0, StatusCode::NOT_FOUND);
     let body = json!({ "access": "internet", "public_url": "https://books.example.ae", "password": PW });
     assert_eq!(someone.call("PUT", "/api/local/access", Some(body)).await.0, StatusCode::NOT_FOUND);

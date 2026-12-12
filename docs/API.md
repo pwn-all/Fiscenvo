@@ -811,7 +811,7 @@ tokens cannot reach them.
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET | `/api/local` (no auth) | – | `{ first_run }`: `true` while the install has no account (the welcome screen) |
+| GET | `/api/local` (no auth) | – | `{ first_run }`: `true` while a local install has no account (the welcome screen); always `false` on a server |
 | GET | `/api/local/access` | – | `{ access: "local" \| "network" \| "internet", public_url, url, local_url, can_change, totp, data_dir, network }` |
 | PUT | `/api/local/access` | `{ access, public_url?, password }` | `200 { url }`, then the server restarts at `url` |
 | GET | `/api/local/ca.crt` | – | The install's CA certificate (DER, `application/x-x509-ca-cert`) |
