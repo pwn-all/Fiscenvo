@@ -731,14 +731,15 @@ fn by_id<T: Copy>(map: &HashMap<String, T>, id: &str) -> Option<T> {
     Some(id.trim()).filter(|i| !i.is_empty()).and_then(|i| map.get(i)).copied()
 }
 
-/// The other app's id, or a fingerprint of the row when the export has no ids (a second run of the
-/// same file still finds it).
-fn key(id: &str, parts: &[&str]) -> String {
+/// The other app's id, or a fingerprint of the whole row when the export has no ids: a second run of the
+/// same file still finds it, and rows that differ in any field (a link, an owner) stay two records.
+fn key(id: &str, row: &impl Serialize) -> String {
     let id = id.trim();
     if !id.is_empty() {
         return id.chars().take(200).collect();
     }
-    let h = crypto::hex(&crypto::sha256(parts.join("\u{1f}").to_lowercase().as_bytes()));
+    let row = serde_json::to_string(row).unwrap_or_default();
+    let h = crypto::hex(&crypto::sha256(row.to_lowercase().as_bytes()));
     format!("h:{}", &h[..32])
 }
 
@@ -1168,7 +1169,7 @@ async fn plan(
 
     // Accounts → customers.
     for a in &b.accounts {
-        let k = key(&a.id, &[&a.name, &a.trn, &a.email]);
+        let k = key(&a.id, a);
         if let Some(t) = x.recorded("account", &k) {
             if let Some(t) = t {
                 x.accounts.insert(a.id.trim().to_string(), t);
@@ -1194,7 +1195,7 @@ async fn plan(
     let me_name = name_of(me);
     for c in &b.contacts {
         let name = full_name(c);
-        let k = key(&c.id, &[&name, &c.email, &c.account, &c.account_name]);
+        let k = key(&c.id, c);
         let register = |x: &mut Builder, id: Uuid| {
             x.contacts.insert(c.id.trim().to_string(), id);
             x.contact_names.add(&name, id);
@@ -1277,7 +1278,7 @@ async fn plan(
     let today = invoices::today();
     for d in &b.deals {
         let title = cut(&d.title, 200);
-        let k = key(&d.id, &[&title, &d.account, &d.account_name, &d.close_date, &d.amount]);
+        let k = key(&d.id, d);
         if let Some(t) = x.done.get(&("deal".to_string(), k.clone())).copied() {
             if x.live.contains(&t) {
                 let link = (t, x.deal_customer.get(&t).copied().flatten());
@@ -1349,19 +1350,7 @@ async fn plan(
     let mut tasks = Vec::new();
     for (a, listed_as_task) in b.notes.iter().map(|a| (a, false)).chain(b.tasks.iter().map(|a| (a, true))) {
         let record = if listed_as_task { "task" } else { "note" };
-        let links = [
-            &a.account,
-            &a.account_name,
-            &a.contact,
-            &a.contact_name,
-            &a.deal,
-            &a.deal_name,
-            &a.parent,
-            &a.parent_name,
-        ];
-        let mut parts: Vec<&str> = vec![&a.kind, &a.subject, &a.body, &a.date];
-        parts.extend(links.iter().map(|l| l.as_str()));
-        let k = key(&a.id, &parts);
+        let k = key(&a.id, a);
         if x.done.contains_key(&(record.to_string(), k.clone())) {
             x.count("already");
             continue;
@@ -1589,7 +1578,7 @@ mod tests {
         assert_eq!(when("2026-03-01T10:00:00.000+0000").map(|t| t.date().to_string()).as_deref(), Some("2026-03-01"));
         assert_eq!(key("", &["a", "b"]), key("", &["A", "B"]), "a fingerprint ignores case");
         assert_ne!(key("", &["a", "b"]), key("", &["a", "c"]));
-        assert_eq!(key(" 001 ", &[]), "001");
+        assert_eq!(key(" 001 ", &()), "001");
     }
 
     #[test]
