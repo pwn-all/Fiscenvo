@@ -547,6 +547,17 @@
 		cursor: default;
 	}
 
+	/* Russian and Spanish labels do not fit even in the 1440px header: their inactive pills always keep only the icon. */
+	.pill:is(:lang(ru), :lang(es)):not([aria-current='page']):not(.on) {
+		padding: 0 14px;
+	}
+	.pill:is(:lang(ru), :lang(es)):not([aria-current='page']):not(.on) .txt {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+	}
 	/* Below 1440px the inactive pills keep only their icon; the active one keeps its label (nine sections). */
 	@media (max-width: 1439px) {
 		.pill:not([aria-current='page']):not(.on) {
