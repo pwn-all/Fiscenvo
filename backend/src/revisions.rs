@@ -157,7 +157,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The amendments of one record, newest first: who, when, through which API token or connector, and
-/// the changed fields. Readable by every member, like the records themselves.
+/// the changed fields. Readable by a member who may see the record's area, like the record itself.
 async fn history(
     State(st): State<AppState>,
     ctx: CompanyCtx,
