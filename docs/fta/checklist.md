@@ -317,23 +317,31 @@ adjusting the journal entries:"**
 
 - **Answer: Yes.** For the whole database the operator runs continuous backups with point-in-time
   recovery (encrypted, kept in a second UAE location) and a quarterly restore drill. In the app an owner
-  or admin downloads a full backup of the company (password confirmed) and can restore it into a company.
-  The in-app restore brings back customers, invoices and expenses only; the other records in the file
-  are not restored by it ([Gap 10](#gaps)).
+  or admin downloads a full backup of the company (password confirmed): every module's records and
+  settings and every file (logo, receipts, attachments, contracts, inbox documents), as AES-256 zip parts
+  of a chosen size. An owner restores it completely into a new company: documents keep their numbers,
+  frozen details and XML, and the ledger and VAT figures are identical to the original. Credentials of
+  connected services, members and the audit log are deliberately not in the file (listed in it).
 - **Where:** Settings → Import / Export (Screen 18); manual [§11](../manual/en.md#11-backup-and-restore);
-  [OPERATIONS.md → Backups](../OPERATIONS.md#backups-and-point-in-time-recovery); Evidence
-  `backup/fiscenvo-backup.json`, `backup/restore-report.json`.
+  [BACKUP.md](../BACKUP.md); [OPERATIONS.md → Backups](../OPERATIONS.md#backups-and-point-in-time-recovery);
+  test `backend/tests/full_backup.rs` (a company with data in every module exported in three parts,
+  restored, and compared table by table, file by file, trial balance and VAT return); Evidence
+  `backup/fiscenvo-backup.json`, `backup/restore-report.json` (the earlier JSON format, still restorable).
 
 **2.26 "Does the software have the mechanisms for archival and restoration of archived data, which
 ensure the integrity and readability of electronic records after an extended period (e.g. able to detect
 corrupted backup files)?"**
 
-- **Answer: Partly.** Every business record is sealed with authenticated encryption (XChaCha20-Poly1305),
+- **Answer: Yes.** Every business record is sealed with authenticated encryption (XChaCha20-Poly1305),
   so a changed or corrupted record is detected when it is read; database backups are checked by the
   backup tool and restored in a drill every quarter; nothing that reached the books is purged, and a FAF
-  can be produced for any past period (up to five years per file). The in-app backup file has no checksum or signature: a damaged
-  file is detected only when it no longer parses or its rows fail validation ([Gap 11](#gaps)).
-- **Where:** manual [§11.4](../manual/en.md#114-how-to-verify-a-restore) and
+  can be produced for any past period (up to five years per file). The in-app full backup carries a
+  manifest with the SHA-256 of every file in it and an HMAC keyed by the backup password, in every part;
+  each entry is also authenticated by the zip encryption (AES-256, AE-2). A restore checks all of it first
+  and refuses, with a clear reason and an audit entry, a wrong password, a missing part, or any changed or
+  damaged file or manifest. The format is open and documented, so the backup stays readable
+  ([BACKUP.md](../BACKUP.md)).
+- **Where:** manual [§11.2](../manual/en.md#112-restoring-from-a-backup), [§11.4](../manual/en.md#114-how-to-verify-a-restore) and
   [§12](../manual/en.md#12-data-retention-in-the-uae); [SECURITY-MODEL.md → Key hierarchy](../SECURITY-MODEL.md#key-hierarchy);
   [OPERATIONS.md → Restore drill](../OPERATIONS.md#restore-drill).
 
@@ -381,7 +389,7 @@ The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principle
 | (6) Notify users of relevant outputs | Yes | FAF check, VAT data checks, filing reminders |
 | (7) Audit trail: date, person, previous and current entry | Yes | 2.24 |
 | (8) No automatic purging of a customer's data | Yes | Only drafts and never-booked records a user deleted are purged, after 30 days; the audit log is never purged |
-| (9) Data archival and backup | Partly | 2.25, 2.26 |
+| (9) Data archival and backup | Yes | 2.25, 2.26: complete in-app backup and restore, checked by SHA-256 and HMAC |
 | (10) Hierarchy of users | Yes | Owner > admin > accountant > viewer |
 | (11) Multiple user profiles with different access rights | Yes | 2.12 |
 | (12) Configured reports weekly, monthly, quarterly, annually | Yes | Management packs are emailed weekly, monthly, quarterly or annually ([REPORTS.md](../REPORTS.md)) |
@@ -423,10 +431,12 @@ the numbers used elsewhere stay valid.
 9. **Access per function (2.12). Closed:** an owner or admin can set each member's access per
    functional area (full, view only or no access) below their role. Functions can be removed for one
    user but not granted above the role (by design, so nobody gains power over members or security).
-10. **In-app restore (2.25).** The full backup file contains every module, but the in-app restore imports
-    customers, invoices and expenses only. A complete restore is the operator's database restore.
-11. **Backup integrity (2.26).** The in-app backup file has no checksum or signature to detect a damaged
-    or altered file.
+10. **In-app restore (2.25).** Closed: the full backup holds every module and file, and the in-app restore
+    brings it all back into a new company ([BACKUP.md](../BACKUP.md)). It does not restore into a company
+    that already has records, and connected-service credentials, members and the audit log are re-entered
+    or stay on the original server by design.
+11. **Backup integrity (2.26).** Closed: every part carries the manifest with each file's SHA-256 and an
+    HMAC; a damaged or altered backup is refused before anything is restored.
 12. **Open source (2.27).** The example in the question ("source codes are not provided to users") does
     not hold: the source is public. The answer relies on official signed releases and the hosted
     service being the accredited product; the FTA may not accept that.

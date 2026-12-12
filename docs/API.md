@@ -26,6 +26,7 @@ Each module documents its own endpoints and behaviour:
 | Customer portal (`/customers/:id/portal`, `/customers/:id/portal/email`; public `/api/portal/:id`, `/api/portal/:id/files/:doc`, `/api/portal/:id/quotes/:quote`) | [PORTAL.md](PORTAL.md#api) |
 | Bank accounts and reconciliation | [BANK.md](BANK.md) |
 | Payroll and WPS | [PAYROLL.md](PAYROLL.md) (register import: `POST /api/companies/:cid/payroll/import`, `PUT /api/companies/:cid/payroll/import-presets`) |
+| Full backup and restore: encrypted zip parts, restore into a new company | [BACKUP.md](BACKUP.md) ([endpoints](#full-backup): `/backup`, `/backup/export`, `/backup/restore`, `/backup/jobs/:id`, `/backup/jobs/:id/parts/:n`, `/backup/jobs/:id/chunks`, `/backup/jobs/:id/run`) |
 | FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`; Excise: `GET …/faf/excise/check`, `GET …/faf/excise`) |
 | Excise Tax: registration, excise goods, designated zones, EX200 return, digital tax stamps | [EXCISE.md](EXCISE.md) (`GET/PUT /excise/settings`, `GET/POST /excise/stamps?q=&item_id=&format=csv\|xlsx\|pdf`, `POST /excise/stamps/override`; returns under `/filings/excise/:start`) |
 | Incoming e-invoices | [INBOUND.md](INBOUND.md) |
@@ -1093,17 +1094,17 @@ type DocumentItem = {
 
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
-| POST | `/api/companies/:cid/export` | `{password}` | admin+ | JSON backup download (`format: "fiscenvo/backup"`, `version: 1`): profile, tax settings, customers, invoices (with snapshots), expenses. Files (logo, receipts) are not included. |
+| POST | `/api/companies/:cid/export` | `{password}` | admin+ | Legacy JSON export (`format: "fiscenvo/backup"`, `version: 1`), superseded by the [full backup](#full-backup) and no longer offered in the app: profile, tax settings, customers, invoices (with snapshots), expenses and the other modules' documents; no files. Session only |
 | GET | `/api/companies/:cid/export/customers.csv` \| `invoices.csv` \| `expenses.csv` | – | accountant+ | CSV download (UTF-8 with BOM for Excel) |
 | POST | `/api/companies/:cid/import/customers` | `{rows: CustomerInput[], dry_run?: boolean}` | accountant+ | `ImportResult` |
 | POST | `/api/companies/:cid/import/expenses` | `{rows: ExpenseInput[], dry_run?: boolean}` | accountant+ | `ImportResult`. With expense approvals on, rows follow the same rule as a manual entry: they may be created `pending` (out of the books until approved) |
-| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | `ImportResult` (customers, invoices, expenses). Pending and rejected expenses stay so; applied credit and credit notes keep pointing at their (restored or already present) documents |
+| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | Restores a JSON backup made by an earlier version (`version: 1`): `ImportResult` (customers, invoices, expenses), merged with duplicates skipped. Pending and rejected expenses stay so; applied credit and credit notes keep pointing at their (restored or already present) documents. An issued document whose customer was deleted (deleted customers are not in the file) comes back with its frozen buyer and no customer link. Refused rows: a kind that differs from the document's (`kind: invalid`), payments on a draft or malformed (`payments: invalid`) or dated in a filed VAT period (`payments: period_locked`). Session only |
 
 ```ts
 type ImportResult = {
   dry_run: boolean;
   created: { customers?: number; invoices?: number; expenses?: number };
-  skipped: number;                                        // duplicates: same TRN or name (customers); same supplier + document number + date (expenses); same number (invoices)
+  skipped: number;                                        // duplicates: same TRN or name (customers); same supplier + document number + date, or without a number the same amounts and description (expenses); same number (invoices)
   errors: { section?: string; row: number; fields: Record<string, string> }[];  // row = 0-based index into `rows`; rows with errors are not created
 };
 ```
@@ -1112,6 +1113,49 @@ Up to 5,000 rows per request. CSV files from other apps (Zoho Books, QuickBooks,
 are parsed **in the browser**, mapped to these inputs and sent as rows. The server validates every row
 exactly like a manual entry. Imported issued invoices keep their numbers, and the numbering sequence
 continues after the highest imported number.
+
+### Full backup
+
+Every module and file of the company as encrypted zip parts, restored into a new, empty company. Format,
+what is left out and the checks: [BACKUP.md](BACKUP.md). Session only (API tokens get `403
+token_not_allowed`). Jobs run in the background and belong to the member who started them; poll them.
+
+| Method | Path | Body | Who | Response |
+| ------ | ---- | ---- | --- | -------- |
+| GET | `/api/companies/:cid/backup` | – | admin+ | `{empty: boolean, jobs: BackupJob[]}`: whether this company may receive a restore, and this member's jobs here |
+| POST | `/api/companies/:cid/backup/export` | `{password, zip_password, part_size_mb}` | admin+ | `202 BackupJob` (`kind: "export"`). `password` is the account password (`422 password: invalid`); `zip_password` encrypts the parts (12–256 characters, not a common or guessable password: `422 zip_password: too_short \| too_common`); `part_size_mb` 1–4096 (the app offers 100, 250, 500, 1000). Audited as `data.exported` (`format: "full"`). `409 backup_running` while another job of the company runs |
+| GET | `/api/companies/:cid/backup/jobs/:id` | – | admin+ | `BackupJob` |
+| GET | `/api/companies/:cid/backup/jobs/:id/parts/:n` | – | admin+ | The part (`application/zip`, named `<company>-<date>-part-01-of-NN.zip`). Deleted once sent completely: `410 part_downloaded` afterwards |
+| DELETE | `/api/companies/:cid/backup/jobs/:id` | – | admin+ | `204`; a running job stops |
+| POST | `/api/companies/:cid/backup/restore` | – | owner | `201 BackupJob` (`kind: "restore"`, `status: "uploading"`) |
+| POST | `/api/companies/:cid/backup/jobs/:id/chunks` | `{file, seq, data}` | owner | `204`. `file`: the uploaded file's number (1–256, any order of parts); `seq`: the chunk's position in it (from 0); `data`: base64, at most 4 MiB decoded |
+| POST | `/api/companies/:cid/backup/jobs/:id/run` | `{password, dry_run}` | owner | `202 BackupJob`. `dry_run: true` checks everything and fills `info.summary`; `dry_run: false` (after a successful check) restores. `409 company_not_empty` when the company has records, `409 not_checked` before a check |
+
+```ts
+type BackupJob = {
+  id: string; kind: "export" | "restore";
+  status: "running" | "ready" | "uploading" | "checking" | "checked" | "restoring" | "restored" | "failed";
+  created_at: string; expires_at: string;       // parts and uploads are deleted an hour after the last activity
+  info: {
+    // export
+    tables?: number; tables_done?: number; rows?: number;
+    parts?: { n: number; size: number; name: string; downloaded: boolean }[]; entries?: number; files?: number;
+    // restore
+    summary?: { company: string; exported_at: string; generator: string; parts: number; files: number;
+                modules: Record<string, number>; tables: Record<string, number>;
+                excluded: Record<"secrets" | "members" | "links" | "logs" | "transient" | "consent" | "keys", string[]>;
+                plugins_skipped: number } | null;   // null if the company key was rotated since the check
+    progress?: number; restored?: number;
+    // failed
+    error?: "wrong_password" | "missing_part" | "entry_altered" | "manifest_altered" | "not_a_backup" | "mixed_backups" | "invalid_record"
+          | "unknown_part" | "newer_version" | "company_not_empty" | "key_rotated" | "interrupted" | "internal";
+    detail?: string;                              // missing part numbers, or the altered or invalid entry's name
+  };
+};
+```
+
+A refused check or restore is audited as `data.import_refused` with its reason; a restore as `data.imported`
+(`format: "full"`, rows and files).
 
 ### Importing a CRM (accountant for files, owner/admin for connections; session only)
 

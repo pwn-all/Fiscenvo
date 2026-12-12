@@ -393,7 +393,7 @@ impl DeviceIn {
 /// Length 12-256 and a blocklist instead of composition rules (NIST SP 800-63B §3.1.1.2: at least 8,
 /// allow 64 or more, refuse commonly used, expected or compromised values). `email` is the account's,
 /// for the context-specific check.
-fn password_rules(e: &mut Errors, field: &str, password: &str, email: &str) {
+pub(crate) fn password_rules(e: &mut Errors, field: &str, password: &str, email: &str) {
     match password.chars().count() {
         0 => e.add(field, "required"),
         1..12 => e.add(field, "too_short"),

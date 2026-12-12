@@ -6,6 +6,7 @@ pub mod ai;
 pub mod alerts;
 pub mod asp;
 pub mod auth;
+pub mod backup;
 pub mod bank;
 pub mod bankfeeds;
 pub mod budgets;
@@ -253,6 +254,7 @@ pub fn app(state: AppState) -> Router {
         .merge(documents::routes())
         .merge(trash::routes())
         .merge(io::routes())
+        .merge(backup::routes())
         .merge(payments::routes())
         .merge(agent::routes())
         .merge(registry::private_routes())
@@ -292,6 +294,8 @@ async fn housekeeping_round(st: &AppState) {
     let _ = sqlx::query("DELETE FROM password_resets WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM data_migrations WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM crm_imports WHERE expires_at < now()").execute(&st.db).await;
+    // Backup parts not downloaded and restore uploads left behind (docs/BACKUP.md).
+    let _ = sqlx::query("DELETE FROM backup_jobs WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM email_codes WHERE expires_at < now()").execute(&st.db).await;
     // Messenger link codes that expired unused (the link token and grant go with them; the messenger
     // worker also does this every few seconds) and old webhook deliveries.

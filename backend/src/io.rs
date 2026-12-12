@@ -1,8 +1,8 @@
 //! Import and export.
 //!
-//! * Export: a full JSON backup in our own format (decrypted, so it needs the admin's password),
-//!   plus CSV exports for spreadsheets.
-//! * Import: our JSON backup, and rows from other apps (Zoho Books, QuickBooks, Xero, any CSV).
+//! * Export: CSV exports for spreadsheets, and the JSON backup of earlier versions (API only; the app
+//!   makes the full encrypted backup in `backup/`).
+//! * Import: JSON backups of earlier versions, and rows from other apps (Zoho Books, QuickBooks, Xero, any CSV).
 //!   CSV files are parsed and mapped in the browser; here every row is validated exactly like a
 //!   manual entry, duplicates are skipped and nothing lands in a filed VAT period.
 
@@ -545,12 +545,14 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
     Ok((d, date))
 }
 
+/// Supplier, document and date. Without a document number, the amounts and the description stand in for
+/// it: two different receipts from one supplier on one day are not duplicates.
 fn expense_key(d: &ExpenseData) -> (String, String, String) {
-    (
-        d.supplier_trn.clone().unwrap_or_else(|| d.supplier_name.to_lowercase()),
-        d.document_number.clone().unwrap_or_default().to_lowercase(),
-        d.date.clone(),
-    )
+    let document = match d.document_number.as_deref().filter(|n| !n.is_empty()) {
+        Some(n) => n.to_lowercase(),
+        None => format!("{}|{}|{}", d.net_amount.normalize(), d.vat_amount.normalize(), d.description.to_lowercase()),
+    };
+    (d.supplier_trn.clone().unwrap_or_else(|| d.supplier_name.to_lowercase()), document, d.date.clone())
 }
 
 pub(crate) async fn insert_customers(
@@ -673,6 +675,26 @@ struct BackupIn {
     dry_run: bool,
 }
 
+/// Payments as `invoices::record_payment` accepts them: only on issued documents, dated, positive with
+/// at most two decimals, and never in a filed VAT period (payments post on their date).
+pub(crate) fn restored_payments(doc: &InvoiceDoc, issued: bool, filed: &[(Date, Date)]) -> AppResult<()> {
+    if doc.payments.is_empty() {
+        return Ok(());
+    }
+    let ok = |p: &invoices::Payment| {
+        p.amount > rust_decimal::Decimal::ZERO && p.amount.scale() <= 2 && !p.method.trim().is_empty()
+    };
+    let dates: Option<Vec<Date>> = doc.payments.iter().map(|p| v::parse_date(&p.date).filter(|_| ok(p))).collect();
+    match dates {
+        Some(_) if !issued => Err(AppError::field("payments", "invalid")),
+        None => Err(AppError::field("payments", "invalid")),
+        Some(d) if d.iter().any(|d| filed.iter().any(|(s, e)| s <= d && d <= e)) => {
+            Err(AppError::field("payments", "period_locked"))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// Highest numeric suffix among `numbers` that start with `prefix` (e.g. INV-00042 → 42).
 pub(crate) fn max_sequence<'a>(numbers: impl Iterator<Item = &'a str>, prefix: &str) -> i64 {
     numbers.filter_map(|n| n.strip_prefix(prefix)?.parse::<i64>().ok()).max().unwrap_or(0)
@@ -746,12 +768,29 @@ async fn import_backup(
             if !["invoice", "credit_note"].contains(&kind.as_str()) || !["draft", "issued"].contains(&status.as_str()) {
                 return Err(AppError::field("status", "invalid"));
             }
+            // The row's kind is the document's: a credit note row holding an invoice would book it backwards.
+            if doc.input.kind != kind {
+                return Err(AppError::field("kind", "invalid"));
+            }
             doc.input.customer_id = doc.input.customer_id.and_then(|c| id_map.get(&c).copied());
             if status == "draft" && doc.input.customer_id.is_none() {
                 return Err(AppError::field("customer_id", "invalid"));
             }
             invoices::normalize(&mut doc.input);
-            invoices::validate(&doc.input)?;
+            // An issued document keeps its buyer frozen in `doc.customer`: its customer may have been deleted
+            // since (deleted customers are not in the file), so it comes back without one.
+            let detached = status == "issued" && doc.customer.is_some() && doc.input.customer_id.is_none();
+            match invoices::validate(&doc.input) {
+                Err(AppError::Validation(f)) if detached => {
+                    let rest: Vec<_> =
+                        f.into_iter().filter(|(k, c)| (k.as_str(), *c) != ("customer_id", "required")).collect();
+                    if !rest.is_empty() {
+                        return Err(AppError::Validation(rest));
+                    }
+                }
+                r => r?,
+            }
+            restored_payments(&doc, status == "issued", &filed)?;
             if status == "issued" {
                 let n = number.clone().ok_or_else(|| AppError::field("number", "required"))?;
                 if doc.uuid.is_none() || doc.customer.is_none() || doc.seller.is_none() {

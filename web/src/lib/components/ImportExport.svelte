@@ -1,13 +1,13 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { downloadBlob, getBlob, post } from '#lib/api.ts';
-	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { today } from '#lib/format.ts';
 	import { autoMap, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
 	import type { ImportResult } from '#lib/types.ts';
 	import Field from './Field.svelte';
+	import FullBackup from './FullBackup.svelte';
 	import Icon from './Icon.svelte';
 	import MigrateWizard from './MigrateWizard.svelte';
 
@@ -15,18 +15,6 @@
 	const MAX_ROWS = 5000;
 
 	// Export -------------------------------------------------------------------------------------
-	async function backup() {
-		const password = await ask({ title: t('io.backup_title'), body: t('io.backup_body'), confirm: t('common.download'), password: true });
-		if (!password) return;
-		try {
-			const data = await post<unknown>(`/api/companies/${cid}/export`, { password });
-			downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), `e-invoicing-backup-${today()}.json`);
-			toast(t('io.backup_done'));
-		} catch (e) {
-			toastError(e);
-		}
-	}
-
 	async function exportCsv(entity: 'customers' | 'invoices' | 'expenses') {
 		try {
 			downloadBlob(await getBlob(`/api/companies/${cid}/export/${entity}.csv`), `${entity}-${today()}.csv`);
@@ -43,7 +31,7 @@
 
 	const created = (r: ImportResult) => Object.values(r.created).reduce((a, n) => a + (n ?? 0), 0);
 
-	// Restore from a Fiscenvo backup --------------------------------------------------------
+	// Restore from a JSON backup made by an earlier version (the full backup is FullBackup.svelte) ------
 	let backupFile = $state<{ name: string; data: unknown } | null>(null);
 	let backupResult = $state<ImportResult | null>(null);
 	let backupError = $state('');
@@ -181,25 +169,25 @@
 <div class="stack loose">
 	{#if !canWrite()}<div class="alert">{t('set.read_only')}</div>{/if}
 
-	<section class="card stack">
-		<h2>{t('io.export')}</h2>
-		<p class="small muted">{t('io.export_sub')}</p>
-		<div class="row">
-			{#if isAdmin()}<button class="btn primary" onclick={backup}><Icon name="database" size={18} />{t('io.backup')}</button>{/if}
-			{#if canWrite()}
+	{#if isAdmin()}<FullBackup {cid} />{/if}
+
+	{#if canWrite()}
+		<section class="card stack">
+			<h2>{t('io.export')}</h2>
+			<p class="small muted">{t('io.export_sub')}</p>
+			<div class="row">
 				{#each ['customers', 'invoices', 'expenses'] as const as x (x)}
 					<button class="btn" onclick={() => exportCsv(x)}><Icon name="download" size={18} />{tc('io.csv', x)}</button>
 				{/each}
-			{/if}
-		</div>
-		<p class="small muted">{t('io.export_note')}</p>
-	</section>
+			</div>
+		</section>
+	{/if}
 
 	{#if isAdmin()}<MigrateWizard {cid} />{/if}
 
 	{#if isAdmin()}
-		<section class="card stack">
-			<h2>{t('io.restore')}</h2>
+		<details class="card stack">
+			<summary class="strong">{t('bk.legacy_title')}</summary>
 			<p class="small muted">{t('io.restore_sub')}</p>
 			<div class="row">
 				<label class="btn">
@@ -215,7 +203,7 @@
 					<div class="row end"><button class="btn primary" onclick={() => importBackup(false)} disabled={busy}>{t('io.confirm')}</button></div>
 				{/if}
 			{/if}
-		</section>
+		</details>
 	{/if}
 
 	{#if canWrite()}
@@ -269,7 +257,8 @@
 </div>
 
 <style>
-	label.btn {
+	label.btn,
+	summary {
 		cursor: pointer;
 	}
 	.errors {

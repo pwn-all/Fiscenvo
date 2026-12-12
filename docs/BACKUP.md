@@ -1,0 +1,159 @@
+# Full backup and restore
+
+An owner or admin downloads everything one company holds as encrypted zip parts, and an owner restores
+them into a new, empty company: on the same server or another one. The database backups the operator
+runs are a separate, whole-server safeguard ([OPERATIONS.md](OPERATIONS.md#backups-and-point-in-time-recovery)).
+
+Code: `backend/src/backup/` (`mod.rs` jobs and endpoints, `archive.rs` the zip parts and the manifest,
+`tables.rs` what is in and what is out). Tests: `backend/tests/full_backup.rs`. UI: Settings → Import / Export
+(`web/src/lib/components/FullBackup.svelte`).
+
+## What is in a backup
+
+Every company table of every module, decrypted with the member's company key: the profile and the
+settings of every module, customers, items and stock, sales and purchase documents with their frozen
+snapshots and XML, expenses, received e-invoices, the ledger, fixed assets, budgets, tax returns, bank,
+payroll, expense claims, CRM (deals, notes, tasks, contracts, outreach, calls, do-not-call), projects and
+time, purchasing, point of sale, excise, marketplaces, reports and packs, plugins' settings and data,
+record history, and the numbering sequences. Files are entries of their own: the logo, expense
+attachments, inbox documents, contract files and expense claim receipts.
+
+`backend/src/backup/tables.rs` lists every exported table, every excluded table with its reason, and the
+columns left out. A test (`coverage_problems`, run by `tests/full_backup.rs`) compares those lists with the
+database: a new table, or a new column of `companies`, fails it until someone decides whether it is
+exported or excluded, and why.
+
+## What is deliberately left out
+
+The manifest lists each item under `excluded` with a group and a reason; the restore screen shows the
+groups.
+
+| Group | What | Why |
+| ----- | ---- | --- |
+| `secrets` | Credentials of connected services: e-invoicing (ASP) and filing provider, AI provider keys, payment providers, the company mail server and mailbox, the calling account, own sign-in apps, the bank bridge and bank feed connections; API tokens and agent, payment and plugin grants; webhook endpoints (signing secrets); messenger bots and links; the inbound e-invoice address (its secret key); plugins' secret settings | A backup is a portable file: these stay on the server. Enter them again after a restore. |
+| `members` | Members, pending invitations, assistant chats | Members hold the company key sealed to their own account; invite them again. Chats belong to their author. |
+| `links` | Public share links, customer portals and the answers given on them | Their keys are in links already sent; share again. Applied portal answers are already in the quotes. |
+| `logs` | The audit log | It stays on the server that wrote it (never purged there). An audit log brought in from a file could not be trusted. The restore writes its own entry. |
+| `transient` | Queued webhook events and plugin jobs, imports and moves in progress, the mailbox read position, deliveries still sealed to the inbox key, a finished call's voicemail text | Work in progress, not records. |
+| `consent` | Who switched AI, messengers or agents on | A person's consent is given again in the restored company. |
+| `keys` | The company's id, keys, recovery key and creation time | The restored company keeps its own. |
+
+Plugin installs are restored only when the server has the same plugin package; the check shows how many
+are skipped.
+
+## Format (version 2)
+
+A backup is `NN` independent zip files named `<company>-<date>-part-01-of-NN.zip`. Each part is a complete
+zip in which every entry is compressed (Deflate) and encrypted with **AES-256, WinZip AE-2** (7-Zip,
+WinZip and Keka open it with the backup password). Entry names are not encrypted (zip keeps them in the
+clear); they hold only table names and record ids.
+
+```text
+manifest.json                                   in every part
+data/<table>/000001.jsonl                       rows of a table, JSON Lines, up to 4 MiB per entry
+files/<table>/<column>/<record id>.<ext>        a file (logo: files/companies/logo_enc/company.png)
+```
+
+A part ends before the next entry would take it past the chosen size (100 MB, 250 MB, 500 MB or 1 GB;
+the API accepts 1 to 4096 MB), so no entry spans two parts and losing a part loses only its own entries.
+A file larger than the part size gets a part of its own. The manifest is added to every part last, so
+all parts become downloadable together when the export finishes (each carries the complete manifest,
+which is known only then).
+
+**Rows.** One JSON object per line with every column of the table as PostgreSQL's `to_jsonb` writes it
+(`bytea` as `"\\x…"` hex, dates and times as ISO 8601). A column encrypted with the company key holds
+its decrypted value:
+
+- `{"json": …}` a document (most `data` columns);
+- `{"b64": "…"}` other bytes (base64url);
+- `{"file": "files/…"}` a file entry;
+- `null` when the column was empty or is left out.
+
+`data/companies/000001.jsonl` holds only the columns a restore brings back (profile, logo, payroll
+settings, first-setup state, numbering sequences, tax calendar, AI autonomy).
+
+**`manifest.json`** is `{"manifest": {…}, "hmac": "<hex>"}`:
+
+```json
+{
+  "format": "fiscenvo/full-backup", "version": 2,
+  "export_id": "…", "exported_at": "2026-12-12T09:30:00Z", "generator": "Fiscenvo 0.1.0 …",
+  "schema": 73,
+  "company_id": "…", "company_name": "Falcon Trading LLC",
+  "parts": 3,
+  "tables": { "customers": 12, "invoices": 340, "…": 0 },
+  "files": 57,
+  "entries": [ { "name": "data/customers/000001.jsonl", "part": 1, "size": 18342, "sha256": "…" } ],
+  "excluded": [ { "what": "companies.ai_enc", "group": "secrets", "reason": "AI provider keys: …" } ],
+  "kdf": { "alg": "argon2id", "m_kib": 65536, "t": 3, "p": 1, "salt": "…" }
+}
+```
+
+`hmac` is HMAC-SHA256 over the exact bytes of the `manifest` value, keyed with
+`HKDF-SHA256(Argon2id(backup password, kdf.salt), info "fiscenvo/backup-manifest/v1")` (the Argon2id
+output passes through the same `einv/kek/v1` HKDF step as account keys first, `crypto::derive_password_keys`).
+`schema` is the highest database migration of the exporting server.
+
+## Integrity checks on restore
+
+All parts are uploaded (any order; a duplicate is ignored). Before anything is written the server checks,
+and refuses with a reason:
+
+| Check | Refusal |
+| ----- | ------- |
+| Each file is a zip with a `manifest.json` that opens with the password | `not_a_backup`, `wrong_password` |
+| The manifest's HMAC is valid (format and version known) | `manifest_altered`, `newer_version` |
+| All parts carry the same manifest, and each part holds exactly the entries the manifest lists for it | `mixed_backups`, `unknown_part` |
+| Every part `1..NN` is present | `missing_part` (with the part numbers) |
+| Every entry decrypts (AE-2 authentication code) and has the listed size and SHA-256 | `entry_altered` (with the entry name) |
+| The backup's schema is not newer than this server's | `newer_version` |
+| Sales documents are what the app stores: each row's kind is its document's, only issued documents carry payments, payments are dated, positive and in cents (a file re-signed by someone holding the password still passes the checks above) | `invalid_record` (with the entry name) |
+
+Each refusal is written to the audit log as `data.import_refused` with its reason. Payments inside filed
+VAT periods are not refused here: the backup brings its own filed returns, and its payments were checked
+against them when they were recorded (the JSON import below, which merges into a company with its own
+returns, refuses them).
+
+## Restoring
+
+1. Create a new company (it gets its own keys and recovery key), open Settings → Import / Export in it.
+2. Choose all parts and enter the backup password; **Check backup** uploads them in 4 MiB pieces, verifies
+   everything and shows what the backup holds per module and what is not in it.
+3. **Restore into this company**: in one database transaction the rows are written with new ids (every
+   reference inside documents follows), every encrypted value is sealed with this company's key, files
+   go back byte for byte, documents keep their numbers, snapshots and XML, the numbering sequences and the
+   tax calendar continue where they were. The ledger and the VAT returns are computed from these records,
+   so their figures are identical.
+
+**Only into an empty company.** A restore never merges into a company in use: the server refuses with
+`company_not_empty` when the company has any record. Rows a new company gets on first use (module
+settings, the main stock location, deadline reminders sent) are replaced; its own history is kept.
+References to members who are not on this server are cleared (for example who decided an approval).
+
+The JSON backup of earlier versions (`format: "fiscenvo/backup"`, `version: 1`) is still restored by
+`POST /import/backup` (Settings → Import / Export → Backup file from an earlier version): customers, invoices and
+expenses, merged with duplicates skipped. Those files do not hold deleted customers, so an issued document
+whose customer was deleted comes back with its frozen buyer and no customer link; rows whose kind differs
+from their document, payments on drafts, and payments dated in a filed VAT period of the company are
+refused row by row.
+
+## Jobs, memory and storage
+
+Export, check and restore run as background jobs started by the member's request: the task holds the
+company key in memory only while it runs (the server has no company key of its own), and the browser
+polls the job. One job runs per company at a time. A job silent for 10 minutes (its instance stopped) shows
+as `interrupted`.
+
+The export reads one consistent snapshot (`REPEATABLE READ`) table by table with a database cursor: memory
+holds one row and one data entry of up to 4 MiB; parts are written to the instance's temporary directory
+and then stored in `backup_chunks` in 4 MiB chunks, so any instance can serve the download. A part's
+chunks are deleted when it has been downloaded; whatever is left is deleted an hour after the job's last
+activity (hourly housekeeping). Uploaded parts are stored the same way and copied to temporary files for
+the check. The restore keeps a map of old to new ids in memory (about 64 bytes per record).
+
+Temporary disk space needed: the size of the backup, on the instance that runs the job.
+
+## Endpoints
+
+See [API.md → Full backup](API.md#full-backup). API tokens cannot reach them: a full backup is a
+person's decision, confirmed with their password.
