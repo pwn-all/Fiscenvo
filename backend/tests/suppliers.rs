@@ -1152,18 +1152,36 @@ async fn bills_from_before_links() {
         assert_eq!(back["supplier_id"], Value::Null);
     };
     unlink(&mut ceo).await;
+    // Edited to fit both profiles before the file: the batch's profile is no longer the one it fits, so no file
+    // pays it, and the batch (not sent) does not link it back to that profile on its own.
+    let file = |b: &str| format!("{batches}/{b}/file?format=csv");
+    let (status, err) = acc.call("GET", &file(&batch_id), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("batch_changed")));
+    let due = acc.ok("GET", &format!("{batches}/bills?account_id={main_id}"), None).await;
+    assert_eq!(
+        due["bills"].as_array().unwrap().iter().find(|x| x["id"] == b1.as_str()).unwrap()["supplier_id"],
+        Value::Null
+    );
+    adm.ok("PUT", &relink, Some(json!({ "supplier_id": p1 }))).await;
     // The batch froze its supplier and profile: the file pays that profile's account.
-    let (status, file) = acc.call("GET", &format!("{batches}/{batch_id}/file?format=csv"), None).await;
-    assert_eq!(status, StatusCode::OK, "{file}");
-    assert!(file.as_str().unwrap().contains("AE070331234567890123456"), "{file}");
+    let (status, csv) = acc.call("GET", &file(&batch_id), None).await;
+    assert_eq!(status, StatusCode::OK, "{csv}");
+    assert!(csv.as_str().unwrap().contains("AE070331234567890123456"), "{csv}");
     acc.ok("POST", &format!("{batches}/{batch_id}/mark-sent"), None).await;
+    // Sent, the bank paid what the batch froze: matched by the supplier it recorded.
     unlink(&mut ceo).await;
-    let statement = format!("Date,Description,Amount\n{},BULK {},-105.00\n", day(0), batch["number"].as_str().unwrap());
-    ceo.ok("POST", &format!("{bank}/accounts/{main_id}/import"), Some(json!({ "content": statement }))).await;
-    let line = id(&ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await["items"][0]);
-    let to_batch = json!({ "links": [{ "kind": "batch", "id": batch_id }] });
-    assert_eq!(acc.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(to_batch)).await["status"], "matched");
-    assert_eq!(ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await["status"], "paid");
+    let pay = async |ceo: &mut Browser, acc: &mut Browser, batch: &Value| {
+        let number = batch["number"].as_str().unwrap();
+        let statement = format!("Date,Description,Amount\n{},BULK {number},-105.00\n", day(0));
+        ceo.ok("POST", &format!("{bank}/accounts/{main_id}/import"), Some(json!({ "content": statement }))).await;
+        let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await;
+        let line = lines["items"].as_array().unwrap().iter().find(|l| l["description"] == format!("BULK {number}"));
+        let to_batch = json!({ "links": [{ "kind": "batch", "id": batch["id"] }] });
+        let path = format!("{bank}/transactions/{}/match", id(line.unwrap()));
+        assert_eq!(acc.ok("POST", &path, Some(to_batch)).await["status"], "matched");
+        assert_eq!(ceo.ok("GET", &format!("{batches}/{}", id(batch)), None).await["status"], "paid");
+    };
+    pay(&mut ceo, &mut acc, &batch).await;
     // Paid, it is in the history of the profile the batch paid, not of the other one of its name.
     let bills_of = async |b: &mut Browser, p: &str| {
         let page = b.ok("GET", &format!("{sup}/{p}"), None).await;
@@ -1185,6 +1203,49 @@ async fn bills_from_before_links() {
     let kappa = id(&acc.ok("POST", &sup, Some(json!({ "name": "Kappa Stores" }))).await);
     assert_eq!(bills_of(&mut acc, &kappa).await, [(k1, "paid".to_string())]);
 
+    // A bill from before links in a batch not sent yet, fitting only the batch's profile: the file pays it.
+    let tau = |trn: &str, iban: Option<&str>| json!({ "name": "Tau Paper", "trn": trn, "iban": iban });
+    let t1 = id(&acc.ok("POST", &sup, Some(tau("100777666500003", Some("AE070331234567890123456")))).await);
+    let tb = id(&ceo.ok("POST", &exp, Some(bill("Tau Paper", "T-1"))).await);
+    let tau_batch = id(&acc.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [tb] }))).await);
+    let t2 = id(&acc.ok("POST", &sup, Some(tau("100777666400003", None))).await);
+    ceo.ok("PUT", &format!("{exp}/{tb}"), Some(bill("Tau Stationery", "T-1"))).await;
+    assert_eq!(ceo.ok("PUT", &format!("{exp}/{tb}"), Some(bill("Tau Paper", "T-1"))).await["supplier_id"], Value::Null);
+    acc.ok("DELETE", &format!("{sup}/{t2}"), None).await;
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{tb}"), None).await["supplier_id"], Value::Null);
+    assert_eq!(acc.call("GET", &file(&tau_batch), None).await.0, StatusCode::OK);
+    let _ = t1;
+
+    // Paid by a batch to a profile deleted since (before links): its history waits for an admin rather than go to
+    // another profile of that name (and its portal).
+    let sigma = |trn: &str, iban: Option<&str>| json!({ "name": "Sigma Paper", "trn": trn, "iban": iban });
+    let sa = id(&acc.ok("POST", &sup, Some(sigma("100777555400003", Some("AE070331234567890123456")))).await);
+    let s1 = id(&ceo.ok("POST", &exp, Some(bill("Sigma Paper", "S-1"))).await);
+    let sigma_batch = acc.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [s1] }))).await;
+    acc.ok("POST", &format!("{batches}/{}/mark-sent", id(&sigma_batch)), None).await;
+    let sb = id(&acc.ok("POST", &sup, Some(sigma("100777555300003", None))).await);
+    ceo.ok("PUT", &format!("{exp}/{s1}"), Some(bill("Sigma Stationery", "S-1"))).await;
+    assert_eq!(
+        ceo.ok("PUT", &format!("{exp}/{s1}"), Some(bill("Sigma Paper", "S-1"))).await["supplier_id"],
+        Value::Null
+    );
+    pay(&mut ceo, &mut acc, &sigma_batch).await;
+    sqlx::query("DELETE FROM suppliers WHERE id = $1::uuid").bind(&sa).execute(&db).await.unwrap();
+    assert!(bills_of(&mut acc, &sb).await.is_empty());
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{s1}"), None).await["supplier_id"], Value::Null);
+
+    // Reopened (unpaid again) after its profile was deleted: the bill drops the link to a profile that is gone.
+    let lambda = id(&acc.ok("POST", &sup, Some(json!({ "name": "Lambda Office" }))).await);
+    let mut paid = bill("Lambda Office", "L-1");
+    paid["paid_at"] = json!(day(-3));
+    let l1 = id(&ceo.ok("POST", &exp, Some(paid)).await);
+    acc.ok("DELETE", &format!("{sup}/{lambda}"), None).await;
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{l1}"), None).await["supplier_id"], lambda.as_str(), "paid: kept");
+    assert_eq!(
+        ceo.ok("PUT", &format!("{exp}/{l1}"), Some(bill("Lambda Office", "L-1"))).await["supplier_id"],
+        Value::Null
+    );
+
     // A profile deleted while a bill is being saved with it: the save waits and leaves the bill unlinked.
     let rho = id(&acc.ok("POST", &sup, Some(json!({ "name": "Rho Office" }))).await);
     let mut deleting = db.begin().await.unwrap();
@@ -1200,4 +1261,23 @@ async fn bills_from_before_links() {
         deleting.commit().await.unwrap();
     });
     assert_eq!((saved.0, &saved.1["supplier_id"]), (StatusCode::CREATED, &Value::Null), "{}", saved.1);
+    // The same for a bulk import.
+    let mu = id(&acc.ok("POST", &sup, Some(json!({ "name": "Mu Office" }))).await);
+    let mut deleting = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM suppliers WHERE id = $1::uuid FOR UPDATE")
+        .bind(&mu)
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    let rows = json!({ "rows": [bill("Mu Office", "MU-1"), bill("Rho Office", "R-2")] });
+    let import = format!("{base}/import/expenses");
+    let (imported, ()) = tokio::join!(ceo.call("POST", &import, Some(rows)), async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sqlx::query("DELETE FROM suppliers WHERE id = $1::uuid").bind(&mu).execute(&mut *deleting).await.unwrap();
+        deleting.commit().await.unwrap();
+    });
+    assert_eq!(imported.0, StatusCode::OK, "{}", imported.1);
+    let all = ceo.ok("GET", &exp, None).await;
+    let mu1 = all.as_array().unwrap().iter().find(|e| e["document_number"] == "MU-1").unwrap();
+    assert_eq!(mu1["supplier_id"], Value::Null);
 }

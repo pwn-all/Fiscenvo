@@ -474,21 +474,25 @@ fn apply_account(a: &mut AccountData, req: AccountIn) -> AppResult<()> {
 
 /// The statement's closing balance. Lines arrive newest first, but one day's lines in no set order (a file may
 /// list them either way): a day's closing balance is what its balances end on beyond what its lines start from
-/// (balance less amount), counted as multisets so a balance the day returns to counts; a day that ends where it
-/// began closes on the day before's.
+/// (balance less amount), counted as multisets so a balance the day returns to counts. A day that ends where it
+/// began closes on the day before's, when it starts from it; otherwise (another statement, lines without a
+/// balance between) the balance is unknown.
 fn statement_balance(lines: &[&Tx]) -> Option<Decimal> {
     let with: Vec<&&Tx> = lines.iter().filter(|t| t.data.balance.is_some()).collect();
-    let closing = with.chunk_by(|a, b| a.date == b.date).find_map(|day| {
+    let mut close = None;
+    for day in with.chunk_by(|a, b| a.date == b.date).rev() {
         let mut starts: Vec<Decimal> = day.iter().filter_map(|t| t.data.balance.map(|b| b - t.data.amount)).collect();
-        day.iter().filter_map(|t| t.data.balance).find(|b| match starts.iter().position(|s| s == b) {
+        let ends = day.iter().filter_map(|t| t.data.balance).find(|b| match starts.iter().position(|s| s == b) {
             Some(i) => {
                 starts.swap_remove(i);
                 false
             }
             None => true,
-        })
-    });
-    closing.or_else(|| with.first().and_then(|t| t.data.balance))
+        });
+        // Nothing beyond: the day's starts are its balances, so the day before's close must be one of them.
+        close = ends.or_else(|| close.filter(|c| day.iter().any(|t| t.data.balance == Some(*c))));
+    }
+    close
 }
 
 fn account_json(id: Uuid, a: &AccountData, lines: &[&Tx]) -> Value {
@@ -2941,7 +2945,10 @@ mod tests {
         let (before, first) = (("2026-12-02", "400", Some("500")), ("2026-12-01", "-50", Some("100")));
         assert_eq!(closing(&[down, up, before, first]), Some(d("500")));
         assert_eq!(closing(&[up, down, before, first]), Some(d("500")));
-        assert_eq!(closing(&[down, up]), Some(d("500")), "nothing before: as listed");
+        assert_eq!(closing(&[down, up]), None, "nothing before: unknown");
+        // Another statement before it, ending elsewhere: not carried over.
+        assert_eq!(closing(&[down, up, first]), None, "100 does not lead to 500");
+        assert_eq!(closing(&[down, up, ("2026-12-02", "-20", Some("520")), first]), Some(d("520")), "520 does");
         assert_eq!(closing(&[("2026-12-04", "5", None), first]), Some(d("100")), "lines without a balance");
         assert_eq!(closing(&[("2026-12-04", "5", None)]), None);
     }

@@ -153,7 +153,7 @@ pub fn find<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'a
 
 /// The profile a bill is linked to when nobody chose one: the one that fits it (`is`), none when several do (one
 /// by TRN and another by name, or several of its name and a bill without a TRN): an admin chooses then.
-fn payee<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'a Profile> {
+pub fn payee<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'a Profile> {
     let mut fit = all.iter().filter(|p| p.data.is(trn, name));
     fit.next().filter(|_| fit.next().is_none())
 }
@@ -181,22 +181,31 @@ pub async fn link_new(
     d: &mut crate::expenses::ExpenseData,
 ) -> AppResult<()> {
     link_to(&profiles_in(&mut *conn, ctx).await?, d)?;
-    hold(conn, ctx, d).await
+    hold(conn, ctx, std::slice::from_mut(d)).await
 }
 
-/// Keeps the profile a bill is being linked to until the bill's transaction commits (`FOR SHARE`): a delete
-/// (`remove`) waits for it and then finds the bill; a profile deleted first leaves the bill unlinked.
+/// Keeps the profiles bills are being saved with until their transaction commits (`FOR SHARE`, in id order so
+/// two saves never deadlock): a delete (`remove`) waits for them and then finds the bills; a profile deleted
+/// first leaves its bills unlinked.
 pub async fn hold(
     conn: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
-    d: &mut crate::expenses::ExpenseData,
+    bills: &mut [crate::expenses::ExpenseData],
 ) -> AppResult<()> {
-    if let Some(id) = d.supplier_id {
-        d.supplier_id = sqlx::query_scalar("SELECT id FROM suppliers WHERE id = $1 AND company_id = $2 FOR SHARE")
-            .bind(id)
+    let mut ids: Vec<Uuid> = bills.iter().filter_map(|d| d.supplier_id).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    ids.sort();
+    ids.dedup();
+    let held: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM suppliers WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR SHARE")
             .bind(ctx.id)
-            .fetch_optional(conn)
+            .bind(&ids)
+            .fetch_all(conn)
             .await?;
+    for d in bills {
+        d.supplier_id = d.supplier_id.filter(|id| held.contains(id));
     }
     Ok(())
 }
@@ -211,8 +220,8 @@ async fn locked(st: &AppState, ctx: &CompanyCtx) -> AppResult<crate::Lease> {
 }
 
 /// Bills (`rows`, read before the profiles) without a profile yet, from before links or from before their
-/// supplier had one, paid ones too (their history), are linked now, once and audited: one in a payment batch to the
-/// profile the batch pays it to, else to `payee`; a bill changed since it was read waits for the next time. Under
+/// supplier had one, paid ones too (their history), are linked now, once and audited: one in a sent or paid payment
+/// batch to the profile the batch paid it to (none if that profile is gone), else to `payee`; a bill changed since it was read waits for the next time. Under
 /// the lease: `held` by a profile save, else taken here if free (if not, they stay unlinked and unpayable until
 /// then); a viewer's reads link nothing. Returns whether any was linked.
 pub async fn link_bills(st: &AppState, ctx: &CompanyCtx, rows: &[BillRow], held: bool) -> AppResult<bool> {
@@ -227,10 +236,12 @@ pub async fn link_bills(st: &AppState, ctx: &CompanyCtx, rows: &[BillRow], held:
             .iter()
             .filter_map(|b| {
                 let (trn, name) = (b.e.data.supplier_trn.as_deref(), b.e.data.supplier_name.as_str());
-                let batch = b.batch.as_ref().and_then(|x| x.payee).filter(|id| all.iter().any(|p| p.id == *id));
-                batch
-                    .or_else(|| *found.entry((trn, name)).or_insert_with(|| payee(all, trn, name).map(|p| p.id)))
-                    .map(|p| (*b, p))
+                let fit = match b.batch.as_ref().and_then(|x| x.payee) {
+                    // The batch paid that profile: gone, the bill waits for an admin rather than take a namesake.
+                    Some(paid) => all.iter().any(|p| p.id == paid).then_some(paid),
+                    None => *found.entry((trn, name)).or_insert_with(|| payee(all, trn, name).map(|p| p.id)),
+                };
+                fit.map(|p| (*b, p))
             })
             .collect::<Vec<_>>()
     };

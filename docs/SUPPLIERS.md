@@ -30,8 +30,9 @@ nothing else does:
 - renaming a profile, giving it another TRN, or adding a profile of the same name never moves a bill;
 - a profile with open bills linked to it cannot be deleted (`409 supplier_bills`): pay them, or have an admin
   link them to another profile first. A delete and a bill saved with that profile at the same moment run one
-  after the other: the delete is refused, or the bill is saved without a profile. A bill whose profile is gone all
-  the same (it was paid then and its payment was undone since) is paid to nobody until an admin links it;
+  after the other: the delete is refused, or the bill is saved without a profile (a bulk import alike). A bill
+  whose profile is gone all the same (it was paid then and its payment was undone since) is paid to nobody until an
+  admin links it; an edit of it drops the gone profile, and it is linked again as a bill without one (below);
 - **an admin** links a bill to another profile of its supplier, one that fits it as above
   (`PUT /expenses/:id/supplier`, `422 supplier_id: invalid` for any other), audited
   (`expense.supplier_changed` with both profiles); a batch already holding the bill must be made again. The
@@ -41,10 +42,13 @@ nothing else does:
 Bills saved before links existed, and bills whose supplier had no profile then, paid ones too (the supplier's
 history), are linked the first time they are needed (the bills to pay, a batch, the supplier's page or portal,
 a profile saved or deleted, by an accountant or above), once and audited (`expense.supplier_linked`): one in a
-payment batch to the profile the batch pays it to, the others by the rule above; until then they cannot be put
-in a batch. A batch made before links checks such a bill by the supplier it recorded (TRN, else name), so its
-file, its sending and its bank match work as before. Profile saves, deletes and these links take the company's
-supplier lease, one at a time (`409 conflict`: retry).
+sent or paid payment batch to the profile the batch paid it to (none if that profile is gone since: an admin
+links it), the others by the rule above; until then they cannot be put in a batch. A batch made before links
+checks such a bill by the supplier it recorded (TRN, else name): its bank match works as before, and its file
+and sending while the batch's profile is the one profile that fits the bill (a bill edited to fit several, e.g.
+given another profile's TRN, refuses them: `409 batch_changed`, make the batch again once an admin chose).
+Profile saves, deletes and these links take the company's supplier lease, one at a time (`409 conflict`:
+retry).
 
 ## Supplier portal
 

@@ -19,8 +19,9 @@ the file names another IBAN or currency. Duplicates are detected with a hash of 
 description, reference and the occurrence number of identical lines in the file, salted with a secret
 kept inside the encrypted account, so the hash reveals nothing. Overlapping statements only add new
 lines. With a running balance, the account shows the statement's closing balance beside the books' one: the
-last day's, whatever order the file lists that day's lines in (a day that ends where it began closes on the day
-before's). An import can be undone as long as none of its lines is reconciled (checked with its lines locked: a
+last day's, whatever order the file lists that day's lines in. A day that ends where it began closes on the day
+before's when it starts from it; otherwise (an earlier statement ending elsewhere) none is shown. An import
+can be undone as long as none of its lines is reconciled (checked with its lines locked: a
 match or categorisation of one of them at that moment gets `409 already_reconciled`, and deleting an
 account works the same way). Undoing it deletes the lines
 that were never touched; a line that was ever reconciled, categorised or ignored (it has an amendment
