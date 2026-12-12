@@ -1780,7 +1780,11 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         if discount.is_some_and(|d| d > limit) {
             e.add(format!("lines.{i}.discount_percent"), "discount_limit");
         }
-        if checked {
+        // Out-of-range input is refused by its own check (here or on validation), never overflows here.
+        if checked
+            && (Decimal::ZERO..=Decimal::from(MAX)).contains(&charged)
+            && discount.is_none_or(|d| (Decimal::ZERO..=limit).contains(&d))
+        {
             let net = charged * (Decimal::ONE_HUNDRED - discount.unwrap_or_default());
             let mut had = std::iter::once(&item.data).chain(earlier.get(&item.id).into_iter().flatten());
             if !had.any(|d| {

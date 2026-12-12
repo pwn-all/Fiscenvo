@@ -138,8 +138,11 @@
 		line.description = item.description || item.name;
 		line.item_type = item.item_type;
 		line.unit_code = item.unit_code;
-		line.tax_category = item.tax_category;
-		line.exemption_code = item.tax_category === 'E' ? item.exemption_code : undefined;
+		// A margin-scheme line stays in N with its purchase price; a self-billed one is never AE (we buy).
+		if (!flags[MARGIN] && !(selfBilled && item.tax_category === 'AE')) {
+			line.tax_category = item.tax_category;
+			line.exemption_code = item.tax_category === 'E' ? item.exemption_code : undefined;
+		}
 		line.hs_code = item.item_type === 'S' ? undefined : item.hs_code;
 		if (item.currency === inv.currency) line.unit_price = item.price;
 		onCategory(line);
@@ -607,7 +610,7 @@
 				<div class="row between total"><span>{t('tot.total')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
 			{/if}
 			{#if inv.currency !== 'AED'}
-				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{money(totals.tax_total_aed)}</span></div>
+				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{money(flags[MARGIN] ? totals.margin_vat_aed : totals.tax_total_aed)}</span></div>
 				<div class="row between small"><span class="muted">{t('tot.aed_total')}</span><span class="num">{money(totals.tax_inclusive_aed)}</span></div>
 			{/if}
 			<button type="submit" class="btn primary block" style="margin-top: 8px" disabled={busy}>{busy ? t('common.loading') : mode === 'quote' ? t('sq.save') : mode === 'template' ? t('common.save') : t('ed.save_draft')}</button>

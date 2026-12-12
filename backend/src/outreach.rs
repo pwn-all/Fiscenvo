@@ -582,8 +582,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Imap<S> {
         let (mut out, mut size) = (Vec::new(), 0);
         loop {
             let line = self.read_line().await?;
-            // Capped: a hostile server could stream untagged responses until the timeout.
-            size += line.len();
+            // Capped: a hostile server could stream untagged responses until the timeout. Each one costs its
+            // entry too, so a flood of empty lines is counted.
+            size += line.len() + std::mem::size_of::<Untagged>();
             if size > COMMAND_MAX {
                 return Err("too_large");
             }
@@ -2763,5 +2764,16 @@ mod tests {
     fn imap_strings_cannot_inject_commands() {
         assert_eq!(quoted("a\"b\\c").unwrap(), "\"a\\\"b\\\\c\"");
         assert!(quoted("x\r\nA2 DELETE").is_err());
+    }
+
+    #[tokio::test]
+    async fn imap_empty_lines_count_against_the_command_cap() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let flood = "\r\n".repeat(COMMAND_MAX / 40);
+            let _ = server.write_all(format!("{flood}A001 OK\r\n").as_bytes()).await;
+        });
+        let mut c = Imap { io: BufReader::new(client), tag: 0 };
+        assert_eq!(c.command("NOOP", "protocol").await.err(), Some("too_large"));
     }
 }

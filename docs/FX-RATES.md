@@ -3,7 +3,8 @@
 Every amount in another currency is converted to AED at a rate. The app fetches the day's rates from public
 providers and fills in the rate wherever one is typed: invoices, quotes, recurring templates, expenses,
 purchase orders, won deals, bank accounts, project billing and the point of sale's currencies. The user can
-still type another rate. Tax documents record where their rate came from.
+still type another rate. A filled-in rate goes when the currency or date changes (the field stays empty if the
+new one cannot be had); a typed one stays. Tax documents record where their rate came from.
 
 ## Which rate VAT law requires
 
@@ -25,8 +26,8 @@ What the app does:
   invoices) **always default to the CBUAE rate**, whatever provider the company chose for the rest. The date is
   the date of supply (an invoice's supply date, else its issue date; an expense's date).
 - A day without a publication takes **the latest publication on or before it**, up to a week back: a weekend,
-  a public holiday, or today before 18:00. The form says which day the rate is from ("CBUAE, 15 Mar 2019
-  (latest before 17 Mar 2019)").
+  a public holiday, or today before 18:00. A day ahead takes today's (nothing is published ahead). The form
+  says which day the rate is from ("CBUAE, 15 Mar 2019 (latest before 17 Mar 2019)").
 - The rate is stored as the CBUAE published it, never rounded or crossed.
 - A user can keep another rate (for example the Customs rate for imported goods, or an agreed rate). The
   form then shows the CBUAE rate with a button to use it and a note that VAT needs the CBUAE rate of the date
@@ -116,7 +117,7 @@ published (base = the currency, currency = AED).
 - its API key, write-only, sealed with the company key (`companies.fx_enc`, re-encrypted on key rotation). A
   new key is tried against the provider before it is saved (`422 fx_key_rejected`). Saving again without a
   key keeps it. Another provider needs its own key;
-- **Test connection**: today's dollar rate straight from the provider;
+- **Test connection**: today's dollar rate straight from the provider (its error, never an older cached rate);
 - the fixed line "Tax documents: Central Bank of the UAE (required by VAT law)".
 
 Changes are audited as `fx.settings_updated` with the provider and whether a new key was given, never the
@@ -136,9 +137,10 @@ key. A company that chose nothing uses the server's default: `FX_PROVIDER` (the 
 | Project figures (amount used against the budget) | the company's provider, today | `fx` on the project |
 
 - `fx_source` (`{provider, date}`) is set by the server when a draft is saved. It is set only when the
-  document's rate is exactly a CBUAE publication of the week up to its date of supply, read from the cache
-  (nothing is fetched while saving). Without it, the rate was typed. The invoice shows it next to the rate
-  ("1 USD = 3.6725 AED · CBUAE 14/03/2019"), and a credit or debit note made from an invoice copies it.
+  document's rate is exactly a CBUAE publication of the week up to its date of supply (up to today for a
+  date ahead), read from the cache (nothing is fetched while saving). Without it, the rate was typed. The
+  invoice shows it next to the rate ("1 USD = 3.6725 AED · CBUAE 14/03/2019"), and a credit or debit note
+  made from an invoice copies it.
 - **No rate given** (the API, the assistant, imports through the API): an invoice or expense in another
   currency takes the CBUAE rate of its date of supply. When none can be had, validation asks for it as before
   (`exchange_rate: required`).

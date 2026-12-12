@@ -175,6 +175,23 @@ async fn exchange_rates() {
     let exp = owner.ok("POST", &format!("{base}/expenses"), Some(expense)).await;
     assert_eq!(exp["exchange_rate"], "3.976719", "{exp}");
     assert_eq!(exp["fx_source"], json!({ "provider": "cbuae", "date": "2019-03-15" }), "Sunday: Friday's publication");
+    // A date of supply ahead takes today's publication, so its rate, pre-filled, is recognised (review diff agy#31).
+    let today = fiscenvo::invoices::today();
+    sqlx::query("INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES ('cbuae', $1, 'ISK', 'AED', 0.0266) ON CONFLICT DO NOTHING")
+        .bind(today)
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut ahead = invoice(Some("0.0266"));
+    ahead["currency"] = json!("ISK");
+    ahead["issue_date"] = json!((today + time::Duration::days(30)).to_string());
+    let ahead = owner.ok("POST", &format!("{base}/invoices"), Some(ahead)).await;
+    assert_eq!(ahead["fx_source"], json!({ "provider": "cbuae", "date": today.to_string() }), "{ahead}");
+    sqlx::query("DELETE FROM fx_rates WHERE provider = 'cbuae' AND base = 'ISK'").execute(&db).await.unwrap();
+    // A malformed provider address is reported without the URL, which can hold a key (review diff agy#15).
+    let st = AppState::new(db.clone(), test_config(std::env::var("DATABASE_URL_TEST").unwrap()));
+    let bad = st.outbound(reqwest::Method::GET, "v6.example/v6/secret-key-123/latest/USD").unwrap_err();
+    assert!(!format!("{bad:?}").contains("secret-key-123"), "{bad:?}");
 
     // --- The company's provider for everything else: a keyed one ---------------------------------------------
     let settings = format!("{base}/fx-settings");
@@ -216,6 +233,13 @@ async fn exchange_rates() {
     let test = owner.ok("POST", &format!("{settings}/test"), None).await;
     assert_eq!((test["provider"].as_str(), test["rate"].as_str()), (Some("openexchangerates"), Some("3.6725")));
     assert_eq!(calls("oxr"), before + 1, "the test asks the provider itself");
+    // A rejected key is not taken on the strength of an earlier day in the cache (review diff agy#18).
+    let yesterday = (fiscenvo::invoices::today() - time::Duration::days(1)).to_string();
+    owner.ok("GET", &rate(&format!("currency=USD&date={yesterday}&purpose=books")), None).await;
+    let (status, err) = owner
+        .call("PUT", &settings, Some(json!({ "provider": "openexchangerates", "api_key": "wrong-key-12345" })))
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("fx_key_rejected")));
     // What the key fetched is this company's alone, and the cache holds no key.
     let slots: Vec<String> =
         sqlx::query_scalar("SELECT DISTINCT provider FROM fx_rates WHERE provider LIKE 'openexchangerates%'")

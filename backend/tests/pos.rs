@@ -1080,6 +1080,20 @@ async fn offline_prices_till_payments_and_closing_during_an_issue() {
         limit,
         "archived before the session: not on the till"
     );
+    // Out-of-range input is refused field by field, never an arithmetic overflow (review diff agy#10).
+    let huge = "79228162514264337593543950335";
+    let r = till.call("POST", &format!("{pos}/sales"), Some(offline(1, &tea, huge))).await;
+    assert_eq!(
+        (r.0, r.1["fields"]["lines.0.unit_price"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let mut negative = offline(1, &tea, "40");
+    negative["lines"][0]["discount_percent"] = json!(format!("-{huge}"));
+    let r = till.call("POST", &format!("{pos}/sales"), Some(negative)).await;
+    assert_eq!(
+        (r.0, r.1["fields"]["lines.0.discount_percent"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
     let r = till.ok("POST", &format!("{pos}/sales"), Some(offline(1, &tea, "36"))).await;
     assert_eq!(r["document"]["number"], "POS-1-0001", "10% off is within the cashier's limit");
     // A price raised during the session: the till may still have sold at the earlier one.

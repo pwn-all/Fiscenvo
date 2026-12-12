@@ -669,7 +669,7 @@ async fn find(st: &AppState, ask: &Ask<'_>, currency: &str, date: Date) -> AppRe
             });
         }
         if failed.is_none() && (fresh || !checked(&endpoint, day)) {
-            fresh = false;
+            let probe = std::mem::take(&mut fresh);
             if let Some(c) = ask.company {
                 st.guard.hit(&format!("fx:{c}"), FETCHES_PER_HOUR, 3600).await?;
             }
@@ -690,6 +690,7 @@ async fn find(st: &AppState, ask: &Ask<'_>, currency: &str, date: Date) -> AppRe
                     }
                     continue; // read what was stored
                 }
+                Err(e) if probe => return Err(e), // the settings test: an older cached day proves nothing
                 Err(e) => {
                     if !p.keyed {
                         mark(&endpoint, day, FAILED_TTL);
@@ -790,6 +791,7 @@ pub async fn source(
     rate: Option<Decimal>,
 ) -> AppResult<Option<Source>> {
     let Some(rate) = rate else { return Ok(None) };
+    let day = day.min(invoices::today()); // as `lookup`: a future day's rate is today's (or the latest)
     let rows = sqlx::query(
         "SELECT date, base, currency, rate::text AS rate FROM fx_rates \
          WHERE provider = $1 AND date BETWEEN $2 AND $3 AND (base = $4 OR currency IN ($4, 'AED', 'USD'))",

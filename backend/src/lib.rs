@@ -120,7 +120,8 @@ impl AppState {
     /// Every call to an outside service (AI, speech, Stripe, GLEIF) starts here: https only (plain
     /// http just for this machine) and, in data residency mode, only to approved in-country hosts.
     pub fn outbound(&self, method: reqwest::Method, url: &str) -> Result<reqwest::RequestBuilder, AppError> {
-        let parsed = reqwest::Url::parse(url).map_err(|_| AppError::internal(format!("bad outbound URL {url}")))?;
+        // Not the URL itself: its path or query can hold an API key or a bot token.
+        let parsed = reqwest::Url::parse(url).map_err(|_| AppError::internal("bad outbound URL"))?;
         let host = parsed.host_str().unwrap_or_default();
         if parsed.scheme() != "https" && !(parsed.scheme() == "http" && config::is_local(host)) {
             return Err(AppError::internal(format!("refusing plaintext outbound call to {host}")));

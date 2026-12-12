@@ -39,7 +39,7 @@
 	let quote = $state<Quote | null>(null);
 	let problem = $state('');
 	let loading = $state(false);
-	// What this field filled in last: replaced when the date or currency changes, unlike a typed rate.
+	// What this field filled in last: cleared and replaced when the date or currency changes, unlike a typed rate.
 	let filled = '';
 
 	$effect(() => {
@@ -47,6 +47,9 @@
 		const day = date && isDate(date) ? date : '';
 		quote = null;
 		problem = '';
+		loading = false;
+		// The rate filled for the previous currency or date is not this one's, even while (or if) the new one fails.
+		if (filled && untrack(() => String(value ?? '').trim()) === filled) value = filled = '';
 		if (!/^[A-Z]{3}$/.test(cur) || cur === 'AED' || disabled) return;
 		let stale = false;
 		loading = true;
@@ -56,7 +59,8 @@
 				if (stale) return;
 				quote = r;
 				const now = untrack(() => String(value ?? '').trim());
-				if (!now || now === filled) value = filled = r.rate;
+				// A saved rate equal to the quote counts as filled too, so it goes with its currency or date.
+				if (!now || now === filled || Number(now) === Number(r.rate)) value = filled = r.rate;
 			})
 			.catch((e) => {
 				if (!stale) problem = errorText(e);
