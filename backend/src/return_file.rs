@@ -18,7 +18,7 @@ use crate::company::CompanyCtx;
 use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
 use crate::filings::csv_cell;
-use crate::io::{Sheet, worksheet, xlsx, xml_text};
+use crate::io::{Sheet, xlsx, xml_text};
 use crate::validate::Input;
 use crate::{AppState, version};
 
@@ -125,7 +125,7 @@ fn details(doc: &Value) -> Vec<(&'static str, String)> {
 }
 
 /// The return in EmaraTax VAT 201 box order with the taxpayer and the software that produced it (RD 3.1). The
-/// seal, in the last row, covers the worksheet as it is without that row.
+/// seal, in the last row, covers every part of the workbook but its own text.
 pub fn xlsx_file(key: &Secret32, doc: &Value) -> Vec<u8> {
     let cells = ["box", "label", "amount", "vat", "adjustment"];
     let rows: Vec<Vec<String>> = boxes(doc).map(|b| cells.iter().map(|k| text(&b[*k])).collect()).collect();
@@ -154,8 +154,11 @@ pub fn xlsx_file(key: &Secret32, doc: &Value) -> Vec<u8> {
         rows,
         strong: vec![],
     };
-    let s = seal(key, "xlsx", worksheet(&sheet).as_bytes());
-    sheet.rows.push(vec!["Signature".into(), s]);
+    // Sealed like the check reads it: the workbook with the seal's text left out (`xlsx_parts`).
+    sheet.rows.push(vec!["Signature".into(), PREFIX.into()]);
+    let (content, _) = xlsx_parts(&xlsx(std::slice::from_ref(&sheet))).expect("the workbook just written");
+    let s = seal(key, "xlsx", &content);
+    *sheet.rows.last_mut().and_then(|r| r.last_mut()).expect("the signature cell") = s;
     xlsx(&[sheet])
 }
 
@@ -231,53 +234,82 @@ pub fn check(key: &Secret32, bytes: &[u8]) -> Value {
 
 fn check_json(key: &Secret32, text: &str) -> &'static str {
     let Ok(Value::Object(mut doc)) = serde_json::from_str::<Value>(text) else { return "unsigned" };
+    // As written by the export: a key given twice (a reader may take the other one) would be outside the seal.
+    let exact = serde_json::to_string_pretty(&doc).is_ok_and(|p| p == text.trim());
     let s = doc.remove("signature");
     let content = serde_json::to_vec(&doc).expect("serialises");
-    verdict(key, "json", &content, s.as_ref().and_then(Value::as_str))
+    match verdict(key, "json", &content, s.as_ref().and_then(Value::as_str)) {
+        "unchanged" if !exact => "changed",
+        v => v,
+    }
 }
 
 fn check_csv(key: &Secret32, text: &str) -> &'static str {
     let body = text.trim_end_matches(['\r', '\n']);
     let start = body.rfind('\n').map_or(0, |i| i + 1);
     let cells: Vec<&str> = body[start..].split(',').map(|c| c.trim_matches('"')).collect();
-    if cells.first() != Some(&"signature") {
-        return "unsigned";
+    match cells[..] {
+        ["signature", seal] => verdict(key, "csv", &text.as_bytes()[..start], Some(seal)),
+        ["signature", ..] => "changed", // another cell on the seal's row would be outside the seal
+        _ => "unsigned",
     }
-    verdict(key, "csv", &text.as_bytes()[..start], cells.get(1).copied())
-}
-
-/// The seal element of `text` (a child of the root named `Signature`, or the last `row` of a worksheet) and the
-/// document without it.
-fn cut(text: &str, last: impl Fn(&roxmltree::Document) -> Option<std::ops::Range<usize>>) -> Option<(String, String)> {
-    let doc = crate::validate::xml(text).ok()?;
-    let r = last(&doc)?;
-    let seal = doc
-        .descendants()
-        .filter(|n| n.is_text() && r.contains(&n.range().start))
-        .filter_map(|n| n.text())
-        .find(|t| t.trim().starts_with(PREFIX))?
-        .to_string();
-    Some((format!("{}{}", &text[..r.start], &text[r.end..]), seal))
 }
 
 fn check_xml(key: &Secret32, text: &str) -> &'static str {
-    let found = cut(text, |d| d.root_element().children().rfind(|n| n.has_tag_name("Signature")).map(|n| n.range()));
-    match found {
-        Some((content, s)) => verdict(key, "xml", content.as_bytes(), Some(&s)),
-        None => "unsigned",
+    let Ok(doc) = crate::validate::xml(text) else { return "unsigned" };
+    let Some(sig) = doc.root_element().children().rfind(|n| n.has_tag_name("Signature")) else { return "unsigned" };
+    let (r, seal) = (sig.range(), sig.text().unwrap_or_default());
+    // The element holds the seal only: an attribute or a child in it would be outside the seal.
+    if text[r.clone()] != format!("<Signature>{seal}</Signature>") {
+        return "changed";
     }
+    verdict(key, "xml", format!("{}{}", &text[..r.start], &text[r.end..]).as_bytes(), Some(seal))
+}
+
+/// What the seal of a workbook covers: every part, by name and byte for byte, with only the seal's text (the last
+/// text of the worksheet that starts with `hmac-sha256:`) left out; and the seal. So a part added (a second sheet,
+/// shared strings), removed, renamed or edited (styles, relationships, the seal's row) is a change. `Err` is the
+/// check's answer when the file cannot be read so.
+fn xlsx_parts(bytes: &[u8]) -> Result<(Vec<u8>, String), &'static str> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "unsigned")?;
+    // One part per central directory entry: two of one name would let a reader open another one than this check.
+    let entries = bytes.windows(4).filter(|w| *w == b"PK\x01\x02").count();
+    if entries != zip.len() || zip.len() > 32 {
+        return Err("changed");
+    }
+    let mut parts = std::collections::BTreeMap::new();
+    for i in 0..zip.len() {
+        let mut part = zip.by_index(i).map_err(|_| "changed")?;
+        let name = part.name().map_err(|_| "changed")?.to_string();
+        let mut body = Vec::new();
+        // A broken checksum or an oversized part: edited inside the zip.
+        part.by_ref().take(MAX as u64 + 1).read_to_end(&mut body).map_err(|_| "changed")?;
+        if body.len() > MAX || parts.insert(name, body).is_some() {
+            return Err("changed");
+        }
+    }
+    let (range, seal) = {
+        let text = std::str::from_utf8(parts.get(SHEET).ok_or("unsigned")?).map_err(|_| "changed")?;
+        let doc = crate::validate::xml(text).map_err(|_| "changed")?;
+        let cell = doc.descendants().rfind(|n| n.is_text() && n.text().is_some_and(|t| t.starts_with(PREFIX)));
+        let cell = cell.ok_or("unsigned")?;
+        (cell.range(), cell.text().unwrap_or_default().to_string())
+    };
+    parts.get_mut(SHEET).expect("read above").drain(range);
+    let mut content = Vec::new();
+    for (name, body) in &parts {
+        for field in [name.as_bytes(), body] {
+            content.extend_from_slice(&(field.len() as u64).to_le_bytes());
+            content.extend_from_slice(field);
+        }
+    }
+    Ok((content, seal))
 }
 
 fn check_xlsx(key: &Secret32, bytes: &[u8]) -> &'static str {
-    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else { return "unsigned" };
-    let Ok(entry) = zip.by_name(SHEET) else { return "unsigned" };
-    let mut sheet = String::new();
-    if entry.take(MAX as u64).read_to_string(&mut sheet).is_err() {
-        return "changed"; // the worksheet's checksum or text is broken: edited inside the zip
-    }
-    match cut(&sheet, |d| d.descendants().rfind(|n| n.has_tag_name("row")).map(|n| n.range())) {
-        Some((content, s)) => verdict(key, "xlsx", content.as_bytes(), Some(&s)),
-        None => "unsigned",
+    match xlsx_parts(bytes) {
+        Ok((content, seal)) => verdict(key, "xlsx", &content, Some(&seal)),
+        Err(status) => status,
     }
 }
 
@@ -364,6 +396,91 @@ mod tests {
         // A CSV saved again by a spreadsheet (no quotes, CRLF) no longer matches.
         let resaved = String::from_utf8(files[1].1.clone()).unwrap().replace('"', "").replace('\n', "\r\n");
         assert_eq!(status(&key, resaved.as_bytes()), "changed");
+    }
+
+    /// The workbook's parts, edited by `edit` (`None` drops a part) and zipped again with every checksum right.
+    fn rezip(file: &[u8], edit: impl Fn(&str, String) -> Option<(String, String)>) -> Vec<u8> {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(file)).unwrap();
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).unwrap();
+            let (name, mut body) = (f.name().unwrap().to_string(), String::new());
+            f.read_to_string(&mut body).unwrap();
+            if let Some((name, body)) = edit(&name, body) {
+                w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut w, body.as_bytes()).unwrap();
+            }
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn nothing_shown_is_outside_the_seal() {
+        let key = Secret32::new([3u8; 32]);
+        let status = |b: &[u8]| check(&key, b)["status"].as_str().unwrap().to_string();
+        let book = xlsx_file(&key, &doc());
+        let same = |name: &str, body: String| Some((name.to_string(), body));
+        assert_eq!(status(&rezip(&book, same)), "unchanged", "zipped again, nothing edited");
+        // Shared strings: a part the worksheet can point at instead of its inline text.
+        let strings = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>99999.00</t></si></sst>"#;
+        let with_strings = rezip(&book, |name, body| {
+            match name {
+            "[Content_Types].xml" => Some((name.into(), body.replace("</Types>", "<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/></Types>"))),
+            _ => Some((name.into(), body)),
+        }
+        });
+        let mut w = zip::ZipWriter::new_append(std::io::Cursor::new(with_strings)).unwrap();
+        w.start_file("xl/sharedStrings.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut w, strings.as_bytes()).unwrap();
+        assert_eq!(status(&w.finish().unwrap().into_inner()), "changed", "shared strings added");
+        // A second sheet listed in the workbook, the worksheet itself untouched.
+        let second = rezip(&book, |name, body| match name {
+            "xl/workbook.xml" => Some((
+                name.into(),
+                body.replace("</sheets>", "<sheet name=\"Figures\" sheetId=\"2\" r:id=\"rId1\"/></sheets>"),
+            )),
+            _ => Some((name.into(), body)),
+        });
+        assert_eq!(status(&second), "changed", "a second sheet");
+        // Styles that would show a number otherwise; a part renamed; a part dropped.
+        let styled =
+            rezip(&book, |name, body| Some((name.into(), body.replace("<b/>", "<b/><color rgb=\"FFFFFFFF\"/>"))));
+        assert_eq!(status(&styled), "changed", "styles");
+        let renamed = rezip(&book, |name, body| {
+            Some((if name == "xl/styles.xml" { "xl/Styles.xml".into() } else { name.into() }, body))
+        });
+        assert_eq!(status(&renamed), "changed", "a renamed part");
+        assert_eq!(
+            status(&rezip(&book, |name, body| (name != "xl/styles.xml").then(|| (name.into(), body)))),
+            "changed"
+        );
+        // The seal's row: another cell on it, or its label edited.
+        let row = rezip(&book, |name, body| {
+            Some((
+                name.into(),
+                body.replace(
+                    "</row></sheetData>",
+                    "<c r=\"C99\" t=\"inlineStr\"><is><t>1.00</t></is></c></row></sheetData>",
+                ),
+            ))
+        });
+        assert_eq!(status(&row), "changed", "a cell added to the seal's row");
+        let label = rezip(&book, |name, body| Some((name.into(), body.replace("<t>Signature</t>", "<t>Total</t>"))));
+        assert_eq!(status(&label), "changed", "the seal's label");
+
+        // CSV: nothing after the seal on its row.
+        let csv_file = csv(&key, &doc());
+        assert_eq!(status(format!("{},\"9999.00\"\n", csv_file.trim_end()).as_bytes()), "changed");
+        // XML: the seal's element holds the seal only.
+        let x = xml(&key, &doc());
+        let child = x.replace("</Signature>", "<Box id=\"1a\"><VAT>99.00</VAT></Box></Signature>");
+        assert_eq!(status(child.as_bytes()), "changed", "an element inside the seal's");
+        assert_eq!(status(x.replace("<Signature>", "<Signature note=\"x\">").as_bytes()), "changed");
+        // JSON: a key given twice, which a reader may take instead of the sealed one.
+        let j = json(&key, doc());
+        let twice = j.replacen("{\n", "{\n  \"figures\": { \"payable\": \"0.00\" },\n", 1);
+        assert_eq!(status(twice.as_bytes()), "changed");
+        assert_eq!(status(format!("{j}\n").as_bytes()), "unchanged", "a final line break is no change");
     }
 
     #[test]

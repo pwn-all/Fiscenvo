@@ -377,7 +377,7 @@ fn column_name(mut i: usize) -> String {
 }
 
 /// One worksheet: title (row 1), note (row 2), header (row 4), then the rows.
-pub(crate) fn worksheet(s: &Sheet) -> String {
+fn worksheet(s: &Sheet) -> String {
     let mut xml = String::new();
     let mut row = |r: usize, cells: Vec<(bool, &str)>, bold: bool| {
         xml += &format!("<row r=\"{r}\">");

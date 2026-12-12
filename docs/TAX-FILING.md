@@ -46,10 +46,10 @@ has not published that scheme or the credentials it would use, so the files are 
 
 | File | The seal | What it covers |
 | ---- | -------- | -------------- |
-| JSON | the `signature` field | the document without that field, as compact JSON with sorted keys |
-| CSV | the last row, `"signature","…"` (after the details rows `form`, `taxpayer`, `trn`, `period_start`, `period_end`, `status`, `software`, `generated_at`) | every byte above that row |
-| XLSX | the last row of the sheet, `Signature` | the worksheet (`xl/worksheets/sheet1.xml`) without that row |
-| XML | the last element, `<Signature>` | the document without that element |
+| JSON | the `signature` field | the document without that field, as compact JSON with sorted keys; the file must be as the export wrote it (a key given twice, which a reader may take instead, is a change) |
+| CSV | the last row, `"signature","…"` (after the details rows `form`, `taxpayer`, `trn`, `period_start`, `period_end`, `status`, `software`, `generated_at`) | every byte above that row; the row holds the label and the seal only |
+| XLSX | the last row of the sheet, `Signature` | every part of the workbook, by name and byte for byte, with only the seal's text left out: a part added (a second sheet, shared strings), removed, renamed or edited (styles, relationships, the seal's row) is a change |
+| XML | the last element, `<Signature>` | the document without that element, which holds the seal only (no attribute or child) |
 
 The seal is `hmac-sha256:<key id>:<hex>`: an HMAC-SHA256 of the content (with the domain
 `fiscenvo/vat-return/v1` and the format) under a key only the server holds. The key is made at the first
