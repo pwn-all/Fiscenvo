@@ -302,7 +302,7 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |
 | POST | `/files/:id/share` | `{days?: 1..365, password?}` | `PublicLink` |
 | POST | `/files/folders/:id/share` | same | `PublicLink` (`409 folder_empty \| too_many_files \| too_large`) |
-| POST | `/files/:id/signature` | `{name, email?, message?, days?, send}` | `PublicLink & {emailed?}` (`409 file_type` unless a PDF or image, or for a PDF that cannot be read) |
+| POST | `/files/:id/signature` | `{name, email?, message?, days?, send}` | `PublicLink & {emailed?}` (`409 file_type` unless a PDF or image, or for a PDF that cannot be read; `409 busy` while two other PDFs are being checked for 30 s) |
 | POST | `/files/requests` | `{title, message?, due_date?, folder_id?, member_id? \| customer_id? \| name, email?, links?, days?, send}` | `PublicLink & {emailed?}` (`422 recipient: required`, `due_date: in_past`) |
 
 Public, without a session (header `X-Link-Proof`, and `X-Link-Password` for a protected share):

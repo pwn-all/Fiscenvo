@@ -83,6 +83,8 @@ desktop = ["dep:postgresql_embedded", "dep:rust-embed"]
 [dev-dependencies]
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+# Paused time in tests (the PDF probe's bounded wait); only a feature of the tokio already used.
+tokio = { version = "1", features = ["test-util"] }
 
 # Argon2 and curve arithmetic are painfully slow unoptimised; keep debug builds and tests fast.
 [profile.dev.package]

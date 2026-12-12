@@ -868,6 +868,8 @@ enum Tok<'a> {
     Text(&'a [u8]),
     /// A stream: where its data starts (on the line after the `stream` keyword) and where its `endstream` ends.
     Stream(usize, usize),
+    /// A name (with its `/`), a number or another keyword: where it starts and ends.
+    Word(usize, usize),
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -925,7 +927,7 @@ fn tokens(b: &[u8]) -> impl Iterator<Item = Tok<'_>> {
                         i = find(&b[data..], b"endstream").map_or(b.len(), |e| data + e + 9);
                         return Some(Tok::Stream(data, i));
                     }
-                    continue;
+                    return Some(Tok::Word(start, i));
                 }
             }
             return Some(Tok::Text(&b[start..i]));
@@ -952,6 +954,7 @@ fn shallow(bytes: &[u8], objstm: bool) -> bool {
         }
         // Data skipped as a stream's could hide nesting an offset points the reader at.
         Tok::Stream(..) => !objstm,
+        Tok::Word(..) => true,
     })
 }
 
@@ -1015,43 +1018,111 @@ impl StreamDict {
     }
 }
 
-/// Whether what follows a key is a reference (`5 0 R`), or an array of anything but names.
-fn indirect(v: &[u8]) -> bool {
-    let mut words = v.split(|c| WHITE.contains(c)).filter(|w| !w.is_empty());
-    let mut number = || words.next().is_some_and(|w| w.iter().all(u8::is_ascii_digit));
-    if number() && number() && words.next().is_some_and(|w| w.starts_with(b"R")) {
-        return true;
-    }
-    let Some(mut rest) = v.strip_prefix(b"[") else { return false };
-    loop {
-        rest = rest.trim_ascii_start();
-        match rest.first() {
-            Some(b']') => return false,
-            Some(b'/') => {
-                rest = &rest[1..][rest[1..].iter().position(|c| BREAK.contains(c)).unwrap_or(rest.len() - 1)..]
-            }
-            _ => return true,
-        }
-    }
+/// A dictionary outside stream data, and what its own keys (not those of the dictionaries inside it) say: `/N`
+/// with `/First`, `/Filter` by reference (`5 0 R`, or an array of anything but names), and `/F` naming filters (a
+/// name, an array or a reference; a stream's `/F` is otherwise a file, other dictionaries' a number or a thread's
+/// first bead). A `/Filter` that is a dictionary (a signature's build properties) filters nothing.
+struct Dict {
+    span: std::ops::Range<usize>,
+    objstm: bool,
+    filter: bool,
+    f: bool,
 }
 
-/// What one dictionary (its bytes) says on its own: whether it has `/N` with `/First`, whether it gives `/Filter`
-/// by reference, and whether its `/F` names filters (a name, an array or a reference; a stream's `/F` is
-/// otherwise a file, and other dictionaries' a number or a thread's first bead). A `/Filter` that is a dictionary
-/// (a signature's build properties) filters nothing.
-fn dict_flags(d: &[u8]) -> (bool, bool, bool) {
-    let (mut n, mut first, mut filter, mut f) = (false, false, false, false);
-    for (name, end) in names(d) {
-        let v = d[end..].trim_ascii_start();
-        match name.as_slice() {
-            b"N" => n = true,
-            b"First" => first = true,
-            b"Filter" => filter |= indirect(v),
-            b"F" => f |= matches!(v.first(), Some(b'/' | b'[')) || indirect(v),
+/// Where stream data starts and ends, and every dictionary outside it, read from the tokens: comments and any
+/// whitespace (NUL too) between a key and its value change nothing, and an unmatched `[` or `<<` hides no later
+/// dictionary (each is closed on its own `>>`).
+fn dictionaries(pdf: &[u8]) -> (Vec<usize>, Vec<Dict>) {
+    /// What the value of `/Filter` or `/F` has shown so far.
+    #[derive(Clone, Copy)]
+    enum Value {
+        Next,
+        Number,
+        Numbers,
+        Array,
+    }
+    #[derive(Default)]
+    struct Open {
+        start: usize,
+        n: bool,
+        first: bool,
+        filter: bool,
+        f: bool,
+        /// The value being read: of `/F` (true) or `/Filter`.
+        value: Option<(bool, Value)>,
+    }
+    let (mut bounds, mut dicts, mut open) = (Vec::new(), Vec::new(), std::collections::VecDeque::<Open>::new());
+    for t in tokens(pdf) {
+        if matches!(t, Tok::Text(s) if s.starts_with(b"%")) {
+            continue; // a comment is whitespace to a reader
+        }
+        let w = match t {
+            Tok::Word(s, e) => &pdf[s..e],
+            _ => &[][..],
+        };
+        let (array, end) =
+            (matches!(t, Tok::Open(at) if pdf[at] == b'['), matches!(t, Tok::Close(at) if pdf[at] == b']'));
+        // The token as (part of) the value the innermost dictionary waits for; read as usual when it is not.
+        let mut usual = true;
+        if let Some(d) = open.back_mut() {
+            if let Some((f, stage)) = d.value.take() {
+                let (name, number) = (w.starts_with(b"/"), !w.is_empty() && w.iter().all(u8::is_ascii_digit));
+                let mut follow = |next: Option<Value>, flag: bool, d: &mut Open| {
+                    usual = false;
+                    d.value = next.map(|v| (f, v));
+                    if flag {
+                        *(if f { &mut d.f } else { &mut d.filter }) = true;
+                    }
+                };
+                match stage {
+                    Value::Next if name => follow(None, f, d),
+                    Value::Next if number => follow(Some(Value::Number), false, d),
+                    Value::Next if array => follow(Some(Value::Array), f, d),
+                    Value::Number if number => follow(Some(Value::Numbers), false, d),
+                    Value::Numbers if w == b"R" => follow(None, true, d),
+                    Value::Array if name => follow(Some(Value::Array), false, d),
+                    Value::Array if end => follow(None, false, d),
+                    // Anything else in an array of filters cannot be followed; it is read as usual too.
+                    Value::Array => *(if f { &mut d.f } else { &mut d.filter }) = true,
+                    _ => {}
+                }
+            }
+        }
+        if !usual {
+            continue;
+        }
+        match t {
+            Tok::Stream(data, end) => {
+                bounds.extend([data, end]);
+                open.clear();
+            }
+            Tok::Open(at) if pdf[at] == b'<' => {
+                // Thousands deep is no file a reader opens; the outermost, unclosed ones go first.
+                if open.len() == 4096 {
+                    open.pop_front();
+                }
+                open.push_back(Open { start: at, ..Default::default() });
+            }
+            Tok::Close(at) if pdf[at] == b'>' => {
+                if let Some(d) = open.pop_back() {
+                    dicts.push(Dict { span: d.start..at + 2, objstm: d.n && d.first, filter: d.filter, f: d.f });
+                }
+            }
+            Tok::Word(s, e) if pdf[s] == b'/' => {
+                if let Some(d) = open.back_mut() {
+                    match names(&pdf[s..e]).next().map(|(n, _)| n).as_deref() {
+                        Some(b"N") => d.n = true,
+                        Some(b"First") => d.first = true,
+                        Some(b"Filter") => d.value = Some((false, Value::Next)),
+                        Some(b"F") => d.value = Some((true, Value::Next)),
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
-    (n && first, filter, f)
+    (bounds, dicts)
 }
 
 /// Every place where a reader may start the data of a stream, and what the dictionary it reads it with may say.
@@ -1060,29 +1131,7 @@ fn dict_flags(d: &[u8]) -> (bool, bool, bool) {
 /// or `endstream`. So every `stream` outside a stream's data counts, and its dictionary is every name back to the
 /// last stream boundary the tokens see, which a crafted string or comment cannot move.
 pub(crate) fn streams(pdf: &[u8]) -> impl Iterator<Item = (StreamDict, &[u8])> {
-    // Where stream data starts and ends, and the outermost dictionaries outside it.
-    let (mut bounds, mut dicts, mut depth, mut open) = (Vec::new(), Vec::new(), 0usize, 0);
-    for t in tokens(pdf) {
-        match t {
-            Tok::Stream(data, end) => {
-                bounds.extend([data, end]);
-                depth = 0;
-            }
-            Tok::Open(at) => {
-                if depth == 0 {
-                    open = at;
-                }
-                depth += 1;
-            }
-            Tok::Close(at) => {
-                if depth == 1 && pdf[open] == b'<' && pdf[at] == b'>' {
-                    dicts.push(open..at + 2);
-                }
-                depth = depth.saturating_sub(1);
-            }
-            Tok::Text(_) => {}
-        }
-    }
+    let (bounds, dicts) = dictionaries(pdf);
     let (mut at, mut line, mut window, mut dict, mut own_f, mut next) =
         (0, 0, usize::MAX, StreamDict::default(), false, 0);
     std::iter::from_fn(move || {
@@ -1122,11 +1171,11 @@ pub(crate) fn streams(pdf: &[u8]) -> impl Iterator<Item = (StreamDict, &[u8])> {
                     dict.unreadable = true;
                 }
             }
-            // Each dictionary closed in this window before the keyword, once; the last is the stream's own.
-            while let Some(d) = dicts.get(next).filter(|d| d.end <= kw) {
-                if w == 0 || d.start >= bounds[w - 1] {
-                    let (objstm, filter, f) = dict_flags(&pdf[d.clone()]);
-                    (dict.objstm, dict.unreadable, own_f) = (dict.objstm || objstm, dict.unreadable || filter, f);
+            // Each dictionary closed in this window before the keyword, once; the last (outermost) is the stream's
+            // own.
+            while let Some(d) = dicts.get(next).filter(|d| d.span.end <= kw) {
+                if w == 0 || d.span.start >= bounds[w - 1] {
+                    (dict.objstm, dict.unreadable, own_f) = (dict.objstm || d.objstm, dict.unreadable || d.filter, d.f);
                 }
                 next += 1;
             }
@@ -1253,8 +1302,8 @@ pub fn embeddable(pdf: &[u8]) -> bool {
 
 /// Whether an outside PDF may go to the PDF reader in this process: it passes `embeddable` (cheap, first), then
 /// `probe`.
-pub fn readable(pdf: &[u8]) -> bool {
-    embeddable(pdf) && probe(pdf)
+pub fn readable(pdf: &[u8], slot: &ProbeSlot) -> bool {
+    embeddable(pdf) && probe(pdf, slot)
 }
 
 /// The hidden first argument that makes this program the PDF probe's child (`main.rs`); not a command.
@@ -1266,24 +1315,22 @@ const PROBE_STACK: usize = 1 << 20;
 const PROBE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 static PROBE_PROGRAM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// At most `PROBE_SLOTS` probe children at once (each may use 1 GiB): the rest wait. Callers are on the blocking pool.
-const PROBE_SLOTS: usize = 2;
-static PROBES: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
-struct ProbeSlot;
-impl ProbeSlot {
-    fn take() -> Self {
-        let mut busy = PROBES.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *busy >= PROBE_SLOTS {
-            busy = PROBES.1.wait(busy).unwrap_or_else(|e| e.into_inner());
-        }
-        *busy += 1;
-        ProbeSlot
-    }
+/// At most two probe children at once (each may use 1 GiB).
+static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A turn at the PDF probe, which `readable` and `bundle` need: taken before their blocking work, so a request
+/// waits for one here (at most `PROBE_WAIT`, then `409 busy`) and never on a thread of the blocking pool.
+pub struct ProbeSlot {
+    _permit: tokio::sync::SemaphorePermit<'static>,
 }
-impl Drop for ProbeSlot {
-    fn drop(&mut self) {
-        *PROBES.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        PROBES.1.notify_one();
+
+impl ProbeSlot {
+    pub async fn take() -> crate::error::AppResult<Self> {
+        match tokio::time::timeout(PROBE_WAIT, PROBES.acquire()).await {
+            Ok(Ok(permit)) => Ok(Self { _permit: permit }),
+            _ => Err(crate::error::AppError::conflict("busy", "Other PDFs are being checked; try again in a minute")),
+        }
     }
 }
 
@@ -1297,10 +1344,9 @@ pub fn set_probe_program(path: impl Into<std::path::PathBuf>) {
 /// tree), fills the memory or loops stops the child instead of the server. Parsing is deterministic and the
 /// child's stack the smaller, so what passes there passes here. A failure, a signal or the timeout refuses.
 // shortcut: on Windows only the timeout applies (no rlimit); add a Job Object if the desktop build needs a cap.
-fn probe(pdf: &[u8]) -> bool {
+fn probe(pdf: &[u8], _slot: &ProbeSlot) -> bool {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
-    let _slot = ProbeSlot::take();
     let Some(program) = PROBE_PROGRAM.get().cloned().or_else(|| std::env::current_exe().ok()) else { return false };
     let mut command = Command::new(program);
     command.arg(PROBE_ARG).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -1364,7 +1410,7 @@ fn embed(doc: &mut Document, pdf: Vec<u8>) -> bool {
 
 /// One PDF: the cover letter, then each attachment's pages. An attachment that cannot be read gets a
 /// page saying so instead of failing the whole bundle.
-pub fn bundle(c: &Cover, attachments: &[Attachment]) -> Result<Vec<u8>, String> {
+pub fn bundle(c: &Cover, attachments: &[Attachment], slot: &ProbeSlot) -> Result<Vec<u8>, String> {
     let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
     let content = W - 2.0 * M;
     let top = M + 24.0;
@@ -1409,7 +1455,9 @@ pub fn bundle(c: &Cover, attachments: &[Attachment]) -> Result<Vec<u8>, String> 
     let size = PageSettings::from_wh(W, H).expect("A4 is a valid size");
     for a in attachments {
         let failed = match a {
-            Attachment::Pdf { name, bytes } => (!(readable(bytes) && embed(&mut doc, bytes.clone()))).then_some(name),
+            Attachment::Pdf { name, bytes } => {
+                (!(readable(bytes, slot) && embed(&mut doc, bytes.clone()))).then_some(name)
+            }
             Attachment::Own { name, bytes } => (!embed(&mut doc, bytes.clone())).then_some(name),
             Attachment::Image { name, mime, bytes } => {
                 let data: krilla::Data = bytes.clone().into();
@@ -1554,11 +1602,32 @@ mod tests {
     use crate::customers::CustomerData;
     use crate::invoices::Line;
 
+    /// The probe's slots are the process's: one test at a time takes them.
+    static SLOTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Two probes at once: a third request waits for a slot without a thread, and after `PROBE_WAIT` gets `busy`.
+    #[tokio::test(start_paused = true)]
+    async fn probe_slots_wait_then_answer_busy() {
+        let _turn = SLOTS.lock().await;
+        let (a, b) = (ProbeSlot::take().await.unwrap(), ProbeSlot::take().await.unwrap());
+        let started = tokio::time::Instant::now();
+        let busy = ProbeSlot::take().await.err().expect("no third slot");
+        assert!(matches!(busy, crate::error::AppError::Api { code: "busy", .. }), "{busy:?}");
+        assert_eq!(started.elapsed(), PROBE_WAIT);
+        let waiting = tokio::spawn(ProbeSlot::take());
+        tokio::time::sleep(PROBE_WAIT / 2).await;
+        drop(a);
+        assert!(waiting.await.unwrap().is_ok(), "a freed slot goes to the one waiting");
+        drop(b);
+    }
+
     /// Our own PDFs (the invoices of a justification) go in without the probe; an outside one never goes in
     /// without it (here the probe cannot run: no such program).
-    #[test]
-    fn own_pdfs_skip_the_probe() {
+    #[tokio::test]
+    async fn own_pdfs_skip_the_probe() {
         set_probe_program("/nonexistent/fiscenvo");
+        let _turn = SLOTS.lock().await;
+        let slot = ProbeSlot::take().await.unwrap();
         let rows: Vec<Vec<String>> = (0..150).map(|i| vec![format!("Row {i}"), i.to_string()]).collect();
         let ours = table("Schedule", &[], &["Item".into(), "Amount".into()], &rows).unwrap();
         let cover = Cover { title: "Bundle".into(), letter_en: "x".into(), letter_ar: "x".into(), enclosures: vec![] };
@@ -1568,9 +1637,9 @@ mod tests {
         };
         let n = pages(&ours);
         assert!(n > 1 && embeddable(&ours));
-        let own = bundle(&cover, &[Attachment::Own { name: "a.pdf".into(), bytes: ours.clone() }]).unwrap();
+        let own = bundle(&cover, &[Attachment::Own { name: "a.pdf".into(), bytes: ours.clone() }], &slot).unwrap();
         assert_eq!(pages(&own), 1 + n, "embedded");
-        let outside = bundle(&cover, &[Attachment::Pdf { name: "a.pdf".into(), bytes: ours }]).unwrap();
+        let outside = bundle(&cover, &[Attachment::Pdf { name: "a.pdf".into(), bytes: ours }], &slot).unwrap();
         assert_eq!(pages(&outside), 2, "a note instead");
     }
 
