@@ -690,6 +690,12 @@ async fn vat_return_files_are_sealed() {
     doc["figures"]["payable"] = json!("-1.00");
     assert_eq!(check(&mut b, &serde_json::to_vec_pretty(&doc).unwrap()).await["status"], "changed");
     assert_eq!(check(&mut b, b"box,label\n").await["status"], "unsigned");
+    // A workbook with a second sheet added, its first sheet untouched (every part is sealed).
+    let book = download(&b, &export("xlsx")).await;
+    let mut w = zip::ZipWriter::new_append(std::io::Cursor::new(book)).unwrap();
+    w.start_file("xl/worksheets/sheet2.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    std::io::Write::write_all(&mut w, b"<worksheet/>").unwrap();
+    assert_eq!(check(&mut b, &w.finish().unwrap().into_inner()).await["status"], "changed");
     let (status, err) = b.call("POST", &format!("{base}/filings/check-file"), Some(json!({ "file": "nope" }))).await;
     assert_eq!((status, err["fields"]["file"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
 
