@@ -554,6 +554,12 @@ in by the host, not trusted:
   password of at least 12 characters that the server does not keep; the manifest carries the SHA-256 of
   every entry and an HMAC keyed by that password, so a damaged or altered part is refused on restore.
   Credentials of connected services are never in a backup ([BACKUP.md](BACKUP.md)).
+- **Full backup restore** treats the file as untrusted: anyone who picks the password can sign one. Rows
+  land in the restoring company only (every `company_id` is set to it, every row gets a new id, a reference
+  to a record outside the backup refuses it with `invalid_record`), people are kept only if the restoring
+  member shares a company with them (no probing for accounts), and the resources the file can claim are
+  bounded: 256 parts, 64 MiB per entry (no zip bombs), Argon2id at most 256 MiB, run once per check within
+  the server's KDF concurrency, and 16 GiB of uploads per member ([BACKUP.md](BACKUP.md#limits)).
 - **Trash:** deleted records stay encrypted for 30 days, are re-encrypted on key rotation like live
   data, and are then purged automatically. There is no immediate hard delete, so an attacker with a
   stolen session cannot silently destroy data. Issued invoices can never be deleted.

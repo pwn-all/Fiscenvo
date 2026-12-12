@@ -96,6 +96,7 @@ async fn local_mode_access_setting() {
     let theirs = member.ok("GET", "/api/local/access?network=true", None).await;
     assert_eq!((theirs["can_change"].clone(), theirs["data_dir"].clone()), (json!(false), json!(null)));
     assert_eq!(theirs["network"], json!(null), "not open to the network");
+    assert_eq!(member.call("GET", "/api/local/ca.crt", None).await.0, StatusCode::FORBIDDEN, "nor the CA");
     let open = json!({ "access": "internet", "public_url": "https://books.example.ae", "password": PW });
     assert_eq!(member.call("PUT", "/api/local/access", Some(open.clone())).await.0, StatusCode::FORBIDDEN);
 
@@ -154,6 +155,8 @@ async fn local_mode_access_setting() {
         saved.apply(&mut next, &dir, Some(&lan));
         assert_eq!(next.bind, "0.0.0.0:23456".parse().unwrap());
         assert!(!next.trust_proxy);
+        let res = member.app.clone().oneshot(member.request("GET", "/api/local/ca.crt", "", true)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "open to the network: everyone may hand the CA on");
     }
 
     db.close().await;

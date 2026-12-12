@@ -24,6 +24,13 @@ pub const VERSION: u32 = 2;
 pub const MANIFEST: &str = "manifest.json";
 /// Largest manifest read back (about 300,000 entries).
 const MANIFEST_MAX: u64 = 64 * 1024 * 1024;
+/// Most parts in a backup (a restore keeps one file open per part).
+pub const MAX_PARTS: u32 = 256;
+/// Largest entry a restore reads into memory: an export writes data entries of about 4 MiB and files of
+/// at most a few MiB, so a manifest listing more is crafted (a small zip that inflates into gigabytes).
+const ENTRY_MAX: u64 = 64 * 1024 * 1024;
+/// Most Argon2id memory a manifest may ask for (four times the default `ARGON2_MEMORY_KIB`).
+const KDF_MAX_KIB: u32 = 256 * 1024;
 
 /// One file in the backup: which part holds it, its size and SHA-256 (hex).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -91,12 +98,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// The HMAC key: Argon2id of the backup password (parameters capped, so a crafted file cannot make the
 /// server spend unbounded memory), then HKDF.
 fn mac_key(password: &str, kdf: &Kdf) -> Result<Secret32, Refusal> {
-    let salt =
-        crypto::b64u_decode(&kdf.salt).filter(|s| s.len() >= 16).ok_or_else(|| refuse("manifest_altered", ""))?;
+    let salt = crypto::b64u_decode(&kdf.salt)
+        .filter(|s| (16..=64).contains(&s.len()))
+        .ok_or_else(|| refuse("manifest_altered", ""))?;
+    // Argon2 needs at least 8 KiB per lane; below that its parameters are invalid.
     let ok = kdf.alg == "argon2id"
-        && (8..=1 << 20).contains(&kdf.m_kib)
+        && (1..=8).contains(&kdf.p)
         && (1..=10).contains(&kdf.t)
-        && (1..=8).contains(&kdf.p);
+        && (8 * kdf.p..=KDF_MAX_KIB).contains(&kdf.m_kib);
     if !ok {
         return Err(refuse("manifest_altered", ""));
     }
@@ -111,12 +120,13 @@ fn mac(key: &[u8; 32], body: &[u8]) -> Hmac<Sha256> {
     m
 }
 
+/// The server's Argon2id parameters, within what a restore accepts.
 pub fn new_kdf(params: KdfParams) -> Kdf {
     Kdf {
         alg: "argon2id".into(),
-        m_kib: params.m_kib,
-        t: params.t,
-        p: params.p,
+        m_kib: params.m_kib.min(KDF_MAX_KIB),
+        t: params.t.min(10),
+        p: params.p.min(8),
         salt: crypto::b64u(&crypto::random_bytes::<16>()),
     }
 }
@@ -146,6 +156,11 @@ pub fn open_signed(bytes: &[u8], password: &str) -> Result<Manifest, Refusal> {
         return Err(refuse("newer_version", ""));
     }
     let m: Manifest = serde_json::from_value(head).map_err(|_| refuse("manifest_altered", ""))?;
+    let bounded = (1..=MAX_PARTS).contains(&m.parts)
+        && m.entries.iter().all(|e| (1..=m.parts).contains(&e.part) && e.size <= ENTRY_MAX);
+    if !bounded {
+        return Err(refuse("manifest_altered", ""));
+    }
     let tag = data_encoding::HEXLOWER.decode(signed.hmac.as_bytes()).map_err(|_| refuse("manifest_altered", ""))?;
     mac(&*mac_key(password, &m.kdf)?, body.as_bytes())
         .verify_slice(&tag)
@@ -171,8 +186,9 @@ pub struct PartsWriter {
     dir: PathBuf,
     limit: u64,
     password: Zeroizing<String>,
-    /// Each part's writer and a second handle on its file to read its size so far.
-    parts: Vec<(ZipWriter<BufWriter<File>>, File)>,
+    parts: Vec<ZipWriter<BufWriter<File>>>,
+    /// A second handle on the open part's file, to read its size so far.
+    probe: Option<File>,
     /// Size of the last entry of the open part: it is compressed and written out only when the next
     /// entry starts, so the file does not show it yet.
     open: u64,
@@ -181,7 +197,7 @@ pub struct PartsWriter {
 
 impl PartsWriter {
     pub fn new(dir: &Path, limit: u64, password: Zeroizing<String>) -> Self {
-        Self { dir: dir.to_path_buf(), limit, password, parts: Vec::new(), open: 0, entries: Vec::new() }
+        Self { dir: dir.to_path_buf(), limit, password, parts: Vec::new(), probe: None, open: 0, entries: Vec::new() }
     }
 
     pub fn part_count(&self) -> u32 {
@@ -189,16 +205,16 @@ impl PartsWriter {
     }
 
     pub fn add(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
-        let full = match self.parts.last() {
+        let full = match &self.probe {
             None => true,
-            Some((_, probe)) => probe.metadata()?.len() + self.open + data.len() as u64 > self.limit,
+            Some(probe) => probe.metadata()?.len() + self.open + data.len() as u64 > self.limit,
         };
         if full {
             self.add_part()?;
         }
         self.open = data.len() as u64;
         let part = self.parts.len() as u32;
-        let (zip, _) = self.parts.last_mut().expect("a part is open");
+        let zip = self.parts.last_mut().expect("a part is open");
         zip.start_file(name, options(&self.password))?;
         zip.write_all(data)?;
         self.entries.push(Entry { name: name.into(), part, size: data.len() as u64, sha256: sha256_hex(data) });
@@ -212,7 +228,7 @@ impl PartsWriter {
         }
         let password = std::mem::take(&mut self.password);
         let mut paths = Vec::new();
-        for (i, (mut zip, _)) in self.parts.into_iter().enumerate() {
+        for (i, mut zip) in self.parts.into_iter().enumerate() {
             zip.start_file(MANIFEST, options(&password))?;
             zip.write_all(manifest)?;
             zip.finish()?.flush()?;
@@ -223,8 +239,8 @@ impl PartsWriter {
 
     fn add_part(&mut self) -> io::Result<()> {
         let file = File::create(self.dir.join(format!("part-{}.zip", self.parts.len() + 1)))?;
-        let probe = file.try_clone()?;
-        self.parts.push((ZipWriter::new(BufWriter::new(file)), probe));
+        self.probe = Some(file.try_clone()?);
+        self.parts.push(ZipWriter::new(BufWriter::new(file)));
         Ok(())
     }
 }
@@ -242,7 +258,8 @@ pub struct PartsReader {
     pub manifest: Manifest,
 }
 
-fn manifest_of(zip: &mut ZipArchive<File>, password: &str) -> Result<Manifest, Refusal> {
+/// The signed `manifest.json` of a part, as stored.
+fn manifest_bytes(zip: &mut ZipArchive<File>, password: &str) -> Result<Vec<u8>, Refusal> {
     let mut bytes = Vec::new();
     match zip.by_name_decrypt(MANIFEST, password.as_bytes()) {
         Ok(f) => {
@@ -252,52 +269,70 @@ fn manifest_of(zip: &mut ZipArchive<File>, password: &str) -> Result<Manifest, R
         Err(zip::result::ZipError::InvalidPassword) => return Err(refuse("wrong_password", "")),
         Err(_) => return Err(refuse("not_a_backup", "")),
     }
-    open_signed(&bytes, password)
+    Ok(bytes)
 }
 
 impl PartsReader {
+    /// Opens the parts and checks every entry (`open_parts`, then `check_entries`).
     pub fn open(paths: &[PathBuf], password: &str) -> Result<Self, Refusal> {
-        let mut manifest: Option<Manifest> = None;
+        let mut reader = Self::open_parts(paths, password)?;
+        reader.check_entries()?;
+        Ok(reader)
+    }
+
+    /// The manifest (its HMAC, and so the password's Argon2id, checked once: every part carries the same
+    /// signed bytes) and every part present, each holding exactly its listed entries.
+    pub fn open_parts(paths: &[PathBuf], password: &str) -> Result<Self, Refusal> {
+        let mut first: Option<(Vec<u8>, Manifest, Vec<BTreeSet<String>>)> = None;
         let mut archives = HashMap::new();
         for path in paths {
             let file = File::open(path).map_err(|_| refuse("not_a_backup", ""))?;
             let mut zip = ZipArchive::new(file).map_err(|_| refuse("not_a_backup", ""))?;
-            let m = manifest_of(&mut zip, password)?;
-            match &manifest {
-                None => manifest = Some(m),
-                Some(first) if *first != m => return Err(refuse("mixed_backups", "")),
+            let bytes = manifest_bytes(&mut zip, password)?;
+            match &first {
+                Some((signed, ..)) if *signed != bytes => return Err(refuse("mixed_backups", "")),
                 Some(_) => {}
+                None => {
+                    let m = open_signed(&bytes, password)?;
+                    let mut listed = vec![BTreeSet::new(); m.parts as usize];
+                    for e in &m.entries {
+                        listed[e.part as usize - 1].insert(e.name.clone());
+                    }
+                    first = Some((bytes, m, listed));
+                }
             }
-            let m = manifest.as_ref().expect("set above");
+            let (_, _, listed) = first.as_ref().expect("set above");
             let names: BTreeSet<String> = zip.file_names().filter_map(Result::ok).map(|n| n.into_owned()).collect();
-            let part = (1..=m.parts).find(|p| {
-                let listed: BTreeSet<String> =
-                    m.entries.iter().filter(|e| e.part == *p).map(|e| e.name.clone()).collect();
-                names.len() == listed.len() + 1 && names.contains(MANIFEST) && listed.iter().all(|n| names.contains(n))
+            let part = listed.iter().position(|l| {
+                names.len() == l.len() + 1 && names.contains(MANIFEST) && l.iter().all(|n| names.contains(n))
             });
-            let part = part.ok_or_else(|| refuse("unknown_part", ""))?;
+            let part = part.ok_or_else(|| refuse("unknown_part", ""))? as u32 + 1;
             archives.entry(part).or_insert(zip);
         }
-        let manifest = manifest.ok_or_else(|| refuse("missing_part", "1"))?;
+        let (_, manifest, _) = first.ok_or_else(|| refuse("missing_part", "1"))?;
         let missing: Vec<String> =
             (1..=manifest.parts).filter(|p| !archives.contains_key(p)).map(|p| p.to_string()).collect();
         if !missing.is_empty() {
             return Err(refuse("missing_part", missing.join(", ")));
         }
         let sizes = manifest.entries.iter().map(|e| (e.name.clone(), (e.part, e.size, e.sha256.clone()))).collect();
-        let mut reader = Self { archives, password: Zeroizing::new(password.to_string()), sizes, manifest };
-        let names: Vec<String> = reader.manifest.entries.iter().map(|e| e.name.clone()).collect();
+        Ok(Self { archives, password: Zeroizing::new(password.to_string()), sizes, manifest })
+    }
+
+    /// Reads every entry once: each has its listed size and SHA-256.
+    pub fn check_entries(&mut self) -> Result<(), Refusal> {
+        let names: Vec<String> = self.manifest.entries.iter().map(|e| e.name.clone()).collect();
         for name in names {
-            reader.read(&name)?;
+            self.read(&name)?;
         }
-        Ok(reader)
+        Ok(())
     }
 
     /// One entry's bytes, checked against the manifest.
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>, Refusal> {
         let (part, size, sha) = self.sizes.get(name).cloned().ok_or_else(|| refuse("entry_altered", name))?;
         let zip = self.archives.get_mut(&part).ok_or_else(|| refuse("missing_part", part.to_string()))?;
-        let mut bytes = Vec::with_capacity(size.min(64 << 20) as usize);
+        let mut bytes = Vec::with_capacity(size as usize); // at most ENTRY_MAX (`open_signed`)
         let file = zip.by_name_decrypt(name, self.password.as_bytes()).map_err(|_| refuse("entry_altered", name))?;
         file.take(size + 1).read_to_end(&mut bytes).map_err(|_| refuse("entry_altered", name))?;
         if bytes.len() as u64 != size || sha256_hex(&bytes) != sha {
@@ -399,6 +434,38 @@ mod tests {
         let tampered = format!("{{\"manifest\":{body},\"hmac\":\"{hmac}\"}}");
         assert_eq!(open_signed(tampered.as_bytes(), pw).err().unwrap().code, "manifest_altered");
         assert_eq!(open_signed(original.as_bytes(), pw).unwrap(), m);
+
+        // A part of another backup with the same password.
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let (other, _) = write(&dir.join("other"), 64 * 1024, &items[..2], pw);
+        assert_eq!(PartsReader::open(&[paths[0].clone(), other[0].clone()], pw).err().unwrap().code, "mixed_backups");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A manifest signed by whoever picked the password cannot make the server allocate, loop or panic.
+    #[test]
+    fn crafted_manifests_are_bounded() {
+        let pw = "a long backup passphrase";
+        let entry = |part, size| Entry { name: "files/x".into(), part, size, sha256: String::new() };
+        let refused = |m: &Manifest| open_signed(&sign(m, pw).unwrap(), pw).err().map(|r| r.code);
+        assert_eq!(refused(&manifest(vec![entry(1, ENTRY_MAX)], 1)), None);
+        // An entry that inflates past what a restore reads into memory (a zip bomb), or no such part.
+        assert_eq!(refused(&manifest(vec![entry(1, ENTRY_MAX + 1)], 1)), Some("manifest_altered"));
+        assert_eq!(refused(&manifest(vec![entry(1, u64::MAX)], 1)), Some("manifest_altered"));
+        assert_eq!(refused(&manifest(vec![entry(0, 1)], 1)), Some("manifest_altered"));
+        assert_eq!(refused(&manifest(vec![entry(u32::MAX, 1)], 1)), Some("manifest_altered"));
+        // More parts than a restore takes (listing the missing ones allocated per declared part).
+        assert_eq!(refused(&manifest(vec![], MAX_PARTS)), None);
+        assert_eq!(refused(&manifest(vec![], MAX_PARTS + 1)), Some("manifest_altered"));
+        assert_eq!(refused(&manifest(vec![], u32::MAX)), Some("manifest_altered"));
+        // Argon2id parameters it would panic on (under 8 KiB a lane) or that cost too much memory.
+        for (m_kib, p) in [(8, 2), (15, 2), (KDF_MAX_KIB + 1, 1), (1 << 20, 1), (64, u32::MAX)] {
+            let mut m = manifest(vec![], 1);
+            (m.kdf.m_kib, m.kdf.p) = (m_kib, p);
+            assert_eq!(sign(&m, pw).err().map(|r| r.code), Some("manifest_altered"), "m={m_kib} p={p}");
+        }
+        // A server configured above the bounds still exports restorable backups.
+        let kdf = new_kdf(KdfParams { m_kib: 1 << 20, t: 12, p: 16 });
+        assert_eq!((kdf.m_kib, kdf.t, kdf.p), (KDF_MAX_KIB, 10, 8));
     }
 }
