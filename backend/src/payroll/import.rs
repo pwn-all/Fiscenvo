@@ -195,6 +195,7 @@ pub async fn import_register(
     ctx.require(Role::Admin)?;
     let first = parse_month(&req.month).ok_or_else(|| AppError::field("month", "invalid"))?;
     let (start, end) = month_bounds(first);
+    crate::filings::ensure_unlocked(&st.db, ctx.id, end).await?; // as a run created by hand
     if req.rows.is_empty() || req.rows.len() > MAX_ROWS {
         return Err(AppError::field("rows", if req.rows.is_empty() { "required" } else { "too_long" }));
     }

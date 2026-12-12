@@ -112,7 +112,11 @@ export const en = {
 	'apr.pending_banner': 'Waiting for approval: not in the VAT return or the books yet.',
 	'apr.rejected_banner': 'Rejected by {name}: “{comment}”. Edit and save to submit it again.',
 	'apr.excluded': 'Totals count booked expenses only.',
-	'chk.expense_pending_approval': 'Expenses dated in this period still wait for approval (not included)'
+	'chk.expense_pending_approval': 'Expenses dated in this period still wait for approval (not included)',
+	'exp.duplicate_title': 'Already recorded?',
+	'exp.duplicate_body': 'A purchase from this supplier with this document number is already recorded. Record it again only if it is a different document, for example when the supplier restarted its numbering.',
+	'exp.duplicate_confirm': 'Record anyway',
+	'err.expense_changed': 'Someone else changed this purchase after you opened it. Close it and open it again to see their changes, then make yours.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -228,5 +232,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'apr.pending_banner': 'بانتظار الموافقة: غير محتسب في إقرار الضريبة أو الدفاتر بعد.',
 	'apr.rejected_banner': 'رفضه {name}: «{comment}». عدّله واحفظه لإرساله مرة أخرى.',
 	'apr.excluded': 'تحتسب الإجماليات المصروفات المسجلة فقط.',
-	'chk.expense_pending_approval': 'مصروفات مؤرخة في هذه الفترة ما زالت بانتظار الموافقة (غير محتسبة)'
+	'chk.expense_pending_approval': 'مصروفات مؤرخة في هذه الفترة ما زالت بانتظار الموافقة (غير محتسبة)',
+	'exp.duplicate_title': 'مسجّلة من قبل؟',
+	'exp.duplicate_body': 'توجد مشتريات مسجّلة من هذا المورد بنفس رقم المستند. سجّلها مرة أخرى فقط إذا كانت مستندًا مختلفًا، مثلًا عندما يعيد المورد ترقيم مستنداته.',
+	'exp.duplicate_confirm': 'سجّلها على أي حال',
+	'err.expense_changed': 'غيّر شخص آخر هذه المشتريات بعد أن فتحتها. أغلقها وافتحها مجددًا لترى تغييراته، ثم أجرِ تغييراتك.'
 };

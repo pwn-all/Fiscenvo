@@ -325,15 +325,80 @@ async fn fta_evidence_pack() {
         Some(json!({ "reference": "X", "filed_at": "2026-10-21" })),
     )
     .await;
+    let van = json!({ "name": "Delivery van", "acquired": "2026-09-01", "cost": "60000", "residual": "0", "useful_life_months": 60 });
+    lock.refused(
+        &mut acc,
+        "Accountant",
+        "Add a fixed asset acquired in the filed period",
+        "POST",
+        "/ledger/fixed-assets",
+        Some(van),
+    )
+    .await;
+    lock.refused(
+        &mut admin,
+        "Admin",
+        "Run payroll for September 2026",
+        "POST",
+        "/payroll/runs",
+        Some(json!({ "month": "2026-09" })),
+    )
+    .await;
+    // Closing the books inside the open Q4 quarter (no return filed for it yet), then reopening them.
+    let settings = "/ledger/settings";
+    admin.ok("PUT", &format!("{base}{settings}"), Some(json!({ "books_closed_until": "2026-10-31" }))).await;
+    lock.note(
+        "Admin",
+        "Close the books up to 31 October 2026 (inside the open Q4 VAT quarter)",
+        "PUT …/ledger/settings",
+        "Accepted",
+    );
+    lock.refused(
+        &mut acc,
+        "Accountant",
+        "Record an expense dated in the closed books",
+        "POST",
+        "/expenses",
+        Some(expense_body("2026-10-15", "DEWA-6630", "100", "5")),
+    )
+    .await;
+    lock.refused(
+        &mut acc,
+        "Accountant",
+        "Post a journal dated in the closed books",
+        "POST",
+        "/ledger/journals",
+        Some(journal("2026-10-31", "Late accrual", "6100")),
+    )
+    .await;
+    let reopen = json!({ "books_closed_until": null, "reason": "Late supplier invoices for October" });
+    lock.refused(&mut admin, "Admin", "Reopen the closed books", "PUT", settings, Some(reopen.clone())).await;
+    lock.refused(
+        &mut owner,
+        "Owner",
+        "Reopen the closed books without a reason",
+        "PUT",
+        settings,
+        Some(json!({ "books_closed_until": null })),
+    )
+    .await;
+    owner.ok("PUT", &format!("{base}{settings}"), Some(reopen)).await;
+    lock.note(
+        "Owner",
+        "Reopen the closed books with a reason",
+        "PUT …/ledger/settings",
+        "Accepted: the reason is kept in the accounting settings' history, the change in the audit log (`ledger.books_reopened`)",
+    );
     pack.file(
         "period-lock.md",
         &lock.markdown(
             "Closed period: attempted changes",
             "The Q3 2026 VAT return (1 July to 30 September 2026) was marked filed, which closes the period. Every attempt \
-             below was made afterwards through the API the web app uses, and each was refused.",
+             below was made afterwards through the API the web app uses, and each was refused. The last rows close the books \
+             up to 31 October 2026, inside the open Q4 quarter, and reopen them.",
         ),
         "A2 Data Security Controls",
-        "Changes to a closed (filed) period and to issued documents, each refused",
+        "Changes to a closed (filed) period, to closed books and to issued documents, each refused; reopening closed books by the owner only",
     );
 
     // --- Q4 2026 supplies (test case 1: items 1, 5-9; test cases 12, 13) -------------------------------
@@ -672,16 +737,25 @@ async fn fta_evidence_pack() {
             )),
         )
         .await;
-    // Honest record: a purchase with the same supplier and document number as an earlier one is accepted.
-    let (status, dup) = acc.call("POST", &format!("{base}/expenses"), Some(booked[7].clone())).await;
+    capture
+        .refused(
+            &mut acc,
+            "Accountant",
+            "Record a purchase again (same supplier TRN and document number AFF-5521)",
+            "POST",
+            "/expenses",
+            Some(booked[7].clone()),
+        )
+        .await;
+    // The override a supplier that restarts its numbering needs: an explicit confirmation, then removed again.
+    let mut confirmed = booked[7].clone();
+    confirmed["allow_duplicate"] = json!(true);
+    let dup = acc.ok("POST", &format!("{base}/expenses"), Some(confirmed)).await;
     capture.note(
         "Accountant",
-        "Record a purchase again (same supplier TRN and document number AFF-5521)",
+        "The same purchase, confirmed as a different document (`allow_duplicate`)",
         "POST …/expenses",
-        &format!(
-            "**Accepted** ({}): manual purchases are not checked for duplicates (see Gaps); the copy is then deleted",
-            status.as_u16()
-        ),
+        "Accepted only with the confirmation the web app asks for (the copy is then deleted)",
     );
     acc.ok("DELETE", &format!("{base}/expenses/{}", dup["id"].as_str().unwrap()), None).await;
     let invoices = viewer.ok("GET", &format!("{base}/invoices"), None).await;
@@ -700,7 +774,7 @@ async fn fta_evidence_pack() {
             "Each request below was sent through the API the web app uses. The web app shows the same field errors next to the fields.",
         ),
         "A2 Data Capture",
-        "Invalid, incomplete and duplicate input refused (and one accepted duplicate, a gap)",
+        "Invalid, incomplete and duplicate input refused (a duplicate purchase only with an explicit confirmation)",
     );
 
     // --- Excise (test cases 7, 10, 11) ------------------------------------------------------------------
@@ -770,7 +844,7 @@ async fn fta_evidence_pack() {
         "A6-1, A6-2",
         "The Q4 2026 VAT return as approved: VAT 201 boxes, data checks, checklist (who confirmed, when), approval (who, when)",
     );
-    for format in ["json", "csv"] {
+    for format in ["json", "csv", "xlsx"] {
         let bytes = download(&acc, "GET", &format!("{q4}/export?format={format}"), None).await;
         pack.file(
             &format!("vat-return/2026Q4-export.{format}"),

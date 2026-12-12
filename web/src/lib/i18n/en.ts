@@ -643,7 +643,7 @@ export const en = {
 	'auth.reset_recover_link': 'Restore access with a recovery key',
 	'team.emailed': 'Invitation emailed to {email}.',
 	'err.ai_not_configured': 'The AI assistant is not set up for this company.',
-	'err.period_locked': 'This date falls in a VAT period that has already been filed.',
+	'err.period_locked': 'This date is in a closed period: its VAT return is filed or the books are closed up to it.',
 	'err.invoice_changed': 'This invoice was changed meanwhile. Reload it and try again.',
 	'err.exchange_rate_mismatch': 'A credit note can only be applied to an invoice with the same exchange rate.',
 	'err.filing_changed': 'This return was changed meanwhile. Reload it and try again.',

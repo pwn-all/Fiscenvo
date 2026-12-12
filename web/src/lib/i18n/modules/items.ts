@@ -94,7 +94,8 @@ export const en = {
 	'items.confidence.low': 'Unsure',
 	'items.pick': 'Catalogue item',
 	'items.free_text': 'Free text',
-	'items.view_invoice': 'Open document'
+	'items.view_invoice': 'Open document',
+	'err.item_changed': 'Someone else changed this item after you opened it. Close it and open it again to see their changes, then make yours.'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -192,5 +193,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'items.confidence.low': 'غير مؤكد',
 	'items.pick': 'صنف من الكتالوج',
 	'items.free_text': 'نص حر',
-	'items.view_invoice': 'فتح المستند'
+	'items.view_invoice': 'فتح المستند',
+	'err.item_changed': 'غيّر شخص آخر هذا الصنف بعد أن فتحته. أغلقه وافتحه مجددًا لترى تغييراته، ثم أجرِ تغييراتك.'
 };

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { ApiError, get, getBlob, post, put } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
@@ -299,7 +300,20 @@
 		error = '';
 		try {
 			const base = `/api/companies/${cid}/expenses`;
-			let saved = save ? await save(body) : expense ? await put<Expense>(`${base}/${expense.id}`, body) : await post<Expense>(base, body);
+			// An edit names the version it started from: a change someone saved meanwhile is refused, not overwritten.
+			const send = (extra: { allow_duplicate?: boolean }) => {
+				const b = { ...body, ...extra, ...(expense ? { updated_at: expense.updated_at } : {}) };
+				return save ? save(b) : expense ? put<Expense>(`${base}/${expense.id}`, b) : post<Expense>(base, b);
+			};
+			let saved: Expense;
+			try {
+				saved = await send({});
+			} catch (err) {
+				if (!(err instanceof ApiError && err.error === 'duplicate')) throw err;
+				// The same supplier and number again: a supplier that restarts its numbering, or a real duplicate.
+				if (!(await ask({ title: t('exp.duplicate_title'), body: t('exp.duplicate_body'), confirm: t('exp.duplicate_confirm') }))) return;
+				saved = await send({ allow_duplicate: true });
+			}
 			if (!save && pending !== undefined) {
 				// The expense is already saved: a failed upload is reported but doesn't lose it.
 				try {

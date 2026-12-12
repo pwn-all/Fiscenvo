@@ -817,6 +817,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 }
                 data.normalize();
                 let date = data.validate()?;
+                expenses::ensure_not_recorded(st, ctx, &data, None).await?; // a repeated call records nothing twice
                 let e = expenses::insert(st, ctx, data, date, None).await?;
                 let t = e.data.totals();
                 Ok((
@@ -930,8 +931,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "update_customer" => {
                 stringify_numbers(&mut input);
                 let id = uuid_of(&input, "customer_id")?;
-                let data = patched(&customers::load(&st.db, ctx, id).await?.data, &input["changes"])?;
-                let c = customers::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(data)).await?.0;
+                let c = customers::load(&st.db, ctx, id).await?;
+                let body = customers::CustomerIn { data: patched(&c.data, &input["changes"])?, updated_at: Some(c.updated_at) };
+                let c = customers::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body)).await?.0;
                 Ok((
                     json!({ "updated": { "id": id, "name": c.data.name } }),
                     action(true, format!("Customer {} updated", c.data.name), Some(format!("{base}/customers"))),
@@ -945,8 +947,10 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "update_expense" => {
                 stringify_numbers(&mut input);
                 let id = uuid_of(&input, "expense_id")?;
-                let data = patched(&expenses::load_one(st, ctx, id).await?.data, &input["changes"])?;
-                let v = expenses::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(data)).await?.0;
+                let e = expenses::load_one(st, ctx, id).await?;
+                let data = patched(&e.data, &input["changes"])?;
+                let body = expenses::ExpenseIn { data, updated_at: Some(rfc3339(e.updated_at)), allow_duplicate: false };
+                let v = expenses::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body)).await?.0;
                 Ok((
                     json!({ "updated": { "id": id, "totals": v["totals"] } }),
                     action(true, format!("Expense {} updated", v["supplier_name"].as_str().unwrap_or_default()), Some(format!("{base}/expenses?open={id}"))),

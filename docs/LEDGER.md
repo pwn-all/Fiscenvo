@@ -69,7 +69,10 @@ The register holds manual assets (cost, acquisition date, residual value, useful
 the account they were paid from) and every expense marked **Capital purchase**, whose cost, date and
 life come from the expense. Straight-line monthly depreciation from the month of acquisition, dated
 at month ends; the last month takes the rounding. A disposal stops depreciation (months ending after
-the disposal date are not depreciated) and books the gain (4100) or loss (7900).
+the disposal date are not depreciated) and books the gain (4100) or loss (7900). Depreciation is
+derived, not run: a change to an asset is refused when it would alter any of its entries, on either
+basis, dated in a closed period (`409 period_locked`); recording the disposal of an asset bought in a
+closed period is fine as long as the disposal and the depreciation it stops fall after it.
 
 ## Credit notes, refunds and supplier credit notes
 
@@ -109,8 +112,12 @@ line at **posting**:
 |---|---|---|---|
 | Invoice, credit note | Draft: editable | Issued: immutable | Credit note (or a new invoice) |
 | Journal | – | On save: immutable | Reverse, then a new journal, both dated in an open period |
-| Expense, supplier credit note | Editable until its VAT period is filed (an edit that needs approval goes back to the approvers) | VAT period filed: locked (`409 period_locked`, also for trash and restore) | Supplier credit note, a new expense or a journal dated in an open period |
-| Anything else dated in a filed VAT period | – | Locked: invoice payments and applied credit (added or removed), bank reconciliation (match, categorise, reset), stock movements, stamp range costs, POS session close (today) | As above |
+| Expense, supplier credit note | Editable until its VAT period is filed or the books are closed over it (an edit that needs approval goes back to the approvers) | Locked (`409 period_locked`, also for trash and restore) | Supplier credit note, a new expense or a journal dated in an open period |
+| Anything else dated in a closed period | – | Locked: invoice payments and applied credit (added or removed), bank reconciliation (match, categorise, reset), stock movements, stamp range costs, POS session close (today), fixed asset entries (acquisition, depreciation, disposal), payroll runs (create, import, approve: the month end; paid: the payment date) | As above |
+
+A period is **closed** when its VAT return is filed, or when it lies on or before the "close the books"
+date ([below](#closing-the-books)); every module checks both through one function
+(`filings::ensure_unlocked`, `backend/src/filings.rs`).
 
 Deleting an expense that was ever booked (even if an edit sent it back for approval) in an unfiled period
 voids it: it leaves the books and returns but is kept, with its history, and never purged; expenses that
@@ -135,6 +142,28 @@ another period than its invoice, which the return must not do. A correction afte
 later return or a voluntary disclosure ([TAX-FILING.md](TAX-FILING.md), "Corrections after filing"),
 which the lock enforces.
 
+## Closing the books
+
+An owner or admin closes the books up to a date (`PUT /settings` with `books_closed_until`, web
+**Accounting → Settings → Close the books**): from then on nothing dated on or before it can be added,
+changed or deleted in any module, exactly as in a filed VAT period (`409 period_locked`). It closes a month
+or a financial year independently of VAT: inside a VAT quarter whose return is open, and for a company
+not registered for VAT. The date cannot be in the future (`422 out_of_range`); closing further needs an
+owner or admin.
+
+Moving the date back, or clearing it, reopens closed periods: the **owner** only (`403` for anyone else),
+with a `reason` (3–500 characters, `422 required`). The change and the reason are kept, sealed, in the
+ledger settings' history (`GET /history/ledger_settings/:cid`); the audit log records
+`ledger.books_closed` or `ledger.books_reopened` with the old and the new date only. Filed VAT periods
+stay locked whatever the date.
+
+The lock is a date range from the beginning of time to the close date, checked together with the filed
+VAT periods: a date is locked when it is in a filed period or on or before the close date. When returns
+are filed in order this is `max(last filed period end, close date)`; a period left unfiled before a filed
+one stays open until its own return is filed, so a late return can still be completed. The date is kept
+in plaintext (`companies.books_closed_until`), like the filed periods, because the lock is checked where
+no company key is at hand.
+
 ## Corporate Tax tags on expenses
 
 Expenses carry tax tags that do not change the books but are summarised for the Corporate Tax
@@ -154,17 +183,17 @@ of the financial year of `to`/`as_of` (which default to today).
 
 | Method | Path | Role | Body / query → result |
 |---|---|---|---|
-| GET | `/settings` | viewer | `{ basis, accounts: Account[], cash_basis_limit }` |
-| PUT | `/settings` | admin | `{ basis }`; cash refused (`cash_basis_over_limit`) when the last 12 months' cash-basis income exceeds AED 3m |
+| GET | `/settings` | viewer | `{ basis, accounts: Account[], cash_basis_limit, books_closed_until }` |
+| PUT | `/settings` | admin | `{ basis?, books_closed_until?, reason? }`; cash refused (`cash_basis_over_limit`) when the last 12 months' cash-basis income exceeds AED 3m. `books_closed_until`: close the books up to a date (not in the future); an earlier date or `null` reopens, owner only, with `reason` ([Closing the books](#closing-the-books)) |
 | GET | `/accounts?as_of` | viewer | `Account[]` with `balance` in the account's natural direction |
 | POST | `/accounts` | admin | `{ code, name, type }` → chart |
 | GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`) |
 | POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `{ id }` |
-| POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }`; `409 period_locked` for a date in a filed VAT period (also on create) |
+| POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }`; `409 period_locked` for a date in a closed period (also on create) |
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
 | GET | `/fixed-assets` | viewer | assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule` |
 | POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes? }` |
-| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes` apply |
+| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes` apply. `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do |
 | GET | `/reports/profit-and-loss?from&to&basis` | viewer | `ProfitAndLoss` |
 | GET | `/reports/balance-sheet?as_of&basis` | viewer | `BalanceSheet` (earnings of earlier and current financial years shown separately) |
 | GET | `/reports/trial-balance?as_of&basis` | viewer | `TrialBalance` |

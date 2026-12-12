@@ -491,6 +491,8 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     ctx.require(Role::Admin)?;
     let first = parse_month(month).ok_or_else(|| AppError::field("month", "invalid"))?;
     let (start, end) = month_bounds(first);
+    // Approval books the month at its end: a run for a filed or closed month could never be approved.
+    crate::filings::ensure_unlocked(&st.db, ctx.id, end).await?;
     let lines: Vec<RunLine> = load_employees(st, ctx)
         .await?
         .into_iter()
@@ -541,6 +543,7 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Run
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be approved"));
     }
+    crate::filings::ensure_unlocked(&st.db, ctx.id, month_bounds(run.month).1).await?; // salaries post at the month end
     run.status = "approved".into();
     run.data.approved_by = Some(ctx.auth.name.clone());
     run.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
@@ -992,6 +995,7 @@ async fn post_paid(
     if run.status != "approved" {
         return Err(AppError::conflict("not_approved", "Approve the run before marking it paid"));
     }
+    crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?; // the payment posts on its date
     run.status = "paid".into();
     run.data.paid_on = Some(date.to_string());
     run.data.paid_by = Some(ctx.auth.name.clone());

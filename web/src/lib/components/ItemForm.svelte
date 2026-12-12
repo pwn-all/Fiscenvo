@@ -158,7 +158,9 @@
 		busy = true;
 		error = '';
 		try {
-			onsaved(item ? await put<Item>(`/api/companies/${cid}/items/${item.id}`, body) : await post<Item>(`/api/companies/${cid}/items`, body));
+			// An edit names the version it started from: a change someone saved meanwhile is refused, not overwritten.
+			const edit = item && { ...body, updated_at: item.updated_at };
+			onsaved(item ? await put<Item>(`/api/companies/${cid}/items/${item.id}`, edit) : await post<Item>(`/api/companies/${cid}/items`, body));
 		} catch (err) {
 			error = errorText(err);
 			errors = fieldErrors(err);

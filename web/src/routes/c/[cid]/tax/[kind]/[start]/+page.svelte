@@ -443,8 +443,10 @@
 					{/if}
 					<button class="btn ghost" onclick={() => exportAs('json')}><Icon name="download" size={18} />{t('fw.export_json')}</button>
 					<button class="btn ghost" onclick={() => exportAs('csv')}><Icon name="download" size={18} />{t('fw.export_csv')}</button>
-					{#if kind === 'excise'}
+					{#if kind !== 'ct'}
 						<button class="btn ghost" onclick={() => exportAs('xlsx')}><Icon name="download" size={18} />XLSX</button>
+					{/if}
+					{#if kind === 'excise'}
 						<button class="btn ghost" onclick={() => exportAs('pdf')}><Icon name="download" size={18} />PDF</button>
 					{/if}
 				</div>

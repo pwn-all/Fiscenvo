@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::crypto;
 use crate::error::{AppError, AppResult};
-use crate::expenses::{self, ExpenseData};
+use crate::expenses;
 use crate::validate::{Errors, Input};
 use crate::{AppState, rfc3339};
 
@@ -259,7 +259,7 @@ async fn store_parsed(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ConvertIn {
-    expense: ExpenseData,
+    expense: expenses::ExpenseIn,
 }
 
 async fn convert(
@@ -273,7 +273,7 @@ async fn convert(
     if doc.status == "converted" {
         return Err(AppError::conflict("conflict", "Already saved as an expense"));
     }
-    let mut data = req.expense;
+    let mut data = req.expense.data;
     data.normalize();
     let date = data.validate().map_err(|e| match e {
         AppError::Validation(fields) => {
@@ -281,6 +281,9 @@ async fn convert(
         }
         other => other,
     })?;
+    if !req.expense.allow_duplicate {
+        expenses::ensure_not_recorded(&st, &ctx, &data, None).await?; // as an expense entered by hand
+    }
     let bytes = load_file(&st, &ctx, id).await?;
     // One commit for the expense and the converted mark: a retry or a second tab gets a 409 and its
     // expense is rolled back.

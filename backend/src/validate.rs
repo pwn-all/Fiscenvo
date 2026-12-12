@@ -84,6 +84,17 @@ pub fn parse_date(s: &str) -> Option<Date> {
     Date::parse(s, format_description!("[year]-[month]-[day]")).ok()
 }
 
+/// The `updated_at` (as the API returned it) of the version an edit started from: the write succeeds only
+/// if the record still has it, so a change made meanwhile is never overwritten (`409 …_changed`).
+pub fn version(s: &Option<String>) -> AppResult<Option<time::OffsetDateTime>> {
+    s.as_deref()
+        .map(|t| {
+            time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| AppError::field("updated_at", "invalid"))
+        })
+        .transpose()
+}
+
 pub fn is_country(s: &str) -> bool {
     s.len() == 2 && s.bytes().all(|b| b.is_ascii_uppercase())
 }

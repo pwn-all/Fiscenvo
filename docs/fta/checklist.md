@@ -31,9 +31,10 @@ requirements titled Requirements Document for Tax Accounting Software?"**
 - **Answer: No, not all.** It meets the FAF principles (RD 3.1.2, 3.1.3), the reporting facility for VAT
   returns (RD 3.1.1, first part), tax invoices and credit/debit notes (RD 3.1), the user manual (RD 3.2.1),
   the internal controls of RD 3.2.2 (with the partial answers below), audit trails (RD 3.2.3) and
-  archival (RD 3.2.4, partly). It does not produce the encrypted, non-editable VAT return file with
-  vendor credentials in `.xlsx` and `.xml` (RD 3.1 and section 5), does not file returns on the FTA
-  portal automatically (RD 3.1.1, section 5), and does not issue self-billed invoices (RD 3.1). See
+  archival (RD 3.2.4, partly). It exports the VAT return as `.xlsx`, JSON and CSV, but not as the
+  encrypted, non-editable file with vendor credentials, nor as `.xml` (RD 3.1 and section 5), does not file
+  returns on the FTA portal automatically (RD 3.1.1, section 5), and does not issue self-billed invoices
+  (RD 3.1). See
   [Gaps](#gaps) 1–3 and the RD summary table [below](#requirements-document-section-3-summary).
 - **Where:** [test-cases.md](test-cases.md) cases 2–5; [TAX-FILING.md](../TAX-FILING.md) "Can it file on
   EmaraTax automatically?"; [E-INVOICING.md](../E-INVOICING.md) ("Not yet supported: … self-billing").
@@ -208,14 +209,19 @@ into the system (e.g. submission of a transaction without filling in all the man
 the system (e.g. submission of a transaction with the same invoice number as an earlier transaction which
 was processed)?"**
 
-- **Answer: Partly.** Sales documents get their number from the system in a gapless sequence per series
+- **Answer: Yes.** Sales documents get their number from the system in a gapless sequence per series
   when issued, and the database refuses a repeated number; an issued document cannot be issued again.
-  Supplier e-invoices received or uploaded are matched against recorded purchases by supplier and number:
-  a duplicate is flagged, and saving it as a purchase is refused unless the user confirms. CSV imports of
-  purchases, bank statement lines and backup restores skip duplicates. **A purchase typed in by hand with
-  the same supplier and document number as an earlier one is accepted** ([Gap 4](#gaps)).
-- **Where:** Evidence `input-validation.md` (both the refusals and the accepted duplicate); tests
-  `backend/tests/inbound.rs`, `bank.rs`; manual [§11.2](../manual/en.md#112-restoring-from-a-backup).
+  A purchase with the same supplier document as one already recorded (not in the trash; waiting for
+  approval or rejected ones count) is refused with `409 duplicate`, whether it is typed in, saved from a
+  scanned receipt, entered by the AI assistant or converted from a received e-invoice. "The same" means
+  the same document number (case and surrounding spaces aside) from the same supplier: by TRN when both
+  have one, otherwise by name. The date does not matter, so a number repeated a year later is caught too;
+  a supplier that really restarts its numbering is recorded only after the user confirms it in a dialog
+  (`allow_duplicate`). CSV imports of purchases and backup restores skip a row with the same supplier,
+  number and date as a recorded purchase, and bank statement lines already imported are skipped.
+- **Where:** Evidence `input-validation.md` (the refusal, and the explicit confirmation); manual
+  [§5.2](../manual/en.md#52-expenses); tests `backend/tests/fta_gaps.rs`
+  (`duplicate_purchases_need_a_confirmation`), `inbound.rs`, `bank.rs`.
 
 ### Data Processing
 
@@ -236,13 +242,16 @@ and files (e.g. software has a checksum function)?"**
 **2.20 "Is there any data concurrency control feature in the software (e.g. data locks to prevent
 simultaneous data editing)?"**
 
-- **Answer: Yes, partly.** Writes to invoices and credit notes (edit, issue, payments, applied credit),
+- **Answer: Yes.** Writes to invoices and credit notes (edit, issue, payments, applied credit),
   quotes, VAT returns, expense claims and pay runs succeed only if the record is unchanged since it was
-  read; a simultaneous change gets `409 …_changed` and nothing is lost. Expenses,
-  customers and items are last-write-wins: a simultaneous edit is not refused, but both versions are
-  kept in the record's history ([Gap 5](#gaps)).
-- **Where:** tests `backend/tests/api_flow.rs` (`concurrent_writes_fx_credit_and_provider_errors`),
-  `phase2.rs` (`stale_filing_writes_never_unlock_a_filed_period`), `portal.rs`.
+  read; a simultaneous change gets `409 …_changed` and nothing is lost. Expenses, customers and items
+  are edited the same way: the form sends back the version it opened (`updated_at`), and a save after
+  someone else changed the record is refused (`409 expense_changed`, `customer_changed`, `item_changed`)
+  with a message to reopen it and see their change. An API script that sends no version gets the last
+  write; both versions are then kept in the record's history.
+- **Where:** tests `backend/tests/fta_gaps.rs` (`stale_edits_are_refused`), `api_flow.rs`
+  (`concurrent_writes_fx_credit_and_provider_errors`), `phase2.rs`
+  (`stale_filing_writes_never_unlock_a_filed_period`), `portal.rs`.
 
 ### Output Controls
 
@@ -261,15 +270,18 @@ simultaneous data editing)?"**
 **2.22 "Is transactional data protected from amendments once the accounting period is closed (e.g.
 change of amount, deletion of an entry)?"**
 
-- **Answer: Yes.** A VAT period is closed when its return is marked filed. From then on, nothing dated
-  in it can be added, changed or deleted: invoices and credit notes, expenses (and their trash and
-  restore), journals and their reversals, payments, applied credit and refunds, bank reconciliation,
-  stock movements and counts (`409 period_locked`). A filed return cannot be reopened. Issued documents
-  are immutable even before. Fixed assets and payroll are not covered by the lock ([Gap 6](#gaps)), and a
-  period is closed only by filing its VAT return ([Gap 7](#gaps)).
-- **Where:** manual [§10](../manual/en.md#10-period-lock); [LEDGER.md → Amendments](../LEDGER.md#amendments);
-  Screen 11; Evidence `period-lock.md`, `vat-return/2026Q3-filed.json`; tests `backend/tests/amendments.rs`,
-  `phase2.rs`, `inventory.rs`, `excise.rs`.
+- **Answer: Yes.** A period is closed in two ways: its VAT return is marked filed, or an owner or admin
+  closes the books up to a date (**Accounting → Settings → Close the books**), which also works for a
+  company not registered for VAT and for a month inside an open VAT quarter. Nothing dated in a filed
+  period or on or before the close date can be added, changed or deleted: invoices and credit notes,
+  expenses (and their trash and restore), imports, journals and their reversals, payments, applied credit
+  and refunds, bank reconciliation, stock movements and counts, fixed assets (acquisition, depreciation,
+  disposal) and payroll (runs, approval, payment) (`409 period_locked`). A filed return cannot be
+  reopened; closed books are reopened only by the owner, with a reason kept in the accounting settings'
+  history and the change in the audit log. Issued documents are immutable even before.
+- **Where:** manual [§10](../manual/en.md#10-period-lock); [LEDGER.md → Closing the books](../LEDGER.md#closing-the-books);
+  Screen 11; Evidence `period-lock.md`, `vat-return/2026Q3-filed.json`; tests `backend/tests/fta_gaps.rs`
+  (`closing_the_books_locks_every_module`), `amendments.rs`, `phase2.rs`, `inventory.rs`, `excise.rs`.
 
 **2.23 "Does the software have the capability to ensure that amendments to recorded entries can only be
 made through adjusting the journal entries?"**
@@ -355,7 +367,7 @@ The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principle
 
 | RD item | Answer | Note |
 | ------- | ------ | ---- |
-| 3.1 Non-editable VAT return file in the format of the Appendix, automatically | Partly | JSON and CSV in EmaraTax box order, editable, no `.xlsx`/`.xml`, no encryption ([Gap 1](#gaps)) |
+| 3.1 Non-editable VAT return file in the format of the Appendix, automatically | Partly | `.xlsx`, JSON and CSV in EmaraTax box order, editable, no `.xml`, no encryption ([Gap 1](#gaps)) |
 | 3.1 Automatic production of a FAF by a user | Yes | 2.3 |
 | 3.1 Tax invoices, credit/debit notes | Yes | test cases 12, 13 |
 | 3.1 Self-billed invoices | No | [Gap 3](#gaps) |
@@ -365,14 +377,14 @@ The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principle
 | (2) Industry-standard password security | Yes | 2.13, 2.14 |
 | (3) Correct errors in transactions | Yes | Credit and debit notes, reversals, return adjustments |
 | (4) Integrity of the information | Yes | Authenticated encryption per record, immutable issued documents |
-| (5) Prevent concurrent file update | Partly | 2.20 |
+| (5) Prevent concurrent file update | Yes | 2.20 |
 | (6) Notify users of relevant outputs | Yes | FAF check, VAT data checks, filing reminders |
 | (7) Audit trail: date, person, previous and current entry | Yes | 2.24 |
 | (8) No automatic purging of a customer's data | Yes | Only drafts and never-booked records a user deleted are purged, after 30 days; the audit log is never purged |
 | (9) Data archival and backup | Partly | 2.25, 2.26 |
 | (10) Hierarchy of users | Yes | Owner > admin > accountant > viewer |
 | (11) Multiple user profiles with different access rights | Yes | 2.12 |
-| (12) Configured reports weekly, monthly, quarterly, annually | Partly | Management packs are emailed weekly or monthly; quarterly and annual reports are run for any period on demand, not scheduled ([Gap 13](#gaps)) |
+| (12) Configured reports weekly, monthly, quarterly, annually | Yes | Management packs are emailed weekly, monthly, quarterly or annually ([REPORTS.md](../REPORTS.md)) |
 | (13) Ad hoc reports | Yes | Custom reports ([REPORTS.md](../REPORTS.md)) |
 | (14) Reports as per agreed format | Yes | VAT 201 layout, FAF Appendix 5 and 6 |
 
@@ -384,13 +396,14 @@ its lines so that the lines add up to the return exactly ([FAF.md → Supply lis
 ## Gaps
 
 Shortfalls against the checklist, the test cases and the RD, as of 12 December 2026. Each needs a
-decision: close it before applying, or state it in the form's remarks.
+decision: close it before applying, or state it in the form's remarks. Closed gaps keep their line, so
+the numbers used elsewhere stay valid.
 
-1. **VAT return file (test cases 2–4; RD 3.1, section 5).** The return is exported as JSON or CSV in
-   EmaraTax box order, with the taxpayer's TRN and the software name and version. It is not encrypted or
-   non-editable, has no `.xlsx` or `.xml` version, and does not carry the vendor's FTA registration
-   number or vendor name. The FTA has not published the encryption scheme or the credential format, and
-   the registration number is assigned only at certification. The RD's return layout (Appendix 8) is
+1. **VAT return file (test cases 2–4; RD 3.1, section 5).** The return is exported as `.xlsx`, JSON or
+   CSV in EmaraTax box order, with the taxpayer's TRN, the period and the software name and version. It
+   is not encrypted or non-editable, has no `.xml` version, and does not carry the vendor's FTA
+   registration number or vendor name. The FTA has not published the encryption scheme or the credential
+   format, and the registration number is assigned only at certification. The RD's return layout (Appendix 8) is
    the 2017 ITAS form; Fiscenvo follows the current EmaraTax VAT 201 numbering.
 2. **Automatic filing on the FTA portal (test case 5; RD 3.1.1, section 5 option 2).** Not possible: there
    is no public EmaraTax filing API. The return is filed by typing the figures, or sent to an
@@ -398,16 +411,12 @@ decision: close it before applying, or state it in the form's remarks.
    the integration "is not an immediate need" (p. 13).
 3. **Self-billed invoices (RD 3.1).** Not supported ([E-INVOICING.md](../E-INVOICING.md)); on the roadmap
    with the other PINT AE scenarios (margin scheme, disclosed agent). Check again before applying.
-4. **Duplicate purchases (2.17).** A purchase entered by hand with the same supplier and document number
-   as an earlier one is accepted without a warning. Duplicates are caught for received e-invoices, CSV
-   imports, bank lines and backup restores, not for manual entry.
-5. **Concurrency (2.20).** Expenses, customers and items are last-write-wins (both versions kept in
-   History); only documents, returns, claims and pay runs refuse a simultaneous change.
-6. **Period lock coverage (2.22).** Fixed asset changes and payroll dated in a filed period are not
-   blocked.
-7. **Closing a period (2.22).** A period closes only when its VAT return is marked filed. There is no
-   separate "close the books" step, so a company that is not registered for VAT, or a month inside an
-   open quarter, cannot be closed.
+4. *Closed 12 December 2026:* duplicate purchases (2.17). Left: CSV imports of purchases and backup
+   restores still skip only a row with the same supplier, number **and date**, so the same number on
+   another date is imported without the confirmation; to be aligned with the reworked export and import.
+5. *Closed 12 December 2026:* concurrency of expenses, customers and items (2.20).
+6. *Closed 12 December 2026:* fixed assets and payroll under the period lock (2.22).
+7. *Closed 12 December 2026:* closing the books up to a date (2.22).
 8. **Adjusting entries only (2.23).** Expenses and drafts of a period not yet filed are edited in place
    (with full history) rather than through adjusting entries. This is a design choice explained in
    [LEDGER.md](../LEDGER.md#amendments); the FTA may expect a "Yes" here.
@@ -421,8 +430,7 @@ decision: close it before applying, or state it in the form's remarks.
 12. **Open source (2.27).** The example in the question ("source codes are not provided to users") does
     not hold: the source is public. The answer relies on official signed releases and the hosted
     service being the accredited product; the FTA may not accept that.
-13. **Scheduled reports (RD 3.2.4 item 12).** Management packs run weekly or monthly; quarterly and
-    annual schedules are not offered.
+13. *Closed 12 December 2026:* quarterly and annual management packs (RD 3.2.4 item 12).
 14. **Test data (2.2, 2.4, Section 3).** The FTA's test data and desired FAF have not been received, so
     "identical to the desired output" cannot be confirmed, and the required FAF copy cannot be attached
     yet.

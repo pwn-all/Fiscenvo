@@ -22,6 +22,12 @@ business records, and re-encrypted on key rotation.
 Only draft runs can be edited or deleted. Employees who appear in a run cannot be deleted; set their
 last working day instead.
 
+**Closed periods.** Approval books salaries, employer costs and the gratuity provision at the month end,
+and the payment on its date. A run for a month that ends in a closed period (a filed VAT period, or on
+or before the date the books are closed up to, [LEDGER.md → Closing the books](LEDGER.md#closing-the-books))
+cannot be created, imported or approved, and a run cannot be marked paid on a date in a closed period
+(`409 period_locked`).
+
 ## Importing a register from another payroll system
 
 If pay is calculated in an outside payroll system, import its monthly register instead of entering

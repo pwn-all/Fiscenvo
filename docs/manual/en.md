@@ -520,6 +520,16 @@ return warns you when the TRN is missing.
 Photos of receipts can be read on your device to fill the form. Nothing is saved until you check the
 fields and save.
 
+**Duplicates.** If a purchase with the same document number from the same supplier (the same TRN, or
+the same name when either has no TRN) is already recorded, Fiscenvo asks before saving: **Already
+recorded?** Choose **Record anyway** only if it is a different document, for example when a supplier
+restarted its numbering in a new year. The same check applies to receipts saved from **Documents** and
+to received e-invoices.
+
+**Someone else changed it.** If another user saved a change to the same expense after you opened it,
+your save is refused with "Someone else changed this purchase after you opened it". Close the expense,
+open it again to see their change, and make yours. Customers and items work the same way.
+
 ### 5.3 Supplier credit and debit notes
 
 Record a supplier's credit note as an expense and choose **Document → Credit note**. Enter the amounts
@@ -645,7 +655,8 @@ again before filing." An owner or admin chooses **Reopen**, and the return goes 
 
 There is no public FTA filing interface, so the default is manual filing:
 
-1. Choose **Export JSON** or **Export CSV**. The figures are in EmaraTax box order.
+1. Choose **Export JSON**, **Export CSV** or **XLSX**. The figures are in EmaraTax box order; the XLSX
+   names your company and TRN, the tax period and the Fiscenvo version above the boxes.
 2. File the return on EmaraTax.
 3. In Fiscenvo, choose **Mark as filed** (owner or admin). Enter the **FTA reference number**, the
    date filed and, if paid, the date paid.
@@ -836,7 +847,7 @@ Some of the recorded actions:
 | Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `customer.updated` |
 | Purchases | `expense.created`, `expense.updated`, `expense.attachment_updated`, `purchase_order.billed` |
 | Trash | `<record>.trashed`, `<record>.restored`, for example `expense.trashed` |
-| Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.settings_updated` |
+| Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.settings_updated`, `ledger.books_closed`, `ledger.books_reopened` |
 | Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `tax.settings_updated` |
 | Data | `data.exported`, `data.imported` |
 | Access | `token.created`, `token.revoked`, `ai.enabled`, `ai.disabled` |
@@ -892,12 +903,18 @@ What cannot go to the trash:
 
 ### 10.1 How a period is closed
 
-A VAT period is closed when its VAT return is **marked as filed** (6.6). There is no separate "close
-period" command.
+A period is closed in either of two ways:
+
+- its VAT return is **marked as filed** (6.6): the VAT period is closed;
+- an owner or admin **closes the books** up to a date in **Accounting → Settings → Close the books**:
+  every date up to and including it is closed. Use it to close a month or a financial year, also inside
+  a VAT quarter whose return is not filed yet, and also if the company is not registered for VAT. The
+  date cannot be in the future. Closing further (a later date) needs an owner or admin.
 
 ### 10.2 What is blocked afterwards
 
-For any date inside a filed VAT period, Fiscenvo refuses:
+For any date inside a filed VAT period, or on or before the date the books are closed up to, Fiscenvo
+refuses:
 
 - issuing an invoice or credit note whose date of supply (or issue date, when there is no date of
   supply) is in the period;
@@ -910,26 +927,36 @@ For any date inside a filed VAT period, Fiscenvo refuses:
 - posting a journal entry, or reversing one, dated in the period;
 - recording or removing a payment, an applied credit note or a refund dated in the period;
 - matching, categorising or resetting a bank line dated in the period;
-- stock movements and stock counts dated in the period.
+- stock movements and stock counts dated in the period;
+- adding a fixed asset acquired in the period, and any change to an asset (cost, useful life, residual
+  value, acquisition or disposal date) that would change its acquisition, depreciation or disposal
+  entries in the period;
+- creating, importing or approving a payroll run for a month that ends in the period, and marking a
+  run paid on a date in the period.
 
-The message is "This date is in a VAT period that is already filed". Expenses in the period are shown
-as read-only.
+The message is "This date is in a closed period: its VAT return is filed or the books are closed up to
+it". Expenses in the period are shown as read-only.
 
 ### 10.3 What is not blocked
 
-The lock protects the documents that make up the VAT return. It does not block:
+The lock does not block:
 
-- fixed asset changes;
 - importing bank statement lines (matching them is blocked, above);
-- payroll;
-- drafts (they are blocked only when you try to issue them).
+- drafts (they are blocked only when you try to issue them);
+- changes to an asset or a payroll run that only affect dates after the closed period (for example
+  recording the disposal of an asset bought in a closed period).
 
 Marking a Corporate Tax return as filed does not lock anything.
 
 ### 10.4 Who can reopen
 
-Nobody. A filed VAT return cannot be reopened by an owner, an admin or the vendor through the
+A filed VAT return: nobody. It cannot be reopened by an owner, an admin or the vendor through the
 application. Before filing, an owner or admin can **Reopen** an approved or submitted return.
+
+Closed books: only the **owner**, by moving the date back or clearing it and giving a **reason**. The
+reason is kept in the history under **Accounting → Settings**, and the audit log records
+`ledger.books_reopened` (closing records `ledger.books_closed`). Periods whose VAT return is filed stay
+closed whatever the date.
 
 ---
 

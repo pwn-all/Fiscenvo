@@ -406,6 +406,58 @@ pub async fn pending_ids(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) 
     .await?)
 }
 
+/// The same supplier document: the same number (case and surrounding spaces aside) from the same supplier,
+/// by TRN when both have one, else by name. `(trn, name, number)`; shared by manual entry and received
+/// e-invoices (FTA checklist 2.17).
+pub fn same_document(a: (Option<&str>, &str, Option<&str>), b: (Option<&str>, &str, Option<&str>)) -> bool {
+    let norm = |s: &str| s.trim().to_lowercase();
+    matches!((a.2, b.2), (Some(x), Some(y)) if !x.trim().is_empty() && norm(x) == norm(y))
+        && match (a.0, b.0) {
+            (Some(x), Some(y)) => x == y,
+            _ => norm(a.1) == norm(b.1),
+        }
+}
+
+fn document_of(d: &ExpenseData) -> (Option<&str>, &str, Option<&str>) {
+    (d.supplier_trn.as_deref(), &d.supplier_name, d.document_number.as_deref())
+}
+
+/// `409 duplicate` when a purchase not in the trash (pending and rejected ones too) already records the
+/// same supplier document as `d`; `except` is the expense being edited. A supplier that restarts its
+/// numbering every year repeats a number: the user confirms such a purchase (`allow_duplicate`).
+// shortcut: decrypts every purchase per check, as the received e-invoice check does; add a keyed hash of
+// supplier and number per row when a company keeps hundreds of thousands of purchases.
+pub async fn ensure_not_recorded(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    d: &ExpenseData,
+    except: Option<Uuid>,
+) -> AppResult<()> {
+    if d.document_number.is_none() {
+        return Ok(());
+    }
+    let all = load_range_all(st, ctx, None, None).await?;
+    if all.iter().any(|e| Some(e.id) != except && same_document(document_of(d), document_of(&e.data))) {
+        return Err(AppError::conflict(
+            "duplicate",
+            "A purchase with this supplier and document number is already recorded",
+        ));
+    }
+    Ok(())
+}
+
+/// An expense as the API takes it: the document, `updated_at` of the version an edit started from, and
+/// `allow_duplicate` to record a supplier document number that is already recorded.
+#[derive(Deserialize, Default)]
+pub struct ExpenseIn {
+    #[serde(flatten)]
+    pub data: ExpenseData,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub allow_duplicate: bool,
+}
+
 fn out(e: &StoredExpense, locked: bool) -> Value {
     let mut v = serde_json::to_value(&e.data).expect("expense serialises");
     let o = v.as_object_mut().expect("object");
@@ -557,14 +609,14 @@ pub fn to_json(e: &StoredExpense) -> Value {
     out(e, false)
 }
 
-async fn create(
-    State(st): State<AppState>,
-    ctx: CompanyCtx,
-    Input(mut data): Input<ExpenseData>,
-) -> AppResult<Response> {
+async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<ExpenseIn>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
+    let mut data = body.data;
     data.normalize();
     let date = data.validate()?;
+    if !body.allow_duplicate {
+        ensure_not_recorded(&st, &ctx, &data, None).await?;
+    }
     let e = insert(&st, &ctx, data, date, None).await?;
     Ok((StatusCode::CREATED, Json(out(&e, false))).into_response())
 }
@@ -573,12 +625,19 @@ pub async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut data): Input<ExpenseData>,
+    Input(body): Input<ExpenseIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    let mut data = body.data;
     data.normalize();
     let date = data.validate()?;
     let mut e = load_one(&st, &ctx, id).await?;
+    // Without the client's version, at least nothing written since this request read the expense is lost.
+    // Checked by the UPDATE itself, so a locked period is reported as such first.
+    let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
+    if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
+        ensure_not_recorded(&st, &ctx, &data, Some(id)).await?;
+    }
     let claimed = crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, Some(&mut data)).await?;
     // A bill brought over at a cut-over can only be paid after it (the opening journal holds the rest).
     if let Some(c) = e.imported
@@ -597,8 +656,9 @@ pub async fn update(
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: time::OffsetDateTime = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, \
-         submitted_by = CASE WHEN $6 THEN $7 ELSE submitted_by END, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+         submitted_by = CASE WHEN $6 THEN $7 ELSE submitted_by END, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $8 AND deleted_at IS NULL RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
@@ -607,8 +667,10 @@ pub async fn update(
     .bind(&approval)
     .bind(resubmit)
     .bind(ctx.auth.user_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    .bind(version)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(changed)?;
     tx.commit().await?;
     ctx.audit(&st.db, "expense.updated", json!({ "expense_id": id, "approval": approval })).await;
     let was_pending = e.approval.as_deref() == Some("pending");
@@ -622,6 +684,11 @@ pub async fn update(
         }
     }
     Ok(Json(out(&e, false)))
+}
+
+/// The expense changed after the edit started: saving would undo that change (FTA checklist 2.20).
+fn changed() -> AppError {
+    AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it")
 }
 
 /// Records (or with `None` clears) when an expense was paid, e.g. when a bank line is matched to an
