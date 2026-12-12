@@ -72,6 +72,9 @@ pub struct Config {
     pub local: Option<PathBuf>,
     /// Exchange rates: `FX_PROVIDER`, `FX_API_KEY`, `FX_API_URL` (docs/FX-RATES.md).
     pub fx: crate::fx::FxConfig,
+    /// `FTA_VENDOR_REGISTRATION`: the number the FTA gives the software vendor at certification, written into every
+    /// VAT return file when set (docs/TAX-FILING.md "Return files").
+    pub fta_registration: Option<String>,
 }
 
 /// GLEIF's public LEI API (company wizard lookup).
@@ -152,6 +155,10 @@ impl Config {
             plugins: crate::plugins::PluginConfig::from_env(),
             local: None,
             fx: crate::fx::FxConfig::from_env(),
+            fta_registration: std::env::var("FTA_VENDOR_REGISTRATION")
+                .ok()
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty()),
         };
         if let Err(problems) = cfg.check_transport() {
             panic!("insecure configuration: {problems}");
@@ -311,6 +318,7 @@ pub(crate) mod tests {
             plugins: Default::default(),
             local: None,
             fx: Default::default(),
+            fta_registration: None,
         }
     }
 

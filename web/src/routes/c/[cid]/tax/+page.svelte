@@ -9,6 +9,7 @@
 	import Notices from '#lib/components/Notices.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import FafExport from '#lib/components/FafExport.svelte';
+	import ReturnFileCheck from '#lib/components/ReturnFileCheck.svelte';
 	import RelatedParties from '#lib/components/RelatedParties.svelte';
 	import ExciseSettings from '#lib/components/ExciseSettings.svelte';
 	import ExciseStamps from '#lib/components/ExciseStamps.svelte';
@@ -92,6 +93,7 @@
 				{/each}
 				{@render exciseReturns()}
 				{#if canWrite()}<FafExport {cid} excise={!!excise?.registered} />{/if}
+				<ReturnFileCheck {cid} />
 			{/if}
 		</div>
 	{/if}

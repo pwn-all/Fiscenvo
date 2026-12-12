@@ -19,8 +19,8 @@ markets itself as an FTA "Digital Tax Integrator", but how a vendor obtains that
 What the app does today:
 
 1. **Manual filing (default).** You approve the return, then type the figures into EmaraTax (or use its
-   offline template). Export JSON, CSV or XLSX in EmaraTax box order (the XLSX names the taxpayer and
-   TRN, the period and the software name and version above the boxes), then *Mark as filed* with the FTA
+   offline template). Export JSON, CSV, XLSX or XML in EmaraTax box order, each sealed and naming the
+   taxpayer and TRN, the period and the software name and version ([Return files](#return-files)), then *Mark as filed* with the FTA
    reference number. Marking it filed **locks the period**: nothing dated inside it can be added,
    edited or deleted.
 2. **Integrator bridge (prepared).** If you work with an FTA-approved tax integrator, set
@@ -29,6 +29,49 @@ What the app does today:
    `Idempotency-Key: <company>:<kind>:<period start>:<approval id>` (each approval is its own submission: a return reopened and approved again is sent as new; approvals stored before this key existed keep `<company>:<kind>:<period start>`). The body is the same JSON as the export. The reply
    `{ "id", "status": "submitted" | "filed" | "rejected", "reference", "message" }` updates the filing.
    The same SSRF protections apply as for e-invoicing endpoints.
+
+## Return files
+
+The VAT return exports as JSON, CSV, XLSX and XML (`VAT201-<start>-<end>.<ext>`), each in EmaraTax VAT 201
+box order with the taxpayer's name and TRN, the period and due date, the status, the software name and version
+(`Fiscenvo 0.1.0 (official build …)`) and the time it was made. The XML is `<VATReturn form="VAT201">` with
+`Software` (`Name`, `Version`, `Build`, `VendorFTARegistration`), `Taxpayer`, `Period`, `Status`,
+`GeneratedAt`, `Currency`, `Approved`, one `Box id="…"` per box (`Label`, `Amount`, `VAT`, `Adjustment`;
+an empty value has no element), `Payable`, `RefundRequested` and `ProfitMarginScheme`.
+
+The FTA's *Requirements Document for Tax Accounting Software* (October 2017, section 3.1 and section 5) asks
+for a return file that the software produces and the user cannot edit, encrypted with an FTA scheme. The FTA
+has not published that scheme or the credentials it would use, so the files are not encrypted. Each one is
+**sealed** instead:
+
+| File | The seal | What it covers |
+| ---- | -------- | -------------- |
+| JSON | the `signature` field | the document without that field, as compact JSON with sorted keys |
+| CSV | the last row, `"signature","…"` (after the details rows `form`, `taxpayer`, `trn`, `period_start`, `period_end`, `status`, `software`, `generated_at`) | every byte above that row |
+| XLSX | the last row of the sheet, `Signature` | the worksheet (`xl/worksheets/sheet1.xml`) without that row |
+| XML | the last element, `<Signature>` | the document without that element |
+
+The seal is `hmac-sha256:<key id>:<hex>`: an HMAC-SHA256 of the content (with the domain
+`fiscenvo/vat-return/v1` and the format) under a key only the server holds. The key is made at the first
+export and kept in the server's database (`server_keys`, migration 0091): it is never sent to a browser and
+is not in company backups. Whoever can write to that database can change the filed figures themselves, so
+the key adds no new party to trust; on a self-hosted or local install the operator holds it. The key id
+tells a file of another server apart from a changed one.
+
+**Check a return file.** *Tax → Check a VAT return file* (`POST /filings/check-file`) reads a file and
+answers *unchanged* (exactly as this server exported it), *changed* (a figure, the TRN, the period or the
+seal was edited), *sealed by another server* or *no seal found* (not from Fiscenvo, exported before the seal
+existed, or saved again by another program). A spreadsheet program that opens and saves a file rewrites it
+(quotes, line ends, shared strings), so the check needs the file as downloaded. Nothing is stored.
+
+**Vendor registration number.** The FTA gives the software vendor a registration number at certification.
+The operator sets it as `FTA_VENDOR_REGISTRATION` (empty until then); every VAT return file then carries it
+(JSON and CSV `vendor_fta_registration`, a line of the XLSX header, XML `Software/VendorFTARegistration`),
+and so does the JSON export of the Excise and Corporate Tax returns.
+
+Not done, because nothing is published to build it on: encrypting the file, the FTA's credential format,
+filing on EmaraTax (above). The RD's return layout (Appendix 8) is the 2017 form; the files follow the
+current EmaraTax VAT 201 numbering. Excise (EX200) and Corporate Tax files are not sealed.
 
 ## Tax calendar
 

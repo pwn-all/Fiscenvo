@@ -4,7 +4,7 @@
 	import { canWrite, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { seesAll } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { today } from '#lib/format.ts';
+	import { date, today } from '#lib/format.ts';
 	import { autoMap, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
 	import type { ImportResult } from '#lib/types.ts';
 	import { customColumns, loadFields, type FieldDef } from '#lib/custom.ts';
@@ -87,6 +87,8 @@
 	let mapping = $state<Mapping>({});
 	let csvResult = $state<ImportResult | null>(null);
 	let csvError = $state('');
+	// Rows the check flagged as possible duplicates that the user confirmed are other documents.
+	let allowed = $state<number[]>([]);
 
 	async function pickCsv(e: Event) {
 		const picked = await readText(e.currentTarget as HTMLInputElement);
@@ -139,7 +141,10 @@
 		if (rows.length > MAX_ROWS) return (csvError = t('io.too_many', { n: MAX_ROWS }));
 		busy = true;
 		try {
-			csvResult = await post<ImportResult>(`/api/companies/${cid}/import/${kind}`, { rows, dry_run: dryRun });
+			// The check always lists every possible duplicate; only the import sends the confirmed ones.
+			const allow_duplicates = dryRun ? [] : allowed;
+			csvResult = await post<ImportResult>(`/api/companies/${cid}/import/${kind}`, { rows, dry_run: dryRun, allow_duplicates });
+			allowed = [];
 			if (!dryRun) {
 				toast(t('io.imported', { n: created(csvResult) }));
 				csv = null;
@@ -160,6 +165,8 @@
 			: (['date', 'supplier_name', 'document_number', 'net_amount', 'vat_amount', 'treatment'] as const)
 	);
 	const cell = (r: Record<string, any>, k: string) => (k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? ''));
+	const rowAt = (i: number) => (rows[i] ?? {}) as Record<string, any>;
+	const toImport = $derived(csvResult ? created(csvResult) + allowed.length : 0);
 </script>
 
 {#snippet result(r: ImportResult, line: (row: number) => number)}
@@ -263,10 +270,32 @@
 				</div>
 
 				{#if csvResult}{@render result(csvResult, lineOf)}{/if}
+				{#if csvResult?.dry_run && csvResult.duplicates?.length}
+					<fieldset class="stack tight">
+						<legend class="strong">{t('io.dup_title')}</legend>
+						<p class="small muted">{t('io.dup_hint')}</p>
+						<ul class="dups small">
+							{#each csvResult.duplicates as d (d.row)}
+								<li>
+									<label>
+										<input
+											type="checkbox"
+											checked={allowed.includes(d.row)}
+											onchange={(e) => (allowed = e.currentTarget.checked ? [...allowed, d.row] : allowed.filter((r) => r !== d.row))}
+										/>
+										<span class="strong">{t('io.line', { n: lineOf(d.row) })}</span>
+										<span dir="auto">{rowAt(d.row).supplier_name} · {rowAt(d.row).document_number}</span>
+										<span class="muted">· {d.date ? t('io.dup_existing', { date: date(d.date) }) : t('io.dup_row', { n: lineOf(d.of_row ?? 0) })}</span>
+									</label>
+								</li>
+							{/each}
+						</ul>
+					</fieldset>
+				{/if}
 				<div class="row end">
 					<button class="btn" onclick={() => runCsv(true)} disabled={busy}>{t('io.check')}</button>
-					{#if csvResult?.dry_run && created(csvResult)}
-						<button class="btn primary" onclick={() => runCsv(false)} disabled={busy}>{t('io.confirm_n', { n: created(csvResult) })}</button>
+					{#if csvResult?.dry_run && toImport}
+						<button class="btn primary" onclick={() => runCsv(false)} disabled={busy}>{t('io.confirm_n', { n: toImport })}</button>
 					{/if}
 				</div>
 			{/if}
@@ -277,6 +306,25 @@
 <style>
 	label.btn,
 	summary {
+		cursor: pointer;
+	}
+	fieldset {
+		border: 0;
+		margin: 0;
+		padding: 0;
+	}
+	.dups {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		max-height: 260px;
+		overflow-y: auto;
+	}
+	.dups label {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--s1);
 		cursor: pointer;
 	}
 	.errors {

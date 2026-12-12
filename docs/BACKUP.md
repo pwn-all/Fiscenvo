@@ -138,7 +138,10 @@ returns, refuses them).
    so their figures are identical.
 
 **Only into an empty company.** A restore never merges into a company in use: the server refuses with
-`company_not_empty` when the company has any record. Rows a new company gets on first use (module
+`company_not_empty` when the company has any record. So nothing in it is a duplicate of something already
+there, and every row of the backup comes back as it was, without the duplicate checks of manual entry and
+imports: two purchases with the same supplier and document number on different dates (a duplicate the user
+confirmed, FTA checklist 2.17) are both restored. Rows a new company gets on first use (module
 settings, the main stock location, deadline reminders sent) are replaced; its own history is kept.
 References to people the restoring member shares no company with are cleared (for example who decided an
 approval, when that person is on another server or never worked with them): keeping any account the file
@@ -146,7 +149,10 @@ names would let a file probe which accounts exist and show their names in the hi
 
 The JSON backup of earlier versions (`format: "fiscenvo/backup"`, `version: 1`) is still restored by
 `POST /import/backup` (Settings → Import / Export → Backup file from an earlier version): customers, invoices and
-expenses, merged with duplicates skipped. Those files do not hold deleted customers, so an issued document
+expenses, merged with duplicates skipped. There "duplicate" means a record the company already has: an invoice
+with the same number, a customer with the same TRN or name, an expense with the same supplier, document number
+and date (without a number, the same amounts and description), each matched once. Every expense of the file
+comes back, the same supplier document on two dates included, and restoring a file twice adds nothing. Those files do not hold deleted customers, so an issued document
 whose customer was deleted comes back with its frozen buyer and no customer link; rows whose kind differs
 from their document, payments on drafts, and payments dated in a filed VAT period of the company are
 refused row by row.

@@ -161,6 +161,7 @@ pub const NOT_COMPANY_DATA: &[(&str, &str)] = &[
     ("rate_limits", "server state"),
     ("seen_signatures", "server state"),
     ("job_leases", "server state"),
+    ("server_keys", "server state: the key that seals exported VAT return files"),
     ("oauth_clients", "OAuth clients of the server"),
     ("oauth_codes", "OAuth grants (secrets)"),
     ("oauth_refresh_tokens", "OAuth grants (secrets)"),

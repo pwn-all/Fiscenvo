@@ -68,6 +68,7 @@ pub mod recovery;
 pub mod recruit;
 pub mod registry;
 pub mod reports;
+pub mod return_file;
 pub mod revisions;
 pub mod rules;
 pub mod sales;
@@ -314,6 +315,7 @@ pub fn app(state: AppState) -> Router {
         .merge(invoices::routes())
         .merge(expenses::routes())
         .merge(filings::routes())
+        .merge(return_file::routes())
         .merge(recovery::routes())
         .merge(documents::routes())
         .merge(trash::routes())
