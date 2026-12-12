@@ -66,7 +66,9 @@ At most 30 fields per record type.
 - **Any record, one write path**: `PUT /custom-fields/values/:object/:id` sets some values (`null`
   clears one), checked the same way, with the record's area and role (employees: owners and admins). It
   is how an **issued invoice** changes the fields it did not print: values printed on it are frozen at
-  issue and cannot change (`custom_fields.<key>: locked`).
+  issue and cannot change (`custom_fields.<key>: locked`). A printed field the invoice was issued
+  without (added since, or required since) is not required there either, so its other fields stay
+  editable.
 
 ### Documents and PINT AE
 
@@ -154,13 +156,13 @@ type RuleDef = {
 | `approved`, `sent` | payment_batch | approved (by the second member, or when made below the owner's amount); marked sent to the bank |
 | `stage_changed` | deal | moved to another stage (form, Kanban, assistant, outreach, a rule) |
 | `stage_changed` | applicant | moved to another stage of the recruitment pipeline |
-| `below_reorder` | item | at or below a reorder point (inventory's reorder suggestions); at most weekly per item |
-| `batch_expiring` | item | a batch in stock expired or expiring within the inventory's warning window; at most weekly per item |
+| `below_reorder` | item | at or below a reorder point (inventory's reorder suggestions); at most weekly per item; the saver and recipients need the inventory area too |
+| `batch_expiring` | item | a batch in stock expired or expiring within the inventory's warning window; at most weekly per item; the saver and recipients need the inventory area too |
 | `document_expiring` | person | a current UAE document expired or within the largest People reminder stage (leavers excluded); at most weekly per employee |
 | `requested`, `approved` | leave | an employee asked for leave; leave approved (a request, or leave a manager records) |
 | `approved` | timesheet | a month's timesheet approved |
 | `request_fulfilled` | file | the first file a document request received (once per request) |
-| `daily`, `weekly` | all with custom fields | every record meeting the conditions, at most 50 a run |
+| `daily`, `weekly` | all with custom fields | every record meeting the conditions, at most 50 a run: those the rule acted on least recently first, so beyond 50 each gets its turn on the following runs |
 
 Objects: `employee` is the payroll employee (payroll area, its record holds the pay), `person` the same
 employee as People shows it (people area, never the pay); a change in either queues both. `leave`,
@@ -181,8 +183,8 @@ its items does. The editor offers the usual fields per record and every custom f
 | `notify` | `members`, `text` | a notice in each member's bell (sealed), with a link to the record |
 | `task` | `text` (title), `member` (default: the rule's saver), `days` | a CRM task due in `days`, on the record's customer and deal |
 | `set_field` | `field`, `value` | sets a custom field (`null` clears it); on deals also `stage` |
-| `add_tag` | `field` (a multiple-choice field), `value` | adds a choice: tags are a multiple-choice custom field |
-| `assign_owner` | `member`, `field` | a deal's owner, or a "link to a team member" custom field |
+| `add_tag` | `field` (a multiple-choice field), `value` | adds a choice to the list as stored at that moment (tags added meanwhile are kept): tags are a multiple-choice custom field |
+| `assign_owner` | `member`, `field` | a deal's owner (a current member at each run, else `invalid_value`), or a "link to a team member" custom field |
 | `webhook` | `endpoint` | an `automation.rule` event to one endpoint of Settings → Webhooks, thin: `{object, id, number, status, rule_id}` |
 
 Texts take placeholders: `{number}`, `{name}`, `{title}`, `{status}`, `{totals.due}`, `{customer.name}`,
@@ -199,8 +201,9 @@ opens the app, or when a scheduler calls it with a full-scope API token. A chang
 (`automation_events`: object, record id, event, the keys of the custom fields that changed, the chain of
 rules that caused it) only when an active rule listens to it; each run takes up to 100 events, oldest
 first, claimed by deleting them so two visits never run one twice, then the scheduled and time-based
-rules whose day has come (`next_run`, moved on in one conditional update). Effects arrive at the next
-automation run, not instantly.
+rules whose day has come (`next_run`, moved on in one conditional update). Editing a scheduled rule whose
+next run is after today schedules it from tomorrow, so an edit never runs it twice in a day. Scheduled file rules take the files in folders the rule's
+saver sees, whoever's visit runs them. Effects arrive at the next automation run, not instantly.
 
 ### Authority and access
 
@@ -209,8 +212,9 @@ whoever's visit or token runs it (the company key is the visitor's; the actor re
 the saver, from IP `automation`). Saving makes the saver the rule's actor, so nobody lends a rule more
 access than they have. A saver who left the company, lost key access, became a viewer or lost the record's
 area stops the rule (`skipped: owner_gone | owner_access`). Saving checks the same: the record's area
-(view), its area in full for field actions, CRM for tasks, settings for webhooks, sales for customer
-emails. Rules are owner and admin pages (`403` otherwise); through an API token, writes need the full
+(view), its area in full for field actions (also checked at each run, a deal's stage included), CRM for
+tasks, settings for webhooks, sales for customer emails, inventory for `below_reorder` and
+`batch_expiring`. Rules are owner and admin pages (`403` otherwise); through an API token, writes need the full
 scope (they email customers and call webhooks).
 
 ### Guards
@@ -284,8 +288,9 @@ it again (`no_owner`). The queue, run log and bell notices are left out.
 - No scripting language and no formulas: conditions compare fields, actions are the list above.
 - Rules run at the next automation run (a member's visit or a scheduler), not the moment the change
   happens; a company nobody opens and no scheduler calls runs nothing.
-- Scheduled rules act on at most 50 records a run; overdue rules once per invoice (within the 90 days
-  the run log is kept), below-reorder rules at most weekly per item.
+- Scheduled rules act on at most 50 records a run (daily and weekly ones take turns beyond that); overdue
+  rules once per invoice (within the 90 days the run log is kept), below-reorder rules at most weekly per
+  item.
 - No custom fields on journals, bank lines, expense claims, time entries, POS sales, payment batches, leave,
   timesheets or applicants; no per-member custom columns (a field is in the list for everyone or no one);
   list filters only on customers and invoices.

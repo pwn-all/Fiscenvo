@@ -278,13 +278,20 @@ pub fn next_day(def: &RuleDef, today: Date) -> Option<Date> {
 // Checking a definition
 // ---------------------------------------------------------------------------
 
+/// Areas a condition event reads beyond its object's: an item's stock levels and batches are inventory's.
+fn event_areas(event: &str) -> &'static [Area] {
+    if matches!(event, "below_reorder" | "batch_expiring") { &[Area::Inventory] } else { &[] }
+}
+
 /// Members who may receive a record of this object: current members (not employees or cashiers) with key
-/// access whose role and access reach it (its area and the areas it shows) and, given `record` and the
-/// context of this run, that record (a file's folder: `custom_fields::visible`). Returns (user id, email).
+/// access whose role and access reach it (its area, the areas it shows and those `event` reads) and, given
+/// `record` and the context of this run, that record (a file's folder: `custom_fields::visible`). Returns
+/// (user id, email).
 async fn audience(
     st: &AppState,
     company: Uuid,
     o: &Object,
+    event: &str,
     ids: &[Uuid],
     record: Option<(&CompanyCtx, Uuid)>,
 ) -> AppResult<Vec<(Uuid, String)>> {
@@ -303,7 +310,7 @@ async fn audience(
         let (limits, totals) = crate::access::split(role, limits);
         let levels = crate::access::effective(role, &limits);
         let sees = |a: &Area| levels.get(a).copied().unwrap_or(Level::None) >= Level::View;
-        if role < o.read_role || !sees(&o.area) || !o.also.iter().all(sees) {
+        if role < o.read_role || !sees(&o.area) || !o.also.iter().chain(event_areas(event)).all(sees) {
             continue;
         }
         let (user, email): (Uuid, String) = (r.get("user_id"), r.get("email"));
@@ -362,7 +369,7 @@ pub async fn check(st: &AppState, ctx: &CompanyCtx, d: &mut RuleDef) -> AppResul
         e.add("object", "invalid");
         return e.finish();
     };
-    if cf::allowed(ctx, o, false).is_err() {
+    if cf::allowed(ctx, o, false).is_err() || !event_areas(&d.event).iter().all(|a| ctx.reaches(*a, false)) {
         return Err(crate::access::restricted());
     }
     let events = EVENTS.iter().find(|(k, _)| *k == d.object).map_or(&[][..], |(_, e)| *e);
@@ -506,7 +513,7 @@ pub async fn check(st: &AppState, ctx: &CompanyCtx, d: &mut RuleDef) -> AppResul
             }
         };
         if members_needed {
-            let reach = audience(st, ctx.id, o, &a.members, None).await?;
+            let reach = audience(st, ctx.id, o, &d.event, &a.members, None).await?;
             if a.members.is_empty() || a.members.len() > 20 || reach.len() != a.members.len() {
                 e.add(format!("{p}members"), if a.members.is_empty() { "required" } else { "invalid" });
             }
@@ -689,7 +696,12 @@ async fn run(
     }
     let Some(o) = cf::object_of(&rule.def.object) else { return Ok(()) };
     let actor = match authority(st, visitor, rule).await? {
-        Ok(a) if cf::allowed(&a, o, false).is_ok() => Ok(a),
+        Ok(a)
+            if cf::allowed(&a, o, false).is_ok()
+                && event_areas(&rule.def.event).iter().all(|x| a.reaches(*x, false)) =>
+        {
+            Ok(a)
+        }
         Ok(_) => Err("owner_access"),
         Err(code) => Err(code),
     };
@@ -794,7 +806,7 @@ async fn act(
                 let c = crate::customers::load(&st.db, actor, c).await.map_err(|_| "no_customer")?;
                 vec![c.data.email.ok_or("no_email")?]
             } else {
-                audience(st, actor.id, o, &a.members, Some((actor, id)))
+                audience(st, actor.id, o, &rule.def.event, &a.members, Some((actor, id)))
                     .await
                     .map_err(|_| "failed")?
                     .into_iter()
@@ -823,7 +835,9 @@ async fn act(
         "notify" => {
             let name = company().await?.display_name().to_string();
             let line = render(text, rec, &name);
-            for (user, _) in audience(st, actor.id, o, &a.members, Some((actor, id))).await.map_err(|_| "failed")? {
+            for (user, _) in
+                audience(st, actor.id, o, &rule.def.event, &a.members, Some((actor, id))).await.map_err(|_| "failed")?
+            {
                 let nid = Uuid::now_v7();
                 sqlx::query(
                     "INSERT INTO automation_notices (id, company_id, user_id, rule_id, object, record_id, data) \
@@ -857,6 +871,7 @@ async fn act(
             crate::crm::insert_task(st, actor, req).await.map(|_| ()).map_err(|_| "task_failed")
         }
         "set_field" if o.key == "deal" && a.field.as_deref() == Some("stage") => {
+            actor.need(Area::Crm, true).map_err(|_| "access")?;
             let stage = a.value.as_ref().and_then(Value::as_str).unwrap_or_default();
             crate::crm::set_stage_by(st, actor, id, stage, chain).await.map(|_| ()).map_err(|_| "invalid_value")
         }
@@ -869,20 +884,22 @@ async fn act(
                     patch.insert(key, a.value.clone().unwrap_or(Value::Null));
                 }
                 "add_tag" => {
-                    let mut tags: Vec<Value> = rec["custom_fields"][&key].as_array().cloned().unwrap_or_default();
-                    let tag = a.value.clone().unwrap_or_default();
-                    if tags.contains(&tag) {
-                        return Ok(());
-                    }
-                    tags.push(tag);
-                    patch.insert(key, Value::Array(tags));
+                    patch.insert(key, a.value.clone().unwrap_or_default());
                 }
-                _ if o.key == "deal" => owner = a.member,
+                _ if o.key == "deal" => {
+                    // A member who left since the rule was saved owns no deal.
+                    let m = a.member.ok_or("invalid_value")?;
+                    if !is_member(st, actor.id, m).await.map_err(|_| "failed")? {
+                        return Err("invalid_value");
+                    }
+                    owner = Some(m);
+                }
                 _ => {
                     patch.insert(key, json!(a.member));
                 }
             }
-            cf::set_values(st, actor, o, id, &patch, owner, chain).await.map(|_| ()).map_err(|e| match e {
+            let add = a.kind == "add_tag";
+            cf::set_values(st, actor, o, id, &patch, add, owner, chain).await.map(|_| ()).map_err(|e| match e {
                 AppError::Validation(_) => "invalid_value",
                 AppError::Api { code: "area_restricted" | "forbidden", .. } => "access",
                 _ => "failed",
@@ -955,26 +972,44 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             cache.insert(o.key, cf::all_json(st, ctx, o).await?);
         }
         let due = due_now(st, ctx, &rule.def.event).await?;
-        // Overdue, invoice due: once per record; the other conditions at most weekly per record.
-        let done: BTreeSet<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT record_id FROM automation_runs WHERE rule_id = $1 AND status <> 'skipped' AND record_id IS NOT NULL \
-             AND ($2 OR created_at > now() - interval '7 days')",
+        // When this rule last acted on each record (the run log keeps 90 days).
+        let last: HashMap<Uuid, time::OffsetDateTime> = sqlx::query_as(
+            "SELECT record_id, max(created_at) FROM automation_runs WHERE rule_id = $1 AND status <> 'skipped' \
+             AND record_id IS NOT NULL GROUP BY record_id",
         )
         .bind(rule.id)
-        .bind(ONCE.contains(&rule.def.event.as_str()))
         .fetch_all(&st.db)
         .await?
         .into_iter()
         .collect();
-        let picked: Vec<&Value> = cache[o.key]
+        // Overdue, invoice due: once per record; the other conditions at most weekly per record.
+        let week_ago = time::OffsetDateTime::now_utc() - Duration::days(7);
+        let once = ONCE.contains(&rule.def.event.as_str());
+        let done = |id: Uuid| last.get(&id).is_some_and(|at| once || *at > week_ago);
+        let mut candidates: Vec<&Value> = cache[o.key]
             .iter()
             .filter(|r| match rule.def.event.as_str() {
                 "daily" | "weekly" => true,
-                event => applies(&rule.def, event, r, &due) && !done.contains(&record_id(r)),
+                event => applies(&rule.def, event, r, &due) && !done(record_id(r)),
             })
             .filter(|r| matches(r, &rule.def.conditions))
-            .take(MAX_SCHEDULED)
             .collect();
+        // Records acted on least recently first (never first): beyond `MAX_SCHEDULED` the rest get their turn.
+        candidates.sort_by_key(|r| last.get(&record_id(r)).copied());
+        // Files in folders the rule's saver sees, whoever's visit runs it (`run` checks again).
+        let actor = authority(st, ctx, rule).await?.ok();
+        let mut picked = Vec::new();
+        for r in candidates {
+            if picked.len() == MAX_SCHEDULED {
+                break;
+            }
+            if let Some(a) = &actor
+                && !cf::visible(st, a, o, record_id(r)).await?
+            {
+                continue;
+            }
+            picked.push(r);
+        }
         for r in picked {
             run(st, ctx, rule, (record_id(r), Some(r)), &rule.def.event, &[], &mut tally).await?;
         }
@@ -1155,7 +1190,17 @@ async fn update(
     ctx.require(Role::Admin)?;
     check(&st, &ctx, &mut def).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    let done = sqlx::query(
+    let ran: Option<Option<Date>> =
+        sqlx::query_scalar("SELECT next_run FROM automation_rules WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(ran) = ran else { return Err(AppError::not_found()) };
+    // A scheduled rule that already ran today (its next run is later) does not run again today for an edit.
+    let today = crate::invoices::today();
+    let from = if ran.is_some_and(|d| d > today) { today + Duration::days(1) } else { today };
+    sqlx::query(
         "UPDATE automation_rules SET created_by = $3, object = $4, event = $5, active = $6, next_run = $7, data = $8, \
          updated_at = now() WHERE id = $1 AND company_id = $2",
     )
@@ -1165,13 +1210,10 @@ async fn update(
     .bind(&def.object)
     .bind(&def.event)
     .bind(def.active)
-    .bind(next_day(&def, crate::invoices::today()))
+    .bind(next_day(&def, from))
     .bind(seal_doc(&ctx.dek, "automation_rules", id, &def))
     .execute(&mut *tx)
     .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::not_found());
-    }
     tx.commit().await?;
     ctx.audit(&st.db, "automation_rule.updated", json!({ "rule_id": id, "active": def.active })).await;
     Ok(Json(one(&st, &ctx, id).await?))
@@ -1235,7 +1277,7 @@ async fn test(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Tes
                 }
                 None => 0,
             },
-            ("email" | "notify", _) => audience(&st, ctx.id, o, &a.members, Some((&ctx, id))).await?.len(),
+            ("email" | "notify", _) => audience(&st, ctx.id, o, &def.event, &a.members, Some((&ctx, id))).await?.len(),
             _ => 0,
         };
         actions.push(json!({ "kind": a.kind, "recipients": recipients,

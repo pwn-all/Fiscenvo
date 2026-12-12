@@ -36,8 +36,11 @@
 	const describedBy = $derived([error ? `${id}-err` : '', hint ? `${id}-hint` : ''].filter(Boolean).join(' ') || undefined);
 
 	let root = $state<HTMLDivElement>();
+	// The whole list in view, clear of the fixed bars (`scroll-padding` in app.css), then the active option.
 	$effect(() => {
-		if (open) list?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+		if (!open) return;
+		list?.scrollIntoView({ block: 'nearest' });
+		list?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
 	});
 	// Safari does not focus a clicked button, so blur alone cannot close the list: a press outside does.
 	$effect(() => {

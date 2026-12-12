@@ -529,23 +529,33 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
     let total: Decimal = claims.iter().filter_map(|c| c["amount"].as_str()?.parse::<Decimal>().ok()).sum();
     j["reimbursements"] = json!(claims);
     j["totals"]["reimbursements"] = json!(round2(total));
-    if run.status == "draft" {
-        let suggested = attendance_suggestions(st, ctx, run).await?;
+    if run.status == "draft" && !imported(run) {
+        let suggested = attendance_suggestions(st, ctx, run, &load_runs(st, ctx).await?).await?;
         j["attendance"] =
             json!(suggested.into_iter().map(|(e, a)| json!({ "employee_id": e, "suggested": a })).collect::<Vec<_>>());
     }
     Ok(j)
 }
 
+/// An imported run pays what the external payroll system paid (`paid_fixed`, net of its unpaid leave): attendance
+/// is not added to it, or unpaid days would reach the WPS file and the gratuity without reducing the pay.
+fn imported(run: &Run) -> bool {
+    run.data.source.as_deref() == Some("imported")
+}
+
 /// Per employee of a draft run, what their approved timesheets up to the run's month suggest, leaving out the
-/// timesheets another run took. Nothing is added until an admin applies it.
-async fn attendance_suggestions(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Vec<(Uuid, Applied)>> {
+/// timesheets another of `runs` took. Nothing is added until an admin applies it.
+async fn attendance_suggestions(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    run: &Run,
+    runs: &[Run],
+) -> AppResult<Vec<(Uuid, Applied)>> {
     let (sheets, rates) = crate::attendance::approved_until(st, ctx, run.month).await?;
     if sheets.is_empty() {
         return Ok(Vec::new());
     }
-    let taken: Vec<Uuid> = load_runs(st, ctx)
-        .await?
+    let taken: Vec<Uuid> = runs
         .iter()
         .filter(|r| r.id != run.id)
         .flat_map(|r| r.data.lines.iter().filter_map(|l| l.attendance.as_ref()).flat_map(|a| a.timesheets.clone()))
@@ -563,12 +573,15 @@ async fn attendance_suggestions(st: &AppState, ctx: &CompanyCtx, run: &Run) -> A
 }
 
 /// Whether a payroll run took this approved timesheet's figures (it is then not reopened).
+/// Locks every run until the caller's transaction ends, so `post_attendance` waits for a reopening (and the
+/// reverse): ordered as it locks them.
 pub(crate) async fn uses_timesheet(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, sheet: Uuid) -> AppResult<bool> {
-    let rows =
-        sqlx::query("SELECT id, month, status, data, updated_at FROM payroll_runs WHERE company_id = $1 FOR SHARE")
-            .bind(ctx.id)
-            .fetch_all(conn)
-            .await?;
+    let rows = sqlx::query(
+        "SELECT id, month, status, data, updated_at FROM payroll_runs WHERE company_id = $1 ORDER BY id FOR SHARE",
+    )
+    .bind(ctx.id)
+    .fetch_all(conn)
+    .await?;
     for r in &rows {
         let run = decode_run(ctx, r)?;
         if run.data.lines.iter().filter_map(|l| l.attendance.as_ref()).any(|a| a.timesheets.contains(&sheet)) {
@@ -1021,10 +1034,11 @@ pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -
             "Employees with payroll history cannot be deleted; set an end date",
         ));
     }
-    // Attendance records are employment records too (docs/ATTENDANCE.md).
+    // Attendance records are employment records too (docs/ATTENDANCE.md); an approved month may hold only absences.
     let timed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM attendance_shifts WHERE employee_id = $1) \
-             OR EXISTS (SELECT 1 FROM leave_requests WHERE employee_id = $1)",
+             OR EXISTS (SELECT 1 FROM leave_requests WHERE employee_id = $1) \
+             OR EXISTS (SELECT 1 FROM attendance_timesheets WHERE employee_id = $1)",
     )
     .bind(id)
     .fetch_one(&st.db)
@@ -1166,11 +1180,30 @@ async fn post_attendance(
     Input(req): Input<ApplyIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let mut run = load_run(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // Every run locked while the timesheets are claimed: two runs never take one, and none is reopened
+    // meanwhile (`uses_timesheet` locks them too, in the same order).
+    let mut runs = sqlx::query(
+        "SELECT id, month, status, data, updated_at FROM payroll_runs WHERE company_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| decode_run(&ctx, r))
+    .collect::<AppResult<Vec<Run>>>()?;
+    let at = runs.iter().position(|r| r.id == id).ok_or_else(AppError::not_found)?;
+    let mut run = runs.swap_remove(at);
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be changed"));
     }
-    let suggested = attendance_suggestions(&st, &ctx, &run).await?;
+    if imported(&run) {
+        return Err(AppError::conflict(
+            "imported_run",
+            "An imported run keeps the pay of the payroll system it came from; add attendance there",
+        ));
+    }
+    let suggested = attendance_suggestions(&st, &ctx, &run, &runs).await?;
     let mut e = Errors::default();
     let mut changed = 0;
     for (i, line) in run.data.lines.iter_mut().enumerate().filter(|(_, l)| req.employee_ids.contains(&l.employee_id)) {
@@ -1196,7 +1229,8 @@ async fn post_attendance(
         changed += 1;
     }
     e.finish()?;
-    save_run(&st, &ctx, &run, "draft").await?;
+    save_run_in(&mut tx, &ctx, &run, "draft").await?;
+    tx.commit().await?;
     ctx.audit(
         &st.db,
         "payroll.attendance_applied",

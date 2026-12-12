@@ -25,7 +25,7 @@ use sqlx::Row;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use self::calc::{DayLine, Exception, LeaveDay, Pay, Punch, PunchKind, Rates, Schedule, Totals, UAE};
+use self::calc::{DayLine, Exception, FORGOTTEN_AFTER, LeaveDay, Pay, Punch, PunchKind, Rates, Schedule, Totals, UAE};
 use crate::access::Area;
 use crate::agent::ChatAction;
 use crate::calc::round2;
@@ -36,9 +36,6 @@ use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, rfc3339};
 
-/// A shift open longer than this was not clocked out: no legal working day is longer (8 normal hours, at
-/// most 2 of overtime, breaks).
-const FORGOTTEN_AFTER: Duration = Duration::hours(16);
 /// The bell reminds an employee still clocked in this long after their planned end.
 const REMIND_AFTER: Duration = Duration::hours(1);
 
@@ -437,28 +434,36 @@ async fn load_leave(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>) -> 
         .collect()
 }
 
-/// Approved leave of one employee, day by day, with its pay: sick days by their order in the service year
-/// (Decree-Law Art. 31), maternity likewise (Art. 30), the others paid in full except unpaid leave and
-/// `other` leave agreed unpaid.
+/// Approved leave of one employee, day by day, with its pay: sick days after probation by their order in the
+/// service year (Decree-Law Art. 31(3); during probation unpaid and not counted, Art. 31(2)), maternity by its
+/// order in one unbroken leave (Art. 30(1): per birth, whatever the anniversary), the others paid in full
+/// except unpaid leave and `other` leave agreed unpaid.
 fn leave_by_day(leaves: &[Leave], e: &Employee, person: &Person) -> BTreeMap<Date, LeaveDay> {
     let joining = v::parse_date(&e.data.joining_date).unwrap_or(Date::MIN);
     let probation = person.probation_end.as_deref().and_then(v::parse_date);
     let mut approved: Vec<&Leave> = leaves.iter().filter(|l| l.status == "approved" && l.employee_id == e.id).collect();
     approved.sort_by_key(|l| l.range().0);
     let mut out = BTreeMap::new();
-    let mut counted: HashMap<(&str, i32), u32> = HashMap::new();
+    let mut sick: HashMap<i32, u32> = HashMap::new();
+    // The last maternity day and its number: adjacent requests continue one leave.
+    let mut maternity: Option<(Date, u32)> = None;
     for l in approved {
         let (from, to) = l.range();
         for d in dates(from, to) {
             let pay = match l.doc.kind.as_str() {
-                "sick" | "maternity" => {
-                    let n = counted.entry((l.doc.kind.as_str(), calc::service_year(joining, d))).or_default();
+                "sick" if probation.is_some_and(|p| d <= p) => Pay::Unpaid,
+                "sick" => {
+                    let n = sick.entry(calc::service_year(joining, d)).or_default();
                     *n += 1;
-                    if l.doc.kind == "sick" {
-                        calc::sick_pay(*n, probation.is_some_and(|p| d <= p))
-                    } else {
-                        calc::maternity_pay(*n)
-                    }
+                    calc::sick_pay(*n)
+                }
+                "maternity" => {
+                    let n = match maternity {
+                        Some((last, n)) if last.next_day() == Some(d) => n + 1,
+                        _ => 1,
+                    };
+                    maternity = Some((d, n));
+                    calc::maternity_pay(n)
                 }
                 "unpaid" => Pay::Unpaid,
                 "other" if !l.doc.paid => Pay::Unpaid,
@@ -525,7 +530,9 @@ pub(crate) async fn approved_until(st: &AppState, ctx: &CompanyCtx, until: Date)
     Ok((sheets, load_settings(st, ctx).await?.0.policy.rates))
 }
 
-/// Shifts and leave are locked in a month whose timesheet was approved: reopen it to change them.
+/// Shifts and leave are locked in a month whose timesheet was approved: reopen it to change them. Takes the
+/// employee's row lock until the transaction ends, so changes to one employee's time and the approval of
+/// their month (`approve_timesheet`) never interleave. A shift's own lock is taken before it.
 async fn ensure_open_months(
     conn: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -533,6 +540,7 @@ async fn ensure_open_months(
     from: Date,
     to: Date,
 ) -> AppResult<()> {
+    lock_employee(&mut *conn, ctx, employee).await?;
     let locked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM attendance_timesheets WHERE company_id = $1 AND employee_id = $2 \
          AND month BETWEEN date_trunc('month', $3::date)::date AND $4)",
@@ -545,6 +553,44 @@ async fn ensure_open_months(
     .await?;
     if locked {
         return Err(AppError::conflict("timesheet_approved", "This month's timesheet is approved; reopen it first"));
+    }
+    Ok(())
+}
+
+async fn lock_employee(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, employee: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT 1 FROM employees WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE")
+        .bind(employee)
+        .bind(ctx.id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// One employee's shifts never cover the same time (the day's figures would count it twice). Shifts starting
+/// the day before or after count too, a night shift ending the next day; a running shift up to its last punch.
+async fn ensure_no_overlap(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    s: &Shift,
+    punches: &[Punch],
+) -> AppResult<()> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{SHIFT_COLS} WHERE company_id = $1 AND employee_id = $2 AND day BETWEEN $3 AND $4 AND id <> $5"
+    )))
+    .bind(ctx.id)
+    .bind(s.employee_id)
+    .bind(s.day - Duration::days(1))
+    .bind(s.day + Duration::days(1))
+    .bind(s.id)
+    .fetch_all(conn)
+    .await?;
+    let worked = |p: &[Punch]| calc::intervals(p, p.last().map_or(OffsetDateTime::UNIX_EPOCH, |x| x.at));
+    let mine = worked(punches);
+    for r in &rows {
+        let other = decode_shift(ctx, r)?;
+        if worked(&other.doc.punches).iter().any(|(a, b)| mine.iter().any(|(c, d)| a < d && c < b)) {
+            return Err(AppError::field("punches", "overlap"));
+        }
     }
     Ok(())
 }
@@ -790,11 +836,13 @@ fn change(ctx: &CompanyCtx, what: &str, reason: Option<String>, before: Vec<Punc
     }
 }
 
-/// Closes a forgotten shift at its planned end (never before its last punch), flagged `auto` for a correction.
+/// Closes a forgotten shift where the day's figures end it (`calc::forgotten_end`: the planned end, never
+/// before its last punch), flagged `auto` for a correction.
 fn auto_close(s: &mut Shift, settings: &Settings) {
     let plan = calc::plan(settings.schedule_of(s.employee_id), &settings.exceptions, s.employee_id, s.day);
     let last = s.doc.punches.last().map_or(s.day.midnight().assume_offset(UAE), |p| p.at);
-    let at = plan.end.unwrap_or(last).max(last);
+    let first = s.doc.punches.first().map_or(last, |p| p.at);
+    let at = calc::forgotten_end(&plan, first, last);
     let before = s.doc.punches.clone();
     let p = |kind| Punch { kind, at, source: "auto".into(), note: None, network: None };
     if calc::state(&s.doc.punches) == "break" {
@@ -883,7 +931,6 @@ async fn post_punch(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
         network: settings.policy.record_network.then(|| network(&ctx.auth.ip)).flatten(),
     };
     let mut tx = ctx.begin(&st.db).await?;
-    ensure_open_months(&mut tx, &ctx, e.id, now.date(), now.date()).await?;
     let open = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{SHIFT_COLS} WHERE company_id = $1 AND employee_id = $2 AND open FOR UPDATE"
     )))
@@ -893,6 +940,7 @@ async fn post_punch(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     .await?
     .map(|r| decode_shift(&ctx, &r))
     .transpose()?;
+    ensure_open_months(&mut tx, &ctx, e.id, now.date(), now.date()).await?;
     let shift = match (req.action, open) {
         (PunchKind::In, Some(s)) if !s.forgotten(now) => {
             return Err(AppError::conflict("already_in", "You are already clocked in"));
@@ -1001,6 +1049,7 @@ async fn post_request(
     };
     let punches = typed_punches(req.punches, shift.day, "request", true)?;
     ensure_open_months(&mut tx, &ctx, e.id, shift.day, shift.day).await?;
+    ensure_no_overlap(&mut tx, &ctx, &shift, &punches).await?;
     shift.doc.request = Some(EditRequest { punches, reason, at: now });
     write_shift(&mut tx, &ctx, &shift).await?;
     tx.commit().await?;
@@ -1042,13 +1091,6 @@ async fn insert_leave(st: &AppState, ctx: &CompanyCtx, e: &Employee, req: LeaveI
         errors.add("from", "not_employed");
     }
     errors.finish()?;
-    let overlaps = load_leave(st, ctx, Some(e.id))
-        .await?
-        .iter()
-        .any(|l| ["pending", "approved"].contains(&l.status.as_str()) && l.range().0 <= to && from <= l.range().1);
-    if overlaps {
-        return Err(AppError::field("from", "overlap"));
-    }
     let id = Uuid::now_v7();
     let doc = LeaveDoc {
         kind: req.kind,
@@ -1068,6 +1110,14 @@ async fn insert_leave(st: &AppState, ctx: &CompanyCtx, e: &Employee, req: LeaveI
     let status = if approved { "approved" } else { "pending" };
     let mut tx = ctx.begin(&st.db).await?;
     ensure_open_months(&mut tx, ctx, e.id, from, to).await?;
+    // Checked under the employee's lock: two requests at once never both pass.
+    let overlaps = load_leave(st, ctx, Some(e.id))
+        .await?
+        .iter()
+        .any(|l| ["pending", "approved"].contains(&l.status.as_str()) && l.range().0 <= to && from <= l.range().1);
+    if overlaps {
+        return Err(AppError::field("from", "overlap"));
+    }
     sqlx::query("INSERT INTO leave_requests (id, company_id, employee_id, status, data) VALUES ($1, $2, $3, $4, $5)")
         .bind(id)
         .bind(ctx.id)
@@ -1251,14 +1301,19 @@ struct PersonIn {
 }
 
 /// An employee's schedule, probation, overtime exemption and leave adjustment, and the member who clocks as them.
+/// Nobody but the owner changes their own (`ensure_can_decide`). The link decides whose HR record
+/// `people/me` shows, so changing it needs the People area too.
 async fn put_person(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<PersonIn>,
 ) -> AppResult<Json<Value>> {
-    manage(&ctx, true)?;
+    ensure_can_decide(&st, &ctx, id).await?;
     crate::payroll::load_employee(&st, &ctx, id).await?;
+    if user_of(&st, &ctx, id).await? != req.user_id {
+        ctx.need(Area::People, true)?;
+    }
     let mut e = Errors::default();
     e.opt("probation_end", &req.person.probation_end, |d| v::parse_date(d).is_some(), "invalid_date");
     e.decimal("annual_adjustment", req.person.annual_adjustment, Decimal::from(-365), Decimal::from(365), 2);
@@ -1401,6 +1456,7 @@ async fn post_shift(
     shift.doc.history.push(change(&ctx, "corrected", Some(reason), Vec::new()));
     let mut tx = ctx.begin(&st.db).await?;
     ensure_open_months(&mut tx, &ctx, employee, day, day).await?;
+    ensure_no_overlap(&mut tx, &ctx, &shift, &shift.doc.punches).await?;
     write_shift(&mut tx, &ctx, &shift).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "attendance.corrected", json!({ "shift_id": shift.id, "employee_id": employee })).await;
@@ -1432,6 +1488,7 @@ async fn put_shift(
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let punches = typed_punches(req.punches, shift.day, "manager", false)?;
+    ensure_no_overlap(&mut tx, &ctx, &shift, &punches).await?;
     let before = std::mem::replace(&mut shift.doc.punches, punches);
     shift.doc.history.push(change(&ctx, "corrected", Some(reason), before));
     write_shift(&mut tx, &ctx, &shift).await?;
@@ -1465,6 +1522,7 @@ async fn decide_request(
     approve: bool,
     comment: Option<String>,
 ) -> AppResult<Value> {
+    manage(ctx, true)?;
     let comment = comment_of(approve, comment)?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut shift = shift_for_update(&mut tx, ctx, id).await?;
@@ -1475,6 +1533,9 @@ async fn decide_request(
         .request
         .take()
         .ok_or_else(|| AppError::conflict("no_request", "This shift has no edit request waiting"))?;
+    if approve {
+        ensure_no_overlap(&mut tx, ctx, &shift, &request.punches).await?;
+    }
     let what = if approve { "request_approved" } else { "request_rejected" };
     let before =
         if approve { std::mem::replace(&mut shift.doc.punches, request.punches) } else { shift.doc.punches.clone() };
@@ -1561,6 +1622,7 @@ async fn decide_leave(
     approve: bool,
     comment: Option<String>,
 ) -> AppResult<Value> {
+    manage(ctx, true)?;
     let comment = comment_of(approve, comment)?;
     let mut l = load_leave(st, ctx, None).await?.into_iter().find(|l| l.id == id).ok_or_else(AppError::not_found)?;
     ensure_can_decide(st, ctx, l.employee_id).await?;
@@ -1692,6 +1754,24 @@ async fn get_timesheet(
     })))
 }
 
+/// Approved timesheets, newest first (the automation rule tester picks one).
+async fn get_approved(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    manage(&ctx, false)?;
+    let rows: Vec<(Uuid, Uuid, Date)> = sqlx::query_as(
+        "SELECT id, employee_id, month FROM attendance_timesheets WHERE company_id = $1 \
+         ORDER BY month DESC, created_at DESC LIMIT 200",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let names: HashMap<Uuid, String> = employees(&st, &ctx).await?.into_iter().map(|e| (e.id, e.data.name)).collect();
+    let list: Vec<Value> = rows
+        .iter()
+        .map(|(id, e, m)| json!({ "id": id, "employee_id": e, "name": names.get(e), "month": month_key(*m) }))
+        .collect();
+    Ok(Json(json!({ "timesheets": list })))
+}
+
 #[derive(Deserialize)]
 struct MonthIn {
     month: String,
@@ -1714,6 +1794,11 @@ async fn approve_timesheet(
     if e.data.active_in(from, to).is_none() {
         return Err(AppError::conflict("not_employed", "This employee was not employed in this month"));
     }
+    let mut tx = ctx.begin(&st.db).await?;
+    // The figures are read under the locks every change to them takes (the settings' company row, then the
+    // employee's: `ensure_open_months`), so the month stored is the month as it is.
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+    lock_employee(&mut tx, &ctx, id).await?;
     let book = Book::load(&st, &ctx, Some(id), first).await?;
     let m = book.month(&e, first);
     if m.approved.is_some() {
@@ -1732,7 +1817,6 @@ async fn approve_timesheet(
         approved_at: rfc3339(OffsetDateTime::now_utc()),
     };
     let sheet = Uuid::now_v7();
-    let mut tx = ctx.begin(&st.db).await?;
     let inserted = sqlx::query(
         "INSERT INTO attendance_timesheets (id, company_id, employee_id, month, data) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (company_id, employee_id, month) DO NOTHING",
@@ -1978,6 +2062,7 @@ pub fn routes() -> Router<AppState> {
         .route(&format!("{p}/leave/{{id}}/approve"), post(approve_leave))
         .route(&format!("{p}/leave/{{id}}/reject"), post(reject_leave))
         .route(&format!("{p}/timesheets"), get(get_timesheets))
+        .route(&format!("{p}/timesheets/approved"), get(get_approved))
         .route(&format!("{p}/timesheets/{{id}}"), get(get_timesheet))
         .route(&format!("{p}/timesheets/{{id}}/approve"), post(approve_timesheet))
         .route(&format!("{p}/timesheets/{{id}}/reopen"), post(reopen_timesheet))
