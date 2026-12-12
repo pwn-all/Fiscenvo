@@ -264,6 +264,10 @@ pub async fn import_register(
         if let Some(None) = active {
             e.add("employee", "not_active");
         }
+        // Someone People (HR) added without pay: no WPS line without a labour card number and bank details.
+        if matched != "new" && emp.is_some_and(|x| x.data.validate().is_err()) {
+            e.add("employee", "payroll_details_missing");
+        }
         let active = active.flatten();
         let default = active.unwrap_or((start, end));
         let from = r.start.as_deref().filter(|x| !x.is_empty()).map(v::parse_date).unwrap_or(Some(default.0));

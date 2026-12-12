@@ -537,6 +537,9 @@ pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
                 source_id: n.id,
                 reference: n.number.clone(),
                 expense_linked: false,
+                // shortcut: delivery notes name no batches, serials or bins yet, so their units leave unassigned
+                // (as a sale before tracking); add lot lines to notes when batch-tracked goods ship on them.
+                lots: Vec::new(),
             };
             out.push((item, e));
         }

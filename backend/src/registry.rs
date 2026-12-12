@@ -76,6 +76,7 @@ const TOOLSETS: &[&[Tool]] = &[
     crm::TOOLS,
     contracts::TOOLS,
     crate::fx::TOOLS,
+    crate::people::TOOLS,
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static Tool> {
@@ -134,6 +135,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = Box::pin(attendance::call(st, ctx, name, input)).await {
+        return r;
+    }
+    if let Some(r) = Box::pin(crate::people::call(st, ctx, name, input)).await {
         return r;
     }
     if let Some(r) = Box::pin(inbound::call(st, ctx, name, input)).await {
@@ -239,6 +243,8 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     bankfeeds::ROTATED,
     payroll::ROTATED,
     attendance::ROTATED,
+    crate::people::ROTATED,
+    crate::recruit::ROTATED,
     inbound::ROTATED,
     integrations::ROTATED,
     corporate_tax::ROTATED,
@@ -329,10 +335,10 @@ async fn automation_run(State(st): State<AppState>, ctx: CompanyCtx) -> AppResul
     if ctx.role < Role::Accountant {
         return Ok(Json(json!({ "skipped": "role" })));
     }
-    // It issues, emails and matches across areas: a member with restricted access never triggers it. Payroll
-    // and attendance are not among them, so an admin with only those closed still does (`access::split`).
+    // It issues, emails and matches across areas: a member with restricted access never triggers it. Payroll,
+    // attendance and HR are not among them, so an admin with only those closed still does (`access::split`).
     use crate::access::Area;
-    if ctx.limits.keys().any(|a| !matches!(a, Area::Payroll | Area::Attendance)) {
+    if ctx.limits.keys().any(|a| !matches!(a, Area::Payroll | Area::Attendance | Area::People)) {
         return Ok(Json(json!({ "skipped": "access" })));
     }
     // Messenger links of a replaced MESSENGER_KEY were revoked at start-up; the key rotates here, once.
@@ -358,6 +364,8 @@ pub fn private_routes() -> Router<AppState> {
         .merge(bankfeeds::routes())
         .merge(payroll::routes())
         .merge(attendance::routes())
+        .merge(crate::people::routes())
+        .merge(crate::recruit::routes())
         .merge(faf::routes())
         .merge(excise::routes())
         .merge(inbound::routes())
@@ -406,6 +414,7 @@ pub fn public_routes() -> Router<AppState> {
         .merge(crate::calls::public_routes())
         .merge(crate::plugins::public_routes())
         .merge(crate::payments::public_routes())
+        .merge(crate::recruit::public_routes())
 }
 
 #[cfg(test)]

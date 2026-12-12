@@ -461,6 +461,34 @@ async fn full_backup_round_trip() {
     )
     .await;
     ceo.ok("POST", &put("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    // People (HR) and recruitment: a profile with a document and its file, the settings, a position and an
+    // applicant with a CV (docs/PEOPLE.md).
+    let mona = ceo
+        .ok(
+            "POST",
+            &put("people"),
+            Some(
+                json!({ "name": "Mona Saeed", "nationality": "EG", "joining_date": "2027-02-01", "department": "Sales",
+                         "manager_id": null, "work_email": "mona@falcon.ae" }),
+            ),
+        )
+        .await;
+    ceo.ok(
+        "POST",
+        &put(&format!("people/{}/documents", mona["id"].as_str().unwrap())),
+        Some(json!({ "kind": "passport", "number": "A1234567", "expires_on": "2030-01-01", "file": pdf(2000, 7) })),
+    )
+    .await;
+    let people_settings = ceo.ok("GET", &put("people/settings"), None).await;
+    ceo.ok("PUT", &put("people/settings"), Some(people_settings)).await;
+    let job =
+        ceo.ok("POST", &put("recruitment/jobs"), Some(json!({ "title": "Sales executive", "status": "open" }))).await;
+    ceo.ok(
+        "POST",
+        &put("recruitment/applicants"),
+        Some(json!({ "name": "Hassan Ali", "job_id": job["id"], "cv": pdf(1500, 9), "cv_name": "cv.pdf" })),
+    )
+    .await;
     let claim = ceo.ok("POST", &put("claims"), Some(json!({ "title": "Client visit" }))).await["id"]
         .as_str()
         .unwrap()
@@ -609,6 +637,10 @@ async fn full_backup_round_trip() {
         "contracts",
         "expense_claim_receipts",
         "documents",
+        "employee_documents",
+        "people_settings",
+        "job_positions",
+        "applicants",
     ] {
         assert!(original.get(t).is_some_and(|rows| !rows.is_empty()), "{t} is in the backup");
     }

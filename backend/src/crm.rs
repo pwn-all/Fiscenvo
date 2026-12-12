@@ -1076,6 +1076,8 @@ async fn notifications(
         // Delivered goods waiting for their tax invoice (Decree-Law Art. 67(1): within 14 days of delivery).
         body["to_invoice"] =
             if ctx.reaches(Area::Sales, false) { crate::orders::to_invoice(&st, &ctx).await? } else { json!(null) };
+        // Employee documents expiring and uploads to approve (owners and admins with People: people.rs).
+        body["hr_documents"] = crate::people::bell(&st, &ctx).await?;
     }
     Ok(Json(body))
 }

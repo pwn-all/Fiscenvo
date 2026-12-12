@@ -58,6 +58,10 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("attendance_shifts", "attendance"),
     ("leave_requests", "attendance"),
     ("attendance_timesheets", "attendance"),
+    ("employee_documents", "people"),
+    ("people_settings", "people"),
+    ("job_positions", "people"),
+    ("applicants", "people"),
     ("expense_claims", "claims"),
     ("expense_claim_receipts", "claims"),
     ("crm_deals", "crm"),
@@ -119,6 +123,7 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
         "links",
         "Invoices suppliers sent through portal links (opened ones are in the purchases inbox)",
     ),
+    ("careers", "links", "The careers page link and its key: publish the page again"),
     ("audit_log", "logs", "The audit log stays on the server that wrote it; an imported log could not be trusted"),
     ("webhook_events", "transient", "Webhook events waiting for delivery"),
     ("plugin_jobs", "transient", "Plugins' queued work"),
@@ -233,6 +238,8 @@ pub fn scope(table: &str) -> &'static str {
         "recurring_runs" => "recurring_id IN (SELECT id FROM recurring WHERE company_id = $1)",
         // Deliveries still sealed to the inbox key are opened when a member next opens the inbox.
         "inbound_invoices" => "company_id = $1 AND sealed IS NULL",
+        // Applications still sealed to the careers key are opened when an owner or admin next lists them.
+        "applicants" => "company_id = $1 AND sealed IS NULL",
         _ => "company_id = $1",
     }
 }

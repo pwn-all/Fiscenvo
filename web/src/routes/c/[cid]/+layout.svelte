@@ -104,6 +104,8 @@
 	const documents = $derived(link('/documents', t('nav.documents'), 'upload'));
 	const customers = $derived(link('/customers', t('nav.customers'), 'users'));
 	const claims = $derived<NavItem>({ ...link('/claims', t('nav.claims'), 'wallet'), badge: claimCount });
+	// Self-service: the member's own HR record (docs/PEOPLE.md), when HR linked one to their login.
+	const profile = $derived(link('/profile', t('hr.me_title'), 'id'));
 	// A cashier sees no books: the till and its sessions are all there is (docs/POS.md).
 	const cashier = $derived(app.company?.role === 'cashier');
 	const till = $derived(link('/pos', t('pos.nav'), 'cart'));
@@ -116,8 +118,8 @@
 	const reachable = (i: NavItem) => areasOf(i.href).every((a) => level(a) !== 'none');
 	const withAccess = (entries: (NavItem | NavGroup)[]) =>
 		entries.flatMap((e): (NavItem | NavGroup)[] => ('items' in e ? (e.items.some(reachable) ? [{ ...e, items: e.items.filter(reachable) }] : []) : reachable(e) ? [e] : []));
-	// An employee reaches only their own claims, time and security settings; a cashier only the till (and time).
-	const own = $derived(isEmployee() ? (clocks ? [time, claims] : [claims]) : cashier ? (clocks ? [till, time] : [till]) : null);
+	// An employee reaches only their own claims, time, profile and security settings; a cashier only the till (and time).
+	const own = $derived(isEmployee() ? (clocks ? [time, claims, profile] : [claims, profile]) : cashier ? (clocks ? [till, time] : [till]) : null);
 	const nav = $derived<(NavItem | NavGroup)[]>(own ?? withAccess([
 		home,
 		{
@@ -145,7 +147,12 @@
 		link('/bank', t('nav.bank'), 'bank'),
 		link('/tax', t('nav.tax'), 'chart'),
 		link('/accounting', t('nav.accounting'), 'book'),
-		link('/payroll', t('nav.payroll'), 'wallet'),
+		{
+			key: 'people',
+			label: t('nav.people'),
+			icon: 'users',
+			items: [link('/people', t('hr.nav'), 'users'), link('/recruitment', t('rcr.nav'), 'briefcase'), link('/payroll', t('nav.payroll'), 'wallet')]
+		},
 		...(showTime ? [time] : [])
 	]));
 	const settings = $derived(link('/settings', t('nav.settings'), 'sliders'));
@@ -186,7 +193,7 @@
 		if (status === 'ready') untrack(() => refreshApprovals(cid));
 	});
 	// Employees land on their time (or their claims): every other page would only show refusals (and is never rendered).
-	const offLimits = $derived(isEmployee() && !['claims', 'settings', 'time'].some((p) => page.url.pathname.startsWith(`/c/${cid}/${p}`)));
+	const offLimits = $derived(isEmployee() && !['claims', 'settings', 'time', 'profile'].some((p) => page.url.pathname.startsWith(`/c/${cid}/${p}`)));
 	$effect(() => {
 		if (status === 'ready' && offLimits) untrack(() => goto(`/c/${cid}/${clocks ? 'time' : 'claims'}`, { replaceState: true }));
 	});
@@ -299,6 +306,7 @@
 			</div>
 		{/if}
 		{#if !isEmployee() && !cashier && reachable(team)}<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>{/if}
+		{#if !isEmployee() && !cashier}<a class="menu-item" href={profile.href} aria-current={active(profile) ? 'page' : undefined}><Icon name={profile.icon} />{profile.label}</a>{/if}
 		{#if !cashier}<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>{/if}
 		{#if !isEmployee() && !cashier}<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>{/if}
 		{#if (app.me?.companies.filter((c) => !readOnly(c.role) && c.has_key).length ?? 0) >= 2}

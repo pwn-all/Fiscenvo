@@ -218,6 +218,7 @@ role cannot be given by invitation.
 | Approve or reject expenses | Yes | Yes | | |
 | Payroll (employees, pay runs, WPS files) | Yes | Yes | | |
 | Everyone's time and attendance: schedules, corrections, leave, timesheet approval | Yes | Yes | | |
+| People and recruitment (employee profiles, documents, applicants) | Yes | Yes | | |
 | Company settings: profile, e-invoicing, tax and filing, email server, AI, accounting basis, chart of accounts | Yes | Yes | | |
 | Read the company audit log | Yes | Yes | | |
 | Full backup export | Yes | Yes | | |
@@ -255,6 +256,7 @@ areas follow the app's menu:
 | Bank | Bank accounts, statement import, reconciliation, bank feeds |
 | Accounting | Journals, the chart of accounts, fixed assets, budgets, ledger reports |
 | Tax returns and filing | VAT, Corporate Tax and Excise returns, tax settings, the VAT report |
+| People (HR) | Employee profiles, the org chart, UAE documents and their reminders, onboarding and offboarding, recruitment and the careers page |
 | Payroll | Employees, pay runs, WPS files; for an accountant or a viewer, only whether the payroll totals are in their books |
 | Time and attendance | Everyone's clocking, leave, timesheets, schedules and the working calendar (owners and admins only; each member's own clock is never restricted) |
 | Dashboard and reports | The dashboard, custom reports, management packs |
@@ -343,15 +345,15 @@ that reaches their company and can cut any of them off.
 
 Staff clock in and out on **Time** (`/c/:cid/time`), on a phone or a computer.
 
-1. In **Payroll → Employees**, make sure every employee exists. Add their department if you want hours by
-   department.
+1. In **Payroll → Employees** (or **People**), make sure every employee exists. Add their department if you
+   want hours by department.
 2. In **Time → Setup**:
    - choose how annual leave days are counted (calendar or working days: the Labour Law does not say);
    - check the overtime rates (never below the law's);
    - add a work schedule;
    - add the year's UAE public holidays (confirm the moon-sighting dates when they are announced);
-   - under **People**, link each employee to the member who clocks in as them. Give staff who only clock
-     in and claim expenses the **employee** role.
+   - under **People**, link each employee to the member who clocks in as them (the same link as
+     self-service in **People**). Give staff who only clock in and claim expenses the **employee** role.
 3. Employees tap **Clock in**, **Start break**, **End break** and **Clock out**. They ask for corrections
    and leave on the same page; nothing changes until an owner or admin approves it on **Time → Today**.
 4. After the month ends, approve each employee's month in **Time → Timesheets**. The approved month is
@@ -360,6 +362,33 @@ Staff clock in and out on **Time** (`/c/:cid/time`), on a phone or a computer.
    days and half-pay sick days to the run.
 
 Rules, legal sources and limits: [ATTENDANCE.md](../ATTENDANCE.md).
+
+### People and recruitment
+
+**People → Employees** keeps each employee's HR profile: job, department, manager, contract, contacts,
+documents, onboarding and offboarding steps and the assets given to them. Pay stays in **Payroll**. To let
+someone run HR without seeing pay, make them an admin and set their **Payroll** access to **None**.
+Details and legal sources: [PEOPLE.md](../PEOPLE.md).
+
+1. Add an employee in **People** (or hire an applicant). Until an admin adds their pay and bank details in
+   **Payroll → Employees**, they show **Pay details missing** and a pay run for a month they work in is
+   refused.
+2. Open the employee → **Documents** and add the passport, residence visa, Emirates ID, work permit and
+   health insurance with their expiry dates and scans. The bell and an email to owners and admins remind
+   you 60, 30 and 7 days before each expiry (change the days under **People → Reminders**).
+   **People → Documents** lists what expires soon.
+3. To give an employee **self-service**, invite them with the **Employee** role (Team), then pick their
+   login under **Self-service** in their profile. They see **My profile**, update their contacts and send
+   renewed documents, which you accept or refuse under **People → Documents**. They never see anyone else.
+4. When someone leaves, set their **Last working day** and use **Onboarding and assets → Offboarding**. The
+   **Final settlement** step opens the end-of-service gratuity in Payroll for that day.
+
+**Recruitment.** Add positions, then publish the **careers page** (**Recruitment → Careers page and
+privacy**) and share its link. Applications arrive encrypted for the company. Move applicants through the
+stages, add notes, rate them, schedule interviews (with email invitations), record the offer, then
+**Hire** (the employee profile is prefilled) or **Reject** (optionally with a polite email). Rejected
+applicants are deleted automatically after the retention period you set (180 days by default), and
+**Erase** deletes anyone at once.
 
 ---
 
@@ -384,7 +413,7 @@ copy of the customer's details from the day it was issued.
 2. Send it by email, or mark it as sent.
 3. Record the customer's answer: accepted or declined.
 4. To bill it, convert it. Fiscenvo creates a draft invoice that shows "From quote QUO-…", or, with
-   **Convert to sales order**, a draft sales order (section 4.9).
+   **Convert to sales order**, a draft sales order (section 4.10).
 
 A quote is never revenue or VAT. Quotes cannot be deleted: decline them instead.
 
@@ -571,7 +600,7 @@ read-only REST API key and the customer to bill in the plugin's settings
 
 ---
 
-### 4.9 Sales orders, deliveries and deposits
+### 4.10 Sales orders, deliveries and deposits
 
 1. Open **Sales → Sales orders** and create an order like an invoice (or convert a quote). Orders are
    numbered `SO-00001` and up. **Confirm** it: the goods not yet delivered are reserved, so items and
@@ -1299,6 +1328,10 @@ dispute or refund claim is open.
   an uploaded document that was deleted before its VAT period was filed. Issued invoices, credit notes
   and expenses in filed periods can never be deleted.
 - Assistant chats are deleted 90 days after the last message. They are not accounting records.
+- Rejected job applicants and their CVs are deleted after the period set under **Recruitment → Careers
+  page and privacy** (180 days by default; UAE PDPL, Federal Decree-Law No. 45 of 2021, Article 5(7)).
+  Employee profiles and documents are never deleted automatically: the employer keeps each worker's file
+  for at least two years after the end of service (Federal Decree-Law No. 33 of 2021, Article 13(1)).
 - Receipt files stay attached to their expenses for as long as the expense exists.
 
 ### 12.3 What you must do

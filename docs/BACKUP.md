@@ -13,10 +13,12 @@ Code: `backend/src/backup/` (`mod.rs` jobs and endpoints, `archive.rs` the zip p
 Every company table of every module, decrypted with the member's company key: the profile and the
 settings of every module, customers, items and stock, sales and purchase documents with their frozen
 snapshots and XML, expenses, received e-invoices, the ledger, fixed assets, budgets, tax returns, bank,
-payroll, time and attendance, expense claims, CRM (deals, notes, tasks, contracts, outreach, calls, do-not-call), projects and
-time, purchasing, point of sale, excise, marketplaces, reports and packs, plugins' settings and data,
+payroll, time and attendance, people (HR profiles, employee documents, positions, applicants;
+[PEOPLE.md](PEOPLE.md#backup-and-key-rotation)), expense claims, CRM (deals, notes, tasks, contracts, outreach,
+calls, do-not-call), projects and time, purchasing, point of sale, excise, marketplaces, reports and packs, plugins' settings and data,
 record history, and the numbering sequences. Files are entries of their own: the logo, expense
-attachments, inbox documents, contract files and expense claim receipts.
+attachments, inbox documents, contract files, expense claim receipts, employee document scans and CVs.
+Left out: the careers page with its key (publish it again).
 
 `backend/src/backup/tables.rs` lists every exported table, every excluded table with its reason, and the
 columns left out. A test (`coverage_problems`, run by `tests/full_backup.rs`) compares those lists with the

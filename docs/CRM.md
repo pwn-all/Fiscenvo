@@ -229,7 +229,7 @@ All paths are under `/api/companies/:cid`.
 | GET | `/crm/tasks` | `?scope=mine\|all&include_done&customer_id&deal_id` | `Task[]` |
 | POST | `/crm/tasks` | `{title, notes?, due_date?, due_at?, assignee_id?, customer_id?, deal_id?}` | `201 Task` |
 | PUT, DELETE | `/crm/tasks/:id` | as POST plus `done` | `Task`, `204` |
-| GET | `/notifications` | `?notices=true` | `{tasks, notices?, low_stock?, expiring?}` |
+| GET | `/notifications` | `?notices=true` | `{tasks, notices?, low_stock?, expiring?, to_invoice?, hr_documents?}` |
 | GET | `/customers/:id/timeline` | – | events, newest first |
 | GET | `/contracts` | `?customer_id&invoice_id` | `Contract[]` |
 | POST | `/contracts` | terms + `{file, filename}` | `201 Contract` |
@@ -249,7 +249,8 @@ overdue, source, created_at}`; `due_at` (RFC 3339, `null` for a date-only task) 
 input (`422 due_at: invalid_date`); an edit sends the whole task, and one without `due_at` is date-only. `GET /notifications` returns the caller's own open tasks due by today
 (UAE day), each with `customer_name` and `deal_title`; with `notices=true` also the `notices` of
 `GET /filings`, the `low_stock` count of the dashboard and the `expiring` count of batches (both 0 without access to
-Inventory; heavier, so the app asks only on navigation).
+Inventory; heavier, so the app asks only on navigation), plus `hr_documents: {expiring, pending}` for owners and
+admins who reach People ([PEOPLE.md](PEOPLE.md#expiry-reminders)).
 Viewer and above (employees and cashiers get `403`); a read API token sees the token owner's tasks.
 
 ## AI tools (in-app assistant and MCP)

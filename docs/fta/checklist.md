@@ -151,9 +151,10 @@ the software operates?"**
 functions and modules?"**
 
 - **Answer: Yes.** Each membership has one of six roles: owner, admin, accountant, viewer, and the
-  restricted cashier (point of sale only) and employee (own expense claims only). On top of the role, an
-  owner or admin sets each member's access to each of 13 functional areas (sales, purchases, inventory,
-  point of sale, CRM, projects, bank, accounting, tax, payroll, reports, settings, team): full, view only
+  restricted cashier (point of sale only) and employee (own expense claims, time and HR record only). On top
+  of the role, an owner or admin sets each member's access to each of 15 functional areas (sales, purchases,
+  inventory, point of sale, CRM, projects, bank, accounting, tax, people (HR), payroll, time and attendance,
+  reports, settings, team): full, view only
   or no access. Access is only narrowed below the role, with one explicit grant: an owner or admin can
   give an accountant or a viewer the payroll totals in their books (never employees, pay or runs, which
   stay owner and admin only). Owners are never restricted and only an owner restricts an admin. The server checks the role and the area on every request, including

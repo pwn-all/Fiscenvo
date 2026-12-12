@@ -1573,7 +1573,7 @@ impl Default for RecurringData {
 }
 
 /// Calendar date `months` after `d`, clamped to the month's last day (31 Jan + 1 month = 28/29 Feb).
-fn add_months(d: Date, months: u32) -> Option<Date> {
+pub(crate) fn add_months(d: Date, months: u32) -> Option<Date> {
     let total = d.year() * 12 + (u8::from(d.month()) as i32 - 1) + months as i32;
     let month = Month::try_from((total.rem_euclid(12) + 1) as u8).ok()?;
     let year = total.div_euclid(12);

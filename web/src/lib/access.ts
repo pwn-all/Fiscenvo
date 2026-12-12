@@ -1,10 +1,10 @@
 // Access per area (docs/SECURITY-MODEL.md "Access per area"; backend/src/access.rs). The server enforces it;
 // the app uses the same areas to hide what a member cannot reach and the edit actions of view-only areas.
-export type Area = 'sales' | 'purchases' | 'inventory' | 'pos' | 'crm' | 'projects' | 'bank' | 'accounting' | 'tax' | 'payroll' | 'attendance' | 'reports' | 'settings' | 'team';
+export type Area = 'sales' | 'purchases' | 'inventory' | 'pos' | 'crm' | 'projects' | 'bank' | 'accounting' | 'tax' | 'people' | 'payroll' | 'attendance' | 'reports' | 'settings' | 'team';
 // `totals` exists for payroll only: an accountant's or a viewer's grant of payroll totals in their books.
 export type Level = 'none' | 'totals' | 'view' | 'full';
 
-export const AREAS: Area[] = ['sales', 'purchases', 'inventory', 'pos', 'crm', 'projects', 'bank', 'accounting', 'tax', 'payroll', 'attendance', 'reports', 'settings', 'team'];
+export const AREAS: Area[] = ['sales', 'purchases', 'inventory', 'pos', 'crm', 'projects', 'bank', 'accounting', 'tax', 'people', 'payroll', 'attendance', 'reports', 'settings', 'team'];
 export const LEVELS: Level[] = ['none', 'view', 'full'];
 
 // The first path segment after /c/{cid}/ → its area. Settings is not here: its page keeps a member's own
@@ -36,6 +36,8 @@ const PAGES: Record<string, Area> = {
 	justify: 'bank',
 	tax: 'tax',
 	accounting: 'accounting',
+	people: 'people',
+	recruitment: 'people',
 	payroll: 'payroll',
 	reports: 'reports',
 	team: 'team'
@@ -69,10 +71,10 @@ export function areasOf(path: string): Area[] {
 	return own ? [own, ...(ALSO[sub ? `${seg}/` : seg] ?? [])] : [];
 }
 
-/** Whether a member sees every area, as whole-company copies need (`access::route_scope`): payroll and attendance
- * closed by an accountant's or a viewer's role are not restrictions (`access::split`), so only an admin's count. */
+/** Whether a member sees every area, as whole-company copies need (`access::route_scope`): payroll, people and
+ * attendance closed by an accountant's or a viewer's role are not restrictions (`access::split`), so only an admin's count. */
 export const seesAll = (level: (a: Area) => Level, admin: boolean) =>
-	AREAS.every((a) => level(a) !== 'none' || ((a === 'payroll' || a === 'attendance') && !admin));
+	AREAS.every((a) => level(a) !== 'none' || ((a === 'payroll' || a === 'people' || a === 'attendance') && !admin));
 
 /** The levels an owner or admin can choose for an area: the role's own, then everything below it; payroll
  * closed by the role (accountant, viewer) can be raised to its totals in the books. */

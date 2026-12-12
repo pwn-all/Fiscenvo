@@ -59,6 +59,7 @@ import * as asp from './modules/asp.ts';
 import * as suppliers from './modules/suppliers.ts';
 import * as attendance from './modules/attendance.ts';
 import * as lots from './modules/lots.ts';
+import * as people from './modules/people.ts';
 
 export const en = {
 	...coreEn,
@@ -118,6 +119,7 @@ export const en = {
 	...suppliers.en,
 	...attendance.en,
 	...lots.en,
+	...people.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -182,4 +184,5 @@ export const ar: Record<Key, string> = {
 	...suppliers.ar,
 	...attendance.ar,
 	...lots.ar,
+	...people.ar,
 };

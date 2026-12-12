@@ -5,8 +5,8 @@ pub mod agent;
 pub mod ai;
 pub mod alerts;
 pub mod asp;
-pub mod attendance;
 pub mod assembly;
+pub mod attendance;
 pub mod auth;
 pub mod backup;
 pub mod bank;
@@ -51,6 +51,7 @@ pub mod passkeys;
 pub mod payments;
 pub mod payroll;
 pub mod pdf;
+pub mod people;
 pub mod pint_ae;
 pub mod plugins;
 pub mod portal;
@@ -60,6 +61,7 @@ pub mod projects;
 pub mod purchasing;
 pub mod qfzp;
 pub mod recovery;
+pub mod recruit;
 pub mod registry;
 pub mod reports;
 pub mod revisions;
@@ -353,6 +355,12 @@ async fn housekeeping_round(st: &AppState) {
         Ok(n) => tracing::info!("deleted {n} chat(s) older than 90 days"),
         Err(e) => tracing::warn!("chat purge failed: {e:?}"),
     }
+    // Rejected applicants past the company's retention period (docs/PEOPLE.md, UAE PDPL Art. 5(7)).
+    match recruit::purge(&st.db).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("deleted {n} rejected applicant(s) past their retention period"),
+        Err(e) => tracing::warn!("applicant purge failed: {e:?}"),
+    }
     match trash::purge(&st.db).await {
         Ok(0) => {}
         Ok(n) => tracing::info!("purged {n} item(s) older than 30 days from the trash"),
@@ -362,6 +370,11 @@ async fn housekeeping_round(st: &AppState) {
         Ok(0) => {}
         Ok(n) => tracing::info!("sent {n} tax deadline reminder(s)"),
         Err(e) => tracing::warn!("reminders failed: {e:?}"),
+    }
+    match people::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} employee document expiry reminder(s)"),
+        Err(e) => tracing::warn!("document expiry reminders failed: {e:?}"),
     }
     match contracts::send_reminders(st).await {
         Ok(0) => {}

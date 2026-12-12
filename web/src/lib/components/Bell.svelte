@@ -20,7 +20,7 @@
 	type BellTask = Task & { customer_name?: string | null; deal_title?: string | null };
 	let tasks = $state<BellTask[]>([]);
 	type ToInvoice = { count: number; overdue: number };
-	let server = $state<{ notices: Notice[]; low_stock: number; expiring: number; to_invoice?: ToInvoice | null }>({ notices: [], low_stock: 0, expiring: 0 });
+	let server = $state<{ notices: Notice[]; low_stock: number; expiring: number; to_invoice?: ToInvoice | null; hr?: { expiring: number; pending: number } | null }>({ notices: [], low_stock: 0, expiring: 0 });
 	const read = () => dismissedNotices(cid); // mounted once per company ({#key cid} in the layout)
 	let hidden = $state<string[]>(read());
 	let now = $state(Date.now());
@@ -31,11 +31,11 @@
 
 	async function refresh(notices: boolean) {
 		try {
-			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number; expiring?: number; to_invoice?: ToInvoice | null }>(
+			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number; expiring?: number; to_invoice?: ToInvoice | null; hr_documents?: { expiring: number; pending: number } | null }>(
 				`/api/companies/${cid}/notifications${notices ? '?notices=true' : ''}`
 			);
 			tasks = r.tasks;
-			if (r.notices) server = { notices: r.notices, low_stock: r.low_stock ?? 0, expiring: r.expiring ?? 0, to_invoice: r.to_invoice };
+			if (r.notices) server = { notices: r.notices, low_stock: r.low_stock ?? 0, expiring: r.expiring ?? 0, to_invoice: r.to_invoice, hr: r.hr_documents };
 		} catch {
 			// Offline or a passing error: the bell keeps what it showed.
 		}
@@ -69,6 +69,10 @@
 			lowStockNotice(server.low_stock, today(), `/c/${cid}/inventory?tab=reorder`, t('stk.view_reorder')),
 			toInvoiceNotice(server.to_invoice, today(), `/c/${cid}/deliveries?filter=to_invoice`, t('dlv.view_to_invoice')),
 			expiringNotice(server.expiring, today(), `/c/${cid}/inventory?tab=lots`, t('lot.view_expiring')),
+			// Employee documents (People, docs/PEOPLE.md): expiring within the reminder window, and uploads to approve.
+			...(['expiring', 'pending'] as const).map((k): Notice | null =>
+				server.hr?.[k] ? { code: `hr_${k}`, date: today(), n: server.hr[k], href: `/c/${cid}/people?tab=documents`, cta: t('hr.view_documents'), key: `hr_${k}:${today()}:${server.hr[k]}`, tone: k === 'expiring' ? 'warn' : 'info' } : null
+			),
 			...server.notices
 		].filter((n): n is Notice => n !== null && !hidden.includes(noticeId(n)))
 	);

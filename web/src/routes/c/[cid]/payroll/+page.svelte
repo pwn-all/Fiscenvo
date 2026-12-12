@@ -234,7 +234,8 @@
 	const left = (e: Employee) => !!e.end_date && e.end_date < today();
 
 	// --- Gratuity and settings --------------------------------------------------------------------
-	let asOf = $state(today());
+	// People's offboarding links here with the last working day (final settlement).
+	let asOf = $state(page.url.searchParams.get('as_of') || today());
 	function loadGratuity() {
 		load<Gratuity>(`/payroll/gratuity?as_of=${asOf}`, (v) => (gratuity = v));
 	}
@@ -334,7 +335,7 @@
 										</span>
 										<span class="stack tight end">
 											<span class="num">{money(e.fixed_monthly)}</span>
-											<span class="badge {left(e) ? '' : 'ok'}">{left(e) ? t('prl.left') : t('prl.active')}</span>
+											{#if !e.payroll_ready}<span class="badge info">{t('hr.pay_missing')}</span>{:else}<span class="badge {left(e) ? '' : 'ok'}">{left(e) ? t('prl.left') : t('prl.active')}</span>{/if}
 										</span>
 										<Icon name="chevron" size={18} />
 									</button>

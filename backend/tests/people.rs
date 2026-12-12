@@ -1,0 +1,552 @@
+//! People (HR) and recruitment end to end (docs/PEOPLE.md): HR profiles kept apart from pay, the org chart,
+//! employee self-service that never reaches anyone else, UAE documents with expiry reminders and approvals,
+//! the careers page (file checks, consent, a honeypot and the rate limit), the applicant pipeline with
+//! interview and rejection emails, hiring into a profile, the retention purge and key rotation.
+//! `DATABASE_URL_TEST=postgres://… cargo test --test people`.
+mod common;
+
+use axum::http::StatusCode;
+use base64::Engine;
+use common::{Browser, fake_smtp, test_config, verify_email, wait_mail};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+use time::Duration;
+
+const PW: &str = "correct horse battery staple";
+
+fn id(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_string()
+}
+
+fn pdf(body: &[u8]) -> String {
+    let mut b = b"%PDF-1.7\n".to_vec();
+    b.extend_from_slice(body);
+    format!("data:application/pdf;base64,{}", base64::engine::general_purpose::STANDARD.encode(b))
+}
+
+fn field(err: &Value, name: &str) -> Option<String> {
+    err["fields"][name].as_str().map(str::to_string)
+}
+
+#[tokio::test]
+async fn people_and_recruitment_end_to_end() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let state = AppState::new(db.clone(), cfg);
+    let app = app(state.clone());
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let today = fiscenvo::invoices::today();
+    let day = |n: i64| (today + Duration::days(n)).to_string();
+
+    let ceo_email = format!("ceo-{run}@people.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &ceo_email, PW).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": false, "email": "hr@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let p = |t: &str| format!("{base}/{t}");
+    let mut members = Vec::new();
+    for (name, role) in [("Sara", "admin"), ("Omar", "accountant"), ("Ravi", "employee"), ("Lina", "employee")] {
+        let email = format!("{}-{run}@people.ae", name.to_lowercase());
+        let invite = ceo.ok("POST", &p("invitations"), Some(json!({ "email": email, "role": role }))).await;
+        let mut b = Browser::new(&app);
+        b.register(name, &email, PW).await;
+        verify_email(&mut b, &inbox, &email).await;
+        b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+        members.push(b);
+    }
+    let [mut sara, mut omar, mut ravi, mut lina] = members.try_into().ok().unwrap();
+    let uids = ceo.ok("GET", &p("members"), None).await;
+    let uid = |name: &str| {
+        uids["members"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap()["user_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // --- People and Payroll are separate areas ----------------------------------------------------------
+    // An HR manager: an admin with payroll closed (only an owner restricts an admin).
+    ceo.ok("PUT", &p(&format!("members/{}/access", uid("Sara"))), Some(json!({ "access": { "payroll": "none" } })))
+        .await;
+    assert_eq!(omar.call("GET", &p("people"), None).await.0, StatusCode::FORBIDDEN, "accountants see no HR data");
+    assert_eq!(omar.call("GET", &p("recruitment/applicants"), None).await.0, StatusCode::FORBIDDEN);
+    let head = sara
+        .ok(
+            "POST",
+            &p("people"),
+            Some(json!({ "name": "Khalid Head", "nationality": "AE", "joining_date": "2020-01-05", "designation": "General Manager",
+                         "department": "Management", "contract_type": "full_time", "notice_days": 90 })),
+        )
+        .await;
+    assert!(head.get("basic").is_none() && head.get("iban").is_none(), "People shows no pay: {head}");
+    assert_eq!(head["payroll_ready"], false);
+    let (status, err) = sara.call("GET", &p("employees"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
+    // Contract terms follow the Labour Law (probation six months at most, notice 30 to 90 days).
+    let (status, err) = sara
+        .call(
+            "POST",
+            &p("people"),
+            Some(
+                json!({ "name": "X", "nationality": "IN", "joining_date": "2026-01-01", "probation_end": "2026-07-15",
+                         "notice_days": 14 }),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field(&err, "probation_end").as_deref(), Some("probation_too_long"), "{err}");
+    assert_eq!(field(&err, "notice_days").as_deref(), Some("out_of_range"));
+    let ravi_p = sara
+        .ok(
+            "POST",
+            &p("people"),
+            Some(json!({ "name": "Ravi Kumar", "nationality": "IN", "joining_date": day(-400), "designation": "Accountant",
+                         "department": "Finance", "manager_id": id(&head), "work_email": "ravi@falcon.ae",
+                         "probation_end": day(-300), "user_id": uid("Ravi"),
+                         "checklist": [{ "kind": "onboarding", "title": "Laptop and email", "done": true }],
+                         "assets": [{ "kind": "laptop", "description": "ThinkPad T14", "serial": "PF-123", "assigned_on": day(-400) }] })),
+        )
+        .await;
+    let lina_p = sara
+        .ok(
+            "POST",
+            &p("people"),
+            Some(json!({ "name": "Lina Haddad", "nationality": "JO", "joining_date": day(-30), "designation": "Clerk",
+                         "department": "Finance", "manager_id": id(&ravi_p), "user_id": uid("Lina") })),
+        )
+        .await;
+    let (status, err) = sara
+        .call(
+            "PUT",
+            &p(&format!("people/{}", id(&lina_p))),
+            Some(json!({ "name": "Lina Haddad", "nationality": "JO",
+            "joining_date": day(-30), "user_id": uid("Ravi") })),
+        )
+        .await;
+    assert_eq!((status, field(&err, "user_id").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("taken")));
+    // The login link decides whose record self-service and the clock show: a write token edits the profile
+    // but needs the full scope to change the link (as `PUT attendance/people/:id`).
+    ceo.ok("PUT", &p("ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let write = ceo
+        .ok("POST", &p("tokens"), Some(json!({ "name": "HR sync", "scope": "write", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lina_path = p(&format!("people/{}", id(&lina_p)));
+    let by_token = |body: &Value| {
+        axum::http::Request::builder()
+            .method("PUT")
+            .uri(&lina_path)
+            .header("authorization", format!("Bearer {write}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", common::random_ip())
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    };
+    let mut lina_in = json!({ "name": "Lina Haddad", "nationality": "JO", "joining_date": day(-30), "designation": "Clerk",
+                              "department": "Finance", "manager_id": id(&ravi_p), "user_id": uid("Lina") });
+    assert_eq!(tower::ServiceExt::oneshot(app.clone(), by_token(&lina_in)).await.unwrap().status(), StatusCode::OK);
+    lina_in["user_id"] = Value::Null;
+    assert_eq!(
+        tower::ServiceExt::oneshot(app.clone(), by_token(&lina_in)).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // The org chart, and no loops.
+    let chart = sara.ok("GET", &p("people/org-chart"), None).await;
+    let top = chart["roots"].as_array().unwrap();
+    assert_eq!(top.len(), 1, "{chart}");
+    assert_eq!(top[0]["name"], "Khalid Head");
+    assert_eq!(top[0]["reports"][0]["name"], "Ravi Kumar");
+    assert_eq!(top[0]["reports"][0]["reports"][0]["name"], "Lina Haddad");
+    let mut looped = head.clone();
+    looped["manager_id"] = json!(id(&lina_p));
+    let (status, err) = sara.call("PUT", &p(&format!("people/{}", id(&head))), Some(looped)).await;
+    assert_eq!((status, field(&err, "manager_id").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("cycle")));
+
+    // Payroll keeps the pay; neither side overwrites the other's fields. A pay run waits for the pay.
+    let (status, err) = ceo.call("POST", &p("payroll/runs"), Some(json!({ "month": &day(0)[..7] }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("payroll_details_missing")), "{err}");
+    let row = json!({ "employee_id": id(&ravi_p), "basic": "9000" });
+    let checked = ceo
+        .ok("POST", &p("payroll/import"), Some(json!({ "month": &day(0)[..7], "dry_run": true, "rows": [row] })))
+        .await;
+    assert_eq!(checked["rows"][0]["errors"]["employee"], "payroll_details_missing", "{checked}");
+    let mut pay = ceo.ok("GET", &p(&format!("employees/{}", id(&ravi_p))), None).await;
+    assert_eq!(pay["payroll_ready"], false);
+    for (k, v) in [
+        ("person_id", "12345678"),
+        ("routing_code", "803320101"),
+        ("iban", "AE070331234567890123456"),
+        ("basic", "9000"),
+    ] {
+        pay[k] = json!(v);
+    }
+    let pay = ceo.ok("PUT", &p(&format!("employees/{}", id(&ravi_p))), Some(pay)).await;
+    assert_eq!(pay["payroll_ready"], true);
+    let mut hr = sara.ok("GET", &p(&format!("people/{}", id(&ravi_p))), None).await;
+    assert_eq!((hr["department"].as_str(), hr["person_id"].as_str()), (Some("Finance"), Some("12345678")));
+    hr["designation"] = json!("Senior Accountant");
+    sara.ok("PUT", &p(&format!("people/{}", id(&ravi_p))), Some(hr)).await;
+    let pay = ceo.ok("GET", &p(&format!("employees/{}", id(&ravi_p))), None).await;
+    assert_eq!((pay["basic"].as_str(), pay["designation"].as_str()), (Some("9000"), Some("Senior Accountant")));
+
+    // --- Documents: HR adds them, the employee renews one, HR approves ------------------------------------
+    let docs = |e: &Value| p(&format!("people/{}/documents", id(e)));
+    let passport = sara
+        .ok("POST", &docs(&ravi_p), Some(json!({ "kind": "passport", "number": "Z1234567", "issued_on": day(-3000),
+                                                  "expires_on": day(20), "file": pdf(b"passport scan"), "filename": "passport.pdf" })))
+        .await;
+    assert_eq!((passport["status"].as_str(), passport["days_left"].as_i64()), (Some("current"), Some(20)));
+    sara.ok(
+        "POST",
+        &docs(&ravi_p),
+        Some(json!({ "kind": "residence_visa", "number": "201/2025/123", "expires_on": day(70) })),
+    )
+    .await;
+    let old_eid = sara
+        .ok(
+            "POST",
+            &docs(&ravi_p),
+            Some(json!({ "kind": "emirates_id", "number": "784-1990-1234567-1",
+                                                              "expires_on": day(-3) })),
+        )
+        .await;
+    let (status, err) =
+        sara.call("POST", &docs(&ravi_p), Some(json!({ "kind": "visa", "expires_on": "tomorrow" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (field(&err, "kind").as_deref(), field(&err, "expires_on").as_deref()),
+        (Some("invalid"), Some("invalid_date"))
+    );
+
+    // Self-service: their own record only.
+    let me = ravi.ok("GET", &p("people/me"), None).await;
+    assert_eq!((me["name"].as_str(), me["manager_name"].as_str()), (Some("Ravi Kumar"), Some("Khalid Head")));
+    assert!(me.get("basic").is_none() && me["documents"].as_array().unwrap().len() == 3, "{me}");
+    let me = ravi
+        .ok(
+            "PUT",
+            &p("people/me"),
+            Some(json!({ "phone": "+971501234567", "emergency_name": "Priya", "emergency_phone": "+919800000000" })),
+        )
+        .await;
+    assert_eq!(me["personal"]["emergency_name"], "Priya");
+    assert_eq!(me["department"], "Finance", "the employee cannot change HR fields, only their contacts");
+    for (method, path) in [
+        ("GET", p("people")),
+        ("GET", p(&format!("people/{}", id(&lina_p)))),
+        ("GET", p(&format!("people/{}", id(&ravi_p)))),
+        ("GET", p("people/documents")),
+        ("GET", p(&format!("people/documents/{}/file", id(&passport)))),
+        ("POST", p(&format!("people/documents/{}/approve", id(&passport)))),
+        ("GET", p("recruitment/applicants")),
+        ("GET", p("employees")),
+    ] {
+        assert_eq!(ravi.call(method, &path, Some(json!({}))).await.0, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    let (status, _) = ravi
+        .call("POST", &p("people/me/documents"), Some(json!({ "kind": "emirates_id", "expires_on": day(700) })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "an upload needs the file");
+    let renewed = ravi
+        .ok(
+            "POST",
+            &p("people/me/documents"),
+            Some(json!({ "kind": "emirates_id", "number": "784-1990-1234567-1",
+                                                           "expires_on": day(700), "file": pdf(b"new id card") })),
+        )
+        .await;
+    assert_eq!(renewed["status"], "pending");
+    assert_eq!(
+        ravi.call("GET", &p(&format!("people/me/documents/{}/file", id(&renewed))), None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        lina.call("GET", &p(&format!("people/me/documents/{}/file", id(&renewed))), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(lina.ok("GET", &p("people/me"), None).await["documents"], json!([]), "Lina sees only her own");
+    let mut unlinked = Browser::new(&app);
+    let email = format!("noor-{run}@people.ae");
+    let invite = ceo.ok("POST", &p("invitations"), Some(json!({ "email": email, "role": "employee" }))).await;
+    unlinked.register("Noor", &email, PW).await;
+    verify_email(&mut unlinked, &inbox, &email).await;
+    unlinked.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let (status, err) = unlinked.call("GET", &p("people/me"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::NOT_FOUND, Some("no_profile")));
+
+    // The bell and the expiry report.
+    let bell = sara.ok("GET", &p("notifications?notices=true"), None).await;
+    assert_eq!(
+        bell["hr_documents"],
+        json!({ "expiring": 2, "pending": 1 }),
+        "the passport and the expired ID (60 days)"
+    );
+    assert!(omar.ok("GET", &p("notifications?notices=true"), None).await["hr_documents"].is_null());
+    let report = sara.ok("GET", &p("people/documents"), None).await;
+    let kinds: Vec<&str> = report.as_array().unwrap().iter().map(|d| d["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["emirates_id", "passport", "residence_visa", "emirates_id"], "soonest first, the upload last");
+    assert_eq!(report[0]["employee_name"], "Ravi Kumar");
+    sara.ok("POST", &p(&format!("people/documents/{}/approve", id(&renewed))), None).await;
+    let (status, _) = sara.call("POST", &p(&format!("people/documents/{}/approve", id(&renewed))), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "decided once");
+    let status_of = async |doc: &Value| -> String {
+        sqlx::query_scalar("SELECT status FROM employee_documents WHERE id = $1::uuid")
+            .bind(id(doc))
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(status_of(&old_eid).await, "replaced", "the renewed card replaces the expired one");
+
+    // Reminders: once per stage, by email to owners and admins, from the hourly housekeeping (no key).
+    let reminded = async |doc: &Value| -> Option<i32> {
+        sqlx::query_scalar("SELECT reminded FROM employee_documents WHERE id = $1::uuid")
+            .bind(id(doc))
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    // Other companies in the test database get their own reminders: count this company's only.
+    let ours = || -> Vec<String> {
+        let raw = inbox.lock().unwrap().clone();
+        raw.iter()
+            .filter(|m| m.contains(&ceo_email))
+            .map(|m| common::decode_mail(m))
+            .filter(|m| m.contains("employee document(s)"))
+            .collect()
+    };
+    fiscenvo::people::send_reminders(&state).await.unwrap();
+    for _ in 0..100 {
+        if !ours().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mail = ours().pop().expect("a reminder email");
+    assert!(mail.contains("1 employee document(s)") && !mail.contains("Ravi") && !mail.contains("Z1234567"), "{mail}");
+    assert_eq!(reminded(&passport).await, Some(30), "20 days left: the 30-day stage");
+    fiscenvo::people::send_reminders(&state).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(ours().len(), 1, "never twice for the same stage");
+    // A configured 90-day stage reaches the visa (70 days left).
+    let mut settings = sara.ok("GET", &p("people/settings"), None).await;
+    settings["reminder_days"] = json!([30, 90, 7]);
+    let settings = sara.ok("PUT", &p("people/settings"), Some(settings)).await;
+    assert_eq!(settings["reminder_days"], json!([90, 30, 7]));
+    fiscenvo::people::send_reminders(&state).await.unwrap();
+    let visa_reminded: Option<i32> = sqlx::query_scalar(
+        "SELECT reminded FROM employee_documents WHERE employee_id = $1::uuid AND kind = 'residence_visa'",
+    )
+    .bind(id(&ravi_p))
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(visa_reminded, Some(90));
+    // A leaver's documents stop reminding and leave the bell.
+    let mut hr = sara.ok("GET", &p(&format!("people/{}", id(&ravi_p))), None).await;
+    hr["end_date"] = json!(day(10));
+    hr["checklist"] = json!([{ "kind": "offboarding", "title": "Final settlement", "settlement": true }]);
+    let hr = sara.ok("PUT", &p(&format!("people/{}", id(&ravi_p))), Some(hr)).await;
+    assert_eq!(hr["checklist"][0]["settlement"], true);
+    assert_eq!(reminded(&passport).await, Some(0));
+    assert_eq!(sara.ok("GET", &p("notifications?notices=true"), None).await["hr_documents"]["expiring"], 0);
+
+    // --- Recruitment ---------------------------------------------------------------------------------------
+    let job = sara
+        .ok(
+            "POST",
+            &p("recruitment/jobs"),
+            Some(json!({ "title": "Accountant", "department": "Finance", "location": "Dubai", "contract_type": "full_time",
+                         "description": "IFRS, VAT returns.", "status": "open" })),
+        )
+        .await;
+    let draft = sara.ok("POST", &p("recruitment/jobs"), Some(json!({ "title": "Driver", "status": "draft" }))).await;
+    let careers = sara.ok("POST", &p("recruitment/careers"), None).await;
+    let link = careers["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+    let mut visitor = Browser::new(&app);
+    let page = visitor.ok("GET", &format!("/api/careers/{link}"), None).await;
+    assert_eq!(page["company"], "Falcon Trading LLC");
+    assert_eq!(page["jobs"].as_array().unwrap().len(), 1, "only open positions: {page}");
+    assert_eq!(page["retention_days"], 180);
+    let apply = format!("/api/careers/{link}/apply");
+    let form = |cv: String| {
+        json!({ "job_id": id(&job), "name": "Mariam Khan", "email": format!("mariam-{run}@example.ae"),
+                "phone": "+971501112233", "message": "Five years in audit.", "cv": cv, "cv_name": "cv.pdf", "consent": true })
+    };
+    let count = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM applicants WHERE company_id = $1::uuid")
+            .bind(&cid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let mut no_consent = form(pdf(b"cv"));
+    no_consent["consent"] = json!(false);
+    let (status, err) = visitor.call("POST", &apply, Some(no_consent)).await;
+    assert_eq!((status, field(&err, "consent").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let exe =
+        format!("data:application/pdf;base64,{}", base64::engine::general_purpose::STANDARD.encode(b"MZ\x90\0evil"));
+    let (status, err) = visitor.call("POST", &apply, Some(form(exe))).await;
+    assert_eq!((status, field(&err, "cv").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_file")));
+    let (status, err) = visitor.call("POST", &apply, Some(form(pdf(&vec![b' '; 3 * 1024 * 1024])))).await;
+    assert_eq!((status, field(&err, "cv").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_large")));
+    let mut bot = form(pdf(b"cv"));
+    bot["website"] = json!("http://spam.example");
+    assert_eq!(visitor.call("POST", &apply, Some(bot)).await.0, StatusCode::ACCEPTED);
+    assert_eq!(count().await, 0, "the honeypot stores nothing");
+    assert_eq!(visitor.call("POST", &apply, Some(form(pdf(b"Mariam's CV")))).await.0, StatusCode::ACCEPTED);
+    let (status, _) = visitor.call("POST", &apply, Some(form(pdf(b"again")))).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "five tries an hour from one address");
+    let mut other = Browser::new(&app);
+    let mut second = form(pdf(b"Omar's CV"));
+    (second["name"], second["email"]) = (json!("Omar Saleh"), json!(format!("omar-{run}@example.ae")));
+    assert_eq!(other.call("POST", &apply, Some(second.clone())).await.0, StatusCode::ACCEPTED);
+    let mut closed = second.clone();
+    closed["job_id"] = json!(id(&draft));
+    let (status, err) = other.call("POST", &apply, Some(closed)).await;
+    assert_eq!((status, field(&err, "job_id").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("closed")));
+    let sealed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM applicants WHERE company_id = $1::uuid AND sealed IS NOT NULL")
+            .bind(&cid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(sealed, 2, "sealed to the careers key until a member opens them");
+
+    // The pipeline.
+    let list = sara.ok("GET", &p("recruitment/applicants"), None).await;
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    let mariam = list.iter().find(|a| a["name"] == "Mariam Khan").unwrap().clone();
+    let omar_a = list.iter().find(|a| a["name"] == "Omar Saleh").unwrap().clone();
+    assert_eq!((mariam["stage"].as_str(), mariam["source"].as_str()), (Some("new"), Some("careers")));
+    let a_path = |a: &Value, t: &str| p(&format!("recruitment/applicants/{}{t}", id(a)));
+    let res = tower::ServiceExt::oneshot(sara.app.clone(), sara.request("GET", &a_path(&mariam, "/cv"), "", true))
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["content-disposition"], "attachment", "a CV is never shown inline");
+    let mut edit = sara.ok("GET", &a_path(&mariam, ""), None).await;
+    assert!(edit["consent_at"].is_string());
+    edit["stage"] = json!("nowhere");
+    let (status, err) = sara.call("PUT", &a_path(&mariam, ""), Some(edit.clone())).await;
+    assert_eq!((status, field(&err, "stage").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    edit["stage"] = json!("interview");
+    edit["rating"] = json!(4);
+    edit["offer"] = json!({ "start_date": day(45), "salary": "12000" });
+    let edit = sara.ok("PUT", &a_path(&mariam, ""), Some(edit)).await;
+    assert_eq!((edit["stage"].as_str(), edit["rating"].as_i64()), (Some("interview"), Some(4)));
+    sara.ok("POST", &a_path(&mariam, "/notes"), Some(json!({ "text": "Strong on VAT." }))).await;
+    let at = format!("{}T10:30", day(3));
+    let (status, err) = sara
+        .call(
+            "POST",
+            &a_path(&mariam, "/interviews"),
+            Some(json!({ "at": "soon", "minutes": 45, "interviewers": [uid("Omar")] })),
+        )
+        .await;
+    assert_eq!((status, field(&err, "at").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_date")));
+    let with = sara
+        .ok(
+            "POST",
+            &a_path(&mariam, "/interviews"),
+            Some(json!({ "at": at, "minutes": 45, "location": "Office 12, Business Bay", "interviewers": [uid("Omar")], "notify": true })),
+        )
+        .await;
+    assert_eq!((with["next_interview"].as_str(), with["emailed"].as_i64()), (Some(at.as_str()), Some(2)));
+    assert_eq!(with["notes"][0]["text"], "Strong on VAT.");
+    let invitation = wait_mail(&inbox, "invite you to an interview").await;
+    assert!(invitation.contains("Dear Mariam Khan") && invitation.contains("Office 12, Business Bay"), "{invitation}");
+    assert!(inbox.lock().unwrap().iter().any(|m| m.contains(&format!("To: mariam-{run}@example.ae"))));
+    wait_mail(&inbox, "Interview with Mariam Khan").await;
+    // A stage in use cannot be removed.
+    let mut s = sara.ok("GET", &p("people/settings"), None).await;
+    s["stages"] = json!([{ "id": "new", "name": "New" }, { "id": "offer", "name": "Offer" }]);
+    let (status, err) = sara.call("PUT", &p("people/settings"), Some(s)).await;
+    assert_eq!(
+        (status, field(&err, "stages").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("stage_has_applicants"))
+    );
+
+    // Hire: a prefilled employee profile, without pay.
+    let hired = sara.ok("POST", &a_path(&mariam, "/hire"), Some(json!({ "nationality": "PK" }))).await;
+    let employee = &hired["employee"];
+    assert_eq!(
+        (employee["name"].as_str(), employee["designation"].as_str(), employee["department"].as_str()),
+        (Some("Mariam Khan"), Some("Accountant"), Some("Finance"))
+    );
+    assert_eq!(employee["joining_date"].as_str(), Some(day(45).as_str()), "from the offer");
+    assert_eq!(employee["personal"]["email"].as_str(), Some(format!("mariam-{run}@example.ae").as_str()));
+    assert_eq!(
+        (hired["applicant"]["status"].as_str(), employee["payroll_ready"].as_bool()),
+        (Some("hired"), Some(false))
+    );
+    assert_eq!(hired["applicant"]["employee_id"], employee["id"]);
+    let (status, _) = sara.call("POST", &a_path(&mariam, "/hire"), Some(json!({ "nationality": "PK" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Reject with an email, then the retention purge.
+    let rejected = sara.ok("POST", &a_path(&omar_a, "/reject"), Some(json!({ "notify": true }))).await;
+    assert_eq!((rejected["status"].as_str(), rejected["emailed"].as_bool()), (Some("rejected"), Some(true)));
+    wait_mail(&inbox, "will not take it further").await;
+    let late = sara
+        .ok("POST", &p("recruitment/applicants"), Some(json!({ "name": "Late Applicant", "job_id": id(&job) })))
+        .await;
+    sara.ok("POST", &a_path(&late, "/reject"), Some(json!({}))).await;
+    sqlx::query("UPDATE applicants SET decided_at = now() - interval '181 days' WHERE id = $1::uuid")
+        .bind(id(&omar_a))
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::recruit::purge(&db).await.unwrap();
+    assert_eq!(sara.call("GET", &a_path(&omar_a, ""), None).await.0, StatusCode::NOT_FOUND, "deleted with the CV");
+    assert_eq!(sara.call("GET", &a_path(&late, ""), None).await.0, StatusCode::OK, "rejected today: kept");
+    assert_eq!(sara.call("GET", &a_path(&mariam, ""), None).await.0, StatusCode::OK, "hired: kept");
+    let purged: Option<Value> = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE company_id = $1::uuid AND action = 'recruitment.applicants_purged'",
+    )
+    .bind(&cid)
+    .fetch_optional(&db)
+    .await
+    .unwrap();
+    assert_eq!(purged, Some(json!({ "count": 1 })));
+    sara.ok("DELETE", &a_path(&late, ""), None).await;
+
+    // Unpublished: the page is gone, the link and key stay.
+    sara.ok("DELETE", &p("recruitment/careers"), None).await;
+    assert_eq!(visitor.call("GET", &format!("/api/careers/{link}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // --- Key rotation re-encrypts all of it ---------------------------------------------------------------
+    ceo.ok("POST", &p("rotate-key"), None).await;
+    assert_eq!(ceo.ok("GET", &p(&format!("people/{}", id(&ravi_p))), None).await["assets"][0]["serial"], "PF-123");
+    assert_eq!(ceo.call("GET", &p(&format!("people/documents/{}/file", id(&passport))), None).await.0, StatusCode::OK);
+    assert_eq!(ceo.ok("GET", &a_path(&mariam, ""), None).await["notes"][0]["text"], "Strong on VAT.");
+    assert_eq!(ceo.call("GET", &a_path(&mariam, "/cv"), None).await.0, StatusCode::OK);
+    assert_eq!(ceo.ok("GET", &p("people/settings"), None).await["stages"][2]["id"], "interview");
+    ceo.ok("POST", &p("recruitment/careers"), None).await;
+    let mut third = form(pdf(b"third"));
+    third["email"] = json!(format!("third-{run}@example.ae"));
+    assert_eq!(Browser::new(&app).call("POST", &apply, Some(third)).await.0, StatusCode::ACCEPTED);
+    assert_eq!(
+        ceo.ok("GET", &p("recruitment/applicants"), None).await.as_array().unwrap().len(),
+        2,
+        "opened after rotation"
+    );
+}

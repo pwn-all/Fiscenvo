@@ -22,7 +22,7 @@ Each module documents its own endpoints and behaviour:
 | Time and attendance: schedules, calendar exceptions, clocking, corrections, leave and balances, monthly timesheets, payroll suggestions, reports | [ATTENDANCE.md](ATTENDANCE.md#api) (`/attendance/me`, `/attendance/me/{punch,requests,leave}`, `/attendance/{settings,people/:id,holidays,team,shifts,leave,timesheets,report}`, `POST /payroll/runs/:id/attendance`) |
 | Exchange rates: the Central Bank of the UAE's rate for VAT, the company's provider for the rest | [FX-RATES.md](FX-RATES.md) ([endpoints](#exchange-rates): `GET /fx`, `GET/PUT /fx-settings`, `POST /fx-settings/test`) |
 | CRM (deals, pipeline, tasks due on a day or at a time, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
-| Notification bell: the member's tasks due today or earlier, dashboard notices, deliveries to invoice (`to_invoice: { count, overdue }`), attendance reminders and requests | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`; [ATTENDANCE.md](ATTENDANCE.md#notification-bell)) |
+| Notification bell: the member's tasks due today or earlier, dashboard notices, deliveries to invoice (`to_invoice: { count, overdue }`), attendance reminders and requests, employee documents expiring or to approve (`hr_documents`) | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`; [ATTENDANCE.md](ATTENDANCE.md#notification-bell)) |
 | Importing a CRM from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24, Kommo or CSV | [CRM-IMPORT.md](CRM-IMPORT.md#api) (`/crm/import`, `/crm/import/connect`, `/crm/import/jobs/:id`, `/crm/import/jobs/:id/callback`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
 | Sales orders, delivery notes (proof of delivery, 14-day VAT invoice deadline), deposits (tax invoices for advances) | [SALES-ORDERS.md](SALES-ORDERS.md#api) (`/sales-orders`, `/sales-orders/:id/{status,deliver,invoice,deposit,pdf,share,email,sales}`, `/sales-orders/report?view=open\|backlog\|uninvoiced&format=`, `/quotes/:id/order`, `/delivery-notes`, `/delivery-notes/:id/{deliver,cancel,proof,invoice,pdf,share,email,sales}`) |
@@ -30,6 +30,7 @@ Each module documents its own endpoints and behaviour:
 | Bank accounts (and credit cards) and reconciliation | [BANK.md](BANK.md) (`kind: "card"` accounts, OFX and QIF imports, `{ links: [{ kind: "batch", id }] }` for supplier payment batches) |
 | Suppliers: profiles with bank details, supplier portal, supplier payment batches (ISO 20022 pain.001 and CSV files, maker-checker, remittance advice) | [SUPPLIERS.md](SUPPLIERS.md#api) (`/suppliers`, `/suppliers/:id`, `/suppliers/:id/portal`, `/suppliers/:id/portal/email`, `/payment-batches`, `/payment-batches/bills`, `/payment-batches/settings`, `/payment-batches/:id`, `/payment-batches/:id/{approve,file,mark-sent,email,cancel}`; public `/api/supplier-portal/:id`, `/api/supplier-portal/:id/orders/:po`, `/api/supplier-portal/:id/invoices`) |
 | Payroll and WPS | [PAYROLL.md](PAYROLL.md) (register import: `POST /api/companies/:cid/payroll/import`, `PUT /api/companies/:cid/payroll/import-presets`) |
+| People (HR): employee profiles, org chart, UAE documents with expiry reminders, self-service, checklists, assets; recruitment: positions, careers page, applicant pipeline, hiring, retention | [PEOPLE.md](PEOPLE.md#api) (`/people`, `/people/:id`, `/people/org-chart`, `/people/settings`, `/people/documents`, `/people/me`, `/recruitment/jobs`, `/recruitment/careers`, `/recruitment/applicants`; public `GET /api/careers/:id`, `POST /api/careers/:id/apply`) |
 | Full backup and restore: encrypted zip parts, restore into a new company | [BACKUP.md](BACKUP.md) ([endpoints](#full-backup): `/backup`, `/backup/export`, `/backup/restore`, `/backup/jobs/:id`, `/backup/jobs/:id/parts/:n`, `/backup/jobs/:id/chunks`, `/backup/jobs/:id/run`) |
 | FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`; Excise: `GET …/faf/excise/check`, `GET …/faf/excise`) |
 | Excise Tax: registration, excise goods, designated zones, EX200 return, digital tax stamps | [EXCISE.md](EXCISE.md) (`GET/PUT /excise/settings`, `GET/POST /excise/stamps?q=&item_id=&format=csv\|xlsx\|pdf`, `POST /excise/stamps/override`; returns under `/filings/excise/:start`) |
@@ -306,8 +307,8 @@ The same applies everywhere else, for both:
 An owner or admin can lower a viewer's, accountant's or admin's access to each functional area below
 what their role allows (FTA checklist 2.12; [SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area)).
 Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `bank`, `accounting`, `tax`,
-`payroll`, `attendance`, `reports`, `settings`, `team`. Levels: `full` (the role's own access), `view`, `none`, and
-for an accountant's or a viewer's `payroll` also `totals`.
+`people`, `payroll`, `attendance`, `reports`, `settings`, `team`. Levels: `full` (the role's own access), `view`,
+`none`, and for an accountant's or a viewer's `payroll` also `totals`.
 
 - Restrict-only: a stored level is always below the role's own; `full` and `default` store nothing.
   Owners are never restricted; only an owner restricts an admin; an admin restricts accountants and
@@ -327,7 +328,9 @@ for an accountant's or a viewer's `payroll` also `totals`.
   `purchases`, `accounting`; `/export`, `/import`, `/archive`, `/migrate`, `/custom-reports` and
   `/report-packs` need every area; `/customers/:id/timeline` needs `crm` and `sales`; `/history/:kind/:id`
   the kind's area; `/projects` needs `projects`, `sales` and `purchases` (`/projects/:id/invoice` `sales`,
-  `projects`, `purchases`), time entries, the timer and the timesheet `projects` only. `GET /members` (the
+  `projects`, `purchases`), time entries, the timer and the timesheet `projects` only; `/people` and
+  `/recruitment` need `people` (owner and admin roles only, like payroll), except `/people/me`
+  (self-service, the caller's own record only), which needs no area. `GET /members` (the
   names for pickers) stays readable, as `{user_id, name}` only without the `team` area; invitations,
   revocations, the audit log and the access editor are the `team` area. Plugin buttons and widgets
   (`/plugins/actions`, `/plugins/widgets`, `/plugins/:id/actions/:action`) stay open: the plugin runs with
