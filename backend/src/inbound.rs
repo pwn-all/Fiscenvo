@@ -121,8 +121,10 @@ fn text(n: Option<Node>) -> Option<String> {
     n.and_then(|n| n.text()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+/// An amount, rate or quantity; beyond 10^13 (no real invoice) it counts as unreadable, so the checks'
+/// arithmetic on a hostile document cannot overflow.
 fn amount(n: Option<Node>) -> Option<Decimal> {
-    text(n).and_then(|s| s.parse::<Decimal>().ok())
+    text(n).and_then(|s| s.parse::<Decimal>().ok()).filter(|d| d.abs() <= Decimal::from(10_000_000_000_000_i64))
 }
 
 fn party(n: Option<Node>) -> PartyInfo {
@@ -214,7 +216,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
     let payable = m("PayableAmount").unwrap_or(tax_inclusive - prepaid);
     let rounding = m("PayableRoundingAmount").unwrap_or_default();
     let exchange_rate = amount(at(root, "cac:TaxExchangeRate/cbc:CalculationRate"))
-        .or_else(|| tax_aed.filter(|_| !tax.is_zero()).map(|aed| (aed / tax).round_dp(6)));
+        .or_else(|| tax_aed.and_then(|aed| aed.checked_div(tax)).map(|r| r.round_dp(6)));
 
     let off = |a: Decimal, b: Decimal| (a - b).abs() > Decimal::new(1, 2);
     let mut checks = Vec::new();
@@ -498,8 +500,10 @@ async fn open_pending(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
         let id: Uuid = r.get("id");
         let plain = crypto::open_sealed(&secret, &sealed_aad(ctx.id, id), r.get::<Vec<u8>, _>("sealed").as_slice())?;
         let doc = InboundDoc::new(String::from_utf8_lossy(&plain).into_owned(), None);
+        // Still sealed: another request may have opened it (and someone converted it) since the read above.
         sqlx::query(
-            "UPDATE inbound_invoices SET data = $3, sealed = NULL, status = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+            "UPDATE inbound_invoices SET data = $3, sealed = NULL, status = $4, updated_at = now() \
+             WHERE id = $1 AND company_id = $2 AND sealed IS NOT NULL",
         )
         .bind(id)
         .bind(ctx.id)
@@ -663,7 +667,14 @@ async fn download(
         .doc
         .parsed
         .as_ref()
-        .map_or_else(|| format!("{id}.xml"), |p| format!("{}.xml", p.number.replace(['"', '/', '\\'], "_")));
+        // The supplier's number, as a header-safe name: printable ASCII only.
+        .map_or_else(
+            || format!("{id}.xml"),
+            |p| {
+                let safe = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '/' | '\\');
+                format!("{}.xml", p.number.chars().map(|c| if safe(c) { c } else { '_' }).collect::<String>())
+            },
+        );
     Ok((
         [
             (header::CONTENT_TYPE, "application/xml".to_string()),
@@ -757,7 +768,21 @@ async fn inbox_create(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
 async fn inbox_delete(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
     open_pending(&st, &ctx).await?; // nothing sealed may be left without its key
-    sqlx::query("DELETE FROM inboxes WHERE company_id = $1").bind(ctx.id).execute(&st.db).await?;
+    let mut tx = st.db.begin().await?;
+    // Deliveries hold the inbox `FOR KEY SHARE` while they store: once locked here, any that got the key
+    // has stored its document, and later ones find no inbox.
+    sqlx::query("SELECT 1 FROM inboxes WHERE company_id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+    let sealed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM inbound_invoices WHERE company_id = $1 AND sealed IS NOT NULL)",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if sealed {
+        return Err(AppError::conflict("conflict", "A document arrived meanwhile, try again"));
+    }
+    sqlx::query("DELETE FROM inboxes WHERE company_id = $1").bind(ctx.id).execute(&mut *tx).await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "inbound.inbox_disabled", json!({})).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -783,12 +808,21 @@ async fn receive(State(st): State<AppState>, Path(token): Path<String>, req: Req
     let public: [u8; 32] =
         row.get::<Vec<u8>, _>("public_key").try_into().map_err(|_| AppError::internal("bad inbox key"))?;
     let id = Uuid::now_v7();
+    let mut tx = st.db.begin().await?;
+    // The inbox (with this key) must still exist when the document is stored: see `inbox_delete`.
+    sqlx::query("SELECT 1 FROM inboxes WHERE company_id = $1 AND public_key = $2 FOR KEY SHARE")
+        .bind(company)
+        .bind(public.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
     sqlx::query("INSERT INTO inbound_invoices (id, company_id, source, status, sealed) VALUES ($1, $2, 'inbox', 'received', $3)")
         .bind(id)
         .bind(company)
         .bind(crypto::seal(&public, &sealed_aad(company, id), &bytes)?)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "id": id, "status": "received" }))).into_response())
 }
 
@@ -963,6 +997,22 @@ mod tests {
         );
         let p = parse_ubl(&bad).unwrap();
         assert!(p.checks.contains(&"tax_inclusive".to_string()), "{:?}", p.checks);
+    }
+
+    #[test]
+    fn extreme_amounts_are_unreadable_not_a_panic() {
+        let max = "79228162514264337593543950335";
+        let bad = SAMPLE
+            .replace(
+                "<cbc:TaxableAmount currencyID=\"AED\">1200.00",
+                &format!("<cbc:TaxableAmount currencyID=\"AED\">{max}"),
+            )
+            .replace(
+                "<cbc:Percent>5</cbc:Percent><cac:TaxScheme>",
+                &format!("<cbc:Percent>{max}</cbc:Percent><cac:TaxScheme>"),
+            );
+        let p = parse_ubl(&bad).unwrap(); // the rate check multiplied the two
+        assert_eq!(p.taxes[0].taxable, Decimal::ZERO);
     }
 
     #[test]

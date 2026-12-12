@@ -620,6 +620,18 @@ async fn write_tokens_cannot_send_to_customers() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("insufficient_scope")));
     let (status, updated) = bearer(&app, &full, "PUT", &one, Some(auto)).await;
     assert_eq!((status, updated["auto_send"].as_bool()), (StatusCode::OK, Some(true)), "{updated}");
+
+    // An MCP batch is capped: one request cannot carry thousands of tool listings or calls.
+    let batch: Vec<Value> = (0..21).map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" })).collect();
+    let (status, err) = bearer(&app, &write, "POST", "/mcp", Some(json!(batch))).await;
+    assert_eq!((status, err["error"]["code"].as_i64()), (StatusCode::OK, Some(-32600)), "{err}");
+    let (_, pongs) = bearer(&app, &write, "POST", "/mcp", Some(json!(batch[..20]))).await;
+    assert_eq!(pongs.as_array().map(Vec::len), Some(20));
+
+    // Routes see the path decoded, the scope rules saw it raw: `%61pprove` (approve) is refused, not a write.
+    let escaped = format!("{base}/stock/counts/{}/%61pprove", uuid::Uuid::now_v7());
+    let (status, err) = bearer(&app, &write, "POST", &escaped, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("token_not_allowed")), "{err}");
 }
 
 fn pairs(v: &[(String, String)]) -> Vec<(&str, &str)> {

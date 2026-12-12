@@ -1277,6 +1277,7 @@ dependencies = [
  "unicode-bidi",
  "url",
  "uuid",
+ "wasmparser 0.261.0",
  "webpki-roots 1.0.12",
  "x25519-dalek",
  "zeroize",

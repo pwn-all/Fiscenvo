@@ -407,7 +407,7 @@ fn mt940_line(value: &str) -> Option<Line> {
         ymd(first.get(0..2)?.parse().ok()?, first.get(2..4)?.parse().ok()?, first.get(4..6)?.parse().ok()?)?;
     let mut rest = &first[6..];
     let mut date = value_date;
-    if rest.len() >= 4 && digits(&rest[..4]) {
+    if rest.get(..4).is_some_and(digits) {
         let (m, d): (u8, u8) = (rest[..2].parse().ok()?, rest[2..4].parse().ok()?);
         // The booking date may fall in the next or previous year around New Year.
         let year = value_date.year()
@@ -628,6 +628,7 @@ mod tests {
         assert_eq!((p.lines[1].amount, p.lines[1].reference.as_deref()), (d("-25.50"), None));
         assert_eq!(p.lines[1].description, "MONTHLY FEE ACCOUNT");
         assert_eq!(p.lines[1].balance, Some(d("2024.50")));
+        assert!(mt940_line("261201123éC10,00NTRF").is_none(), "a multi-byte character is no entry date (no panic)");
     }
 
     #[test]

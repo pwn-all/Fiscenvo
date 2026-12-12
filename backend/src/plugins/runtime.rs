@@ -26,6 +26,12 @@ use crate::{AppState, ai, documents, invoices, mail};
 
 /// 64 KiB pages: 32 MiB of linear memory.
 const MEMORY_PAGES: u32 = 512;
+/// Function table elements a module may declare, all tables together (a Rust plugin has a few hundred).
+const TABLE_ELEMENTS: u64 = 100_000;
+/// WebAssembly instructions for a module's start-up code, which runs before the timeout's clock starts...
+const INIT_FUEL: u64 = 100_000_000;
+/// ...and for one call, a backstop to the timeout.
+const CALL_FUEL: u64 = 50_000_000_000;
 /// Wall time of one call, host calls included: the module is stopped when it runs past it, a host call
 /// does not start after it and `http` and `ai` end at it (a background job's 2-minute lease outlives it).
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -206,12 +212,18 @@ async fn compiled(st: &AppState, hash: &str) -> AppResult<Arc<CompiledPlugin>> {
         .await?
         .ok_or_else(AppError::not_found)?;
     let c = tokio::task::spawn_blocking(move || {
+        check_module(&wasm).map_err(extism::Error::msg)?;
         let manifest = extism::Manifest::new([extism::Wasm::data(wasm)])
             .with_memory_max(MEMORY_PAGES)
             .with_timeout(TIMEOUT)
             .disallow_all_hosts();
         CompiledPlugin::new(
-            PluginBuilder::new(manifest).with_wasi(false).with_functions(functions()).with_cache_disabled(),
+            PluginBuilder::new(manifest)
+                .with_wasi(false)
+                .with_functions(functions())
+                .with_cache_disabled()
+                .with_fuel_limit(CALL_FUEL)
+                .with_initialization_fuel_limit(INIT_FUEL),
         )
     })
     .await
@@ -224,6 +236,55 @@ async fn compiled(st: &AppState, hash: &str) -> AppResult<Arc<CompiledPlugin>> {
     }
     cache.insert(hash.to_string(), c.clone());
     Ok(c)
+}
+
+/// Refuses a module that could run or allocate before the sandbox's limits apply: Extism links a module
+/// (instantiating it, with its start function and `_initialize`) before it attaches the memory limit, and
+/// it limits neither tables nor garbage-collected objects. A plugin built with the SDK passes.
+fn check_module(wasm: &[u8]) -> Result<(), String> {
+    use wasmparser::{CompositeInnerType, Encoding, Parser, Payload};
+    let (mut memories, mut table_elements) = (0, 0u64);
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.map_err(|e| e.to_string())? {
+            Payload::Version { encoding: Encoding::Component, .. } => return Err("not a core module".into()),
+            Payload::StartSection { .. } => return Err("a start function is not allowed".into()),
+            Payload::ExportSection(exports) => {
+                for e in exports {
+                    if e.map_err(|e| e.to_string())?.name == "_initialize" {
+                        return Err("an _initialize export is not allowed".into());
+                    }
+                }
+            }
+            Payload::TypeSection(types) => {
+                for group in types {
+                    let group = group.map_err(|e| e.to_string())?;
+                    if group.types().any(|t| !matches!(t.composite_type.inner, CompositeInnerType::Func(_))) {
+                        return Err("only function types are allowed".into());
+                    }
+                }
+            }
+            Payload::MemorySection(section) => {
+                for m in section {
+                    let m = m.map_err(|e| e.to_string())?;
+                    memories += 1;
+                    if memories > 1 || m.memory64 || m.shared || m.initial > u64::from(MEMORY_PAGES) {
+                        return Err(format!("one memory of at most {MEMORY_PAGES} pages is allowed"));
+                    }
+                }
+            }
+            Payload::TableSection(section) => {
+                for t in section {
+                    let max = t.map_err(|e| e.to_string())?.ty.maximum.unwrap_or(u64::MAX);
+                    table_elements = table_elements.saturating_add(max);
+                }
+                if table_elements > TABLE_ELEMENTS {
+                    return Err(format!("tables must declare a maximum, {TABLE_ELEMENTS} elements in all"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Runs `export` of the plugin with JSON `input` in a fresh instance. `lease` (the install's run lock) is
@@ -520,9 +581,12 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
         return Err(denied(&format!("use {perm}")));
     }
     let ctx = &h.ctx;
-    // The member's access applies to these reads as to tools (payments are sales, files purchases).
+    // The member's role and access apply to these reads as to tools (payments are sales, files purchases):
+    // a cashier's till call (`terminal_*`) reads no books.
     let area = if name == "list_payments" { Area::Sales } else { Area::Purchases };
-    if ["list_payments", "list_files", "get_file"].contains(&name) && !ctx.reaches(area, false) {
+    if ["list_payments", "list_files", "get_file"].contains(&name)
+        && (ctx.role < Role::Viewer || !ctx.reaches(area, false))
+    {
         return Err(denied(&format!("{name} with the member's access")));
     }
     match name {
@@ -723,6 +787,27 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn modules_that_run_or_allocate_before_the_limits_are_refused() {
+        let module = |sections: &[&[u8]]| [b"\0asm\x01\0\0\0".as_slice(), &sections.concat()].concat();
+        let initialize = [&[7, 15, 1, 11][..], b"_initialize", &[0, 0]].concat();
+        for (bad, why) in [
+            (module(&[&[8, 1, 0]]), "start"),
+            (module(&[&initialize]), "_initialize"),
+            (module(&[&[1, 4, 1, 0x5e, 0x7f, 0]]), "function types"), // an array type
+            (module(&[&[5, 4, 1, 0, 0x81, 4]]), "memory"),            // 513 pages
+            (module(&[&[5, 5, 2, 0, 1, 0, 1]]), "memory"),            // two memories
+            (module(&[&[4, 4, 1, 0x70, 0, 1]]), "tables"),            // no maximum
+            (module(&[&[4, 7, 1, 0x70, 1, 1, 0x80, 0x89, 0x7a]]), "tables"), // 2,000,000 elements
+        ] {
+            let err = check_module(&bad).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+        assert!(check_module(&module(&[&[4, 5, 1, 0x70, 1, 1, 1], &[5, 3, 1, 0, 17]])).is_ok());
+        assert!(check_module(include_bytes!("../../tests/fixtures/hello.wasm")).is_ok());
+        assert!(check_module(include_bytes!("../../tests/fixtures/probe.wasm")).is_ok());
     }
 
     #[test]

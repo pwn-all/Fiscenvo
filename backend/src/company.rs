@@ -425,7 +425,7 @@ impl CompanyProfile {
             compact(id);
         }
         if self.tin.is_none() {
-            self.tin = self.trn.as_ref().filter(|t| t.len() >= 10).map(|t| t[..10].to_string());
+            self.tin = self.trn.as_deref().and_then(|t| t.get(..10)).map(str::to_string);
         }
         for name in [&mut self.tax_agency_name, &mut self.tax_agent_name] {
             *name = name.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
@@ -800,11 +800,12 @@ async fn put_asp(
     }
     e.opt_text("api_key", &req.api_key, 4096);
     e.finish()?;
-    current.provider = req.provider;
-    current.endpoint_url = req.endpoint_url;
-    if req.api_key.is_some() {
+    // The write-only key goes only to the URL it was given for (like the SMTP password with its host).
+    if req.api_key.is_some() || req.endpoint_url != current.endpoint_url {
         current.api_key = req.api_key;
     }
+    current.provider = req.provider;
+    current.endpoint_url = req.endpoint_url;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE companies SET asp_enc = $2 WHERE id = $1")
         .bind(ctx.id)
@@ -886,6 +887,11 @@ mod tests {
         assert_eq!(p.trn.as_deref(), Some("100123456700003"));
         assert_eq!(p.tin.as_deref(), Some("1001234567"));
         assert_eq!(p.address.emirate.as_deref(), Some("DXB"));
+        // A TRN with a non-ASCII character is refused by validation, not a panic in normalising.
+        let mut q = valid_profile();
+        (q.trn, q.tin) = (Some("123456789أ0".into()), None);
+        q.normalize();
+        assert_eq!(q.tin, None);
         let mut e = Errors::default();
         p.validate(&mut e, "profile.");
         assert!(e.0.is_empty(), "{:?}", e.0);

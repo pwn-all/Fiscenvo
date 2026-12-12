@@ -605,7 +605,7 @@ async fn install(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
         .execute(&mut *tx)
         .await?;
         if done.rows_affected() == 0 {
-            return Err(AppError::conflict("conflict", "The plugin was changed meanwhile, try again"));
+            return Err(changed());
         }
     }
     let rotated = jobs::sync_background(&mut tx, &st, &ctx, id, m, &granted).await?;
@@ -628,6 +628,10 @@ async fn install(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
         }
     }
     Ok((StatusCode::CREATED, Json(install_json(&st, &ctx, &i).await?)).into_response())
+}
+
+fn changed() -> AppError {
+    AppError::conflict("conflict", "The plugin was changed meanwhile, try again")
 }
 
 /// Deletes a package no install uses any more.
@@ -668,12 +672,22 @@ async fn put_permissions(
     }
     let pending: Vec<String> = i.pending.iter().filter(|p| !manifest::held(p, &granted)).cloned().collect();
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE plugin_installs SET granted = $2, pending = $3, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(&granted)
-        .bind(&pending)
-        .execute(&mut *tx)
-        .await?;
+    // Over the install as checked above only: an owner's revocation meanwhile is not granted back.
+    let done = sqlx::query(
+        "UPDATE plugin_installs SET granted = $2, pending = $3, updated_at = now() \
+         WHERE id = $1 AND package_hash = $4 AND granted = $5 AND pending = $6",
+    )
+    .bind(id)
+    .bind(&granted)
+    .bind(&pending)
+    .bind(&i.hash)
+    .bind(&i.granted)
+    .bind(&i.pending)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(changed());
+    }
     let rotated = jobs::sync_background(&mut tx, &st, &ctx, id, &i.manifest, &granted).await?;
     tx.commit().await?;
     let ctx = if rotated { CompanyCtx::load(&st, ctx.auth.clone(), ctx.id).await? } else { ctx };
@@ -728,9 +742,17 @@ async fn put_settings(
         }
     }
     e.finish()?;
-    let mut secrets = open_map(&st, &ctx, id, "secrets").await?;
-    secrets.extend(req.secrets.clone());
     let mut tx = ctx.begin(&st.db).await?;
+    // Read under the row lock: two saves at once each keep the other's new secrets.
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT secrets_enc FROM plugin_installs WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut secrets: Map<String, Value> =
+        enc.map(|d| open_doc(&ctx.dek, "plugin_installs-secrets", id, &d)).transpose()?.unwrap_or_default();
+    secrets.extend(req.secrets.clone());
     sqlx::query("UPDATE plugin_installs SET settings_enc = $2, secrets_enc = $3, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(seal_doc(&ctx.dek, "plugin_installs-settings", id, &req.values))
@@ -779,11 +801,19 @@ async fn kill(
     let granted: Vec<String> =
         i.granted.iter().filter(|g| !manifest::BACKGROUND.contains(&g.as_str())).cloned().collect();
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE plugin_installs SET granted = $2, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(&granted)
-        .execute(&mut *tx)
-        .await?;
+    let done = sqlx::query(
+        "UPDATE plugin_installs SET granted = $2, updated_at = now() \
+         WHERE id = $1 AND package_hash = $3 AND granted = $4",
+    )
+    .bind(id)
+    .bind(&granted)
+    .bind(&i.hash)
+    .bind(&i.granted)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(changed());
+    }
     sqlx::query("DELETE FROM plugin_jobs WHERE install_id = $1 AND state = 'pending'")
         .bind(id)
         .execute(&mut *tx)

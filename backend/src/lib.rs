@@ -127,6 +127,19 @@ impl AppState {
     }
 }
 
+/// A JSON response body of at most `max` bytes (`Null` when longer or not JSON): an endpoint an admin
+/// configured cannot fill the server's memory.
+pub async fn json_capped(mut res: reqwest::Response, max: usize) -> serde_json::Value {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = res.chunk().await {
+        body.extend_from_slice(&chunk);
+        if body.len() > max {
+            return serde_json::Value::Null;
+        }
+    }
+    serde_json::from_slice(&body).unwrap_or_default()
+}
+
 pub fn rfc3339(t: OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
 }

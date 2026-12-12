@@ -282,11 +282,11 @@ pub fn settle(
         if !TENDERS.contains(&t.method.as_str()) || (t.terminal.is_some() && t.method != "card") {
             e.add(format!("payments.{i}.method"), "invalid");
         }
-        if t.amount <= Decimal::ZERO {
+        if t.amount <= Decimal::ZERO || t.amount > Decimal::from(MAX) {
             e.add(format!("payments.{i}.amount"), "out_of_range");
-        } else {
-            e.decimal(&format!("payments.{i}.amount"), t.amount, Decimal::ZERO, Decimal::from(MAX), 2);
+            continue; // no arithmetic on it: it could overflow
         }
+        e.decimal(&format!("payments.{i}.amount"), t.amount, Decimal::ZERO, Decimal::from(MAX), 2);
         let value = match t.currency.as_deref().filter(|c| *c != currency) {
             None => t.amount,
             Some(c) => match rate(c).filter(|_| t.method == "cash" && currency == "AED") {
@@ -2742,6 +2742,8 @@ mod tests {
         assert!(settle(d("10.00"), &[card_usd], "AED", rates).is_err(), "only cash in another currency");
         assert!(settle(d("10.00"), &[Tender { currency: Some("EUR".into()), ..usd("50") }], "AED", rates).is_err());
         assert!(settle(d("10.00"), &[usd("50")], "EUR", rates).is_err(), "foreign cash only on an AED sale");
+        let huge = usd("79228162514264337593543950335");
+        assert!(settle(d("10.00"), &[huge.clone(), huge], "AED", rates).is_err(), "refused, no overflow");
         assert_eq!(
             settle(d("10.00"), &[t("cash", "20")], "USD", rates).unwrap().change,
             d("10.00"),

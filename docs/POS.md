@@ -191,7 +191,9 @@ takes the rate entered for the day it was made, not the one entered since.
 ## Offline sales
 
 The till keeps selling when the network drops: to walk-in customers, for cash (AED or foreign) or a card
-recorded manually. A card terminal, a business buyer, refunds and closing need the network.
+recorded manually. A card terminal, a business buyer, refunds and closing need the network. It opens
+offline only in a browser still signed in: signing out drops the device key and the till's start-up copy,
+so nobody sells offline on a signed-out device (sales still queued stay sealed for the next sign-in).
 
 - **Numbers.** The register's series makes this possible: the till knows its next number (`next_receipt`
   in the session) and keeps numbering in order. A register session belongs to the device that opened it

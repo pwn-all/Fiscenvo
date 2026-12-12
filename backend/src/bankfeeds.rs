@@ -242,7 +242,8 @@ async fn send(
     }
     let res = req.send().await.map_err(|_| Fail::Bridge("provider_unavailable"))?;
     let status = res.status();
-    let v: Value = res.json().await.unwrap_or_default();
+    // A page of transactions is well under this.
+    let v = crate::json_capped(res, 16 * 1024 * 1024).await;
     if status.is_success() { Ok(v) } else { Err(Fail::Bridge(known(v["error"].as_str().unwrap_or_default()))) }
 }
 
@@ -807,7 +808,7 @@ async fn balance_check(st: &AppState, ctx: &CompanyCtx, f: &mut Feed, ext: &str,
     let Ok((book, currency)) = bank::book_balance(st, ctx, app).await else { return Value::Null };
     let same = v["currency"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(&currency));
     json!({ "bank": current, "book": book, "currency": currency, "as_of": v["as_of"],
-            "difference": same.then(|| crate::calc::round2(current - book)) })
+            "difference": same.then(|| current.checked_sub(book).map(crate::calc::round2)).flatten() })
 }
 
 async fn sync(

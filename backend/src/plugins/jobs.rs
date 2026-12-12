@@ -299,6 +299,13 @@ pub async fn revoke_stale(st: &AppState) -> AppResult<u64> {
     .fetch_all(&mut *tx)
     .await?;
     let (tokens, companies): (Vec<Uuid>, Vec<Uuid>) = gone.into_iter().unzip();
+    // Webhook secrets come from the key too: a new grant makes new addresses, and the old ones stop working.
+    sqlx::query(
+        "DELETE FROM plugin_hooks WHERE install_id IN (SELECT install_id FROM plugin_grants WHERE token_id = ANY($1))",
+    )
+    .bind(&tokens)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM api_tokens WHERE id = ANY($1)").bind(&tokens).execute(&mut *tx).await?;
     sqlx::query("UPDATE companies SET rotate_requested = true WHERE id = ANY($1)")
         .bind(&companies)

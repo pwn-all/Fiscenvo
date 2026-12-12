@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -108,7 +107,7 @@ pub fn checked_url(st: &AppState, base: Option<&str>, path: &str) -> AppResult<r
 /// HTML error page, no `id`) is an `asp_error` and nothing changes, so a retry is safe.
 async fn read_state(res: reqwest::Response, fallback_ref: Option<&str>) -> AppResult<EInvoiceState> {
     let code = res.status();
-    let body: Value = res.json().await.unwrap_or_default();
+    let body = crate::json_capped(res, 1024 * 1024).await;
     let message = body["message"].as_str().map(str::to_string);
     let blank = |r: &&str| !r.trim().is_empty();
     let asp_ref = body["id"].as_str().filter(blank).or(fallback_ref.filter(blank)).map(|r| r.trim().to_string());

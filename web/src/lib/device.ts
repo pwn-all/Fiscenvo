@@ -58,6 +58,11 @@ export async function newDeviceKey(): Promise<string> {
 	return b64url(await crypto.subtle.exportKey('raw', pair.publicKey));
 }
 
+/** Whether this browser still holds a device key (none after signing out). */
+export async function hasDeviceKey(): Promise<boolean> {
+	return (await loadKey()) !== null;
+}
+
 export async function clearDeviceKey(): Promise<void> {
 	memory = null;
 	try {

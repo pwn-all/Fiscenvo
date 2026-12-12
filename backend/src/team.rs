@@ -166,13 +166,18 @@ async fn cancel_invite(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
+    let mut tx = st.db.begin().await?;
     let role: Option<String> =
         sqlx::query_scalar("DELETE FROM invitations WHERE id = $1 AND company_id = $2 RETURNING role")
             .bind(id)
             .bind(ctx.id)
-            .fetch_optional(&st.db)
+            .fetch_optional(&mut *tx)
             .await?;
     let role = role.and_then(|r| Role::parse(&r)).ok_or_else(AppError::not_found)?;
+    if !can_manage(ctx.role, role) {
+        return Err(AppError::forbidden()); // dropping `tx` rolls the delete back
+    }
+    tx.commit().await?;
     ctx.audit(&st.db, "member.invitation_cancelled", json!({ "role": role.as_str() })).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -304,6 +309,9 @@ async fn revoke(
         return Err(AppError::bad_request("You cannot revoke your own access"));
     }
     let mut tx = st.db.begin().await?;
+    // Locked first, as the rotation below does: a token the member creates meanwhile either commits before
+    // its grant is deleted here or waits and finds the key rotated, never gets the new key.
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
     let role: Option<String> =
         sqlx::query_scalar("DELETE FROM memberships WHERE company_id = $1 AND user_id = $2 RETURNING role")
             .bind(ctx.id)
@@ -338,8 +346,10 @@ async fn regrant(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
     let mut tx = ctx.begin(&st.db).await?;
+    // FOR SHARE: a reset or recovery of the member waits, so the key is sealed to their current public key.
     let public: Vec<u8> = sqlx::query_scalar(
-        "SELECT u.public_key FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.user_id = $2",
+        "SELECT u.public_key FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND m.user_id = $2 FOR SHARE OF u",
     )
     .bind(ctx.id)
     .bind(uid)
@@ -428,12 +438,16 @@ pub(crate) async fn rotate(tx: &mut PgConnection, ctx: &CompanyCtx) -> AppResult
         let uid: Uuid = m.get("user_id");
         let pk: [u8; 32] =
             m.get::<Vec<u8>, _>("public_key").try_into().map_err(|_| AppError::internal("bad public key"))?;
-        sqlx::query("UPDATE memberships SET wrapped_dek = $3 WHERE company_id = $1 AND user_id = $2")
-            .bind(cid)
-            .bind(uid)
-            .bind(crypto::seal(&pk, &member_aad(cid, uid, version), new.as_ref())?)
-            .execute(&mut *tx)
-            .await?;
+        // A reset or recovery of the member meanwhile cleared their key: it stays cleared (wrong public key).
+        sqlx::query(
+            "UPDATE memberships SET wrapped_dek = $3 \
+             WHERE company_id = $1 AND user_id = $2 AND wrapped_dek IS NOT NULL",
+        )
+        .bind(cid)
+        .bind(uid)
+        .bind(crypto::seal(&pk, &member_aad(cid, uid, version), new.as_ref())?)
+        .execute(&mut *tx)
+        .await?;
     }
     let tokens = sqlx::query(
         "SELECT k.token_id, t.public_key FROM token_company_keys k JOIN api_tokens t ON t.id = k.token_id \

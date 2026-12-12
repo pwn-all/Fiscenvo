@@ -1993,7 +1993,7 @@ async fn till(
 async fn a_card_terminal_plugin_serves_a_cashier_at_the_till() {
     let Some(mut w) = world(|_| {}).await else { return };
     let base = w.base.clone();
-    let perms = ["pos.terminal", "net:pay.probe.test", "secrets.store", "customers.write", "email.send"];
+    let perms = ["pos.terminal", "net:pay.probe.test", "secrets.store", "customers.write", "email.send", "files.read"];
     let mut granted = vec!["ui.extend"];
     granted.extend(perms);
     let id = w.install(&probe("1.0.0", &perms), PROBE, &TRUSTED, &granted).await;
@@ -2012,7 +2012,8 @@ async fn a_card_terminal_plugin_serves_a_cashier_at_the_till() {
         &id,
         json!([
             { "fn": "write", "arg": { "op": "create_customer", "input": walk_in } },
-            { "fn": "notify", "arg": { "subject": "Sold", "message": "A sale" } }
+            { "fn": "notify", "arg": { "subject": "Sold", "message": "A sale" } },
+            { "fn": "read", "arg": { "op": "list_files" } }
         ]),
     )
     .await;
@@ -2053,7 +2054,7 @@ async fn a_card_terminal_plugin_serves_a_cashier_at_the_till() {
     assert!(input["now"].as_str().is_some_and(|t| t.ends_with('Z')), "{input}");
     assert_eq!(sent["body"]["token"], json!({ "ok": "tok-1" }), "the plugin's own secret, for a cashier");
     for r in sent["body"]["script"].as_array().unwrap() {
-        assert_eq!(r["error"], "permission_denied", "no write or email for a cashier: {r}");
+        assert_eq!(r["error"], "permission_denied", "no write, email or company files for a cashier: {r}");
     }
 
     // --- Polling: the answer is checked; a card number never gets through -------------------------------
@@ -2347,4 +2348,38 @@ async fn the_till_records_a_terminal_card_only_once_approved() {
     let (status, body) =
         cashier.call("POST", &format!("{pos}/sales"), Some(sale(one, json!([card(c, "105.00")])))).await;
     assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_not_approved")));
+}
+
+#[tokio::test]
+async fn a_grant_under_another_plugin_key_loses_its_webhook_addresses() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let perms = ["jobs.background", "webhooks.receive"];
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&probe("1.0.0", &perms), PROBE, &TRUSTED, &granted).await;
+    let hook =
+        |i: &Value| i["webhooks"][0]["url"].as_str().map(|u| u.trim_start_matches("https://books.test").to_string());
+    let old = hook(&w.owner.ok("GET", &format!("{base}/plugins/{id}"), None).await).unwrap();
+    let post = |path: &str| Request::builder().method("POST").uri(path).body(Body::from("{}")).unwrap();
+    assert_eq!(w.app.clone().oneshot(post(&old)).await.unwrap().status(), StatusCode::ACCEPTED);
+
+    // The grant was made under another PLUGIN_KEY (the operator replaced it): start-up revokes it, and its
+    // webhook secrets (derived from that key) with it.
+    sqlx::query("UPDATE plugin_grants SET key_fp = '\\x00' WHERE install_id = $1::uuid")
+        .bind(&id)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    assert!(fiscenvo::plugins::jobs::revoke_stale(&w.state).await.unwrap() >= 1);
+    let shown = w.owner.ok("GET", &format!("{base}/plugins/{id}"), None).await;
+    assert_eq!((shown["background"].as_bool(), hook(&shown)), (Some(false), None), "{shown}");
+
+    // Granted again: new addresses, and the old one is dead.
+    let again =
+        w.owner.ok("PUT", &format!("{base}/plugins/{id}/permissions"), Some(json!({ "granted": granted }))).await;
+    let new = hook(&again).unwrap();
+    assert_ne!(new, old);
+    assert_eq!(w.app.clone().oneshot(post(&old)).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(w.app.clone().oneshot(post(&new)).await.unwrap().status(), StatusCode::ACCEPTED);
 }

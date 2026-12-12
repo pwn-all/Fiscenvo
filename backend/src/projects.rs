@@ -842,7 +842,8 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             item_type: "S".into(),
             quantity: Decimal::ONE,
             unit_code: "C62".into(),
-            unit_price: if fx.is_zero() { Decimal::ZERO } else { round2(e.data.totals().net_aed / fx) },
+            // A zero or absurdly small rate gives no price here; the invoice's own checks refuse the rate.
+            unit_price: e.data.totals().net_aed.checked_div(fx).map(round2).unwrap_or_default(),
             tax_category: p.data.tax_category.clone(),
             project_id: Some(id),
             ..Default::default()
