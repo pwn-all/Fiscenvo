@@ -28,7 +28,7 @@
 		});
 	});
 
-	// Every decimal field: "100,00" becomes "100.00" when the value is committed (leaving the field or Enter),
+	// Every decimal field: "2,000.00" becomes "2000.00" when the value is committed (leaving the field or Enter),
 	// so the bound state and what the server receives agree with the live totals.
 	function commitDecimal(e: Event) {
 		const el = e.target;

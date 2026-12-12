@@ -934,12 +934,11 @@ test('CRM import strings: every app, kind, field and activity has its words', ()
 	for (const a of ['note', 'call', 'meeting', 'email', 'task']) assert.ok(keys[`crmi.act.${a}`], `crmi.act.${a}`);
 });
 
-test('decimal input: a decimal comma and Arabic-Indic digits read as the server reads them; "1,000" stays invalid', () => {
-	assert.equal(decimalInput('100,00'), '100.00');
-	assert.equal(decimalInput(' -7,5 '), '-7.5');
-	assert.equal(decimalInput('١٠٠٫٥٠'), '100.50');
-	assert.equal(decimalInput('1,000'), '1,000', 'a thousands comma is never read as a decimal');
+test('decimal input: commas are thousands separators and dropped, only "." is the decimal point', () => {
+	assert.equal(decimalInput('2,000.00'), '2000.00');
+	assert.equal(decimalInput('1,234,567.5'), '1234567.5');
+	assert.equal(decimalInput('100,00'), '10000', 'a comma is never a decimal point');
+	assert.equal(decimalInput('١٬٠٠٠٫٥٠'), '1000.50', 'Arabic-Indic digits and separators');
 	assert.equal(decimalInput('100.00'), '100.00');
-	assert.equal(sumAmounts(['100,00', '-60.00']), '40.00', 'cash count difference');
-	assert.equal(sumAmounts(['1,000']), '0.00', 'ambiguous input does not count');
+	assert.equal(sumAmounts(['2,000.00', '-60.00']), '1940.00', 'cash count difference');
 });

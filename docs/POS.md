@@ -26,8 +26,8 @@ Code: `backend/src/pos.rs`, migration `0056_pos.sql`. UI: `web/src/routes/c/[cid
    customer.
 4. **Take payment.** Enter cash received, a card amount, or both (split). The screen shows what is still
    due or the change. With a terminal plugin the card amount goes to the terminal and only its approval is
-   recorded ([Card terminals](#card-terminals)); without one the card is recorded by hand. Amounts accept a
-   decimal comma (`100,00` is read as `100.00`).
+   recorded ([Card terminals](#card-terminals)); without one the card is recorded by hand. In amounts the
+   dot is the decimal point and commas are thousands separators, ignored (`2,000.00` is 2000).
 5. **Print the receipt** (80 mm, English and Arabic) or start the next sale.
 6. **Refund** from a receipt number or from the session's recent receipts. Choose quantities per line and
    pay back in cash or by card. This issues a credit note and a refund receipt.
