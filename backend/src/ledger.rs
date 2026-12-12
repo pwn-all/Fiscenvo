@@ -496,6 +496,19 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     };
     let gross = t.tax_inclusive_aed;
     let net = gross - vat;
+    // Accrual basis (IFRS 15.106): an advance invoiced before the supply is a contract liability (2400), not
+    // revenue; the invoice that deducts it (negative `deposit_id` lines) takes it back out of 2400 and books the
+    // supply's full revenue. On the cash basis an advance is revenue when received, so nothing changes there.
+    let advance: Decimal = -s
+        .doc
+        .input
+        .lines
+        .iter()
+        .zip(&t.lines)
+        .filter(|(l, _)| l.deposit_id.is_some())
+        .map(|(_, lt)| lt.net_aed)
+        .sum::<Decimal>();
+    let accrual_revenue = if s.doc.input.deposit && !agent { acct::DEFERRED_REVENUE } else { revenue };
     let reference = s.number.clone().unwrap_or_default();
     let credit_note = s.kind == "credit_note";
     let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
@@ -504,9 +517,14 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     let source = if credit_note { "credit_note" } else { "invoice" };
     match basis {
         Basis::Accrual => {
-            let mut doc = vec![PostLine::debit(acct::RECEIVABLES, gross), PostLine::credit(acct::VAT_OUTPUT, vat)];
-            match revenue_schedule(s, issue, net).filter(|_| !agent) {
-                None => doc.push(PostLine::credit(revenue, net)),
+            let mut doc = vec![
+                PostLine::debit(acct::RECEIVABLES, gross),
+                PostLine::debit(acct::DEFERRED_REVENUE, advance),
+                PostLine::credit(acct::VAT_OUTPUT, vat),
+            ];
+            let net = net + advance;
+            match revenue_schedule(s, issue, net).filter(|_| !agent && !s.doc.input.deposit) {
+                None => doc.push(PostLine::credit(accrual_revenue, net)),
                 Some(schedule) => {
                     let before: Decimal = schedule.iter().filter(|(d, _)| *d < issue).map(|x| x.1).sum();
                     doc.push(PostLine::credit(acct::ACCRUED_INCOME, before));
@@ -2354,6 +2372,8 @@ mod tests {
             gtin: None,
             project_id: None,
             purchase_price: None,
+            order_line: None,
+            deposit_id: None,
         };
         Stored {
             id: Uuid::now_v7(),

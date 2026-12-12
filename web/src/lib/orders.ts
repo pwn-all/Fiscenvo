@@ -1,0 +1,148 @@
+// Sales orders, delivery notes and deposits (docs/SALES-ORDERS.md). Pure helpers, unit-tested in selfcheck.
+import { fmtCents, parseDec } from './calc.ts';
+import type { Customer, Invoice, Line, Totals } from './types.ts';
+
+export type OrderStatus = 'draft' | 'confirmed' | 'closed' | 'cancelled';
+export type Fill = 'none' | 'partial' | 'full';
+
+/** Per order line: what was ordered, delivered (delivery notes), invoiced (issued) and is on draft invoices. */
+export type Progress = {
+	line: number;
+	goods: boolean;
+	ordered: string;
+	delivered: string;
+	invoiced: string;
+	drafted: string;
+	to_deliver: string;
+	to_invoice: string;
+	/** Stock items: units on hand at the order's location. */
+	on_hand: string | null;
+};
+
+export type OrderSummary = {
+	id: string;
+	number: string;
+	status: OrderStatus;
+	issue_date: string;
+	delivery_date: string | null;
+	currency: string;
+	customer_id: string;
+	customer_name: string;
+	total: string;
+	total_aed: string;
+	/** null: services only, nothing to deliver. */
+	delivered: Fill | null;
+	invoiced: Fill;
+	to_invoice: boolean;
+	/** Earliest VAT invoice deadline of goods delivered and not invoiced (Decree-Law Art. 67(1)). */
+	deadline: string | null;
+	overdue: boolean;
+	quote_id: string | null;
+};
+
+export type OrderDoc = { id: string; number: string | null; kind: 'invoice' | 'credit_note'; status: 'draft' | 'issued'; deposit: boolean; issue_date: string; total: string; currency: string; remaining: string | null };
+
+/** Invoice-shaped like a quote: `due_date` is "deliver by", `location_id` "ships from". */
+export type Order = Omit<Invoice, 'kind' | 'status'> & {
+	kind: 'sales_order';
+	status: OrderStatus;
+	number: string;
+	quote: { id: string; number: string } | null;
+	quote_id?: string | null;
+	confirmed_at?: string | null;
+	closed_at?: string | null;
+	cancelled_at?: string | null;
+	sent_at?: string | null;
+	progress: Progress[];
+	delivered: Fill | null;
+	invoiced: Fill;
+	to_invoice: boolean;
+	deadline: string | null;
+	overdue: boolean;
+	deliveries: { id: string; number: string; status: DeliveryStatus; date: string; received_by: string | null }[];
+	invoices: OrderDoc[];
+};
+
+export type DeliveryStatus = 'draft' | 'delivered' | 'cancelled';
+export type DeliveryLine = { line: number | null; item_id: string | null; description: string; quantity: string; unit_code: string; invoiced: string };
+export type Proof = { received_by: string; received_at: string; file: string | null; recorded_by: string; recorded_at: string };
+export type Delivery = {
+	id: string;
+	number: string;
+	status: DeliveryStatus;
+	sales_order_id: string | null;
+	order_number: string | null;
+	customer_id: string;
+	customer: Customer | null;
+	date: string;
+	location_id: string | null;
+	purchase_order: string | null;
+	notes: string | null;
+	lines: DeliveryLine[];
+	proof: Proof | null;
+	delivered_at: string | null;
+	invoiced: Fill;
+	deadline: string | null;
+	overdue: boolean;
+	invoices: { id: string; number: string | null; status: string }[];
+	created_at: string;
+	updated_at: string;
+};
+export type DeliverySummary = {
+	id: string;
+	number: string;
+	status: DeliveryStatus;
+	date: string;
+	customer_id: string;
+	customer_name: string;
+	sales_order_id: string | null;
+	order_number: string | null;
+	lines: number;
+	invoiced: Fill;
+	deadline: string | null;
+	overdue: boolean;
+	received: boolean;
+};
+
+export type ReportView = 'open' | 'backlog' | 'uninvoiced';
+export const REPORT_VIEWS: ReportView[] = ['open', 'backlog', 'uninvoiced'];
+export type Report = { view: ReportView; rows: Record<string, string | number | null>[]; total_aed: string };
+
+export const ORDER_TONE: Record<OrderStatus, string> = { draft: '', confirmed: 'info', closed: 'ok', cancelled: 'danger' };
+export const DELIVERY_TONE: Record<DeliveryStatus, string> = { draft: '', delivered: 'ok', cancelled: 'danger' };
+export const FILL_TONE: Record<Fill, string> = { none: '', partial: 'warn', full: 'ok' };
+
+/** The VAT deadline of delivered goods: past it (`late`), within 3 days (`soon`), or nothing to say. */
+export function deadlineState(deadline: string | null, overdue: boolean, today: string): 'late' | 'soon' | null {
+	if (!deadline) return null;
+	if (overdue || deadline < today) return 'late';
+	const days = (Date.parse(deadline) - Date.parse(today)) / 86_400_000;
+	return days <= 3 ? 'soon' : null;
+}
+
+/**
+ * The lines of a deposit (a tax invoice for an advance) as the server makes them: one per VAT category of the
+ * order, each the category's share of the advance (`percent` of its net, or `amount` spread by net). A preview:
+ * the server's own split is the one issued.
+ */
+export function depositLines(breakdown: Totals['breakdown'], opts: { percent?: string; amount?: string }): Line[] {
+	const parts = breakdown.filter((b) => (parseDec(b.taxable)?.v ?? 0n) > 0n);
+	const cents = (s: string) => {
+		const d = parseDec(s);
+		return d ? (d.v * 100n) / 10n ** BigInt(d.s) : 0n;
+	};
+	const total = parts.reduce((a, b) => a + cents(b.taxable), 0n);
+	const pct = parseDec(opts.percent);
+	const amount = parseDec(opts.amount);
+	if (!total || (!pct && !amount)) return [];
+	// Half away from zero, like the server.
+	const div = (n: bigint, d: bigint) => (n * 2n + d) / (d * 2n);
+	let left = amount ? cents(opts.amount!) : 0n;
+	return parts.map((b, i) => {
+		let share: bigint;
+		if (pct) share = div(cents(b.taxable) * pct.v, 100n * 10n ** BigInt(pct.s));
+		else share = i === parts.length - 1 ? left : div(cents(opts.amount!) * cents(b.taxable), total);
+		left -= share;
+		return { description: '', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: fmtCents(share), tax_category: b.category };
+	});
+}

@@ -7,6 +7,9 @@ One private link per customer. The customer opens it without an account and sees
   left), due date and balance, a **PDF** of each, and **Pay online** where the invoice has an active
   payment link (Stripe or a payment plugin, see [SALES.md](SALES.md));
 - the **quotes** they were sent, with **Accept** and **Decline** while a quote is open and still valid;
+- their confirmed **sales orders** (how far delivered and invoiced) and **delivery notes** (with who received
+  the goods), each with a PDF ([SALES-ORDERS.md](SALES-ORDERS.md)); deposit invoices are labelled
+  *Advance payment*;
 - a **statement of account** for any period: opening balance, each invoice, credit note, payment and
   refund with a running balance, and the closing balance, per currency; printable;
 - the company's name, logo and brand colour, the time the page was last updated and how to contact the

@@ -70,7 +70,8 @@ type ItemData = {
 };
 type Item = ItemData & { id; created_at; updated_at;
   stock: { on_hand: string; average: string; value: string; low: boolean;
-           locations: Record<string, string>; in_transit: string } | null };   // units per location id
+           locations: Record<string, string>; in_transit: string;              // units per location id
+           reserved: string; available: string } | null };                    // held by confirmed sales orders
 type MovementData = { kind: 'opening' | 'receipt' | 'adjustment'; date: 'YYYY-MM-DD'; quantity: string;
   unit_cost?: string;           // AED, required for opening and receipts
   expense_id?: string;          // receipts: the purchase it came with
@@ -79,7 +80,7 @@ type MovementData = { kind: 'opening' | 'receipt' | 'adjustment'; date: 'YYYY-MM
   excise?: string;              // excise goods: 'import' | 'production' (receipts); 'input' | 'consumed' |
                                 // 'lost' | 'destroyed' (negative adjustments) — EXCISE.md "Taxable events"
   permit_no?: string };         // customs declaration of an import (≤ 20)
-type Movement = { date; kind: 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale';
+type Movement = { date; kind: 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale' | 'delivery';
   quantity /* signed */; unit_cost; value /* signed AED change of stock */; on_hand; average;
   location_id; location_on_hand /* units at that location after it */; source_id; reference };
 ```
@@ -101,6 +102,10 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 
 - Stored movements: opening stock and receipts (in, at their unit cost) and adjustments (signed,
   at the current average).
+- Delivery notes ([SALES-ORDERS.md](SALES-ORDERS.md)): a delivered note takes its units out at its location
+  on its date (`delivery`, valued like a sale); an invoice line that bills an order or note line
+  (`order_line`) moves nothing, so goods never leave twice. Confirmed orders **reserve** what they have not
+  delivered: items and `/stock` show `reserved` and `available` (on hand − reserved, company-wide).
 - Derived movements: every **issued** invoice line with the item takes units out on the issue
   date. Credit notes bring them back only for a cancelled supply or returned goods (reasons
   `DL8.61.1.A` and `DL8.61.1.D`, VAT law Art. 61(1)(a) and (d)). Debit notes and credit notes that
@@ -131,6 +136,7 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 | Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis, but never before the receipt) | 2000 Payables | the expense's account (5000 for cost of sales) |
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
+| Delivery on a delivery note (one posting per note and item, source `delivery`) | 5000 Cost of sales | 1200 Inventory |
 | Credit note return (reasons A, D) | 1200 Inventory | 5000 Cost of sales |
 | Adjustment up / down (also stock count differences) | 1200 / 5100 Stock adjustments | 5100 / 1200 |
 | Excise capitalised (import, production, release from a designated zone to an own location) | 1200 Inventory | 5150 Excise tax |
@@ -164,6 +170,7 @@ Inventory → Locations. Where each document takes its location:
 
 | Document | Location |
 | -------- | -------- |
+| Delivery note | `location_id` on the note (an order's: its "ships from"), else the deliverer's default; fixed when delivered |
 | Invoice, credit note | `location_id` on the document ("Ships from" / "Returned to" in the editor when there are several locations and a stock item); set on issue when a line has an item: the given one if active (else `422 location_id`), otherwise the issuer's default. A credit note made from an invoice starts with the invoice's location. |
 | Receipt, opening, adjustment | `location_id` on the movement, else the member's default |
 | Purchase order | `location_id` ("Deliver to"); receiving may override it, else the receiver's default |

@@ -98,7 +98,10 @@ A bell next to the avatar (top right, also on phones) lists what needs the membe
   which re-arms the email reminder); accountants and above, as for any task edit;
 - the company notices that used to sit on the dashboard: trade licence renewal (3 months before expiry),
   items at or below their reorder point and the regulatory deadlines from `GET /filings`. Each can be
-  dismissed on this device (the tax page shares the dismissals); it comes back at its next stage.
+  dismissed on this device (the tax page shares the dismissals); it comes back at its next stage;
+- for members with the sales area, delivery notes with goods not yet invoiced (`to_invoice: { count,
+  overdue }`), critical once past the 14-day tax invoice deadline (Decree-Law Art. 67(1),
+  [SALES-ORDERS.md](SALES-ORDERS.md#vat-the-14-day-invoice-deadline)).
 
 Every item has a severity, shown as a badge with an icon and a word, and the list is sorted by it, then by
 time (the most overdue first; a date counts from the end of its day):

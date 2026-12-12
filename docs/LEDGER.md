@@ -126,6 +126,13 @@ closed period is fine as long as the disposal and the depreciation it stops fall
 - A **supplier credit note** expense posts the entries of the same purchase with debits and credits
   swapped; its totals are negative, so it lowers costs, input VAT (VAT 201 box 9) and Corporate Tax
   figures. It cannot be a capital purchase.
+- **Deposits** (tax invoices for advances on a sales order, [SALES-ORDERS.md](SALES-ORDERS.md#deposits-tax-invoices-for-advances)):
+  on the accrual basis their net is credited to **2400** (a contract liability, IFRS 15.106), not sales; the
+  final invoice's deduction lines (quantity −1) debit 2400 and its sales line carries the supply's full net,
+  so 2400 nets to zero once the advance is deducted. A credit note of a deposit debits 2400. On the cash
+  basis an advance is sales when received, like any invoice.
+- **Delivery notes** post the cost of the goods delivered (Dr 5000 / Cr 1200, source `delivery`) on the
+  delivery date; the invoice that bills them moves no stock ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)).
 - **Debit notes** are additional invoices (VAT Decree-Law Art. 62(1)): a sales debit note posts like
   any invoice on its own date (receivables, sales, output VAT) and a **supplier debit note** like any
   purchase. Both keep a reference to the invoice they raise ([E-INVOICING.md](E-INVOICING.md#debit-notes)).
@@ -289,6 +296,8 @@ bank import that have revisions are voided and kept with them ([BANK.md](BANK.md
   same reason credit is applied only between documents with the same exchange rate
   (`409 exchange_rate_mismatch`); otherwise record a refund on the credit note and a payment on the invoice.
 - Other modules may post to account codes outside the chart; they appear under their code.
+- A deposit in another currency is deducted at the final invoice's exchange rate; a rate difference stays in
+  2400 until journalled.
 - An expense recorded as paid before a bank line is matched to it keeps the account of its payment method
   (1010 for a bank transfer), whichever bank account the line is on; only payments the reconciliation
   records itself go to the line's account.

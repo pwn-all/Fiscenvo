@@ -15,7 +15,7 @@ own counter. It never counts as revenue or VAT. `due_date` is the date it is val
 | `sent` | emailed or marked as sent; the buyer is frozen at this point |
 | `expired` | computed: `sent` and past `due_date` |
 | `accepted` / `declined` | the customer's answer |
-| `converted` | turned into an invoice draft (`invoice_id`); the invoice shows "From quote QUO-…" |
+| `converted` | turned into an invoice draft (`invoice_id`); the invoice shows "From quote QUO-…"; or into a sales order (`sales_order: { id, number }`, `POST /quotes/:id/order`, [SALES-ORDERS.md](SALES-ORDERS.md)) |
 
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
@@ -29,7 +29,9 @@ own counter. It never counts as revenue or VAT. `due_date` is the date it is val
 
 `POST /api/companies/:cid/{invoices|quotes}/:id/share` creates the document's link, or refreshes the
 active one with the current document (same key, new nonce, expiry extended to 90 days from now).
-Invoices must be issued. The link is `PUBLIC_URL/s/{id}#{key}`.
+Invoices must be issued, sales orders confirmed and delivery notes delivered (`/sales-orders/:id/share`,
+`/delivery-notes/:id/share`, same design; a delivery note's snapshot has no prices). The link is
+`PUBLIC_URL/s/{id}#{key}`.
 
 - The snapshot (document, seller, logo, pay-online URL) holds what the customer may see: the contact's notes,
   the payment provider's state and errors, refund handling, e-invoice messages and a margin-scheme sale's

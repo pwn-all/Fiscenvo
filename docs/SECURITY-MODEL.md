@@ -158,7 +158,9 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   sales and purchases, the FTA Audit File sales, purchases and accounting, the practice view's figures
   sales, purchases, tax and bank, a consolidation group accounting in every member, and a project (its
   invoices, expenses and profit) sales and purchases; time entries, the timer and the timesheet need only
-  projects (the app's projects page keeps them, without the project list, for such a member). Without the
+  projects (the app's projects page keeps them, without the project list, for such a member). Sales orders
+  are the sales area; delivery notes (they move stock at a location) also need a view of inventory, as does
+  the `deliver_sales_order` tool. Without the
   team area the member list (`GET members`, for pickers) gives names only.
   Restricted members receive no management packs, and their visits do not run the company's automation,
   except an admin whose only restriction is payroll (automation touches no payroll).

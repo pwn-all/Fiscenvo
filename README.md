@@ -188,6 +188,11 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
   **payment reminders** ([details](docs/SALES.md)).
+- **Sales orders, delivery notes and deposits**: quote → order → partial deliveries → partial invoices, stock
+  reserved by open orders and moved once at delivery, signed proof of delivery (photo or drawn signature),
+  the 14-day VAT invoice deadline of delivered goods in the bell and reports (Decree-Law Art. 25, 67), and
+  deposits as tax invoices for advances held in customer advances and deducted on the final invoice
+  ([details](docs/SALES-ORDERS.md)).
 - A **customer portal**: one private, encrypted link per customer with every issued invoice and credit
   note, quotes to accept or decline, a statement of account, PDF downloads and online payment; English
   and Arabic, revocable, with an expiry ([details](docs/PORTAL.md)).
@@ -582,6 +587,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/registry.rs                     extension points: agent/MCP tools, key rotation, ledger postings, routes
   src/invoices.rs                     drafts, issuing, payments, credit notes and refunds, dashboard
   src/sales.rs                        quotes, recurring invoices, email with PDF, share links, reminders
+  src/orders.rs                       sales orders, delivery notes, deposits, invoice deadlines, reservations
   src/portal.rs                       customer portal: encrypted per-customer page, statement, quote answers
   src/pdf.rs                          bilingual PDF documents
   src/expenses.rs                     purchases, input VAT, receipt attachments, approvals

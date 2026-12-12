@@ -16,7 +16,21 @@ export type PortalDoc = {
 	status: 'paid' | 'partial' | 'unpaid';
 	overdue: boolean;
 	pay_url: string | null;
+	/** A tax invoice for an advance payment (docs/SALES-ORDERS.md). */
+	deposit?: boolean;
 };
+export type PortalOrder = {
+	id: string;
+	number: string;
+	status: 'confirmed' | 'closed' | 'cancelled';
+	issue_date: string;
+	delivery_date: string | null;
+	currency: string;
+	total: string;
+	delivered: 'none' | 'partial' | 'full' | null;
+	invoiced: 'none' | 'partial' | 'full';
+};
+export type PortalDelivery = { id: string; number: string; date: string; status: 'delivered' | 'cancelled'; order_number: string | null; received_by: string | null; received_at: string | null };
 export type PortalQuote = {
 	id: string;
 	number: string;
@@ -38,6 +52,9 @@ export type PortalPage = {
 	customer: { name: string };
 	documents: PortalDoc[];
 	quotes: PortalQuote[];
+	/** Absent on pages built before sales orders existed. */
+	orders?: PortalOrder[];
+	deliveries?: PortalDelivery[];
 	statement: Entry[];
 };
 export type Answer = { quote_id: string; decision: 'accepted' | 'declined'; at: string };

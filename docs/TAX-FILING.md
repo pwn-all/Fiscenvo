@@ -74,6 +74,12 @@ Documents brought over at a migration cut-over were reported by the previous app
 and are left out too. The **VAT summary** report (`/reports/vat`) selects documents exactly so, by tax point
 (Decree-Law Art. 25-26), so for a return's dates it shows the same sales figures as the return.
 
+**Deposits and deliveries** ([SALES-ORDERS.md](SALES-ORDERS.md)): a deposit is a tax invoice for an advance
+(Art. 25(7), Executive Regulation Art. 19) and counts in box 1 (or 2–5) of the period it is issued in; the final
+invoice deducts it with a negative line in the same category, so its period gets only the rest and the supply
+is taxed once. An invoice drafted from delivery notes has the earliest delivery as its date of supply, so its
+VAT falls in that delivery's period; delivered goods not invoiced within 14 days (Art. 67(1)) are flagged.
+
 The return form asks whether the **profit margin scheme** was used in the period; that answer is how
 the FTA is told the scheme is applied (Decree-Law Art. 43(1); VATGPM1 section 6.1). When the period has
 margin-scheme sales or `margin_goods` purchases, the figures carry `profit_margin_scheme: true` and the

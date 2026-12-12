@@ -41,8 +41,9 @@ const RED: Rgb = (220, 38, 38);
 /// Everything one document needs, already decrypted (serialised only to fingerprint it, `portal.rs`).
 #[derive(Clone, serde::Serialize)]
 pub struct Doc {
-    /// "invoice", "credit_note", "quote", "purchase_order" (then `seller` is us, `buyer` the supplier) or
-    /// "self_billed" (then `seller` is the supplier, `buyer` us: we raise its tax invoice).
+    /// "invoice", "credit_note", "quote", "sales_order", "delivery_note" (no prices; `input.issue_date` is the
+    /// delivery date), "purchase_order" (then `seller` is us, `buyer` the supplier) or "self_billed" (then
+    /// `seller` is the supplier, `buyer` us: we raise its tax invoice).
     pub kind: String,
     pub draft: bool,
     pub number: String,
@@ -302,6 +303,9 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     let accent = s.brand_color.as_deref().and_then(hex).unwrap_or((14, 124, 102));
     let quote = d.kind == "quote";
     let po = d.kind == "purchase_order";
+    let order = d.kind == "sales_order";
+    // A delivery note shows what was handed over, never prices: it is not a tax invoice.
+    let delivery = d.kind == "delivery_note";
     let (title_en, title_ar) = title(d);
     let foreign = i.currency != "AED";
     let content = W - 2.0 * M;
@@ -335,7 +339,15 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     // Buyer on the left, document facts on the right.
     let half = content / 2.0 - 10.0;
     let fx = M + content / 2.0 + 10.0;
-    let to = if po { bi("Supplier", "المورد") } else { bi("Bill to", "فاتورة إلى") };
+    let to = if po {
+        bi("Supplier", "المورد")
+    } else if delivery {
+        bi("Deliver to", "التسليم إلى")
+    } else if order {
+        bi("Customer", "العميل")
+    } else {
+        bi("Bill to", "فاتورة إلى")
+    };
     let mut by = l.para(y, half, 7.5, true, MUTED, &to);
     if let Some(b) = d.buyer.as_ref().map(|c| &c.data) {
         by = l.para(by + 2.0, half, 10.0, true, INK, b.legal_name());
@@ -356,6 +368,8 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     if let Some(due) = i.due_date.as_deref() {
         let label = if quote {
             bi("Valid until", "صالح حتى")
+        } else if order {
+            bi("Deliver by", "التسليم بحلول")
         } else if po {
             bi("Expected by", "موعد التسليم")
         } else {
@@ -394,7 +408,9 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     y = by.max(fy) + 10.0;
 
     // Line items. Columns: #, description, qty, unit price, discount, VAT, amount.
-    let widths = [18.0, 0.0, 66.0, 66.0, 34.0, 50.0, 76.0];
+    let widths =
+        if delivery { [18.0, 0.0, 90.0, 0.0, 0.0, 0.0, 0.0] } else { [18.0, 0.0, 66.0, 66.0, 34.0, 50.0, 76.0] };
+    let columns = if delivery { 3 } else { 7 };
     let desc_w = content - widths.iter().sum::<f32>();
     let mut xs = [M; 8];
     for c in 0..7 {
@@ -412,7 +428,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     ];
     let header = |l: &mut Layout, y: f32| -> f32 {
         l.rect(M, y, content, 28.0, SHADE);
-        for (c, (en, ar)) in heads.iter().enumerate() {
+        for (c, (en, ar)) in heads.iter().enumerate().take(columns) {
             if c <= 1 {
                 l.text(xs[c] + 4.0, y + 11.0, 7.5, true, INK, en);
                 l.text(xs[c] + 4.0, y + 22.0, 7.5, false, MUTED, ar);
@@ -461,7 +477,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
             rate.to_string(),
             t.lines.get(n).map(|lt| grouped(lt.net)).unwrap_or_default(),
         ];
-        for (c, cell) in cells.iter().enumerate() {
+        for (c, cell) in cells.iter().enumerate().take(columns - 2) {
             l.right(xs[c + 3] - 4.0, base, 8.5, false, INK, cell);
         }
         y += h;
@@ -474,7 +490,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     // A margin-scheme invoice states the total only: no VAT amount, no net (Executive Regulation Art. 29(7)).
     let margin = i.lines.iter().any(|l| l.tax_category == crate::calc::MARGIN);
     let mut sums: Vec<(String, String, bool)> = Vec::new();
-    if !margin {
+    if !margin && !delivery {
         sums.push((bi("Total excl. VAT", "الإجمالي دون الضريبة"), grouped(t.tax_exclusive), false));
         for b in &t.breakdown {
             sums.push((format!("{} · {}", category(&b.category), grouped(b.taxable)), grouped(b.tax), false));
@@ -487,10 +503,12 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     } else {
         bi("Total incl. VAT", "الإجمالي شامل الضريبة")
     };
-    sums.push((total_label, format!("{} {}", i.currency, grouped(t.tax_inclusive)), true));
-    if foreign && margin {
+    if !delivery {
+        sums.push((total_label, format!("{} {}", i.currency, grouped(t.tax_inclusive)), true));
+    }
+    if foreign && margin && !delivery {
         sums.push((bi("Total (AED)", "الإجمالي (درهم)"), format!("AED {}", grouped(t.tax_inclusive_aed)), false));
-    } else if foreign {
+    } else if foreign && !delivery {
         sums.push((bi("VAT (AED)", "الضريبة (درهم)"), format!("AED {}", grouped(t.tax_total_aed)), false));
         sums.push((
             bi("Total incl. VAT (AED)", "الإجمالي شامل الضريبة (درهم)"),
@@ -546,8 +564,13 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         add(format!("In the name and on behalf of {}{trn}", p.legal_name()), 8.5, true, INK);
         add(format!("باسم ولحساب {}{trn}", p.legal_name()), 8.5, true, INK);
     }
-    // An order is paid by us: our bank details would only confuse the supplier.
-    if let Some(bank) = s.bank.as_ref().filter(|b| b.iban.is_some() && !po) {
+    // Decree-Law Art. 65 and Executive Regulation Art. 59: only a tax invoice is one; the goods' tax invoice follows
+    // within 14 days of their delivery (Art. 67(1)).
+    if delivery {
+        add(bi("Not a tax invoice", "ليست فاتورة ضريبية"), 8.5, true, INK);
+    }
+    // An order is paid by us: our bank details would only confuse the supplier; nothing is paid on a delivery.
+    if let Some(bank) = s.bank.as_ref().filter(|b| b.iban.is_some() && !po && !delivery) {
         add(bi("Bank details", "البيانات البنكية"), 7.5, true, MUTED);
         let name = [bank.bank_name.as_deref(), bank.account_name.as_deref()].into_iter().flatten().collect::<Vec<_>>();
         add(name.join(" · "), 8.5, false, INK);
@@ -622,6 +645,13 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
 fn title(d: &Doc) -> (&'static str, &'static str) {
     match (d.kind.as_str(), d.type_code.as_deref()) {
         ("quote", _) => ("Quotation", "عرض سعر"),
+        ("sales_order", _) => ("Sales Order", "أمر بيع"),
+        ("delivery_note", _) => ("Delivery Note", "إشعار تسليم"),
+        // A tax invoice for an advance payment (Decree-Law Art. 25(7)): still the words "Tax Invoice" (Art. 59(1)(a)).
+        ("invoice", _) if d.input.deposit && d.simplified => {
+            ("Simplified Tax Invoice · Advance Payment", "فاتورة ضريبية مبسطة · دفعة مقدمة")
+        }
+        ("invoice", _) if d.input.deposit => ("Tax Invoice · Advance Payment", "فاتورة ضريبية · دفعة مقدمة"),
         ("purchase_order", _) => ("Purchase Order", "أمر شراء"),
         // Only a VAT document is a tax credit note (Executive Regulation Art. 60): 81, like 480, has no VAT.
         ("credit_note", Some("81")) => ("Credit Note", "إشعار دائن"),

@@ -426,6 +426,8 @@ mod tests {
             item_id,
             project_id: None,
             purchase_price: None,
+            order_line: None,
+            deposit_id: None,
         };
         let doc = InvoiceDoc {
             input: InvoiceInput {

@@ -1050,3 +1050,32 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(seesAll(levels({ payroll: 'none', sales: 'none' }), false), false);
 	assert.equal(seesAll(levels({ settings: 'view' }), true), true, 'a view of settings is enough to read');
 });
+
+import { deadlineState, depositLines } from './orders.ts';
+import { toInvoiceNotice } from './notices.ts';
+
+test('sales orders: deposit lines per VAT category, the deadline of delivered goods, the bell notice, page areas', () => {
+	const breakdown = [
+		{ category: 'S' as const, rate: '5', taxable: '8000.00', tax: '400.00' },
+		{ category: 'Z' as const, rate: '0', taxable: '2000.00', tax: '0.00' }
+	];
+	// 30% of each category's net; an amount spread by net with the last part taking the rounding.
+	assert.deepEqual(depositLines(breakdown, { percent: '30' }).map((l) => [l.tax_category, l.unit_price]), [['S', '2400.00'], ['Z', '600.00']]);
+	assert.deepEqual(depositLines(breakdown, { amount: '1000.01' }).map((l) => l.unit_price), ['800.01', '200.00']);
+	assert.equal(computeTotals(depositLines(breakdown, { percent: '30' })).tax_inclusive, '3120.00');
+	assert.deepEqual(depositLines(breakdown, {}), []);
+	assert.equal(deadlineState(null, false, '2026-12-12'), null);
+	assert.equal(deadlineState('2026-12-14', false, '2026-12-12'), 'soon');
+	assert.equal(deadlineState('2026-12-30', false, '2026-12-12'), null);
+	assert.equal(deadlineState('2026-12-11', false, '2026-12-12'), 'late');
+	assert.equal(toInvoiceNotice({ count: 0, overdue: 0 }, '2026-12-12', '/x', 'Go'), null);
+	assert.deepEqual(toInvoiceNotice({ count: 3, overdue: 0 }, '2026-12-12', '/x', 'Go'), {
+		code: 'to_invoice', date: '2026-12-12', n: 3, href: '/x', cta: 'Go', key: 'to_invoice:2026-12-12:false', tone: 'warn'
+	});
+	assert.equal(toInvoiceNotice({ count: 3, overdue: 2 }, '2026-12-12', '/x', 'Go')!.tone, 'danger');
+	assert.equal(toInvoiceNotice({ count: 3, overdue: 2 }, '2026-12-12', '/x', 'Go')!.n, 2);
+	const c = '/c/0190a1b2-0000-7000-8000-000000000001';
+	assert.deepEqual(areasOf(`${c}/orders/x`), ['sales']);
+	assert.deepEqual(areasOf(`${c}/deliveries`), ['sales', 'inventory'], 'delivery notes move stock');
+	assert.deepEqual(areasOf(`${c}/deliveries/x`), ['sales', 'inventory']);
+});

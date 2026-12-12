@@ -31,9 +31,19 @@ export type ItemData = {
 	barcode?: string;
 };
 /** `locations`: units per location id; `in_transit`: sent on a transfer, not received yet. */
-export type Stock = { on_hand: string; average: string; value: string; low: boolean; locations: Record<string, string>; in_transit: string };
+/** `reserved`: ordered on confirmed sales orders and not delivered yet; `available` = on hand − reserved. */
+export type Stock = {
+	on_hand: string;
+	average: string;
+	value: string;
+	low: boolean;
+	locations: Record<string, string>;
+	in_transit: string;
+	reserved?: string;
+	available?: string;
+};
 export type Item = ItemData & { id: string; created_at: string; updated_at: string; stock: Stock | null };
-export type MovementKind = 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale';
+export type MovementKind = 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale' | 'delivery';
 export type Movement = {
 	date: string;
 	kind: MovementKind;
@@ -51,7 +61,7 @@ export type ItemDetail = Item & { movements: Movement[] };
 export type Suggestion = { item: ItemData; confidence: 'high' | 'medium' | 'low'; errors: Record<string, string> };
 export type SuggestResult = { suggestions: Suggestion[]; notes?: string | null };
 export type StockSummary = {
-	items: { id: string; name: string; on_hand: string; value: string; low: boolean }[];
+	items: { id: string; name: string; on_hand: string; value: string; low: boolean; reserved?: string; available?: string }[];
 	low_stock: { id: string; name: string; on_hand: string }[];
 	total_value: string;
 };

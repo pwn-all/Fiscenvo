@@ -197,6 +197,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
             one(Sales)
         }
         ["payments", ..] => one(Sales),
+        ["sales-orders", ..] => one(Sales),
+        // A delivery note moves stock at a location: it shows the inventory area's locations.
+        ["delivery-notes", ..] => Some(Scope::In(Sales, &[Inventory])),
         ["expenses" | "expense-approvals" | "documents" | "inbound" | "inbox" | "purchase-orders" | "claims", ..] => {
             one(Purchases)
         }
@@ -244,11 +247,13 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "list_expenses" | "create_expense" | "update_expense" | "delete_expense" => one(Purchases),
         "get_vat_return" | "get_tax_deadlines" | "request_tax_review" | "approve_tax_return" => one(Tax),
         "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
+        "deliver_sales_order" => Some(Scope::In(Sales, &[Inventory])),
         _ => {
-            let modules: [(&[Tool], Area); 14] = [
+            let modules: [(&[Tool], Area); 15] = [
                 (crate::agent::TOOLS, Sales),
                 (crate::items::TOOLS, Sales),
                 (crate::sales::TOOLS, Sales),
+                (crate::orders::TOOLS, Sales),
                 (crate::inbound::TOOLS, Purchases),
                 (crate::purchasing::TOOLS, Purchases),
                 (crate::claims::TOOLS, Purchases),

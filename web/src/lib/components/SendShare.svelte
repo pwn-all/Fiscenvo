@@ -1,5 +1,5 @@
 <script lang="ts">
-	// "Send and share" card for an issued invoice or a quote: the encrypted customer link, emailing the
+	// "Send and share" card for an issued invoice, a quote, a sales order or a delivery note: the encrypted customer link, emailing the
 	// document and the delivery history (manual, recurring and reminder emails).
 	import { untrack } from 'svelte';
 	import { del, get, post } from '#lib/api.ts';
@@ -19,7 +19,7 @@
 		number,
 		customerEmail = null,
 		onsent
-	}: { cid: string; kind: 'invoice' | 'quote'; id: string; number: string; customerEmail?: string | null; onsent?: () => void } =
+	}: { cid: string; kind: 'invoice' | 'quote' | 'sales-order' | 'delivery-note'; id: string; number: string; customerEmail?: string | null; onsent?: () => void } =
 		$props();
 
 	const base = $derived(`/api/companies/${cid}/${kind}s/${id}`);

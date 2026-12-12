@@ -1,0 +1,2534 @@
+//! Sales orders, delivery notes and customer deposits (docs/SALES-ORDERS.md).
+//!
+//! quote → sales order → delivery notes → invoices. A confirmed order reserves the stock it has not delivered
+//! yet. A delivery note takes the goods out of stock at its location on its date (`delivery_events`, valued
+//! like a sale: cost of sales at delivery) and the invoice that bills delivered lines moves nothing
+//! (`invoices::Line::order_line`). Goods on an order are invoiced as they are delivered; a deposit bills ahead.
+//!
+//! VAT (Federal Decree-Law No. 8 of 2017, consolidated text published by the Ministry of Finance): handing goods
+//! over is a date of supply (Art. 25(1) transfer under the supplier's supervision, 25(2) placing at the
+//! recipient's disposal), and the tax invoice is due within 14 days of it (Art. 67(1); Executive Regulation
+//! Art. 59(13), a simplified tax invoice on the date of supply itself), so delivered lines not yet invoiced
+//! carry a deadline. Receiving a payment or issuing a tax invoice is a date of supply too (Art. 25(7)), to the
+//! extent of the payment (Executive Regulation Art. 19): a deposit is a tax invoice for the advance, its net a
+//! customer advance (2400) until the final invoice deducts it with a negative line in the same tax category.
+//!
+//! Everything is sealed with the company key; plaintext columns hold ids, numbers, statuses and links.
+
+use std::collections::{BTreeMap, HashMap};
+
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::agent::ChatAction;
+use crate::calc::{self, Totals, round2};
+use crate::company::{CompanyCtx, CompanyProfile, Role, open_doc, seal_doc};
+use crate::customers::{self, Customer};
+use crate::error::{AppError, AppResult};
+use crate::invoices::{self, InvoiceInput, Line, OrderLine, Stored};
+use crate::items::{Event, EventKind};
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::sales::{DocKind, DocView, SendReq};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, crypto, inventory, pdf, rfc3339};
+
+const ORDERS: &str = "sales_orders";
+const NOTES: &str = "delivery_notes";
+/// Decree-Law Art. 67(1), Executive Regulation Art. 59(13): the tax invoice within 14 days of the date of supply.
+pub const INVOICE_DAYS: i64 = 14;
+/// Photo or drawn signature of a proof of delivery.
+const MAX_PROOF: usize = 2 * 1024 * 1024;
+const MAX_LINES: usize = 500;
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "sales_orders.data",
+        aad: "sales_orders",
+        select: "SELECT id, data FROM sales_orders WHERE company_id = $1",
+        update: "UPDATE sales_orders SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "delivery_notes.data",
+        aad: "delivery_notes",
+        select: "SELECT id, data FROM delivery_notes WHERE company_id = $1",
+        update: "UPDATE delivery_notes SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "delivery_notes.pod_file_enc",
+        aad: "delivery_notes-file",
+        select: "SELECT id, pod_file_enc AS data FROM delivery_notes WHERE company_id = $1 AND pod_file_enc IS NOT NULL",
+        update: "UPDATE delivery_notes SET pod_file_enc = $2 WHERE id = $1",
+    },
+];
+
+pub fn routes() -> Router<AppState> {
+    let p = "/api/companies/{cid}/sales-orders";
+    let n = "/api/companies/{cid}/delivery-notes";
+    Router::new()
+        .route(p, get(list_orders).post(create_order))
+        .route("/api/companies/{cid}/sales-orders/report", get(report))
+        .route("/api/companies/{cid}/sales-orders/{id}", get(read_order).put(update_order))
+        .route("/api/companies/{cid}/sales-orders/{id}/status", post(set_status))
+        .route("/api/companies/{cid}/sales-orders/{id}/deliver", post(deliver_route))
+        .route("/api/companies/{cid}/sales-orders/{id}/invoice", post(invoice_route))
+        .route("/api/companies/{cid}/sales-orders/{id}/deposit", post(deposit_route))
+        .route("/api/companies/{cid}/sales-orders/{id}/pdf", get(order_pdf))
+        .route("/api/companies/{cid}/sales-orders/{id}/share", post(order_share))
+        .route("/api/companies/{cid}/sales-orders/{id}/email", post(order_email))
+        .route("/api/companies/{cid}/sales-orders/{id}/sales", get(order_card))
+        .route(n, get(list_notes).post(create_note))
+        .route("/api/companies/{cid}/delivery-notes/{id}", get(read_note).put(update_note))
+        .route("/api/companies/{cid}/delivery-notes/{id}/deliver", post(deliver_note))
+        .route("/api/companies/{cid}/delivery-notes/{id}/cancel", post(cancel_note))
+        .route("/api/companies/{cid}/delivery-notes/{id}/proof", get(proof_file).post(record_proof))
+        .route("/api/companies/{cid}/delivery-notes/{id}/invoice", post(invoice_note))
+        .route("/api/companies/{cid}/delivery-notes/{id}/pdf", get(note_pdf))
+        .route("/api/companies/{cid}/delivery-notes/{id}/share", post(note_share))
+        .route("/api/companies/{cid}/delivery-notes/{id}/email", post(note_email))
+        .route("/api/companies/{cid}/delivery-notes/{id}/sales", get(note_card))
+}
+
+fn now() -> String {
+    rfc3339(OffsetDateTime::now_utc())
+}
+
+/// Goods are delivered before they are invoiced; services are invoiced as ordered.
+fn goods(l: &Line) -> bool {
+    l.item_type != "S"
+}
+
+fn fill(done: Decimal, total: Decimal) -> &'static str {
+    if done <= Decimal::ZERO {
+        "none"
+    } else if done >= total {
+        "full"
+    } else {
+        "partial"
+    }
+}
+
+/// The last day to issue the tax invoice for goods delivered on `date`: 14 days later (Art. 67(1)), or the
+/// delivery date itself for a consumer's simplified tax invoice (Executive Regulation Art. 59(13)(a)).
+pub fn deadline(date: Date, consumer: bool) -> Date {
+    if consumer { date } else { date + Duration::days(INVOICE_DAYS) }
+}
+
+fn consumer(c: Option<&Customer>) -> bool {
+    c.is_some_and(|c| crate::pint_ae::consumer(&InvoiceInput::default(), &c.data))
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+/// The encrypted order in `sales_orders.data`: an invoice's shape (`input.kind` stays "invoice" so the invoice
+/// rules validate the lines); `due_date` is the date to deliver by, `location_id` where the goods ship from.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct OrderDoc {
+    #[serde(flatten)]
+    input: InvoiceInput,
+    /// The buyer, frozen when the order is confirmed.
+    customer: Option<Customer>,
+    created_by: Option<Uuid>,
+    confirmed_at: Option<String>,
+    closed_at: Option<String>,
+    cancelled_at: Option<String>,
+    sent_at: Option<String>,
+}
+
+struct Order {
+    id: Uuid,
+    number: String,
+    status: String,
+    quote_id: Option<Uuid>,
+    doc: OrderDoc,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+impl Order {
+    fn fx(&self) -> Decimal {
+        let i = &self.doc.input;
+        if i.currency == "AED" { Decimal::ONE } else { i.exchange_rate.unwrap_or(Decimal::ONE) }
+    }
+    fn totals(&self) -> Totals {
+        calc::compute(&self.doc.input.lines, &[], self.fx())
+    }
+    fn customer<'a>(&'a self, customers: &'a HashMap<Uuid, Customer>) -> Option<&'a Customer> {
+        self.doc.customer.as_ref().or_else(|| self.doc.input.customer_id.and_then(|c| customers.get(&c)))
+    }
+    fn key(&self, line: usize) -> OrderLine {
+        OrderLine { id: self.id, line: line as u32 }
+    }
+    fn open(&self) -> bool {
+        ["confirmed", "closed"].contains(&self.status.as_str())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct DeliveryLine {
+    /// The order line it delivers (notes of an order).
+    pub line: Option<u32>,
+    pub item_id: Option<Uuid>,
+    pub description: String,
+    pub quantity: Decimal,
+    pub unit_code: String,
+}
+
+/// Signed proof of delivery: who received the goods and when, with an optional photo or drawn signature
+/// (`delivery_notes.pod_file_enc`, `file` is its type).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Proof {
+    pub received_by: String,
+    pub received_at: String,
+    pub file: Option<String>,
+    pub recorded_by: String,
+    pub recorded_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct NoteDoc {
+    customer_id: Option<Uuid>,
+    /// The recipient, frozen on delivery.
+    customer: Option<Customer>,
+    /// The delivery date (planned while a draft).
+    date: String,
+    location_id: Option<Uuid>,
+    purchase_order: Option<String>,
+    notes: Option<String>,
+    lines: Vec<DeliveryLine>,
+    proof: Option<Proof>,
+    delivered_at: Option<String>,
+    delivered_by: Option<String>,
+    created_by: Option<Uuid>,
+}
+
+struct Note {
+    id: Uuid,
+    number: String,
+    status: String,
+    order_id: Option<Uuid>,
+    doc: NoteDoc,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+impl Note {
+    /// The line it delivers: an order's line, or its own (a standalone note is billed line by line).
+    fn key(&self, i: usize, l: &DeliveryLine) -> OrderLine {
+        match (self.order_id, l.line) {
+            (Some(o), Some(line)) => OrderLine { id: o, line },
+            _ => OrderLine { id: self.id, line: i as u32 },
+        }
+    }
+    fn date(&self) -> Option<Date> {
+        v::parse_date(&self.doc.date)
+    }
+}
+
+const ORDER_COLS: &str = "id, number, status, quote_id, data, created_at, updated_at";
+const NOTE_COLS: &str = "id, number, status, sales_order_id, data, created_at, updated_at";
+
+fn decode_order(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Order> {
+    let id: Uuid = r.get("id");
+    Ok(Order {
+        id,
+        number: r.get("number"),
+        status: r.get("status"),
+        quote_id: r.get("quote_id"),
+        doc: open_doc(&ctx.dek, ORDERS, id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn decode_note(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Note> {
+    let id: Uuid = r.get("id");
+    Ok(Note {
+        id,
+        number: r.get("number"),
+        status: r.get("status"),
+        order_id: r.get("sales_order_id"),
+        doc: open_doc(&ctx.dek, NOTES, id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+// shortcut: every list and check decrypts all orders and notes (like invoices::load_all); fine for SME volumes.
+async fn load_orders(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Order>> {
+    let sql = format!("SELECT {ORDER_COLS} FROM sales_orders WHERE company_id = $1 ORDER BY created_at DESC");
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(ctx.id).fetch_all(&st.db).await?;
+    rows.iter().map(|r| decode_order(ctx, r)).collect()
+}
+
+async fn load_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Order> {
+    let sql = format!("SELECT {ORDER_COLS} FROM sales_orders WHERE id = $1 AND company_id = $2");
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    decode_order(ctx, &r)
+}
+
+async fn load_notes(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Note>> {
+    let sql = format!("SELECT {NOTE_COLS} FROM delivery_notes WHERE company_id = $1 ORDER BY created_at DESC");
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(ctx.id).fetch_all(&st.db).await?;
+    rows.iter().map(|r| decode_note(ctx, r)).collect()
+}
+
+async fn load_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Note> {
+    let sql = format!("SELECT {NOTE_COLS} FROM delivery_notes WHERE id = $1 AND company_id = $2");
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    decode_note(ctx, &r)
+}
+
+/// Locks orders (and standalone notes) so deliveries, invoice drafts and issues of one order happen one
+/// at a time; what they read afterwards through the pool includes everything committed before.
+async fn lock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+    sqlx::query("SELECT id FROM sales_orders WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(ids)
+        .fetch_all(&mut *db)
+        .await?;
+    sqlx::query("SELECT id FROM delivery_notes WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(ids)
+        .fetch_all(&mut *db)
+        .await?;
+    Ok(())
+}
+
+fn changed() -> AppError {
+    AppError::conflict("order_changed", "This order changed meanwhile; reload it and try again")
+}
+
+/// Saves an order over the version it was read from (`updated_at`).
+async fn save_order(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, o: &mut Order) -> AppResult<()> {
+    let saved: Option<OffsetDateTime> = sqlx::query_scalar(
+        "UPDATE sales_orders SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $5 RETURNING updated_at",
+    )
+    .bind(o.id)
+    .bind(ctx.id)
+    .bind(&o.status)
+    .bind(seal_doc(&ctx.dek, ORDERS, o.id, &o.doc))
+    .bind(o.updated_at)
+    .fetch_optional(db)
+    .await?;
+    o.updated_at = saved.ok_or_else(changed)?;
+    Ok(())
+}
+
+/// Saves a note over the version it was read from.
+async fn save_note(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, n: &mut Note) -> AppResult<()> {
+    let saved: Option<OffsetDateTime> = sqlx::query_scalar(
+        "UPDATE delivery_notes SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $5 RETURNING updated_at",
+    )
+    .bind(n.id)
+    .bind(ctx.id)
+    .bind(&n.status)
+    .bind(seal_doc(&ctx.dek, NOTES, n.id, &n.doc))
+    .bind(n.updated_at)
+    .fetch_optional(db)
+    .await?;
+    n.updated_at = saved.ok_or_else(|| {
+        AppError::conflict("note_changed", "This delivery note changed meanwhile; reload it and try again")
+    })?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// What is ordered, delivered and invoiced
+// ---------------------------------------------------------------------------
+
+/// One order line (or standalone note line): delivered by delivery notes, billed on issued and draft invoices.
+#[derive(Default, Clone, Copy, Debug)]
+struct Tally {
+    delivered: Decimal,
+    invoiced: Decimal,
+    drafted: Decimal,
+}
+
+/// `skip`: an invoice left out (the one being issued).
+fn tallies(notes: &[Note], invoices: &[Stored], skip: Option<Uuid>) -> HashMap<OrderLine, Tally> {
+    let mut out: HashMap<OrderLine, Tally> = HashMap::new();
+    for n in notes.iter().filter(|n| n.status == "delivered") {
+        for (i, l) in n.doc.lines.iter().enumerate() {
+            out.entry(n.key(i, l)).or_default().delivered += l.quantity;
+        }
+    }
+    // Debit notes only raise tax; credit notes and returns are the invoice's business, not the order's.
+    for s in invoices.iter().filter(|s| s.kind == "invoice" && s.doc.input.debit_note.is_none() && Some(s.id) != skip) {
+        for l in &s.doc.input.lines {
+            let Some(k) = l.order_line else { continue };
+            let t = out.entry(k).or_default();
+            if s.issued() {
+                t.invoiced += l.quantity;
+            } else {
+                t.drafted += l.quantity;
+            }
+        }
+    }
+    out
+}
+
+/// What each delivery of one line still waits to be invoiced for: what was invoiced is matched to the
+/// earliest deliveries first. Items: `(date, note, line index, quantity)`.
+fn waiting(mut deliveries: Vec<(Date, Uuid, usize, Decimal)>, invoiced: Decimal) -> Vec<(Date, Uuid, usize, Decimal)> {
+    deliveries.sort_by_key(|d| (d.0, d.1, d.2));
+    let mut left = invoiced.max(Decimal::ZERO);
+    deliveries
+        .into_iter()
+        .filter_map(|(date, note, i, qty)| {
+            let used = left.min(qty);
+            left -= used;
+            (qty > used).then_some((date, note, i, qty - used))
+        })
+        .collect()
+}
+
+/// Everything the order views read, loaded once per request.
+struct Book {
+    orders: Vec<Order>,
+    notes: Vec<Note>,
+    invoices: Vec<Stored>,
+    customers: HashMap<Uuid, Customer>,
+    tally: HashMap<OrderLine, Tally>,
+}
+
+impl Book {
+    async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
+        let (orders, notes, invoices) =
+            (load_orders(st, ctx).await?, load_notes(st, ctx).await?, invoices::load_all(st, ctx).await?);
+        let tally = tallies(&notes, &invoices, None);
+        Ok(Book { orders, notes, invoices, customers: invoices::customer_map(st, ctx).await?, tally })
+    }
+
+    fn tally(&self, k: OrderLine) -> Tally {
+        self.tally.get(&k).copied().unwrap_or_default()
+    }
+
+    fn order(&self, id: Uuid) -> Option<&Order> {
+        self.orders.iter().find(|o| o.id == id)
+    }
+
+    fn note_customer<'a>(&'a self, n: &'a Note) -> Option<&'a Customer> {
+        n.doc.customer.as_ref().or_else(|| n.doc.customer_id.and_then(|c| self.customers.get(&c)))
+    }
+
+    /// Delivered quantities not yet on an issued invoice (`with_drafts`: nor on a draft), per delivered note
+    /// line: `(date, note, line index, quantity)`.
+    fn waiting(&self, with_drafts: bool) -> Vec<(Date, Uuid, usize, Decimal)> {
+        let mut by_line: HashMap<OrderLine, Vec<(Date, Uuid, usize, Decimal)>> = HashMap::new();
+        for n in self.notes.iter().filter(|n| n.status == "delivered") {
+            let Some(date) = n.date() else { continue };
+            for (i, l) in n.doc.lines.iter().enumerate() {
+                by_line.entry(n.key(i, l)).or_default().push((date, n.id, i, l.quantity));
+            }
+        }
+        let mut out = Vec::new();
+        for (k, list) in by_line {
+            let t = self.tally(k);
+            out.extend(waiting(list, t.invoiced + if with_drafts { t.drafted } else { Decimal::ZERO }));
+        }
+        out.sort_by_key(|w| (w.0, w.1, w.2));
+        out
+    }
+
+    /// A delivered note's invoicing: how much of it, the deadline of what is left and whether it passed.
+    fn note_state(&self, n: &Note, waiting: &[(Date, Uuid, usize, Decimal)]) -> (&'static str, Option<Date>) {
+        if n.status != "delivered" {
+            return ("none", None);
+        }
+        let total: Decimal = n.doc.lines.iter().map(|l| l.quantity).sum();
+        let left: Decimal = waiting.iter().filter(|w| w.1 == n.id).map(|w| w.3).sum();
+        let due = n.date().filter(|_| left > Decimal::ZERO).map(|d| deadline(d, consumer(self.note_customer(n))));
+        (fill(total - left, total), due)
+    }
+}
+
+/// Per order line: ordered, delivered, invoiced (issued), on drafts, still to deliver and to invoice.
+fn progress(o: &Order, b: &Book) -> Vec<Value> {
+    o.doc
+        .input
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let t = b.tally(o.key(i));
+            let g = goods(l);
+            let to_deliver = if g { (l.quantity - t.delivered).max(Decimal::ZERO) } else { Decimal::ZERO };
+            let base = if g { t.delivered } else { l.quantity };
+            json!({ "line": i, "goods": g, "ordered": l.quantity, "delivered": t.delivered, "invoiced": t.invoiced,
+                    "drafted": t.drafted, "to_deliver": to_deliver,
+                    "to_invoice": (base - t.invoiced - t.drafted).max(Decimal::ZERO) })
+        })
+        .collect()
+}
+
+/// How far an order is: delivered (goods; `None` with services only), invoiced, something to invoice now.
+fn order_state(o: &Order, b: &Book) -> (Option<&'static str>, &'static str, bool) {
+    let (mut ordered_goods, mut delivered, mut ordered, mut invoiced, mut to_invoice) =
+        (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, false);
+    for (i, l) in o.doc.input.lines.iter().enumerate() {
+        let t = b.tally(o.key(i));
+        if goods(l) {
+            ordered_goods += l.quantity;
+            delivered += t.delivered.min(l.quantity);
+        }
+        ordered += l.quantity;
+        invoiced += t.invoiced.min(l.quantity);
+        let base = if goods(l) { t.delivered } else { l.quantity };
+        to_invoice |= base > t.invoiced + t.drafted;
+    }
+    let shipped = (!ordered_goods.is_zero()).then(|| fill(delivered, ordered_goods));
+    (shipped, fill(invoiced, ordered), to_invoice && o.open())
+}
+
+/// The earliest invoice deadline of an order's delivered goods still to invoice.
+fn order_deadline(o: &Order, b: &Book, waiting: &[(Date, Uuid, usize, Decimal)]) -> Option<Date> {
+    let c = consumer(o.customer(&b.customers));
+    waiting
+        .iter()
+        .filter(|w| b.notes.iter().any(|n| n.id == w.1 && n.order_id == Some(o.id)))
+        .map(|w| deadline(w.0, c))
+        .min()
+}
+
+// ---------------------------------------------------------------------------
+// Stock: deliveries move it, open orders reserve it
+// ---------------------------------------------------------------------------
+
+/// Goods that left stock on delivery notes, for the valuation (`items::valuations_at`): a sale at the note's
+/// location on its date.
+pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Event)>> {
+    let mut out = Vec::new();
+    for n in load_notes(st, ctx).await?.into_iter().filter(|n| n.status == "delivered") {
+        let (Some(date), Some(location)) = (n.date(), n.doc.location_id) else { continue };
+        for l in &n.doc.lines {
+            let Some(item) = l.item_id else { continue };
+            let e = Event {
+                date,
+                kind: EventKind::Delivery,
+                quantity: -l.quantity,
+                unit_cost: None,
+                location,
+                source_id: n.id,
+                reference: n.number.clone(),
+                expense_linked: false,
+            };
+            out.push((item, e));
+        }
+    }
+    Ok(out)
+}
+
+/// Units confirmed orders still have to deliver, per item: reserved for them.
+pub async fn reserved(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Decimal>> {
+    let orders: Vec<Order> = load_orders(st, ctx).await?.into_iter().filter(|o| o.status == "confirmed").collect();
+    if orders.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let tally = tallies(&load_notes(st, ctx).await?, &[], None);
+    let mut out: HashMap<Uuid, Decimal> = HashMap::new();
+    for o in &orders {
+        for (i, l) in o.doc.input.lines.iter().enumerate() {
+            let Some(item) = l.item_id.filter(|_| goods(l)) else { continue };
+            let delivered = tally.get(&o.key(i)).map(|t| t.delivered).unwrap_or_default();
+            *out.entry(item).or_default() += (l.quantity - delivered).max(Decimal::ZERO);
+        }
+    }
+    Ok(out)
+}
+
+/// An item's JSON with `stock.reserved` and `stock.available` (on hand less reserved).
+pub fn with_reserved(mut item: Value, reserved: &HashMap<Uuid, Decimal>, id: Uuid) -> Value {
+    if let Some(stock) = item.get_mut("stock").and_then(Value::as_object_mut) {
+        let held = reserved.get(&id).copied().unwrap_or_default();
+        let on_hand: Decimal =
+            stock.get("on_hand").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or_default();
+        stock.insert("reserved".into(), json!(held));
+        stock.insert("available".into(), json!(on_hand - held));
+    }
+    item
+}
+
+// ---------------------------------------------------------------------------
+// Deposits
+// ---------------------------------------------------------------------------
+
+/// What is left to deduct of each issued deposit, per tax category (excl. VAT, in its currency): its lines,
+/// less its issued credit notes, less what invoices deduct (drafts too, so two drafts never deduct the same
+/// advance), plus what issued credit notes of those invoices gave back. `skip`: an invoice left out.
+fn deposits_left(docs: &[Stored], skip: Option<Uuid>) -> HashMap<Uuid, BTreeMap<String, Decimal>> {
+    let deposits: HashMap<Uuid, &Stored> =
+        docs.iter().filter(|s| s.issued() && s.kind == "invoice" && s.doc.input.deposit).map(|s| (s.id, s)).collect();
+    let mut out: HashMap<Uuid, BTreeMap<String, Decimal>> = deposits.keys().map(|id| (*id, BTreeMap::new())).collect();
+    for s in docs.iter().filter(|s| Some(s.id) != skip) {
+        let credit = s.kind == "credit_note";
+        if credit && !s.issued() {
+            continue;
+        }
+        let sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+        let own = if s.doc.input.deposit && s.issued() {
+            if credit { s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) } else { Some(s.id) }
+        } else {
+            None
+        };
+        let t = s.doc.totals();
+        for (l, lt) in s.doc.input.lines.iter().zip(&t.lines) {
+            let Some(d) = l.deposit_id.or(own) else { continue };
+            if let Some(m) = out.get_mut(&d) {
+                *m.entry(l.tax_category.clone()).or_default() += sign * lt.net;
+            }
+        }
+    }
+    out
+}
+
+/// The deduction line for what is left of a deposit in one tax category.
+fn deduction(dep: &Stored, category: &str, amount: Decimal) -> Line {
+    let source = dep.doc.input.lines.iter().find(|l| l.tax_category == category);
+    Line {
+        description: format!(
+            "Less advance payment, tax invoice {} of {}",
+            dep.number.clone().unwrap_or_default(),
+            dep.doc.input.issue_date
+        ),
+        item_type: "S".into(),
+        quantity: Decimal::NEGATIVE_ONE,
+        unit_code: "C62".into(),
+        unit_price: amount,
+        tax_category: category.into(),
+        exemption_code: source.and_then(|l| l.exemption_code.clone()),
+        deposit_id: Some(dep.id),
+        ..Default::default()
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct DepositIn {
+    /// Share of the order's net (excl. VAT), 0–100.
+    pub percent: Option<Decimal>,
+    /// Or an amount excl. VAT in the order's currency, split over its tax categories in proportion.
+    pub amount: Option<Decimal>,
+}
+
+/// A draft tax invoice for an advance on an order (Decree-Law Art. 25(7)): one line per tax category of the
+/// order, in proportion to its net. Issuing it is the date of supply of the advance.
+pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: DepositIn) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    let o = load_order(st, ctx, id).await?;
+    if !["draft", "confirmed"].contains(&o.status.as_str()) {
+        return Err(AppError::conflict("status", "Advances are asked on draft or confirmed orders"));
+    }
+    let i = &o.doc.input;
+    // Margin-scheme and agent sales have no VAT of their own on the price; reverse charge lines no tax for us
+    // to charge on an advance: none of them is deposit-shaped.
+    if i.margin() || i.agent() || i.lines.iter().any(|l| !["S", "Z", "E", "O"].contains(&l.tax_category.as_str())) {
+        return Err(AppError::conflict(
+            "deposit_unsupported",
+            "Advances are not supported on margin-scheme, agent or reverse-charge orders",
+        ));
+    }
+    let t = o.totals();
+    let net: Decimal = t.breakdown.iter().map(|b| b.taxable).sum();
+    let mut e = Errors::default();
+    let share = match (req.percent, req.amount) {
+        (Some(p), None) if p > Decimal::ZERO && p <= Decimal::ONE_HUNDRED => p / Decimal::ONE_HUNDRED,
+        (None, Some(a)) if a > Decimal::ZERO && a <= net && !net.is_zero() => a / net,
+        (Some(_), None) => {
+            e.add("percent", "out_of_range");
+            Decimal::ZERO
+        }
+        (None, Some(_)) => {
+            e.add("amount", "out_of_range");
+            Decimal::ZERO
+        }
+        _ => {
+            e.add("percent", "required");
+            Decimal::ZERO
+        }
+    };
+    e.finish()?;
+    let parts: Vec<&calc::Breakdown> = t.breakdown.iter().filter(|b| b.taxable > Decimal::ZERO).collect();
+    let mut lines = Vec::new();
+    let mut given = Decimal::ZERO;
+    for (k, b) in parts.iter().enumerate() {
+        // An amount is met exactly: the last category takes the rounding.
+        let amount = match req.amount {
+            Some(a) if k + 1 == parts.len() => a - given,
+            _ => round2(b.taxable * share),
+        };
+        given += amount;
+        let source = i.lines.iter().find(|l| l.tax_category == b.category);
+        lines.push(Line {
+            description: format!("Advance payment for sales order {}", o.number),
+            item_type: "S".into(), // a payment on account: no goods handed over, so no customs code applies
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: amount,
+            tax_category: b.category.clone(),
+            exemption_code: source.and_then(|l| l.exemption_code.clone()),
+            ..Default::default()
+        });
+    }
+    let input = InvoiceInput {
+        kind: "invoice".into(),
+        customer_id: i.customer_id,
+        issue_date: invoices::today().to_string(),
+        currency: i.currency.clone(),
+        exchange_rate: i.exchange_rate,
+        transaction_flags: i.transaction_flags.clone(),
+        purchase_order: i.purchase_order.clone(),
+        buyer_reference: i.buyer_reference.clone(),
+        payment_means: i.payment_means.clone(),
+        lines,
+        sales_order_id: Some(o.id),
+        deposit: true,
+        ..Default::default()
+    };
+    let (s, _) = invoices::insert_draft(st, ctx, input).await?;
+    ctx.audit(&st.db, "sales_order.deposit_requested", json!({ "sales_order_id": o.id, "invoice_id": s.id })).await;
+    Ok(s)
+}
+
+// ---------------------------------------------------------------------------
+// Invoices that bill orders: drafts and the check on issue
+// ---------------------------------------------------------------------------
+
+/// Checks an invoice being issued against what it bills (in the issuing transaction): ordered lines within
+/// what is delivered (goods) or ordered (services) and not on another invoice, advances within what is left
+/// of their deposit and no tax category below zero. Orders and deposits are locked meanwhile.
+pub async fn check_invoice(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnection, s: &Stored) -> AppResult<()> {
+    let lines = &s.doc.input.lines;
+    if s.kind != "invoice" || !lines.iter().any(|l| l.order_line.is_some() || l.deposit_id.is_some()) {
+        return Ok(());
+    }
+    let mut ids: Vec<Uuid> = lines.iter().filter_map(|l| l.order_line.map(|k| k.id)).collect();
+    ids.sort();
+    ids.dedup();
+    lock(tx, ctx, &ids).await?;
+    let deposits: Vec<Uuid> = lines.iter().filter_map(|l| l.deposit_id).collect();
+    sqlx::query("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(&deposits)
+        .fetch_all(&mut *tx)
+        .await?;
+    let book = Book::load(st, ctx).await?;
+    let tally = tallies(&book.notes, &book.invoices, Some(s.id));
+    let mut e = Errors::default();
+    let mut billed: HashMap<OrderLine, Decimal> = HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Some(k) = l.order_line else { continue };
+        *billed.entry(k).or_default() += l.quantity;
+        let t = tally.get(&k).copied().unwrap_or_default();
+        let limit = if let Some(o) = book.order(k.id) {
+            let Some(ol) = o
+                .doc
+                .input
+                .lines
+                .get(k.line as usize)
+                .filter(|_| o.open() && o.doc.input.customer_id == s.doc.input.customer_id)
+            else {
+                e.add(format!("lines.{i}.order_line"), "invalid");
+                continue;
+            };
+            if goods(ol) { t.delivered } else { ol.quantity }
+        } else if let Some(n) = book.notes.iter().find(|n| n.id == k.id && n.order_id.is_none()) {
+            if n.status != "delivered"
+                || n.doc.customer_id != s.doc.input.customer_id
+                || n.doc.lines.len() <= k.line as usize
+            {
+                e.add(format!("lines.{i}.order_line"), "invalid");
+                continue;
+            }
+            t.delivered
+        } else {
+            e.add(format!("lines.{i}.order_line"), "invalid");
+            continue;
+        };
+        if billed[&k] > limit - t.invoiced - t.drafted {
+            e.add(format!("lines.{i}.quantity"), "out_of_range");
+        }
+    }
+    let left = deposits_left(&book.invoices, Some(s.id));
+    let t = s.doc.totals();
+    let mut deducted: HashMap<(Uuid, String), Decimal> = HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Some(d) = l.deposit_id else { continue };
+        let dep = book.invoices.iter().find(|x| x.id == d && x.issued() && x.doc.input.deposit && x.kind == "invoice");
+        let same = dep.is_some_and(|x| {
+            x.doc.input.customer_id == s.doc.input.customer_id && x.doc.input.currency == s.doc.input.currency
+        });
+        if !same {
+            e.add(format!("lines.{i}.deposit_id"), "invalid");
+            continue;
+        }
+        let used = deducted.entry((d, l.tax_category.clone())).or_default();
+        *used -= t.lines[i].net;
+        let available = left.get(&d).and_then(|m| m.get(&l.tax_category)).copied().unwrap_or_default();
+        if *used > available {
+            e.add(format!("lines.{i}.unit_price"), "out_of_range");
+        }
+    }
+    // A deduction never takes a category below zero: the invoice still bills at least the advance it deducts.
+    for b in t.breakdown.iter().filter(|b| b.taxable < Decimal::ZERO) {
+        if let Some(i) = lines.iter().position(|l| l.deposit_id.is_some() && l.tax_category == b.category) {
+            e.add(format!("lines.{i}.unit_price"), "out_of_range");
+        }
+    }
+    e.finish()
+}
+
+/// A draft invoice of what an order can bill now: delivered goods and services not yet invoiced, dated
+/// today with the earliest delivery as the date of supply (Executive Regulation Art. 59(1)(f)), less what is
+/// left of the order's deposits.
+pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Uuid> {
+    ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, ctx, &[id]).await?;
+    let book = Book::load(st, ctx).await?;
+    let o = book.order(id).ok_or_else(AppError::not_found)?;
+    if !o.open() {
+        return Err(AppError::conflict("status", "Confirm the order first"));
+    }
+    let mut lines = Vec::new();
+    for (i, l) in o.doc.input.lines.iter().enumerate() {
+        let t = book.tally(o.key(i));
+        let base = if goods(l) { t.delivered } else { l.quantity };
+        let qty = base - t.invoiced - t.drafted;
+        if qty > Decimal::ZERO {
+            lines.push(Line { quantity: qty, order_line: Some(o.key(i)), deposit_id: None, ..l.clone() });
+        }
+    }
+    if lines.is_empty() {
+        return Err(AppError::conflict("nothing_to_invoice", "Nothing is delivered and not yet invoiced"));
+    }
+    let today = invoices::today();
+    let supply = book
+        .waiting(true)
+        .iter()
+        .filter(|w| book.notes.iter().any(|n| n.id == w.1 && n.order_id == Some(o.id)))
+        .map(|w| w.0)
+        .min()
+        .filter(|d| *d < today);
+    let lines = with_deductions(&book.invoices, o, lines);
+    let input = InvoiceInput {
+        issue_date: today.to_string(),
+        due_date: None,
+        supply_date: supply.map(|d| d.to_string()),
+        sales_order_id: Some(o.id),
+        deposit: false,
+        lines,
+        ..o.doc.input.clone()
+    };
+    let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "sales_order_id": id }))
+        .await;
+    Ok(inv)
+}
+
+/// The lines plus what is left of the order's deposits, deducted up to the net they bill in each category.
+fn with_deductions(docs: &[Stored], o: &Order, mut lines: Vec<Line>) -> Vec<Line> {
+    let left = deposits_left(docs, None);
+    let mut room: BTreeMap<String, Decimal> =
+        calc::compute(&lines, &[], Decimal::ONE).breakdown.into_iter().map(|b| (b.category, b.taxable)).collect();
+    let mut deps: Vec<&Stored> =
+        docs.iter().filter(|s| left.contains_key(&s.id) && s.doc.input.sales_order_id == Some(o.id)).collect();
+    deps.sort_by_key(|s| s.id);
+    for dep in deps {
+        for (category, amount) in &left[&dep.id] {
+            let r = room.entry(category.clone()).or_default();
+            let take = (*amount).min(*r);
+            if take > Decimal::ZERO {
+                *r -= take;
+                lines.push(deduction(dep, category, take));
+            }
+        }
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// Orders
+// ---------------------------------------------------------------------------
+
+/// Order lines follow the invoice rules; excise goods are sold by invoice only (their release from a
+/// designated zone is an excise event of the invoice, docs/EXCISE.md).
+async fn checked_input(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput) -> AppResult<InvoiceInput> {
+    input.kind = "invoice".into();
+    input.credit_note = None;
+    input.debit_note = None;
+    input.deposit = false;
+    input.sales_order_id = None;
+    for l in &mut input.lines {
+        l.order_line = None;
+        l.deposit_id = None;
+    }
+    invoices::normalize(&mut input);
+    invoices::validate(&input)?;
+    customers::load(&st.db, ctx, input.customer_id.unwrap_or_default())
+        .await
+        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    if let Some(loc) = input.location_id {
+        inventory::location_for(st, ctx, Some(loc)).await?;
+    }
+    no_excise(st, ctx, input.lines.iter().map(|l| l.item_id)).await?;
+    Ok(input)
+}
+
+async fn no_excise(st: &AppState, ctx: &CompanyCtx, ids: impl Iterator<Item = Option<Uuid>>) -> AppResult<()> {
+    let ids: Vec<Option<Uuid>> = ids.collect();
+    if ids.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let items = crate::items::load_items(st, ctx).await?;
+    let mut e = Errors::default();
+    for (i, id) in ids.iter().enumerate() {
+        let Some(id) = id else { continue };
+        match items.iter().find(|x| x.id == *id) {
+            None => e.add(format!("lines.{i}.item_id"), "invalid"),
+            Some(x) if x.data.excise.is_some() => e.add(format!("lines.{i}.item_id"), "excise_goods"),
+            _ => {}
+        }
+    }
+    e.finish()
+}
+
+/// Inserts a draft order on the caller's transaction (a quote conversion commits it with the quote).
+pub async fn insert_in(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    input: InvoiceInput,
+    quote: Option<Uuid>,
+) -> AppResult<Uuid> {
+    ctx.require(Role::Accountant)?;
+    let input = checked_input(st, ctx, input).await?;
+    let id = Uuid::now_v7();
+    let seq: i64 = sqlx::query_scalar(
+        "UPDATE companies SET sales_order_seq = sales_order_seq + 1 WHERE id = $1 RETURNING sales_order_seq",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let doc = OrderDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
+    sqlx::query("INSERT INTO sales_orders (id, company_id, number, quote_id, data) VALUES ($1, $2, $3, $4, $5)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(format!("SO-{seq:05}"))
+        .bind(quote)
+        .bind(seal_doc(&ctx.dek, ORDERS, id, &doc))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(d) if d.is_unique_violation() => {
+                AppError::conflict("conflict", "This quote already has a sales order")
+            }
+            e => e.into(),
+        })?;
+    Ok(id)
+}
+
+/// After a new order is committed: audit and integrations.
+pub async fn created(st: &AppState, ctx: &CompanyCtx, id: Uuid) {
+    let number: Option<String> = sqlx::query_scalar("SELECT number FROM sales_orders WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await
+        .ok()
+        .flatten();
+    ctx.audit(&st.db, "sales_order.created", json!({ "sales_order_id": id, "number": number })).await;
+    let data = json!({ "object": "sales_order", "id": id, "number": number, "status": "draft" });
+    crate::webhooks::emit(st, ctx.id, "sales_order.created", data).await;
+}
+
+pub async fn insert_order(st: &AppState, ctx: &CompanyCtx, input: InvoiceInput) -> AppResult<Uuid> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let id = insert_in(st, ctx, &mut tx, input, None).await?;
+    tx.commit().await?;
+    created(st, ctx, id).await;
+    Ok(id)
+}
+
+/// The order as its document (the shape of a quote) for members, share links and the portal.
+fn order_doc_json(o: &Order, b: &Book) -> Value {
+    let mut out = serde_json::to_value(&o.doc).expect("order serialises");
+    let obj = out.as_object_mut().expect("order is an object");
+    obj.remove("created_by");
+    let (delivered, invoiced, _) = order_state(o, b);
+    obj.insert("id".into(), json!(o.id));
+    obj.insert("kind".into(), json!("sales_order"));
+    obj.insert("status".into(), json!(o.status));
+    obj.insert("number".into(), json!(o.number));
+    if o.doc.customer.is_none() {
+        obj.insert("customer".into(), json!(o.customer(&b.customers)));
+    }
+    obj.insert("totals".into(), json!(o.totals()));
+    obj.insert("payments".into(), json!([]));
+    obj.insert("einvoice".into(), json!({ "status": "not_sent" }));
+    obj.insert("delivered".into(), json!(delivered));
+    obj.insert("invoiced".into(), json!(invoiced));
+    obj.insert("created_at".into(), json!(rfc3339(o.created_at)));
+    obj.insert("updated_at".into(), json!(rfc3339(o.updated_at)));
+    out
+}
+
+/// Everything a member sees on an order: the document, per-line progress (with stock on hand at its
+/// location), its deliveries, invoices and deposits, and the VAT invoice deadline.
+async fn order_json(st: &AppState, ctx: &CompanyCtx, o: &Order, b: &Book) -> AppResult<Value> {
+    let today = invoices::today();
+    let mut out = order_doc_json(o, b);
+    let waiting = b.waiting(false);
+    let (_, _, to_invoice) = order_state(o, b);
+    let due = order_deadline(o, b, &waiting);
+    let mut progress = progress(o, b);
+    let ids: Vec<Uuid> = o.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
+    if !ids.is_empty() {
+        let items: Vec<_> =
+            crate::items::load_items(st, ctx).await?.into_iter().filter(|i| ids.contains(&i.id)).collect();
+        let vals = crate::items::valuations(st, ctx, &items).await?;
+        for (p, l) in progress.iter_mut().zip(&o.doc.input.lines) {
+            let v = l.item_id.and_then(|i| vals.get(&i));
+            p["on_hand"] = json!(v.map(|v| o.doc.input.location_id.map_or(v.on_hand, |loc| v.at(loc))));
+        }
+    }
+    let quote = match o.quote_id {
+        Some(q) => sqlx::query_scalar::<_, String>("SELECT number FROM quotes WHERE id = $1 AND company_id = $2")
+            .bind(q)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?
+            .map(|n| json!({ "id": q, "number": n })),
+        None => None,
+    };
+    let left = deposits_left(&b.invoices, None);
+    let deliveries: Vec<Value> = b
+        .notes
+        .iter()
+        .filter(|n| n.order_id == Some(o.id))
+        .map(|n| {
+            json!({ "id": n.id, "number": n.number, "status": n.status, "date": n.doc.date,
+                         "received_by": n.doc.proof.as_ref().map(|p| &p.received_by) })
+        })
+        .collect();
+    let docs: Vec<Value> = b
+        .invoices
+        .iter()
+        .filter(|s| s.doc.input.sales_order_id == Some(o.id))
+        .map(|s| {
+            let remaining = left.get(&s.id).map(|m| m.values().copied().sum::<Decimal>());
+            json!({ "id": s.id, "number": s.number, "kind": s.kind, "status": s.status, "deposit": s.doc.input.deposit,
+                    "issue_date": s.doc.input.issue_date, "total": s.doc.totals().tax_inclusive,
+                    "currency": s.doc.input.currency, "remaining": remaining })
+        })
+        .collect();
+    let extra = json!({
+        "quote": quote, "quote_id": o.quote_id, "progress": progress, "to_invoice": to_invoice,
+        "deadline": due.map(|d| d.to_string()), "overdue": due.is_some_and(|d| today > d),
+        "deliveries": deliveries, "invoices": docs,
+    });
+    out.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
+    Ok(out)
+}
+
+fn order_summary(o: &Order, b: &Book, waiting: &[(Date, Uuid, usize, Decimal)], today: Date) -> Value {
+    let t = o.totals();
+    let (delivered, invoiced, to_invoice) = order_state(o, b);
+    let due = order_deadline(o, b, waiting);
+    let customer = o.customer(&b.customers);
+    json!({
+        "id": o.id, "number": o.number, "status": o.status, "issue_date": o.doc.input.issue_date,
+        "delivery_date": o.doc.input.due_date, "currency": o.doc.input.currency,
+        "customer_id": o.doc.input.customer_id, "customer_name": customer.map(|c| c.data.name.as_str()).unwrap_or(""),
+        "total": t.tax_inclusive, "total_aed": t.tax_inclusive_aed, "delivered": delivered, "invoiced": invoiced,
+        "to_invoice": to_invoice, "deadline": due.map(|d| d.to_string()), "overdue": due.is_some_and(|d| today > d),
+        "quote_id": o.quote_id,
+    })
+}
+
+async fn list_orders(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let b = Book::load(&st, &ctx).await?;
+    let (waiting, today) = (b.waiting(false), invoices::today());
+    Ok(Json(b.orders.iter().map(|o| order_summary(o, &b, &waiting, today)).collect()))
+}
+
+async fn order_out(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    let b = Book::load(st, ctx).await?;
+    let o = b.order(id).ok_or_else(AppError::not_found)?;
+    order_json(st, ctx, o, &b).await
+}
+
+async fn create_order(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(input): Input<InvoiceInput>,
+) -> AppResult<Response> {
+    let id = insert_order(&st, &ctx, input).await?;
+    Ok((StatusCode::CREATED, Json(order_out(&st, &ctx, id).await?)).into_response())
+}
+
+async fn read_order(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(order_out(&st, &ctx, id).await?))
+}
+
+/// Nothing delivered, drafted or invoiced against the order yet (its lines can still change).
+fn untouched(o: &Order, b: &Book) -> bool {
+    !b.notes.iter().any(|n| n.order_id == Some(o.id) && n.status != "cancelled")
+        && !b.invoices.iter().any(|s| s.doc.input.sales_order_id == Some(o.id))
+}
+
+async fn update_order(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(input): Input<InvoiceInput>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let b = Book::load(&st, &ctx).await?;
+    let mut o = load_order(&st, &ctx, id).await?;
+    if !["draft", "confirmed"].contains(&o.status.as_str()) || !untouched(&o, &b) {
+        return Err(AppError::conflict("conflict", "Only orders with nothing delivered or invoiced can be edited"));
+    }
+    o.doc.input = checked_input(&st, &ctx, input).await?;
+    o.doc.customer = None;
+    if o.status == "confirmed" {
+        o.doc.customer = customers::load(&st.db, &ctx, o.doc.input.customer_id.unwrap_or_default()).await.ok();
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, &ctx, &[id]).await?;
+    if !untouched(&o, &Book::load(&st, &ctx).await?) {
+        return Err(changed());
+    }
+    save_order(&mut tx, &ctx, &mut o).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "sales_order.updated", json!({ "sales_order_id": id })).await;
+    crate::portal::touch(&st, &ctx, o.doc.input.customer_id).await;
+    Ok(Json(order_out(&st, &ctx, id).await?))
+}
+
+#[derive(Deserialize)]
+struct StatusIn {
+    status: String,
+}
+
+/// draft → confirmed (the buyer is frozen; stock is reserved), confirmed → closed (what is not delivered is
+/// no longer expected; reservations end) and back, draft or confirmed → cancelled or back to draft while
+/// nothing is delivered or invoiced (draft notes of a cancelled order are cancelled with it).
+pub async fn change_status(st: &AppState, ctx: &CompanyCtx, id: Uuid, to: &str) -> AppResult<Value> {
+    ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, ctx, &[id]).await?;
+    let b = Book::load(st, ctx).await?;
+    let mut o = load_order(st, ctx, id).await?;
+    let from = o.status.clone();
+    match (from.as_str(), to) {
+        ("draft", "confirmed") => {
+            o.doc.confirmed_at = Some(now());
+            o.doc.customer = customers::load(&st.db, ctx, o.doc.input.customer_id.unwrap_or_default()).await.ok();
+        }
+        ("confirmed", "closed") => o.doc.closed_at = Some(now()),
+        ("closed", "confirmed") => o.doc.closed_at = None,
+        ("confirmed", "draft") if untouched(&o, &b) => {
+            o.doc.customer = None;
+            o.doc.confirmed_at = None;
+        }
+        ("draft", "cancelled") | ("confirmed", "cancelled") if from == "draft" || untouched(&o, &b) => {
+            o.doc.cancelled_at = Some(now());
+            sqlx::query(
+                "UPDATE delivery_notes SET status = 'cancelled', updated_at = now() WHERE sales_order_id = $1 AND status = 'draft'",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        (_, "confirmed" | "closed" | "cancelled" | "draft") => {
+            return Err(AppError::conflict("status", format!("Not possible while it is {from}")));
+        }
+        _ => return Err(AppError::field("status", "invalid")),
+    }
+    o.status = to.into();
+    save_order(&mut tx, ctx, &mut o).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "sales_order.status", json!({ "sales_order_id": id, "status": to })).await;
+    if to == "confirmed" && from == "draft" {
+        let data = json!({ "object": "sales_order", "id": id, "number": o.number, "status": "confirmed" });
+        crate::webhooks::emit(st, ctx.id, "sales_order.confirmed", data).await;
+    }
+    crate::portal::touch(st, ctx, o.doc.input.customer_id).await;
+    order_out(st, ctx, id).await
+}
+
+async fn set_status(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<StatusIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(change_status(&st, &ctx, id, &req.status).await?))
+}
+
+/// Records that the order was emailed to the customer.
+pub async fn mark_sent(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let mut o = load_order(st, ctx, id).await?;
+    if o.doc.sent_at.is_none() {
+        o.doc.sent_at = Some(now());
+        let mut tx = ctx.begin(&st.db).await?;
+        save_order(&mut tx, ctx, &mut o).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// The order made from a quote, if any.
+pub async fn of_quote(st: &AppState, ctx: &CompanyCtx, quote: Uuid) -> AppResult<Option<Value>> {
+    Ok(sqlx::query("SELECT id, number FROM sales_orders WHERE company_id = $1 AND quote_id = $2")
+        .bind(ctx.id)
+        .bind(quote)
+        .fetch_optional(&st.db)
+        .await?
+        .map(|r| json!({ "id": r.get::<Uuid, _>("id"), "number": r.get::<String, _>("number") })))
+}
+
+async fn invoice_route(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let inv = invoice_order(&st, &ctx, id).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "invoice_id": inv }))).into_response())
+}
+
+async fn deposit_route(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DepositIn>,
+) -> AppResult<Response> {
+    let s = request_deposit(&st, &ctx, id, req).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "invoice_id": s.id }))).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Delivery notes
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct NoteLineIn {
+    pub line: Option<u32>,
+    pub item_id: Option<Uuid>,
+    pub description: String,
+    pub quantity: Decimal,
+    pub unit_code: String,
+}
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct NoteIn {
+    pub customer_id: Option<Uuid>,
+    pub date: Option<String>,
+    pub location_id: Option<Uuid>,
+    pub purchase_order: Option<String>,
+    pub notes: Option<String>,
+    pub lines: Vec<NoteLineIn>,
+}
+
+/// Lines of a note: an order's (each an order line's goods, at most what is still to deliver) or its own
+/// (catalogue items or free text).
+async fn checked_note(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    req: &NoteIn,
+    order: Option<(&Order, &Book)>,
+    me: Option<Uuid>,
+) -> AppResult<NoteDoc> {
+    let mut e = Errors::default();
+    let date = req.date.clone().unwrap_or_else(|| invoices::today().to_string());
+    if v::parse_date(&date).is_none() {
+        e.add("date", "invalid_date");
+    }
+    e.opt_text("purchase_order", &req.purchase_order, 100);
+    e.opt_text("notes", &req.notes, 2000);
+    if req.lines.is_empty() {
+        e.add("lines", "required");
+    }
+    if req.lines.len() > MAX_LINES {
+        e.add("lines", "too_long");
+    }
+    let items = crate::items::load_items(st, ctx).await?;
+    let mut lines = Vec::new();
+    let mut asked: HashMap<u32, Decimal> = HashMap::new();
+    for (i, l) in req.lines.iter().enumerate() {
+        let f = |k: &str| format!("lines.{i}.{k}");
+        if l.quantity <= Decimal::ZERO {
+            e.add(f("quantity"), "out_of_range");
+        } else {
+            e.decimal(&f("quantity"), l.quantity, Decimal::ZERO, Decimal::from(1_000_000_000), 4);
+        }
+        match order {
+            Some((o, b)) => {
+                let Some((n, ol)) = l
+                    .line
+                    .and_then(|n| o.doc.input.lines.get(n as usize).map(|ol| (n, ol)))
+                    .filter(|(_, ol)| goods(ol))
+                else {
+                    e.add(f("line"), "invalid");
+                    continue;
+                };
+                let total = asked.entry(n).or_default();
+                *total += l.quantity;
+                if *total > ol.quantity - b.tally(o.key(n as usize)).delivered {
+                    e.add(f("quantity"), "out_of_range");
+                }
+                lines.push(DeliveryLine {
+                    line: Some(n),
+                    item_id: ol.item_id,
+                    description: ol.description.clone(),
+                    quantity: l.quantity,
+                    unit_code: ol.unit_code.clone(),
+                });
+            }
+            None => {
+                let item = l.item_id.map(|id| items.iter().find(|x| x.id == id));
+                let item = match item {
+                    Some(None) => {
+                        e.add(f("item_id"), "invalid");
+                        continue;
+                    }
+                    Some(Some(x)) if x.data.excise.is_some() => {
+                        e.add(f("item_id"), "excise_goods");
+                        continue;
+                    }
+                    Some(x) => x,
+                    None => None,
+                };
+                let description = if l.description.is_empty() {
+                    item.map(|x| {
+                        x.data.description.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| x.data.name.clone())
+                    })
+                    .unwrap_or_default()
+                } else {
+                    l.description.clone()
+                };
+                e.text(&f("description"), &description, 1, 1000);
+                let mut unit = l.unit_code.to_ascii_uppercase();
+                if unit.is_empty() {
+                    unit = item.map_or_else(|| "C62".into(), |x| x.data.unit_code.clone());
+                }
+                if !(1..=3).contains(&unit.len()) || !unit.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    e.add(f("unit_code"), "invalid");
+                }
+                lines.push(DeliveryLine {
+                    line: None,
+                    item_id: l.item_id,
+                    description,
+                    quantity: l.quantity,
+                    unit_code: unit,
+                });
+            }
+        }
+    }
+    let customer_id = match order {
+        Some((o, _)) => o.doc.input.customer_id,
+        None => req.customer_id,
+    };
+    match customer_id {
+        None => e.add("customer_id", "required"),
+        Some(c) if customers::load(&st.db, ctx, c).await.is_err() => e.add("customer_id", "invalid"),
+        _ => {}
+    }
+    e.finish()?;
+    if let Some(loc) = req.location_id {
+        inventory::location_for(st, ctx, Some(loc)).await?;
+    }
+    Ok(NoteDoc {
+        customer_id,
+        date,
+        location_id: req.location_id.or(order.and_then(|(o, _)| o.doc.input.location_id)),
+        purchase_order: req.purchase_order.clone().or(order.and_then(|(o, _)| o.doc.input.purchase_order.clone())),
+        notes: req.notes.clone(),
+        lines,
+        created_by: me,
+        ..Default::default()
+    })
+}
+
+async fn insert_note(st: &AppState, ctx: &CompanyCtx, doc: NoteDoc, order: Option<Uuid>) -> AppResult<Uuid> {
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let seq: i64 = sqlx::query_scalar(
+        "UPDATE companies SET delivery_note_seq = delivery_note_seq + 1 WHERE id = $1 RETURNING delivery_note_seq",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO delivery_notes (id, company_id, number, sales_order_id, data) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(format!("DN-{seq:05}"))
+    .bind(order)
+    .bind(seal_doc(&ctx.dek, NOTES, id, &doc))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "delivery_note.created", json!({ "delivery_note_id": id, "sales_order_id": order })).await;
+    Ok(id)
+}
+
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(default)]
+pub struct QtyIn {
+    pub line: u32,
+    pub quantity: Decimal,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct DeliverIn {
+    pub date: Option<String>,
+    pub location_id: Option<Uuid>,
+    /// Default: every goods line still to deliver, in full.
+    pub lines: Option<Vec<QtyIn>>,
+    pub notes: Option<String>,
+    /// Mark it delivered at once (stock leaves now), else a draft to check first.
+    pub deliver: bool,
+}
+
+/// A delivery note for a confirmed order: what is still to deliver, or the given quantities.
+pub async fn deliver_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: DeliverIn) -> AppResult<Uuid> {
+    ctx.require(Role::Accountant)?;
+    let b = Book::load(st, ctx).await?;
+    let o = b.order(id).ok_or_else(AppError::not_found)?;
+    if o.status != "confirmed" {
+        return Err(AppError::conflict("status", "Only confirmed orders are delivered"));
+    }
+    let lines: Vec<NoteLineIn> = match req.lines {
+        Some(list) => {
+            list.iter().map(|q| NoteLineIn { line: Some(q.line), quantity: q.quantity, ..Default::default() }).collect()
+        }
+        None => o
+            .doc
+            .input
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| goods(l))
+            .map(|(i, l)| (i, l.quantity - b.tally(o.key(i)).delivered))
+            .filter(|(_, q)| *q > Decimal::ZERO)
+            .map(|(i, q)| NoteLineIn { line: Some(i as u32), quantity: q, ..Default::default() })
+            .collect(),
+    };
+    if lines.is_empty() {
+        return Err(AppError::conflict("nothing_to_deliver", "Everything on this order is delivered"));
+    }
+    let input =
+        NoteIn { date: req.date.clone(), location_id: req.location_id, notes: req.notes, lines, ..Default::default() };
+    let doc = checked_note(st, ctx, &input, Some((o, &b)), Some(ctx.auth.user_id)).await?;
+    let note = insert_note(st, ctx, doc, Some(o.id)).await?;
+    if req.deliver {
+        mark_delivered(st, ctx, note, req.date).await?;
+    }
+    Ok(note)
+}
+
+/// Draft → delivered: the goods leave stock at the note's location (else the member's default) on its date,
+/// which must be after any closed period (its cost of sales lands there) and not in the future. An order's
+/// quantities are checked again under its lock, so two notes never deliver the same units.
+pub async fn mark_delivered(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Option<String>) -> AppResult<()> {
+    ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let order = load_note(st, ctx, id).await?.order_id;
+    lock(&mut tx, ctx, &[order.unwrap_or(id), id]).await?;
+    let mut n = load_note(st, ctx, id).await?;
+    if n.status != "draft" {
+        return Err(AppError::conflict("status", format!("Not possible while it is {}", n.status)));
+    }
+    let day = match date.filter(|d| !d.is_empty()) {
+        Some(d) => v::parse_date(&d).ok_or_else(|| AppError::field("date", "invalid_date"))?,
+        None => n.date().unwrap_or_else(invoices::today),
+    };
+    if day > invoices::today() {
+        return Err(AppError::field("date", "out_of_range"));
+    }
+    crate::items::ensure_after_locked(st, ctx, day).await?;
+    n.doc.date = day.to_string();
+    n.doc.location_id = Some(inventory::location_for(st, ctx, n.doc.location_id).await?);
+    no_excise(st, ctx, n.doc.lines.iter().map(|l| l.item_id)).await?;
+    if let Some(oid) = n.order_id {
+        let b = Book::load(st, ctx).await?;
+        let o = b.order(oid).ok_or_else(AppError::not_found)?;
+        if o.status != "confirmed" {
+            return Err(AppError::conflict("status", "Only confirmed orders are delivered"));
+        }
+        let mut asked: HashMap<u32, Decimal> = HashMap::new();
+        for (i, l) in n.doc.lines.iter().enumerate() {
+            let k = l.line.unwrap_or_default();
+            let total = asked.entry(k).or_default();
+            *total += l.quantity;
+            let ordered = o.doc.input.lines.get(k as usize).map(|x| x.quantity).unwrap_or_default();
+            if *total > ordered - b.tally(o.key(k as usize)).delivered {
+                return Err(AppError::field(format!("lines.{i}.quantity"), "out_of_range"));
+            }
+        }
+    }
+    if n.doc.customer.is_none() {
+        n.doc.customer = customers::load(&st.db, ctx, n.doc.customer_id.unwrap_or_default()).await.ok();
+    }
+    n.doc.delivered_at = Some(now());
+    n.doc.delivered_by = Some(ctx.auth.name.clone());
+    n.status = "delivered".into();
+    save_note(&mut tx, ctx, &mut n).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "delivery_note.delivered", json!({ "delivery_note_id": id, "sales_order_id": n.order_id })).await;
+    let data = json!({ "object": "delivery_note", "id": id, "number": n.number, "status": "delivered",
+                       "sales_order_id": n.order_id, "date": n.doc.date });
+    crate::webhooks::emit(st, ctx.id, "delivery_note.delivered", data).await;
+    crate::portal::touch(st, ctx, n.doc.customer_id).await;
+    Ok(())
+}
+
+/// A draft is dropped; a delivered note is undone (its goods count as never having left) only while
+/// nothing it delivered is invoiced or on a draft invoice, and after any closed period.
+pub async fn cancel(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let first = load_note(st, ctx, id).await?;
+    lock(&mut tx, ctx, &[first.order_id.unwrap_or(id), id]).await?;
+    let b = Book::load(st, ctx).await?;
+    let mut n = load_note(st, ctx, id).await?;
+    match n.status.as_str() {
+        "draft" => {}
+        "delivered" => {
+            if let Some(d) = n.date() {
+                crate::items::ensure_after_locked(st, ctx, d).await?;
+            }
+            for (i, l) in n.doc.lines.iter().enumerate() {
+                let t = b.tally(n.key(i, l));
+                if t.delivered - l.quantity < t.invoiced + t.drafted {
+                    return Err(AppError::conflict(
+                        "invoiced",
+                        "Goods of this note are invoiced: issue a credit note for returns",
+                    ));
+                }
+            }
+        }
+        s => return Err(AppError::conflict("status", format!("Not possible while it is {s}"))),
+    }
+    n.status = "cancelled".into();
+    save_note(&mut tx, ctx, &mut n).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "delivery_note.cancelled", json!({ "delivery_note_id": id })).await;
+    crate::portal::touch(st, ctx, n.doc.customer_id).await;
+    Ok(())
+}
+
+fn note_doc_json(n: &Note, b: &Book, today: Date) -> Value {
+    let mut out = serde_json::to_value(&n.doc).expect("note serialises");
+    let obj = out.as_object_mut().expect("note is an object");
+    obj.remove("created_by");
+    let waiting = b.waiting(false);
+    let (invoiced, due) = b.note_state(n, &waiting);
+    obj.insert("id".into(), json!(n.id));
+    obj.insert("kind".into(), json!("delivery_note"));
+    obj.insert("number".into(), json!(n.number));
+    obj.insert("status".into(), json!(n.status));
+    obj.insert("sales_order_id".into(), json!(n.order_id));
+    obj.insert("order_number".into(), json!(n.order_id.and_then(|o| b.order(o)).map(|o| &o.number)));
+    if n.doc.customer.is_none() {
+        obj.insert("customer".into(), json!(b.note_customer(n)));
+    }
+    obj.insert("invoiced".into(), json!(invoiced));
+    obj.insert("deadline".into(), json!(due.map(|d| d.to_string())));
+    obj.insert("overdue".into(), json!(due.is_some_and(|d| today > d)));
+    obj.insert("created_at".into(), json!(rfc3339(n.created_at)));
+    obj.insert("updated_at".into(), json!(rfc3339(n.updated_at)));
+    out
+}
+
+fn note_json(n: &Note, b: &Book) -> Value {
+    let today = invoices::today();
+    let mut out = note_doc_json(n, b, today);
+    let lines: Vec<Value> = n
+        .doc
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut x = json!(l);
+            let t = b.tally(n.key(i, l));
+            x["invoiced"] = json!(t.invoiced.min(l.quantity));
+            x
+        })
+        .collect();
+    out["lines"] = json!(lines);
+    let keys: Vec<OrderLine> = n.doc.lines.iter().enumerate().map(|(i, l)| n.key(i, l)).collect();
+    let invoices: Vec<Value> = b
+        .invoices
+        .iter()
+        .filter(|s| {
+            s.kind == "invoice" && s.doc.input.lines.iter().any(|l| l.order_line.is_some_and(|k| keys.contains(&k)))
+        })
+        .map(|s| json!({ "id": s.id, "number": s.number, "status": s.status }))
+        .collect();
+    out["invoices"] = json!(invoices);
+    out
+}
+
+async fn note_out(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    let b = Book::load(st, ctx).await?;
+    let n = b.notes.iter().find(|n| n.id == id).ok_or_else(AppError::not_found)?;
+    Ok(note_json(n, &b))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NoteListQuery {
+    /// `to_invoice`: delivered notes with goods still to invoice.
+    filter: Option<String>,
+}
+
+async fn list_notes(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<NoteListQuery>,
+) -> AppResult<Json<Vec<Value>>> {
+    let b = Book::load(&st, &ctx).await?;
+    let (waiting, today) = (b.waiting(false), invoices::today());
+    let list = b
+        .notes
+        .iter()
+        .map(|n| {
+            let (invoiced, due) = b.note_state(n, &waiting);
+            let customer = b.note_customer(n);
+            json!({
+                "id": n.id, "number": n.number, "status": n.status, "date": n.doc.date, "customer_id": n.doc.customer_id,
+                "customer_name": customer.map(|c| c.data.name.as_str()).unwrap_or(""), "sales_order_id": n.order_id,
+                "order_number": n.order_id.and_then(|o| b.order(o)).map(|o| &o.number), "lines": n.doc.lines.len(),
+                "invoiced": invoiced, "deadline": due.map(|d| d.to_string()), "overdue": due.is_some_and(|d| today > d),
+                "received": n.doc.proof.is_some(),
+            })
+        })
+        .filter(|x| q.filter.as_deref() != Some("to_invoice") || !x["deadline"].is_null())
+        .collect();
+    Ok(Json(list))
+}
+
+async fn create_note(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<NoteIn>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let doc = checked_note(&st, &ctx, &req, None, Some(ctx.auth.user_id)).await?;
+    let id = insert_note(&st, &ctx, doc, None).await?;
+    Ok((StatusCode::CREATED, Json(note_out(&st, &ctx, id).await?)).into_response())
+}
+
+async fn read_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(note_out(&st, &ctx, id).await?))
+}
+
+async fn update_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<NoteIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let b = Book::load(&st, &ctx).await?;
+    let mut n = load_note(&st, &ctx, id).await?;
+    if n.status != "draft" {
+        return Err(AppError::conflict("status", "Only drafts can be edited"));
+    }
+    let order = n.order_id.and_then(|o| b.order(o)).map(|o| (o, &b));
+    let mut doc = checked_note(&st, &ctx, &req, order, n.doc.created_by).await?;
+    doc.proof = n.doc.proof.take();
+    n.doc = doc;
+    let mut tx = ctx.begin(&st.db).await?;
+    save_note(&mut tx, &ctx, &mut n).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "delivery_note.updated", json!({ "delivery_note_id": id })).await;
+    Ok(Json(note_out(&st, &ctx, id).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DateIn {
+    date: Option<String>,
+}
+
+async fn deliver_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DateIn>,
+) -> AppResult<Json<Value>> {
+    mark_delivered(&st, &ctx, id, req.date).await?;
+    Ok(Json(note_out(&st, &ctx, id).await?))
+}
+
+async fn cancel_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    cancel(&st, &ctx, id).await?;
+    Ok(Json(note_out(&st, &ctx, id).await?))
+}
+
+async fn deliver_route(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DeliverIn>,
+) -> AppResult<Response> {
+    let note = deliver_order(&st, &ctx, id, req).await?;
+    Ok((StatusCode::CREATED, Json(note_out(&st, &ctx, note).await?)).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ProofIn {
+    received_by: String,
+    received_at: Option<String>,
+    /// A photo or drawn signature as a data URL (PNG, JPEG or WebP, ≤ 2 MB).
+    file: Option<String>,
+}
+
+/// Records who received the goods, once (it is the evidence of the delivery, so it is never replaced).
+async fn record_proof(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ProofIn>,
+) -> AppResult<Json<Value>> {
+    use base64::Engine;
+    ctx.require(Role::Accountant)?;
+    let mut n = load_note(&st, &ctx, id).await?;
+    if n.status != "delivered" {
+        return Err(AppError::conflict("status", "Record the proof once the goods are delivered"));
+    }
+    if n.doc.proof.is_some() {
+        return Err(AppError::conflict("proof_recorded", "The proof of delivery is already recorded"));
+    }
+    let mut e = Errors::default();
+    e.text("received_by", &req.received_by, 1, 200);
+    let at = req.received_at.clone().unwrap_or_else(|| invoices::today().to_string());
+    match v::parse_date(&at) {
+        None => e.add("received_at", "invalid_date"),
+        Some(d) if d > invoices::today() || n.date().is_some_and(|x| d < x) => e.add("received_at", "out_of_range"),
+        _ => {}
+    }
+    let file = req.file.as_deref().map(|url| {
+        let bytes = url
+            .strip_prefix("data:")
+            .and_then(|r| r.split_once(";base64,"))
+            .and_then(|(_, b64)| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+        match bytes {
+            Some(b) if b.len() > MAX_PROOF => Err("image_too_large"),
+            Some(b) => crate::company::image_type(&b).map(|m| (b, m)).ok_or("invalid_image"),
+            None => Err("invalid_image"),
+        }
+    });
+    let file = match file {
+        Some(Err(code)) => {
+            e.add("file", code);
+            None
+        }
+        Some(Ok(f)) => Some(f),
+        None => None,
+    };
+    e.finish()?;
+    n.doc.proof = Some(Proof {
+        received_by: req.received_by,
+        received_at: at,
+        file: file.as_ref().map(|f| f.1.to_string()),
+        recorded_by: ctx.auth.name.clone(),
+        recorded_at: now(),
+    });
+    let mut tx = ctx.begin(&st.db).await?;
+    save_note(&mut tx, &ctx, &mut n).await?;
+    if let Some((bytes, _)) = &file {
+        sqlx::query("UPDATE delivery_notes SET pod_file_enc = $2 WHERE id = $1")
+            .bind(id)
+            .bind(crypto::encrypt(&ctx.dek, format!("delivery_notes-file:{id}").as_bytes(), bytes))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    ctx.audit(&st.db, "delivery_note.proof_recorded", json!({ "delivery_note_id": id, "file": file.is_some() })).await;
+    crate::portal::touch(&st, &ctx, n.doc.customer_id).await;
+    Ok(Json(note_out(&st, &ctx, id).await?))
+}
+
+async fn proof_file(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let n = load_note(&st, &ctx, id).await?;
+    let mime = n.doc.proof.and_then(|p| p.file).ok_or_else(AppError::not_found)?;
+    let enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT pod_file_enc FROM delivery_notes WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    let enc = enc.ok_or_else(AppError::not_found)?;
+    let bytes = crypto::decrypt(&ctx.dek, format!("delivery_notes-file:{id}").as_bytes(), &enc)?.to_vec();
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, "inline".into()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// A draft invoice of a delivered note's goods not yet invoiced: an order's note bills its order (every
+/// delivery of it); a standalone note its own lines at the catalogue's prices, dated with its delivery as the
+/// date of supply.
+pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Uuid> {
+    ctx.require(Role::Accountant)?;
+    let n = load_note(st, ctx, id).await?;
+    if let Some(o) = n.order_id {
+        return invoice_order(st, ctx, o).await;
+    }
+    if n.status != "delivered" {
+        return Err(AppError::conflict("status", "Deliver the goods first"));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, ctx, &[id]).await?;
+    let b = Book::load(st, ctx).await?;
+    let items = crate::items::load_items(st, ctx).await?;
+    let vat = ctx.profile(&st.db).await?.vat_registered;
+    let mut lines = Vec::new();
+    for (i, l) in n.doc.lines.iter().enumerate() {
+        let t = b.tally(n.key(i, l));
+        let qty = l.quantity - t.invoiced - t.drafted;
+        if qty <= Decimal::ZERO {
+            continue;
+        }
+        let item = l.item_id.and_then(|id| items.iter().find(|x| x.id == id));
+        lines.push(Line {
+            description: l.description.clone(),
+            name: item.map(|x| x.data.name.clone()),
+            item_type: item.map_or_else(|| "G".into(), |x| x.data.item_type.clone()),
+            hs_code: item.and_then(|x| x.data.hs_code.clone()),
+            quantity: qty,
+            unit_code: l.unit_code.clone(),
+            unit_price: item.map(|x| x.data.price).unwrap_or_default(),
+            tax_category: item
+                .map_or_else(|| if vat { "S".into() } else { "O".into() }, |x| x.data.tax_category.clone()),
+            exemption_code: item.and_then(|x| x.data.exemption_code.clone()),
+            item_id: l.item_id,
+            order_line: Some(n.key(i, l)),
+            ..Default::default()
+        });
+    }
+    if lines.is_empty() {
+        return Err(AppError::conflict("nothing_to_invoice", "Everything on this note is invoiced"));
+    }
+    let today = invoices::today();
+    let input = InvoiceInput {
+        customer_id: n.doc.customer_id,
+        issue_date: today.to_string(),
+        supply_date: n.date().filter(|d| *d < today).map(|d| d.to_string()),
+        purchase_order: n.doc.purchase_order.clone(),
+        location_id: n.doc.location_id,
+        lines,
+        ..Default::default()
+    };
+    let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "delivery_note_id": id }))
+        .await;
+    Ok(inv)
+}
+
+async fn invoice_note(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let inv = invoice_from_note(&st, &ctx, id).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "invoice_id": inv }))).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Printing, sharing, email, the customer portal
+// ---------------------------------------------------------------------------
+
+fn order_print(o: &Order, seller: CompanyProfile, buyer: Option<Customer>) -> pdf::Doc {
+    pdf::Doc {
+        kind: "sales_order".into(),
+        draft: o.status == "draft",
+        number: o.number.clone(),
+        type_code: None,
+        input: o.doc.input.clone(),
+        seller,
+        buyer,
+        totals: o.totals(),
+        pay_url: None,
+        uuid: None,
+        simplified: false,
+        principal: None,
+    }
+}
+
+fn note_print(n: &Note, b: &Book, seller: CompanyProfile, location: Option<String>) -> pdf::Doc {
+    let mut text = Vec::new();
+    let order = n.order_id.and_then(|o| b.order(o)).map(|o| format!("Sales order {}", o.number));
+    let from = location.map(|l| format!("Ships from: {l}"));
+    let head: Vec<String> = [order, from].into_iter().flatten().collect();
+    if !head.is_empty() {
+        text.push(head.join(" · "));
+    }
+    match &n.doc.proof {
+        Some(p) => text.push(format!("Received by {} on {} / استلمها {} في {}", p.received_by, p.received_at, p.received_by, p.received_at)),
+        None => text.push("Received by / المستلم: ____________________   Date / التاريخ: __________   Signature / التوقيع: ____________".into()),
+    }
+    text.extend(n.doc.notes.clone());
+    let input = InvoiceInput {
+        issue_date: n.doc.date.clone(),
+        purchase_order: n.doc.purchase_order.clone(),
+        notes: Some(text.join("\n")),
+        lines: n
+            .doc
+            .lines
+            .iter()
+            .map(|l| Line {
+                description: l.description.clone(),
+                quantity: l.quantity,
+                unit_code: l.unit_code.clone(),
+                item_type: "G".into(),
+                tax_category: "O".into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    pdf::Doc {
+        kind: "delivery_note".into(),
+        draft: n.status == "draft",
+        number: n.number.clone(),
+        type_code: None,
+        totals: calc::compute(&[], &[], Decimal::ONE),
+        input,
+        seller,
+        buyer: b.note_customer(n).cloned(),
+        pay_url: None,
+        uuid: None,
+        simplified: false,
+        principal: None,
+    }
+}
+
+async fn location_name(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<Option<String>> {
+    let Some(id) = id else { return Ok(None) };
+    let list = inventory::load_locations(st, ctx).await?;
+    Ok(list.iter().find(|l| l.id == id).map(inventory::Location::label))
+}
+
+/// What sharing and emailing need from an order or a delivery note (`sales::load_doc`).
+pub(crate) async fn doc_view(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<DocView> {
+    let b = Book::load(st, ctx).await?;
+    let seller = ctx.profile(&st.db).await?;
+    if kind == DocKind::Order {
+        let o = b.order(id).ok_or_else(AppError::not_found)?;
+        if o.status == "draft" || o.status == "cancelled" {
+            return Err(AppError::conflict("not_confirmed", "Confirm the order before sending or sharing it"));
+        }
+        let buyer = o.customer(&b.customers).cloned();
+        let t = o.totals();
+        return Ok(DocView {
+            kind,
+            id,
+            number: o.number.clone(),
+            json: crate::sales::for_customer(order_doc_json(o, &b)),
+            customer_email: buyer.as_ref().and_then(|c| c.data.email.clone()),
+            currency: o.doc.input.currency.clone(),
+            total: t.tax_inclusive,
+            balance: None,
+            date: o.doc.input.due_date.clone(),
+            pay_url: None,
+            xml: None,
+            print: order_print(o, seller.clone(), buyer),
+            seller,
+        });
+    }
+    let n = b.notes.iter().find(|n| n.id == id).ok_or_else(AppError::not_found)?;
+    if n.status != "delivered" {
+        return Err(AppError::conflict("not_delivered", "Deliver the goods before sending or sharing the note"));
+    }
+    let mut json = crate::sales::for_customer(note_doc_json(n, &b, invoices::today()));
+    for k in ["delivered_by", "invoiced", "deadline", "overdue"] {
+        json.as_object_mut().expect("object").remove(k);
+    }
+    if let Some(p) = json.get_mut("proof").and_then(Value::as_object_mut) {
+        p.remove("recorded_by");
+    }
+    let location = location_name(st, ctx, n.doc.location_id).await?;
+    Ok(DocView {
+        kind,
+        id,
+        number: n.number.clone(),
+        json,
+        customer_email: b.note_customer(n).and_then(|c| c.data.email.clone()),
+        currency: "AED".into(),
+        total: Decimal::ZERO,
+        balance: None,
+        date: Some(n.doc.date.clone()),
+        pay_url: None,
+        xml: None,
+        print: note_print(n, &b, seller.clone(), location),
+        seller,
+    })
+}
+
+/// A portal entry: customer, document id, row, printable form.
+pub(crate) type PortalDoc = (Uuid, Uuid, Value, pdf::Doc);
+
+/// Confirmed (and closed) orders and delivered notes for the customer portal.
+pub(crate) async fn portal_docs(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Vec<PortalDoc>, Vec<PortalDoc>)> {
+    let b = Book::load(st, ctx).await?;
+    let seller = ctx.profile(&st.db).await?;
+    let mut orders = Vec::new();
+    for o in b.orders.iter().filter(|o| o.open()) {
+        let Some(c) = o.doc.input.customer_id else { continue };
+        let (delivered, invoiced, _) = order_state(o, &b);
+        let row = json!({
+            "id": o.id, "number": o.number, "status": o.status, "issue_date": o.doc.input.issue_date,
+            "delivery_date": o.doc.input.due_date, "currency": o.doc.input.currency, "total": o.totals().tax_inclusive,
+            "delivered": delivered, "invoiced": invoiced,
+        });
+        orders.push((c, o.id, row, order_print(o, seller.clone(), o.customer(&b.customers).cloned())));
+    }
+    let locations = inventory::load_locations(st, ctx).await?;
+    let mut notes = Vec::new();
+    for n in b.notes.iter().filter(|n| n.status == "delivered") {
+        let Some(c) = n.doc.customer_id else { continue };
+        let row = json!({
+            "id": n.id, "number": n.number, "date": n.doc.date, "status": n.status,
+            "order_number": n.order_id.and_then(|o| b.order(o)).map(|o| &o.number),
+            "received_by": n.doc.proof.as_ref().map(|p| &p.received_by),
+            "received_at": n.doc.proof.as_ref().map(|p| &p.received_at),
+        });
+        let location =
+            n.doc.location_id.and_then(|l| locations.iter().find(|x| x.id == l)).map(inventory::Location::label);
+        notes.push((c, n.id, row, note_print(n, &b, seller.clone(), location)));
+    }
+    Ok((orders, notes))
+}
+
+async fn order_pdf(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let o = load_order(&st, &ctx, id).await?;
+    let buyer = match (&o.doc.customer, o.doc.input.customer_id) {
+        (Some(c), _) => Some(c.clone()),
+        (None, Some(c)) => customers::load(&st.db, &ctx, c).await.ok(),
+        _ => None,
+    };
+    crate::sales::pdf_response(order_print(&o, ctx.profile(&st.db).await?, buyer)).await
+}
+
+async fn note_pdf(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let b = Book::load(&st, &ctx).await?;
+    let n = b.notes.iter().find(|n| n.id == id).ok_or_else(AppError::not_found)?;
+    let location = location_name(&st, &ctx, n.doc.location_id).await?;
+    crate::sales::pdf_response(note_print(n, &b, ctx.profile(&st.db).await?, location)).await
+}
+
+async fn order_share(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    Ok(crate::sales::share(&st, &ctx, DocKind::Order, id).await?.into_response())
+}
+
+async fn note_share(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    Ok(crate::sales::share(&st, &ctx, DocKind::Delivery, id).await?.into_response())
+}
+
+async fn order_email(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<SendReq>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(crate::sales::send_document(&st, &ctx, DocKind::Order, id, &req).await?))
+}
+
+async fn note_email(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<SendReq>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(crate::sales::send_document(&st, &ctx, DocKind::Delivery, id, &req).await?))
+}
+
+async fn order_card(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    load_order(&st, &ctx, id).await?;
+    crate::sales::card(&st, &ctx, DocKind::Order, id).await
+}
+
+async fn note_card(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    load_note(&st, &ctx, id).await?;
+    crate::sales::card(&st, &ctx, DocKind::Delivery, id).await
+}
+
+// ---------------------------------------------------------------------------
+// Notifications and reports
+// ---------------------------------------------------------------------------
+
+/// For the notification bell: delivered notes with goods still to invoice, and how many are past the VAT
+/// invoice deadline.
+pub async fn to_invoice(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let b = Book::load(st, ctx).await?;
+    let (waiting, today) = (b.waiting(false), invoices::today());
+    let dues: Vec<Date> = b.notes.iter().filter_map(|n| b.note_state(n, &waiting).1).collect();
+    Ok(json!({ "count": dues.len(), "overdue": dues.iter().filter(|d| today > **d).count() }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReportQuery {
+    view: Option<String>,
+    format: Option<String>,
+}
+
+/// Open orders, the backlog (ordered, not yet delivered goods and uninvoiced services, valued at the order
+/// price excl. VAT) and deliveries not invoiced (with their VAT invoice deadline), as JSON or a download.
+async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ReportQuery>) -> AppResult<Response> {
+    let b = Book::load(&st, &ctx).await?;
+    let today = invoices::today();
+    let name = |o: &Order| o.customer(&b.customers).map(|c| c.data.name.clone()).unwrap_or_default();
+    let view = q.view.unwrap_or_else(|| "open".into());
+    let (rows, header, total): (Vec<Value>, Vec<(&str, &str)>, Decimal) = match view.as_str() {
+        "open" => {
+            let mut total = Decimal::ZERO;
+            let rows = b
+                .orders
+                .iter()
+                .filter(|o| o.status == "confirmed")
+                .filter_map(|o| {
+                    let (delivered, invoiced, _) = order_state(o, &b);
+                    if delivered.is_none_or(|d| d == "full") && invoiced == "full" {
+                        return None;
+                    }
+                    let t = o.totals();
+                    total += t.tax_inclusive_aed;
+                    Some(json!({ "order_id": o.id, "number": o.number, "customer_name": name(o), "issue_date": o.doc.input.issue_date,
+                                 "delivery_date": o.doc.input.due_date, "currency": o.doc.input.currency, "total": t.tax_inclusive,
+                                 "delivered": delivered, "invoiced": invoiced }))
+                })
+                .collect();
+            let header = vec![
+                ("number", "Order"),
+                ("customer_name", "Customer"),
+                ("issue_date", "Date"),
+                ("delivery_date", "Deliver by"),
+                ("currency", "Currency"),
+                ("total", "Total"),
+                ("delivered", "Delivered"),
+                ("invoiced", "Invoiced"),
+            ];
+            (rows, header, total)
+        }
+        "backlog" => {
+            let mut total = Decimal::ZERO;
+            let mut rows = Vec::new();
+            for o in b.orders.iter().filter(|o| o.status == "confirmed") {
+                let t = o.totals();
+                for (i, l) in o.doc.input.lines.iter().enumerate() {
+                    let tl = b.tally(o.key(i));
+                    let left = if goods(l) { l.quantity - tl.delivered } else { l.quantity - tl.invoiced };
+                    if left <= Decimal::ZERO {
+                        continue;
+                    }
+                    let net = t.lines.get(i).map(|x| x.net).unwrap_or_default();
+                    let value = round2(net * left / l.quantity);
+                    let aed = round2(value * o.fx());
+                    total += aed;
+                    rows.push(json!({ "order_id": o.id, "number": o.number, "customer_name": name(o), "line": i,
+                                      "description": l.description, "ordered": l.quantity, "delivered": tl.delivered,
+                                      "to_deliver": left, "unit_code": l.unit_code, "value": value,
+                                      "currency": o.doc.input.currency, "value_aed": aed }));
+                }
+            }
+            let header = vec![
+                ("number", "Order"),
+                ("customer_name", "Customer"),
+                ("description", "Description"),
+                ("ordered", "Ordered"),
+                ("delivered", "Delivered"),
+                ("to_deliver", "Outstanding"),
+                ("unit_code", "Unit"),
+                ("value", "Value"),
+                ("currency", "Currency"),
+                ("value_aed", "Value (AED)"),
+            ];
+            (rows, header, total)
+        }
+        "uninvoiced" => {
+            let mut rows = Vec::new();
+            for (date, note, i, qty) in b.waiting(false) {
+                let Some(n) = b.notes.iter().find(|n| n.id == note) else { continue };
+                let due = deadline(date, consumer(b.note_customer(n)));
+                let order = n.order_id.and_then(|o| b.order(o));
+                rows.push(json!({ "delivery_id": n.id, "number": n.number, "order_id": n.order_id,
+                                  "order_number": order.map(|o| &o.number),
+                                  "customer_name": b.note_customer(n).map(|c| c.data.name.clone()).unwrap_or_default(),
+                                  "date": date.to_string(), "description": n.doc.lines[i].description, "quantity": qty,
+                                  "unit_code": n.doc.lines[i].unit_code, "deadline": due.to_string(),
+                                  "days_late": (today - due).whole_days().max(0) }));
+            }
+            let header = vec![
+                ("number", "Delivery note"),
+                ("order_number", "Order"),
+                ("customer_name", "Customer"),
+                ("date", "Delivered"),
+                ("description", "Description"),
+                ("quantity", "Quantity"),
+                ("unit_code", "Unit"),
+                ("deadline", "Invoice by (Art. 67)"),
+                ("days_late", "Days late"),
+            ];
+            (rows, header, Decimal::ZERO)
+        }
+        _ => return Err(AppError::field("view", "invalid")),
+    };
+    let Some(format) = q.format else {
+        return Ok(Json(json!({ "view": view, "rows": rows, "total_aed": total })).into_response());
+    };
+    let cell = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        x => x.to_string(),
+    };
+    let table: Vec<Vec<String>> = rows.iter().map(|r| header.iter().map(|(k, _)| cell(&r[*k])).collect()).collect();
+    let title = match view.as_str() {
+        "open" => "Open sales orders",
+        "backlog" => "Order backlog",
+        _ => "Deliveries not invoiced",
+    };
+    ctx.audit(&st.db, "sales_order.report_exported", json!({ "view": view, "format": format })).await;
+    crate::io::table(
+        &format,
+        &format!("{}-{today}", view.replace('_', "-")),
+        title,
+        vec![format!("As at {today}")],
+        header.iter().map(|(_, h)| h.to_string()).collect(),
+        table,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Assistant and MCP tools
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_sales_orders",
+        description: "List sales orders with number, status (draft, confirmed, closed, cancelled), customer, total, \
+                      delivered and invoiced progress and the VAT invoice deadline of delivered goods.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({ "status": { "type": "string" } }), &[]),
+    },
+    Tool {
+        name: "create_sales_order",
+        description: "Create a sales order for a customer (find the id with search_customers); confirm it at once \
+                      with confirm: true (stock is then reserved). Goods lines need item_type G and are delivered \
+                      before they are invoiced.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "customer_id": { "type": "string" },
+                    "lines": crate::sales::lines_schema(),
+                    "deliver_by": { "type": "string", "description": "YYYY-MM-DD" },
+                    "currency": { "type": "string" },
+                    "exchange_rate": { "type": "string" },
+                    "notes": { "type": "string" },
+                    "confirm": { "type": "boolean" }
+                }),
+                &["customer_id", "lines"],
+            )
+        },
+    },
+    Tool {
+        name: "convert_quote_to_sales_order",
+        description: "Turn an open quote into a draft sales order (by quote id or number, e.g. QUO-00003).",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "quote": { "type": "string" } }), &["quote"]),
+    },
+    Tool {
+        name: "deliver_sales_order",
+        description: "Deliver goods of a confirmed sales order: makes a delivery note and marks it delivered, which \
+                      takes the goods out of stock. Without lines, everything still to deliver.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "order": { "type": "string", "description": "id or number, e.g. SO-00002" },
+                    "date": { "type": "string", "description": "YYYY-MM-DD, default today" },
+                    "location": { "type": "string", "description": "stock location id or name; default the order's or the member's" },
+                    "lines": { "type": "array", "items": obj(json!({
+                        "line": { "type": "integer", "description": "order line number, from 1" },
+                        "quantity": { "type": "string" } }), &["line", "quantity"]) }
+                }),
+                &["order"],
+            )
+        },
+    },
+    Tool {
+        name: "invoice_sales_order",
+        description: "Create a draft invoice of what a sales order can bill now: delivered goods and services not \
+                      yet invoiced, less its deposits. Issuing stays a separate step.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || obj(json!({ "order": { "type": "string" } }), &["order"]),
+    },
+    Tool {
+        name: "request_deposit",
+        description: "Create a draft tax invoice for an advance payment on a sales order (percent of its net, or an \
+                      amount excluding VAT). Issuing it makes the VAT on the advance due (Decree-Law Art. 25(7)).",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "order": { "type": "string" }, "percent": { "type": "string" }, "amount": { "type": "string" } }),
+                &["order"],
+            )
+        },
+    },
+    Tool {
+        name: "list_deliveries_to_invoice",
+        description: "Delivered goods not yet invoiced, with the delivery date and the last day to issue the tax \
+                      invoice (14 days after delivery, Decree-Law Art. 67(1)).",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || obj(json!({}), &[]),
+    },
+];
+
+fn text(input: &Value, key: &str) -> Option<String> {
+    match &input[key] {
+        Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+async fn find_order(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid> {
+    if let Ok(id) = key.parse::<Uuid>() {
+        return Ok(load_order(st, ctx, id).await?.id);
+    }
+    load_orders(st, ctx)
+        .await?
+        .into_iter()
+        .find(|o| o.number.eq_ignore_ascii_case(key.trim()))
+        .map(|o| o.id)
+        .ok_or_else(AppError::not_found)
+}
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let base = format!("/c/{}", ctx.id);
+    let card =
+        |summary: String, link: String| Some(ChatAction { tool: name.into(), ok: true, summary, link: Some(link) });
+    let dec = |v: &Value| match v {
+        Value::String(s) => s.replace(',', "").trim().parse::<Decimal>().ok(),
+        Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
+    };
+    let result: AppResult<ToolOutput> = async {
+        match name {
+            "list_sales_orders" => {
+                let b = Book::load(st, ctx).await?;
+                let (waiting, today) = (b.waiting(false), invoices::today());
+                let status = text(input, "status");
+                let list: Vec<Value> = b
+                    .orders
+                    .iter()
+                    .filter(|o| status.as_deref().is_none_or(|s| o.status == s))
+                    .take(50)
+                    .map(|o| order_summary(o, &b, &waiting, today))
+                    .collect();
+                Ok((json!({ "sales_orders": list }), None))
+            }
+            "create_sales_order" => {
+                let mut inv = crate::sales::input_from_tool(st, ctx, input).await?;
+                inv.due_date = text(input, "deliver_by");
+                let id = insert_order(st, ctx, inv).await?;
+                if input["confirm"] == true {
+                    change_status(st, ctx, id, "confirmed").await?;
+                }
+                let o = load_order(st, ctx, id).await?;
+                let summary = format!("Sales order {} · {} {}", o.number, o.doc.input.currency, o.totals().tax_inclusive);
+                Ok((json!({ "created": { "id": id, "number": o.number, "status": o.status } }), card(summary, format!("{base}/orders/{id}"))))
+            }
+            "convert_quote_to_sales_order" => {
+                let key = text(input, "quote").unwrap_or_default();
+                let quotes = sqlx::query("SELECT id, number FROM quotes WHERE company_id = $1")
+                    .bind(ctx.id)
+                    .fetch_all(&st.db)
+                    .await?;
+                let q = quotes
+                    .iter()
+                    .find(|r| r.get::<Uuid, _>("id").to_string() == key || r.get::<String, _>("number").eq_ignore_ascii_case(&key))
+                    .map(|r| r.get::<Uuid, _>("id"))
+                    .ok_or_else(AppError::not_found)?;
+                let (_, id) = crate::sales::convert_to_order(st, ctx, q).await?;
+                let o = load_order(st, ctx, id).await?;
+                Ok((json!({ "sales_order": { "id": id, "number": o.number } }), card(format!("Sales order {} from the quote", o.number), format!("{base}/orders/{id}"))))
+            }
+            "deliver_sales_order" => {
+                let id = find_order(st, ctx, &text(input, "order").unwrap_or_default()).await?;
+                let location = match text(input, "location") {
+                    Some(l) => Some(inventory::find_location(st, ctx, &l).await?),
+                    None => None,
+                };
+                let lines = input["lines"].as_array().map(|ls| {
+                    ls.iter()
+                        .map(|l| QtyIn {
+                            line: l["line"].as_u64().unwrap_or(0).saturating_sub(1) as u32,
+                            quantity: dec(&l["quantity"]).unwrap_or_default(),
+                        })
+                        .collect()
+                });
+                let req = DeliverIn { date: text(input, "date"), location_id: location, lines, notes: None, deliver: true };
+                let note = deliver_order(st, ctx, id, req).await?;
+                let n = load_note(st, ctx, note).await?;
+                Ok((json!({ "delivery_note": { "id": note, "number": n.number, "date": n.doc.date } }),
+                    card(format!("Delivered: {}", n.number), format!("{base}/deliveries/{note}"))))
+            }
+            "invoice_sales_order" => {
+                let id = find_order(st, ctx, &text(input, "order").unwrap_or_default()).await?;
+                let inv = invoice_order(st, ctx, id).await?;
+                Ok((json!({ "invoice_draft": { "id": inv } }), card("Invoice draft from the sales order".into(), format!("{base}/invoices/{inv}"))))
+            }
+            "request_deposit" => {
+                let id = find_order(st, ctx, &text(input, "order").unwrap_or_default()).await?;
+                let req = DepositIn { percent: dec(&input["percent"]), amount: dec(&input["amount"]) };
+                let s = request_deposit(st, ctx, id, req).await?;
+                let t = s.doc.totals();
+                Ok((json!({ "deposit_invoice_draft": { "id": s.id, "total": t.tax_inclusive, "vat": t.tax_total } }),
+                    card(format!("Deposit invoice draft · {} {}", s.doc.input.currency, t.tax_inclusive), format!("{base}/invoices/{}", s.id))))
+            }
+            "list_deliveries_to_invoice" => {
+                let b = Book::load(st, ctx).await?;
+                let today = invoices::today();
+                let list: Vec<Value> = b
+                    .waiting(false)
+                    .into_iter()
+                    .take(100)
+                    .filter_map(|(date, note, i, qty)| {
+                        let n = b.notes.iter().find(|n| n.id == note)?;
+                        let due = deadline(date, consumer(b.note_customer(n)));
+                        Some(json!({ "delivery_note": n.number, "order": n.order_id.and_then(|o| b.order(o)).map(|o| &o.number),
+                                     "delivered": date.to_string(), "description": n.doc.lines[i].description, "quantity": qty,
+                                     "invoice_by": due.to_string(), "late": today > due }))
+                    })
+                    .collect();
+                Ok((json!({ "to_invoice": list }), None))
+            }
+            _ => Ok((json!({ "error": "unknown tool" }), None)),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn invoices_are_matched_to_the_earliest_deliveries() {
+        let day = |n: u8| Date::from_calendar_date(2026, time::Month::December, n).unwrap();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let deliveries = vec![(day(10), b, 0, d("4")), (day(2), a, 0, d("6"))];
+        assert_eq!(waiting(deliveries.clone(), d("0")).len(), 2);
+        // 7 invoiced: the 2 Dec delivery is covered, 3 of the 10 Dec one wait.
+        assert_eq!(waiting(deliveries.clone(), d("7")), vec![(day(10), b, 0, d("3"))]);
+        assert!(waiting(deliveries, d("10")).is_empty());
+    }
+
+    #[test]
+    fn invoice_deadline_is_fourteen_days_or_the_day_for_consumers() {
+        let day = Date::from_calendar_date(2026, time::Month::December, 20).unwrap();
+        assert_eq!(deadline(day, false).to_string(), "2027-01-03");
+        assert_eq!(deadline(day, true), day);
+        assert_eq!((fill(d("0"), d("5")), fill(d("2"), d("5")), fill(d("5"), d("5"))), ("none", "partial", "full"));
+    }
+}

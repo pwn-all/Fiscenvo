@@ -549,7 +549,7 @@ pub struct CompanyOut {
 const LOGO_MAX: usize = 512 * 1024;
 
 /// Sniffs the real image type from magic bytes; SVG and anything else is rejected.
-fn image_type(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {

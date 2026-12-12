@@ -41,6 +41,7 @@ pub mod mail;
 pub mod marketplaces;
 pub mod messengers;
 pub mod migrate;
+pub mod orders;
 pub mod outreach;
 pub mod packs;
 pub mod passkeys;

@@ -118,7 +118,7 @@
 			key: 'sales',
 			label: t('nav.sales'),
 			icon: 'file',
-			items: [invoices, link('/pos', t('pos.nav'), 'cart'), link('/quotes', t('nav.quotes'), 'clipboard'), link('/recurring', t('nav.recurring'), 'repeat'), link('/marketplaces', t('mkt.nav'), 'globe'), customers, link('/crm', t('crm.nav'), 'kanban'), link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
+			items: [invoices, link('/pos', t('pos.nav'), 'cart'), link('/quotes', t('nav.quotes'), 'clipboard'), link('/orders', t('so.nav'), 'clipboard'), link('/deliveries', t('dlv.nav'), 'box'), link('/recurring', t('nav.recurring'), 'repeat'), link('/marketplaces', t('mkt.nav'), 'globe'), customers, link('/crm', t('crm.nav'), 'kanban'), link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
 		},
 		{
 			key: 'purchases',

@@ -63,6 +63,7 @@ const TOOLSETS: &[&[Tool]] = &[
     items::TOOLS,
     inventory::TOOLS,
     sales::TOOLS,
+    crate::orders::TOOLS,
     bank::TOOLS,
     payroll::TOOLS,
     inbound::TOOLS,
@@ -119,6 +120,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = Box::pin(sales::call(st, ctx, name, input)).await {
+        return r;
+    }
+    if let Some(r) = Box::pin(crate::orders::call(st, ctx, name, input)).await {
         return r;
     }
     if let Some(r) = Box::pin(bank::call(st, ctx, name, input)).await {
@@ -221,6 +225,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     inventory::ROTATED,
     excise::ROTATED,
     sales::ROTATED,
+    crate::orders::ROTATED,
     bank::ROTATED,
     bankfeeds::ROTATED,
     payroll::ROTATED,
@@ -332,6 +337,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(items::routes())
         .merge(inventory::routes())
         .merge(sales::routes())
+        .merge(crate::orders::routes())
         .merge(bank::routes())
         .merge(bankfeeds::routes())
         .merge(payroll::routes())

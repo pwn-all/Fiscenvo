@@ -13,12 +13,16 @@
 	const day = (v?: string | null) => (v ? v.split('-').reverse().join('/') : '');
 	const emirateBoth = (code?: string) => (code ? `${en[`emirate.${code}` as keyof typeof en] ?? code} / ${ar[`emirate.${code}` as keyof typeof en] ?? code}` : '');
 
-	// Quotes (sales) reuse this view with their own title and a "valid until" date.
-	const isQuote = $derived((invoice.kind as string) === 'quote');
+	// Quotes and sales orders reuse this view with their own title and date ("valid until", "deliver by");
+	// neither is a tax document.
+	const isOrder = $derived((invoice.kind as string) === 'sales_order');
+	const isQuote = $derived((invoice.kind as string) === 'quote' || isOrder);
 	const selfBilled = $derived(invoice.kind === 'self_billed');
 	const title = $derived(
 		isQuote
-			? bi('p.quote')
+			? bi(isOrder ? 'p.sales_order' : 'p.quote')
+			: invoice.deposit && invoice.kind === 'invoice'
+				? bi(invoice.b2c ? 'p.deposit_simplified' : 'p.deposit') // still a tax invoice (Decree-Law Art. 25(7))
 			: selfBilled
 				? bi('p.self_billed') // Executive Regulation Art. 59(9)(d)
 				: invoice.kind === 'credit_note'
@@ -93,7 +97,7 @@
 		<dl class="box facts">
 			<dt>{@render L('p.number')}</dt><dd class="mono strong">{invoice.number ?? '—'}</dd>
 			<dt>{@render L('p.date')}</dt><dd>{day(invoice.issue_date)}</dd>
-			{#if invoice.due_date}<dt>{@render L(isQuote ? 'p.valid_until' : 'p.due_date')}</dt><dd>{day(invoice.due_date)}</dd>{/if}
+			{#if invoice.due_date}<dt>{@render L(isOrder ? 'p.deliver_by' : isQuote ? 'p.valid_until' : 'p.due_date')}</dt><dd>{day(invoice.due_date)}</dd>{/if}
 			{#if invoice.supply_date}<dt>{@render L('p.supply_date')}</dt><dd>{day(invoice.supply_date)}</dd>{/if}
 			{#if invoice.purchase_order}<dt>{@render L('p.po')}</dt><dd class="mono">{invoice.purchase_order}</dd>{/if}
 			{#if ref?.original_number}

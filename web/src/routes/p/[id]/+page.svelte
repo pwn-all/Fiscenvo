@@ -12,7 +12,7 @@
 	import LangSwitch from '#lib/components/LangSwitch.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
-	type Tab = 'documents' | 'quotes' | 'statement';
+	type Tab = 'documents' | 'quotes' | 'orders' | 'statement';
 	let l = $state<Link | null>(null);
 	let portal = $state<Portal | null>(null);
 	let problem = $state<'gone' | 'bad' | 'error' | null>(null);
@@ -99,6 +99,7 @@
 	}
 
 	const kindLabel = (k: string) => t(`portal.kind_${k}` as 'portal.kind_invoice');
+	const hasOrders = $derived(!!(p?.orders?.length || p?.deliveries?.length));
 </script>
 
 <svelte:head>
@@ -145,6 +146,7 @@
 				<button role="tab" aria-selected={tab === 'quotes'} onclick={() => (tab = 'quotes')}>
 					{t('portal.tab_quotes')}{#if openQuotes}<span class="count">{openQuotes}</span>{/if}
 				</button>
+				{#if hasOrders}<button role="tab" aria-selected={tab === 'orders'} onclick={() => (tab = 'orders')}>{t('so.portal_tab')}</button>{/if}
 				<button role="tab" aria-selected={tab === 'statement'} onclick={() => (tab = 'statement')}>{t('portal.tab_statement')}</button>
 			</div>
 
@@ -158,7 +160,7 @@
 								{@const [tone, label] = badge(d)}
 								<li class="list-item doc">
 									<span class="grow stack tight">
-										<span class="row wrap"><span class="strong mono">{d.number}</span><span class="badge {tone}">{label}</span>{#if d.kind === 'credit_note'}<span class="badge">{kindLabel(d.kind)}</span>{/if}</span>
+										<span class="row wrap"><span class="strong mono">{d.number}</span><span class="badge {tone}">{label}</span>{#if d.kind === 'credit_note'}<span class="badge">{kindLabel(d.kind)}</span>{/if}{#if d.deposit}<span class="badge accent">{t('dep.badge')}</span>{/if}</span>
 										<span class="small muted">
 											{date(d.issue_date)}{#if d.kind === 'invoice' && d.due_date}{' · '}{t('portal.due_on', { date: date(d.due_date) })}{/if}
 										</span>
@@ -203,6 +205,53 @@
 										<button class="btn sm" onclick={() => download(q.id, q.number)} disabled={busy === q.id} aria-label={t('portal.pdf_of', { number: q.number })}>
 											<Icon name="download" size={16} />PDF
 										</button>
+									</span>
+								</li>
+							{/each}
+						</ul>
+					</section>
+				{/if}
+			{:else if tab === 'orders'}
+				{#if p.orders?.length}
+					<section class="card flush">
+						<h2 class="pad">{t('so.title')}</h2>
+						<ul class="list">
+							{#each p.orders as o (o.id)}
+								<li class="list-item doc">
+									<span class="grow stack tight">
+										<span class="row wrap">
+											<span class="strong mono">{o.number}</span>
+											{#if o.status !== 'confirmed'}<span class="badge {o.status === 'cancelled' ? 'danger' : 'ok'}">{t(`sos.${o.status}` as 'sos.closed')}</span>{/if}
+											{#if o.delivered}<span class="badge {o.delivered === 'full' ? 'ok' : o.delivered === 'partial' ? 'warn' : ''}">{t(`so.delivered.${o.delivered}` as 'so.delivered.none')}</span>{/if}
+											<span class="badge {o.invoiced === 'full' ? 'ok' : o.invoiced === 'partial' ? 'warn' : ''}">{t(`so.invoiced.${o.invoiced}` as 'so.invoiced.none')}</span>
+										</span>
+										<span class="small muted">{date(o.issue_date)}{#if o.delivery_date}{' · '}{t('so.deliver_by_date', { date: date(o.delivery_date) })}{/if}</span>
+									</span>
+									<span class="num strong amounts">{money(o.total, o.currency)}</span>
+									<span class="row actions">
+										<button class="btn sm" onclick={() => download(o.id, o.number)} disabled={busy === o.id} aria-label={t('portal.pdf_of', { number: o.number })}><Icon name="download" size={16} />PDF</button>
+									</span>
+								</li>
+							{/each}
+						</ul>
+					</section>
+				{/if}
+				{#if p.deliveries?.length}
+					<section class="card flush">
+						<h2 class="pad">{t('dlv.title')}</h2>
+						<ul class="list">
+							{#each p.deliveries as d (d.id)}
+								<li class="list-item doc">
+									<span class="grow stack tight">
+										<span class="row wrap">
+											<span class="strong mono">{d.number}</span>
+											{#if d.order_number}<span class="small muted mono">{d.order_number}</span>{/if}
+											{#if d.status === 'cancelled'}<span class="badge danger">{t('dls.cancelled')}</span>{/if}
+										</span>
+										<span class="small muted">{date(d.date)}{#if d.received_by}{' · '}{t('dlv.received_by_name', { name: d.received_by })}{/if}</span>
+									</span>
+									<span class="row actions">
+										<button class="btn sm" onclick={() => download(d.id, d.number)} disabled={busy === d.id} aria-label={t('portal.pdf_of', { number: d.number })}><Icon name="download" size={16} />PDF</button>
 									</span>
 								</li>
 							{/each}
@@ -303,6 +352,10 @@
 		padding: 0 var(--s2) var(--s4);
 	}
 	h1 {
+		margin: 0;
+	}
+	.pad {
+		padding: 16px 16px 0;
 		margin: 0;
 	}
 	.count {

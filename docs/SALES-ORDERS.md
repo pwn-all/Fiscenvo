@@ -1,0 +1,198 @@
+# Sales orders, delivery notes and deposits
+
+A confirmed customer order sits between the quote and the invoice:
+
+```
+quote → sales order → delivery note(s) → invoice(s)
+              └─ deposit (tax invoice for an advance) ─┘ deducted on the invoice
+```
+
+Code: `backend/src/orders.rs`, migration `0082_sales_orders.sql`, UI `web/src/routes/c/[cid]/orders` and
+`web/src/routes/c/[cid]/deliveries`. Everything is encrypted with the company key like the rest of the books;
+plaintext columns hold only ids, numbers (`SO-00001`, `DN-00001`), statuses and links.
+
+## How it works
+
+1. **Order.** Make one from scratch or with **Convert to sales order** on an open quote (the quote becomes
+   `converted`; a quote makes at most one order). Lines follow the invoice rules; `due_date` is *deliver by*,
+   `location_id` *ships from*. **Confirm** it: the buyer is frozen and the goods not yet delivered are
+   **reserved** (items and inventory show *on hand*, *reserved* and *available* = on hand − reserved).
+2. **Deliver.** **Deliver** makes a delivery note with everything still to deliver (or chosen quantities);
+   **Mark delivered** takes the goods out of stock at the note's location on its date. Partial deliveries
+   are fine; no line can be delivered beyond what was ordered (checked again under the order's lock, so two
+   notes never deliver the same units). Record the **proof of delivery**: who received the goods, when, and
+   optionally a photo or a signature drawn on the screen. A note is never a tax invoice.
+3. **Invoice.** **Invoice delivered** drafts an invoice of the delivered goods and the services not yet
+   invoiced, dated today with the earliest delivery as its *date of supply*, less what is left of the
+   order's deposits. Issue it as usual. Goods on an order are invoiced as they are delivered; bill ahead
+   with a deposit.
+4. **Close** a confirmed order when the rest will not be delivered (reservations end); **Cancel** or move
+   back to **draft** only while nothing is delivered or invoiced.
+
+Delivery notes can also be made **on their own** (Deliveries → New): customer, location and lines (catalogue
+items or free text). **Create invoice** bills their lines at catalogue prices.
+
+| Order status | Meaning |
+| ------------ | ------- |
+| `draft` | being prepared; editable; reserves nothing |
+| `confirmed` | the customer's confirmed order; reserves stock; deliverable and invoiceable |
+| `closed` | nothing more will be delivered; delivered goods can still be invoiced |
+| `cancelled` | nothing was delivered or invoiced |
+
+`delivered` (goods: `none`, `partial`, `full`, or `null` with services only) and `invoiced` (on issued invoices)
+show how far an order is. Credit notes and returns are handled on the invoice; the order stays fulfilled.
+
+## Stock: moved once, at delivery
+
+A delivered note is a stock movement (`delivery`) valued like a sale at the weighted average of its date
+([ITEMS.md](ITEMS.md#valuation)), posted Dr 5000 Cost of sales / Cr 1200 Inventory on the delivery date. An
+invoice line that bills an order line or a standalone note (`order_line`) moves no stock, so goods never leave
+twice. Invoices made without an order keep moving stock when issued, as before; the point of sale and
+marketplace orders are invoices without an order, so nothing changes for them. A credit note for returned
+goods (reasons A and D) brings them back as usual.
+
+A delivery is refused on or before a closed period (a filed VAT period or closed books: `409 period_locked`)
+and in the future. Cancelling a delivered note undoes its movement, so it needs the same: and nothing it
+delivered may be invoiced or on a draft invoice (`409 invoiced`; issue a credit note for returns instead).
+Excise goods are sold by invoice only (`422 lines.N.item_id: excise_goods`): their release from a designated
+zone is an excise event of the invoice ([EXCISE.md](EXCISE.md)).
+
+## VAT: the 14-day invoice deadline
+
+Federal Decree-Law No. 8 of 2017 on VAT (consolidated text published by the Ministry of Finance, checked
+12 December 2026):
+
+- **Art. 25** — the date of supply is the earliest of, among others: (1) the transfer of the goods under the
+  supplier's supervision; (2) placing them at the recipient's disposal; (7) the receipt of payment or the
+  issue of the tax invoice. A delivery is therefore a date of supply.
+- **Art. 67(1)** — the registrant issues the tax invoice within **14 days** of the date of supply.
+  Executive Regulation (Cabinet Decision No. 52 of 2017 as amended) **Art. 59(13)**: a simplified tax invoice
+  (a consumer, Art. 59(5)(a)) on the date of supply itself.
+
+So every delivered line not yet on an issued invoice carries a **deadline**: the delivery date + 14 days, or
+the delivery date for a consumer. Orders, notes, the deliveries list (`?filter=to_invoice`), the report
+*Deliveries not invoiced* and the notification bell show it, and what is past it is marked overdue. What was
+invoiced is matched to the earliest deliveries first. The invoice drafted from deliveries states the earliest
+delivery as its date of supply (Art. 59(1)(f)), so its VAT falls in that delivery's period; such an invoice
+cannot be issued into a filed period (`409 period_locked`): goods delivered in a filed period and never
+invoiced need a voluntary disclosure.
+
+## Deposits: tax invoices for advances
+
+An advance payment is a date of supply in its own right (Art. 25(7): "the date of receipt of payment or the
+date on which the Tax Invoice was issued"), to the extent of the payment (Executive Regulation Art. 19: the
+tax is due "to the extent of the payment made or stated in the Tax Invoice", the rest of the supply when it
+happens). The document for it is a **tax invoice**, due within 14 days like any other (Art. 67(1)):
+
+- **Request deposit** on an order (a percent of its net, or an amount excl. VAT) drafts a tax invoice with
+  one line per tax category of the order, in proportion (`deposit: true`, printed *Tax Invoice · Advance
+  Payment*). It is numbered in the invoice series, is an e-invoice like any other, and its VAT goes in the
+  return of the period it is issued in. Issuing it is the date of supply: if the money arrived first, set
+  the day it arrived as its date of supply and issue it within 14 days.
+- **Ledger (accrual basis).** Its net is not revenue: Dr 1100 Receivables / Cr **2400 Deferred revenue and
+  customer advances** / Cr 2100 VAT (a contract liability, IFRS 15.106). The payment clears 1100 as usual.
+- **Final invoice.** *Invoice delivered* adds a deduction line per deposit and category: quantity −1, the
+  advance left as the price, *Less advance payment, tax invoice INV-… of …* (EN 16931 keeps prices positive,
+  so the line's quantity is negative). The invoice's base and VAT are the supply's less the advance:
+  box 1 gets the remainder in its period, so across both returns the whole supply is taxed once. Its posting
+  takes the advance back out of 2400 and books the supply's full revenue: Dr 1100 (rest) + Dr 2400 (advance)
+  / Cr 4000 (full net) + Cr 2100 (VAT on the rest).
+- **Cash basis.** An advance is revenue when received, so deposit and deduction post to sales like any
+  invoice and the total is the supply's.
+- **Checks on issue.** A deduction needs an issued deposit of the same customer and currency, at most what is
+  left of it in that category (drafts count, so two drafts never deduct the same advance), and never takes a
+  category below zero (`422 lines.N.unit_price` or `lines.N.deposit_id`).
+- **Credit notes and refunds.** A credit note of a deposit (cancelled order) gives the advance back:
+  Dr 2400; refund it as any credit note. A credit note of a final invoice copies its deduction lines, so the
+  advance is available again. The deposit's *remaining* follows both.
+- **Portal.** Deposits are listed with the customer's documents, labelled *Advance payment*.
+
+Not supported: deposits on margin-scheme, disclosed-agent or reverse-charge orders (`409 deposit_unsupported`);
+deductions of a standalone deposit (no order) are added by hand (a line with `deposit_id`).
+
+## API
+
+All routes are under `/api/companies/:cid` (area **Sales**; delivery notes also need a view of **Inventory**).
+Reading needs any role, changes need accountant or above. Every write applies to the version it read
+(`409 order_changed` / `note_changed`).
+
+| Method | Path | Body | Returns |
+| ------ | ---- | ---- | ------- |
+| GET / POST | `/sales-orders` | `InvoiceInput` | `OrderSummary[]` / `201 Order` |
+| GET / PUT | `/sales-orders/:id` | `InvoiceInput` | `Order`; PUT while nothing is delivered or invoiced |
+| POST | `/sales-orders/:id/status` | `{ status: "confirmed" \| "draft" \| "closed" \| "cancelled" }` | `Order` |
+| POST | `/sales-orders/:id/deliver` | `{ date?, location_id?, lines?: [{ line, quantity }], notes?, deliver?: boolean }` | `201 Delivery` (a draft, or delivered at once) |
+| POST | `/sales-orders/:id/invoice` | – | `201 { invoice_id }` (draft); `409 nothing_to_invoice` |
+| POST | `/sales-orders/:id/deposit` | `{ percent? } \| { amount? }` | `201 { invoice_id }` (draft deposit) |
+| GET | `/sales-orders/:id/pdf` · POST `/share` · POST `/email` · GET `/sales` | `SendReq` for email | as for quotes ([SALES.md](SALES.md)); confirmed orders only |
+| GET | `/sales-orders/report?view=open\|backlog\|uninvoiced&format=csv\|xlsx\|pdf` | – | `{ view, rows, total_aed }` or a download |
+| POST | `/quotes/:id/order` | – | `{ quote, order_id }` |
+| GET / POST | `/delivery-notes?filter=to_invoice` | `NoteIn` (standalone) | `DeliverySummary[]` / `201 Delivery` |
+| GET / PUT | `/delivery-notes/:id` | `NoteIn` (drafts) | `Delivery` |
+| POST | `/delivery-notes/:id/deliver` | `{ date? }` | `Delivery`; `409 period_locked` |
+| POST | `/delivery-notes/:id/cancel` | – | `Delivery`; `409 invoiced` |
+| POST / GET | `/delivery-notes/:id/proof` | `{ received_by, received_at?, file?: data URL (PNG/JPEG/WebP ≤ 2 MB) }` | `Delivery` (once: `409 proof_recorded`) / the image |
+| POST | `/delivery-notes/:id/invoice` | – | `201 { invoice_id }` |
+| GET | `/delivery-notes/:id/pdf` · POST `/share` · POST `/email` · GET `/sales` | | delivered notes only; no prices |
+
+```ts
+type Fill = 'none' | 'partial' | 'full';
+type Order = InvoiceLike & { kind: 'sales_order'; number; status; quote: { id; number } | null; quote_id;
+  progress: { line; goods; ordered; delivered; invoiced; drafted; to_deliver; to_invoice; on_hand }[];
+  delivered: Fill | null; invoiced: Fill; to_invoice: boolean; deadline: string | null; overdue: boolean;
+  deliveries: { id; number; status; date; received_by }[];
+  invoices: { id; number; kind; status; deposit; issue_date; total; currency; remaining /* deposits */ }[] };
+type NoteIn = { customer_id?; date?; location_id?; purchase_order?; notes?;
+  lines: { line?: number /* order notes */; item_id?; description?; quantity; unit_code? }[] };
+type Delivery = { id; number; status: 'draft' | 'delivered' | 'cancelled'; sales_order_id; order_number; customer;
+  date; location_id; lines: { line; item_id; description; quantity; unit_code; invoiced }[];
+  proof: { received_by; received_at; file /* mime */; recorded_by; recorded_at } | null;
+  invoiced: Fill; deadline: string | null; overdue: boolean; invoices: { id; number; status }[] };
+```
+
+Invoices gained `sales_order_id`, `deposit` and, per line, `order_line: { id, line }` and `deposit_id`
+([API.md](API.md#invoices-and-credit-notes)). Items' `stock` gained `reserved` and `available`; the bell
+(`GET /notifications?notices=true`) gained `to_invoice: { count, overdue }`; the customer portal's page gained
+`orders` and `deliveries` and its documents `deposit`. Webhooks: `sales_order.created`, `sales_order.confirmed`,
+`delivery_note.delivered`.
+
+## Reports
+
+Sales orders → **Reports**: *Open orders* (confirmed, not fully delivered and invoiced), *Backlog* (per line,
+what is still to deliver, or for services to invoice, valued at the order price excl. VAT, with the AED total)
+and *Deliveries not invoiced* (per delivered line, the deadline and days late). Each downloads as CSV, XLSX or
+PDF.
+
+## Assistant and MCP tools
+
+| Tool | Access |
+| ---- | ------ |
+| `list_sales_orders`, `list_deliveries_to_invoice` | Read |
+| `create_sales_order` (optionally `confirm`), `convert_quote_to_sales_order`, `invoice_sales_order` (a draft), `request_deposit` (a draft) | Write |
+| `deliver_sales_order` (a delivered note: stock moves; area Sales with a view of Inventory) | Write |
+
+Issuing the drafts stays a separate, confirmed step (`issue_invoice`).
+
+## Judgement calls
+
+- **Cost of sales at delivery.** Control of the goods passes on delivery (IFRS 15.38), so their cost leaves
+  stock then (IAS 2.34) and the invoice follows within 14 days. An order invoiced in the next month shows the
+  cost a month before the revenue; the invoice's date of supply puts the revenue (accrued income 1150) and the
+  VAT back on the delivery date when it falls in an earlier month, so the books match on the accrual basis.
+- **Goods are invoiced as delivered** (lines with item type other than `S`); services as ordered. Bill ahead
+  with a deposit, not an invoice for undelivered goods, so stock never moves twice.
+- **The earliest delivery is the invoice's date of supply** when one invoice bills several deliveries: VAT is
+  never declared late. Edit the draft if you invoice deliveries of different periods separately.
+- **Deposit lines are services (`S`)**, a payment on account with no customs code, in the order's tax
+  categories in proportion to its net.
+- **A delivery note is never a tax invoice**: it carries no prices and says so (Decree-Law Art. 65,
+  Executive Regulation Art. 59).
+
+## Limits
+
+- Foreign-currency deposits are deducted at the final invoice's exchange rate; a rate difference stays in
+  2400 until journalled.
+- One order per quote; one order's lines cannot change after something is delivered or invoiced (close it and
+  make another).
+- The PDF of a delivery note shows the proof as text; the photo or signature is in the app and the API.
+- Reservations are company-wide per item (not per location).

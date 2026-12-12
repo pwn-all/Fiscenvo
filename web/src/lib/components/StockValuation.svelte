@@ -6,6 +6,7 @@
 	import { money, num, today } from '#lib/format.ts';
 	import { isDate } from '#lib/validators.ts';
 	import { locName, type Location, type Valuation } from '#lib/inventory.ts';
+	import type { StockSummary } from '#lib/items.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 
@@ -31,6 +32,15 @@
 		get<Valuation>(path).then(
 			(v) => (data = v),
 			(e) => (error = errorText(e))
+		);
+	});
+
+	// What confirmed sales orders hold back now (`/stock`): on hand, reserved and available.
+	let reserved = $state<StockSummary['items']>([]);
+	$effect(() => {
+		get<StockSummary>(`/api/companies/${cid}/stock`).then(
+			(s) => (reserved = s.items.filter((i) => Number(i.reserved ?? 0) > 0)),
+			() => {}
 		);
 	});
 
@@ -108,12 +118,39 @@
 			{/if}
 		</section>
 		<p class="muted small">{t('stk.valuation_note')}</p>
+		{#if reserved.length && at === today()}
+			<section class="card flush">
+				<h2 class="pad">{t('so.reserved_title')}</h2>
+				<div class="table-wrap">
+					<table class="table">
+						<thead><tr><th>{t('stk.item')}</th><th class="num">{t('items.on_hand')}</th><th class="num">{t('so.reserved')}</th><th class="num">{t('so.available')}</th></tr></thead>
+						<tbody>
+							{#each reserved as r (r.id)}
+								<tr>
+									<td><a href="/c/{cid}/items?open={r.id}">{r.name}</a></td>
+									<td class="num">{num(r.on_hand)}</td>
+									<td class="num">{num(r.reserved ?? '0')}</td>
+									<td class="num strong" class:neg={Number(r.available) < 0}>{num(r.available ?? '0')}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			</section>
+		{/if}
 	{:else}
 		<div class="skeleton" style="height: 120px"></div>
 	{/if}
 </div>
 
 <style>
+	.pad {
+		padding: 16px 16px 0;
+		margin: 0;
+	}
+	.neg {
+		color: var(--warn);
+	}
 	.filters {
 		align-items: flex-end;
 		gap: var(--s2);

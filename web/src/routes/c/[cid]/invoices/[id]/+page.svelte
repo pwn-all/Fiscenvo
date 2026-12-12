@@ -364,9 +364,10 @@
 					<h1 class="mono">{title}</h1>
 					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} debitNote={!!inv.debit_note} />
 					{#if inv.b2c}<span class="badge info">{t('b2c.badge')}</span>{/if}
+					{#if inv.deposit}<span class="badge accent">{t('dep.badge')}</span>{/if}
 					{#if inv.imported_cutover}<span class="badge info" title={date(inv.imported_cutover)}>{t('mig.imported_badge')}</span>{/if}
 				</div>
-				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}{#if inv.principal} · {t('ag.principal')}: {inv.principal.name}{/if}</p>
+				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}{#if inv.principal} · {t('ag.principal')}: {inv.principal.name}{/if}{#if inv.sales_order_id} · <a href="/c/{cid}/orders/{inv.sales_order_id}">{t('so.view_order')}</a>{/if}</p>
 			</div>
 			<div class="row actions">
 				{#if inv.status === 'draft' && canWrite()}

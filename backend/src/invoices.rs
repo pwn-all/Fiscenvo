@@ -57,6 +57,21 @@ pub struct Line {
     /// Profit margin scheme (`N` lines): what one unit cost when it was bought, in the document's currency,
     /// with the purchase costs whose input tax could not be recovered (Executive Regulation Art. 29(4)-(5)).
     pub purchase_price: Option<Decimal>,
+    /// The sales order line (or standalone delivery note line) this line bills (docs/SALES-ORDERS.md). Goods
+    /// billed this way left stock with their delivery note, so the invoice moves none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_line: Option<OrderLine>,
+    /// Deducts the advance invoiced on this deposit invoice: quantity −1, the advance as the unit price, in the
+    /// deposit's tax category (Executive Regulation Art. 19: its tax was due when the advance was invoiced).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deposit_id: Option<Uuid>,
+}
+
+/// A line of a sales order (or of a standalone delivery note): the document's id and the line's index.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OrderLine {
+    pub id: Uuid,
+    pub line: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -103,6 +118,11 @@ pub struct InvoiceInput {
     /// line (eligible goods, how they were bought, no tax invoice showing VAT). Asked on issue; the app cannot
     /// know how the goods were bought.
     pub margin_confirmed: bool,
+    /// The sales order this document bills or takes an advance for (docs/SALES-ORDERS.md).
+    pub sales_order_id: Option<Uuid>,
+    /// A tax invoice for an advance payment (Decree-Law Art. 25(7)): its net is a customer advance (2400),
+    /// not revenue, until a later invoice deducts it (`Line::deposit_id`).
+    pub deposit: bool,
 }
 
 impl Default for InvoiceInput {
@@ -129,6 +149,8 @@ impl Default for InvoiceInput {
             location_id: None,
             principal_id: None,
             margin_confirmed: false,
+            sales_order_id: None,
+            deposit: false,
         }
     }
 }
@@ -537,7 +559,20 @@ pub fn normalize(input: &mut InvoiceInput) {
         // A purchase: no credit note reference, and no stock leaves (catalogue items are for sales).
         input.credit_note = None;
         input.location_id = None;
+        input.sales_order_id = None;
+        input.deposit = false;
         for l in &mut input.lines {
+            l.item_id = None;
+        }
+    }
+    // An advance moves no goods and deducts nothing; a debit note bills no ordered quantity and deducts no
+    // advance (it only raises the tax of its invoice).
+    let (deposit, debit) = (input.deposit, input.debit_note.is_some());
+    let clear = deposit || debit || input.kind == "self_billed";
+    for l in input.lines.iter_mut().filter(|_| clear) {
+        l.order_line = None;
+        l.deposit_id = None;
+        if deposit {
             l.item_id = None;
         }
     }
@@ -702,10 +737,15 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         if l.hs_code.as_ref().is_some_and(|h| !(4..=12).contains(&h.len()) || !h.bytes().all(|b| b.is_ascii_digit())) {
             e.add(f("hs_code"), "invalid");
         }
-        if l.quantity <= Decimal::ZERO {
+        // A deduction of an advance is the one negative line (EN 16931 BR-27 keeps prices positive).
+        let quantity = if l.deposit_id.is_some() { -l.quantity } else { l.quantity };
+        if quantity <= Decimal::ZERO {
             e.add(f("quantity"), "out_of_range");
         } else {
-            e.decimal(&f("quantity"), l.quantity, Decimal::ZERO, max, 4);
+            e.decimal(&f("quantity"), quantity, Decimal::ZERO, max, 4);
+        }
+        if l.deposit_id.is_some() && (l.item_id.is_some() || l.order_line.is_some()) {
+            e.add(f("deposit_id"), "invalid");
         }
         e.decimal(&f("unit_price"), l.unit_price, Decimal::ZERO, max, 4);
         if let Some(d) = l.discount_percent {
@@ -1020,6 +1060,10 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
             ));
         }
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
+        // A credit note of a tax invoice for an advance gives the advance back (2400), whatever its draft said.
+        if credit {
+            s.doc.input.deposit = o.doc.input.deposit;
+        }
     }
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).
@@ -1037,6 +1081,8 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
     let mut tx = ctx.begin(&st.db).await?;
+    // Ordered quantities and advances it bills: within what is delivered and not yet deducted (orders lock).
+    crate::orders::check_invoice(st, ctx, &mut tx, &s).await?;
     // Stock leaves the chosen location, else the issuer's default one (a POS register passes its own).
     if s.doc.input.lines.iter().any(|l| l.item_id.is_some()) {
         s.doc.input.location_id = Some(crate::inventory::location_for(st, ctx, s.doc.input.location_id).await?);
@@ -1289,6 +1335,9 @@ pub fn note_input(
         // A note for a margin-scheme or agent-billed sale is one too: same scheme, same principal.
         principal_id: o.principal_id,
         margin_confirmed: o.margin_confirmed,
+        // A credit note of an advance gives the advance back (2400), of a final invoice its deduction.
+        sales_order_id: o.sales_order_id,
+        deposit: o.deposit,
         lines: lines.unwrap_or_else(|| o.lines.clone()),
         credit_note,
         debit_note,

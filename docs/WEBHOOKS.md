@@ -32,7 +32,9 @@ To get the details, the receiver calls the [HTTP API](API.md) with an [API token
 | `payment.recorded`, `payment.deleted` | `object` (`invoice` or `credit_note`), `id`, `number`, `status` (`paid`, `partial`, `unpaid`), `payment_id` |
 | `invoice.paid`, `invoice.partially_paid` | as `payment.recorded`, sent with it for invoices |
 | `quote.created` | `object: "quote"`, `id`, `number`, `status: "draft"` |
-| `quote.converted` | `object: "quote"`, `id`, `number`, `status: "converted"`, `invoice_id` |
+| `quote.converted` | `object: "quote"`, `id`, `number`, `status: "converted"`, `invoice_id` (or `sales_order_id`) |
+| `sales_order.created`, `sales_order.confirmed` | `object: "sales_order"`, `id`, `number`, `status` |
+| `delivery_note.delivered` | `object: "delivery_note"`, `id`, `number`, `status: "delivered"`, `sales_order_id`, `date` |
 | `expense.created` | `object: "expense"`, `id`, `status` (`recorded`, or `pending` when it waits for approval) |
 | `expense.approved` | `object: "expense"`, `id`, `status: "approved"` |
 | `customer.created` | `object: "customer"`, `id` |

@@ -392,6 +392,9 @@ pub enum EventKind {
     Adjustment,
     Return,
     Sale,
+    /// Goods handed over on a delivery note (docs/SALES-ORDERS.md): a sale's cost at the delivery date; the
+    /// invoice that bills them later moves nothing.
+    Delivery,
 }
 
 /// One change of quantity, stored or derived. `quantity` is signed: + in, − out.
@@ -602,6 +605,10 @@ pub async fn valuations_at(
         };
         for l in &s.doc.input.lines {
             let Some(item) = l.item_id else { continue };
+            // Billed from an order or a delivery note: the delivery note took the goods out.
+            if kind == EventKind::Sale && l.order_line.is_some() {
+                continue;
+            }
             push(
                 item,
                 Event {
@@ -618,6 +625,9 @@ pub async fn valuations_at(
         }
     }
     for (item, e) in inventory::transfer_events(st, ctx).await? {
+        push(item, e);
+    }
+    for (item, e) in crate::orders::delivery_events(st, ctx).await? {
         push(item, e);
     }
     for (item, e) in crate::excise::cost_events(st, ctx).await? {
@@ -652,10 +662,11 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
             EventKind::Receipt => (acct::PAYABLES, "stock", "Stock received"),
             EventKind::Adjustment => (acct::STOCK_ADJUSTMENTS, "stock", "Stock adjustment"),
             EventKind::Sale => (acct::COST_OF_SALES, "invoice", "Cost of goods sold"),
+            EventKind::Delivery => (acct::COST_OF_SALES, "delivery", "Cost of goods delivered"),
             EventKind::Return => (acct::COST_OF_SALES, "credit_note", "Goods returned"),
         };
         // Sales and returns of one document become one posting per item and side.
-        let merge = matches!(a.kind, EventKind::Sale | EventKind::Return);
+        let merge = matches!(a.kind, EventKind::Sale | EventKind::Return | EventKind::Delivery);
         let parts = [
             (a.value - a.variance, other, source, memo, merge),
             (a.variance, acct::COST_OF_SALES, "stock", "Cost of goods sold before receipt settled", false),
@@ -1075,11 +1086,12 @@ fn matches(i: &Item, q: &str) -> bool {
 async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
     let items = load_items(&st, &ctx).await?;
     let vals = valuations(&st, &ctx, &items).await?;
+    let reserved = crate::orders::reserved(&st, &ctx).await?;
     Ok(Json(
         items
             .iter()
             .filter(|i| i.data.archived == q.archived && matches(i, q.q.as_deref().unwrap_or("")))
-            .map(|i| item_json(i, vals.get(&i.id)))
+            .map(|i| crate::orders::with_reserved(item_json(i, vals.get(&i.id)), &reserved, i.id))
             .collect(),
     ))
 }
@@ -1119,7 +1131,8 @@ async fn suggest_route(
 async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     let item = load_item(st, ctx, id).await?;
     let vals = valuations(st, ctx, std::slice::from_ref(&item)).await?;
-    let mut out = item_json(&item, vals.get(&id));
+    let reserved = crate::orders::reserved(st, ctx).await?;
+    let mut out = crate::orders::with_reserved(item_json(&item, vals.get(&id)), &reserved, id);
     let history: Vec<&Applied> = vals.get(&id).map(|v| v.history.iter().rev().collect()).unwrap_or_default();
     out["movements"] = json!(history);
     Ok(out)
@@ -1279,10 +1292,12 @@ async fn stock_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let items = load_items(st, ctx).await?;
     let vals = valuations(st, ctx, &items).await?;
     let tracked: Vec<(&Item, &Valuation)> = items.iter().filter_map(|i| vals.get(&i.id).map(|v| (i, v))).collect();
+    let reserved = crate::orders::reserved(st, ctx).await?;
     let summary = |(i, v): &(&Item, &Valuation)| {
+        let held = reserved.get(&i.id).copied().unwrap_or_default();
         json!({ "id": i.id, "name": i.data.name, "sku": i.data.sku, "unit_code": i.data.unit_code, "on_hand": v.on_hand,
                 "average": v.average, "value": v.value, "reorder_level": i.data.reorder_level, "low": is_low(i, v),
-                "locations": v.locations, "in_transit": v.in_transit() })
+                "locations": v.locations, "in_transit": v.in_transit(), "reserved": held, "available": v.on_hand - held })
     };
     Ok(json!({
         "items": tracked.iter().map(summary).collect::<Vec<_>>(),

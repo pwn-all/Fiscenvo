@@ -13,6 +13,8 @@ const PAGES: Record<string, Area> = {
 	'': 'reports',
 	invoices: 'sales',
 	quotes: 'sales',
+	orders: 'sales',
+	deliveries: 'sales',
 	recurring: 'sales',
 	customers: 'sales',
 	items: 'sales',
@@ -46,7 +48,8 @@ export function areaOf(path: string): Area | null {
 
 // Pages that also show other areas' records need a view of those (`access::route_scope`). A project's page
 // (`projects/`) shows its invoices and expenses; the projects list keeps time tracking, which needs projects only.
-const ALSO: Record<string, Area[]> = { '': ['sales', 'purchases'], 'projects/': ['sales', 'purchases'] };
+// Delivery notes move stock: they show its locations (`delivery-notes` in access.rs needs a view of inventory).
+const ALSO: Record<string, Area[]> = { '': ['sales', 'purchases'], 'projects/': ['sales', 'purchases'], deliveries: ['inventory'], 'deliveries/': ['inventory'] };
 
 /** Every area a page needs: its own, and those whose records it shows; none for pages every member reaches. */
 export function areasOf(path: string): Area[] {

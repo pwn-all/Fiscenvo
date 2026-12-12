@@ -1065,6 +1065,9 @@ async fn notifications(
         let low =
             if ctx.reaches(Area::Inventory, false) { crate::inventory::low_stock_count(&st, &ctx).await? } else { 0 };
         body["low_stock"] = json!(low);
+        // Delivered goods waiting for their tax invoice (Decree-Law Art. 67(1): within 14 days of delivery).
+        body["to_invoice"] =
+            if ctx.reaches(Area::Sales, false) { crate::orders::to_invoice(&st, &ctx).await? } else { json!(null) };
     }
     Ok(Json(body))
 }

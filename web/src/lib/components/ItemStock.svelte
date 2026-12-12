@@ -117,6 +117,8 @@
 	const docLink = (m: ItemDetail['movements'][number]) =>
 		m.kind === 'sale' || m.kind === 'return'
 			? `/c/${cid}/invoices/${m.source_id}`
+			: m.kind === 'delivery'
+				? `/c/${cid}/deliveries/${m.source_id}`
 			: m.kind === 'transfer'
 				? `/c/${cid}/inventory?tab=transfers&open=${m.source_id}`
 				: null;
@@ -126,6 +128,10 @@
 	{#if item.stock}
 		<div class="figures">
 			<div class="fig"><span class="small muted">{t('items.on_hand')}</span><span class="big" class:low={item.stock.low}>{num(item.stock.on_hand)}</span><span class="small muted">{tc('unit', item.unit_code)}</span></div>
+			{#if Number(item.stock.reserved ?? 0) > 0}
+				<div class="fig"><span class="small muted">{t('so.reserved')}</span><span class="big">{num(item.stock.reserved ?? '0')}</span><span class="small muted">{t('so.on_orders')}</span></div>
+				<div class="fig"><span class="small muted">{t('so.available')}</span><span class="big" class:low={Number(item.stock.available) < 0}>{num(item.stock.available ?? '0')}</span><span class="small muted">{tc('unit', item.unit_code)}</span></div>
+			{/if}
 			<div class="fig"><span class="small muted">{t('items.average')}</span><span class="big">{money(item.stock.average)}</span></div>
 			<div class="fig"><span class="small muted">{t('items.stock_value')}</span><span class="big">{money(item.stock.value)}</span></div>
 		</div>

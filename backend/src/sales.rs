@@ -82,6 +82,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/quotes/{id}", get(read_quote).put(update_quote))
         .route("/api/companies/{cid}/quotes/{id}/status", post(set_quote_status))
         .route("/api/companies/{cid}/quotes/{id}/convert", post(convert_quote))
+        .route("/api/companies/{cid}/quotes/{id}/order", post(convert_quote_to_order))
         .route("/api/companies/{cid}/quotes/{id}/sales", get(quote_card))
         .route("/api/companies/{cid}/quotes/{id}/share", post(share_quote))
         .route("/api/companies/{cid}/quotes/{id}/email", post(email_quote))
@@ -358,7 +359,9 @@ async fn quote_json(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<Val
         (None, Some(c)) => customers::load(&st.db, ctx, c).await.ok(),
         _ => None,
     };
-    Ok(q.to_json(live.as_ref(), invoices::today()))
+    let mut out = q.to_json(live.as_ref(), invoices::today());
+    out["sales_order"] = json!(crate::orders::of_quote(st, ctx, q.id).await?);
+    Ok(out)
 }
 
 async fn list_quotes(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
@@ -444,8 +447,10 @@ async fn set_quote_status(
     Ok(Json(quote_json(&st, &ctx, &q).await?))
 }
 
-/// Turns a quote into an invoice draft (issue date today) and links the two.
-pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Value, Stored)> {
+/// Marks an open quote converted and makes its invoice draft or (`order`) its sales order in the same write
+/// over the version read: two clicks never make two documents, and nothing is left half done. Returns the
+/// quote and the new document's id.
+async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool) -> AppResult<(Quote, Uuid)> {
     ctx.require(Role::Accountant)?;
     let mut q = load_quote(st, ctx, id).await?;
     if !["draft", "sent", "accepted"].contains(&q.status.as_str()) {
@@ -453,13 +458,15 @@ pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Va
     }
     let mut input = q.doc.input.clone();
     input.issue_date = invoices::today().to_string();
-    input.due_date = None; // payment terms apply when the invoice is issued
-    // The draft and the quote's link to it are one write over the version read: two clicks never make two
-    // invoices, and nothing is left half done.
+    input.due_date = None; // payment terms apply when the invoice is issued; an order's delivery date is new
     let mut tx = ctx.begin(&st.db).await?;
-    let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    let made = if order {
+        crate::orders::insert_in(st, ctx, &mut tx, input, Some(q.id)).await?
+    } else {
+        invoices::insert_draft_in(ctx, &mut tx, input).await?
+    };
     q.status = "converted".into();
-    q.invoice_id = Some(inv);
+    q.invoice_id = (!order).then_some(made);
     q.doc.converted_at = Some(now());
     let saved: Option<OffsetDateTime> = sqlx::query_scalar(
         "UPDATE quotes SET status = $3, invoice_id = $4, data = $5, \
@@ -477,13 +484,39 @@ pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Va
     .await?;
     q.updated_at = saved.ok_or_else(changed_quote)?;
     tx.commit().await?;
+    crate::portal::touch(st, ctx, q.doc.input.customer_id).await;
+    let target = if order { json!({ "sales_order_id": made }) } else { json!({ "invoice_id": made }) };
+    let mut details = json!({ "quote_id": id });
+    details.as_object_mut().expect("object").extend(target.as_object().expect("object").clone());
+    ctx.audit(&st.db, "quote.converted", details.clone()).await;
+    let mut data = json!({ "object": "quote", "id": id, "number": q.number, "status": "converted" });
+    data.as_object_mut().expect("object").extend(target.as_object().expect("object").clone());
+    crate::webhooks::emit(st, ctx.id, "quote.converted", data).await;
+    Ok((q, made))
+}
+
+/// Turns a quote into an invoice draft (issue date today) and links the two.
+pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Value, Stored)> {
+    let (q, inv) = take_quote(st, ctx, id, false).await?;
     let inv = invoices::load(st, ctx, inv).await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv.id, "kind": inv.kind })).await;
-    crate::portal::touch(st, ctx, q.doc.input.customer_id).await;
-    ctx.audit(&st.db, "quote.converted", json!({ "quote_id": id, "invoice_id": inv.id })).await;
-    let data = json!({ "object": "quote", "id": id, "number": q.number, "status": "converted", "invoice_id": inv.id });
-    crate::webhooks::emit(st, ctx.id, "quote.converted", data).await;
     Ok((quote_json(st, ctx, &q).await?, inv))
+}
+
+/// Turns a quote into a draft sales order (docs/SALES-ORDERS.md); returns the quote and the order's id.
+pub async fn convert_to_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Value, Uuid)> {
+    let (q, order) = take_quote(st, ctx, id, true).await?;
+    crate::orders::created(st, ctx, order).await;
+    Ok((quote_json(st, ctx, &q).await?, order))
+}
+
+async fn convert_quote_to_order(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let (quote, order) = convert_to_order(&st, &ctx, id).await?;
+    Ok(Json(json!({ "quote": quote, "order_id": order })))
 }
 
 async fn convert_quote(
@@ -503,6 +536,10 @@ async fn convert_quote(
 pub enum DocKind {
     Invoice,
     Quote,
+    /// A sales order (`orders.rs`).
+    Order,
+    /// A delivery note (`orders.rs`): no prices.
+    Delivery,
 }
 
 impl DocKind {
@@ -510,27 +547,29 @@ impl DocKind {
         match self {
             DocKind::Invoice => "invoice",
             DocKind::Quote => "quote",
+            DocKind::Order => "sales_order",
+            DocKind::Delivery => "delivery_note",
         }
     }
 }
 
-/// What sharing and emailing need from an issued invoice or a quote.
-struct DocView {
-    kind: DocKind,
-    id: Uuid,
-    number: String,
-    json: Value,
-    seller: CompanyProfile,
-    customer_email: Option<String>,
-    currency: String,
-    total: Decimal,
+/// What sharing and emailing need from an issued invoice, a quote, an order or a delivery note.
+pub(crate) struct DocView {
+    pub(crate) kind: DocKind,
+    pub(crate) id: Uuid,
+    pub(crate) number: String,
+    pub(crate) json: Value,
+    pub(crate) seller: CompanyProfile,
+    pub(crate) customer_email: Option<String>,
+    pub(crate) currency: String,
+    pub(crate) total: Decimal,
     /// Balance still due (invoices).
-    balance: Option<Decimal>,
-    /// Due date (invoices) or valid-until date (quotes).
-    date: Option<String>,
-    pay_url: Option<String>,
-    xml: Option<String>,
-    print: pdf::Doc,
+    pub(crate) balance: Option<Decimal>,
+    /// Due date (invoices), valid-until date (quotes), deliver-by date (orders) or delivery date (notes).
+    pub(crate) date: Option<String>,
+    pub(crate) pay_url: Option<String>,
+    pub(crate) xml: Option<String>,
+    pub(crate) print: pdf::Doc,
 }
 
 /// The supplier of a self-billed invoice in the seller's place (our brand colour: we produce the document).
@@ -746,7 +785,7 @@ async fn quote_pdf(
 /// A document as its customer may see it (a share link's snapshot): staff-only fields out, the contact's
 /// notes, the payment provider's state and errors, refund handling, e-invoice messages, and a margin-scheme
 /// sale's purchase prices and margin VAT (Executive Regulation Art. 29(7): the buyer is shown no VAT).
-fn for_customer(mut json: Value) -> Value {
+pub(crate) fn for_customer(mut json: Value) -> Value {
     let o = json.as_object_mut().expect("document is an object");
     for k in ["created_by", "online_refunds", "expense_id", "imported_cutover", "location_id", "margin_confirmed"] {
         o.remove(k);
@@ -828,6 +867,7 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 print,
             })
         }
+        DocKind::Order | DocKind::Delivery => crate::orders::doc_view(st, ctx, kind, id).await,
     }
 }
 
@@ -863,7 +903,7 @@ pub(crate) fn seal_share(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plain: &[
 }
 
 #[derive(Serialize, Clone, Debug)]
-struct ShareOut {
+pub(crate) struct ShareOut {
     id: Uuid,
     url: String,
     expires_at: String,
@@ -974,7 +1014,7 @@ async fn current_share(st: &AppState, ctx: &CompanyCtx, doc_id: Uuid) -> AppResu
     }))
 }
 
-async fn share(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<Json<ShareOut>> {
+pub(crate) async fn share(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<Json<ShareOut>> {
     ctx.require(Role::Accountant)?;
     let doc = load_doc(st, ctx, kind, id).await?;
     Ok(Json(ensure_share(st, ctx, &doc).await?))
@@ -1152,11 +1192,15 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
 
     let subject_en = match (f.kind, f.purpose) {
         (DocKind::Quote, _) => format!("Quotation {n} from {c}"),
+        (DocKind::Order, _) => format!("Sales order {n} from {c}"),
+        (DocKind::Delivery, _) => format!("Delivery note {n} from {c}"),
         (DocKind::Invoice, Purpose::Document) => format!("Invoice {n} from {c}"),
         (DocKind::Invoice, Purpose::Reminder) => format!("Reminder: invoice {n} from {c} is overdue"),
     };
     let subject_ar = match (f.kind, f.purpose) {
         (DocKind::Quote, _) => format!("عرض سعر {n} من {c}"),
+        (DocKind::Order, _) => format!("أمر البيع {n} من {c}"),
+        (DocKind::Delivery, _) => format!("إشعار التسليم {n} من {c}"),
         (DocKind::Invoice, Purpose::Document) => format!("فاتورة {n} من {c}"),
         (DocKind::Invoice, Purpose::Reminder) => format!("تذكير: الفاتورة {n} من {c} متأخرة"),
     };
@@ -1171,6 +1215,21 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
                 en.push(format!("It is valid until {d}."));
                 ar.push(format!("العرض صالح حتى {d}."));
             }
+        }
+        (DocKind::Order, _) => {
+            en.push(format!("{c} confirms your order {n} for {total}."));
+            ar.push(format!("تؤكد {c} طلبكم {n} بمبلغ {total}."));
+            if let Some(d) = &date {
+                en.push(format!("Delivery is planned by {d}."));
+                ar.push(format!("التسليم مخطط بحلول {d}."));
+            }
+        }
+        (DocKind::Delivery, _) => {
+            let d = date.clone().unwrap_or_default();
+            en.push(format!("{c} has sent you delivery note {n} for the goods delivered on {d}."));
+            ar.push(format!("أرسلت إليكم {c} إشعار التسليم {n} للبضائع المسلّمة في {d}."));
+            en.push("It is not a tax invoice; the tax invoice follows.".into());
+            ar.push("هذا الإشعار ليس فاتورة ضريبية؛ ستصلكم الفاتورة الضريبية لاحقًا.".into());
         }
         (DocKind::Invoice, Purpose::Document) => {
             en.push(format!("{c} has sent you invoice {n} for {total}."));
@@ -1285,6 +1344,9 @@ async fn deliver(
     if let Err(e) = &sent {
         tracing::warn!("customer email for {} {id} failed: {e}", kind.as_str());
     }
+    if sent.is_ok() && kind == DocKind::Order {
+        crate::orders::mark_sent(st, ctx, id).await?;
+    }
     if sent.is_ok() && kind == DocKind::Quote {
         let mut q = load_quote(st, ctx, id).await?;
         if q.status == "draft" {
@@ -1393,7 +1455,7 @@ async fn email_quote(
 }
 
 /// Share link, email history and origin of one document, for its sidebar card.
-async fn card(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<Json<Value>> {
+pub(crate) async fn card(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<Json<Value>> {
     let rows = sqlx::query(
         "SELECT id, stage, data FROM sales_emails WHERE company_id = $1 AND doc_id = $2 ORDER BY created_at DESC LIMIT 50",
     )
@@ -2167,7 +2229,7 @@ fn obj(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required })
 }
 
-fn lines_schema() -> Value {
+pub(crate) fn lines_schema() -> Value {
     json!({
         "type": "array",
         "items": obj(json!({
@@ -2350,7 +2412,7 @@ pub(crate) async fn describe_recurring(st: &AppState, ctx: &CompanyCtx, input: &
     )
 }
 
-async fn input_from_tool(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<InvoiceInput> {
+pub(crate) async fn input_from_tool(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<InvoiceInput> {
     let vat = ctx.profile(&st.db).await?.vat_registered;
     let dec = |l: &Value, k: &str| text(l, k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
     let lines = input["lines"]

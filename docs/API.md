@@ -21,9 +21,10 @@ Each module documents its own endpoints and behaviour:
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
 | Exchange rates: the Central Bank of the UAE's rate for VAT, the company's provider for the rest | [FX-RATES.md](FX-RATES.md) ([endpoints](#exchange-rates): `GET /fx`, `GET/PUT /fx-settings`, `POST /fx-settings/test`) |
 | CRM (deals, pipeline, tasks due on a day or at a time, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
-| Notification bell: the member's tasks due today or earlier, dashboard notices | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`) |
+| Notification bell: the member's tasks due today or earlier, dashboard notices, deliveries to invoice (`to_invoice: { count, overdue }`) | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`) |
 | Importing a CRM from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24, Kommo or CSV | [CRM-IMPORT.md](CRM-IMPORT.md#api) (`/crm/import`, `/crm/import/connect`, `/crm/import/jobs/:id`, `/crm/import/jobs/:id/callback`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
+| Sales orders, delivery notes (proof of delivery, 14-day VAT invoice deadline), deposits (tax invoices for advances) | [SALES-ORDERS.md](SALES-ORDERS.md#api) (`/sales-orders`, `/sales-orders/:id/{status,deliver,invoice,deposit,pdf,share,email,sales}`, `/sales-orders/report?view=open\|backlog\|uninvoiced&format=`, `/quotes/:id/order`, `/delivery-notes`, `/delivery-notes/:id/{deliver,cancel,proof,invoice,pdf,share,email,sales}`) |
 | Customer portal (`/customers/:id/portal`, `/customers/:id/portal/email`; public `/api/portal/:id`, `/api/portal/:id/files/:doc`, `/api/portal/:id/quotes/:quote`) | [PORTAL.md](PORTAL.md#api) |
 | Bank accounts and reconciliation | [BANK.md](BANK.md) |
 | Payroll and WPS | [PAYROLL.md](PAYROLL.md) (register import: `POST /api/companies/:cid/payroll/import`, `PUT /api/companies/:cid/payroll/import-presets`) |
@@ -312,7 +313,8 @@ for an accountant's or a viewer's `payroll` also `totals`.
   `view`, other methods `full`; routes that show records of other areas also need `view` there. Refusals
   answer `403 area_restricted`, before the role checks of the handler. A route the map does not know is
   refused to a restricted member.
-- Areas of note: the dashboard needs `reports`, `sales` and `purchases`; `/faf` needs `tax`, `sales`,
+- Areas of note: sales orders are `sales`; delivery notes `sales` with a view of `inventory` (they move stock
+  at a location); the dashboard needs `reports`, `sales` and `purchases`; `/faf` needs `tax`, `sales`,
   `purchases`, `accounting`; `/export`, `/import`, `/archive`, `/migrate`, `/custom-reports` and
   `/report-packs` need every area; `/customers/:id/timeline` needs `crm` and `sales`; `/history/:kind/:id`
   the kind's area; `/projects` needs `projects`, `sales` and `purchases` (`/projects/:id/invoice` `sales`,
@@ -451,6 +453,10 @@ type Line = {
   rc_goods_type?: string;          // required for AE: DL8.48.3.1|DL8.48.3.2|DL8.48.3.3|DL8.48.8.1|DL8.48.8.2|DL8.48.8.3
   gtin?: string;                   // required for AE (Peppol scheme 0160)
   purchase_price?: string;         // N lines (margin scheme): what one unit cost to buy, required on issue
+  order_line?: { id: string; line: number }; // the sales order line (or standalone delivery note line) it bills:
+                                   // goods billed so left stock on their delivery note; checked on issue (SALES-ORDERS.md)
+  deposit_id?: string;             // deducts the advance of this issued deposit invoice: quantity −1 (the only negative
+                                   // quantity), the advance as unit_price, in the deposit's tax category
 };
 
 type Payment = { id: string; date: string; amount: string; method: string; reference?: string;
@@ -500,6 +506,9 @@ type Invoice = {
   principal_id?: string;          // disclosed agent billing: the customer we sell for; sets flag 6
   principal?: Customer | null;    // that principal: frozen on issue, live on a draft
   margin_confirmed: boolean;      // margin scheme (flag 3): the user confirms Executive Regulation Art. 29(1)-(3)
+  sales_order_id?: string;        // the sales order it bills or takes an advance for
+  deposit: boolean;               // a tax invoice for an advance payment (Decree-Law Art. 25(7)): accrual net to 2400
+                                  // until deducted; a credit note of it takes this from the deposit (SALES-ORDERS.md)
   expense_id?: string;            // self-billed: the expense it was booked as on issue
   payments: Payment[];
   totals: Totals;

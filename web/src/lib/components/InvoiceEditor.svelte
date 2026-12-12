@@ -45,7 +45,7 @@
 		cid: string;
 		invoice?: Invoice | null;
 		kind?: 'invoice' | 'credit_note' | 'self_billed';
-		mode?: 'invoice' | 'quote' | 'template';
+		mode?: 'invoice' | 'quote' | 'order' | 'template';
 		onsave?: (input: InvoiceInput) => Promise<void>;
 		extra?: Snippet;
 	} = $props();
@@ -65,7 +65,7 @@
 				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
-				'margin_confirmed'
+				'margin_confirmed', 'sales_order_id', 'deposit'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
 			return $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as InvoiceInput;
@@ -76,7 +76,7 @@
 			kind,
 			customer_id: new URLSearchParams(location.search).get('customer') ?? '', // dashboard "top customers"
 			issue_date: issue,
-			due_date: kind !== 'credit_note' ? addDays(issue, terms) : undefined,
+			due_date: kind !== 'credit_note' && mode !== 'order' ? addDays(issue, terms) : undefined, // an order's is "deliver by"
 			currency: 'AED',
 			transaction_flags: '00000000',
 			// We pay a self-billed invoice: a credit transfer would need the supplier's IBAN (ibr-192-ae).
@@ -99,7 +99,7 @@
 	let error = $state('');
 	let busy = $state(false);
 	let newCustomerOpen = $state(false);
-	let dueAuto = untrack(() => !invoice);
+	let dueAuto = untrack(() => !invoice && mode !== 'order');
 	const isCredit = $derived(inv.kind === 'credit_note');
 	const isDebit = $derived(inv.kind === 'invoice' && !!inv.debit_note);
 	const selfBilled = $derived(inv.kind === 'self_billed');
@@ -230,7 +230,8 @@
 		inv.lines.forEach((l, i) => {
 			const p = `lines.${i}.`;
 			e[p + 'description'] = l.description.trim() ? null : 'required';
-			e[p + 'quantity'] = decimal(l.quantity, 4) ?? (parseDec(l.quantity)!.v > 0n ? null : 'out_of_range');
+			// A deposit deduction is a negative line (docs/SALES-ORDERS.md "Deposits").
+			e[p + 'quantity'] = decimal(l.quantity, 4) ?? ((parseDec(l.quantity)!.v > 0n) !== !!l.deposit_id ? null : 'out_of_range');
 			e[p + 'unit_price'] = decimal(l.unit_price, 4);
 			e[p + 'discount_percent'] =
 				decimal(l.discount_percent, 4, false) ?? (Number(l.discount_percent ?? 0) > 100 ? 'out_of_range' : null);
@@ -342,7 +343,7 @@
 			<div class="grid c3">
 				<Field id="inv-issue" label={mode === 'template' ? t('rec.start') : t('ed.issue_date')} type="date" bind:value={inv.issue_date} error={errors.issue_date} oninput={onIssueDate} />
 				{#if !isCredit && mode !== 'template'}
-					<Field id="inv-due" label={mode === 'quote' ? t('sq.valid_until') : t('ed.due_date')} type="date" bind:value={inv.due_date} error={errors.due_date} oninput={() => (dueAuto = false)} />
+					<Field id="inv-due" label={mode === 'quote' ? t('sq.valid_until') : mode === 'order' ? t('so.deliver_by') : t('ed.due_date')} type="date" bind:value={inv.due_date} error={errors.due_date} oninput={() => (dueAuto = false)} />
 				{/if}
 				{#if mode === 'invoice' && !isDebit}
 					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional hint={t('ed.supply_hint')} error={errors.supply_date} />
@@ -360,7 +361,7 @@
 				{#if askLocation}
 					<Field
 						id="inv-loc"
-						label={isCredit ? t('stk.return_location') : t('stk.sale_location')}
+						label={isCredit ? t('stk.return_location') : mode === 'order' ? t('so.ships_from') : t('stk.sale_location')}
 						bind:value={inv.location_id}
 						options={locs!.locations.filter((l) => !l.archived || l.id === inv.location_id).map((l) => ({ value: l.id, label: l.name || t('stk.main') }))}
 						error={errors.location_id}
@@ -371,7 +372,7 @@
 
 		{#if extra}{@render extra()}{/if}
 
-		{#if !selfBilled && mode !== 'quote'}
+		{#if !selfBilled && mode !== 'quote' && mode !== 'order'}
 			<section class="card stack">
 				<label class="check">
 					<input type="checkbox" checked={flags[MARGIN]} onchange={(e) => setMargin(e.currentTarget.checked)} />
@@ -613,7 +614,7 @@
 				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{money(flags[MARGIN] ? totals.margin_vat_aed : totals.tax_total_aed)}</span></div>
 				<div class="row between small"><span class="muted">{t('tot.aed_total')}</span><span class="num">{money(totals.tax_inclusive_aed)}</span></div>
 			{/if}
-			<button type="submit" class="btn primary block" style="margin-top: 8px" disabled={busy}>{busy ? t('common.loading') : mode === 'quote' ? t('sq.save') : mode === 'template' ? t('common.save') : t('ed.save_draft')}</button>
+			<button type="submit" class="btn primary block" style="margin-top: 8px" disabled={busy}>{busy ? t('common.loading') : mode === 'quote' ? t('sq.save') : mode === 'order' ? t('so.save') : mode === 'template' ? t('common.save') : t('ed.save_draft')}</button>
 		</div>
 	</aside>
 </form>

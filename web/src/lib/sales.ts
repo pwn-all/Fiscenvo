@@ -4,7 +4,13 @@ import type { CompanyProfile, Invoice, InvoiceInput } from './types.ts';
 export type QuoteStatus = 'draft' | 'sent' | 'accepted' | 'declined' | 'expired' | 'converted';
 
 /** A quote has the shape of an invoice (the document view renders both); `due_date` is "valid until". */
-export type Quote = Omit<Invoice, 'kind' | 'status'> & { kind: 'quote'; status: QuoteStatus; invoice_id: string | null };
+export type Quote = Omit<Invoice, 'kind' | 'status'> & {
+	kind: 'quote';
+	status: QuoteStatus;
+	invoice_id: string | null;
+	/** The sales order it was converted to. */
+	sales_order?: { id: string; number: string } | null;
+};
 
 export type QuoteSummary = {
 	id: string;
@@ -93,7 +99,8 @@ export type SalesSettings = { reminders: { enabled: boolean; offsets: number[]; 
 /** What a share link decrypts to. */
 export type Snapshot = {
 	v: number;
-	kind: 'invoice' | 'quote';
+	kind: 'invoice' | 'quote' | 'sales_order' | 'delivery_note';
+	/** A `Delivery` for a delivery note (no prices). */
 	doc: Invoice;
 	seller: CompanyProfile;
 	logo: string | null;

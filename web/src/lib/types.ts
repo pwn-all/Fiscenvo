@@ -177,6 +177,10 @@ export type Line = {
 	project_id?: string | null;
 	/** Profit margin scheme: what one unit cost to buy. */
 	purchase_price?: string;
+	/** The sales order line (or standalone delivery note line) this line bills: goods billed this way left stock with their delivery note. */
+	order_line?: { id: string; line: number } | null;
+	/** Deducts the advance invoiced on this deposit (a negative line, quantity -1). */
+	deposit_id?: string | null;
 };
 
 /** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */
@@ -255,6 +259,10 @@ export type InvoiceInput = {
 	principal_id?: string;
 	/** Profit margin scheme: the user confirmed the conditions of Executive Regulation Art. 29. */
 	margin_confirmed?: boolean;
+	/** The sales order it bills (or the deposit belongs to). */
+	sales_order_id?: string | null;
+	/** A tax invoice for an advance payment (Decree-Law Art. 25(7)); later deducted on the final invoice. */
+	deposit?: boolean;
 };
 
 export type Invoice = InvoiceInput & {

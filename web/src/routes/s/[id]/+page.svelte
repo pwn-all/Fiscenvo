@@ -1,11 +1,13 @@
 <script lang="ts">
-	// Public customer view of a shared invoice or quote. The key is in the URL fragment, which the
+	// Public customer view of a shared invoice, quote, sales order or delivery note. The key is in the URL fragment, which the
 	// browser never sends to the server; the document is decrypted here and nowhere else.
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { openShare, ShareError, type Snapshot } from '#lib/sales.ts';
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
+	import DeliveryDocument from '#lib/components/DeliveryDocument.svelte';
+	import type { Delivery } from '#lib/orders.ts';
 	import LangSwitch from '#lib/components/LangSwitch.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
@@ -46,7 +48,11 @@
 
 	{#if snap}
 		<main class="doc">
-			<InvoiceDocument invoice={snap.doc} seller={snap.seller} logo={snap.logo} />
+			{#if snap.kind === 'delivery_note'}
+				<DeliveryDocument note={snap.doc as unknown as Delivery} seller={snap.seller} logo={snap.logo} />
+			{:else}
+				<InvoiceDocument invoice={snap.doc} seller={snap.seller} logo={snap.logo} />
+			{/if}
 			<p class="small muted no-print secure"><Icon name="lock" size={14} />{t('pub.secure')}</p>
 		</main>
 	{:else if problem}

@@ -75,6 +75,19 @@
 		}
 	}
 
+	async function toOrder() {
+		busy = 'order';
+		try {
+			const r = await post<{ order_id: string }>(`${base}/order`);
+			toast(t('so.from_quote_toast'));
+			await goto(`/c/${cid}/orders/${r.order_id}`);
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
 	const badge: Record<string, string> = { draft: '', sent: 'info', accepted: 'ok', expired: 'warn', declined: 'danger', converted: 'accent' };
 	const open = $derived(!!quote && ['draft', 'sent', 'expired', 'accepted'].includes(quote.status));
 	const editable = $derived(!!quote && ['draft', 'sent', 'expired'].includes(quote.status));
@@ -110,10 +123,16 @@
 						<button class="btn ghost danger" onclick={() => setStatus('declined')} disabled={!!busy}>{t('sq.decline')}</button>
 					{/if}
 					{#if open}
+						<button class="btn" onclick={toOrder} disabled={!!busy}>
+							<Icon name="clipboard" size={18} />{busy === 'order' ? t('common.loading') : t('so.convert_quote')}
+						</button>
 						<button class="btn primary" onclick={convert} disabled={!!busy}>
 							<Icon name="file" size={18} />{busy === 'convert' ? t('common.loading') : t('sq.convert')}
 						</button>
 					{/if}
+				{/if}
+				{#if quote.sales_order}
+					<a class="btn primary" href="/c/{cid}/orders/{quote.sales_order.id}"><Icon name="clipboard" size={18} />{t('so.open_order', { number: quote.sales_order.number })}</a>
 				{/if}
 				{#if quote.invoice_id}
 					<a class="btn primary" href="/c/{cid}/invoices/{quote.invoice_id}"><Icon name="file" size={18} />{t('sq.open_invoice')}</a>

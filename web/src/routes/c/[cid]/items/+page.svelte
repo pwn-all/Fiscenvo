@@ -177,7 +177,10 @@
 								<span class="small muted">{t('items.per_unit', { unit: tc('unit', i.unit_code) })}</span>
 							</span>
 							{#if i.stock}
-								<span class="badge {i.stock.low ? 'warn' : ''}" title={t('items.on_hand')}>{num(i.stock.on_hand)}</span>
+								<span class="stack tiny end">
+									<span class="badge {i.stock.low ? 'warn' : ''}" title={t('items.on_hand')}>{num(i.stock.on_hand)}</span>
+									{#if Number(i.stock.reserved ?? 0) > 0}<span class="small muted nowrap">{t('so.available_n', { n: num(i.stock.available ?? '0') })}</span>{/if}
+								</span>
 							{/if}
 						</button>
 					</li>
@@ -222,6 +225,9 @@
 </Modal>
 
 <style>
+	.nowrap {
+		white-space: nowrap;
+	}
 	.summary {
 		margin-block-end: var(--s2);
 	}

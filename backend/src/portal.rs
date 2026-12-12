@@ -115,10 +115,16 @@ struct Books {
     logo: Option<String>,
     invoices: Vec<Stored>,
     quotes: Vec<(Uuid, Uuid, Value, pdf::Doc)>,
+    /// Confirmed orders and delivered notes (docs/SALES-ORDERS.md).
+    orders: Vec<crate::orders::PortalDoc>,
+    deliveries: Vec<crate::orders::PortalDoc>,
 }
 
 async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
+    let (orders, deliveries) = crate::orders::portal_docs(st, ctx).await?;
     Ok(Books {
+        orders,
+        deliveries,
         at: sqlx::query_scalar("SELECT now()").fetch_one(&st.db).await?,
         seller: ctx.profile(&st.db).await?,
         logo: sales::company_logo(st, ctx).await?,
@@ -147,7 +153,7 @@ async fn snapshot(st: &AppState, ctx: &CompanyCtx, b: &Books, c: &Customer) -> A
             "id": s.id, "kind": s.kind, "number": s.number, "issue_date": s.doc.input.issue_date,
             "due_date": s.doc.input.due_date, "currency": s.doc.input.currency, "total": t.tax_inclusive,
             "paid": t.paid, "due": t.due, "status": s.payment_status(&t), "overdue": s.overdue(&t, today),
-            "pay_url": print.pay_url,
+            "pay_url": print.pay_url, "deposit": s.doc.input.deposit,
         }));
         prints.push((s.id, print));
     }
@@ -158,13 +164,20 @@ async fn snapshot(st: &AppState, ctx: &CompanyCtx, b: &Books, c: &Customer) -> A
         quotes.push(row);
         prints.push((*id, print.clone()));
     }
+    let (mut orders, mut deliveries) = (Vec::new(), Vec::new());
+    for (list, out) in [(&b.orders, &mut orders), (&b.deliveries, &mut deliveries)] {
+        for (_, id, row, print) in list.iter().filter(|d| d.0 == c.id) {
+            out.push(row);
+            prints.push((*id, print.clone()));
+        }
+    }
     let s = &b.seller;
     let page = json!({
         "v": 1, "generated_at": rfc3339(OffsetDateTime::now_utc()),
         "seller": { "name": s.display_name(), "legal_name_ar": s.legal_name_ar, "trn": s.trn, "email": s.email,
                     "phone": s.phone, "website": s.website, "brand_color": s.brand_color },
         "logo": b.logo, "customer": { "name": c.data.name },
-        "documents": rows, "quotes": quotes, "statement": statement(&docs),
+        "documents": rows, "quotes": quotes, "orders": orders, "deliveries": deliveries, "statement": statement(&docs),
     });
     let plain = Zeroizing::new(serde_json::to_vec(&page).expect("portal snapshot serialises"));
     Ok(Snapshot { plain, open: Value::Array(open), prints })

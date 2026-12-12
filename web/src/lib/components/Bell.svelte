@@ -11,7 +11,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clock, date, dateTime, today } from '#lib/format.ts';
 	import type { Task } from '#lib/crm.ts';
-	import { dismissedNotices, dismissNotice, licenceNotice, lowStockNotice, noticeId, type Notice } from '#lib/notices.ts';
+	import { dismissedNotices, dismissNotice, licenceNotice, lowStockNotice, noticeId, toInvoiceNotice, type Notice } from '#lib/notices.ts';
 	import { becameDue, bellItems, bellMark, type BellItem, type Severity } from '#lib/notify.ts';
 	import Icon from './Icon.svelte';
 
@@ -19,7 +19,8 @@
 
 	type BellTask = Task & { customer_name?: string | null; deal_title?: string | null };
 	let tasks = $state<BellTask[]>([]);
-	let server = $state<{ notices: Notice[]; low_stock: number }>({ notices: [], low_stock: 0 });
+	type ToInvoice = { count: number; overdue: number };
+	let server = $state<{ notices: Notice[]; low_stock: number; to_invoice?: ToInvoice | null }>({ notices: [], low_stock: 0 });
 	const read = () => dismissedNotices(cid); // mounted once per company ({#key cid} in the layout)
 	let hidden = $state<string[]>(read());
 	let now = $state(Date.now());
@@ -30,11 +31,11 @@
 
 	async function refresh(notices: boolean) {
 		try {
-			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number }>(
+			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number; to_invoice?: ToInvoice | null }>(
 				`/api/companies/${cid}/notifications${notices ? '?notices=true' : ''}`
 			);
 			tasks = r.tasks;
-			if (r.notices) server = { notices: r.notices, low_stock: r.low_stock ?? 0 };
+			if (r.notices) server = { notices: r.notices, low_stock: r.low_stock ?? 0, to_invoice: r.to_invoice };
 		} catch {
 			// Offline or a passing error: the bell keeps what it showed.
 		}
@@ -66,6 +67,7 @@
 		[
 			licenceNotice(app.company?.profile.licence_expiry, today(), isAdmin() ? `/c/${cid}/settings?tab=company#co-licence_expiry` : undefined),
 			lowStockNotice(server.low_stock, today(), `/c/${cid}/inventory?tab=reorder`, t('stk.view_reorder')),
+			toInvoiceNotice(server.to_invoice, today(), `/c/${cid}/deliveries?filter=to_invoice`, t('dlv.view_to_invoice')),
 			...server.notices
 		].filter((n): n is Notice => n !== null && !hidden.includes(noticeId(n)))
 	);

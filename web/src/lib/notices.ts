@@ -35,6 +35,16 @@ export function lowStockNotice(count: number | undefined, today: string, href: s
 	return { code: 'low_stock', date: today, n: count, href, cta, key: `low_stock:${today}`, tone: 'warn' };
 }
 
+/**
+ * Deliveries whose goods are not invoiced yet (`/notifications` `to_invoice`). Past the 14-day deadline for the tax
+ * invoice (Decree-Law Art. 67(1)) it is a danger notice counting those; dismissed for the day.
+ */
+export function toInvoiceNotice(r: { count: number; overdue: number } | null | undefined, today: string, href: string, cta: string): Notice | null {
+	if (!r?.count) return null;
+	const late = r.overdue > 0;
+	return { code: late ? 'to_invoice_late' : 'to_invoice', date: today, n: late ? r.overdue : r.count, href, cta, key: `to_invoice:${today}:${late}`, tone: late ? 'danger' : 'warn' };
+}
+
 /** What a dismissal remembers: the notice and its stage or date, so a new one shows again. */
 export const noticeId = (n: Notice) => n.key ?? `${n.code}:${n.date}`;
 export const noticeTone = (n: Notice) => n.tone ?? (n.code === 'einvoicing_golive' ? 'info' : 'warn');

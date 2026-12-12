@@ -358,7 +358,8 @@ copy of the customer's details from the day it was issued.
 1. Open **Sales → Quotes** and create a quote like an invoice. Quotes are numbered `QUO-00001` and up.
 2. Send it by email, or mark it as sent.
 3. Record the customer's answer: accepted or declined.
-4. To bill it, convert it. Fiscenvo creates a draft invoice that shows "From quote QUO-…".
+4. To bill it, convert it. Fiscenvo creates a draft invoice that shows "From quote QUO-…", or, with
+   **Convert to sales order**, a draft sales order (section 4.9).
 
 A quote is never revenue or VAT. Quotes cannot be deleted: decline them instead.
 
@@ -536,6 +537,30 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
   rate. Save them each day.
 
 ---
+
+### 4.9 Sales orders, deliveries and deposits
+
+1. Open **Sales → Sales orders** and create an order like an invoice (or convert a quote). Orders are
+   numbered `SO-00001` and up. **Confirm** it: the goods not yet delivered are reserved, so items and
+   inventory show them as *reserved* next to *available*.
+2. **Request deposit** asks for an advance (a percentage, or an amount excluding VAT). Fiscenvo drafts a
+   **tax invoice for the advance**: issuing it makes the VAT on the advance due in that period (Federal
+   Decree-Law No. 8 of 2017, Art. 25(7)). Its amount is held as a customer advance (account 2400) until it is
+   deducted.
+3. **Deliver** makes a delivery note (`DN-00001`) with what is still to deliver; adjust the quantities and
+   **Mark delivered**: the goods leave stock at that location on that date. Record the **proof of delivery**:
+   who received the goods, when, and a photo or a signature drawn on the screen. A delivery note is not a
+   tax invoice.
+4. **Invoice delivered** drafts the invoice of the delivered goods and the services, with the delivery as
+   its date of supply, less the advance still to deduct. Check it and issue it. Its goods do not leave stock
+   again.
+
+A delivery is a supply for VAT: the tax invoice is due within **14 days** (Art. 67(1); on the day itself for
+a consumer's simplified tax invoice). Orders, delivery notes, the notification bell and the report
+*Deliveries not invoiced* show the deadline and warn when it has passed. Delivery notes can also be made on
+their own (**Sales → Deliveries → New**) and invoiced from there. The reports under **Sales orders → Reports**
+list open orders, the backlog and deliveries not invoiced, and download as CSV, Excel or PDF. Details:
+[SALES-ORDERS.md](../SALES-ORDERS.md).
 
 ## 5. Purchases
 
@@ -1009,6 +1034,7 @@ refuses:
 
 - issuing an invoice or credit note whose date of supply (or issue date, when there is no date of
   supply) is in the period;
+- delivering goods on a delivery note dated in the period, or cancelling a delivered note dated in it;
 - creating, editing or deleting an expense dated in the period, or moving an expense into or out of
   it;
 - changing an expense's attachment;
