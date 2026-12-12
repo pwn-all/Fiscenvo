@@ -627,11 +627,14 @@ async fn stripe_on_demand_sessions_and_overpayments() {
     );
     let expires: i64 = made["expires_at"].as_str().unwrap().parse().unwrap();
     assert!(expires - time::OffsetDateTime::now_utc().unix_timestamp() >= 30 * 60, "Stripe's minimum");
-    // A declined card leaves the session unpaid; it ended (expired) at Stripe: the next click opens a new
-    // one instead of being blocked.
-    stripe.lock().unwrap().sessions[0]["status"] = json!("expired");
+    // Cards only (Apple Pay and Google Pay included): no delayed method that completes a session unpaid.
+    assert_eq!(made["payment_method_types[0]"].as_str(), Some("card"));
+    assert!(made.get("payment_method_types[1]").is_none());
+    // A cancelled checkout or a declined card leaves the session open at Stripe: the next click (within the
+    // ten minutes a plugin's session is reused) expires it and opens a fresh one.
     let second = customer_side.ok("POST", &api, None).await;
     assert_eq!(second["url"], "https://checkout.stripe.com/c/pay/cs_2");
+    assert_eq!(stripe.lock().unwrap().sessions[0]["status"], "expired");
 
     // --- A manual payment closes the open session at once; the next click is for the new amount ---------
     let partial = json!({ "date": "2026-12-05", "amount": "300", "method": "30" });
@@ -720,6 +723,13 @@ async fn stripe_on_demand_sessions_and_overpayments() {
     assert_eq!(c["overpaid"], json!([]));
     let (status, _) = ceo.call("POST", &refunds, Some(json!({ "payment_id": receipt, "amount": "1" }))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "nothing left beyond the total");
+    // The refund was of what the bank transfer paid beyond the total: neither payment can be taken out
+    // now (the invoice would show paid while the ledger has the customer owing what was refunded).
+    for p in done["payments"].as_array().unwrap() {
+        let (status, err) =
+            ceo.call("DELETE", &format!("{base}/invoices/{inv2}/payments/{}", p["id"].as_str().unwrap()), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("overpayment_refunded")));
+    }
     // Ledger: the refund leaves the bank and clears the customer's credit (receivables back to zero).
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance"), None).await;
     let receivables = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1100").cloned();

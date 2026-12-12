@@ -480,7 +480,8 @@ Stripe works the same way where `PLUGIN_KEY` is set, under the company's id inst
   checks again and shows the invoice paid once the payment is captured and recorded.
 - **Concurrent clicks** are handled one at a time per invoice (a second one meanwhile gets `409 busy` and,
   when retried, the first one's session); a click within 10 minutes of the last session, for the same
-  amount, gets that session again, so a double click or a second tab never opens two payable sessions.
+  amount, gets that session again, so a double click or a second tab never opens two payable sessions
+  (Stripe instead expires its last session and opens a new one on every click).
   The session must still be open: once the provider reports it anything but `pending` (rejected,
   expired, cancelled), the next click opens a new one.
   A session made for an amount that is no longer due (a manual payment, a credit note) ends: it is still

@@ -474,6 +474,9 @@ async fn stripe_session(st: &AppState, key: &str, s: &Stored, due: Decimal, back
             format!("Invoice {number} — {seller}").chars().take(250).collect(),
         ),
         ("line_items[0][quantity]", "1".into()),
+        // Cards (with Apple Pay and Google Pay) settle before the session completes: a delayed method
+        // (a bank debit) completes it unpaid, and the next click would let a second payment through.
+        ("payment_method_types[0]", "card".into()),
         ("client_reference_id", s.id.to_string()),
         ("metadata[invoice_id]", s.id.to_string()),
         ("metadata[invoice_number]", number),
@@ -907,6 +910,27 @@ pub fn overpaid(s: &Stored) -> Decimal {
         .map(|r| r.amount)
         .sum();
     round2(((t.paid - t.tax_inclusive).max(Decimal::ZERO) - refunded).max(Decimal::ZERO))
+}
+
+/// Before a write that takes a payment off `s`: what is still paid beyond its total must cover its
+/// overpayment refunds (made, or pending at the provider). The ledger books them as money given back, so
+/// the invoice would otherwise show paid while the customer owes what was refunded.
+pub fn ensure_refunds_covered(s: &Stored) -> AppResult<()> {
+    let refunds: Decimal = s
+        .doc
+        .online_refunds
+        .iter()
+        .filter(|r| r.credit_note_id.is_none() && r.status != "failed")
+        .map(|r| r.amount)
+        .sum();
+    let t = s.doc.totals();
+    if refunds > Decimal::ZERO && t.paid - t.tax_inclusive < refunds {
+        return Err(AppError::conflict(
+            "overpayment_refunded",
+            "This payment cannot be removed: part of what was paid on this invoice was refunded to the customer as an overpayment",
+        ));
+    }
+    Ok(())
 }
 
 async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -1444,8 +1468,9 @@ const PAY_HITS: u32 = 60;
 const PAY_SESSIONS: u32 = 10;
 /// Checks with the provider the pay page may force per invoice and hour (beyond them: once a minute).
 const PAY_CHECKS: u32 = 30;
-/// A click this soon after the last session, for the same amount, gets that session again (an
-/// on-demand provider's sessions must stay open longer: 20 and 30 minutes at the providers known).
+/// A click this soon after a plugin's last session, for the same amount, gets that session again (an
+/// on-demand provider's sessions must stay open longer: 20 and 30 minutes at the providers known). Stripe's
+/// is expired and replaced on every click instead.
 const SESSION_REUSE: time::Duration = time::Duration::minutes(10);
 
 fn link_gone() -> AppError {
@@ -1522,7 +1547,7 @@ async fn pay_page(
 }
 
 /// `POST /api/pay/:install/:invoice/:token` `{ lang? }` → `{ url }`: the provider's page for what is due
-/// now, a fresh session unless the last one (same amount) is younger than [`SESSION_REUSE`].
+/// now, a fresh session unless a plugin's last one (same amount) is younger than [`SESSION_REUSE`].
 async fn pay_start(
     State(st): State<AppState>,
     meta: ReqMeta,
@@ -1558,7 +1583,8 @@ async fn start_session(st: &AppState, install: Uuid, invoice: Uuid, token: &str,
         .as_deref()
         .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
         .is_some_and(|t| OffsetDateTime::now_utc() - t < SESSION_REUSE);
-    if recent && link.amount == due && !link.link_id.is_empty() && !link.session_url.is_empty() {
+    let reuse = link.provider != "stripe" && recent && link.amount == due;
+    if reuse && !link.link_id.is_empty() && !link.session_url.is_empty() {
         return Ok(link.session_url);
     }
     st.guard.hit(&format!("pay-session:{invoice}"), PAY_SESSIONS, 3600).await?;
