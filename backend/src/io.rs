@@ -4,7 +4,8 @@
 //!   makes the full encrypted backup in `backup/`).
 //! * Import: JSON backups of earlier versions, and rows from other apps (Zoho Books, QuickBooks, Xero, any CSV).
 //!   CSV files are parsed and mapped in the browser; here every row is validated exactly like a
-//!   manual entry, duplicates are skipped and nothing lands in a filed VAT period.
+//!   manual entry, duplicates are skipped (a purchase whose supplier document is already recorded is
+//!   imported only once the user confirms it) and nothing lands in a filed VAT period.
 
 use std::collections::{HashMap, HashSet};
 
@@ -350,7 +351,7 @@ pub struct Sheet {
 
 pub const XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
-fn xml_text(s: &str) -> String {
+pub(crate) fn xml_text(s: &str) -> String {
     // XML 1.0 forbids most control characters (even escaped) and U+FFFE/U+FFFF.
     s.chars()
         .filter(|c| (!c.is_control() || matches!(c, '\t' | '\n')) && !matches!(c, '\u{fffe}' | '\u{ffff}'))
@@ -376,7 +377,7 @@ fn column_name(mut i: usize) -> String {
 }
 
 /// One worksheet: title (row 1), note (row 2), header (row 4), then the rows.
-fn worksheet(s: &Sheet) -> String {
+pub(crate) fn worksheet(s: &Sheet) -> String {
     let mut xml = String::new();
     let mut row = |r: usize, cells: Vec<(bool, &str)>, bold: bool| {
         xml += &format!("<row r=\"{r}\">");
@@ -550,6 +551,8 @@ impl Report {
 struct RowsIn {
     rows: Vec<Value>,
     dry_run: bool,
+    /// Rows of purchases the preview flagged as duplicates that the user confirmed are other documents.
+    allow_duplicates: HashSet<usize>,
 }
 
 fn too_many(rows: usize) -> AppResult<()> {
@@ -622,6 +625,29 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
         return Err(AppError::field("date", "period_locked"));
     }
     Ok((d, date))
+}
+
+/// Supplier documents by folded number, each with where it was seen: `{date}` of a purchase already recorded
+/// or `{of_row}` of an earlier row of the file. Found by the rule of manual entry (`expenses::same_document`)
+/// on any date (FTA checklist 2.17).
+#[derive(Default)]
+struct Documents(HashMap<String, Vec<(Option<String>, String, Value)>>);
+
+impl Documents {
+    fn add(&mut self, d: &ExpenseData, at: Value) {
+        if let Some(n) = d.document_number.as_deref().filter(|n| !n.trim().is_empty()) {
+            self.0.entry(v::fold(n)).or_default().push((d.supplier_trn.clone(), d.supplier_name.clone(), at));
+        }
+    }
+    fn find(&self, d: &ExpenseData) -> Option<&Value> {
+        let n = d.document_number.as_deref()?;
+        let this = (d.supplier_trn.as_deref(), d.supplier_name.as_str(), Some(n));
+        self.0
+            .get(&v::fold(n))?
+            .iter()
+            .find(|(trn, name, _)| expenses::same_document(this, (trn.as_deref(), name, Some(n))))
+            .map(|(.., at)| at)
+    }
 }
 
 /// Supplier, document and date. Without a document number, the amounts and the description stand in for
@@ -732,12 +758,18 @@ async fn import_expenses(
     too_many(req.rows.len())?;
     let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
     let rules = purchasing::settings(&st, &ctx).await?;
-    let mut seen: HashSet<(String, String, String)> =
-        // Pending and rejected expenses count too: importing a file twice before approval adds nothing.
-        expenses::load_range_all(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
+    // Pending and rejected expenses count too: importing a file twice before approval adds nothing.
+    // shortcut: checked against the purchases read here, not under manual entry's `expense_documents` lock, so the
+    // same document saved by hand during an import can slip through; re-check in the insert transaction if it matters.
+    let existing = expenses::load_range_all(&st, &ctx, None, None).await?;
+    let mut documents = Documents::default();
+    for e in &existing {
+        documents.add(&e.data, json!({ "date": e.data.date }));
+    }
+    let mut seen: HashSet<(String, String, String)> = existing.iter().map(|e| expense_key(&e.data)).collect();
     let defs = crate::custom_fields::load(&st, &ctx).await?;
     let mut report = Report::default();
-    let mut valid = Vec::new();
+    let (mut valid, mut duplicates) = (Vec::new(), Vec::new());
     for (i, row) in req.rows.into_iter().enumerate() {
         let parsed = match expense_row(row, &filed) {
             Ok((mut d, date)) => {
@@ -745,18 +777,30 @@ async fn import_expenses(
             }
             Err(e) => Err(e),
         };
-        match parsed {
-            Err(e) => report.error("expenses", i, e),
-            Ok((d, date)) => {
-                if seen.insert(expense_key(&d)) {
-                    // The same approval rule as an expense entered by hand.
-                    let pending = purchasing::needs_approval(&rules, ctx.role, d.totals().total_aed);
-                    valid.push((d, date, pending.then(|| "pending".to_string())));
-                } else {
-                    report.skipped += 1;
-                }
+        let (d, date) = match parsed {
+            Err(e) => {
+                report.error("expenses", i, e);
+                continue;
             }
+            Ok(p) => p,
+        };
+        if d.document_number.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+            // As in manual entry: the same supplier document on any date waits for the user's confirmation.
+            let earlier = documents.find(&d).cloned();
+            documents.add(&d, json!({ "of_row": i }));
+            if let Some(mut at) = earlier.filter(|_| !req.allow_duplicates.contains(&i)) {
+                at["row"] = json!(i);
+                duplicates.push(at);
+                report.skipped += 1;
+                continue;
+            }
+        } else if !seen.insert(expense_key(&d)) {
+            report.skipped += 1;
+            continue;
         }
+        // The same approval rule as an expense entered by hand.
+        let pending = purchasing::needs_approval(&rules, ctx.role, d.totals().total_aed);
+        valid.push((d, date, pending.then(|| "pending".to_string())));
     }
     if !req.dry_run && !valid.is_empty() {
         let mut tx = ctx.begin(&st.db).await?;
@@ -764,9 +808,8 @@ async fn import_expenses(
         tx.commit().await?;
         ctx.audit(&st.db, "data.imported", json!({ "expenses": valid.len() })).await;
     }
-    Ok(Json(
-        json!({ "dry_run": req.dry_run, "created": { "expenses": valid.len() }, "skipped": report.skipped, "errors": report.errors }),
-    ))
+    Ok(Json(json!({ "dry_run": req.dry_run, "created": { "expenses": valid.len() }, "skipped": report.skipped,
+                    "duplicates": duplicates, "errors": report.errors })))
 }
 
 #[derive(Deserialize, Default)]
@@ -938,10 +981,13 @@ async fn import_backup(
         }
     }
 
-    // Expenses.
-    let mut seen: HashSet<(String, String, String)> =
-        // Pending and rejected expenses count too: importing a file twice before approval adds nothing.
-        expenses::load_range_all(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
+    // Expenses: every row of the file is restored as it was, the same supplier document on two dates (a confirmed
+    // duplicate) included. A row is skipped only for a purchase already here with the same key (pending and
+    // rejected ones too), each matched once, so restoring a file twice adds nothing.
+    let mut here: HashMap<(String, String, String), usize> = HashMap::new();
+    for e in expenses::load_range_all(&st, &ctx, None, None).await? {
+        *here.entry(expense_key(&e.data)).or_default() += 1;
+    }
     let mut new_expenses = Vec::new();
     for (i, row) in raw_expenses.into_iter().enumerate() {
         if row["imported_cutover"].is_string() {
@@ -952,8 +998,13 @@ async fn import_backup(
         let approval = row["approval"].as_str().filter(|a| ["pending", "rejected"].contains(a)).map(str::to_string);
         match expense_row(row, &filed) {
             Err(e) => report.error("expenses", i, e),
-            Ok((d, date)) if seen.insert(expense_key(&d)) => new_expenses.push((d, date, approval)),
-            Ok(_) => report.skipped += 1,
+            Ok((d, date)) => match here.get_mut(&expense_key(&d)).filter(|n| **n > 0) {
+                Some(n) => {
+                    *n -= 1;
+                    report.skipped += 1;
+                }
+                None => new_expenses.push((d, date, approval)),
+            },
         }
     }
 

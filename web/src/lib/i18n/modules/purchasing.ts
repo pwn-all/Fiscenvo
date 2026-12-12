@@ -116,7 +116,11 @@ export const en = {
 	'exp.duplicate_title': 'Already recorded?',
 	'exp.duplicate_body': 'A purchase from this supplier with this document number is already recorded. Record it again only if it is a different document, for example when the supplier restarted its numbering.',
 	'exp.duplicate_confirm': 'Record anyway',
-	'err.expense_changed': 'Someone else changed this purchase after you opened it. Close it and open it again to see their changes, then make yours.'
+	'err.expense_changed': 'Someone else changed this purchase after you opened it. Close it and open it again to see their changes, then make yours.',
+	'io.dup_title': 'Possible duplicates: not imported unless you tick them',
+	'io.dup_hint': 'These rows have a supplier and document number that is already recorded, or that an earlier row of this file has. Tick a row only if it is a different document, for example when the supplier restarted its numbering.',
+	'io.dup_existing': 'already recorded on {date}',
+	'io.dup_row': 'same as line {n}'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -236,5 +240,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'exp.duplicate_title': 'مسجّلة من قبل؟',
 	'exp.duplicate_body': 'تم بالفعل تسجيل عملية شراء من هذا المورد برقم المستند هذا. لا تقم بتسجيلها مرة أخرى إلا إذا كان المستند مختلفًا، على سبيل المثال عندما يعيد المورد ترقيم المستندات.',
 	'exp.duplicate_confirm': 'سجّلها على أي حال',
-	'err.expense_changed': 'قام شخص آخر بتعديل عملية الشراء هذه بعد أن فتحتها. أغلقها وافتحها مرة أخرى لترى التغييرات التي أجراها، ثم قم بإجراء تغييراتك.'
+	'err.expense_changed': 'قام شخص آخر بتعديل عملية الشراء هذه بعد أن فتحتها. أغلقها وافتحها مرة أخرى لترى التغييرات التي أجراها، ثم قم بإجراء تغييراتك.',
+	'io.dup_title': 'تكرارات محتملة: لن تُستورد ما لم تحددها',
+	'io.dup_hint': 'لهذه الصفوف مورد ورقم مستند مسجلان بالفعل، أو وردا في صف سابق من هذا الملف. حدّد الصف فقط إذا كان مستندًا مختلفًا، مثلًا عندما يعيد المورد ترقيم مستنداته.',
+	'io.dup_existing': 'مسجّل بالفعل بتاريخ {date}',
+	'io.dup_row': 'مطابق للسطر {n}'
 };

@@ -73,6 +73,7 @@ their purpose:
 | `AI_*_URL`, `STRIPE_API_URL`, `TWILIO_API_URL`, `TELEGRAM_API_URL`, `WHATSAPP_API_URL`, `FX_API_URL` | Gateway and test overrides of fixed provider hosts; a company-set URL would let any admin point the server at internal services. |
 | `ALLOW_*` switches | Development switches that relax transport and network checks for the whole instance. |
 | `LOG_FORMAT`, `RUST_LOG` | Process logging. |
+| `FTA_VENDOR_REGISTRATION` | The number the FTA gives the software vendor at certification, written into every VAT return file ([TAX-FILING.md](TAX-FILING.md#return-files)); the vendor's, the same for every company. Empty until certification. |
 | `SMTP_URL`, `MAIL_FROM` | The instance mailer for sign-in, verification and security mail; companies already set their own server in Settings → Email. |
 
 ## First setup

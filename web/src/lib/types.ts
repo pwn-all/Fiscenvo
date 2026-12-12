@@ -693,6 +693,8 @@ export type ImportResult = {
 	dry_run: boolean;
 	created: { customers?: number; invoices?: number; expenses?: number };
 	skipped: number;
+	/** Purchases whose supplier document is already recorded (`date`) or on an earlier row (`of_row`); counted in `skipped`. */
+	duplicates?: { row: number; date?: string; of_row?: number }[];
 	errors: { row: number; fields: Record<string, string> }[];
 };
 

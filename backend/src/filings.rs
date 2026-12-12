@@ -1823,7 +1823,7 @@ async fn export_json(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Valu
             b["label"] = json!(label);
         }
     }
-    Ok(json!({
+    let mut doc = json!({
         "form": form_name(&f.kind),
         "generator": crate::version::product(),
         "generated_at": rfc3339(OffsetDateTime::now_utc()),
@@ -1834,7 +1834,11 @@ async fn export_json(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Valu
         "status": rendered["status"],
         "approved": rendered["approved"],
         "figures": figures,
-    }))
+    });
+    if let Some(r) = &st.cfg.fta_registration {
+        doc["vendor_fta_registration"] = json!(r);
+    }
+    Ok(doc)
 }
 
 #[derive(Deserialize)]
@@ -1873,65 +1877,41 @@ async fn export(
     if kind == "excise" && q.format.as_deref().is_some_and(|x| x != "json") {
         return excise::export_table(q.format.as_deref().unwrap_or_default(), &name, &p, &doc["figures"]).await;
     }
-    if kind == "vat" && q.format.as_deref() == Some("xlsx") {
-        // The return in EmaraTax VAT 201 box order, with the taxpayer and the software that produced it (RD 3.1).
-        let text = |v: &Value| match v {
-            Value::Null => String::new(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        let rows = doc["figures"]["boxes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|b| ["box", "label", "amount", "vat", "adjustment"].iter().map(|k| text(&b[*k])).collect())
-            .collect();
-        let t = &doc["taxpayer"];
-        let notes = vec![
-            format!("{} · TRN {}", text(&t["legal_name"]), text(&t["trn"])),
-            format!("Tax period {} – {} · due {} · {}", p.start, p.end, p.due, text(&doc["status"])),
-            format!("{} · {}", text(&doc["generator"]), text(&doc["generated_at"])),
-        ];
-        let header = ["Box", "Description", "Amount (AED)", "VAT amount (AED)", "Adjustment (AED)"].map(String::from);
-        return crate::io::table("xlsx", &name, "VAT Return (VAT 201)", notes, header.to_vec(), rows).await;
+    let file = |mime: &str, ext: &str, body: Vec<u8>| {
+        (
+            [
+                (header::CONTENT_TYPE, mime.to_string()),
+                (header::CONTENT_DISPOSITION, crate::io::attachment(&format!("{name}.{ext}"))),
+            ],
+            body,
+        )
+            .into_response()
+    };
+    if kind == "vat" {
+        // Every VAT return file carries the server's seal (return_file.rs, RD section 5).
+        let key = crate::return_file::key(&st.db).await?;
+        use crate::return_file as rf;
+        return Ok(match q.format.as_deref() {
+            Some("xlsx") => file(crate::io::XLSX_TYPE, "xlsx", rf::xlsx_file(&key, &doc)),
+            Some("xml") => file(rf::XML_TYPE, "xml", rf::xml(&key, &doc).into_bytes()),
+            Some("csv") => file("text/csv; charset=utf-8", "csv", rf::csv(&key, &doc).into_bytes()),
+            _ => file("application/json", "json", rf::json(&key, doc).into_bytes()),
+        });
     }
     if q.format.as_deref() == Some("csv") {
-        let mut out = String::new();
-        if kind == "vat" {
-            out += "box,label,amount_aed,vat_aed,adjustment_aed\n";
-            for b in doc["figures"]["boxes"].as_array().into_iter().flatten() {
-                out += &[&b["box"], &b["label"], &b["amount"], &b["vat"], &b["adjustment"]].map(csv_cell).join(",");
-                out += "\n";
-            }
-        } else {
-            out += "item,value_aed\n";
-            for (k, v) in doc["figures"].as_object().into_iter().flatten() {
-                if let Some(obj) = v.as_object() {
-                    for (k2, v2) in obj {
-                        out += &format!("{},{}\n", csv_cell(&json!(format!("{k}.{k2}"))), csv_cell(v2));
-                    }
-                } else {
-                    out += &format!("{},{}\n", csv_cell(&json!(k)), csv_cell(v));
+        let mut out = "item,value_aed\n".to_string();
+        for (k, v) in doc["figures"].as_object().into_iter().flatten() {
+            if let Some(obj) = v.as_object() {
+                for (k2, v2) in obj {
+                    out += &format!("{},{}\n", csv_cell(&json!(format!("{k}.{k2}"))), csv_cell(v2));
                 }
+            } else {
+                out += &format!("{},{}\n", csv_cell(&json!(k)), csv_cell(v));
             }
         }
-        return Ok((
-            [
-                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
-                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.csv\"")),
-            ],
-            out,
-        )
-            .into_response());
+        return Ok(file("text/csv; charset=utf-8", "csv", out.into_bytes()));
     }
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/json".to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.json\"")),
-        ],
-        serde_json::to_string_pretty(&doc).expect("serialises"),
-    )
-        .into_response())
+    Ok(file("application/json", "json", serde_json::to_string_pretty(&doc).expect("serialises").into_bytes()))
 }
 
 /// Sends the approved figures to an FTA-approved tax integrator through the vendor-neutral bridge.

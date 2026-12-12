@@ -39,7 +39,14 @@ export const en = {
 	'faf.tax_agency_name': 'Tax agency name',
 	'faf.tan': 'Tax agency number (TAN)',
 	'faf.tax_agent_name': 'Tax agent name',
-	'faf.taan': 'Tax agent approval number (TAAN)'
+	'faf.taan': 'Tax agent approval number (TAAN)',
+	'rf.title': 'Check a VAT return file',
+	'rf.sub': 'Every VAT return file exported here (JSON, CSV, XLSX or XML) carries a seal. Choose a file to see whether it is still exactly as it was exported.',
+	'rf.pick': 'Choose a file',
+	'rf.status.unchanged': 'Unchanged: this {format} file is exactly as it was exported.',
+	'rf.status.changed': 'Changed: this {format} file was edited after it was exported. Export the return again.',
+	'rf.status.unknown_key': 'Sealed by another Fiscenvo server: it cannot be checked here.',
+	'rf.status.unsigned': 'No seal found: the file was not exported from Fiscenvo, was exported before return files were sealed, or was saved again in another program.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -82,5 +89,12 @@ export const ar: Record<keyof typeof en, string> = {
 	'faf.tax_agency_name': 'اسم الوكالة الضريبية',
 	'faf.tan': 'رقم الوكالة الضريبية (TAN)',
 	'faf.tax_agent_name': 'اسم الوكيل الضريبي',
-	'faf.taan': 'رقم ترخيص الوكيل الضريبي (TAAN)'
+	'faf.taan': 'رقم ترخيص الوكيل الضريبي (TAAN)',
+	'rf.title': 'التحقق من ملف إقرار ضريبة القيمة المضافة',
+	'rf.sub': 'يحمل كل ملف إقرار ضريبة قيمة مضافة يُصدَّر من هنا (JSON أو CSV أو XLSX أو XML) ختمًا. اختر ملفًا لمعرفة ما إذا كان لا يزال مطابقًا تمامًا لما تم تصديره.',
+	'rf.pick': 'اختيار ملف',
+	'rf.status.unchanged': 'لم يتغير: ملف {format} هذا مطابق تمامًا لما تم تصديره.',
+	'rf.status.changed': 'تم تغييره: عُدّل ملف {format} هذا بعد تصديره. صدّر الإقرار مرة أخرى.',
+	'rf.status.unknown_key': 'مختوم بواسطة خادم Fiscenvo آخر: لا يمكن التحقق منه هنا.',
+	'rf.status.unsigned': 'لم يُعثر على ختم: لم يُصدَّر الملف من Fiscenvo، أو صُدّر قبل بدء ختم ملفات الإقرار، أو حُفظ مرة أخرى في برنامج آخر.'
 };

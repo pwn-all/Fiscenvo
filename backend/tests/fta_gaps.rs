@@ -1,10 +1,12 @@
 //! FTA Tax Accounting Software checklist (docs/fta/checklist.md): closing the books (2.22) across every
-//! module, fixed assets and payroll in a closed period, duplicate purchases (2.17), stale edits (2.20) and
-//! the VAT return as XLSX (RD 3.1). `DATABASE_URL_TEST=postgres://… cargo test --test fta_gaps`.
+//! module, fixed assets and payroll in a closed period, duplicate purchases (2.17) entered by hand, imported
+//! and restored, stale edits (2.20) and the sealed VAT return files (RD 3.1, section 5).
+//! `DATABASE_URL_TEST=postgres://… cargo test --test fta_gaps`.
 mod common;
 
 use axum::Router;
 use axum::http::StatusCode;
+use base64::Engine;
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
@@ -587,4 +589,150 @@ async fn vat_summary_cutover_credit_and_trashed_drafts() {
         .await
         .unwrap();
     assert_eq!(status, "draft");
+}
+
+/// Purchases imported from a file follow manual entry (2.17): the same supplier document on any date, already
+/// recorded or on an earlier row, is listed and imported only when confirmed. A restore keeps every purchase.
+#[tokio::test]
+async fn imported_and_restored_duplicate_purchases() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let (dewa, etisalat) = (Some("100111222333003"), Some("100222333444003"));
+    b.ok("POST", &format!("{base}/expenses"), Some(expense("2026-03-01", "DEWA", dewa, Some("INV-77")))).await;
+    let rows = json!([
+        expense("2025-06-01", "Dubai Electricity", dewa, Some(" inv-77 ")), // recorded: same TRN, other year
+        expense("2026-03-05", "dewa", None, Some("INV-77")),                // recorded: no TRN, the name decides
+        expense("2026-03-02", "Etisalat", etisalat, Some("E-5")),           // new
+        expense("2026-04-02", "Etisalat", etisalat, Some("e-5")),           // as row 2, another month
+        expense("2026-04-03", "Etisalat", etisalat, Some("E\u{200b}-5")),   // as row 2, an invisible character
+        expense("2026-03-01", "DEWA", dewa, None),                          // no number: never checked so
+    ]);
+    let import = format!("{base}/import/expenses");
+    let dry = b.ok("POST", &import, Some(json!({ "rows": rows, "dry_run": true }))).await;
+    assert_eq!((dry["created"]["expenses"].as_u64(), dry["skipped"].as_u64()), (Some(2), Some(4)), "{dry}");
+    assert_eq!(
+        dry["duplicates"],
+        json!([{ "row": 0, "date": "2026-03-01" }, { "row": 1, "date": "2026-03-01" }, { "row": 3, "of_row": 2 },
+               { "row": 4, "of_row": 2 }])
+    );
+    // The user confirms row 3 only (the supplier restarted its numbering).
+    let done = b.ok("POST", &import, Some(json!({ "rows": rows, "allow_duplicates": [3] }))).await;
+    assert_eq!((done["created"]["expenses"].as_u64(), done["skipped"].as_u64()), (Some(3), Some(3)), "{done}");
+    let numbers = |list: &Value| {
+        let mut n: Vec<String> =
+            list.as_array().unwrap().iter().map(|e| e["document_number"].as_str().unwrap_or("-").to_string()).collect();
+        n.sort();
+        n
+    };
+    assert_eq!(numbers(&b.ok("GET", &format!("{base}/expenses"), None).await), ["-", "E-5", "INV-77", "e-5"]);
+    // The same file again adds nothing.
+    let again = b.ok("POST", &import, Some(json!({ "rows": rows }))).await;
+    assert_eq!((again["created"]["expenses"].as_u64(), again["skipped"].as_u64()), (Some(0), Some(6)), "{again}");
+
+    // Confirmed duplicates by hand: INV-77 again on another date and on the same date.
+    for date in ["2025-06-01", "2026-03-01"] {
+        let mut e = expense(date, "DEWA", dewa, Some("INV-77"));
+        e["allow_duplicate"] = json!(true);
+        b.ok("POST", &format!("{base}/expenses"), Some(e)).await;
+    }
+    // The JSON backup of earlier versions brings every purchase back, and only once.
+    let backup = b.ok("POST", &format!("{base}/export"), Some(json!({ "password": PW }))).await;
+    let profile = json!({ "legal_name": "Falcon Restored LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2",
+        "legal_id_authority": "DET", "vat_registered": false,
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" } });
+    let other = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"].clone();
+    let other = format!("/api/companies/{}", other.as_str().unwrap());
+    let restore = format!("{other}/import/backup");
+    let r = b.ok("POST", &restore, Some(json!({ "backup": backup }))).await;
+    assert_eq!((r["created"]["expenses"].as_u64(), r["skipped"].as_u64()), (Some(6), Some(0)), "{r}");
+    let restored = b.ok("GET", &format!("{other}/expenses"), None).await;
+    assert_eq!(numbers(&restored), ["-", "E-5", "INV-77", "INV-77", "INV-77", "e-5"]);
+    let r = b.ok("POST", &restore, Some(json!({ "backup": backup }))).await;
+    assert_eq!((r["created"]["expenses"].as_u64(), r["skipped"].as_u64()), (Some(0), Some(6)), "{r}");
+}
+
+async fn download(b: &Browser, path: &str) -> Vec<u8> {
+    let res = tower::ServiceExt::oneshot(b.app.clone(), b.request("GET", path, "", true)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "{path}");
+    axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()
+}
+
+/// Every VAT return file is sealed (RD section 5): the check tells an exported file from an edited one, the XML
+/// is the VAT 201 return, and the vendor's FTA registration number is in every file once it is set.
+#[tokio::test]
+async fn vat_return_files_are_sealed() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(expense("2026-02-01", "DEWA", Some("100111222333003"), Some("D-1"))),
+    )
+    .await;
+    let export = |format: &str| format!("{base}/filings/vat/2026-01-01/export?format={format}");
+    let check = async |b: &mut Browser, bytes: &[u8]| {
+        let file =
+            format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+        b.ok("POST", &format!("{base}/filings/check-file"), Some(json!({ "file": file }))).await
+    };
+    for format in ["json", "csv", "xlsx", "xml"] {
+        let file = download(&b, &export(format)).await;
+        assert_eq!(check(&mut b, &file).await, json!({ "format": format, "status": "unchanged" }));
+        // The TRN changed (the same length; in the xlsx its zip checksum breaks too).
+        let text = String::from_utf8_lossy(&file);
+        assert!(text.contains("100123456700003"), "{format}: the taxpayer's TRN");
+        let at = file.windows(15).position(|w| w == b"100123456700003").unwrap();
+        let mut edited = file.clone();
+        edited[at + 14] = b'4';
+        assert_eq!(check(&mut b, &edited).await["status"], "changed", "{format}");
+    }
+    // A JSON file edited and saved again, keeping its seal.
+    let mut doc: Value = serde_json::from_slice(&download(&b, &export("json")).await).unwrap();
+    assert!(doc["signature"].as_str().unwrap().starts_with("hmac-sha256:"));
+    doc["figures"]["payable"] = json!("-1.00");
+    assert_eq!(check(&mut b, &serde_json::to_vec_pretty(&doc).unwrap()).await["status"], "changed");
+    assert_eq!(check(&mut b, b"box,label\n").await["status"], "unsigned");
+    let (status, err) = b.call("POST", &format!("{base}/filings/check-file"), Some(json!({ "file": "nope" }))).await;
+    assert_eq!((status, err["fields"]["file"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+
+    // The XML: well-formed, the VAT 201 boxes in order, the taxpayer and the software.
+    let xml = String::from_utf8(download(&b, &export("xml")).await).unwrap();
+    let d = roxmltree::Document::parse(&xml).expect("well-formed");
+    let root = d.root_element();
+    assert_eq!((root.tag_name().name(), root.attribute("form")), ("VATReturn", Some("VAT201")));
+    let ids: Vec<&str> =
+        root.descendants().filter(|n| n.has_tag_name("Box")).filter_map(|n| n.attribute("id")).collect();
+    let want = [
+        "1a", "1b", "1c", "1d", "1e", "1f", "1g", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+    ];
+    assert_eq!(ids, want);
+    let text_of = |path: &[&str]| {
+        let mut n = root;
+        for p in path {
+            n = n.children().find(|c| c.has_tag_name(*p)).unwrap_or_else(|| panic!("{p}"));
+        }
+        n.text().unwrap_or_default().to_string()
+    };
+    assert_eq!(text_of(&["Taxpayer", "TRN"]), "100123456700003");
+    assert_eq!(text_of(&["Software", "Name"]), "Fiscenvo");
+    assert_eq!(text_of(&["Software", "Version"]), env!("CARGO_PKG_VERSION"));
+    assert_eq!(text_of(&["Period", "Start"]), "2026-01-01");
+    let nine = root.descendants().find(|n| n.attribute("id") == Some("9")).unwrap();
+    let vat9 = nine.children().find(|c| c.has_tag_name("VAT")).and_then(|c| c.text());
+    assert_eq!(vat9, Some("5.00"), "box 9 holds the purchase's VAT");
+    assert!(!xml.contains("VendorFTARegistration"), "no registration number before certification");
+
+    // With the vendor's FTA registration number set, every file carries it, still sealed.
+    let url = std::env::var("DATABASE_URL_TEST").unwrap();
+    let mut cfg = test_config(url.clone());
+    cfg.fta_registration = Some("FTA-TAS-000123".into());
+    b.app = app(AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), cfg));
+    for (format, want) in [
+        ("json", "\"vendor_fta_registration\": \"FTA-TAS-000123\""),
+        ("csv", "\"vendor_fta_registration\",\"FTA-TAS-000123\""),
+        ("xlsx", "Vendor FTA registration FTA-TAS-000123"),
+        ("xml", "<VendorFTARegistration>FTA-TAS-000123</VendorFTARegistration>"),
+    ] {
+        let file = download(&b, &export(format)).await;
+        assert!(String::from_utf8_lossy(&file).contains(want), "{format}");
+        assert_eq!(check(&mut b, &file).await["status"], "unchanged", "{format}");
+    }
 }

@@ -8,6 +8,7 @@ mod common;
 use std::path::PathBuf;
 
 use axum::Router;
+use base64::Engine;
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app, crypto};
 use serde_json::{Value, json};
@@ -844,15 +845,37 @@ async fn fta_evidence_pack() {
         "A6-1, A6-2",
         "The Q4 2026 VAT return as approved: VAT 201 boxes, data checks, checklist (who confirmed, when), approval (who, when)",
     );
-    for format in ["json", "csv", "xlsx"] {
+    let mut checks = Vec::new();
+    for format in ["json", "csv", "xlsx", "xml"] {
         let bytes = download(&acc, "GET", &format!("{q4}/export?format={format}"), None).await;
         pack.file(
             &format!("vat-return/2026Q4-export.{format}"),
             &bytes,
-            "A6-2, A6-3",
-            "The VAT return file the user downloads (EmaraTax VAT 201 box order), produced without help",
+            "A6-2, A6-3, A6-4",
+            "The sealed VAT return file the user downloads (EmaraTax VAT 201 box order), produced without help",
         );
+        let file = format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        );
+        let mut edited = bytes.clone();
+        let at = edited.windows(3).position(|w| w == b".00").expect("a figure") - 1;
+        edited[at] = if edited[at] == b'9' { b'8' } else { b'9' };
+        let edited = format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&edited)
+        );
+        let check = format!("{base}/filings/check-file");
+        checks.push(json!({ "file": format!("2026Q4-export.{format}"),
+            "as_exported": acc.ok("POST", &check, Some(json!({ "file": file }))).await["status"],
+            "one_figure_edited": acc.ok("POST", &check, Some(json!({ "file": edited }))).await["status"] }));
     }
+    pack.json(
+        "vat-return/2026Q4-file-check.json",
+        &json!(checks),
+        "A6-2, A2 Output Controls",
+        "Tax → Check a VAT return file on each export as downloaded (unchanged) and with one figure edited (changed)",
+    );
 
     // --- FTA Audit Files (test cases 6-11) --------------------------------------------------------------
     let faf = acc.ok("GET", &format!("{base}/faf?from=2026-10-01&to=2026-12-31"), None).await;

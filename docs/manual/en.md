@@ -728,8 +728,10 @@ fields and save.
 **Duplicates.** If a purchase with the same document number from the same supplier (the same TRN, or
 the same name when either has no TRN) is already recorded, Fiscenvo asks before saving: **Already
 recorded?** Choose **Record anyway** only if it is a different document, for example when a supplier
-restarted its numbering in a new year. The same check applies to receipts saved from **Documents** and
-to received e-invoices.
+restarted its numbering in a new year. The same check applies to receipts saved from **Documents**, to
+received e-invoices and to purchases imported from a CSV file (**Settings → Import / Export**): **Check**
+lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
+earlier line of the file, and only the rows you tick are imported.
 
 **Someone else changed it.** If another user saved a change to the same expense after you opened it,
 your save is refused with "Someone else changed this purchase after you opened it". Close the expense,
@@ -928,9 +930,24 @@ again before filing." An owner or admin chooses **Reopen**, and the return goes 
 
 There is no public FTA filing interface, so the default is manual filing:
 
-1. Choose **Export JSON**, **Export CSV** or **XLSX**. The figures are in EmaraTax box order; the XLSX
-   names your company and TRN, the tax period and the Fiscenvo version above the boxes.
+1. Choose **Export JSON**, **Export CSV**, **XLSX** or **XML**. The figures are in EmaraTax box order;
+   every file names your company and TRN, the tax period and the Fiscenvo version, and, once the
+   vendor is certified, its FTA registration number.
 2. File the return on EmaraTax.
+
+Every VAT return file carries a **seal** that only the Fiscenvo server can make. To see whether a file
+was changed after it was exported, open **Tax → Check a VAT return file** and choose the file:
+
+| Answer | Meaning |
+| ------ | ------- |
+| Unchanged | Exactly as it was exported |
+| Changed | Edited after export: export the return again |
+| Sealed by another Fiscenvo server | Exported by another installation; check it there |
+| No seal found | Not exported from Fiscenvo, exported before files were sealed, or saved again in another program |
+
+Opening a file in a spreadsheet program and saving it rewrites it, so keep the file as downloaded. The
+files are not encrypted: the FTA has not published an encryption scheme for return files
+([TAX-FILING.md](../TAX-FILING.md#return-files)).
 3. In Fiscenvo, choose **Mark as filed** (owner or admin). Enter the **FTA reference number**, the
    date filed and, if paid, the date paid.
 
@@ -1310,9 +1327,11 @@ changed or damaged, or the company already has records. Each refusal is recorded
 `data.import_refused`.
 
 **Backup files from an earlier version** (a single `.json` file) are restored under **Backup file from an
-earlier version**: customers, invoices and expenses are added, and duplicates (same number, same TRN or
-name, same supplier, document number and date; without a document number, also the same amounts and
-description) are skipped. An issued invoice whose customer was deleted keeps the buyer printed on it.
+earlier version**: customers, invoices and expenses are added, and records the company already has
+(an invoice with the same number, a customer with the same TRN or name, an expense with the same
+supplier, document number and date, or without a document number the same amounts and description) are
+skipped. Every expense of the file comes back as it was, two purchases with the same supplier and
+document number on different dates included; restoring the same file twice adds nothing. An issued invoice whose customer was deleted keeps the buyer printed on it.
 Nothing can be imported into a filed VAT period, payments included.
 
 ### 11.3 Database backups (for the operator)
@@ -1539,7 +1558,7 @@ company for those.
 | Item | Who can produce it | Where |
 | ---- | ------------------ | ----- |
 | FTA Audit File (FAF) for the audit period | Owner or admin (complete); accountant (without payroll unless given payroll totals) | **Tax → FTA Audit File (FAF)** |
-| VAT returns with filing references | Any member | **Tax → Returns**; **Export JSON** or **Export CSV** |
+| VAT returns with filing references | Any member | **Tax → Returns**; **Export JSON**, **Export CSV**, **XLSX** or **XML** |
 | VAT summary report | Any member | **Tax → VAT summary report** |
 | Trial balance, general ledger, profit and loss, balance sheet | Any member (payroll for owner, admin and members given payroll totals) | **Accounting → Reports** |
 | Audit log | Owner or admin (latest 100); the operator (full history) | **Team → Audit log** |
@@ -1562,6 +1581,8 @@ A community build is not the accredited product (section 1).
 - **Period lock:** issuing an invoice dated in a filed VAT period is refused.
 - **Reconciliation:** the FAF check shows **Reconciles** for sales, purchases and the ledger, and any
   difference between the file and the filed return equals the adjustments entered in that return.
+- **Return files:** a VAT return file the company gives you shows **Unchanged** in **Tax → Check a VAT
+  return file** (6.6); edit one figure in a copy and it shows **Changed**.
 - **Approval trail:** each filed return shows who approved it and when, and the FTA reference; the
   audit log has the matching `filing.approved` and `filing.filed` entries.
 - **Exports:** each FAF download appears as `faf.exported`.

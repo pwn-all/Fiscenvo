@@ -399,6 +399,11 @@ async fn full_backup_round_trip() {
             .await;
         expense_ids.push(id);
     }
+    // The same supplier document on another date, confirmed as another bill (FTA checklist 2.17).
+    let again = json!({ "date": "2026-10-20", "supplier_name": "DEWA", "document_number": "DW-1", "description": "Water",
+                        "category": "utilities", "currency": "AED", "net_amount": "200", "vat_amount": "10",
+                        "treatment": "standard", "allow_duplicate": true });
+    ceo.ok("POST", &put("expenses"), Some(again)).await;
     ceo.ok(
         "POST",
         &put("purchase-orders"),
@@ -843,6 +848,8 @@ async fn full_backup_round_trip() {
     let (_, logo) = bytes(&ceo, &format!("{target}/logo")).await;
     assert_eq!(logo, bytes(&ceo, &format!("{base}/logo")).await.1, "logo");
     let list = ceo.ok("GET", &format!("{target}/expenses"), None).await;
+    let dw1s = list.as_array().unwrap().iter().filter(|e| e["document_number"] == "DW-1").count();
+    assert_eq!(dw1s, 2, "both purchases with supplier document DW-1 come back");
     let dw1 = list.as_array().unwrap().iter().find(|e| e["document_number"] == "DW-1").unwrap()["id"]
         .as_str()
         .unwrap()

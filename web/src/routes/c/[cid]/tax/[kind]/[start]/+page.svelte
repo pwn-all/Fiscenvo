@@ -188,7 +188,7 @@
 		filedOpen = false;
 	}
 
-	async function exportAs(format: 'json' | 'csv' | 'xlsx' | 'pdf') {
+	async function exportAs(format: 'json' | 'csv' | 'xlsx' | 'xml' | 'pdf') {
 		try {
 			downloadBlob(await getBlob(`${base}/export?format=${format}`), `${kind}-${start}.${format}`);
 		} catch (e) {
@@ -455,6 +455,9 @@
 					<button class="btn ghost" onclick={() => exportAs('csv')}><Icon name="download" size={18} />{t('fw.export_csv')}</button>
 					{#if kind !== 'ct'}
 						<button class="btn ghost" onclick={() => exportAs('xlsx')}><Icon name="download" size={18} />XLSX</button>
+					{/if}
+					{#if kind === 'vat'}
+						<button class="btn ghost" onclick={() => exportAs('xml')}><Icon name="download" size={18} />XML</button>
 					{/if}
 					{#if kind === 'excise'}
 						<button class="btn ghost" onclick={() => exportAs('pdf')}><Icon name="download" size={18} />PDF</button>
