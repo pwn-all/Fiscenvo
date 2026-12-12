@@ -357,6 +357,10 @@ export type EinvoicingSettings = { provider: 'none' | 'sandbox' | 'http'; endpoi
 
 export const EXPENSE_TREATMENTS = ['standard', 'zero', 'exempt', 'out_of_scope', 'reverse_charge', 'import_goods', 'margin_goods'] as const;
 export type ExpenseTreatment = (typeof EXPENSE_TREATMENTS)[number];
+/** What a purchase's input tax is used for (partial exemption, Executive Regulation Art. 55). */
+export const EXPENSE_ATTRIBUTIONS = ['taxable', 'exempt', 'residual'] as const;
+/** How imported goods meet import VAT (docs/TAX-FILING.md "Imported goods"). */
+export const IMPORT_CUSTOMS = ['reverse_charge', 'paid_at_customs', 'suspended'] as const;
 export const EXPENSE_CATEGORIES = [
 	'cost_of_sales',
 	'tax_stamps',
@@ -410,6 +414,11 @@ export type ExpenseInput = {
 	original_document?: string;
 	/** Customs declaration number of imported goods (FAF PermitNo). */
 	permit_no?: string;
+	attribution?: (typeof EXPENSE_ATTRIBUTIONS)[number];
+	/** Imported goods only. */
+	customs?: (typeof IMPORT_CUSTOMS)[number];
+	/** Imported goods released from a customs suspension: books only the VAT. */
+	customs_release?: boolean;
 	/** Project the cost belongs to (profitability, re-billing). */
 	project_id?: string | null;
 };
@@ -419,7 +428,7 @@ export type Expense = ExpenseInput & {
 	updated_at: string;
 	has_attachment: boolean;
 	attachment_type?: string;
-	totals: { net_aed: string; vat_aed: string; recoverable_vat_aed: string; total_aed: string };
+	totals: { net_aed: string; vat_aed: string; recoverable_vat_aed: string; residual_vat_aed: string; total_aed: string };
 	locked: boolean;
 	/** Expense approvals (docs/PURCHASING.md): null when booked. */
 	approval?: 'pending' | 'rejected' | null;
@@ -440,6 +449,39 @@ export type TaxSettings = {
 	ct_first_period_end?: string | null;
 };
 export type FilingProvider = { provider: 'manual' | 'http'; endpoint_url?: string; has_api_key: boolean };
+/** Input tax apportionment settings (`/tax-settings/recovery`). */
+export type VatRecoverySettings = {
+	exempt_supplies: boolean;
+	special: { kind: 'specified' | 'alternative'; reference: string; percent: string; from: string; until?: string | null } | null;
+};
+type InputTaxSplit = { taxable: string; exempt: string; residual: string; residual_box10: string };
+type SuppliesSplit = { taxable: string; total: string; capital_assets: string };
+/** A VAT return's apportionment (`vat.recovery`), with the wash-up it reports. */
+export type VatRecovery = {
+	start: string;
+	end: string;
+	method: 'standard' | 'specified' | 'alternative';
+	reference: string | null;
+	basis: 'input_tax' | 'supplies';
+	input_tax: InputTaxSplit;
+	supplies: SuppliesSplit | null;
+	percent: string;
+	computed: boolean;
+	recoverable: string;
+	recoverable_box10: string;
+	annual: {
+		year_start: string;
+		year_end: string;
+		basis: 'input_tax' | 'supplies';
+		input_tax: InputTaxSplit;
+		supplies: SuppliesSplit | null;
+		percent: string;
+		computed: boolean;
+		recovered: string;
+		recoverable: string;
+		adjustment: string;
+	} | null;
+};
 
 export type FilingKind = 'vat' | 'ct' | 'excise';
 export type FilingStatus = 'open' | 'in_review' | 'approved' | 'submitted' | 'filed';
@@ -493,6 +535,8 @@ export type Filing = {
 		/** Margin-scheme supplies or purchases in the period: answer Yes to the return's margin scheme question. */
 		profit_margin_scheme?: boolean;
 		refund_requested?: boolean; // box 15, only meaningful when payable < 0
+		/** Partial exemption: only for a company that apportions input tax. */
+		recovery?: VatRecovery;
 	};
 	ct?: CtFigures;
 	excise?: ExciseFigures;

@@ -10,6 +10,7 @@
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
 	import ExciseReturn from '#lib/components/ExciseReturn.svelte';
+	import VatRecoveryCard from '#lib/components/VatRecoveryCard.svelte';
 	import {
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
@@ -54,9 +55,11 @@
 	function apply(next: Filing) {
 		f = next;
 		const a: Record<string, string> = { ...next.adjustments };
-		// Box 7 is entered in its VAT column: the form has no adjustment column there.
+		// Box 7 is entered in its VAT column: the form has no adjustment column there. Box 9's input is the
+		// manual part only: the yearly partial exemption correction is added by the server.
+		const washUp = next.vat?.recovery?.annual?.adjustment;
 		for (const b of next.vat?.boxes ?? []) {
-			const v = b.box === '7' ? b.vat : b.adjustment;
+			const v = b.box === '7' ? b.vat : b.box === '9' && washUp ? '0.00' : b.adjustment;
 			if (VAT_ADJUSTABLE_BOXES.includes(b.box) && v !== null) a[b.box] ??= v;
 		}
 		adj = a;
@@ -99,6 +102,7 @@
 		{ title: 'fw.group_net', ids: ['12', '13', '14'] }
 	];
 	const payable = $derived(Number(f?.vat?.payable ?? 0));
+	const washUp = $derived(f?.vat?.recovery?.annual?.adjustment ?? null);
 
 	async function act(name: string, fn: () => Promise<Filing | void>, msg?: string) {
 		busy = name;
@@ -297,6 +301,9 @@
 													—
 												{:else if editable && VAT_ADJUSTABLE_BOXES.includes(id)}
 													{@render adjInput(id, t('fw.col_adjustment'))}
+													{#if id === '9' && washUp}<span class="hint block">{t('vr.box9_plus', { amount: money(washUp) })}</span>{/if}
+												{:else if id === '9' && washUp}
+													{money(b.adjustment)}<span class="hint block">{t('vr.box9_includes', { amount: money(washUp) })}</span>
 												{:else}
 													{money(adj[id] ?? b.adjustment)}
 												{/if}
@@ -322,6 +329,8 @@
 					</div>
 				</section>
 			{/if}
+
+			{#if f.vat?.recovery}<VatRecoveryCard r={f.vat.recovery} />{/if}
 
 			{#if f.excise}
 				<ExciseReturn {cid} ex={f.excise} {editable} bind:adj {adjErrors} />

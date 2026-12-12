@@ -528,13 +528,14 @@ To record a purchase:
    | Standard-rated (5%) | A UAE supplier's tax invoice with 5% VAT | 9 |
    | Zero-rated, Exempt, Out of scope / no VAT | Purchases without input VAT | – |
    | Reverse charge | Imported services, domestic reverse-charge goods (gold, electronics) | 3 and 10 |
-   | Imported goods (customs) | Goods imported through customs | 6 and 10 |
+   | Imported goods (customs) | Goods imported through customs | see 5.7 |
 
    For imported goods, enter the **Customs declaration number** (the import permit); it goes in the
    FAF.
 5. Set **Recoverable VAT (%)**. It is 100 by default. Entertainment and vehicle costs default to 0,
    because their input tax is blocked.
-6. Attach the receipt (JPEG, PNG, WebP or PDF, up to 5 MB) and save.
+6. If your company also makes exempt supplies (6.8), choose what the purchase is **used for**.
+7. Attach the receipt (JPEG, PNG, WebP or PDF, up to 5 MB) and save.
 
 Standard-rated VAT can only be recovered with a valid tax invoice: enter the supplier's TRN. The VAT
 return warns you when the TRN is missing.
@@ -593,6 +594,21 @@ You import supplier e-invoices in UBL or PINT AE format in **Purchases → Incom
 checks the arithmetic and looks for duplicates. You review each one and convert it to an expense. When
 it matches an open purchase order, Fiscenvo offers to bill that order.
 
+### 5.7 Imported goods and customs
+
+For **Imported goods (customs)**, choose how the **Import VAT** is met:
+
+| Choice | Use it when | VAT return |
+| ------ | ----------- | ---------- |
+| Declared in the VAT return (reverse charge) | You are registered and the customs declaration carries your customs code | Boxes 6 and 10 |
+| Paid at customs | The VAT was paid before customs released the goods | Box 9 |
+| Customs suspension or designated zone | Customs warehouse, temporary admission, transit, goods to be re-exported, or goods brought into a designated free zone | None; enter 0 VAT |
+
+When goods under a suspension, or from a designated zone, enter the UAE, record the release declaration as a
+new imported-goods purchase dated on the release and tick **Released from a customs suspension or a designated
+zone**. Enter the value for VAT and the VAT: only the VAT is booked, because the goods were recorded when they
+arrived. The VAT return lists suspended imports under its data checks as a reminder.
+
 ---
 
 ## 6. VAT return preparation and approval
@@ -618,10 +634,10 @@ The return follows the EmaraTax VAT 201 layout:
 | 3 | Expenses with treatment Reverse charge (self-assessed VAT) |
 | 4 | Zero-rated sales |
 | 5 | Exempt sales |
-| 6 | Expenses with treatment Imported goods. The FTA prefills this from customs; Fiscenvo's figure is for checking |
+| 6 | Imported goods declared in the return (5.7). The FTA prefills this from customs; Fiscenvo's figure is for checking |
 | 7 | Your adjustment to imports |
 | 8 | Total of outputs |
-| 9 | Standard-rated expenses, recoverable share |
+| 9 | Standard-rated expenses and import VAT paid at customs, recoverable share; with exempt supplies also the shared costs' recovered part (6.8) |
 | 10 | Recovery of the VAT in boxes 3 and 6 |
 | 11 | Total of inputs |
 | 12–14 | Due tax, recoverable tax and payable tax. A negative box 14 is refundable; then choose whether to request a refund |
@@ -653,6 +669,8 @@ Fiscenvo checks the period's data and lists what it finds:
 | Foreign-currency documents without an exchange rate | Add the rate. |
 | Expenses pending approval in the period | Approve or reject them. |
 | Domestic reverse-charge supplies made | Check with your adviser how to report them. |
+| Shared-cost VAT, but the percentage cannot be worked out | Choose what the period's purchases are used for (6.8). Nothing is recovered until the yearly correction. |
+| Imports under customs suspension or in a designated zone | Record the release when the goods enter the UAE (5.7). |
 
 ### 6.5 Review and approval
 
@@ -706,6 +724,24 @@ Every step is in the audit log: `filing.updated`, `filing.review_requested`, `fi
 `filing.approved`, `filing.reopened`, `filing.exported`, `filing.submitted` and `filing.filed`.
 
 > Screenshot: a VAT 201 return with the boxes, data checks, Team checklist and Approve button
+
+### 6.8 Partial exemption (exempt supplies)
+
+If you also make exempt supplies (residential rent, bare land, local passenger transport, some financial
+services), only the VAT on costs for your taxable supplies is recoverable.
+
+1. An owner or admin opens **Settings → Tax & filing → Input VAT recovery** and answers **Yes, exempt supplies
+   too**. If the FTA approved another percentage for you, enter its reference, the percentage and the first day
+   it applies.
+2. On each purchase, choose what it is **used for**: taxable supplies only (VAT recovered), exempt supplies only
+   (VAT not recovered, part of the cost), or both (shared costs).
+3. The VAT return recovers the shared costs' VAT at the period's percentage, rounded to a whole number, and shows
+   the calculation in the **Partial exemption** card.
+4. In the first return of each tax year, Fiscenvo recalculates the past year as a whole and puts the difference in
+   **box 9, adjustment column**. Your own box 9 adjustment is added to it.
+
+If a calculation based on the actual use of your costs differs by more than AED 250,000 for the year, add that
+difference to box 9's adjustment yourself. The rules and sources are in TAX-FILING.md, "Partial exemption".
 
 ---
 

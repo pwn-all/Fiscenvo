@@ -51,6 +51,7 @@ import * as onboarding from './modules/onboarding.ts';
 import * as notify from './modules/notify.ts';
 import * as access from './modules/access.ts';
 import * as backup from './modules/backup.ts';
+import * as vatrecovery from './modules/vatrecovery.ts';
 
 export const en = {
 	...coreEn,
@@ -102,6 +103,7 @@ export const en = {
 	...marketplaces.en,
 	...access.en,
 	...backup.en,
+	...vatrecovery.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -158,4 +160,5 @@ export const ar: Record<Key, string> = {
 	...marketplaces.ar,
 	...access.ar,
 	...backup.ar,
+	...vatrecovery.ar,
 };

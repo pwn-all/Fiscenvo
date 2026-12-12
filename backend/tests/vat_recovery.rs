@@ -1,0 +1,447 @@
+//! Partial exemption (input tax apportionment, Executive Regulation Art. 55) and imported goods by customs
+//! treatment (Executive Regulation Art. 47-50): the VAT 201 boxes, the ledger and the FAF (FTA checklist gaps 16
+//! and 17, docs/TAX-FILING.md). `DATABASE_URL_TEST=postgres://… cargo test --test vat_recovery`.
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+const PW: &str = "correct horse battery staple";
+const TRN: &str = "100765432100003";
+
+fn dec(v: &str) -> Decimal {
+    v.parse().unwrap()
+}
+
+/// A VAT-registered company on calendar quarters (tax years April to March, Art. 55(1)(c)).
+async fn setup() -> Option<(Browser, String)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = Browser::new(&app);
+    owner.register("Aisha Owner", &format!("owner-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Holdings LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    owner.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    Some((owner, base))
+}
+
+fn purchase(date: &str, net: &str, vat: &str, attribution: &str, extra: Value) -> Value {
+    let mut e = json!({ "date": date, "supplier_name": "Gulf Supplies LLC", "supplier_trn": TRN, "supplier_country": "AE",
+        "description": "Purchase", "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat,
+        "treatment": "standard", "recoverable_percent": "100", "attribution": attribution });
+    for (k, v) in extra.as_object().unwrap() {
+        e[k] = v.clone();
+    }
+    e
+}
+
+fn import(date: &str, net: &str, vat: &str, customs: &str, permit: &str, extra: Value) -> Value {
+    let mut e = purchase(
+        date,
+        net,
+        vat,
+        "taxable",
+        json!({ "supplier_name": "Shenzhen Parts Ltd", "supplier_trn": null, "supplier_country": "CN",
+                "category": "cost_of_sales", "treatment": "import_goods", "customs": customs, "permit_no": permit }),
+    );
+    for (k, v) in extra.as_object().unwrap() {
+        e[k] = v.clone();
+    }
+    e
+}
+
+/// `(amount, vat, adjustment)` of a VAT 201 box, normalised (`"0"` for 0.00).
+fn vat_box(filing: &Value, id: &str) -> (String, String, String) {
+    let b = filing["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == id).unwrap();
+    let s = |k: &str| b[k].as_str().map(|x| dec(x).normalize().to_string()).unwrap_or_default();
+    (s("amount"), s("vat"), s("adjustment"))
+}
+
+fn n(v: &Value) -> String {
+    v.as_str().map(|x| dec(x).normalize().to_string()).unwrap_or_else(|| v.to_string())
+}
+
+/// Debit minus credit of an account in the trial balance.
+async fn balance(b: &mut Browser, base: &str, account: &str, as_of: &str) -> Decimal {
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}"), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"], "{as_of}");
+    tb["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == account)
+        .map_or(Decimal::ZERO, |r| dec(r["debit"].as_str().unwrap()) - dec(r["credit"].as_str().unwrap()))
+}
+
+async fn post(b: &mut Browser, base: &str, body: Value) -> String {
+    b.ok("POST", &format!("{base}/expenses"), Some(body)).await["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn mixed_company_recovers_residual_input_tax_at_the_period_percentage() {
+    let Some((mut b, base)) = setup().await else { return };
+    let rec = format!("{base}/tax-settings/recovery");
+    assert_eq!(b.ok("GET", &rec, None).await, json!({ "exempt_supplies": false, "special": null }));
+    b.ok("PUT", &rec, Some(json!({ "exempt_supplies": true }))).await;
+
+    // Q2 2026: input tax used only for taxable supplies (100), only for exempt supplies (300) and for both (250,
+    // of which 50 is the reverse charge on imported goods).
+    post(&mut b, &base, purchase("2026-04-10", "2000", "100", "taxable", json!({}))).await;
+    post(&mut b, &base, purchase("2026-04-11", "6000", "300", "exempt", json!({}))).await;
+    let residual = post(&mut b, &base, purchase("2026-05-02", "4000", "200", "residual", json!({}))).await;
+    post(
+        &mut b,
+        &base,
+        import("2026-05-20", "1000", "50", "reverse_charge", "BOE-77", json!({ "attribution": "residual" })),
+    )
+    .await;
+    let (status, err) = b
+        .call("POST", &format!("{base}/expenses"), Some(purchase("2026-05-21", "1", "0.05", "mixed", json!({}))))
+        .await;
+    assert_eq!((status, err["fields"]["attribution"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    let r = &f["vat"]["recovery"];
+    assert_eq!(
+        (r["method"].as_str(), r["basis"].as_str(), r["computed"].as_bool()),
+        (Some("standard"), Some("input_tax"), Some(true))
+    );
+    // 100 / (100 + 300) = 25%, of 250 residual = 62.50 (12.50 of it on the import).
+    assert_eq!(
+        [
+            &r["percent"],
+            &r["input_tax"]["taxable"],
+            &r["input_tax"]["exempt"],
+            &r["input_tax"]["residual"],
+            &r["recoverable"],
+            &r["recoverable_box10"]
+        ]
+        .map(n),
+        ["25", "100", "300", "250", "62.5", "12.5"]
+    );
+    assert_eq!(vat_box(&f, "6"), ("1000".into(), "50".into(), String::new()));
+    assert_eq!(vat_box(&f, "9"), ("3000".into(), "150".into(), "0".into()), "2000 + 25% of 4000; 100 + 50");
+    assert_eq!(vat_box(&f, "10"), ("250".into(), "12.5".into(), "0".into()));
+    assert_eq!(vat_box(&f, "13").1, "162.5");
+    assert_eq!(vat_box(&f, "14").1, "-112.5");
+    assert!(f["checks"].as_array().unwrap().iter().all(|c| c["code"] != "expense_missing_trn"));
+
+    // Ledger: the unrecovered residual tax (187.50) is a cost at the period end; 1300 keeps what the return recovers.
+    assert_eq!(balance(&mut b, &base, "7260", "2026-06-29").await, Decimal::ZERO);
+    assert_eq!(balance(&mut b, &base, "7260", "2026-06-30").await, dec("187.50"));
+    assert_eq!(balance(&mut b, &base, "1300", "2026-06-30").await, dec("162.50"));
+    assert_eq!(
+        balance(&mut b, &base, "7000", "2026-06-30").await,
+        dec("12300"),
+        "exempt-only input tax is part of the cost"
+    );
+
+    // The FAF lists the documents with their VAT; its check reconciles direct and apportioned recovery.
+    let faf = b.ok("GET", &format!("{base}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(faf["purchases"]["ok"], true, "{faf}");
+    assert_eq!(n(&faf["purchases"]["recoverable_vat"]), "162.5");
+    assert_eq!(faf["ledger"]["ok"], true, "{faf}");
+
+    // The return changes as soon as a purchase does: the residual one becomes exempt.
+    b.ok(
+        "PUT",
+        &format!("{base}/expenses/{residual}"),
+        Some(purchase("2026-05-02", "4000", "200", "exempt", json!({}))),
+    )
+    .await;
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(n(&f["vat"]["recovery"]["percent"]), "17", "100 / 600 = 16.67%, rounded");
+    assert_eq!(vat_box(&f, "10").1, "8.5");
+}
+
+#[tokio::test]
+async fn exempt_only_company_recovers_nothing() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let customer = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Tenant One", "address": { "street": "Marina", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let inv = b
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-07-05", "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000", "lines": [{ "description": "Residential rent", "item_type": "S", "quantity": "1",
+                "unit_code": "C62", "unit_price": "50000", "tax_category": "E", "exemption_code": "DL8.46.2" }] })),
+        )
+        .await;
+    b.ok("POST", &format!("{base}/invoices/{}/issue", inv["id"].as_str().unwrap()), None).await;
+    post(&mut b, &base, purchase("2026-07-10", "1000", "50", "exempt", json!({}))).await;
+    post(&mut b, &base, purchase("2026-08-10", "2000", "100", "exempt", json!({}))).await;
+
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(vat_box(&f, "5").0, "50000");
+    assert_eq!(vat_box(&f, "9"), ("0".into(), "0".into(), "0".into()));
+    assert_eq!(vat_box(&f, "14").1, "0");
+    let r = &f["vat"]["recovery"];
+    assert_eq!([&r["percent"], &r["input_tax"]["exempt"], &r["input_tax"]["residual"]].map(n), ["0", "150", "0"]);
+    assert_eq!(balance(&mut b, &base, "1300", "2026-09-30").await, Decimal::ZERO);
+    assert_eq!(balance(&mut b, &base, "7000", "2026-09-30").await, dec("3150"), "the VAT is a cost");
+    assert_eq!(balance(&mut b, &base, "7260", "2026-09-30").await, Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn annual_adjustment_in_the_first_return_of_the_next_tax_year() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    // Tax year April 2025 to March 2026. Q2 2025: 100 / 200 = 50% of 100. Q3 2025: 300 / 300 = 100% of 100.
+    for (date, vat, attribution) in [
+        ("2025-04-10", "100", "taxable"),
+        ("2025-04-11", "100", "exempt"),
+        ("2025-05-12", "100", "residual"),
+        ("2025-07-10", "300", "taxable"),
+        ("2025-08-12", "100", "residual"),
+    ] {
+        let net = (dec(vat) * dec("20")).to_string();
+        post(&mut b, &base, purchase(date, &net, vat, attribution, json!({}))).await;
+    }
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2025-04-01"), None).await;
+    assert_eq!(
+        (n(&q2["vat"]["recovery"]["percent"]), n(&q2["vat"]["recovery"]["recoverable"])),
+        ("50".into(), "50".into())
+    );
+    assert!(q2["vat"]["recovery"]["annual"].is_null());
+
+    // The year: 400 / 500 = 80% of 200 = 160, against 150 recovered: 10 more, in box 9's adjustment column.
+    let path = format!("{base}/filings/vat/2026-04-01");
+    let f = b.ok("GET", &path, None).await;
+    let w = &f["vat"]["recovery"]["annual"];
+    assert_eq!(
+        [&w["year_start"], &w["year_end"]].map(|x| x.as_str().unwrap().to_string()),
+        ["2025-04-01".to_string(), "2026-03-31".to_string()]
+    );
+    assert_eq!(
+        [&w["percent"], &w["recovered"], &w["recoverable"], &w["adjustment"]].map(n),
+        ["80", "150", "160", "10"]
+    );
+    assert_eq!(vat_box(&f, "9").2, "10");
+    assert_eq!(vat_box(&f, "11").2, "10");
+    assert_eq!(vat_box(&f, "13").1, "10");
+    // A manual box 9 adjustment adds to it; the wash-up is never stored as one.
+    let f = b.ok("PUT", &path, Some(json!({ "adjustments": { "9": "5" } }))).await;
+    assert_eq!((vat_box(&f, "9").2, n(&f["adjustments"]["9"])), ("15".into(), "5".into()));
+
+    // Ledger: 50 not recovered in Q2 2025, 0 in Q3, then 10 back on the first day of the next tax year.
+    assert_eq!(balance(&mut b, &base, "7260", "2026-03-31").await, dec("50"));
+    assert_eq!(balance(&mut b, &base, "7260", "2026-04-01").await, dec("40"));
+    assert_eq!(balance(&mut b, &base, "1300", "2026-04-01").await, dec("560"), "400 + 200 - 50 + 10");
+}
+
+#[tokio::test]
+async fn special_method_approved_by_the_fta() {
+    let Some((mut b, base)) = setup().await else { return };
+    let rec = format!("{base}/tax-settings/recovery");
+    let special = |kind: &str, percent: &str, from: &str| json!({ "exempt_supplies": true, "special": { "kind": kind, "reference": "FTA/ITA/2026/123", "percent": percent, "from": from } });
+    for (body, field, code) in [
+        (special("specified", "30.5", "2026-07-01"), "special.percent", "invalid_decimal"),
+        (special("specified", "30", "2026-07-02"), "special.from", "invalid"),
+        (special("guess", "30", "2026-07-01"), "special.kind", "invalid"),
+        (
+            json!({ "special": { "kind": "specified", "reference": "", "percent": "30", "from": "2026-07-01" } }),
+            "special.reference",
+            "required",
+        ),
+    ] {
+        let (status, err) = b.call("PUT", &rec, Some(body)).await;
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{err}");
+    }
+    let saved = b.ok("PUT", &rec, Some(special("specified", "30", "2026-07-01"))).await;
+    assert_eq!(saved["special"]["reference"], "FTA/ITA/2026/123");
+
+    post(&mut b, &base, purchase("2026-05-10", "2000", "100", "taxable", json!({}))).await;
+    post(&mut b, &base, purchase("2026-05-11", "2000", "100", "exempt", json!({}))).await;
+    post(&mut b, &base, purchase("2026-05-12", "2000", "100", "residual", json!({}))).await;
+    post(&mut b, &base, purchase("2026-08-12", "2000", "100", "residual", json!({}))).await;
+    let q2 = &b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await["vat"]["recovery"];
+    assert_eq!((q2["method"].as_str(), n(&q2["percent"])), (Some("standard"), "50".into()), "before the approval");
+    let q3 = &b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await["vat"]["recovery"];
+    assert_eq!(
+        (q3["method"].as_str(), q3["reference"].as_str(), n(&q3["percent"]), n(&q3["recoverable"])),
+        (Some("specified"), Some("FTA/ITA/2026/123"), "30".into(), "30".into())
+    );
+    assert_eq!(balance(&mut b, &base, "7260", "2026-09-30").await, dec("120"), "50 in Q2, 70 in Q3");
+
+    // Closed books keep their figures: the approval cannot reach back into them.
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-06-30" }))).await;
+    let (status, err) = b.call("PUT", &rec, Some(special("alternative", "40", "2026-04-01"))).await;
+    assert_eq!(
+        (status, err["fields"]["special.from"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("period_locked"))
+    );
+    b.ok("PUT", &rec, Some(special("alternative", "40", "2026-07-01"))).await;
+    let q3 = &b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await["vat"]["recovery"];
+    assert_eq!((q3["method"].as_str(), n(&q3["recoverable"])), (Some("alternative"), "40".into()));
+    let history = b.ok("GET", &format!("{base}/history/tax_settings/{}", base.rsplit('/').next().unwrap()), None).await;
+    let fields: Vec<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| r["changes"].as_array().unwrap())
+        .filter_map(|c| c["field"].as_str())
+        .collect();
+    assert!(fields.contains(&"recovery.special.percent"), "{history}");
+}
+
+#[tokio::test]
+async fn imported_goods_by_customs_treatment() {
+    let Some((mut b, base)) = setup().await else { return };
+    // A registered importer's reverse charge; VAT paid at customs; goods into a customs warehouse; their release.
+    post(&mut b, &base, import("2026-07-05", "10000", "500", "reverse_charge", "BOE-1", json!({}))).await;
+    post(&mut b, &base, import("2026-07-06", "2000", "100", "paid_at_customs", "BOE-2", json!({}))).await;
+    let (status, err) = b
+        .call(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(import("2026-07-07", "5000", "250", "suspended", "BOE-3", json!({}))),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["vat_amount"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let suspended = post(&mut b, &base, import("2026-07-07", "5000", "0", "suspended", "BOE-3", json!({}))).await;
+    let release = |extra: Value| import("2026-08-20", "5200", "260", "reverse_charge", "BOE-4", extra);
+    let (status, err) = b
+        .call(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(release(json!({ "customs_release": true, "capitalize": true, "useful_life_months": 60 }))),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["customs_release"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    let released = b.ok("POST", &format!("{base}/expenses"), Some(release(json!({ "customs_release": true })))).await;
+    assert_eq!(
+        (released["customs"].as_str(), released["customs_release"].as_bool(), n(&released["totals"]["total_aed"])),
+        (Some("reverse_charge"), Some(true), "0".into())
+    );
+
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(vat_box(&f, "6"), ("15200".into(), "760".into(), String::new()), "reverse charge and the release");
+    assert_eq!(vat_box(&f, "9"), ("2000".into(), "100".into(), "0".into()), "VAT paid at customs");
+    assert_eq!(vat_box(&f, "10"), ("15200".into(), "760".into(), "0".into()));
+    assert_eq!(vat_box(&f, "14").1, "-100");
+    assert!(f["vat"]["recovery"].is_null(), "no partial exemption, nothing changes");
+    let info = f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "expense_import_suspended").unwrap();
+    assert_eq!(info["refs"], json!([suspended]));
+
+    // Ledger: the goods' cost once (the release books VAT only), customs VAT paid from the bank.
+    assert_eq!(balance(&mut b, &base, "5000", "2026-09-30").await, dec("17000"), "10000 + 2000 + 5000");
+    assert_eq!(balance(&mut b, &base, "1300", "2026-09-30").await, dec("860"));
+    assert_eq!(balance(&mut b, &base, "2100", "2026-09-30").await, dec("-760"), "self-assessed import VAT owed");
+    assert_eq!(balance(&mut b, &base, "1010", "2026-09-30").await, dec("-17100"), "10000 + 2100 + 5000");
+
+    // FAF: every import with its permit; reverse charge RC, paid at customs SR, suspended OS.
+    let faf = b.ok("GET", &format!("{base}/faf?from=2026-07-01&to=2026-09-30"), None).await;
+    assert_eq!(faf["summary"]["ok"], true, "{}", faf["summary"]);
+    let rows: Vec<(String, String, String)> = faf["content"]
+        .as_str()
+        .unwrap()
+        .split("\r\n")
+        .skip_while(|l| *l != "PurcDataStart")
+        .skip(1)
+        .take_while(|l| !l.starts_with("PurcDataEnd"))
+        .map(|l| {
+            let c: Vec<&str> = l.split(',').collect();
+            (c[4].to_string(), c[8].to_string(), c[9].to_string())
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("BOE-1", "500.00", "RC"), ("BOE-2", "100.00", "SR"), ("BOE-3", "0.00", "OS"), ("BOE-4", "260.00", "RC")]
+            .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+    );
+}
+
+#[tokio::test]
+async fn supplies_based_percentage_from_tax_years_after_october_2027() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let customer = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let line = |price: &str, category: &str| {
+        let mut l = json!({ "description": "Supply", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": category });
+        if category == "E" {
+            l["exemption_code"] = json!("DL8.46.1");
+        }
+        l
+    };
+    let inv = b
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2028-05-10", "currency": "AED",
+                "payment_means": "30", "transaction_flags": "00000000",
+                "lines": [line("6000", "S"), line("1000", "S"), line("2000", "E")] }),
+            ),
+        )
+        .await;
+    b.ok("POST", &format!("{base}/invoices/{}/issue", inv["id"].as_str().unwrap()), None).await;
+    // The 1000 is a van sold out of the fixed asset register: capital assets stay out of the percentage.
+    b.ok(
+        "POST",
+        &format!("{base}/ledger/fixed-assets"),
+        Some(json!({ "name": "Van", "acquired": "2026-01-10", "cost": "50000", "useful_life_months": 60, "paid_from": "1010",
+                     "disposed": "2028-05-10", "proceeds": "1000" })),
+    )
+    .await;
+    // Directly attributable input tax no longer decides: 6000 / (6000 + 2000) = 75%.
+    post(&mut b, &base, purchase("2028-05-12", "2000", "100", "exempt", json!({}))).await;
+    post(&mut b, &base, purchase("2028-05-12", "2000", "100", "residual", json!({}))).await;
+    let r = &b.ok("GET", &format!("{base}/filings/vat/2028-04-01"), None).await["vat"]["recovery"];
+    assert_eq!(r["basis"], "supplies");
+    assert_eq!(
+        [
+            &r["supplies"]["taxable"],
+            &r["supplies"]["total"],
+            &r["supplies"]["capital_assets"],
+            &r["percent"],
+            &r["recoverable"]
+        ]
+        .map(n),
+        ["6000", "8000", "1000", "75", "75"]
+    );
+    // The tax year that commenced on 1 April 2027 still divides input tax.
+    post(&mut b, &base, purchase("2028-02-12", "2000", "100", "residual", json!({}))).await;
+    let r = &b.ok("GET", &format!("{base}/filings/vat/2028-01-01"), None).await["vat"]["recovery"];
+    assert_eq!((r["basis"].as_str(), r["computed"].as_bool()), (Some("input_tax"), Some(false)));
+    let f = b.ok("GET", &format!("{base}/filings/vat/2028-01-01"), None).await;
+    assert!(f["checks"].as_array().unwrap().iter().any(|c| c["code"] == "expense_recovery_percent_unknown"));
+}

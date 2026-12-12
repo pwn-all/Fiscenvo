@@ -22,6 +22,7 @@
 	import Integrations from '#lib/components/Integrations.svelte';
 	import Webhooks from '#lib/components/Webhooks.svelte';
 	import CtProfileCard from '#lib/components/CtProfileCard.svelte';
+	import VatRecoverySettings from '#lib/components/VatRecoverySettings.svelte';
 	import AiSetup from '#lib/components/AiSetup.svelte';
 	import Pager from '#lib/components/Pager.svelte';
 	import SecurityEvents from '#lib/components/SecurityEvents.svelte';
@@ -346,6 +347,7 @@
 						{#if manageTax}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
 					</form>
 				</section>
+				<VatRecoverySettings {cid} />
 				<History {cid} kind="tax_settings" id={cid} />
 				<CtProfileCard {cid} />
 				<History {cid} kind="ct_profiles" id={cid} />

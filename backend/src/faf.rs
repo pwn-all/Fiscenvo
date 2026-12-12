@@ -66,13 +66,16 @@ fn supply_code(category: &str) -> &'static str {
     }
 }
 
-fn purchase_code(treatment: &str) -> &'static str {
-    match treatment {
+/// Imported goods by how their VAT is met: reverse charge `RC`; paid at customs `SR`, an input tax paid like a
+/// standard-rated purchase (RD Appendix 8, box 9: "other purchases for which VAT has been paid"); under a customs
+/// suspension or in a designated zone `OS`, not imported for VAT yet (Executive Regulation Art. 47(1)).
+fn purchase_code(d: &crate::expenses::ExpenseData) -> &'static str {
+    match (d.treatment.as_str(), d.customs.as_str()) {
         // Goods bought for the margin scheme are reported in box 9, standard-rated expenses (VATGPM1 6.3).
-        "standard" | "margin_goods" => "SR",
-        "zero" => "ZR",
-        "exempt" => "EX",
-        "reverse_charge" | "import_goods" => "RC",
+        ("standard" | "margin_goods", _) | ("import_goods", "paid_at_customs") => "SR",
+        ("zero", _) => "ZR",
+        ("exempt", _) => "EX",
+        ("reverse_charge", _) | ("import_goods", "reverse_charge") => "RC",
         _ => "OS",
     }
 }
@@ -354,7 +357,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
             text(&d.description, 250),
             money(t.net_aed),
             money(t.vat_aed),
-            purchase_code(&d.treatment).into(),
+            purchase_code(d).into(),
             if foreign { text(&d.currency, 3) } else { "XXX".into() },
             money(if foreign { sign * d.net_amount } else { Decimal::ZERO }),
             money(if foreign { sign * d.vat_amount } else { Decimal::ZERO }),
@@ -443,6 +446,10 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     let return_net = box_sum(&|b| output_box(b) || b == "4" || b == "5", "amount");
     let return_vat = box_sum(&output_box, "vat");
     let return_recoverable = box_sum(&|b| b == "9" || b == "10", "vat");
+    // Residual input tax is recovered per period, not per document (docs/TAX-FILING.md "Partial exemption").
+    let residual_recovered: Decimal =
+        snap.figures["recovery"]["recoverable"].as_str().and_then(|x| x.parse().ok()).unwrap_or_default();
+    p_recoverable += residual_recovered;
     let mut warnings = Vec::new();
     if payroll_hidden(st, ctx).await? {
         warnings.push("payroll_not_included");
@@ -868,7 +875,14 @@ mod tests {
         assert_eq!(money(-Decimal::ZERO), "0.00");
         assert_eq!(money(Decimal::new(-4, 3)), "0.00", "rounds to a negative zero");
         assert_eq!(supply_code("S"), "SR");
-        assert_eq!(purchase_code("import_goods"), "RC");
+        let import = |customs: &str| crate::expenses::ExpenseData {
+            treatment: "import_goods".into(),
+            customs: customs.into(),
+            ..Default::default()
+        };
+        assert_eq!(purchase_code(&import("reverse_charge")), "RC");
+        assert_eq!(purchase_code(&import("paid_at_customs")), "SR");
+        assert_eq!(purchase_code(&import("suspended")), "OS");
         // Every source the ledger derives maps to an FTA source type of at most 20 characters.
         for src in [
             "invoice",
@@ -887,6 +901,7 @@ mod tests {
             "stock",
             "excise",
             "payroll",
+            "vat_recovery",
         ] {
             for credit in [false, true] {
                 assert!(source_type(src, credit).len() <= 20 && !source_type(src, credit).contains('_'), "{src}");

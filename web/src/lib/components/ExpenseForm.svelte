@@ -10,11 +10,14 @@
 	import {
 		BLOCKED_CATEGORIES,
 		CURRENCIES,
+		EXPENSE_ATTRIBUTIONS,
 		EXPENSE_CATEGORIES,
 		EXPENSE_TREATMENTS,
+		IMPORT_CUSTOMS,
 		type Expense,
 		type ExpenseInput,
-		type ExtractResult
+		type ExtractResult,
+		type VatRecoverySettings
 	} from '#lib/types.ts';
 	import type { ProjectList } from '#lib/projects.ts';
 	import Field from './Field.svelte';
@@ -46,7 +49,7 @@
 	} = $props();
 
 	// Ledger / tax fields live in `more` (booleans and numbers), the rest of the form is text.
-	type MoreKey = 'service_start' | 'service_end' | 'capitalize' | 'useful_life_months' | 'paid_at' | 'payment_method' | 'deductibility' | 'private_percent' | 'connected_person' | 'credit_note' | 'debit_note' | 'project_id';
+	type MoreKey = 'service_start' | 'service_end' | 'capitalize' | 'useful_life_months' | 'paid_at' | 'payment_method' | 'deductibility' | 'private_percent' | 'connected_person' | 'credit_note' | 'debit_note' | 'project_id' | 'customs_release';
 	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey>]: string }>;
 	const initial = (): Form => ({
 		date: expense?.date ?? today(),
@@ -64,7 +67,9 @@
 		recoverable_percent: expense?.recoverable_percent ?? '100',
 		notes: expense?.notes ?? '',
 		original_document: expense?.original_document ?? '',
-		permit_no: expense?.permit_no ?? ''
+		permit_no: expense?.permit_no ?? '',
+		attribution: expense?.attribution ?? 'taxable',
+		customs: expense?.customs ?? 'reverse_charge'
 	});
 	// Like `expense`, `prefill` is read once: the parent remounts the form ({#key}) when it changes.
 	const filledFrom = (p?: Partial<ExpenseInput>) =>
@@ -85,7 +90,8 @@
 		private_percent: expense?.private_percent ?? '0',
 		connected_person: expense?.connected_person ?? false,
 		doc: expense?.credit_note ? 'credit_note' : expense?.debit_note ? 'debit_note' : 'invoice',
-		project_id: expense?.project_id ?? prefill?.project_id ?? ''
+		project_id: expense?.project_id ?? prefill?.project_id ?? '',
+		customs_release: expense?.customs_release ?? false
 	});
 	let more = $state(initialMore());
 	const PAY_METHODS = ['bank_transfer', 'card', 'credit_card', 'cheque', 'cash', 'employee', 'marketplace'] as const;
@@ -97,19 +103,20 @@
 	const init = () => ({
 		readOnly: !!expense?.locked || !canWrite(),
 		// Suggestions only fill fields the user hasn't typed into; existing values count as typed.
-		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment) : filledFrom(prefill).includes('vat_amount'),
+		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs) : filledFrom(prefill).includes('vat_amount'),
 		recTouched: !!expense || filledFrom(prefill).includes('recoverable_percent')
 	});
 	const { readOnly } = init();
 	let { vatTouched, recTouched } = init();
-	let lastVatKey = `${x.net_amount}|${x.treatment}`;
+	let lastVatKey = `${x.net_amount}|${x.treatment}|${x.customs}`;
 	let lastCategory = x.category;
 	$effect(() => {
-		const key = `${x.net_amount}|${x.treatment}`;
+		const key = `${x.net_amount}|${x.treatment}|${x.customs}`;
 		if (key === lastVatKey) return;
 		lastVatKey = key;
-		const s = suggestVat(x.net_amount, x.treatment);
-		if (!vatTouched && s) x.vat_amount = s;
+		const s = suggestVat(x.net_amount, x.treatment, x.customs);
+		// Goods under a customs suspension carry no VAT: the suggestion wins even over a typed amount.
+		if ((!vatTouched || (x.treatment === 'import_goods' && x.customs === 'suspended')) && s) x.vat_amount = s;
 	});
 	$effect(() => {
 		const c = x.category;
@@ -124,6 +131,15 @@
 	let pending = $state<{ dataUrl: string; name: string; type: string } | null | undefined>(undefined);
 	let existingUrl = $state<string | null>(null);
 	let fileError = $state('');
+
+	// A company with exempt supplies says what each purchase is used for (partial exemption).
+	let exemptSupplies = $state(false);
+	onMount(() => {
+		get<VatRecoverySettings>(`/api/companies/${cid}/tax-settings/recovery`).then(
+			(s) => (exemptSupplies = s.exempt_supplies),
+			() => {} // without access to the tax settings the choice shows only when already made
+		);
+	});
 
 	let projects = $state<{ id: string; name: string; active: boolean }[]>([]);
 	onMount(() => {
@@ -281,10 +297,10 @@
 			treatment: x.treatment as ExpenseInput['treatment'],
 			recoverable_percent: x.recoverable_percent.trim(),
 			notes: opt(x.notes),
-			service_start: more.period && !more.capitalize ? more.service_start : undefined,
-			service_end: more.period && !more.capitalize ? more.service_end : undefined,
-			capitalize: more.capitalize && more.doc !== 'credit_note',
-			useful_life_months: more.capitalize && more.doc !== 'credit_note' ? Number(more.useful_life_months) : undefined,
+			service_start: more.period && !more.capitalize && !release ? more.service_start : undefined,
+			service_end: more.period && !more.capitalize && !release ? more.service_end : undefined,
+			capitalize: more.capitalize && more.doc !== 'credit_note' && !release,
+			useful_life_months: more.capitalize && more.doc !== 'credit_note' && !release ? Number(more.useful_life_months) : undefined,
 			paid_at: more.paid_later ? more.paid_at : undefined,
 			payment_method: (more.payment_method || undefined) as ExpenseInput['payment_method'],
 			deductibility: more.deductibility || undefined,
@@ -294,6 +310,9 @@
 			debit_note: more.doc === 'debit_note',
 			original_document: more.doc !== 'invoice' ? opt(x.original_document) : undefined,
 			permit_no: x.treatment === 'import_goods' ? opt(x.permit_no) : undefined,
+			attribution: x.attribution as ExpenseInput['attribution'],
+			customs: x.treatment === 'import_goods' ? (x.customs as ExpenseInput['customs']) : undefined,
+			customs_release: release,
 			project_id: more.project_id || null
 		};
 		busy = true;
@@ -344,6 +363,12 @@
 	);
 	const blocked = $derived(BLOCKED_CATEGORIES.includes(x.category as never));
 	const recoverable = $derived(percentOf(x.vat_amount, x.recoverable_percent || '0'));
+	const imported = $derived(x.treatment === 'import_goods');
+	const release = $derived(imported && x.customs !== 'suspended' && more.customs_release);
+	const claimsVat = $derived(['standard', 'reverse_charge'].includes(x.treatment) || (imported && x.customs !== 'suspended'));
+	const showAttribution = $derived(claimsVat && (exemptSupplies || x.attribution !== 'taxable'));
+	const attributions = $derived(EXPENSE_ATTRIBUTIONS.map((a) => ({ value: a, label: t(`vr.attr.${a}`), hint: t(`vr.attr.${a}_hint`) })));
+	const customsOptions = $derived(IMPORT_CUSTOMS.map((c) => ({ value: c, label: t(`vr.customs.${c}`), hint: t(`vr.customs.${c}_hint`) })));
 	const isImage = (type?: string) => !!type && type.startsWith('image/');
 	const ai = (k: string) => aiKeys.includes(k);
 </script>
@@ -422,8 +447,15 @@
 				</div>
 			{/if}
 			<div class:ai={ai('treatment')}><Field id="ex-treatment" label={t('exp.treatment')} bind:value={x.treatment} options={treatments} /></div>
-			{#if x.treatment === 'import_goods'}
+			{#if imported}
 				<div><Field id="ex-permit" label={t('exp.permit_no')} bind:value={x.permit_no} optional maxlength={20} dir="ltr" hint={t('exp.permit_no_hint')} error={errors.permit_no} /></div>
+				<div class="span2 stack tight">
+					<Picker id="ex-customs" label={t('vr.customs')} bind:value={x.customs} options={customsOptions} error={errors.customs} />
+					{#if x.customs !== 'suspended'}
+						<label class="check"><input type="checkbox" bind:checked={more.customs_release} /><span>{t('vr.release')}</span></label>
+						<span class="hint">{t('vr.release_hint')}</span>
+					{/if}
+				</div>
 			{/if}
 			<div class:ai={ai('currency')}><Field id="ex-currency" label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
 			{#if x.currency !== 'AED'}
@@ -456,8 +488,15 @@
 					oninput={() => (recTouched = true)}
 				/>
 			</div>
+			{#if showAttribution}
+				<div class="span2" class:ai={ai('attribution')}>
+					<Picker id="ex-attribution" label={t('vr.attribution')} bind:value={x.attribution} options={attributions} error={errors.attribution} />
+				</div>
+			{/if}
 		</div>
-		{#if recoverable}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable, x.currency) })}</p>{/if}
+		{#if showAttribution && x.attribution === 'residual'}<p class="small muted">{t('vr.preview_residual')}</p>
+		{:else if showAttribution && x.attribution === 'exempt'}<p class="small muted">{t('vr.preview_exempt')}</p>
+		{:else if recoverable}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable, x.currency) })}</p>{/if}
 
 		<div class="stack tight">
 			<div class="grid c2">
@@ -472,7 +511,7 @@
 					{#if more.paid_later}<Field id="ex-paid-at" label={t('lg.exp.paid_at')} type="date" bind:value={more.paid_at} hint={t('lg.exp.paid_at_hint')} error={errors.paid_at} />{/if}
 				</div>
 			</div>
-			{#if !more.capitalize}
+			{#if !more.capitalize && !release}
 				<label class="check"><input type="checkbox" bind:checked={more.period} /><span>{t('lg.exp.period')}</span></label>
 				{#if more.period}
 					<div class="grid c2">
@@ -488,7 +527,7 @@
 					<Field id="ex-original" label={t('exp.original_document')} bind:value={x.original_document} optional dir="ltr" error={errors.original_document} />
 				{/if}
 			</div>
-			{#if more.doc !== 'credit_note'}
+			{#if more.doc !== 'credit_note' && !release}
 				<label class="check"><input type="checkbox" bind:checked={more.capitalize} /><span>{t('lg.exp.capitalize')}</span></label>
 				{#if more.capitalize}
 					<Field id="ex-life" label={t('lg.exp.useful_life')} bind:value={more.useful_life_months} inputmode="numeric" dir="ltr" error={errors.useful_life_months} />

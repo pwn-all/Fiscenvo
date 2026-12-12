@@ -18,7 +18,7 @@ principals, below), 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries pay
 4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 5150 Excise tax, 5160 Digital
 tax stamps ([EXCISE.md](EXCISE.md#ledger)), 6100–7900 operating
 costs (one per expense category, 7200 Depreciation, 7250 Capital purchases expensed on the cash
-basis, 7350 Cash over and short: the counted minus the expected cash when a [POS](POS.md) register
+basis, 7260 Input VAT not recovered (partial exemption, below), 7350 Cash over and short: the counted minus the expected cash when a [POS](POS.md) register
 session closes), 8000 Corporate Tax. Admins add custom 4-digit accounts; the first digit fixes the type
 (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
 
@@ -62,7 +62,26 @@ paid payroll run) debits 2210 and credits the account the money left. On the cas
 only once reimbursed: its `paid_at` is set to the reimbursement date. See [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#ledger).
 
 Reverse-charge and import VAT is booked as both input (recoverable part, 1300) and output (2100);
-VAT that cannot be recovered is part of the cost, for every treatment.
+VAT that cannot be recovered is part of the cost, for every treatment. Import VAT paid at customs is paid
+with the goods (bank or payables) and recovered (1300). Goods under a customs suspension or in a designated
+zone carry no VAT; their release into the UAE is a second purchase marked *released* that books only the
+VAT (1300, and 2100 or the bank), never the goods again ([TAX-FILING.md](TAX-FILING.md#imported-goods)).
+
+### Partial exemption
+
+A company with exempt supplies says what each purchase is used for ([TAX-FILING.md](TAX-FILING.md#partial-exemption)):
+
+| Used for | Input VAT |
+| -------- | --------- |
+| Taxable supplies | 1300, recovered |
+| Exempt supplies | Part of the purchase's cost (its expense account, or the asset) |
+| Both (residual) | 1300 with the purchase; at the end of its VAT period the part the period's percentage does not recover moves to **7260 Input VAT not recovered** |
+
+The yearly correction (Executive Regulation Art. 55(9)-(10)) posts the difference between 1300 and 7260 on
+the first day of the next tax year, once the year has ended: more recovery credits 7260, less debits it.
+These entries (source `vat_recovery`, SourceType `General Journal` in the FAF) are derived from the
+purchases, invoices and VAT calendar like every other posting, on both bases, and use the same figures as
+the VAT return; without a VAT calendar they are not made and residual VAT stays in 1300.
 
 ## Fixed assets
 
@@ -248,3 +267,5 @@ bank import that have revisions are voided and kept with them ([BANK.md](BANK.md
   same reason credit is applied only between documents with the same exchange rate
   (`409 exchange_rate_mismatch`); otherwise record a refund on the credit note and a payment on the invoice.
 - Other modules may post to account codes outside the chart; they appear under their code.
+- Residual input VAT that is not recovered goes to one account (7260), not to the cost of each purchase, so a
+  capital asset bought partly for exempt supplies does not carry that VAT in its depreciated cost.

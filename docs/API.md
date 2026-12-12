@@ -781,7 +781,7 @@ type ExpenseTreatment =
   | "standard"        // 5% VAT charged by a UAE supplier on a tax invoice → box 9
   | "zero" | "exempt" | "out_of_scope"   // no input VAT
   | "reverse_charge"  // imported services or domestic reverse-charge goods: self-assessed → boxes 3 and 10
-  | "import_goods"    // goods imported through customs → boxes 6 and 10
+  | "import_goods"    // goods imported through customs: see `customs`
   | "margin_goods";   // goods bought without VAT to resell under the profit margin scheme → box 9 amount, no VAT
 type ExpenseCategory = "cost_of_sales" | "rent" | "utilities" | "salaries" | "travel" | "entertainment" |
   "vehicles" | "professional_fees" | "software" | "marketing" | "office" | "bank_charges" | "other";
@@ -806,10 +806,19 @@ type ExpenseInput = {
   debit_note?: boolean;         // a supplier debit note (an extra invoice raising an earlier one); not with credit_note
   original_document?: string;   // the supplier invoice a credit or debit note adjusts (≤ 100); dropped otherwise
   permit_no?: string;           // customs declaration (import permit) number, ≤ 20, import_goods only: FAF PermitNo
+  // import_goods only (TAX-FILING.md "Imported goods"): "reverse_charge" (default, boxes 6 and 10),
+  // "paid_at_customs" (box 9, VAT paid with the goods), "suspended" (customs suspension or designated zone: VAT 0)
+  customs?: "reverse_charge" | "paid_at_customs" | "suspended";
+  customs_release?: boolean;    // goods released from a suspension: books only the VAT (not with capitalize or a service period)
+  // what the input tax is used for (TAX-FILING.md "Partial exemption"): "taxable" (default), "exempt"
+  // (not recovered, part of the cost), "residual" (recovered at the VAT period's percentage)
+  attribution?: "taxable" | "exempt" | "residual";
 };
 type Expense = ExpenseInput & {
   id: string; created_at: string; updated_at: string; has_attachment: boolean; attachment_type?: string;
-  totals: { net_aed: string; vat_aed: string; recoverable_vat_aed: string; total_aed: string };
+  // recoverable_vat_aed: recovered by the document itself (taxable attribution); residual_vat_aed: residual input
+  // tax the return recovers at the period's percentage; total_aed: what is paid (no self-assessed VAT)
+  totals: { net_aed: string; vat_aed: string; recoverable_vat_aed: string; residual_vat_aed: string; total_aed: string };
   locked: boolean;              // inside a filed VAT period: read-only
   ever_booked: boolean;         // ever in the books: deleting it voids it and the trash keeps it (Trash, record retention)
   imported_cutover: string | null; // brought over from another app (MIGRATION.md): no input VAT, posts only payments after it
@@ -871,6 +880,13 @@ type TaxSettings = {
 
 `GET /api/companies/:cid/tax-settings`, `PUT` (admin+) with the same shape minus `configured`.
 
+Input VAT recovery (partial exemption, sealed), `GET/PUT /api/companies/:cid/tax-settings/recovery` (PUT admin+,
+API tokens need `full`): `{ exempt_supplies: boolean; special: null | { kind: "specified" | "alternative";
+reference: string; percent: string /* whole number 0..100 */; from: string /* the 1st of a month */; until?: string
+| null } }`. `422` field errors on `special.*`; `special.from: period_locked` when the change would alter a filed VAT
+period or closed books. Kept in the `tax_settings` history; audited as `tax.recovery_updated`. See
+[TAX-FILING.md](TAX-FILING.md#partial-exemption).
+
 Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/filing-provider`:
 `{ provider: "manual" | "http" | "plugin:<install id>", endpoint_url?, api_key?, has_api_key }`.
 `manual` = export and file on EmaraTax yourself. `http` = bridge to an FTA-approved tax integrator (see
@@ -930,6 +946,12 @@ type Filing = {
     reverse_charge_sales: string;      // informational: domestic reverse-charge supplies you made
     profit_margin_scheme: boolean;     // margin-scheme sales or purchases in the period: answer Yes to the
                                        // return's profit margin scheme question (TAX-FILING.md)
+    // Partial exemption, only for a company that apportions input tax (TAX-FILING.md): the period's method
+    // ("standard" | "specified" | "alternative", reference), basis ("input_tax" | "supplies"), input_tax
+    // { taxable, exempt, residual, residual_box10 }, supplies { taxable, total, capital_assets } | null, percent,
+    // computed, recoverable, recoverable_box10, and annual: the yearly correction in box 9's adjustment column
+    // ({ year_start, year_end, basis, input_tax, supplies, percent, computed, recovered, recoverable, adjustment }) | null
+    recovery?: object;
   };
   ct?: {
     revenue: string; expenses: string; non_recoverable_vat: string; accounting_profit: string;
@@ -950,7 +972,8 @@ type Filing = {
 ```
 
 Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, `blocked_input_claimed`,
-`customer_missing_trn`, `einvoice_not_sent`, `foreign_currency_without_rate`; excise: `excise_credit_notes`,
+`customer_missing_trn`, `einvoice_not_sent`, `foreign_currency_without_rate`, `expense_recovery_percent_unknown`,
+`expense_import_suspended`; excise: `excise_credit_notes`,
 `excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`.
 
 | Method | Path | Body | Who | Effect |

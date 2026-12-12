@@ -232,6 +232,9 @@ pub const TOOLS: &[Tool] = &[
                     "debit_note": { "type": "boolean", "description": "a supplier debit note (an extra invoice raising an earlier one)" },
                     "original_document": { "type": "string", "description": "the supplier invoice a credit or debit note adjusts" },
                     "permit_no": { "type": "string", "description": "customs declaration number, for import_goods" },
+                    "customs": { "type": "string", "enum": expenses::CUSTOMS, "description": "import_goods only: reverse_charge (registered importer, VAT in the return), paid_at_customs, suspended (customs warehouse, temporary admission, transit, designated zone: no VAT yet)" },
+                    "customs_release": { "type": "boolean", "description": "import_goods released from a suspension or designated zone: books only the import VAT, the goods were booked on arrival" },
+                    "attribution": { "type": "string", "enum": expenses::ATTRIBUTIONS, "description": "what the input tax is used for when the company also makes exempt supplies: taxable (default), exempt, residual (both)" },
                     "notes": { "type": "string" }
                 }),
                 &["date", "supplier_name", "description", "net_amount"],
@@ -787,7 +790,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 Ok((json!({ "expenses": list }), None))
             }
             "get_dashboard" => Ok((invoices::dashboard_data(st, ctx).await?, None)),
-            "get_vat_return" => Ok((filings::filing_data(st, ctx, "vat", s(&input, "period_start").as_deref()).await?, None)),
+            "get_vat_return" => {
+                Ok((Box::pin(filings::filing_data(st, ctx, "vat", s(&input, "period_start").as_deref())).await?, None))
+            }
             "get_tax_deadlines" => Ok((filings::overview_data(st, ctx).await?, None)),
             "create_customer" => {
                 stringify_numbers(&mut input);
@@ -839,7 +844,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 data.normalize();
                 let date = data.validate()?;
                 expenses::ensure_not_recorded(st, ctx, &data, None).await?; // a repeated call records nothing twice
-                let e = expenses::insert(st, ctx, data, date, None).await?;
+                // Boxed, like the other large writes below: this match is polled deep inside assistant turns.
+                let e = Box::pin(expenses::insert(st, ctx, data, date, None)).await?;
                 let t = e.data.totals();
                 Ok((
                     json!({ "created": { "id": e.id, "net_aed": t.net_aed, "vat_aed": t.vat_aed } }),
@@ -971,7 +977,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let e = expenses::load_one(st, ctx, id).await?;
                 let data = patched(&e.data, &input["changes"])?;
                 let body = expenses::ExpenseIn { data, updated_at: Some(rfc3339(e.updated_at)), allow_duplicate: false };
-                let v = expenses::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body)).await?.0;
+                let v = Box::pin(expenses::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body))).await?.0;
                 Ok((
                     json!({ "updated": { "id": id, "totals": v["totals"] } }),
                     action(true, format!("Expense {} updated", v["supplier_name"].as_str().unwrap_or_default()), Some(format!("{base}/expenses?open={id}"))),
@@ -992,9 +998,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let (kind, start) = (s(&input, "kind").unwrap_or_default(), s(&input, "period_start").unwrap_or_default());
                 let path = Path((ctx.id, kind.clone(), start.clone()));
                 let v = if name == "approve_tax_return" {
-                    filings::approve(State(st.clone()), ctx.clone(), path).await?.0
+                    Box::pin(filings::approve(State(st.clone()), ctx.clone(), path)).await?.0
                 } else {
-                    filings::request_review(State(st.clone()), ctx.clone(), path).await?.0
+                    Box::pin(filings::request_review(State(st.clone()), ctx.clone(), path)).await?.0
                 };
                 Ok((
                     json!({ "status": v["status"], "period_start": start }),
