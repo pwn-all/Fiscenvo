@@ -33,8 +33,8 @@ requirements titled Requirements Document for Tax Accounting Software?"**
   the internal controls of RD 3.2.2 (with the partial answers below), audit trails (RD 3.2.3) and
   archival (RD 3.2.4, partly). It exports the VAT return as `.xlsx`, JSON and CSV, but not as the
   encrypted, non-editable file with vendor credentials, nor as `.xml` (RD 3.1 and section 5), does not file
-  returns on the FTA portal automatically (RD 3.1.1, section 5). Self-billed invoices (RD 3.1) are
-  issued ([Gap 3](#gaps), closed). See
+  returns on the FTA portal automatically (RD 3.1.1, section 5). Self-billed invoices and credit notes
+  (RD 3.1) are issued ([Gap 3](#gaps), closed). See
   [Gaps](#gaps) 1–2 and the RD summary table [below](#requirements-document-section-3-summary).
 - **Where:** [test-cases.md](test-cases.md) cases 2–5; [TAX-FILING.md](../TAX-FILING.md) "Can it file on
   EmaraTax automatically?"; [E-INVOICING.md](../E-INVOICING.md) (self-billing, margin scheme and disclosed agents).
@@ -178,7 +178,7 @@ functions and modules?"**
 
 | Feature (verbatim) | Answer | How |
 | ------------------ | ------ | --- |
-| "Password change upon initial logon" | **Not applicable, by design** | Nobody sets a password for someone else: invitations carry no password and users choose their own when they register, so the first password is already the user's own. A reset link also lets the user choose. There is no administrator-assigned password to change. |
+| "Password change upon initial logon" | **Yes** | Nobody sets a password for someone else: invitations carry no password and users choose their own when they register, so the first password is already the user's own. A reset link also lets the user choose. In addition, an owner or admin can require a change at the next sign-in (**Team → Require password change**, audited); until then only the change and sign-out work (test `password_change_at_next_sign_in`). |
 | "Minimum password length" | Yes | 12 characters (at most 256), on registration, change, reset and recovery. |
 | "Password complexity (e.g. alphanumeric)" | Yes, as a blocklist | Following NIST SP 800-63B, there are no character-class rules; instead the server refuses common passwords (a common word with digits or symbols, letters written as digits included), repeated or sequential characters, and passwords containing the email's name. |
 | "Password history" | Yes | The current password and the four before it cannot be reused, on change, reset and recovery. Only Argon2id verifiers are kept. |
@@ -219,11 +219,13 @@ was processed)?"**
   the same document number (case and surrounding spaces aside) from the same supplier: by TRN when both
   have one, otherwise by name. The date does not matter, so a number repeated a year later is caught too;
   a supplier that really restarts its numbering is recorded only after the user confirms it in a dialog
-  (`allow_duplicate`). CSV imports of purchases and backup restores skip a row with the same supplier,
-  number and date as a recorded purchase, and bank statement lines already imported are skipped.
+  (`allow_duplicate`). CSV imports apply the same rule and import a flagged row only once the user ticks it
+  (`allow_duplicates`); a restore keeps every purchase of the backup; bank statement lines already imported
+  are skipped.
 - **Where:** Evidence `input-validation.md` (the refusal, and the explicit confirmation); manual
   [§5.2](../manual/en.md#52-expenses); tests `backend/tests/fta_gaps.rs`
-  (`duplicate_purchases_need_a_confirmation`), `inbound.rs`, `bank.rs`.
+  (`duplicate_purchases_need_a_confirmation`, `imported_and_restored_duplicate_purchases`), `full_backup.rs`,
+  `inbound.rs`, `bank.rs`.
 
 ### Data Processing
 
@@ -288,15 +290,18 @@ change of amount, deletion of an entry)?"**
 **2.23 "Does the software have the capability to ensure that amendments to recorded entries can only be
 made through adjusting the journal entries?"**
 
-- **Answer: Partly.** Posted records are corrected only by adjusting entries: issued invoices by credit
-  notes or debit notes, journals by a reversal and a new journal, anything in a filed period by an entry
-  dated in an open one. Expenses (and drafts) of a period not yet filed can be edited in place; each edit
-  keeps who, when and the previous and new values. Fiscenvo derives the books from the documents, and an
-  adjustment dated on the day of the edit would move part of a purchase into another VAT period than its
-  tax invoice, which the return must not do ([Gap 8](#gaps)).
+- **Answer: Yes**, with **Accounting → Settings → Corrections by adjusting entries only** on (the accredited
+  configuration). Posted records are then corrected only by adjusting entries: issued invoices by credit
+  notes or debit notes, purchases and fixed assets by supplier credit or debit notes or **Reverse and
+  re-enter** (a reversal dated as the original entries, so the purchase stays in its VAT period, plus a
+  linked corrected copy), journals by a reversal and a new journal, anything in a filed period by an entry
+  dated in an open one. Edits and deletions of posted purchases are refused (`409 adjusting_entries_only`);
+  notes, tags, files and payments stay editable. With the setting off, expenses of a period not yet filed
+  are edited in place and each edit keeps who, when and the previous and new values ([Gap 8](#gaps)).
 - **Where:** [LEDGER.md → Amendments](../LEDGER.md#amendments); manual
   [§9.3](../manual/en.md#93-how-corrections-keep-the-history); Accounting → Journal (Screen 16);
-  Evidence `amendments/journals.json`; test `backend/tests/amendments.rs`.
+  Evidence `amendments/journals.json`; tests `backend/tests/amendments.rs`
+  (`corrections_by_adjusting_entries_only`); [LEDGER.md](../LEDGER.md#corrections-by-adjusting-entries).
 
 **2.24 "Can the software capture the following details for amendments to recorded entries made through
 adjusting the journal entries:"**
@@ -377,10 +382,10 @@ The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principle
 
 | RD item | Answer | Note |
 | ------- | ------ | ---- |
-| 3.1 Non-editable VAT return file in the format of the Appendix, automatically | Partly | `.xlsx`, JSON and CSV in EmaraTax box order, editable, no `.xml`, no encryption ([Gap 1](#gaps)) |
+| 3.1 Non-editable VAT return file in the format of the Appendix, automatically | Partly | `.xlsx`, `.xml`, JSON and CSV in EmaraTax order, sealed with an in-app change check, not encrypted ([Gap 1](#gaps)) |
 | 3.1 Automatic production of a FAF by a user | Yes | 2.3 |
 | 3.1 Tax invoices, credit/debit notes | Yes | test cases 12, 13 |
-| 3.1 Self-billed invoices | Yes | **Invoices → Self-billed**; self-billed credit notes not yet ([Gap 3](#gaps)) |
+| 3.1 Self-billed invoices | Yes | **Invoices → Self-billed**, with self-billed credit notes ([Gap 3](#gaps), closed) |
 | 3.1.1 Reporting facility for VAT returns; filing automatically | Yes; No | Filing: [Gap 2](#gaps) |
 | 3.1 Audit automation, self-test of tax data | Yes | VAT return data checks, FAF check, reconciliation |
 | 3.2.4 (1) Reliability of processed data | Yes | 2.15–2.20 |
@@ -409,28 +414,37 @@ Shortfalls against the checklist, the test cases and the RD, as of 12 December 2
 decision: close it before applying, or state it in the form's remarks. Closed gaps keep their line, so
 the numbers used elsewhere stay valid.
 
-1. **VAT return file (test cases 2–4; RD 3.1, section 5).** The return is exported as `.xlsx`, JSON or
-   CSV in EmaraTax box order, with the taxpayer's TRN, the period and the software name and version. It
-   is not encrypted or non-editable, has no `.xml` version, and does not carry the vendor's FTA
-   registration number or vendor name. The FTA has not published the encryption scheme or the credential
-   format, and the registration number is assigned only at certification. The RD's return layout (Appendix 8) is
-   the 2017 ITAS form; Fiscenvo follows the current EmaraTax VAT 201 numbering.
+1. **VAT return file (test cases 2–4; RD 3.1, section 5).** Exported as JSON, CSV, `.xlsx` and `.xml` in
+   EmaraTax VAT 201 order with the taxpayer's TRN, the period, the software name and version, and the
+   vendor's FTA registration number once `FTA_VENDOR_REGISTRATION` is set. Every file is sealed
+   (HMAC-SHA256, server-held key); **Tax → Check a VAT return file** detects a file changed after export
+   ([TAX-FILING.md](../TAX-FILING.md#return-files)). Left: not encrypted (the FTA has not published the
+   scheme or credential format); the registration number is assigned only at certification; the vendor
+   name is not written; Excise and CT files are not sealed. The RD's return layout (Appendix 8) is the 2017
+   ITAS form; Fiscenvo follows the current EmaraTax VAT 201 numbering.
 2. **Automatic filing on the FTA portal (test case 5; RD 3.1.1, section 5 option 2).** Not possible: there
    is no public EmaraTax filing API. The return is filed by typing the figures, or sent to an
    FTA-approved integrator through the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says
    the integration "is not an immediate need" (p. 13).
-3. *Closed 12 December 2026:* self-billed invoices (RD 3.1). **Invoices → Self-billed** issues the tax invoice
-   on the supplier's behalf as PINT AE (validated against the official Schematron), with the margin scheme and
-   disclosed-agent scenarios ([E-INVOICING.md](../E-INVOICING.md)). Left: self-billed credit notes (`261`).
-4. *Closed 12 December 2026:* duplicate purchases (2.17). Left: CSV imports of purchases and backup
-   restores still skip only a row with the same supplier, number **and date**, so the same number on
-   another date is imported without the confirmation; to be aligned with the reworked export and import.
+3. *Closed 12 December 2026:* self-billed invoices and credit notes (RD 3.1). **Invoices → Self-billed**
+   issues the tax invoice on the supplier's behalf (`389`) and, from it, the self-billed tax credit note
+   (`261`, Executive Regulation Art. 60(4)), both as PINT AE Self-Billing validated against the official XSD
+   and Schematron, with the margin scheme and disclosed-agent scenarios ([E-INVOICING.md](../E-INVOICING.md)).
+   A self-billed credit note books a supplier credit note: set against the invoice's purchase while it is
+   unpaid, otherwise a refund; box 9 falls in its period. Left: payment batches do not net a supplier credit
+   note against its bill.
+4. *Closed 12 December 2026:* duplicate purchases (2.17). Manual entry, received e-invoices and CSV imports
+   apply one rule (folded supplier and number, any date); the import preview lists such rows, including
+   repeats within the file, and imports only those the user ticks. A restore keeps every purchase: the full
+   backup goes into an empty company; the older JSON backup skips only a record already present (same
+   supplier, number and date).
 5. *Closed 12 December 2026:* concurrency of expenses, customers and items (2.20).
 6. *Closed 12 December 2026:* fixed assets and payroll under the period lock (2.22).
 7. *Closed 12 December 2026:* closing the books up to a date (2.22).
-8. **Adjusting entries only (2.23).** Expenses and drafts of a period not yet filed are edited in place
-   (with full history) rather than through adjusting entries. This is a design choice explained in
-   [LEDGER.md](../LEDGER.md#amendments); the FTA may expect a "Yes" here.
+8. *Closed 12 December 2026:* corrections by adjusting entries only (2.23), with the company setting on
+   (**Reverse and re-enter** for purchases, fixed assets and journals). Left: with the setting off, unfiled
+   expenses are edited in place with history; bank-matched, claim, landed-cost and opening-balance purchases
+   are refused a reversal and are corrected through their own path ([LEDGER.md](../LEDGER.md#corrections-by-adjusting-entries)).
 9. **Access per function (2.12). Closed:** an owner or admin can set each member's access per
    functional area (full, view only or no access) below their role. Functions can be removed for one
    user but not granted above the role (by design, so nobody gains power over members or security).
@@ -464,5 +478,5 @@ the numbers used elsewhere stay valid.
     designated zone (no VAT, Executive Regulation Art. 47(1)), with their release into the UAE as a
     VAT-only entry ([TAX-FILING.md](../TAX-FILING.md#imported-goods)). Left: no FTA text names the box
     for import VAT paid at customs; box 9 follows public clarification VATP012.
-18. **Password change on first logon (2.14).** Answered "Not applicable" because no flow assigns a
-    password to another user; a reviewer expecting a forced change may ask about it.
+18. *Closed 12 December 2026:* password change on first logon (2.14). An owner or admin can require a
+    password change at the next sign-in, audited; first passwords are always the user's own.

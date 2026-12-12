@@ -56,7 +56,7 @@ return. Q4 2026 of the evidence set: box 1b 6,500.00 / VAT 325.00; box 3 367.25 
 | 11 | "Import from outside of GCC (imports including imports under suspension, imports under normal VAT deferment scheme)" | Expense treatment *Imported goods (customs)* with the customs declaration number and how its VAT is met: declared in the return (reverse charge, the former deferment), paid at customs, or under a customs suspension or in a designated zone, with the release as a VAT-only entry ([TAX-FILING.md](../TAX-FILING.md#imported-goods)); test `backend/tests/vat_recovery.rs` | SZP-889 (permit 101-26-0012345), RPB-2026-41 | 6 and 10; paid at customs 9; suspended none |
 | 12 | "Intra-GCC purchases (imports including imports under suspension, imports under normal VAT deferment scheme)" | Not applicable (as item 2); recorded as an import | – | 6 |
 | 13 | "Other purchases (zero-rated, disallowed expenses, purchases from non-VAT registered suppliers, exempt outside the scope of VAT)" | Treatments *Zero-rated*, *Exempt*, *Out of scope*; blocked input tax at 0% recoverable | EK-445 (zero), ATL-3321 (entertainment, blocked), AC-17 (unregistered supplier, out of scope), GTB-1101 (exempt) | not in 9 (FAF lists them) |
-| 14 | "Total recoverable input tax under partial exemption method (standard-rated purchases)" | *Recoverable VAT (%)* removes blocked input tax; a company with exempt supplies says what each purchase is used for, and the return computes the standard-method percentage per period, the yearly correction and any FTA-approved percentage (Executive Regulation Art. 55; [TAX-FILING.md](../TAX-FILING.md#partial-exemption)); test `backend/tests/vat_recovery.rs` | AFF-5521 and AFF-5521-D1 at 60% | 9 and 10 (recoverable VAT column); the yearly correction in 9's adjustment column |
+| 14 | "Total recoverable input tax under partial exemption method (standard-rated purchases)" | *Recoverable VAT (%)* removes blocked input tax; a company with exempt supplies says what each purchase is used for, and the return computes the standard-method percentage per period, the yearly correction, the actual-use adjustment, the capital assets scheme adjustments and any FTA-approved percentage (Executive Regulation Art. 55, 57-58; [TAX-FILING.md](../TAX-FILING.md#partial-exemption)); test `backend/tests/vat_recovery.rs` | AFF-5521 and AFF-5521-D1 at 60% | 9 and 10 (recoverable VAT column); the yearly correction, actual-use and capital assets scheme adjustments in 9's adjustment column |
 
 **Evidence.** `vat-return/2026Q4-approved.json` (boxes, data checks, checklist and approval),
 `vat-return/2026Q4-export.json` and `.csv`, `faf/100123456700003_FAF_2026-10-01_2026-12-31.csv` (every
@@ -71,14 +71,16 @@ transaction with its tax code), `invoices/*.pdf`.
 > software vendor or any other IT specialist."
 
 **Steps.** **Tax → Returns** → the period → confirm the checklist (accountant) → **Approve** (owner or
-admin) → **Export JSON**, **Export CSV** or **XLSX**.
+admin) → **Export JSON**, **Export CSV**, **XLSX** or **XML**.
 
 **Result: partly met.** The user produces the return file alone, from the approved snapshot, in one
-click. The file is **not encrypted** and can be edited. The RD (section 5, p. 11) describes the encryption
+click. Every file is sealed (HMAC-SHA256 under a key the server holds), and **Tax → Check a VAT return
+file** tells whether it was changed after export. It is **not encrypted**. The RD (section 5, p. 11) describes the encryption
 only as credentials the e-Tax portal would authenticate; no scheme or key has been published
 ([Gap 1](checklist.md#gaps)).
 
-**Evidence.** `vat-return/2026Q4-export.json`, `vat-return/2026Q4-export.csv`, `vat-return/2026Q4-export.xlsx`.
+**Evidence.** `vat-return/2026Q4-export.json`, `.csv`, `.xlsx` and `.xml`; `vat-return/2026Q4-file-check.json`
+(each export checked as unchanged, and as changed after one edit).
 **Screens.** 13.
 **Manual.** [§6.6](../manual/en.md#66-filing).
 
@@ -90,11 +92,11 @@ only as credentials the e-Tax portal would authenticate; no scheme or key has be
 adjustment columns) in the form's order, with the taxpayer and the period. The RD asks for `.xlsx` and
 `.xml` (section 5) in its Appendix 8 layout, the 2017 ITAS form whose box numbers differ from today's
 (for example the reverse charge is box 2 there and box 3 in EmaraTax); Fiscenvo follows EmaraTax and
-writes JSON, CSV and `.xlsx`, not `.xml` ([Gap 1](checklist.md#gaps)). The `.xlsx` names the taxpayer and
+writes JSON, CSV, `.xlsx` and `.xml` ([Gap 1](checklist.md#gaps)). The `.xlsx` names the taxpayer and
 its TRN, the tax period, its due date and status, and the software name and version (row 2) above the
 boxes.
 
-**Evidence.** `vat-return/2026Q4-export.csv` and `vat-return/2026Q4-export.xlsx` (one row per box: box,
+**Evidence.** `vat-return/2026Q4-export.csv`, `.xlsx` and `.xml` (one row or element per box: box,
 label, amount, VAT, adjustment).
 **Doc.** [TAX-FILING.md → VAT 201 prefill](../TAX-FILING.md#vat-201-prefill).
 
@@ -105,14 +107,14 @@ label, amount, VAT, adjustment).
 
 | Detail (verbatim) | In the export |
 | ----------------- | ------------- |
-| "Registration Number - a unique number which will be assigned to the vendor by the FTA at the time of certification and registration" | No: assigned only at certification |
+| "Registration Number - a unique number which will be assigned to the vendor by the FTA at the time of certification and registration" | When set (`FTA_VENDOR_REGISTRATION`): `vendor_fta_registration` (JSON), `VendorFTARegistration` (XML); assigned only at certification |
 | "Company Name - tax accounting software vendor name" | No |
 | "Tax Accounting Software (TAS) name" | Yes: `generator` (JSON), row 2 of the `.xlsx` |
 | "Tax Accounting Software (TAS) version number" | Yes: `generator` (for example `Fiscenvo 0.1.0-beta.1 (official build …)`) |
 | "Tax Registration Number (TRN) for which the VAT return is generated" | Yes: `taxpayer.trn` (JSON), row 2 of the `.xlsx` |
 
-**Result: partly met**, and not encrypted ([Gap 1](checklist.md#gaps)). Adding the vendor's registration
-number and name is simple once the number is assigned.
+**Result: partly met**: sealed, not encrypted ([Gap 1](checklist.md#gaps)). The vendor's registration number
+is written once it is assigned and set; the vendor name is not written yet.
 
 ## Case 5: Automatic filing on the e-Tax portal
 
