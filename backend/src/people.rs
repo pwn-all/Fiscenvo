@@ -473,6 +473,11 @@ pub(crate) async fn check_profile(st: &AppState, ctx: &CompanyCtx, id: Option<Uu
     };
     if linked != p.user_id {
         crate::integrations::require_full_scope(&ctx.auth)?;
+        // Unlinking or linking oneself would let an admin approve their own time (attendance.rs): the owner only.
+        let me = Some(ctx.auth.user_id);
+        if ctx.role != Role::Owner && (linked == me || p.user_id == me) {
+            return Err(AppError::conflict("own_request", "Another admin or the owner must change your own link"));
+        }
     }
     if let Some(u) = p.user_id {
         let member: bool =

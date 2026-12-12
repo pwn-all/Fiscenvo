@@ -140,6 +140,16 @@ async fn people_and_recruitment_end_to_end() {
         )
         .await;
     assert_eq!((status, field(&err, "user_id").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("taken")));
+    // An admin cannot link (or unlink) their own login: it would let them approve their own time.
+    let (status, err) = sara
+        .call(
+            "POST",
+            &p("people"),
+            Some(json!({ "name": "Sara Admin", "nationality": "AE", "joining_date": day(-30),
+                                               "user_id": uid("Sara") })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_request")), "{err}");
     // The login link decides whose record self-service and the clock show: a write token edits the profile
     // but needs the full scope to change the link (as `PUT attendance/people/:id`).
     ceo.ok("PUT", &p("ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;

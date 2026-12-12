@@ -4,7 +4,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
-	import { errorText } from '#lib/state.svelte.ts';
+	import { errorText, level } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { Item } from '#lib/items.ts';
 	import type { Locations } from '#lib/inventory.ts';
@@ -57,7 +57,7 @@
 	</div>
 
 	<div class="tabs" role="tablist">
-		{#each TABS as x (x)}
+		{#each TABS.filter((x) => x !== 'landed' || level('purchases') !== 'none') as x (x)}
 			<button role="tab" aria-selected={tab === x} onclick={() => (tab = x)}>{t(`stk.tab_${x}`)}</button>
 		{/each}
 	</div>
