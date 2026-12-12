@@ -643,15 +643,19 @@ async fn insert_expenses(
     submitted_by: Option<Uuid>,
     tx: &mut sqlx::PgConnection,
 ) -> AppResult<()> {
+    let profiles = crate::suppliers::profiles_in(&mut *tx, ctx).await?;
     for (d, date, approval) in rows {
         let id = Uuid::now_v7();
+        // Linked to the profile its supplier has here, as a bill entered by hand (an id in the file is not taken).
+        let mut d = ExpenseData { supplier_id: None, ..d.clone() };
+        crate::suppliers::link_to(&profiles, &mut d)?;
         sqlx::query(
             "INSERT INTO expenses (id, company_id, date, data, approval, submitted_by) VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(id)
         .bind(ctx.id)
         .bind(date)
-        .bind(seal_doc(&ctx.dek, "expenses", id, d))
+        .bind(seal_doc(&ctx.dek, "expenses", id, &d))
         .bind(approval)
         .bind(submitted_by)
         .execute(&mut *tx)

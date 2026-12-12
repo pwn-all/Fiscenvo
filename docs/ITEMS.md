@@ -397,11 +397,16 @@ bringing the goods to their present location; taxes the entity recovers are not 
   included; goods sold when it was dated and returned later come back at the cost they left with, and the freight
   stays in cost of sales.
 - Which units are still in stock: first in, first out per location. A location gives out (sells, writes off,
-  sends) its oldest units; a transfer carries the units it takes; units sold before any were there belong to no
-  receipt, and the receipt that covers them gives up as many. A customer return brings back the units sold last
-  (returns dated the same day as sales count after them); write-offs, assemblies and transfers never come back.
-  So freight on 10 units of which 9 were sold, with 100 received since, adds 10% to stock and 90% to cost of
-  sales; on 10 units oversold by 5 and 10 returned, 50% each.
+  sends) its oldest units; a transfer carries the units it takes; units given out before any were there (a
+  backorder) are the units of the receipt that later covers them, wherever they went. A customer return brings
+  back the units sold last, oldest of them first (returns dated the same day as sales count after them);
+  write-offs, assemblies and transfers never come back. So freight on 10 units of which 9 were sold, with 100
+  received since, adds 10% to stock and 90% to cost of sales; on 10 units oversold by 5 and 10 returned, 50%
+  each; on 10 units sold before they were received and all returned before the freight's date, all of it is
+  stock (returned after that date, it stays in cost of sales).
+- The split is not stored: it is worked out again from the stock history whenever the stock is valued, and so
+  stays the same only while the rule above does. A later change of the rule must keep the split of landed costs
+  dated in closed periods (store it, or apply the new rule from a date on), or filed figures would move.
 - A purchase with posted landed costs keeps at least the cost they and the receipts it bills took: an edit that
   lowers it, or makes it a capital purchase or a supplier credit note, is refused (`409 landed_cost`); cancel the
   landed costs first.

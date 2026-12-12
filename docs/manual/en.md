@@ -667,7 +667,9 @@ Owners and admins tailor records and routine follow-ups in **Settings → Custom
 The supplier's name, TRN and country are recorded on each expense and purchase order, and forms suggest
 suppliers you used before. **Purchases → Suppliers** lists them; open one to keep its email and **bank
 details** (IBAN, BIC) for paying it by bank file. Replacing bank details already on file needs an admin, and so
-does deleting a supplier that has them or changing its TRN or name.
+does deleting a supplier that has them or changing its TRN or name. Each bill is tied to its supplier's profile
+when it is saved and is always paid to that profile: editing or adding profiles never moves it, and a supplier
+with unpaid bills cannot be deleted.
 
 On a supplier's page an owner, admin or accountant can create a **supplier portal** link (30 or 90 days, a
 year or until revoked) and email it. The supplier sees the purchase orders you sent it and acknowledges or

@@ -919,6 +919,69 @@ async fn landed_cost_split_once_and_cancelled_exactly() {
     assert_eq!(books(&mut ceo).await, (before.0, before.1, d("100")), "as before; the freight is the purchase's again");
 }
 
+/// The split on a landed cost's date follows the receipt's units: a backorder filled by the receipt and returned
+/// before it brings back the receipt's own units (all its freight is stock); units returned together go back
+/// oldest first, so the next sale takes the older receipt's (its freight is cost of sales).
+#[tokio::test]
+async fn landed_cost_backorders_and_returned_layers() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "landedback").await;
+    let stock = format!("{base}/stock");
+    let reports = format!("{base}/ledger/reports");
+    let cust = customer(&mut ceo, &base).await;
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let item = async |ceo: &mut Browser, name: &str| {
+        let body = json!({ "name": name, "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "690721", "track_stock": true });
+        ceo.ok("POST", &format!("{base}/items"), Some(body)).await["id"].as_str().unwrap().to_string()
+    };
+    let receive = async |ceo: &mut Browser, item: &str, date: &str, qty: &str| {
+        let body = json!({ "kind": "receipt", "date": date, "quantity": qty, "unit_cost": "10", "location_id": main });
+        ceo.ok("POST", &format!("{base}/items/{item}/movements"), Some(body)).await["movements"][0]["source_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let sell = async |ceo: &mut Browser, item: &str, date: &str, qty: &str| {
+        let inv = draft(ceo, &base, &cust, date, &main, (item, qty, json!([]))).await;
+        ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+        inv
+    };
+    let books = async |ceo: &mut Browser| {
+        let val = ceo.ok("GET", &format!("{stock}/valuation?date=2026-11-30"), None).await;
+        let pl = ceo.ok("GET", &format!("{reports}/profit-and-loss?from=2026-11-01&to=2026-11-30"), None).await;
+        (num(&val["total_value"]), line(&pl["lines"], "5000"))
+    };
+    let landed = async |ceo: &mut Browser, receipt: &str, date: &str| {
+        let purchase = json!({ "date": date, "supplier_name": "Gulf Freight", "supplier_country": "AE", "description": "Freight",
+                               "category": "other", "currency": "AED", "net_amount": "100", "vat_amount": "5",
+                               "treatment": "standard", "recoverable_percent": "100" });
+        let freight =
+            ceo.ok("POST", &format!("{base}/expenses"), Some(purchase)).await["id"].as_str().unwrap().to_string();
+        let before = books(ceo).await;
+        let body = json!({ "expense_id": freight, "charge": "freight", "method": "quantity", "movement_ids": [receipt], "date": date });
+        ceo.ok("POST", &format!("{stock}/landed-costs"), Some(body)).await;
+        let after = books(ceo).await;
+        (after.0 - before.0, after.1 - before.1)
+    };
+
+    // 10 sold before any were there, then received, then all returned: the 10 on hand are the receipt's.
+    let tiles = item(&mut ceo, "Tiles").await;
+    let inv = sell(&mut ceo, &tiles, "2026-11-02", "10").await;
+    let receipt = receive(&mut ceo, &tiles, "2026-11-03", "10").await;
+    returned(&mut ceo, &base, &inv, "2026-11-04", "10", json!([])).await;
+    assert_eq!(landed(&mut ceo, &receipt, "2026-11-05").await, (d("100"), Decimal::ZERO), "all of it is stock");
+
+    // 20 received in two receipts, all 20 sold and returned, then 10 sold: those are the first receipt's.
+    let bricks = item(&mut ceo, "Bricks").await;
+    let older = receive(&mut ceo, &bricks, "2026-11-02", "10").await;
+    receive(&mut ceo, &bricks, "2026-11-03", "10").await;
+    let inv = sell(&mut ceo, &bricks, "2026-11-04", "20").await;
+    returned(&mut ceo, &base, &inv, "2026-11-05", "20", json!([])).await;
+    sell(&mut ceo, &bricks, "2026-11-06", "10").await;
+    assert_eq!(landed(&mut ceo, &older, "2026-11-07").await, (Decimal::ZERO, d("100")), "all of it is cost of sales");
+}
+
 /// Batches, serials and bins checked across the lines of one document, on count approval, on bin moves and on
 /// partial refunds at the till.
 #[tokio::test]

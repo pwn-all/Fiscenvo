@@ -315,6 +315,7 @@ async fn suppliers_portal_and_payments() {
         )
         .await;
     assert_eq!(converted["expense"]["supplier_name"], "Gulf Paper Trading LLC");
+    assert_eq!(converted["expense"]["supplier_id"], gulf_id.as_str(), "an incoming e-invoice links its profile");
 
     // --- Bills ---------------------------------------------------------------------------------------
     let exp = format!("{base}/expenses");
@@ -335,6 +336,31 @@ async fn suppliers_portal_and_payments() {
     let paid = ceo.ok("POST", &exp, Some(bill("Desert Ink", None, "DI-6", "50", "2.5", None))).await;
     let id = |v: &Value| v["id"].as_str().unwrap().to_string();
     let (b1, b2, b3) = (id(&b1), id(&b2), id(&b3));
+    // Each bill is linked to its supplier's profile when saved: by hand (a chosen profile must be that supplier's),
+    // from a scanned document (here the PDF the supplier sent in its portal) or an import (an id in the file aside).
+    let linked =
+        async |ceo: &mut Browser, e: &str| ceo.ok("GET", &format!("{exp}/{e}"), None).await["supplier_id"].clone();
+    assert_eq!(
+        (linked(&mut ceo, &b1).await, linked(&mut ceo, &b2).await, linked(&mut ceo, &b3).await),
+        (json!(gulf_id), json!(ink_id), nobank["id"].clone())
+    );
+    let mut chosen = bill("Desert Ink", None, "DI-8", "10", "0.5", Some(day(5)));
+    chosen["supplier_id"] = json!(gulf_id);
+    let (status, err) = ceo.call("POST", &exp, Some(chosen)).await;
+    assert_eq!((status, err["fields"]["supplier_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let scanned = bill("Gulf Paper Trading LLC", Some("100123456700003"), "GP-PDF", "10", "0.5", Some(day(10)));
+    let convert = format!("{base}/documents/{}/convert", doc["id"].as_str().unwrap());
+    let from_pdf = ceo.ok("POST", &convert, Some(json!({ "expense": scanned }))).await["expense"].clone();
+    assert_eq!(from_pdf["supplier_id"], gulf_id.as_str());
+    let mut row = bill("Desert Ink", None, "DI-IMP", "10", "0.5", Some(day(5)));
+    row["supplier_id"] = json!(gulf_id);
+    ceo.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": [row] }))).await;
+    let all = ceo.ok("GET", &exp, None).await;
+    let imported = all.as_array().unwrap().iter().find(|e| e["document_number"] == "DI-IMP").unwrap().clone();
+    assert_eq!(imported["supplier_id"], ink_id.as_str());
+    for e in [id(&from_pdf), id(&imported)] {
+        ceo.ok("DELETE", &format!("{exp}/{e}"), None).await;
+    }
 
     // --- Settings: the owner sets the amount above which a second member approves --------------------
     let settings = format!("{base}/payment-batches/settings");
@@ -708,7 +734,7 @@ async fn supplier_payment_guards() {
             "{field}"
         );
     }
-    // A newer profile matching the same bills (by TRN where the older one matches by name) never takes them over.
+    // A newer profile fitting the same bills (by TRN where the older one fits by name) is never chosen for them.
     let evil = json!({ "name": "Desert Ink Trading", "trn": "100333444500003", "iban": "AE750350000000123456789" });
     acc.ok("POST", &sup, Some(evil)).await;
     let mut ink_mail = ink.clone();
@@ -740,11 +766,18 @@ async fn supplier_payment_guards() {
     };
     let ink_bill =
         id(&ceo.ok("POST", &exp, Some(bill("Desert Ink", Some("100333444500003"), "DI-1", "AED", "10", "0.5"))).await);
-    let due = ceo.ok("GET", &format!("{base}/payment-batches/bills?account_id={main_id}"), None).await;
-    let row = due["bills"].as_array().unwrap().iter().find(|b| b["id"] == ink_bill.as_str()).unwrap().clone();
-    assert_eq!(row["iban"], "AE070331234567890123456", "the older profile keeps its bills: {row}");
-    // An older profile without bank details renamed to match Gulf Paper's bill by name, then given an IBAN:
-    // renamed, it counts as new, so the bill stays with Gulf Paper's bank details.
+    let due_row = async |ceo: &mut Browser, bill: &str| {
+        let due = ceo.ok("GET", &format!("{base}/payment-batches/bills?account_id={main_id}"), None).await;
+        due["bills"].as_array().unwrap().iter().find(|b| b["id"] == bill).unwrap().clone()
+    };
+    let row = due_row(&mut ceo, &ink_bill).await;
+    assert_eq!((&row["supplier_id"], &row["ready"]), (&Value::Null, &json!(false)), "both fit: none is chosen: {row}");
+    let relink = format!("{exp}/{ink_bill}/supplier");
+    assert_eq!(acc.call("PUT", &relink, Some(json!({ "supplier_id": ink_id }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(adm.ok("PUT", &relink, Some(json!({ "supplier_id": ink_id }))).await["supplier_id"], ink_id.as_str());
+    assert_eq!(due_row(&mut ceo, &ink_bill).await["iban"], "AE070331234567890123456", "an admin chose");
+    // An older profile without bank details renamed to fit Gulf Paper's bill by name, then given an IBAN: the bill
+    // stays linked to Gulf Paper's profile.
     let gp = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper LLC", Some(gulf_trn), "GP-0", "AED", "10", "0.5"))).await);
     acc.ok("PUT", &format!("{sup}/{old}"), Some(json!({ "name": "Gulf Paper LLC" }))).await;
     acc.ok(
@@ -761,46 +794,101 @@ async fn supplier_payment_guards() {
     );
     ceo.ok("DELETE", &format!("{exp}/{gp}"), None).await;
     ceo.ok("DELETE", &format!("{sup}/{old}"), None).await;
-    // One supplier's profiles: a bill without a TRN is the older one's. An accountant's newer profile with their
-    // own IBAN never gets it: not with the same TRN (that is the same profile), not by re-identifying or deleting
-    // the older one, whoever does it; an admin correcting the older one's TRN leaves it the bill.
+    // One supplier's profiles: a bill is paid to the profile it was linked to when saved, whatever is done to the
+    // profiles since and by whom: another TRN or name, a profile of its name with another TRN, a save racing
+    // another (the supplier lease), a deletion (refused while it is open). Only an admin links it elsewhere.
     let alpha = |trn: &str, iban: Option<&str>| json!({ "name": "Alpha Paper", "trn": trn, "iban": iban });
     let (own, theirs) = ("AE070331234567890123456", "AE750350000000123456789");
     let first = id(&acc.ok("POST", &sup, Some(alpha("100444555600003", None))).await);
     let same = acc.ok("POST", &sup, Some(alpha("100444555600003", Some(theirs)))).await;
     assert_eq!((id(&same), &same["iban"]), (first.clone(), &Value::Null), "the same TRN is the same profile");
-    let newer = id(&acc.ok("POST", &sup, Some(alpha("100444555800003", Some(theirs)))).await);
     let ap = id(&ceo.ok("POST", &exp, Some(bill("Alpha Paper", None, "AP-1", "AED", "10", "0.5"))).await);
-    let payee = async |ceo: &mut Browser| {
-        let due = ceo.ok("GET", &format!("{base}/payment-batches/bills?account_id={main_id}"), None).await;
-        let row = due["bills"].as_array().unwrap().iter().find(|b| b["id"] == ap.as_str()).unwrap().clone();
-        row["supplier_id"].as_str().map(str::to_string)
-    };
-    assert_eq!(payee(&mut ceo).await.as_deref(), Some(first.as_str()));
-    let moves = |r: (StatusCode, Value)| {
-        assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("supplier_bills")))
-    };
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{ap}"), None).await["supplier_id"], first.as_str(), "linked when saved");
+    let payee = async |ceo: &mut Browser| due_row(ceo, &ap).await["supplier_id"].as_str().map(str::to_string);
     let url = format!("{sup}/{first}");
-    moves(acc.call("PUT", &url, Some(alpha("100444555900003", None))).await);
-    moves(acc.call("DELETE", &url, None).await);
-    assert_eq!(payee(&mut ceo).await.as_deref(), Some(first.as_str()), "the bill keeps its profile");
-    adm.ok("PUT", &url, Some(alpha("100444555600003", Some(own)))).await;
-    adm.ok("PUT", &url, Some(alpha("100444555900003", Some(own)))).await;
-    assert_eq!(payee(&mut ceo).await.as_deref(), Some(first.as_str()), "a corrected TRN keeps the bill");
-    let mut away = alpha("100444555900003", Some(own));
-    away["name"] = json!("Alpha Paper Mills");
-    moves(adm.call("PUT", &url, Some(away)).await);
-    moves(ceo.call("DELETE", &url, None).await);
-    // Once the bill names its supplier's TRN no other profile can take it, and the profile can go.
-    ceo.ok(
-        "PUT",
-        &format!("{exp}/{ap}"),
-        Some(bill("Alpha Paper", Some("100444555900003"), "AP-1", "AED", "10", "0.5")),
+    let newer = id(&acc.ok("POST", &sup, Some(alpha("100444555800003", Some(theirs)))).await);
+    acc.ok("PUT", &url, Some(alpha("100444555900003", None))).await;
+    acc.ok("PUT", &url, Some(json!({ "name": "Alpha Paper Mills", "trn": "100444555900003" }))).await;
+    acc.ok("PUT", &url, Some(json!({ "name": "Alpha Paper Mills", "trn": Value::Null }))).await;
+    assert_eq!(payee(&mut ceo).await.as_deref(), Some(first.as_str()), "renamed and re-identified: still its bill");
+    // Saves race: two at once never both run (one is told to retry); the bill stays where it was either way.
+    let (mut acc2, mut adm2) = (acc.clone(), adm.clone());
+    let (a, b) = tokio::join!(
+        acc2.call("POST", &sup, Some(alpha("100444555700003", Some(theirs)))),
+        adm2.call("PUT", &url, Some(json!({ "name": "Alpha Paper", "trn": "100444555600003", "iban": own })))
+    );
+    assert!(a.0.is_success() || a.1["error"] == "conflict", "{a:?}");
+    assert!(b.0.is_success() || b.1["error"] == "conflict", "{b:?}");
+    let lease = format!("suppliers:{cid}");
+    sqlx::query(
+        "INSERT INTO job_leases (key, until, owner) VALUES ($1, now() + interval '1 minute', gen_random_uuid())",
     )
-    .await;
+    .bind(&lease)
+    .execute(&db)
+    .await
+    .unwrap();
+    for (method, path, body) in [
+        ("PUT", url.clone(), Some(alpha("100444555600003", Some(own)))),
+        ("DELETE", url.clone(), None),
+        ("POST", sup.clone(), Some(alpha("100444555500003", Some(theirs)))),
+    ] {
+        let r = adm.call(method, &path, body).await;
+        assert_eq!(
+            (r.0, r.1["error"].as_str()),
+            (StatusCode::CONFLICT, Some("conflict")),
+            "{method} waits for the save"
+        );
+    }
+    sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(&lease).execute(&db).await.unwrap();
+    adm.ok("PUT", &url, Some(alpha("100444555600003", Some(own)))).await;
+    assert_eq!(payee(&mut ceo).await.as_deref(), Some(first.as_str()));
+    assert_eq!(due_row(&mut ceo, &ap).await["iban"], own);
+    let refused = |r: (StatusCode, Value)| {
+        assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("supplier_bills")), "{r:?}")
+    };
+    refused(ceo.call("DELETE", &url, None).await);
+    // Another profile's identity is taken, also where the edited one is older and fits it by name.
+    let taken = |r: (StatusCode, Value)| {
+        assert_eq!((r.0, r.1["fields"]["name"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("taken")), "{r:?}")
+    };
+    taken(adm.call("PUT", &url, Some(alpha("100444555800003", Some(own)))).await);
+    let plain = id(&acc.ok("POST", &sup, Some(json!({ "name": "Beta Paper" }))).await);
+    acc.ok("POST", &sup, Some(json!({ "name": "Beta Trading", "trn": "100555666700003" }))).await;
+    taken(
+        acc.call("PUT", &format!("{sup}/{plain}"), Some(json!({ "name": "Beta Paper", "trn": "100555666700003" })))
+            .await,
+    );
+    ceo.ok("DELETE", &format!("{sup}/{plain}"), None).await;
+    // An admin moves the bill (audited with both profiles); then the profile can go.
+    let relink = format!("{exp}/{ap}/supplier");
+    let r = adm.call("PUT", &relink, Some(json!({ "supplier_id": uuid::Uuid::now_v7() }))).await;
+    assert_eq!((r.0, r.1["fields"]["supplier_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    assert_eq!(acc.call("PUT", &relink, Some(json!({ "supplier_id": newer }))).await.0, StatusCode::FORBIDDEN);
+    adm.ok("PUT", &relink, Some(json!({ "supplier_id": newer }))).await;
+    assert_eq!(payee(&mut ceo).await.as_deref(), Some(newer.as_str()));
+    let audit = ceo.ok("GET", &format!("{base}/audit"), None).await;
+    let moved = audit.as_array().unwrap().iter().find(|a| a["action"] == "expense.supplier_changed").unwrap().clone();
+    assert_eq!(
+        (&moved["details"]["expense_id"], &moved["details"]["from"], &moved["details"]["to"]),
+        (&json!(ap), &json!(first), &json!(newer))
+    );
     ceo.ok("DELETE", &url, None).await;
     ceo.ok("DELETE", &format!("{exp}/{ap}"), None).await;
     ceo.ok("DELETE", &format!("{sup}/{newer}"), None).await;
+    // A bill saved while its supplier had no profile, or before links: linked once, the first time it is needed (a
+    // profile saved, the bills to pay), to the one profile that fits it then, and audited; later profiles of its
+    // name, or a rename, leave it there.
+    let zeta = |trn: &str| json!({ "name": "Zeta Supplies", "trn": trn });
+    let zb = id(&ceo.ok("POST", &exp, Some(bill("Zeta Supplies", None, "Z-1", "AED", "10", "0.5"))).await);
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{zb}"), None).await["supplier_id"], Value::Null);
+    let z1 = id(&acc.ok("POST", &sup, Some(zeta("100666777800003"))).await);
+    acc.ok("POST", &sup, Some(zeta("100666777900003"))).await;
+    acc.ok("PUT", &format!("{sup}/{z1}"), Some(json!({ "name": "Zeta Old", "trn": "100666777800003" }))).await;
+    assert_eq!(due_row(&mut ceo, &zb).await["supplier_id"], z1.as_str());
+    let audit = ceo.ok("GET", &format!("{base}/audit"), None).await;
+    let linked = audit.as_array().unwrap().iter().find(|a| a["action"] == "expense.supplier_linked").unwrap().clone();
+    assert_eq!((&linked["details"]["expense_id"], &linked["details"]["supplier_id"]), (&json!(zb), &json!(z1)));
+    ceo.ok("DELETE", &format!("{exp}/{zb}"), None).await;
 
     // --- The approval amount is in AED at the bills' own rates, not the account's editable one ------
     let batches = format!("{base}/payment-batches");
@@ -987,6 +1075,13 @@ async fn supplier_payment_guards() {
         public(&app, &g, "POST", &format!("/orders/{}", po_ids[1]), Some(answer(&po_ids[1])), &g.proof).await.0,
         StatusCode::OK
     );
+    // Not while open bills are paid to it.
+    let r = adm.call("DELETE", &format!("{sup}/{gulf_id}"), None).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("supplier_bills")));
+    acc.ok("POST", &format!("{batches}/{}/cancel", id(&b)), None).await;
+    for bill in [&usd_bill, &g1, &g3] {
+        ceo.ok("DELETE", &format!("{exp}/{bill}"), None).await;
+    }
     assert_eq!(adm.call("DELETE", &format!("{sup}/{gulf_id}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(ceo.ok("GET", &format!("{pos}/{}", po_ids[1]), None).await["supplier_ack"]["decision"], "accepted");
 }
