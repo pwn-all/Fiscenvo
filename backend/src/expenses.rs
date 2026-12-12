@@ -133,6 +133,10 @@ pub struct ExpenseData {
     /// Custom fields (docs/CUSTOMIZATION.md).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_fields: crate::custom_fields::Values,
+    /// The supplier profile a bill is paid to (docs/SUPPLIERS.md), set when it is saved with a new supplier
+    /// (`suppliers::link_to`); profile edits never move it, an admin may (`suppliers::relink`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supplier_id: Option<Uuid>,
 }
 
 impl Default for ExpenseData {
@@ -172,6 +176,7 @@ impl Default for ExpenseData {
             project_id: None,
             fx_source: None,
             custom_fields: Default::default(),
+            supplier_id: None,
         }
     }
 }
@@ -648,12 +653,13 @@ pub async fn insert_tx(
 pub(crate) async fn insert_row(
     conn: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
-    data: ExpenseData,
+    mut data: ExpenseData,
     date: Date,
     file: Option<(&[u8], &str)>,
     approval: Option<String>,
     submitted_by: Option<Uuid>,
 ) -> AppResult<StoredExpense> {
+    crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
     let r = sqlx::query(
         "INSERT INTO expenses (id, company_id, date, data, attachment_enc, attachment_type, approval, submitted_by) \
@@ -734,6 +740,13 @@ pub async fn update(
     }
     // The bank account a reconciliation paid it from stays while the payment does.
     data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
+    // Its supplier profile stays with its supplier; another supplier is linked as a new bill's would be.
+    let same_supplier = data.supplier_trn == e.data.supplier_trn
+        && data.supplier_name.to_lowercase() == e.data.supplier_name.to_lowercase();
+    data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
+    if !same_supplier {
+        crate::suppliers::link_to(&crate::suppliers::load_all(&st, &ctx).await?, &mut data)?;
+    }
     // Neither the old nor the new version may post into a filed period.
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
     ensure_open(&st, &ctx, &data, e.imported).await?;
@@ -862,6 +875,42 @@ pub(crate) async fn set_paid(st: &AppState, ctx: &CompanyCtx, id: Uuid, paid: Pa
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Links the expense to supplier profile `supplier` if it is still the version read at `version`; returns whether
+/// it did (`suppliers`: the first link of an older bill, or an admin's change).
+pub(crate) async fn set_supplier(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    supplier: Option<Uuid>,
+    version: time::OffsetDateTime,
+) -> AppResult<bool> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 AND updated_at = $3 AND deleted_at IS NULL \
+         FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(version)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(sealed) = sealed else { return Ok(false) };
+    let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", id, &sealed)?;
+    data.supplier_id = supplier;
+    crate::revisions::track(&mut tx, ctx, "expenses", id, &data).await?;
+    sqlx::query(
+        "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn remove(

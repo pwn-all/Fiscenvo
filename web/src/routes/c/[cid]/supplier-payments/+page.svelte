@@ -10,12 +10,13 @@
 	import { date, money, today } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
 	import type { BankOverview } from '#lib/bank.ts';
-	import { CSV_FIELDS, tone, type Batch, type Bill, type CsvColumn, type PaymentSettings } from '#lib/suppliers.ts';
+	import { CSV_FIELDS, payeeOf, tone, type Batch, type Bill, type CsvColumn, type PaymentSettings, type Supplier } from '#lib/suppliers.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Picker from '#lib/components/Picker.svelte';
 	import Stepper from '#lib/components/Stepper.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import PayeePicker from '#lib/components/PayeePicker.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const base = $derived(`/api/companies/${cid}/payment-batches`);
@@ -48,6 +49,7 @@
 	let step = $state(1);
 	let form = $state({ account_id: '', execution_date: today(), due_by: today(), note: '' });
 	let bills = $state<Bill[] | null>(null);
+	let profiles = $state<Supplier[]>([]);
 	let accountReady = $state(true);
 	let picked = $state<string[]>([]);
 	let errors = $state<Record<string, string>>({});
@@ -71,7 +73,11 @@
 	async function loadBills() {
 		bills = null;
 		try {
-			const r = await get<{ account: { ready: boolean }; bills: Bill[] }>(`${base}/bills?account_id=${form.account_id}&due_by=${form.due_by}`);
+			const [r, list] = await Promise.all([
+				get<{ account: { ready: boolean }; bills: Bill[] }>(`${base}/bills?account_id=${form.account_id}&due_by=${form.due_by}`),
+				get<Supplier[]>(`/api/companies/${cid}/suppliers`)
+			]);
+			profiles = list.filter((s) => s.id);
 			bills = r.bills;
 			accountReady = r.account.ready;
 			picked = picked.filter((id) => r.bills.some((b) => b.id === id && b.ready));
@@ -272,6 +278,8 @@
 					</div>
 					<ul class="list bills">
 						{#each bills as b (b.id)}
+							{@const payee = payeeOf(profiles, b)}
+							{@const choose = !b.batch && !b.iban && !payee.linked && (payee.fits.length > 0 || payee.dangling)}
 							<li>
 								<label class="list-item pick" class:off={!b.ready}>
 									<input type="checkbox" checked={picked.includes(b.id)} disabled={!b.ready} onchange={() => toggle(b.id)} />
@@ -285,12 +293,16 @@
 										{:else if !b.iban}
 											<span class="small">
 												<span class="badge warn">{t('spay.bill_no_iban')}</span>
-												{#if b.supplier_id}<a href="/c/{cid}/suppliers/{b.supplier_id}">{t('spay.add_bank')}</a>{:else}<a href="/c/{cid}/suppliers">{t('spay.add_bank')}</a>{/if}
+												{#if payee.linked}<a href="/c/{cid}/suppliers/{b.supplier_id}">{t('spay.add_bank')}</a>{:else if !choose || (isAdmin() && !payee.fits.length)}<a href="/c/{cid}/suppliers">{t('spay.add_bank')}</a>{/if}
 											</span>
+											{#if choose}<span class="small muted">{t(isAdmin() ? 'spay.payee_admin' : 'spay.payee_ask_admin')}</span>{/if}
 										{/if}
 									</span>
 									<span class="num strong">{money(b.amount, b.currency)}</span>
 								</label>
+								{#if choose && isAdmin() && payee.fits.length}
+									<div class="payee-pick"><PayeePicker {cid} billId={b.id} fits={payee.fits} onsaved={loadBills} /></div>
+								{/if}
 							</li>
 						{/each}
 					</ul>
@@ -390,6 +402,16 @@
 	.pick.off {
 		cursor: default;
 		opacity: 0.75;
+	}
+	/* Under the bill's text: the list item's padding, the checkbox and the gap. */
+	.payee-pick {
+		padding-block: 0 14px;
+		padding-inline: calc(var(--s2) + 24px) var(--s2);
+	}
+	@media (min-width: 640px) {
+		.payee-pick {
+			padding-inline: 52px 28px;
+		}
 	}
 	.facts {
 		display: grid;

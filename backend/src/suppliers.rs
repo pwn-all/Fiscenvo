@@ -1,11 +1,13 @@
 //! Supplier profiles (docs/SUPPLIERS.md): the payee details supplier payments need (IBAN, BIC) and the anchor
 //! of a supplier portal link. Orders and purchases keep their own copy of the supplier, as before; a profile is
-//! found for them by TRN, else by name (`same`).
+//! found for an order by TRN, else by name (`same`). A bill is linked to its profile once (`ExpenseData::
+//! supplier_id`, `link_to`): payments, remittance advice and the portal follow that link only, so no profile edit
+//! moves a bill to other bank details.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, routing::get, routing::put};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -15,6 +17,7 @@ use uuid::Uuid;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::registry::Rotated;
+use crate::supplier_payments::BillRow;
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, purchasing, rfc3339};
 
@@ -120,12 +123,15 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Profile> {
 }
 
 pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Profile>> {
-    // Oldest first: a document two profiles match keeps the one it had (`find`), a newer one cannot take it over.
+    profiles_in(&st.db, ctx).await
+}
+
+pub async fn profiles_in<'e>(db: impl sqlx::PgExecutor<'e>, ctx: &CompanyCtx) -> AppResult<Vec<Profile>> {
     let rows = sqlx::query(
         "SELECT id, data, created_at, updated_at FROM suppliers WHERE company_id = $1 ORDER BY created_at, id",
     )
     .bind(ctx.id)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
 }
@@ -145,6 +151,89 @@ pub fn find<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'a
     all.iter().find(|p| p.data.is(trn, name))
 }
 
+/// The profile a bill is linked to when nobody chose one: the one that fits it (`is`), none when several do (one
+/// by TRN and another by name, or several of its name and a bill without a TRN): an admin chooses then.
+fn payee<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'a Profile> {
+    let mut fit = all.iter().filter(|p| p.data.is(trn, name));
+    fit.next().filter(|_| fit.next().is_none())
+}
+
+/// Links a bill saved with a new supplier to its profile: the one chosen (`supplier_id`, which must be that
+/// supplier's: `422 supplier_id: invalid`), else `payee`.
+pub fn link_to(all: &[Profile], d: &mut crate::expenses::ExpenseData) -> AppResult<()> {
+    let (trn, name) = (d.supplier_trn.as_deref(), d.supplier_name.as_str());
+    d.supplier_id = match d.supplier_id {
+        Some(id) => Some(
+            all.iter()
+                .find(|p| p.id == id && p.data.is(trn, name))
+                .ok_or_else(|| AppError::field("supplier_id", "invalid"))?
+                .id,
+        ),
+        None => payee(all, trn, name).map(|p| p.id),
+    };
+    Ok(())
+}
+
+/// `link_to` inside the transaction that inserts the bill.
+pub async fn link_new(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    d: &mut crate::expenses::ExpenseData,
+) -> AppResult<()> {
+    link_to(&profiles_in(conn, ctx).await?, d)
+}
+
+/// The company's supplier lease: profile saves, deletes and bill links happen one at a time.
+async fn lock(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<crate::Lease>> {
+    crate::try_lock(&st.db, &format!("suppliers:{}", ctx.id)).await
+}
+
+async fn locked(st: &AppState, ctx: &CompanyCtx) -> AppResult<crate::Lease> {
+    lock(st, ctx).await?.ok_or_else(|| AppError::conflict("conflict", "Another supplier is being saved; retry"))
+}
+
+/// Open bills (`rows`, read before the profiles) without a profile yet, from before links or from before their
+/// supplier had one, are linked to `payee` now, once and audited; a bill changed since it was read waits for the
+/// next time. Under the lease: `held` by a profile save, else taken here if free (if not, they stay unlinked and
+/// unpayable until then); a viewer's reads link nothing. Returns whether any was linked.
+pub async fn link_bills(st: &AppState, ctx: &CompanyCtx, rows: &[BillRow], held: bool) -> AppResult<bool> {
+    if ctx.role < Role::Accountant {
+        return Ok(false);
+    }
+    let open: Vec<&BillRow> = rows.iter().filter(|b| b.state != "paid" && b.e.data.supplier_id.is_none()).collect();
+    let fits = |all: &[Profile]| {
+        open.iter()
+            .filter_map(|b| payee(all, b.e.data.supplier_trn.as_deref(), &b.e.data.supplier_name).map(|p| (*b, p.id)))
+            .collect::<Vec<_>>()
+    };
+    if open.is_empty() || (!held && fits(&load_all(st, ctx).await?).is_empty()) {
+        return Ok(false);
+    }
+    let lease = match held {
+        true => None,
+        false => match lock(st, ctx).await? {
+            Some(l) => Some(l),
+            None => return Ok(false),
+        },
+    };
+    let done = async {
+        let mut linked = false;
+        for (b, supplier) in fits(&load_all(st, ctx).await?) {
+            if crate::expenses::set_supplier(st, ctx, b.e.id, Some(supplier), b.e.updated_at).await? {
+                ctx.audit(&st.db, "expense.supplier_linked", json!({ "expense_id": b.e.id, "supplier_id": supplier }))
+                    .await;
+                linked = true;
+            }
+        }
+        Ok(linked)
+    }
+    .await;
+    if let Some(l) = lease {
+        l.release().await;
+    }
+    done
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -153,6 +242,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/suppliers", get(list).post(create))
         .route("/api/companies/{cid}/suppliers/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/expenses/{id}/supplier", put(relink))
 }
 
 /// Profiles, then the suppliers of orders and purchases that have none yet (`id: null`).
@@ -191,10 +281,10 @@ async fn read(
         .filter(|o| d.is(o.doc.input.supplier.trn.as_deref(), &o.doc.input.supplier.name))
         .map(|o| o.summary())
         .collect();
-    let bills: Vec<Value> = crate::supplier_payments::bills(&st, &ctx)
+    let bills: Vec<Value> = crate::supplier_payments::linked_bills(&st, &ctx)
         .await?
         .iter()
-        .filter(|b| d.is(b.e.data.supplier_trn.as_deref(), &b.e.data.supplier_name))
+        .filter(|b| b.e.data.supplier_id == Some(id))
         .map(|b| b.to_json())
         .collect();
     Ok(Json(json!({ "supplier": p.to_json(), "orders": orders, "bills": bills })))
@@ -211,13 +301,13 @@ async fn create(
     data.validate()?;
     crate::custom_fields::check(&st, &ctx, "supplier", None, &mut data.custom_fields).await?;
     // One profile per supplier: two creations at once would both pass the lookup below.
-    let lease = crate::try_lock(&st.db, &format!("suppliers:{}", ctx.id))
-        .await?
-        .ok_or_else(|| AppError::conflict("conflict", "Another supplier is being saved; retry"))?;
+    let lease = locked(&st, &ctx).await?;
     let done = async {
         if let Some(p) = find(&load_all(&st, &ctx).await?, data.trn.as_deref(), &data.name) {
             return Ok((StatusCode::OK, Json(p.to_json())).into_response());
         }
+        // Bills from before links keep the profile they have now (the new one could make theirs ambiguous).
+        link_bills(&st, &ctx, &crate::supplier_payments::bills(&st, &ctx).await?, true).await?;
         let id = Uuid::now_v7();
         let mut tx = ctx.begin(&st.db).await?;
         let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
@@ -240,8 +330,8 @@ async fn create(
 
 /// Saves the profile. Bank details are where supplier payments go: replacing an IBAN or BIC already on file
 /// (a classic fraud: "our bank details changed") needs an admin, and every change is audited. So does another
-/// TRN or name on a profile with bank details: documents it no longer matches would go to a new profile. No
-/// TRN or name change may move an open bill to another profile (`409 supplier_bills`).
+/// TRN or name on a profile with bank details: the bills saved from then on find it by them. Bills linked to it
+/// stay linked (`link_bills` first links those from before links).
 async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -251,105 +341,121 @@ async fn update(
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
-    let old = load(&st, &ctx, id).await?;
-    let replaced = |a: &Option<String>, b: &Option<String>| a.is_some() && a != b;
-    let bank_changed = old.data.iban != data.iban || old.data.bic != data.bic;
-    let renamed = old.data.trn != data.trn || old.data.name.to_lowercase() != data.name.to_lowercase();
-    if replaced(&old.data.iban, &data.iban) || replaced(&old.data.bic, &data.bic) || (old.data.has_bank() && renamed) {
-        ctx.require(Role::Admin)?;
-    }
-    let all = load_all(&st, &ctx).await?;
-    if find(&all, data.trn.as_deref(), &data.name).is_some_and(|p| p.id != id) {
-        return Err(AppError::field("name", "taken"));
-    }
-    // Another TRN or name on a profile without bank details (an accountant's edit) makes it a new profile: it
-    // comes after every profile already there, so it never takes another's documents (`find`). One with bank
-    // details (an admin's edit) keeps its place, so it never loses its documents to a newer one.
-    let newest = renamed && !old.data.has_bank();
-    if renamed {
-        ensure_bills_stay(&st, &ctx, &all, id, Some((&data, newest))).await?;
-    }
-    let fields = crate::custom_fields::check(&st, &ctx, "supplier", Some(id), &mut data.custom_fields).await?;
-    let mut tx = ctx.begin(&st.db).await?;
-    let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
-        "UPDATE suppliers SET data = $3, updated_at = now(), created_at = CASE WHEN $4 THEN now() ELSE created_at END \
-         WHERE id = $1 AND company_id = $2 RETURNING created_at, updated_at",
-    )
-    .bind(id)
-    .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "suppliers", id, &data))
-    .bind(newest)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(AppError::not_found)?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "supplier.updated", json!({ "supplier_id": id, "bank_details_changed": bank_changed })).await;
-    crate::rules::emit(&st, ctx.id, "supplier", id, "updated", &fields, &[]).await;
-    Ok(Json(Profile { id, data, created_at, updated_at }.to_json()))
-}
-
-/// Whoever edits or deletes profile `id` (`next`: its new details, and whether it moves after every other; `None`:
-/// deleted): no open bill may change profile, so none is paid to other bank details than it had
-/// (`409 supplier_bills`). A bill no profile matches any more cannot be paid at all.
-async fn ensure_bills_stay(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    all: &[Profile],
-    id: Uuid,
-    next: Option<(&SupplierData, bool)>,
-) -> AppResult<()> {
-    let mut order: Vec<(Uuid, &SupplierData)> = Vec::new();
-    for p in all {
-        match next {
-            _ if p.id != id => order.push((p.id, &p.data)),
-            Some((d, false)) => order.push((id, d)),
-            _ => {}
+    let lease = locked(&st, &ctx).await?;
+    let done = async {
+        let old = load(&st, &ctx, id).await?;
+        let replaced = |a: &Option<String>, b: &Option<String>| a.is_some() && a != b;
+        let bank_changed = old.data.iban != data.iban || old.data.bic != data.bic;
+        let renamed = old.data.trn != data.trn || old.data.name.to_lowercase() != data.name.to_lowercase();
+        if replaced(&old.data.iban, &data.iban)
+            || replaced(&old.data.bic, &data.bic)
+            || (old.data.has_bank() && renamed)
+        {
+            ctx.require(Role::Admin)?;
         }
+        if load_all(&st, &ctx).await?.iter().any(|p| p.id != id && p.data.is(data.trn.as_deref(), &data.name)) {
+            return Err(AppError::field("name", "taken"));
+        }
+        link_bills(&st, &ctx, &crate::supplier_payments::bills(&st, &ctx).await?, true).await?;
+        let fields = crate::custom_fields::check(&st, &ctx, "supplier", Some(id), &mut data.custom_fields).await?;
+        let mut tx = ctx.begin(&st.db).await?;
+        let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+            "UPDATE suppliers SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 \
+             RETURNING created_at, updated_at",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "suppliers", id, &data))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+        tx.commit().await?;
+        ctx.audit(&st.db, "supplier.updated", json!({ "supplier_id": id, "bank_details_changed": bank_changed })).await;
+        Ok((fields, Profile { id, data, created_at, updated_at }))
     }
-    if let Some((d, true)) = next {
-        order.push((id, d));
-    }
-    let moved = crate::supplier_payments::bills(st, ctx).await?.iter().filter(|b| b.state != "paid").any(|b| {
-        let (trn, name) = (b.e.data.supplier_trn.as_deref(), b.e.data.supplier_name.as_str());
-        let before = find(all, trn, name).map(|p| p.id);
-        let after = order.iter().find(|(_, d)| d.is(trn, name)).map(|(p, _)| *p);
-        before.is_some() && after.is_some_and(|p| Some(p) != before)
-    });
-    if moved {
-        return Err(AppError::conflict(
-            "supplier_bills",
-            "Open bills of this or another supplier profile would change profile: change their supplier first",
-        ));
-    }
-    Ok(())
+    .await;
+    lease.release().await;
+    let (fields, p) = done?;
+    crate::rules::emit(&st, ctx.id, "supplier", id, "updated", &fields, &[]).await;
+    Ok(Json(p.to_json()))
 }
 
 /// Deletes the profile and its portal link. Orders, bills and payment batches keep their own copies. A profile
-/// with bank details needs an admin: deleting and adding it again would replace them (`update`). Neither may
-/// hand an open bill to another profile (`ensure_bills_stay`).
+/// with bank details needs an admin: deleting and adding it again would replace them (`update`). One with open
+/// bills linked to it stays (`409 supplier_bills`): they are paid to it.
 async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    if load(&st, &ctx, id).await?.data.has_bank() {
-        ctx.require(Role::Admin)?;
+    let lease = locked(&st, &ctx).await?;
+    let done = async {
+        if load(&st, &ctx, id).await?.data.has_bank() {
+            ctx.require(Role::Admin)?;
+        }
+        let mut rows = crate::supplier_payments::bills(&st, &ctx).await?;
+        if link_bills(&st, &ctx, &rows, true).await? {
+            rows = crate::supplier_payments::bills(&st, &ctx).await?;
+        }
+        if rows.iter().any(|b| b.state != "paid" && b.e.data.supplier_id == Some(id)) {
+            return Err(AppError::conflict(
+                "supplier_bills",
+                "Open bills are paid to this supplier profile: pay them, or have an admin link them to another first",
+            ));
+        }
+        // Its answers and the invoices it sent through its portal are kept before the link goes with the profile.
+        crate::supplier_portal::apply_answers(&st, &ctx).await?;
+        crate::supplier_portal::open_uploads(&st, &ctx).await?;
+        let done = sqlx::query("DELETE FROM suppliers WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .execute(&st.db)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Err(AppError::not_found());
+        }
+        ctx.audit(&st.db, "supplier.deleted", json!({ "supplier_id": id })).await;
+        Ok(StatusCode::NO_CONTENT)
     }
-    ensure_bills_stay(&st, &ctx, &load_all(&st, &ctx).await?, id, None).await?;
-    // Its answers and the invoices it sent through its portal are kept before the link goes with the profile.
-    crate::supplier_portal::apply_answers(&st, &ctx).await?;
-    crate::supplier_portal::open_uploads(&st, &ctx).await?;
-    let done = sqlx::query("DELETE FROM suppliers WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&st.db)
-        .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::not_found());
+    .await;
+    lease.release().await;
+    done
+}
+
+#[derive(Deserialize)]
+struct RelinkIn {
+    supplier_id: Uuid,
+}
+
+/// An admin links a bill to another supplier profile: the one way a linked bill's payee changes. Audited with
+/// both profiles; a batch that already holds the bill is made again (`batch_changed`).
+async fn relink(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<RelinkIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let lease = locked(&st, &ctx).await?;
+    let done = async {
+        let e = crate::expenses::load_one(&st, &ctx, id).await?;
+        load(&st, &ctx, req.supplier_id).await.map_err(|_| AppError::field("supplier_id", "invalid"))?;
+        if !crate::expenses::set_supplier(&st, &ctx, id, Some(req.supplier_id), e.updated_at).await? {
+            return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
+        }
+        ctx.audit(
+            &st.db,
+            "expense.supplier_changed",
+            json!({ "expense_id": id, "from": e.data.supplier_id, "to": req.supplier_id }),
+        )
+        .await;
+        Ok(())
     }
-    ctx.audit(&st.db, "supplier.deleted", json!({ "supplier_id": id })).await;
-    Ok(StatusCode::NO_CONTENT)
+    .await;
+    lease.release().await;
+    done?;
+    Ok(Json(crate::expenses::to_json(&crate::expenses::load_one(&st, &ctx, id).await?)))
 }
 
 #[cfg(test)]

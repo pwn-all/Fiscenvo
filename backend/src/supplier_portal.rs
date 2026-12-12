@@ -99,7 +99,7 @@ async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
         seller: ctx.profile(&st.db).await?,
         logo: sales::company_logo(st, ctx).await?,
         orders: purchasing::load_all(st, ctx).await?,
-        bills: supplier_payments::bills(st, ctx).await?,
+        bills: supplier_payments::linked_bills(st, ctx).await?,
         batches: supplier_payments::load_batches(st, ctx).await?,
     })
 }
@@ -147,7 +147,7 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
     let bills: Vec<Value> = b
         .bills
         .iter()
-        .filter(|r| mine(r.e.data.supplier_trn.as_deref(), &r.e.data.supplier_name))
+        .filter(|r| r.e.data.supplier_id == Some(p.id))
         .map(|r| {
             let state = if r.state == "scheduled" { "unpaid" } else { r.state }; // a batch not sent is not news to them
             json!({ "id": r.e.id, "number": r.e.data.document_number, "date": r.e.data.date, "due_date": r.due,
@@ -159,7 +159,7 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
     for batch in b.batches.iter().filter(|x| matches!(x.status.as_str(), "sent" | "paid")) {
         for t in supplier_payments::transfers(&batch.data.items) {
             let first = t.items[0];
-            if first.supplier_id != Some(p.id) && !mine(first.supplier_trn.as_deref(), &first.supplier_name) {
+            if first.supplier_id != Some(p.id) {
                 continue;
             }
             let items: Vec<Value> = t

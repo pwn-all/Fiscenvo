@@ -14,13 +14,32 @@ Bank details are where supplier payments go. **Replacing** an IBAN or BIC alread
 accountant may add them), because "our bank details changed" is the classic supplier-payment fraud; every
 change is audited (`supplier.updated` with `bank_details_changed`, ids only). The ways round it need an admin
 too: **deleting** a profile with bank details (and adding it again with others), and another **TRN or name** on
-one (its documents would no longer find it, and a new profile would take them). When two profiles match a
-document (one by TRN, the other by name), the older one is its supplier. A profile without bank details given
-another TRN or name counts as new there, so it never takes over the documents of a profile already on file; one
-with bank details (an admin's edit) keeps its place, so a newer profile never takes its documents. No TRN or name
-change and no deletion, whoever makes it, may move an open bill to another profile (`409 supplier_bills`): a bill
-is paid to the bank details it had. Change the bill's supplier first (for example give it its supplier's TRN);
-then the profile can be renamed or deleted.
+one (the bills saved from then on find it by them). Two profiles never share a TRN, nor a name where one of them
+has no TRN (`422 name: taken`).
+
+**Every bill is linked to one profile**, and is paid to that profile's bank details only: payment batches,
+remittance advice and the supplier portal follow the link and never look the supplier up again. The link is
+set when the bill is saved (entered by hand, from an incoming e-invoice or the supplier portal, a scanned
+document, a purchase order, an import): the profile chosen (`supplier_id`, which must be that supplier's), else
+the one profile that fits it (the same TRN where both have one, else the same name). When several fit (one by
+TRN and another by name, or profiles of one name with different TRNs and a bill without a TRN), none is chosen
+for it: an admin links it. Editing the bill's supplier (another TRN or name) links it again the same way;
+nothing else does:
+
+- renaming a profile, giving it another TRN, or adding a profile of the same name never moves a bill;
+- a profile with open bills linked to it cannot be deleted (`409 supplier_bills`): pay them, or have an admin
+  link them to another profile first. A bill whose profile is gone all the same (it was paid then and its
+  payment was undone since, or it was saved while the profile was being deleted) is paid to nobody until an
+  admin links it;
+- **an admin** links a bill to another profile (`PUT /expenses/:id/supplier`), audited
+  (`expense.supplier_changed` with both profiles); a batch already holding the bill must be made again. The
+  bills to pay of a new batch, and the purchase itself, offer an admin or the owner the profiles that fit a bill
+  without one (or whose profile was deleted); other members see that an admin chooses.
+
+Bills saved before links existed, and bills whose supplier had no profile then, are linked the first time they
+are needed (the bills to pay, a batch, the supplier's page or portal, a profile saved or deleted), by the rule
+above, once and audited (`expense.supplier_linked`); until then they cannot be paid. Profile saves, deletes and
+these links take the company's supplier lease, one at a time (`409 conflict`: retry).
 
 ## Supplier portal
 
@@ -29,8 +48,8 @@ without an account and sees, in English or Arabic, on a phone or a desktop:
 
 - the **purchase orders** you sent it (not drafts), with their lines and totals, to **acknowledge** or
   **reject** once each, with an optional note (a delivery date, a reason);
-- its **bills** (approved purchases from it) with their payment state: unpaid (with the due date), payment in
-  progress (in a batch sent to the bank) or paid (with the date);
+- its **bills** (approved purchases linked to its profile) with their payment state: unpaid (with the due
+  date), payment in progress (in a batch sent to the bank) or paid (with the date);
 - **remittance advice** of the payment batches that paid it: reference, requested date, amount and the
   invoices each payment covers;
 - **Send invoice** on an open order (sent, partly or fully received, not billed): a PDF or a PINT AE XML
@@ -178,8 +197,9 @@ or name to a profile with them: admin):
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/suppliers` | – | profiles and suppliers of orders and purchases without one (`id: null`), `{ id, name, trn, email, country, iban, bic, portal }[]` |
 | POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields? }` | `201` profile, or `200` the existing profile of that supplier |
-| GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (bills with `state`, `due_date`, `paid_at`, `batch`) |
-| PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204`. `422 name: taken` (another profile of that supplier), `409 supplier_bills` (a TRN or name change, or the deletion, would move an open bill to another profile) |
+| GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (orders by TRN, else name; the bills linked to it, with `state`, `due_date`, `paid_at`, `batch`) |
+| PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204`. `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
+| PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin. The expense with its new link; `422 supplier_id: invalid`, `409 expense_changed` |
 
 Supplier portal (owner, admin, accountant; tokens need `full` to email or revoke):
 
@@ -212,7 +232,7 @@ the rules):
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/payment-batches` | – | `{ batches: Batch[], settings }` |
-| GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id`, `iban`, `ready`) |
+| GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id` the bill is linked to, its `iban`, `ready`) |
 | POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note? }` | `201 Batch` with `items`; `422 expense_ids.N: no_iban \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |

@@ -9,6 +9,7 @@ import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice }
 import { expiryState, lotsLeft, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
+import { payeeOf } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
@@ -345,6 +346,17 @@ test('licence reminder: from 3 months before expiry, stages for re-showing, gone
 	assert.equal(late?.code, 'licence_expired');
 	assert.equal(late?.tone, 'danger');
 	assert.equal(late?.href, '/x');
+});
+
+test('suppliers: a bill\'s payee is its linked profile; otherwise the profiles that fit it (TRN, else name)', () => {
+	const p = (id: string, name: string, trn: string | null) => ({ id, name, trn, email: null, country: 'AE', iban: null, bic: null });
+	const all = [p('a', 'Alpha Paper', '100444555600003'), p('b', 'Alpha Paper', '100444555800003'), p('c', 'Beta', null)];
+	const bill = (supplier_id: string | null, supplier_trn: string | null = null) => ({ supplier_name: ' alpha paper ', supplier_trn, supplier_id });
+	assert.deepEqual(payeeOf(all, bill('a')), { linked: true, dangling: false, fits: [] });
+	assert.deepEqual(payeeOf(all, bill(null)).fits.map((x) => x.id), ['a', 'b'], 'no TRN on the bill: by name');
+	assert.deepEqual(payeeOf(all, bill(null, '100444555800003')).fits.map((x) => x.id), ['b'], 'both have one: by TRN');
+	const gone = payeeOf(all, bill('deleted'));
+	assert.deepEqual([gone.linked, gone.dangling, gone.fits.length], [false, true, 2]);
 });
 
 test('inventory: reorder suggestions grouped by supplier, unassigned last; low-stock notice per day', () => {

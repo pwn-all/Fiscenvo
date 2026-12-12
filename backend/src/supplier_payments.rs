@@ -236,6 +236,17 @@ pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
         .collect())
 }
 
+/// `bills`, once open bills without a supplier profile were linked to theirs (`suppliers::link_bills`).
+pub async fn linked_bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
+    let rows = bills(st, ctx).await?;
+    if suppliers::link_bills(st, ctx, &rows, false).await? { bills(st, ctx).await } else { Ok(rows) }
+}
+
+/// The profile a bill is linked to.
+fn profile_of<'a>(profiles: &'a [suppliers::Profile], e: &StoredExpense) -> Option<&'a suppliers::Profile> {
+    profiles.iter().find(|p| Some(p.id) == e.data.supplier_id)
+}
+
 // ---------------------------------------------------------------------------
 // Batches
 // ---------------------------------------------------------------------------
@@ -276,20 +287,17 @@ pub struct BatchData {
 }
 
 impl Item {
-    /// Whether the bill is still what this item pays: approved, owing this amount in the batch currency, to this
-    /// supplier. An edit since (another supplier or amount, sent back for approval) would pay the wrong one.
+    /// Whether the bill is still what this item pays: approved, owing this amount in the batch currency, linked
+    /// to this supplier profile. An edit since (another supplier or amount, sent back for approval, an admin's new
+    /// link) would pay the wrong one.
     pub fn pays(&self, e: &StoredExpense, currency: &str) -> bool {
         let d = &e.data;
         e.approval.is_none()
             && !d.credit_note
             && d.currency == currency
             && payable(e) == self.amount
-            && suppliers::same(
-                self.supplier_trn.as_deref(),
-                &self.supplier_name,
-                d.supplier_trn.as_deref(),
-                &d.supplier_name,
-            )
+            && d.supplier_id.is_some()
+            && d.supplier_id == self.supplier_id
     }
 }
 
@@ -723,16 +731,16 @@ async fn due_bills(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<
         .as_deref()
         .map(|d| v::parse_date(d).ok_or_else(|| AppError::field("due_by", "invalid_date")))
         .transpose()?;
+    let rows = linked_bills(&st, &ctx).await?;
     let profiles = suppliers::load_all(&st, &ctx).await?;
-    let rows: Vec<Value> = bills(&st, &ctx)
-        .await?
+    let rows: Vec<Value> = rows
         .iter()
         .filter(|b| b.e.data.currency == a.currency && matches!(b.state, "unpaid" | "scheduled" | "in_progress"))
         .filter(|b| due_by.is_none_or(|by| b.due.as_deref().and_then(v::parse_date).is_none_or(|d| d <= by)))
         .map(|b| {
-            let p = suppliers::find(&profiles, b.e.data.supplier_trn.as_deref(), &b.e.data.supplier_name);
+            let p = profile_of(&profiles, &b.e);
             let mut o = b.to_json();
-            o["supplier_id"] = json!(p.map(|p| p.id));
+            o["supplier_id"] = json!(b.e.data.supplier_id);
             o["iban"] = json!(p.and_then(|p| p.data.iban.clone()));
             o["ready"] =
                 json!(b.state == "unpaid" && p.is_some_and(|p| p.data.iban.is_some()) && b.amount > Decimal::ZERO);
@@ -777,7 +785,7 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     if a.iban.is_none() {
         e.add("account_id", "no_iban"); // the debtor account of the file
     }
-    let rows: HashMap<Uuid, BillRow> = bills(st, ctx).await?.into_iter().map(|b| (b.e.id, b)).collect();
+    let rows: HashMap<Uuid, BillRow> = linked_bills(st, ctx).await?.into_iter().map(|b| (b.e.id, b)).collect();
     let profiles = suppliers::load_all(st, ctx).await?;
     let mut items = Vec::new();
     // One transfer per supplier account, numbered in the order of the request.
@@ -791,7 +799,7 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
             e.add(f, "not_payable");
             continue;
         };
-        let p = suppliers::find(&profiles, b.e.data.supplier_trn.as_deref(), &b.e.data.supplier_name);
+        let p = profile_of(&profiles, &b.e);
         let code = match (b.state, p.and_then(|p| p.data.iban.clone())) {
             ("unpaid", _) if b.e.data.currency != a.currency => Some("currency"),
             ("unpaid", _) if b.amount <= Decimal::ZERO => Some("not_payable"),
@@ -939,19 +947,17 @@ async fn debtor(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Debtor>
     Ok(Debtor { name: a.name, iban, bic: a.bic })
 }
 
-/// Before the first file: every bill is still what the batch pays (`Item::pays`) and its supplier's profile
-/// still has the bank details the batch pays to. An edit since would pay the wrong amount or payee: cancel the
-/// batch and make a new one.
+/// Before the first file: every bill is still what the batch pays (`Item::pays`) and the profile it is linked
+/// to still has the bank details the batch pays to. An edit since would pay the wrong amount or payee: cancel
+/// the batch and make a new one.
 async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
     let rows: HashMap<Uuid, BillRow> = bills(st, ctx).await?.into_iter().map(|r| (r.e.id, r)).collect();
     let profiles = suppliers::load_all(st, ctx).await?;
     let stale = b.data.items.iter().any(|i| {
         rows.get(&i.expense_id).is_none_or(|r| {
-            let p = suppliers::find(&profiles, r.e.data.supplier_trn.as_deref(), &r.e.data.supplier_name);
             !i.pays(&r.e, &b.data.currency)
-                || p.is_none_or(|p| {
-                    Some(p.id) != i.supplier_id || p.data.iban.as_ref() != Some(&i.iban) || p.data.bic != i.bic
-                })
+                || profile_of(&profiles, &r.e)
+                    .is_none_or(|p| p.data.iban.as_ref() != Some(&i.iban) || p.data.bic != i.bic)
         })
     });
     if stale {

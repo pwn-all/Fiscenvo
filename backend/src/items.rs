@@ -939,14 +939,18 @@ type Layers = VecDeque<(Option<Uuid>, Decimal)>;
 
 /// Which units of the landed costs' receipts are where, first in, first out, like the remaining valuation layers
 /// a landed cost is applied to elsewhere: per place (a location, or a transfer in transit) with what it gave out
-/// without having it (`short`, settled by the next units in); a transfer carries the units it takes. Sales and
-/// deliveries keep their units, latest last, so a customer return brings back the units sold last; the day's
-/// returns come back after its sales (they sort before them). Write-offs, assemblies and transfers never come back.
+/// without having it (one debt per outflow, oldest first); a transfer carries the units it takes. Units given out
+/// short carry their debt's id until the next units in fill it, and are those units from then on wherever they
+/// went (sold, sent elsewhere): a backorder filled by a receipt and returned brings back that receipt's units.
+/// Sales and deliveries keep their units, latest last, so a customer return brings back the units sold last; the
+/// day's returns come back after its sales (they sort before them). Write-offs, assemblies and transfers never
+/// come back.
 #[derive(Default)]
 struct Fifo {
-    places: BTreeMap<Uuid, (Layers, Decimal)>,
+    places: BTreeMap<Uuid, (Layers, Layers)>,
     sold: Layers,
     returns: Vec<(Date, Uuid, Decimal)>,
+    debts: u128,
 }
 
 fn push(list: &mut Layers, tag: Option<Uuid>, n: Decimal) {
@@ -980,29 +984,65 @@ impl Fifo {
         let (units, short) = self.places.entry(place).or_default();
         let (mut out, missing) = pop(units, q, false);
         if missing > Decimal::ZERO {
-            *short += missing;
-            out.push((None, missing));
+            self.debts += 1;
+            let debt = Some(Uuid::from_u128(self.debts)); // never a receipt's id (those are v7)
+            short.push_back((debt, missing));
+            out.push((debt, missing));
         }
         out
     }
 
-    fn put(&mut self, place: Uuid, units: Vec<(Option<Uuid>, Decimal)>) {
+    fn put(&mut self, place: Uuid, mut units: Vec<(Option<Uuid>, Decimal)>) {
         let (list, short) = self.places.entry(place).or_default();
+        // Its own units given out short coming back (a return, a transfer back) cancel their debt.
+        for (tag, n) in &mut units {
+            if let Some(d) = short.iter_mut().find(|d| d.0 == *tag) {
+                let c = d.1.min(*n);
+                (d.1, *n) = (d.1 - c, *n - c);
+            }
+        }
+        short.retain(|d| d.1 > Decimal::ZERO);
+        let mut filled = Vec::new();
         for (tag, n) in units {
-            let settled = n.min(*short);
-            *short -= settled;
-            if n > settled {
-                push(list, tag, n - settled);
+            let (debts, rest) = pop(short, n, false);
+            filled.extend(debts.into_iter().map(|(debt, k)| (debt, tag, k)));
+            if rest > Decimal::ZERO {
+                push(list, tag, rest);
+            }
+        }
+        for (debt, tag, k) in filled {
+            self.retag(debt, tag, k);
+        }
+    }
+
+    /// `k` units given out short under `debt` are `tag`'s units, wherever they are now.
+    fn retag(&mut self, debt: Option<Uuid>, tag: Option<Uuid>, mut k: Decimal) {
+        for list in std::iter::once(&mut self.sold).chain(self.places.values_mut().map(|(l, _)| l)) {
+            let mut i = 0;
+            while i < list.len() && k > Decimal::ZERO {
+                if list[i].0 == debt {
+                    let t = k.min(list[i].1);
+                    if t < list[i].1 {
+                        list[i].1 -= t;
+                        list.insert(i, (tag, t));
+                        i += 1;
+                    } else {
+                        list[i].0 = tag;
+                    }
+                    k -= t;
+                }
+                i += 1;
             }
         }
     }
 
-    /// Returns of an earlier day: the units sold last come back.
+    /// Returns of an earlier day: the units sold last come back, in the order they were sold.
     fn settle(&mut self, date: Date) {
         if self.returns.first().is_some_and(|r| r.0 < date) {
             for (_, place, q) in std::mem::take(&mut self.returns) {
                 let (mut units, missing) = pop(&mut self.sold, q, true);
                 units.push((None, missing));
+                units.reverse();
                 self.put(place, units);
             }
         }

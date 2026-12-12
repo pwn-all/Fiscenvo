@@ -939,6 +939,10 @@ type ExpenseInput = {
   // what the input tax is used for (TAX-FILING.md "Partial exemption"): "taxable" (default), "exempt"
   // (not recovered, part of the cost), "residual" (recovered at the VAT period's percentage)
   attribution?: "taxable" | "exempt" | "residual";
+  // the supplier profile a bill is paid to (SUPPLIERS.md): on create, one of this supplier's (else 422
+  // supplier_id: invalid); left out, the one profile that fits. Edits keep it, or link again when they change the
+  // supplier; an admin changes it with PUT /expenses/:id/supplier
+  supplier_id?: string;
 };
 type Expense = ExpenseInput & {
   id: string; created_at: string; updated_at: string; has_attachment: boolean; attachment_type?: string;
@@ -960,6 +964,7 @@ type Expense = ExpenseInput & {
 | GET / PUT / DELETE | `/api/companies/:cid/expenses/:id` | `ExpenseInput & { updated_at?, allow_duplicate? }` | `Expense` / `204`. `409 landed_cost`: an edit would leave less cost than the posted landed costs and billed receipts took (or make it capitalised or a credit note); cancel the landed costs first ([ITEMS.md](ITEMS.md#landed-costs)) |
 | PUT | `/api/companies/:cid/expenses/:id/attachment` | `{file: dataUrl \| null}` | `204` (png, jpeg, webp, pdf; max 5 MiB) |
 | GET | `/api/companies/:cid/expenses/:id/attachment` | – | file bytes |
+| PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin: `Expense` paid to another supplier profile ([SUPPLIERS.md](SUPPLIERS.md)) |
 | POST | `/api/companies/:cid/expenses/extract` | `{file: dataUrl}` | `{suggestion: Partial<ExpenseInput>, confidence: "high"\|"medium"\|"low", notes?: string}` |
 
 `extract` sends the image/PDF to the company's AI provider and returns a **suggestion only** (nothing is

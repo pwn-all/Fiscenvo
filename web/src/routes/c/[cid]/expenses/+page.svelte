@@ -3,17 +3,19 @@
 	import { page } from '$app/state';
 	import { del, get } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
 	import type { AiSettings, Expense } from '#lib/types.ts';
+	import { payeeOf, type Supplier } from '#lib/suppliers.ts';
 	import ExpenseForm from '#lib/components/ExpenseForm.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import History from '#lib/components/History.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
+	import PayeePicker from '#lib/components/PayeePicker.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let items = $state<Expense[] | null>(null);
@@ -23,6 +25,13 @@
 	let editing = $state<Expense | null>(null);
 	let open = $state(false);
 	let aiEnabled = $state(false);
+	let profiles = $state<Supplier[]>([]);
+	// A bill (paid later by transfer or cheque) an admin may link to the supplier profile it is paid to.
+	const payee = $derived(
+		editing && isAdmin() && !editing.credit_note && !['cash', 'card', 'credit_card', 'employee', 'marketplace'].includes(editing.payment_method ?? '')
+			? payeeOf(profiles, editing)
+			: null
+	);
 
 	async function load() {
 		error = '';
@@ -51,6 +60,14 @@
 	function edit(e: Expense | null) {
 		editing = e;
 		open = true;
+		if (e && isAdmin()) get<Supplier[]>(`/api/companies/${cid}/suppliers`).then((l) => (profiles = l.filter((s) => s.id)), () => {});
+	}
+
+	function relinked(e: Expense) {
+		const list = items ?? [];
+		const i = list.findIndex((x) => x.id === e.id);
+		if (i >= 0) items = list.with(i, e);
+		editing = e;
 	}
 
 	function saved(e: Expense) {
@@ -160,6 +177,12 @@
 			oncancel={() => (open = false)}
 			ondelete={editing && canWrite() && !editing.locked ? () => remove(editing!) : undefined}
 		/>
+		{#if editing && payee && !payee.linked && payee.fits.length}
+			<div class="card stack tight">
+				<p class="small muted">{t('spay.payee_admin')}</p>
+				<PayeePicker {cid} billId={editing.id} fits={payee.fits} onsaved={relinked} />
+			</div>
+		{/if}
 		{#if editing}<History {cid} kind="expenses" id={editing.id} />{/if}
 	{/key}
 </Modal>
