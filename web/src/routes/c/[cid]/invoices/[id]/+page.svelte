@@ -334,7 +334,8 @@
 
 	const canShare = typeof navigator !== 'undefined' && 'share' in navigator;
 
-	const fieldLabel = (path: string) => path.replace(/^lines\.(\d+)\./, (_, n) => `${t('ed.line_n', { n: Number(n) + 1 })} · `);
+	const fieldLabel = (path: string) =>
+		tc('fld', path) !== path ? tc('fld', path) : path.replace(/^lines\.(\d+)\./, (_, n) => `${t('ed.line_n', { n: Number(n) + 1 })} · `);
 	const einvClass: Record<string, string> = { not_sent: '', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
 	// A "submitted" without a provider reference never reached the provider (older versions): send it again.
 	const canSubmit = $derived(
@@ -344,7 +345,8 @@
 			!inv.b2c &&
 			(['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status) || (inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()))
 	);
-	const title = $derived(inv?.number ?? (inv?.kind === 'credit_note' ? t('ed.new_credit') : t('inv.draft_number')));
+	const title = $derived(inv?.number ?? (inv?.kind === 'credit_note' ? t('ed.new_credit') : inv?.kind === 'self_billed' ? t('sb.title') : t('inv.draft_number')));
+	const selfBilled = $derived(inv?.kind === 'self_billed');
 </script>
 
 <svelte:head><title>{title} · {t('app.name')}</title></svelte:head>
@@ -357,14 +359,14 @@
 	{:else}
 		<div class="page-head no-print">
 			<div class="stack tight">
-				<a href="/c/{cid}/invoices{inv.kind === 'credit_note' ? '?kind=credit_note' : ''}" class="small">← {t('inv.title')}</a>
+				<a href="/c/{cid}/invoices{inv.kind === 'invoice' ? '' : `?kind=${inv.kind}`}" class="small">← {t('inv.title')}</a>
 				<div class="row">
 					<h1 class="mono">{title}</h1>
 					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} debitNote={!!inv.debit_note} />
 					{#if inv.b2c}<span class="badge info">{t('b2c.badge')}</span>{/if}
 					{#if inv.imported_cutover}<span class="badge info" title={date(inv.imported_cutover)}>{t('mig.imported_badge')}</span>{/if}
 				</div>
-				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}</p>
+				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}{#if inv.principal} · {t('ag.principal')}: {inv.principal.name}{/if}</p>
 			</div>
 			<div class="row actions">
 				{#if inv.status === 'draft' && canWrite()}
@@ -443,7 +445,16 @@
 						</dl>
 					</section>
 
-					<SendShare {cid} kind="invoice" id={inv.id} number={inv.number ?? ''} customerEmail={inv.customer?.email ?? null} />
+					{#if selfBilled}
+						<!-- A purchase: paid and tracked through the expense it was booked as. -->
+						<section class="card stack tight">
+							<h2>{t('sb.booked')}</h2>
+							<p class="small muted">{t('sb.booked_hint')}</p>
+							{#if inv.expense_id}<a class="btn sm" href="/c/{cid}/expenses?open={inv.expense_id}">{t('sb.open_expense')}</a>{/if}
+						</section>
+					{:else}
+						<SendShare {cid} kind="invoice" id={inv.id} number={inv.number ?? ''} customerEmail={inv.customer?.email ?? null} />
+					{/if}
 
 					{#if inv.kind === 'invoice'}
 						{@const link = inv.online_payment?.active ? inv.online_payment : null}
@@ -485,6 +496,7 @@
 							</section>
 						{/if}
 					{/if}
+						{#if !selfBilled}
 						<section class="card stack tight">
 							<h2>{credit ? t('cr.title') : t('view.payments')}</h2>
 							{#each refunds.filter((r) => r.status !== 'refunded') as r (r.id)}
@@ -551,6 +563,7 @@
 								</div>
 							{/if}
 						</section>
+						{/if}
 				{/if}
 				<History {cid} kind="invoices" id={inv.id} />
 			</aside>

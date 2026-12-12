@@ -63,11 +63,12 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Line discounts | `discount_percent` | line `AllowanceCharge` reason 95 |
 | Seller not VAT registered | `vat_registered=false` | TIN as `PartyTaxScheme` (IBT-032), `480` documents |
 | Sale to a consumer (B2C) | customer kind `individual` without TRN, TIN or Peppol endpoint | not an e-invoice: a simplified tax invoice, see below |
+| Profit margin scheme | flag 3; purchase price per line; the user confirms the conditions | every line `N` at 5% with no VAT (ibr-116/108-ae), see below |
+| Disclosed agent billing | a principal (a customer with a TRN) | flag 6, Principal ID (BTAE-14) in `SellerSupplierParty`, see below |
+| Self-billing | `kind=self_billed`, a supplier with a recorded agreement | PINT AE Self-Billing: `selfbilling-1@ae-1`, `389`, supplier as seller, see below |
 
-**Not yet supported:** margin scheme (`N`), disclosed agent billing (principal ID), self-billing
-(`389`/`261`), document-level allowances and charges, attachments, and the Tax Data Document itself
-(the ASP produces it). The pre-issue check rejects these flags with a clear message, so no invalid
-document is produced.
+**Not yet supported:** self-billed credit notes (`261`), document-level allowances and charges,
+attachments, and the Tax Data Document itself (the ASP produces it).
 
 ## Sales to consumers (B2C)
 
@@ -101,6 +102,125 @@ not change an issued document, and a credit note takes the status of the invoice
 invoice must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`
 otherwise); a credit-note reference on an ordinary invoice is ignored. A simplified tax invoice is due on the date of supply (Art. 59(13)(a)),
 not within the 14 days of a full one.
+
+## Profit margin scheme
+
+Second-hand goods, antiques and collectors' items can be taxed on the margin instead of the price
+(Federal Decree-Law 8/2017 Art. 43; Executive Regulation, Cabinet Decision 52/2017 as amended by Cabinet
+Decision 100/2024, Art. 29). In the editor, **Profit margin scheme** turns it on for the whole invoice:
+
+- each line asks for the **purchase price per unit** (what was paid, plus purchase costs whose VAT could
+  not be recovered, Art. 29(5)); issuing is refused without it (`lines.N.purchase_price: required`), since
+  there is no margin to tax;
+- the margin is the selling price less the purchase price and is VAT-inclusive (Art. 29(4)), so the VAT
+  is 5/105 of it, per line; a line sold at a loss or at cost owes none, and losses are not set off
+  against other lines (FTA guide *Profit Margin Scheme*, VATGPM1, January 2026, section 4.3);
+- whether the goods qualify cannot be checked by the app. Art. 29(1)–(3) allows the scheme for
+  second-hand goods, antiques (over 50 years old) and collectors' items that were subject to VAT before,
+  bought from a non-registrant, from a seller who also used the scheme, or without recovering their
+  input tax (Art. 53 of the Executive Regulation), and only when no tax invoice showing VAT is issued
+  for the sale. The user ticks a confirmation with these conditions in plain words (`margin_confirmed`);
+  issuing is refused without it;
+- the document shows **no VAT amount** and says so (Art. 29(7): a tax invoice "that clearly states that
+  the Tax was charged with reference to the profit margin ... except the amount of Tax"). PDF and print
+  show the total only, with "Profit margin scheme: VAT is charged on the profit margin (Article 29 of
+  the Executive Regulation of Federal Decree-Law No. 8 of 2017); no VAT amount is shown." in English
+  and Arabic, and "Margin" in the VAT column;
+- XML: flag 3 (`00100000`), every line and the breakdown in category `N` ("Standard rate additional
+  VAT") at 5% with a VAT amount of 0, as the official sample *Margin scheme.xml* and rules ibr-116-ae,
+  ibr-108-ae, ibr-111-ae and ibr-105-ae require; the MoF guidelines (section 10.4, scenario 3) say the
+  VAT amount "should be 0" on the e-invoice;
+- the VAT on the margin is booked as output VAT and goes in box 1 of the return (see
+  [TAX-FILING.md](TAX-FILING.md#vat-201-prefill) and [LEDGER.md](LEDGER.md)). Goods bought for the scheme
+  are recorded as expenses with the treatment *Goods for the margin scheme* (`margin_goods`): their price
+  goes in box 9 without VAT. Telling the FTA that the scheme is used (Art. 43(1)) is done in the return
+  (VATGPM1 section 6.1): the return says when to answer Yes.
+
+A credit note copied from a margin-scheme invoice keeps the scheme, the purchase prices and the
+confirmation, so a full credit reverses the margin VAT exactly; for a partial credit edit the lines.
+
+## Disclosed agent billing
+
+An agent acting **in the name and on behalf of** a principal makes the principal's supply, not its own
+(Decree-Law Art. 9(1)); a registered agent may issue the tax invoice "as if that agent had made the
+supply", the principal then issuing none, if both keep each other's name, address and TRN (Executive
+Regulation Art. 59(11)). The MoF guidelines (section 10.4, scenario 6, e.g. an insurance broker collecting
+premiums) say the responsibility stays with the supplier and that the scenario does not apply to
+undisclosed agents, which act in their own name (Art. 9(2)) and invoice as ordinary sellers.
+
+In the editor, **Billing as a disclosed agent** asks for the principal: a customer record with a TRN.
+
+- The document is issued by us as seller (our name, address and TRN, as Art. 59(11) and PINT AE
+  require: rule ibr-176-ae forbids the seller's VAT identifier being the principal's), with flag 6
+  (`00000100`) and the principal's TRN as **Principal ID** (BTAE-14,
+  `cac:SellerSupplierParty/cac:Party/cac:PartyIdentification/cbc:ID`, ibr-137-ae, ibr-132-ae), as in the
+  official sample *Disclosed.agent.billing.xml*. Issuing is refused without the principal's TRN
+  (`principal.trn: required`) or with our own (`principal_id: invalid`).
+- PDF and print name the principal: "Issued as disclosed agent, in the name and on behalf of
+  <principal>, TRN …" in English and Arabic.
+- The sale and its VAT are the principal's: our books record what the buyer owes as due to the principal
+  (account 2050), not as sales or VAT, and our VAT return leaves the invoice out. Our commission is a
+  separate, ordinary invoice to the principal ([LEDGER.md](LEDGER.md#disclosed-agent-billing)).
+- Credit notes copied from it keep the principal.
+
+## Self-billing
+
+The buyer may raise the tax invoice for a supply it receives when it is a Registrant, the supplier and
+the buyer **agreed in writing** that the supplier will not issue tax invoices for these supplies, the
+invoice has every particular of a tax invoice and displays the words **"Tax Invoice raised by buyer"**
+(Executive Regulation Art. 59(9); the supplier's own invoice is then not a tax invoice, Art. 59(10)).
+The MoF guidelines (section 10.3) add that self-billing exists for tax invoices only, so the supplier
+must be registered for VAT, and that the buyer must be on the e-invoicing system.
+
+- **The agreement** is recorded on the supplier's customer record: *Self-billing agreement*, the date of
+  the written agreement (`self_billing_agreed`; a TRN is required with it). Keep the signed agreement.
+- **Invoices → Self-billed → New self-billed invoice** opens the editor with the supplier in place of the
+  customer (only suppliers with an agreement are listed). Issuing is refused without an agreement dated
+  on or before the invoice (`customer.self_billing_agreed: required` / `out_of_range`), without the
+  supplier's TRN, TIN and legal ID or our TRN, when no line is taxable (`lines: not_taxable`), for a
+  credit transfer (the payee's IBAN would be the supplier's, which the app does not keep:
+  `payment_means: requires_supplier_iban`), for reverse-charge lines and for flags other than summary
+  invoice and continuous supply.
+- **Numbering:** a series of its own, `SB-00001`, `SB-00002`, …
+- **XML:** PINT AE Self-Billing 1.0.5: `CustomizationID urn:peppol:pint:selfbilling-1@ae-1`, `ProfileID
+  urn:peppol:bis:selfbilling`, `InvoiceTypeCode 389`, the supplier as `AccountingSupplierParty` and us as
+  `AccountingCustomerParty` (BIS section 1.1: "The customer and invoice sender are the same entity"), as in
+  the official sample *Self Billing.xml*. It is submitted to our ASP like any e-invoice.
+- **Books:** it is our purchase. Issuing books it as an expense in the same step, exactly as a received
+  supplier e-invoice is converted ([INBOUND.md](INBOUND.md)), with the XML attached: input VAT (box 9),
+  the payable, the expense category suggested from the lines. Pay it and change its category on that
+  expense (*Open the purchase*). Self-billed invoices never appear among sales, receivables, payment
+  links, the customer portal or the sales VAT boxes.
+- PDF and print are headed by the supplier, billed to us, titled **Tax Invoice raised by buyer** /
+  فاتورة ضريبية صادرة عن المشتري.
+
+The assistant's `create_invoice_draft` tool takes `kind: "self_billed"`, `margin_scheme` (with
+`purchase_price` on lines) and `principal_id`; it only ever writes drafts, and the margin confirmation is
+given by the user before issuing.
+
+### Sources (checked 12 December 2026)
+
+- PINT AE Billing 1.0.5, <https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/>: BIS sections 1.5.1 (document
+  types 380/381/389/261/480/81) and 1.5.2 (transaction type flags); semantic model BTAE-02 and BTAE-14
+  ("In case of Disclosed Agent billing, provide the tax registration number (TRN) of the principal");
+  syntax binding of BTAE-14 (`cac:SellerSupplierParty`); code list AETaxCat (`N` Standard rate additional
+  VAT); jurisdiction Schematron rules ibr-102/105/108/111/114/115/116/137/157/176-ae; samples
+  *Margin scheme.xml* and *Disclosed.agent.billing.xml* in `resources.zip`.
+- PINT AE Self-Billing 1.0.5, <https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae-sb/>: BIS sections 1.1
+  (roles) and 5.1.1 (identifiers); Schematron rule ibr-cl-01 (389/480, 261/81); sample *Self Billing.xml*.
+- Ministry of Finance, *UAE Electronic Invoicing Guidelines* v2.1 (25 November 2026),
+  <https://mof.gov.ae/wp-content/uploads/2026/10/UAE-Electronic-Invoicing-Guidelines_En.pdf>: sections
+  6.2, 10.1, 10.3 and 10.4 (scenarios 3 margin scheme and 6 agent billing); *UAE Electronic Invoice
+  Mandatory Fields* v1.1 (28 October 2026).
+- Federal Decree-Law No. 8 of 2017 and its amendments, as published by the Ministry of Finance
+  (consolidated to Federal Decree-Law 16/2025, FTA copy of 28 November 2025): Art. 9 (supply via agent),
+  Art. 43 (profit margin).
+- Cabinet Decision No. 52 of 2017 and its amendments, as published by the Ministry of Finance (October
+  2026), <https://mof.gov.ae/wp-content/uploads/2026/10/Cabinet-Decision-No.-52-of-2017-of-the-Executive-Regulation-of-Federal-Decree-Law-No-8-of-2017-and-its-amendments_En.pdf>:
+  Art. 29 (profit margin scheme), Art. 59(9)–(11) (self-billing, agents).
+- FTA, *Profit Margin Scheme* VAT guide VATGPM1 (January 2026),
+  <https://tax.gov.ae/Datafolder/Files/Pdf/2026/Guide/Profit%20Margin-Scheme-EN-02-01-2026-re.pdf>:
+  sections 3.5, 4.3, 5.2 and 6 (return boxes 1 and 9, the scheme question).
 
 ## Reverse charge statement
 
@@ -162,15 +282,19 @@ Run the official artefacts against generated samples of every scenario:
 ./scripts/validate-pint-ae.sh
 # ok    credit-note.xml
 # ok    debit-note.xml
+# ok    disclosed-agent-invoice.xml
 # ok    export-invoice.xml
 # ok    foreign-currency-invoice.xml
+# ok    margin-scheme-invoice.xml
 # ok    out-of-scope-invoice.xml
 # ok    reverse-charge-invoice.xml
+# ok    self-billed-invoice.xml
 # ok    standard-invoice.xml
 ```
 
 The script downloads and caches the OASIS UBL 2.1 XSD, the OpenPeppol PINT AE 1.0.5 Schematron
-(`PINT-UBL-validation-preprocessed`, `PINT-jurisdiction-aligned-rules`) and Saxon-HE. It fails on any
+(`PINT-UBL-validation-preprocessed`, `PINT-jurisdiction-aligned-rules`; the PINT AE Self-Billing 1.0.5
+artefacts for self-billed documents) and Saxon-HE. It fails on any
 XSD error or any fatal assertion. CI runs it on every push.
 
 ## Connecting an ASP
@@ -231,6 +355,7 @@ Native adapters for specific ASPs are welcome as contributions: implement them i
 | Item type | BTAE-13 | `CommodityClassification/CommodityCode` |
 | HS code | IBT-158 | `ItemClassificationCode[@listID='HS']` |
 | Reverse-charge goods type | BTAE-09 | `CommodityClassification/NatureCode` |
+| Principal's TRN (agent billing) | BTAE-14 | `SellerSupplierParty/Party/PartyIdentification/ID` |
 
 ## Records
 

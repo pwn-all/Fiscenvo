@@ -2,6 +2,10 @@
 //!
 //! `check` reports, in form-field terms, everything the official Schematron would reject;
 //! `to_xml` renders the issued document. Rule ids (ibr-xxx-ae) refer to the PINT AE Schematron.
+//!
+//! Self-billed invoices (`kind: self_billed`) follow PINT AE Self-Billing 1.0.5
+//! (https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae-sb/): the same data model with their own identifiers and type
+//! codes, the supplier as seller (AccountingSupplierParty) and the company, which issues it, as buyer.
 
 use rust_decimal::Decimal;
 
@@ -14,32 +18,51 @@ use crate::validate::Errors;
 
 pub const CUSTOMIZATION_ID: &str = "urn:peppol:pint:billing-1@ae-1";
 pub const PROFILE_ID: &str = "urn:peppol:bis:billing";
+/// PINT AE Self-Billing BIS, section 5.1.1.
+pub const SELF_BILLING_CUSTOMIZATION_ID: &str = "urn:peppol:pint:selfbilling-1@ae-1";
+pub const SELF_BILLING_PROFILE_ID: &str = "urn:peppol:bis:selfbilling";
 /// Peppol EAS code for the UAE Tax Identification Number.
 pub const EAS_UAE_TIN: &str = "0235";
 /// MoF predefined buyer endpoints (document is only reported to the FTA).
 pub const ENDPOINT_DEEMED_SUPPLY: &str = "9900000097";
 pub const ENDPOINT_EXPORT: &str = "9900000099";
 
+// Positions in the transaction type flags (BTAE-02, PINT AE BIS 1.5.2 table 1).
 const FLAG_FREE_ZONE: usize = 0;
 const FLAG_DEEMED: usize = 1;
-const FLAG_MARGIN: usize = 2;
-const FLAG_AGENT: usize = 5;
+pub const FLAG_MARGIN: usize = 2;
+pub const FLAG_AGENT: usize = 5;
 const FLAG_EXPORT: usize = 7;
+/// Flags a self-billed invoice may carry: summary invoice and continuous supply. The others describe sales we
+/// make (free zone, deemed supply, margin scheme, agent billing, e-commerce, exports).
+const SELF_BILLING_FLAGS: [usize; 2] = [3, 4];
 
 fn flag(doc: &InvoiceDoc, i: usize) -> bool {
-    doc.input.transaction_flags.as_bytes().get(i) == Some(&b'1')
+    doc.input.flag(i)
 }
 
-/// 380/381 for documents with taxable lines, 480/81 when every line is exempt or out of scope.
+/// 380/381 for documents with taxable lines, 480/81 when every line is exempt or out of scope; a self-billed
+/// invoice is 389 (UNTDID 1001 "Self-billed invoice", PINT AE BIS 1.5.1).
 pub fn type_code(kind: &str, lines: &[Line]) -> &'static str {
     let out_of_scope = lines.iter().all(|l| l.tax_category == "E" || l.tax_category == "O");
     match (kind, out_of_scope) {
         ("credit_note", false) => "381",
         ("credit_note", true) => "81",
+        ("self_billed", false) => "389",
         (_, false) => "380",
         (_, true) => "480",
     }
 }
+
+/// The words a margin-scheme tax invoice must carry instead of the VAT amount: that the tax was charged with
+/// reference to the profit margin (Executive Regulation, Cabinet Decision 52/2017 as amended, Art. 29(7)).
+pub const MARGIN_STATEMENT: (&str, &str) = (
+    "Profit margin scheme: VAT is charged on the profit margin (Article 29 of the Executive Regulation of Federal Decree-Law No. 8 of 2017); no VAT amount is shown.",
+    "نظام هامش الربح: احتُسبت الضريبة على أساس هامش الربح (المادة 29 من اللائحة التنفيذية للمرسوم بقانون اتحادي رقم 8 لسنة 2017)، ولا يظهر مبلغ الضريبة.",
+);
+
+/// The words a self-billed tax invoice must display (Executive Regulation Art. 59(9)(d)).
+pub const SELF_BILLED_TITLE: (&str, &str) = ("Tax Invoice raised by buyer", "فاتورة ضريبية صادرة عن المشتري");
 
 /// The statement a tax invoice must carry when the recipient accounts for the tax (Executive Regulation,
 /// Cabinet Decision 52/2017, Art. 59(1)(l)): "a statement that the Recipient is required to account for Tax,
@@ -79,7 +102,8 @@ pub fn reverse_charge_statements(lines: &[Line]) -> Vec<(&'static str, &'static 
 /// Registrant, a simplified one (Executive Regulation, Cabinet Decision 52/2017, Art. 59(2) and
 /// 59(5)(a); Art. 59(16) rules simplified invoices out only for e-invoices).
 pub fn consumer(input: &InvoiceInput, buyer: &CustomerData) -> bool {
-    buyer.kind == "individual"
+    input.kind != "self_billed"
+        && buyer.kind == "individual"
         && buyer.trn.is_none()
         && buyer.tin.is_none()
         && buyer.peppol_endpoint.is_none()
@@ -103,6 +127,9 @@ pub fn buyer_endpoint(doc: &InvoiceDoc, buyer: &CustomerData) -> Option<String> 
 pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
     let seller = doc.seller.as_ref().ok_or_else(|| AppError::internal("seller snapshot missing"))?;
     let buyer = &doc.customer.as_ref().ok_or_else(|| AppError::internal("customer snapshot missing"))?.data;
+    if doc.input.kind == "self_billed" {
+        return check_self_billed(doc, seller, buyer);
+    }
     let code = doc.type_code.as_deref().unwrap_or_default();
     let vat_document = code == "380" || code == "381";
     let mut e = Errors::default();
@@ -123,9 +150,30 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
         if !doc.b2c && (l.item_type == "G" || l.item_type == "B") && l.hs_code.is_none() {
             e.add(format!("lines.{i}.hs_code"), "required");
         }
+        // The margin is the selling price less the purchase price (Executive Regulation Art. 29(4)): without
+        // the purchase price there is no margin to tax, so the scheme cannot be used.
+        if l.tax_category == calc::MARGIN && l.purchase_price.is_none() {
+            e.add(format!("lines.{i}.purchase_price"), "required");
+        }
     }
-    if flag(doc, FLAG_MARGIN) || flag(doc, FLAG_AGENT) {
-        e.add("transaction_flags", "unsupported"); // margin scheme / disclosed agent need extra parties
+    // Whether the goods qualify (Art. 29(1)-(3): second-hand goods, antiques or collectors' items that were
+    // subject to VAT before, bought from a non-registrant, from a seller who used the scheme, or without
+    // recovering their input tax, and no tax invoice showing VAT issued for the sale) is a fact only the user
+    // knows: issuing needs their confirmation.
+    if doc.input.margin() && !doc.input.margin_confirmed {
+        e.add("margin_confirmed", "required");
+    }
+    // Disclosed agent billing: the principal's TRN is the Principal ID (BTAE-14, a TRN: ibr-132-ae, ibr-137-ae)
+    // and differs from ours (ibr-176-ae). We issue the document as if we made the supply (Art. 59(11)).
+    if doc.input.agent() {
+        match doc.principal.as_ref().map(|p| &p.data.trn) {
+            None => e.add("principal_id", "required"),
+            Some(None) => e.add("principal.trn", "required"),
+            Some(Some(t)) if Some(t) == seller.trn.as_ref() || Some(t) == seller.tin.as_ref() => {
+                e.add("principal_id", "invalid")
+            }
+            Some(Some(_)) => {}
+        }
     }
 
     // The reverse charge needs the buyer's TRN on any tax invoice (no simplified one: Art. 59(5)).
@@ -162,6 +210,57 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
         let has_iban = seller.bank.as_ref().is_some_and(|b| b.iban.is_some());
         if doc.input.kind == "invoice" && doc.input.payment_means == "30" && !has_iban {
             e.add("payment_means", "requires_iban"); // ibr-192-ae
+        }
+    }
+    e.finish()
+}
+
+/// A self-billed invoice: we, the recipient, raise the supplier's tax invoice. Executive Regulation Art. 59(9)
+/// treats it as the supplier's own when (a) the recipient is a Registrant, (b) both agreed in writing that the
+/// supplier will not issue tax invoices for these supplies, (c) it has every particular of Art. 59(1), (d) it
+/// says "Tax Invoice raised by buyer". The supplier must be a Registrant too ("Registrant Supplier"; the MoF
+/// guidelines, section 10.3: no self-billing of commercial invoices). Here `buyer` is the supplier (the
+/// document's contact) and `seller` is us.
+fn check_self_billed(doc: &InvoiceDoc, us: &CompanyProfile, supplier: &CustomerData) -> AppResult<()> {
+    let mut e = Errors::default();
+    if !us.vat_registered || us.trn.is_none() {
+        e.add("company.trn", "required");
+    }
+    if us.tin.is_none() {
+        e.add("company.tin", "required"); // our Peppol endpoint (IBT-049)
+    }
+    if supplier.trn.is_none() {
+        e.add("customer.trn", "required"); // seller VAT identifier, ibr-134-ae
+    }
+    if supplier.peppol_endpoint.is_none() && supplier.tin.is_none() {
+        e.add("customer.tin", "required"); // seller endpoint, IBT-034
+    }
+    match supplier.self_billing_agreed.as_deref() {
+        None => e.add("customer.self_billing_agreed", "required"),
+        Some(d) if d > doc.input.issue_date.as_str() => e.add("customer.self_billing_agreed", "out_of_range"),
+        Some(_) => {}
+    }
+    if supplier.legal_id.is_none() {
+        e.add("customer.legal_id", "required"); // ibr-150-ae
+    } else if supplier.legal_id_type.is_none() {
+        e.add("customer.legal_id_type", "required"); // ibr-181-ae
+    }
+    if supplier.legal_name.is_none() {
+        e.add("customer.legal_name", "required");
+    }
+    if doc.type_code.as_deref() != Some("389") {
+        e.add("lines", "not_taxable"); // only tax invoices are self-billed
+    }
+    if doc.input.transaction_flags.bytes().enumerate().any(|(i, b)| b == b'1' && !SELF_BILLING_FLAGS.contains(&i)) {
+        e.add("transaction_flags", "not_for_self_billing");
+    }
+    // A credit transfer names the payee's account (ibr-192-ae): the supplier's, which the app does not keep.
+    if doc.input.payment_means == "30" {
+        e.add("payment_means", "requires_supplier_iban");
+    }
+    for (i, l) in doc.input.lines.iter().enumerate() {
+        if (l.item_type == "G" || l.item_type == "B") && l.hs_code.is_none() {
+            e.add(format!("lines.{i}.hs_code"), "required");
         }
     }
     e.finish()
@@ -277,55 +376,75 @@ fn contact(x: &mut Xml, phone: Option<&str>, email: Option<&str>) {
     }
 }
 
-fn seller_party(x: &mut Xml, s: &CompanyProfile) {
-    x.open("cac:AccountingSupplierParty");
+/// One party as PINT AE renders it, from our profile or from a contact: the same element order serves the
+/// seller (AccountingSupplierParty) and the buyer (AccountingCustomerParty), whichever side we are on.
+struct Party<'a> {
+    endpoint: String,
+    trade_name: Option<&'a str>,
+    address: &'a crate::company::Address,
+    /// The TRN under the `VAT` scheme, or (a seller not registered for VAT) the TIN as IBT-032.
+    tax: Option<(&'a str, &'static str)>,
+    legal_name: &'a str,
+    legal_id: Option<&'a str>,
+    legal_id_type: Option<&'a str>,
+    authority: Option<&'a str>,
+    passport: Option<&'a str>,
+    phone: Option<&'a str>,
+    email: Option<&'a str>,
+}
+
+fn company_party(s: &CompanyProfile) -> Party<'_> {
+    Party {
+        endpoint: s.tin.clone().unwrap_or_default(),
+        trade_name: s.trade_name.as_deref(),
+        address: &s.address,
+        tax: match (&s.trn, s.vat_registered) {
+            (Some(trn), true) => Some((trn, "VAT")),
+            _ => Some((s.tin.as_deref().unwrap_or_default(), "TIN")), // IBT-032 when not VAT registered
+        },
+        legal_name: &s.legal_name,
+        legal_id: Some(&s.legal_id),
+        legal_id_type: Some(&s.legal_id_type),
+        authority: s.legal_id_authority.as_deref(),
+        passport: s.passport_country.as_deref(),
+        phone: s.phone.as_deref(),
+        email: s.email.as_deref(),
+    }
+}
+
+fn contact_party(b: &CustomerData, endpoint: String) -> Party<'_> {
+    Party {
+        endpoint,
+        trade_name: Some(&b.name),
+        address: &b.address,
+        tax: b.trn.as_deref().map(|t| (t, "VAT")),
+        legal_name: b.legal_name(),
+        legal_id: b.legal_id.as_deref(),
+        legal_id_type: b.legal_id_type.as_deref(),
+        authority: b.legal_id_authority.as_deref(),
+        passport: b.passport_country.as_deref(),
+        phone: b.phone.as_deref(),
+        email: b.email.as_deref(),
+    }
+}
+
+fn party(x: &mut Xml, tag: &str, p: &Party) {
+    x.open(tag);
     x.open("cac:Party");
-    x.leaf_attr("cbc:EndpointID", &[("schemeID", EAS_UAE_TIN)], s.tin.as_deref().unwrap_or_default());
-    if let Some(t) = &s.trade_name {
+    x.leaf_attr("cbc:EndpointID", &[("schemeID", EAS_UAE_TIN)], &p.endpoint);
+    if let Some(t) = p.trade_name {
         x.open("cac:PartyName");
         x.leaf("cbc:Name", t);
         x.close("cac:PartyName");
     }
-    address(x, "cac:PostalAddress", &s.address);
-    match (&s.trn, s.vat_registered) {
-        (Some(trn), true) => tax_scheme(x, trn, "VAT"),
-        _ => tax_scheme(x, s.tin.as_deref().unwrap_or_default(), "TIN"), // IBT-032 when not VAT registered
+    address(x, "cac:PostalAddress", p.address);
+    if let Some((id, scheme)) = p.tax {
+        tax_scheme(x, id, scheme);
     }
-    legal_entity(
-        x,
-        &s.legal_name,
-        Some(&s.legal_id),
-        Some(&s.legal_id_type),
-        s.legal_id_authority.as_deref(),
-        s.passport_country.as_deref(),
-    );
-    contact(x, s.phone.as_deref(), s.email.as_deref());
+    legal_entity(x, p.legal_name, p.legal_id, p.legal_id_type, p.authority, p.passport);
+    contact(x, p.phone, p.email);
     x.close("cac:Party");
-    x.close("cac:AccountingSupplierParty");
-}
-
-fn buyer_party(x: &mut Xml, doc: &InvoiceDoc, b: &CustomerData) {
-    x.open("cac:AccountingCustomerParty");
-    x.open("cac:Party");
-    x.leaf_attr("cbc:EndpointID", &[("schemeID", EAS_UAE_TIN)], &buyer_endpoint(doc, b).unwrap_or_default());
-    x.open("cac:PartyName");
-    x.leaf("cbc:Name", &b.name);
-    x.close("cac:PartyName");
-    address(x, "cac:PostalAddress", &b.address);
-    if let Some(trn) = &b.trn {
-        tax_scheme(x, trn, "VAT");
-    }
-    legal_entity(
-        x,
-        b.legal_name(),
-        b.legal_id.as_deref(),
-        b.legal_id_type.as_deref(),
-        b.legal_id_authority.as_deref(),
-        b.passport_country.as_deref(),
-    );
-    contact(x, b.phone.as_deref(), b.email.as_deref());
-    x.close("cac:Party");
-    x.close("cac:AccountingCustomerParty");
+    x.close(tag);
 }
 
 fn tax_category(x: &mut Xml, tag: &str, category: &str, exemption: Option<&str>, reason: Option<&str>) {
@@ -437,6 +556,7 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
     let buyer = &doc.customer.as_ref().ok_or_else(|| AppError::internal("not issued"))?.data;
     let input = &doc.input;
     let credit = input.kind == "credit_note";
+    let self_billed = input.kind == "self_billed";
     let cur = input.currency.as_str();
     let totals = doc.totals();
     let (root, ns) = if credit { ("CreditNote", "CreditNote-2") } else { ("Invoice", "Invoice-2") };
@@ -447,8 +567,13 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
          xmlns:cac=\"urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2\" \
          xmlns:cbc=\"urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2\">"
     );
-    x.leaf("cbc:CustomizationID", CUSTOMIZATION_ID);
-    x.leaf("cbc:ProfileID", PROFILE_ID);
+    if self_billed {
+        x.leaf("cbc:CustomizationID", SELF_BILLING_CUSTOMIZATION_ID);
+        x.leaf("cbc:ProfileID", SELF_BILLING_PROFILE_ID);
+    } else {
+        x.leaf("cbc:CustomizationID", CUSTOMIZATION_ID);
+        x.leaf("cbc:ProfileID", PROFILE_ID);
+    }
     x.leaf("cbc:ProfileExecutionID", &input.transaction_flags); // BTAE-02
     x.leaf("cbc:ID", number);
     x.leaf("cbc:UUID", &doc.uuid.map(|u| u.to_string()).unwrap_or_default()); // BTAE-07
@@ -514,8 +639,19 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
         x.leaf("cbc:DocumentDescription", &totals.tax_inclusive_aed.to_string()); // BTAE-20
         x.close("cac:AdditionalDocumentReference");
     }
-    seller_party(&mut x, seller);
-    buyer_party(&mut x, doc, buyer);
+    if self_billed {
+        // The supplier sells, we buy and issue (PINT AE Self-Billing BIS 1.1).
+        let endpoint = buyer.peppol_endpoint.clone().or_else(|| buyer.tin.clone()).unwrap_or_default();
+        party(&mut x, "cac:AccountingSupplierParty", &contact_party(buyer, endpoint));
+        party(&mut x, "cac:AccountingCustomerParty", &company_party(seller));
+    } else {
+        party(&mut x, "cac:AccountingSupplierParty", &company_party(seller));
+        party(
+            &mut x,
+            "cac:AccountingCustomerParty",
+            &contact_party(buyer, buyer_endpoint(doc, buyer).unwrap_or_default()),
+        );
+    }
     if flag(doc, FLAG_FREE_ZONE) {
         x.open("cac:BuyerCustomerParty");
         x.open("cac:Party");
@@ -524,6 +660,16 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
         x.close("cac:PartyIdentification");
         x.close("cac:Party");
         x.close("cac:BuyerCustomerParty");
+    }
+    // Disclosed agent billing: the principal's TRN as Principal ID (BTAE-14, ibr-137-ae).
+    if let Some(trn) = doc.principal.as_ref().and_then(|p| p.data.trn.as_deref()).filter(|_| flag(doc, FLAG_AGENT)) {
+        x.open("cac:SellerSupplierParty");
+        x.open("cac:Party");
+        x.open("cac:PartyIdentification");
+        x.leaf("cbc:ID", trn);
+        x.close("cac:PartyIdentification");
+        x.close("cac:Party");
+        x.close("cac:SellerSupplierParty");
     }
     // Exports leaving the UAE must state where the goods are delivered (ibr-152-ae).
     if flag(doc, FLAG_EXPORT) && buyer.address.country != "AE" {
@@ -535,8 +681,11 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
     }
     x.open("cac:PaymentMeans");
     x.leaf("cbc:PaymentMeansCode", &input.payment_means);
-    if let Some(bank) =
-        seller.bank.as_ref().filter(|b| b.iban.is_some() && ["30", "42"].contains(&input.payment_means.as_str()))
+    // Our account is where the buyer pays; on a self-billed invoice we are the one who pays.
+    if let Some(bank) = seller
+        .bank
+        .as_ref()
+        .filter(|b| !self_billed && b.iban.is_some() && ["30", "42"].contains(&input.payment_means.as_str()))
     {
         x.open("cac:PayeeFinancialAccount");
         x.leaf("cbc:ID", bank.iban.as_deref().unwrap_or_default());
@@ -675,7 +824,7 @@ pub mod tests {
             },
             uuid: Some(uuid::Uuid::from_u128(0x4b6000ca_0128_4bdc_99a6_406f2909247f)),
             issued_at: Some("2027-01-15T08:30:00Z".into()),
-            seller: Some(seller()),
+            seller: Some(Box::new(seller())),
             customer: Some(buyer()),
             ..Default::default()
         };
@@ -750,6 +899,46 @@ pub mod tests {
         };
         export.type_code = Some("380".into());
 
+        // A used car and a watch under the profit margin scheme: every line N, no VAT on the document.
+        let used = |desc: &str, hs: &str, price: &str, bought: &str| Line {
+            purchase_price: Some(d(bought)),
+            ..l(desc, "G", Some(hs), "1", price, None, "N")
+        };
+        let mut margin = base(
+            "invoice",
+            "AED",
+            vec![
+                used("Used Nissan Patrol 2019", "870323", "95000", "80000"),
+                used("Pre-owned watch", "910211", "4000", "4500"),
+            ],
+        );
+        margin.input.transaction_flags = "00100000".into();
+        margin.input.margin_confirmed = true;
+        margin.type_code = Some(type_code("invoice", &margin.input.lines).into());
+
+        // Billed as a disclosed agent for a principal (BTAE-14 is its TRN).
+        let mut agent = base("invoice", "AED", vec![l("Motor insurance premium", "S", None, "1", "3200", None, "S")]);
+        agent.input.transaction_flags = "00000100".into();
+        agent.principal = Some(Box::new(Customer {
+            data: CustomerData {
+                name: "Gulf Insurance".into(),
+                legal_name: Some("Gulf Insurance PJSC".into()),
+                trn: Some("100555666700003".into()),
+                ..buyer().data
+            },
+            ..buyer()
+        }));
+        agent.type_code = Some("380".into());
+
+        // Self-billed: we buy, the supplier (the contact) is the seller.
+        let mut self_billed =
+            base("self_billed", "AED", vec![l("Scrap copper collection (March)", "S", None, "1", "12000", None, "S")]);
+        self_billed.input.kind = "self_billed".into();
+        self_billed.input.due_date = Some("2027-02-14".into());
+        self_billed.input.payment_means = "42".into();
+        self_billed.customer.as_mut().unwrap().data.self_billing_agreed = Some("2026-12-01".into());
+        self_billed.type_code = Some(type_code("self_billed", &self_billed.input.lines).into());
+
         [
             ("standard-invoice", standard),
             ("foreign-currency-invoice", usd),
@@ -758,6 +947,9 @@ pub mod tests {
             ("reverse-charge-invoice", reverse),
             ("out-of-scope-invoice", exempt_only),
             ("export-invoice", export),
+            ("margin-scheme-invoice", margin),
+            ("disclosed-agent-invoice", agent),
+            ("self-billed-invoice", self_billed),
         ]
         .into_iter()
         .map(|(name, doc)| {
@@ -770,7 +962,7 @@ pub mod tests {
     #[test]
     fn renders_well_formed_documents() {
         for (name, xml) in samples() {
-            assert!(xml.contains(CUSTOMIZATION_ID), "{name}");
+            assert!(xml.contains(CUSTOMIZATION_ID) || xml.contains(SELF_BILLING_CUSTOMIZATION_ID), "{name}");
             assert!(xml.contains("<cbc:EndpointID schemeID=\"0235\">1001234567</cbc:EndpointID>"), "{name}");
             assert!(!xml.contains("<urgent>"), "{name}: text must be escaped");
         }
@@ -791,6 +983,30 @@ pub mod tests {
         assert!(rc.contains("<cbc:TaxExemptionReason>Reverse charge: the recipient is required to account for the VAT on this supply (Article 48(8) of Federal Decree-Law No. 8 of 2017).</cbc:TaxExemptionReason>"));
         let export = &all.iter().find(|(n, _)| *n == "export-invoice").unwrap().1;
         assert!(export.contains(">9900000099</cbc:EndpointID>"));
+        // Margin scheme: flag 3, category N at 5% with no VAT anywhere on the document (ibr-108/116-ae).
+        let margin = &all.iter().find(|(n, _)| *n == "margin-scheme-invoice").unwrap().1;
+        assert!(margin.contains("<cbc:ProfileExecutionID>00100000</cbc:ProfileExecutionID>"));
+        assert!(margin.contains("<cac:TaxSubtotal><cbc:TaxableAmount currencyID=\"AED\">99000.00</cbc:TaxableAmount><cbc:TaxAmount currencyID=\"AED\">0.00</cbc:TaxAmount><cac:TaxCategory><cbc:ID>N</cbc:ID><cbc:Percent>5</cbc:Percent>"));
+        assert!(!margin.contains("<cbc:ID>S</cbc:ID>"));
+        assert!(margin.contains("<cbc:TaxInclusiveAmount currencyID=\"AED\">99000.00</cbc:TaxInclusiveAmount>"));
+        // Disclosed agent: flag 6, we are the seller, the principal's TRN in SellerSupplierParty after the buyer.
+        let agent = &all.iter().find(|(n, _)| *n == "disclosed-agent-invoice").unwrap().1;
+        assert!(agent.contains("<cbc:ProfileExecutionID>00000100</cbc:ProfileExecutionID>"));
+        assert!(agent.contains("</cac:AccountingCustomerParty><cac:SellerSupplierParty><cac:Party><cac:PartyIdentification><cbc:ID>100555666700003</cbc:ID>"));
+        assert!(agent.contains(
+            "<cac:AccountingSupplierParty><cac:Party><cbc:EndpointID schemeID=\"0235\">1001234567</cbc:EndpointID>"
+        ));
+        // Self-billed: its own specification, 389, the supplier as seller and us as buyer; no IBAN of ours.
+        let sb = &all.iter().find(|(n, _)| *n == "self-billed-invoice").unwrap().1;
+        assert!(sb.contains("<cbc:CustomizationID>urn:peppol:pint:selfbilling-1@ae-1</cbc:CustomizationID><cbc:ProfileID>urn:peppol:bis:selfbilling</cbc:ProfileID>"));
+        assert!(sb.contains("<cbc:InvoiceTypeCode>389</cbc:InvoiceTypeCode>"));
+        assert!(sb.contains(
+            "<cac:AccountingSupplierParty><cac:Party><cbc:EndpointID schemeID=\"0235\">1007654321</cbc:EndpointID>"
+        ));
+        assert!(sb.contains(
+            "<cac:AccountingCustomerParty><cac:Party><cbc:EndpointID schemeID=\"0235\">1001234567</cbc:EndpointID>"
+        ));
+        assert!(!sb.contains("PayeeFinancialAccount"));
     }
 
     /// `PINT_AE_OUT=dir cargo test write_samples` dumps the samples for scripts/validate-pint-ae.sh.
@@ -824,15 +1040,82 @@ pub mod tests {
         let e = l("x", "S", None, "1", "1", None, "E");
         assert_eq!(type_code("invoice", &[s.clone(), e.clone()]), "380");
         assert_eq!(type_code("invoice", std::slice::from_ref(&e)), "480");
-        assert_eq!(type_code("credit_note", &[e]), "81");
-        assert_eq!(type_code("credit_note", &[s]), "381");
+        assert_eq!(type_code("credit_note", std::slice::from_ref(&e)), "81");
+        assert_eq!(type_code("credit_note", std::slice::from_ref(&s)), "381");
+        assert_eq!(type_code("self_billed", &[s]), "389");
+        assert_eq!(type_code("self_billed", &[e]), "480");
+    }
+
+    #[test]
+    fn margin_agent_and_self_billing_refusals() {
+        let fields = |doc: &InvoiceDoc| -> Vec<String> {
+            match check(doc) {
+                Ok(()) => Vec::new(),
+                Err(AppError::Validation(f)) => f.into_iter().map(|(f, c)| format!("{f}={c}")).collect(),
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        let base = InvoiceDoc {
+            seller: Some(Box::new(seller())),
+            customer: Some(buyer()),
+            type_code: Some("380".into()),
+            ..Default::default()
+        };
+        // Margin scheme without a purchase price or without the user's confirmation of the conditions.
+        let mut m = InvoiceDoc {
+            input: InvoiceInput {
+                transaction_flags: "00100000".into(),
+                lines: vec![l("Used car", "G", Some("870323"), "1", "50000", None, "N")],
+                ..Default::default()
+            },
+            ..base.clone()
+        };
+        assert_eq!(fields(&m), ["lines.0.purchase_price=required", "margin_confirmed=required"]);
+        m.input.lines[0].purchase_price = Some(d("40000"));
+        m.input.margin_confirmed = true;
+        assert!(fields(&m).is_empty());
+        // Agent billing needs a principal with a TRN that is not ours.
+        let mut a = InvoiceDoc {
+            input: InvoiceInput {
+                transaction_flags: "00000100".into(),
+                lines: vec![l("Premium", "S", None, "1", "100", None, "S")],
+                ..Default::default()
+            },
+            ..base.clone()
+        };
+        assert_eq!(fields(&a), ["principal_id=required"]);
+        a.principal = Some(Box::new(Customer { data: CustomerData { trn: seller().trn, ..buyer().data }, ..buyer() }));
+        assert_eq!(fields(&a), ["principal_id=invalid"]);
+        a.principal = Some(Box::new(buyer()));
+        assert!(fields(&a).is_empty());
+        // Self-billing without an agreement on file, or with one dated after the invoice.
+        let mut sb = InvoiceDoc {
+            input: InvoiceInput {
+                kind: "self_billed".into(),
+                issue_date: "2027-01-15".into(),
+                payment_means: "42".into(),
+                lines: vec![l("Copper", "S", None, "1", "100", None, "S")],
+                ..Default::default()
+            },
+            type_code: Some("389".into()),
+            ..base.clone()
+        };
+        assert_eq!(fields(&sb), ["customer.self_billing_agreed=required"]);
+        sb.customer.as_mut().unwrap().data.self_billing_agreed = Some("2027-02-01".into());
+        assert_eq!(fields(&sb), ["customer.self_billing_agreed=out_of_range"]);
+        sb.customer.as_mut().unwrap().data.self_billing_agreed = Some("2027-01-15".into());
+        assert!(fields(&sb).is_empty());
+        // Only a VAT-registered supplier, and only tax invoices (Art. 59(9); MoF guidelines 10.3).
+        sb.customer.as_mut().unwrap().data.trn = None;
+        sb.type_code = Some("480".into());
+        assert_eq!(fields(&sb), ["customer.trn=required", "lines=not_taxable"]);
     }
 
     #[test]
     fn check_reports_missing_buyer_identity() {
         let mut doc = InvoiceDoc {
             input: InvoiceInput { lines: vec![l("x", "S", None, "1", "1", None, "AE")], ..Default::default() },
-            seller: Some(CompanyProfile { bank: None, ..seller() }),
+            seller: Some(Box::new(CompanyProfile { bank: None, ..seller() })),
             customer: Some(buyer()),
             type_code: Some("380".into()),
             ..Default::default()
@@ -860,7 +1143,7 @@ pub mod tests {
 
         let mut doc = InvoiceDoc {
             input: InvoiceInput { lines: vec![l("x", "S", None, "1", "1", None, "S")], ..Default::default() },
-            seller: Some(CompanyProfile { bank: None, tin: None, ..seller() }),
+            seller: Some(Box::new(CompanyProfile { bank: None, tin: None, ..seller() })),
             customer: Some(Customer { data: person, ..buyer() }),
             type_code: Some("380".into()),
             b2c: true,

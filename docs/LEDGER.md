@@ -11,7 +11,8 @@ exchange rate. Code: `backend/src/ledger.rs`; UI: **Accounting** (`/c/:cid/accou
 
 Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Accrued income,
 1160 Marketplace clearing (money a marketplace collected and has not paid out, [MARKETPLACES.md](MARKETPLACES.md)), 1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1500 Property and equipment,
-1590 Accumulated depreciation, 2000 Payables, 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries payable,
+1590 Accumulated depreciation, 2000 Payables, 2050 Due to principals (what a disclosed agent billed for its
+principals, below), 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries payable,
 2210 Employee reimbursements payable, 2300 Gratuity provision, 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
 2600 Corporate Tax payable, 3000 Share capital, 3100 Retained earnings, 3200 Owner drawings,
 4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 5150 Excise tax, 5160 Digital
@@ -94,6 +95,27 @@ closed period is fine as long as the disposal and the depreciation it stops fall
 - **Debit notes** are additional invoices (VAT Decree-Law Art. 62(1)): a sales debit note posts like
   any invoice on its own date (receivables, sales, output VAT) and a **supplier debit note** like any
   purchase. Both keep a reference to the invoice they raise ([E-INVOICING.md](E-INVOICING.md#debit-notes)).
+
+## PINT AE special scenarios
+
+Postings for the scenarios of [E-INVOICING.md](E-INVOICING.md#profit-margin-scheme) (tested in
+`tests/pintae_scenarios.rs`):
+
+- **Profit margin scheme.** The document shows no VAT, but VAT is owed on the margin (Executive
+  Regulation Art. 29): the invoice debits receivables with the total and credits output VAT (2100) with
+  the VAT on the margins (`totals.margin_vat_aed`) and sales with the rest. Example: a used car sold for
+  20,000, bought for 10,000, and one sold for 5,000, bought for 20,000: Dr 1100 25,000 / Cr 2100 476.19 /
+  Cr 4000 24,523.81. On the cash basis each receipt splits in the same proportion. Goods bought for the
+  scheme are expenses with the treatment `margin_goods` (no input VAT; the cost is the price).
+- **Disclosed agent billing.** The sale is the principal's (Decree-Law Art. 9(1)): what the buyer owes
+  is collected for the principal, never our revenue or VAT. Accrual: Dr 1100 receivables / Cr **2050 Due
+  to principals**, the whole total; the buyer's payment clears 1100 as usual. Cash basis: each receipt
+  debits the bank and credits 2050. Our commission is an ordinary invoice to the principal (sales and
+  output VAT); paying the principal what is left is a bank line categorised to 2050, or a journal that
+  sets the commission invoice off against 2050 (Dr 2050 / Cr 1100).
+- **Self-billing.** A self-billed invoice is a purchase: issuing it books an expense (its category,
+  supplier, net, VAT), whose postings are those of any purchase (Dr cost and 1300 input VAT / Cr bank,
+  or 2000 when paid later). The self-billed document itself posts nothing, so it is never counted twice.
 
 ## Journals
 

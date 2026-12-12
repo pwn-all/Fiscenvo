@@ -340,6 +340,7 @@ mod tests {
             gtin: None,
             item_id,
             project_id: None,
+            purchase_price: None,
         };
         let doc = InvoiceDoc {
             input: InvoiceInput {

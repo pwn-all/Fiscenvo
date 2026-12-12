@@ -15,10 +15,13 @@
 
 	// Quotes (sales) reuse this view with their own title and a "valid until" date.
 	const isQuote = $derived((invoice.kind as string) === 'quote');
+	const selfBilled = $derived(invoice.kind === 'self_billed');
 	const title = $derived(
 		isQuote
 			? bi('p.quote')
-			: invoice.kind === 'credit_note'
+			: selfBilled
+				? bi('p.self_billed') // Executive Regulation Art. 59(9)(d)
+				: invoice.kind === 'credit_note'
 				? bi(invoice.type_code === '81' ? 'p.credit_note_out_of_scope' : 'p.credit_note')
 				: invoice.debit_note
 					? bi(invoice.type_code === '480' ? 'p.debit_note_out_of_scope' : invoice.b2c ? 'p.debit_note_simplified' : 'p.debit_note')
@@ -30,7 +33,15 @@
 	);
 	// What a credit note corrects or a debit note adds to.
 	const ref = $derived(invoice.kind === 'credit_note' ? invoice.credit_note : invoice.debit_note);
-	const buyer = $derived(invoice.customer);
+	// A self-billed invoice is the supplier's: the supplier heads it and we are billed.
+	const issuer = $derived(
+		selfBilled && invoice.customer
+			? { ...invoice.customer, legal_name: invoice.customer.legal_name || invoice.customer.name, bank: undefined, invoice_footer: undefined }
+			: seller
+	);
+	const buyer = $derived(selfBilled ? { ...seller, name: seller.legal_name } : invoice.customer);
+	// Executive Regulation Art. 29(7): no VAT amount on a margin-scheme invoice, and a statement instead.
+	const margin = $derived(invoice.lines.some((l) => l.tax_category === 'N'));
 	// Executive Regulation Art. 59(1)(l): one statement per clause of Decree-Law Art. 48 among the reverse-charge lines.
 	const rcKeys = $derived(
 		isQuote ? [] : [...new Set(invoice.lines.filter((l) => l.tax_category === 'AE').map((l) => (l.rc_goods_type?.startsWith('DL8.48.3.') ? 'p.rc.3' : 'p.rc.8') as Key))]
@@ -39,6 +50,7 @@
 	const addr = (a?: Address) =>
 		a ? [a.building, a.street, a.additional, a.city, a.region, a.po_box ? `P.O. Box ${a.po_box}` : '', a.country !== 'AE' ? a.country : ''].filter(Boolean).join(', ') : '';
 	const rateLabel = (c: string) => (c === 'S' || c === 'AE' ? '5%' : c === 'Z' ? '0%' : tc('tax', c));
+	const principal = $derived(invoice.principal);
 </script>
 
 {#snippet L(key: Key)}
@@ -51,14 +63,14 @@
 
 	<header class="head">
 		<div class="seller">
-			{#if logo}<img src={logo} alt="" class="logo" />{/if}
+			{#if logo && !selfBilled}<img src={logo} alt="" class="logo" />{/if}
 			<div>
-				<div class="sname">{seller.legal_name}</div>
-				{#if seller.legal_name_ar}<div class="sname" lang="ar" dir="rtl">{seller.legal_name_ar}</div>{/if}
-				<div class="muted">{addr(seller.address)}</div>
-				<div class="muted">{emirateBoth(seller.address.emirate)}</div>
-				{#if seller.trn}<div>{@render L('p.trn')}: <strong class="mono">{seller.trn}</strong></div>{/if}
-				{#if seller.phone || seller.email}<div class="muted">{[seller.phone, seller.email].filter(Boolean).join(' · ')}</div>{/if}
+				<div class="sname">{issuer.legal_name}</div>
+				{#if issuer.legal_name_ar}<div class="sname" lang="ar" dir="rtl">{issuer.legal_name_ar}</div>{/if}
+				<div class="muted">{addr(issuer.address)}</div>
+				<div class="muted">{emirateBoth(issuer.address?.emirate)}</div>
+				{#if issuer.trn}<div>{@render L('p.trn')}: <strong class="mono">{issuer.trn}</strong></div>{/if}
+				{#if issuer.phone || issuer.email}<div class="muted">{[issuer.phone, issuer.email].filter(Boolean).join(' · ')}</div>{/if}
 			</div>
 		</div>
 		<div class="title">
@@ -132,7 +144,15 @@
 				{@const b = bi(k)}
 				<p class="rc strong">{b.en}<br /><span lang="ar" dir="rtl">{b.ar}</span></p>
 			{/each}
-			{#if seller.bank?.iban}
+			{#if margin && !isQuote}
+				{@const b = bi('p.margin')}
+				<p class="rc strong">{b.en}<br /><span lang="ar" dir="rtl">{b.ar}</span></p>
+			{/if}
+			{#if principal}
+				{@const b = bi('p.agent')}
+				<p class="rc"><span>{b.en} <strong>{principal.legal_name || principal.name}</strong>{principal.trn ? `, TRN ${principal.trn}` : ''}</span><span lang="ar" dir="rtl">{b.ar} <strong>{principal.legal_name || principal.name}</strong></span></p>
+			{/if}
+			{#if seller.bank?.iban && !selfBilled}
 				<div class="cap">{@render L('p.bank')}</div>
 				<div>{seller.bank.bank_name ?? ''} {seller.bank.account_name ? `· ${seller.bank.account_name}` : ''}</div>
 				<div class="mono">IBAN {seller.bank.iban}{seller.bank.swift ? ` · SWIFT ${seller.bank.swift}` : ''}</div>
@@ -148,13 +168,19 @@
 			{/if}
 		</div>
 		<dl class="sums">
-			<dt>{@render L('p.subtotal')}</dt><dd>{amt(invoice.totals.tax_exclusive)}</dd>
-			{#each invoice.totals.breakdown as b (b.category + b.rate)}
-				<dt class="muted small">{tc('tax', b.category)} · {amt(b.taxable)}</dt><dd class="muted small">{amt(b.tax)}</dd>
-			{/each}
-			<dt>{@render L('p.vat')}</dt><dd>{amt(invoice.totals.tax_total)}</dd>
-			<dt class="grand">{@render L('p.total')}</dt><dd class="grand">{invoice.currency} {amt(invoice.totals.tax_inclusive)}</dd>
-			{#if foreign}
+			{#if margin}
+				<dt class="grand">{@render L('p.total_margin')}</dt><dd class="grand">{invoice.currency} {amt(invoice.totals.tax_inclusive)}</dd>
+			{:else}
+				<dt>{@render L('p.subtotal')}</dt><dd>{amt(invoice.totals.tax_exclusive)}</dd>
+				{#each invoice.totals.breakdown as b (b.category + b.rate)}
+					<dt class="muted small">{tc('tax', b.category)} · {amt(b.taxable)}</dt><dd class="muted small">{amt(b.tax)}</dd>
+				{/each}
+				<dt>{@render L('p.vat')}</dt><dd>{amt(invoice.totals.tax_total)}</dd>
+				<dt class="grand">{@render L('p.total')}</dt><dd class="grand">{invoice.currency} {amt(invoice.totals.tax_inclusive)}</dd>
+			{/if}
+			{#if foreign && margin}
+				<dt>{@render L('p.total_aed')}</dt><dd>AED {amt(invoice.totals.tax_inclusive_aed)}</dd>
+			{:else if foreign}
 				<dt>{@render L('p.vat_aed')}</dt><dd>AED {amt(invoice.totals.tax_total_aed)}</dd>
 				<dt>{@render L('p.total_aed')}</dt><dd>AED {amt(invoice.totals.tax_inclusive_aed)}</dd>
 			{/if}
@@ -166,7 +192,7 @@
 	</section>
 
 	<footer class="foot">
-		{#if seller.invoice_footer}<p class="pre">{seller.invoice_footer}</p>{/if}
+		{#if seller.invoice_footer && !selfBilled}<p class="pre">{seller.invoice_footer}</p>{/if}
 		{#if invoice.uuid}<p class="mono small muted">UUID {invoice.uuid}</p>{/if}
 	</footer>
 </article>

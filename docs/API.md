@@ -409,13 +409,16 @@ type Customer = {
   email?: string; phone?: string;
   address: Address;
   notes?: string;
+  self_billing_agreed?: string;    // YYYY-MM-DD: the written self-billing agreement with this supplier (needs trn,
+                                   // 422 trn: required); self-billed invoices need it (E-INVOICING.md "Self-billing")
 };
 ```
 
 ## Invoices and credit notes
 
 ```ts
-type TaxCategory = "S" | "Z" | "E" | "O" | "AE"; // standard 5%, zero, exempt, out of scope, reverse charge
+type TaxCategory = "S" | "Z" | "E" | "O" | "AE" | "N"; // standard 5%, zero, exempt, out of scope, reverse charge,
+                                                       // N: every line of a profit margin scheme invoice (set by the server)
 type ItemType = "G" | "S" | "B";                 // goods, services, both
 
 type Line = {
@@ -431,6 +434,7 @@ type Line = {
   exemption_code?: "DL8.46.1" | "DL8.46.2" | "DL8.46.3" | "DL8.46.4"; // required for E
   rc_goods_type?: string;          // required for AE: DL8.48.3.1|DL8.48.3.2|DL8.48.3.3|DL8.48.8.1|DL8.48.8.2|DL8.48.8.3
   gtin?: string;                   // required for AE (Peppol scheme 0160)
+  purchase_price?: string;         // N lines (margin scheme): what one unit cost to buy, required on issue
 };
 
 type Payment = { id: string; date: string; amount: string; method: string; reference?: string;
@@ -445,17 +449,18 @@ type Totals = {
   paid: string; due: string;
   breakdown: { category: TaxCategory; rate: string | null; taxable: string; tax: string }[];
   tax_total_aed: string; tax_inclusive_aed: string;     // equal to the above when currency == AED
-  lines: { net: string; tax: string; net_aed: string; tax_aed: string }[];
+  margin_vat: string; margin_vat_aed: string;           // VAT owed on the margins of N lines, never on the document
+  lines: { net: string; tax: string; net_aed: string; tax_aed: string; margin_vat: string; margin_vat_aed: string }[];
 };
 
 type Invoice = {
   id: string;
-  kind: "invoice" | "credit_note";
+  kind: "invoice" | "credit_note" | "self_billed";       // self_billed: we raise the supplier's tax invoice (below)
   status: "draft" | "issued";
   payment_status: "unpaid" | "partial" | "paid";         // credit notes are always "paid"
-  number: string | null;          // assigned on issue
+  number: string | null;          // assigned on issue (self-billed: their own series, SB-00001)
   uuid: string | null;            // BTAE-07, assigned on issue
-  type_code: string | null;       // 380, 480, 381 or 81 — assigned on issue
+  type_code: string | null;       // 380, 480, 381, 81 or (self-billed) 389 — assigned on issue
   customer_id: string;
   customer: Customer | null;      // snapshot frozen on issue; live record for drafts
   issue_date: string; due_date?: string; supply_date?: string; // supply_date must be before issue_date
@@ -475,6 +480,10 @@ type Invoice = {
   notes?: string; terms?: string;
   location_id?: string;           // stock location goods leave from (credit notes: return to); when a line has
                                   // an item_id it is set on issue: this one if active, else the issuer's default
+  principal_id?: string;          // disclosed agent billing: the customer we sell for; sets flag 6
+  principal?: Customer | null;    // that principal: frozen on issue, live on a draft
+  margin_confirmed: boolean;      // margin scheme (flag 3): the user confirms Executive Regulation Art. 29(1)-(3)
+  expense_id?: string;            // self-billed: the expense it was booked as on issue
   payments: Payment[];
   totals: Totals;
   einvoice: { status: "not_sent" | "submitted" | "accepted" | "rejected" | "failed";
@@ -504,7 +513,7 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET | `/api/companies/:cid/invoices?kind=invoice\|credit_note` | – | `[InvoiceSummary]` newest first |
+| GET | `/api/companies/:cid/invoices?kind=invoice\|credit_note\|self_billed` | – | `[InvoiceSummary]` newest first; self-billed invoices only with `kind=self_billed` |
 | POST | `/api/companies/:cid/invoices` | `InvoiceInput` | `201 Invoice` (draft) |
 | GET | `/api/companies/:cid/invoices/:id` | – | `Invoice` |
 | PUT | `/api/companies/:cid/invoices/:id` | `InvoiceInput` | `Invoice` (drafts only) |
@@ -522,14 +531,32 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
 currency, exchange_rate?, transaction_flags, purchase_order?, buyer_reference?, period_start?,
-period_end?, payment_means, credit_note?, debit_note?, lines, notes?, terms?`.
+period_end?, payment_means, credit_note?, debit_note?, lines, notes?, terms?, principal_id?, margin_confirmed?`.
+
+**PINT AE special scenarios** ([E-INVOICING.md](E-INVOICING.md#profit-margin-scheme)):
+
+- *Profit margin scheme*: `transaction_flags` with flag 3 (`00100000`) puts every line in `N`
+  (`422 lines.N.tax_category: invalid` for `N` without the flag). The document shows no VAT
+  (`tax_total` 0); `totals.margin_vat` is the VAT on the margins that the ledger and the VAT return book.
+  Issuing needs every line's `purchase_price` (`422 lines.N.purchase_price: required`) and
+  `margin_confirmed: true` (`422 margin_confirmed: required`).
+- *Disclosed agent billing*: `principal_id` (flag 6 follows it; the flag without it is `422 principal_id:
+  required`). Issuing needs the principal's TRN (`422 principal.trn: required`), not ours (`422
+  principal_id: invalid`). The XML carries it as Principal ID (BTAE-14); the books and the VAT return
+  leave the sale out (it is the principal's).
+- *Self-billing*: `kind: "self_billed"`, `customer_id` the supplier. Issuing needs the supplier's
+  `self_billing_agreed` on or before the issue date (`422 customer.self_billing_agreed: required` /
+  `out_of_range`), the supplier's TRN, TIN and legal ID, our TRN, a taxable line (`422 lines: not_taxable`),
+  a payment means other than credit transfer (`422 payment_means: requires_supplier_iban`), no reverse charge
+  line and only flags 4 and 5 (`not_for_self_billing`). On issue it books an expense (the XML attached) and
+  sets `expense_id`; payments, credit and debit notes, sending and payment links are for sales (`404`).
 
 ### Totals algorithm (the client mirrors it for live previews; the server is authoritative)
 
 Rounding is half away from zero to 2 decimals (`round2`).
 
 1. `gross = round2(quantity × unit_price)`, `discount = round2(gross × discount_percent / 100)`, `net = gross − discount`.
-2. `line tax = round2(net × rate / 100)` where rate is 5 for `S`, otherwise 0 (reverse charge `AE` shows 0 VAT; the buyer accounts for it).
+2. `line tax = round2(net × rate / 100)` where rate is 5 for `S`, otherwise 0 (reverse charge `AE` shows 0 VAT; the buyer accounts for it; `N` shows 0 VAT, and `margin_vat = round2(max(net − round2(quantity × purchase_price), 0) × 5 / 105)` per line).
 3. Breakdown: group lines by (category, rate); `taxable = Σ net`; `tax = round2(taxable × rate / 100)`.
 4. `line_total = tax_exclusive = Σ net`, `tax_total = Σ breakdown.tax`, `tax_inclusive = tax_exclusive + tax_total`.
 5. `paid = Σ payments`, `due = max(tax_inclusive − paid, 0)`.
@@ -752,7 +779,8 @@ type ExpenseTreatment =
   | "standard"        // 5% VAT charged by a UAE supplier on a tax invoice → box 9
   | "zero" | "exempt" | "out_of_scope"   // no input VAT
   | "reverse_charge"  // imported services or domestic reverse-charge goods: self-assessed → boxes 3 and 10
-  | "import_goods";   // goods imported through customs → boxes 6 and 10
+  | "import_goods"    // goods imported through customs → boxes 6 and 10
+  | "margin_goods";   // goods bought without VAT to resell under the profit margin scheme → box 9 amount, no VAT
 type ExpenseCategory = "cost_of_sales" | "rent" | "utilities" | "salaries" | "travel" | "entertainment" |
   "vehicles" | "professional_fees" | "software" | "marketing" | "office" | "bank_charges" | "other";
 
@@ -898,6 +926,8 @@ type Filing = {
     refund_requested: boolean;         // box 15, only meaningful when payable < 0
     documents: { invoices: number; credit_notes: number; expenses: number };
     reverse_charge_sales: string;      // informational: domestic reverse-charge supplies you made
+    profit_margin_scheme: boolean;     // margin-scheme sales or purchases in the period: answer Yes to the
+                                       // return's profit margin scheme question (TAX-FILING.md)
   };
   ct?: {
     revenue: string; expenses: string; non_recoverable_vat: string; accounting_profit: string;

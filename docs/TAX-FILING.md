@@ -55,19 +55,26 @@ filing reference stay encrypted.
 
 | Box | Source in the app |
 | --- | ----------------- |
-| 1a–1g | Standard-rated (`S`) sales and credit notes, by the emirate of your establishment (from the company address). Credit notes reduce the amounts. Adjustment column: negative values only (bad debt relief and similar). |
+| 1a–1g | Standard-rated (`S`) sales and credit notes, by the emirate of your establishment (from the company address). Credit notes reduce the amounts. Profit margin scheme sales (`N`): the selling price less the VAT on the margin in the amount column, that VAT in the VAT column (FTA guide VATGPM1, January 2026, section 6.2). Adjustment column: negative values only (bad debt relief and similar). |
 | 2 | Tourist refunds. **Filled by the FTA** on EmaraTax; shown as 0. |
 | 3 | Expenses with treatment *reverse charge* (imported services, domestic reverse-charge purchases): self-assessed VAT. |
 | 4 | Zero-rated (`Z`) sales. |
 | 5 | Exempt (`E`) sales. |
 | 6 | Expenses with treatment *import goods*. **The FTA prefills this from customs**; our figure is for reconciliation. |
 | 7 | Manual adjustment to imports. |
-| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment and private-use vehicles default to 0% recoverable). |
+| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment and private-use vehicles default to 0% recoverable), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). |
 | 10 | Recovery of the VAT in boxes 3 and 6. |
 | 12–14 | Totals; box 14 = payable (negative = refundable, then box 15 asks whether to request a refund). |
 
 The **tax point** is the invoice's *date of supply* when set, otherwise the issue date. Out-of-scope
-(`O`) sales are not reported. Domestic reverse-charge supplies **you make** (gold, electronics) are shown
+(`O`) sales are not reported. Invoices billed as a **disclosed agent** are the principal's supplies
+(Federal Decree-Law 8/2017 Art. 9(1)) and are left out: the principal reports them. **Self-billed
+invoices** are purchases: the expense booked when they are issued counts in box 9.
+
+The return form asks whether the **profit margin scheme** was used in the period; that answer is how
+the FTA is told the scheme is applied (Decree-Law Art. 43(1); VATGPM1 section 6.1). When the period has
+margin-scheme sales or `margin_goods` purchases, the figures carry `profit_margin_scheme: true` and the
+return page says to answer *Yes*. Domestic reverse-charge supplies **you make** (gold, electronics) are shown
 as information only. Which box a supplier uses for them is not settled in the FTA guidance, so ask
 your adviser.
 

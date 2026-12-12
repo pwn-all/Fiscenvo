@@ -301,6 +301,59 @@ pub fn suggest_category(p: &Parsed) -> &'static str {
     RULES.iter().find(|(_, keys)| keys.iter().any(|k| words.contains(k))).map_or("other", |(c, _)| c)
 }
 
+/// The purchase a parsed supplier e-invoice records: supplier, TRN, number, amounts and VAT treatment, with the
+/// category and treatment suggested unless given. Also books the self-billed invoices the company raises for
+/// its suppliers (`invoices::issue_in_series`).
+pub fn expense_from(
+    p: &Parsed,
+    treatment: Option<String>,
+    category: Option<String>,
+    recoverable_percent: Option<Decimal>,
+    exchange_rate: Option<Decimal>,
+) -> ExpenseData {
+    let treatment = treatment.unwrap_or_else(|| suggest_treatment(p).into());
+    let category = category.unwrap_or_else(|| suggest_category(p).into());
+    let blocked = matches!(category.as_str(), "entertainment" | "vehicles");
+    let mut data = ExpenseData {
+        date: p.issue_date.clone(),
+        supplier_name: p.supplier.name.chars().take(200).collect(),
+        supplier_trn: p.supplier.trn.clone().filter(|t| v::is_trn(t)),
+        supplier_country: p.supplier.country.clone().filter(|c| v::is_country(c)).unwrap_or_else(|| "AE".into()),
+        document_number: Some(p.number.chars().take(100).collect()),
+        description: p
+            .lines
+            .iter()
+            .map(|l| l.description.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+            .chars()
+            .take(500)
+            .collect(),
+        category,
+        currency: p.currency.clone(),
+        exchange_rate: if p.currency == "AED" { None } else { exchange_rate.or(p.exchange_rate) },
+        net_amount: round2(p.tax_exclusive),
+        vat_amount: round2(p.tax),
+        treatment,
+        recoverable_percent: recoverable_percent.unwrap_or(if blocked { Decimal::ZERO } else { Decimal::ONE_HUNDRED }),
+        notes: Some(format!(
+            "Imported from supplier {} {}",
+            if p.kind == "credit_note" { "credit note" } else { "e-invoice" },
+            p.number
+        )),
+        credit_note: p.kind == "credit_note",
+        // PINT AE has no debit-note type: an invoice that refers to an earlier one is the supplier's debit note.
+        debit_note: p.kind == "invoice" && p.preceding.is_some(),
+        original_document: p.preceding.clone().map(|n| n.chars().take(100).collect()),
+        ..Default::default()
+    };
+    if !data.claims_vat() {
+        data.vat_amount = Decimal::ZERO;
+    }
+    data.normalize();
+    data
+}
+
 // ---------------------------------------------------------------------------
 // Storage
 // ---------------------------------------------------------------------------
@@ -509,50 +562,7 @@ async fn convert(
     if !opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some() {
         return Err(AppError::conflict("duplicate", "This invoice looks like one that is already recorded"));
     }
-    let treatment = opts.treatment.unwrap_or_else(|| suggest_treatment(p).into());
-    let category = opts.category.unwrap_or_else(|| suggest_category(p).into());
-    let blocked = matches!(category.as_str(), "entertainment" | "vehicles");
-    let mut data = ExpenseData {
-        date: p.issue_date.clone(),
-        supplier_name: p.supplier.name.chars().take(200).collect(),
-        supplier_trn: p.supplier.trn.clone().filter(|t| v::is_trn(t)),
-        supplier_country: p.supplier.country.clone().filter(|c| v::is_country(c)).unwrap_or_else(|| "AE".into()),
-        document_number: Some(p.number.chars().take(100).collect()),
-        description: p
-            .lines
-            .iter()
-            .map(|l| l.description.as_str())
-            .collect::<Vec<_>>()
-            .join("; ")
-            .chars()
-            .take(500)
-            .collect(),
-        category,
-        currency: p.currency.clone(),
-        exchange_rate: if p.currency == "AED" { None } else { opts.exchange_rate.or(p.exchange_rate) },
-        net_amount: round2(p.tax_exclusive),
-        vat_amount: round2(p.tax),
-        treatment,
-        recoverable_percent: opts.recoverable_percent.unwrap_or(if blocked {
-            Decimal::ZERO
-        } else {
-            Decimal::ONE_HUNDRED
-        }),
-        notes: Some(format!(
-            "Imported from supplier {} {}",
-            if p.kind == "credit_note" { "credit note" } else { "e-invoice" },
-            p.number
-        )),
-        credit_note: p.kind == "credit_note",
-        // PINT AE has no debit-note type: an invoice that refers to an earlier one is the supplier's debit note.
-        debit_note: p.kind == "invoice" && p.preceding.is_some(),
-        original_document: p.preceding.clone().map(|n| n.chars().take(100).collect()),
-        ..Default::default()
-    };
-    if !data.claims_vat() {
-        data.vat_amount = Decimal::ZERO;
-    }
-    data.normalize();
+    let data = expense_from(p, opts.treatment, opts.category, opts.recoverable_percent, opts.exchange_rate);
     let date = data.validate()?;
     // One commit for the expense and the converted mark, and only from `ready`: a retry or a second tab
     // gets a 409 and its expense is rolled back.

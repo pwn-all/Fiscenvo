@@ -40,7 +40,10 @@ pub const DEDUCTIBILITY: [&str; 12] = [
     "owner_drawings",
     "pension",
 ];
-pub const TREATMENTS: [&str; 6] = ["standard", "zero", "exempt", "out_of_scope", "reverse_charge", "import_goods"];
+/// `margin_goods`: second-hand goods, antiques or collectors' items bought (without VAT) to resell under the profit
+/// margin scheme; their price goes in box 9 of the VAT return without VAT (FTA guide VATGPM1 section 6.3).
+pub const TREATMENTS: [&str; 7] =
+    ["standard", "zero", "exempt", "out_of_scope", "reverse_charge", "import_goods", "margin_goods"];
 pub const CATEGORIES: [&str; 14] = [
     "cost_of_sales",
     // Digital tax stamps for excise goods: capitalised into stock when a stamp range carries their cost.

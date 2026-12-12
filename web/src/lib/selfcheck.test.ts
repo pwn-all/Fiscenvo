@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeTotals, decimalInput, lineNet, fmtCents, percentOf, sumAmounts, suggestVat } from './calc.ts';
+import { computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
@@ -24,6 +24,18 @@ import type { Line } from './types.ts';
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
+});
+
+test('margin scheme VAT is 5/105 of the margin and nothing on a loss (FTA guide VATGPM1)', () => {
+	assert.equal(fmtCents(marginVat(171000n, '1', '1500')), '10.00'); // 1,710 sold, 1,500 bought
+	assert.equal(fmtCents(marginVat(1000000n, '1', '5000')), '238.10');
+	assert.equal(fmtCents(marginVat(500000n, '1', '20000')), '0.00');
+	const car = (price: string, bought: string) => line({ unit_price: price, purchase_price: bought, tax_category: 'N' });
+	const t = computeTotals([car('10000', '5000'), car('20000', '10000'), car('25000', '25000'), car('5000', '20000')]);
+	assert.equal(t.margin_vat, '714.29');
+	assert.equal(t.tax_total, '0.00', 'the buyer sees no VAT');
+	assert.equal(t.tax_inclusive, '60000.00');
+	assert.deepEqual(t.breakdown.map((b) => [b.category, b.rate]), [['N', '5']]);
 });
 
 test('rounding is half away from zero on line nets', () => {

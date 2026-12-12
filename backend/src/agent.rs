@@ -181,13 +181,19 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "create_invoice_draft",
-        description: "Create a DRAFT invoice (never issued by you; the user reviews and issues it). Tax categories: S standard 5%, Z zero-rated, E exempt (needs exemption code), O out of scope. Amounts are excl. VAT.",
+        description: "Create a DRAFT invoice (never issued by you; the user reviews and issues it). Tax categories: S standard 5%, Z zero-rated, E exempt (needs exemption code), O out of scope. Amounts are excl. VAT. \
+                      margin_scheme: second-hand goods, antiques or collectors' items sold under the profit margin scheme (VAT on the margin, none shown; every line needs purchase_price per unit; the user confirms eligibility when issuing). \
+                      principal_id: billing as a disclosed agent in the name of a principal (a customer with a TRN). \
+                      kind self_billed: a self-billed invoice we raise as the BUYER for a supplier (customer_id is the supplier, who needs a self-billing agreement date on its customer record); it books a purchase, not a sale.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
             obj(
                 json!({
                     "customer_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["invoice", "self_billed"], "description": "default invoice" },
+                    "margin_scheme": { "type": "boolean" },
+                    "principal_id": { "type": "string" },
                     "issue_date": { "type": "string", "description": "YYYY-MM-DD, default today" },
                     "currency": { "type": "string", "description": "default AED" },
                     "exchange_rate": { "type": "string", "description": "to AED, required if currency is not AED" },
@@ -438,10 +444,32 @@ fn line_schema() -> Value {
             "item_type": { "type": "string", "enum": ["G", "S", "B"], "description": "goods, services, both; goods need hs_code" },
             "hs_code": { "type": "string" },
             "unit_code": { "type": "string", "description": "C62 unit, HUR hour, DAY, H87 piece" },
-            "discount_percent": { "type": "string" }
+            "discount_percent": { "type": "string" },
+            "purchase_price": { "type": "string", "description": "margin scheme only: what one unit cost to buy" }
         }),
         &["description", "quantity", "unit_price"],
     )
+}
+
+/// The draft `create_invoice_draft` asks for. A function of its own: the tool dispatcher's frame is deep on
+/// the stack when it issues an invoice, so its temporaries live here.
+fn invoice_draft(input: &Value, vat: bool, today: &str) -> InvoiceInput {
+    let self_billed = s(input, "kind").as_deref() == Some("self_billed");
+    let margin = input["margin_scheme"].as_bool() == Some(true) || s(input, "margin_scheme").as_deref() == Some("true");
+    InvoiceInput {
+        kind: if self_billed { "self_billed" } else { "invoice" }.into(),
+        // A credit transfer would need the supplier's IBAN on a self-billed invoice: payment to bank account.
+        payment_means: if self_billed { "42" } else { "30" }.into(),
+        transaction_flags: if margin { "00100000" } else { "00000000" }.into(),
+        principal_id: s(input, "principal_id").and_then(|c| c.parse().ok()),
+        customer_id: s(input, "customer_id").and_then(|c| c.parse().ok()),
+        issue_date: s(input, "issue_date").unwrap_or_else(|| today.to_string()),
+        currency: s(input, "currency").unwrap_or_else(|| "AED".into()),
+        exchange_rate: s(input, "exchange_rate").and_then(|r| r.parse().ok()),
+        notes: s(input, "notes"),
+        lines: input["lines"].as_array().into_iter().flatten().map(|l| draft_line(l, vat)).collect(),
+        ..Default::default()
+    }
 }
 
 fn draft_line(l: &Value, vat: bool) -> invoices::Line {
@@ -453,6 +481,7 @@ fn draft_line(l: &Value, vat: bool) -> invoices::Line {
         unit_code: s(l, "unit_code").unwrap_or_else(|| "C62".into()),
         unit_price: s(l, "unit_price").and_then(|q| q.replace(',', "").parse().ok()).unwrap_or_default(),
         discount_percent: s(l, "discount_percent").and_then(|q| q.parse().ok()),
+        purchase_price: s(l, "purchase_price").and_then(|q| q.replace(',', "").parse().ok()),
         tax_category: s(l, "tax_category").unwrap_or_else(|| if vat { "S".into() } else { "O".into() }),
         ..Default::default()
     }
@@ -783,20 +812,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "create_invoice_draft" => {
                 stringify_numbers(&mut input);
                 let vat = ctx.profile(&st.db).await?.vat_registered;
-                let lines = input["lines"].as_array().cloned().unwrap_or_default();
-                let lines: Vec<invoices::Line> = lines.iter().map(|l| draft_line(l, vat)).collect();
-                let invoice = InvoiceInput {
-                    customer_id: s(&input, "customer_id").and_then(|c| c.parse().ok()),
-                    issue_date: s(&input, "issue_date").unwrap_or_else(|| today.clone()),
-                    currency: s(&input, "currency").unwrap_or_else(|| "AED".into()),
-                    exchange_rate: s(&input, "exchange_rate").and_then(|r| r.parse().ok()),
-                    notes: s(&input, "notes"),
-                    lines,
-                    ..Default::default()
-                };
+                let invoice = invoice_draft(&input, vat, &today);
+                let self_billed = invoice.kind == "self_billed";
                 let (inv, customer) = invoices::insert_draft(st, ctx, invoice).await?;
                 let t = inv.doc.totals();
-                let summary = format!("Draft invoice for {}: {} {}", customer.data.name, inv.doc.input.currency, t.tax_inclusive);
+                let what = if self_billed { "self-billed invoice from" } else { "invoice for" };
+                let summary = format!("Draft {what} {}: {} {}", customer.data.name, inv.doc.input.currency, t.tax_inclusive);
                 Ok((
                     json!({ "created": { "id": inv.id, "status": "draft", "total": t.tax_inclusive, "vat": t.tax_total, "currency": inv.doc.input.currency } }),
                     action(true, summary, Some(format!("{base}/invoices/{}", inv.id))),

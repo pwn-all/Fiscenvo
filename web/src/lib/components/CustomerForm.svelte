@@ -35,12 +35,13 @@
 		return clean({
 			name: length(c.name, 1, 200),
 			legal_name: c.kind !== 'individual' ? length(c.legal_name, 2, 200) : length(c.legal_name, 2, 200, false),
-			trn: optTrn(c.trn),
 			tin: optTin(c.tin),
 			legal_id_authority: c.legal_id_type === 'TL' && c.legal_id ? length(c.legal_id_authority, 2, 120) : null,
 			passport_country: c.legal_id_type === 'PAS' && c.legal_id && !/^[A-Z]{2}$/.test(c.passport_country ?? '') ? 'invalid' : null,
 			email: optEmail(c.email),
 			phone: optPhone(c.phone),
+			// Self-billing is for VAT-registered suppliers only (Executive Regulation Art. 59(9)).
+			trn: c.self_billing_agreed && !opt(c.trn) ? 'required' : optTrn(c.trn),
 			...validateAddress(c.address)
 		});
 	}
@@ -69,7 +70,8 @@
 			email: opt(c.email),
 			phone: c.phone?.trim() ? normalizePhone(c.phone) : undefined,
 			address: normalizeAddress(c.address),
-			notes: opt(c.notes)
+			notes: opt(c.notes),
+			self_billing_agreed: opt(c.self_billing_agreed)
 		};
 		busy = true;
 		error = '';
@@ -125,6 +127,14 @@
 			<Field id="cu-phone" label={t('f.phone')} type="tel" bind:value={c.phone} optional dir="ltr" error={errors.phone} />
 		</div>
 		<Field id="cu-notes" label={t('cust.notes')} type="textarea" bind:value={c.notes} optional rows={2} />
+	</fieldset>
+
+	<fieldset class="stack tight">
+		<legend class="section-title">{t('cust.sb')}</legend>
+		<p class="small muted">{t('cust.sb_hint')}</p>
+		<div class="grid c2">
+			<Field id="cu-sb" label={t('cust.sb_date')} type="date" bind:value={c.self_billing_agreed} optional error={errors.self_billing_agreed} />
+		</div>
 	</fieldset>
 
 	<div class="row between">

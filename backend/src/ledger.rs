@@ -48,6 +48,8 @@ pub mod acct {
     pub const FIXED_ASSETS: &str = "1500";
     pub const ACCUMULATED_DEPRECIATION: &str = "1590";
     pub const PAYABLES: &str = "2000";
+    /// What a disclosed agent billed and collects for its principals (docs/LEDGER.md "Disclosed agent billing").
+    pub const DUE_TO_PRINCIPALS: &str = "2050";
     pub const VAT_OUTPUT: &str = "2100";
     pub const EXCISE_PAYABLE: &str = "2150";
     pub const SALARIES_PAYABLE: &str = "2200";
@@ -109,6 +111,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::FIXED_ASSETS, "Property, plant and equipment", AccountType::Asset),
     (acct::ACCUMULATED_DEPRECIATION, "Accumulated depreciation", AccountType::Asset),
     (acct::PAYABLES, "Accounts payable", AccountType::Liability),
+    (acct::DUE_TO_PRINCIPALS, "Due to principals (agent billing)", AccountType::Liability),
     (acct::VAT_OUTPUT, "VAT payable (output)", AccountType::Liability),
     (acct::EXCISE_PAYABLE, "Excise tax payable", AccountType::Liability),
     (acct::SALARIES_PAYABLE, "Salaries payable", AccountType::Liability),
@@ -461,7 +464,16 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     }
     let Some(issue) = v::parse_date(&s.doc.input.issue_date) else { return Vec::new() };
     let t = s.doc.totals();
-    let (gross, vat) = (t.tax_inclusive_aed, t.tax_total_aed);
+    // Billed as a disclosed agent, the sale and its VAT are the principal's (Decree-Law Art. 9(1)): what the
+    // buyer owes is collected for the principal, never our revenue or VAT; our commission is invoiced separately.
+    // A margin-scheme sale owes VAT on its margins, though the document shows none (Executive Regulation Art. 29).
+    let agent = s.doc.input.agent();
+    let (revenue, vat) = if agent {
+        (acct::DUE_TO_PRINCIPALS, Decimal::ZERO)
+    } else {
+        (acct::SALES, t.tax_total_aed + t.margin_vat_aed)
+    };
+    let gross = t.tax_inclusive_aed;
     let net = gross - vat;
     let reference = s.number.clone().unwrap_or_default();
     let credit_note = s.kind == "credit_note";
@@ -472,8 +484,8 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     match basis {
         Basis::Accrual => {
             let mut doc = vec![PostLine::debit(acct::RECEIVABLES, gross), PostLine::credit(acct::VAT_OUTPUT, vat)];
-            match revenue_schedule(s, issue, net) {
-                None => doc.push(PostLine::credit(acct::SALES, net)),
+            match revenue_schedule(s, issue, net).filter(|_| !agent) {
+                None => doc.push(PostLine::credit(revenue, net)),
                 Some(schedule) => {
                     let before: Decimal = schedule.iter().filter(|(d, _)| *d < issue).map(|x| x.1).sum();
                     doc.push(PostLine::credit(acct::ACCRUED_INCOME, before));
@@ -542,7 +554,7 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                     &format!("{memo}: {who}"),
                     vec![
                         PostLine::debit(account, aed),
-                        PostLine::credit(acct::SALES, sales),
+                        PostLine::credit(revenue, sales),
                         PostLine::credit(acct::VAT_OUTPUT, earned - sales),
                         PostLine::credit(acct::RECEIVABLES, aed - earned),
                     ],
@@ -2252,6 +2264,7 @@ mod tests {
             rc_goods_type: None,
             gtin: None,
             project_id: None,
+            purchase_price: None,
         };
         Stored {
             id: Uuid::now_v7(),
