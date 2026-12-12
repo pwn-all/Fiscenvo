@@ -1065,6 +1065,17 @@ struct CellIn {
 async fn set_cell(st: &AppState, ctx: &CompanyCtx, req: CellIn) -> AppResult<Date> {
     let date = v::parse_date(&req.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
     let pid = req.project_id.ok_or_else(|| AppError::field("project_id", "required"))?;
+    // Two saves of one day at once (two tabs) would both find it empty and add an entry each.
+    let key = format!("timesheet:{}:{}:{pid}:{date}", ctx.id, ctx.auth.user_id);
+    let Some(lease) = crate::try_lock(&st.db, &key).await? else {
+        return Err(AppError::conflict("timesheet_busy", "This day is being saved elsewhere; reload and try again"));
+    };
+    let done = set_locked(st, ctx, pid, req).await;
+    lease.release().await;
+    done.map(|()| date)
+}
+
+async fn set_locked(st: &AppState, ctx: &CompanyCtx, pid: Uuid, req: CellIn) -> AppResult<()> {
     let here: Vec<Entry> = load_entries(st, ctx, Some(pid))
         .await?
         .into_iter()
@@ -1100,7 +1111,7 @@ async fn set_cell(st: &AppState, ctx: &CompanyCtx, req: CellIn) -> AppResult<Dat
             ));
         }
     }
-    Ok(date)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

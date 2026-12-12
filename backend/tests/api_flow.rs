@@ -525,7 +525,7 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     let mut cn = ceo.ok("POST", &format!("{base}/invoices/{eur_id}/credit-note"), None).await;
     let cn_id = cn["id"].as_str().unwrap().to_string();
     cn["exchange_rate"] = json!("4.1");
-    ceo.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(cn.clone())).await;
+    cn = ceo.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(cn.clone())).await; // the saved version, edited below
     let (status, err) = ceo.call("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("exchange_rate_mismatch")), "{err}");
     // ... and an open credit cannot be applied to another invoice at another rate.

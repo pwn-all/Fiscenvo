@@ -926,7 +926,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     let vat = ctx.profile(&st.db).await?.vat_registered;
                     draft.lines = lines.iter().map(|l| draft_line(l, vat)).collect();
                 }
-                let v = invoices::update(State(st.clone()), ctx.clone(), Path((ctx.id, inv.id)), Input(draft)).await?.0;
+                let edit = invoices::DraftEdit { input: draft, updated_at: None };
+                let v = invoices::update(State(st.clone()), ctx.clone(), Path((ctx.id, inv.id)), Input(edit)).await?.0;
                 Ok((
                     json!({ "updated": { "id": inv.id, "total": v["totals"]["tax_inclusive"] } }),
                     action(true, "Draft updated".into(), Some(format!("{base}/invoices/{}", inv.id))),
