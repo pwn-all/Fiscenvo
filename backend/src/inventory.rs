@@ -690,13 +690,10 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
             let Some(date) = date.and_then(v::parse_date) else { continue };
             for l in &d.input.lines {
                 // The units arrive as they left (same batches and serials), into the destination bin.
-                let mut lots = l.lots.clone();
-                if sign > Decimal::ZERO {
-                    if lots.is_empty() && l.to_bin.is_some() {
-                        lots.push(items::LotLine { quantity: l.quantity, ..Default::default() });
-                    }
-                    lots.iter_mut().for_each(|x| x.bin.clone_from(&l.to_bin));
-                }
+                let lots = match sign > Decimal::ZERO {
+                    true => items::LotLine::into_bin(&l.lots, l.quantity, &l.to_bin),
+                    false => l.lots.clone(),
+                };
                 let e = Event {
                     date,
                     kind: EventKind::Transfer,
@@ -706,6 +703,7 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
                     source_id: t.id,
                     reference: t.number.clone(),
                     expense_linked: false,
+                    receipt: None,
                     lots,
                 };
                 out.push((l.item_id, e));
@@ -1143,14 +1141,17 @@ async fn count_action(
             let ids: Vec<Uuid> = c.doc.lines.iter().map(|l| l.item_id).collect();
             crate::excise::ensure_open(&st, &ctx, date, &ids).await?;
             let catalogue = items::load_items(&st, &ctx).await?;
-            let (book, avg) = book_at(&st, &ctx, &catalogue, c.doc.location_id, date).await?;
             // A shortage of excise goods in a designated zone is a release unless the FTA excused it (EXCISE.md).
             let zone = load_locations(&st, &ctx)
                 .await?
                 .iter()
                 .any(|l| l.id == c.doc.location_id && l.data.designated_zone.is_some());
             let mut t = ctx.begin(&st.db).await?;
-            for l in &mut c.doc.lines {
+            // Book quantities under the lot lock, so no document naming batches or serials slips in between.
+            crate::lots::lock(&mut t, &ctx).await?;
+            let (book, avg) = book_at(&st, &ctx, &catalogue, c.doc.location_id, date).await?;
+            let mut adjustments = Vec::new();
+            for (i, l) in c.doc.lines.iter_mut().enumerate() {
                 l.expected = book.get(&line_key(l)).copied().unwrap_or_default();
                 let Some(variance) = l.counted.map(|n| n - l.expected).filter(|d| !d.is_zero()) else { continue };
                 if !avg.contains_key(&l.item_id) {
@@ -1180,7 +1181,24 @@ async fn count_action(
                     lots,
                     ..Default::default()
                 };
-                c.doc.movements.push(items::insert_movement(&mut t, &ctx, l.item_id, &m).await?);
+                adjustments.push((i, l.item_id, m));
+            }
+            // Units found are checked like any receipt (a serial once, in a unit of one; a batch item names its
+            // batch) and a named batch or serial short must be there to leave; units without one stay at their
+            // place, as untracked stock does.
+            let wants = adjustments
+                .iter_mut()
+                .filter(|(_, _, m)| m.quantity > Decimal::ZERO || m.lots.iter().any(|x| x.lot.is_some()))
+                .map(|(i, item, m)| crate::lots::Want {
+                    item_id: *item,
+                    quantity: m.quantity,
+                    lots: &mut m.lots,
+                    field: format!("lines.{i}.lots"),
+                })
+                .collect();
+            crate::lots::resolve(&st, &ctx, &mut t, c.doc.location_id, date, wants, false).await?;
+            for (_, item, m) in &adjustments {
+                c.doc.movements.push(items::insert_movement(&mut t, &ctx, *item, m).await?);
             }
             c.doc.approved_by = Some(ctx.auth.name.clone());
             c.doc.approved_at = Some(now());

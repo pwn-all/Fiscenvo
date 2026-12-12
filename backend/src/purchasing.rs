@@ -893,10 +893,22 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     // The stock and the order change together: a second receipt of the same units at once (or a retry
     // after a failure) finds the order changed and books nothing.
     let mut tx = ctx.begin(&st.db).await?;
+    // Batches and serials arrive with the goods, all lines checked together (a serial on two lines is one
+    // too many); errors name the received line (`lines.<i>.lots`).
+    if let Some(day) = v::parse_date(&date) {
+        let wants = checked
+            .iter_mut()
+            .map(|(i, item, m)| crate::lots::Want {
+                item_id: item.id,
+                quantity: m.quantity,
+                lots: &mut m.lots,
+                field: format!("lines.{i}.lots"),
+            })
+            .collect();
+        crate::lots::resolve(st, ctx, &mut tx, location, day, wants, false).await?;
+    }
     let mut movements = Vec::new();
-    for (i, item, m) in checked.iter_mut() {
-        // Batches and serials arrive with the goods; errors name the received line (`lines.<i>.lots`).
-        items::resolve_lots(st, ctx, &mut tx, item, m, &format!("lines.{i}.lots")).await?;
+    for (_, item, m) in &checked {
         movements.push(items::insert_movement(&mut tx, ctx, item.id, m).await?);
     }
     for r in &wanted {

@@ -376,6 +376,7 @@ impl ExpenseData {
     }
 }
 
+#[derive(Clone)]
 pub struct StoredExpense {
     pub id: Uuid,
     pub data: ExpenseData,
@@ -744,6 +745,9 @@ pub async fn update(
     if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }
+    // Landed costs moved part of its cost into stock: it keeps at least that cost once approved.
+    let next = StoredExpense { data: data.clone(), approval: None, ..e.clone() };
+    crate::assembly::ensure_cost_kept(&st, &ctx, &mut tx, &next).await?;
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: time::OffsetDateTime = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, \
