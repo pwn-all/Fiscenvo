@@ -769,7 +769,8 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     let date = data.validate()?;
     crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
     let e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
-    Ok((StatusCode::CREATED, Json(out(&e, false, false))).into_response())
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
+    Ok((StatusCode::CREATED, Json(out(&e, false, frozen))).into_response())
 }
 
 pub async fn update(
@@ -967,6 +968,9 @@ pub(crate) async fn set_supplier(
     .await?;
     let Some(sealed) = sealed else { return Ok(false) };
     let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", id, &sealed)?;
+    if data.reversal.is_some() {
+        return Ok(false); // a reversed purchase is kept as it is
+    }
     data.supplier_id = supplier;
     crate::revisions::track(&mut tx, ctx, "expenses", id, &data).await?;
     sqlx::query(
@@ -1012,7 +1016,8 @@ struct ReverseIn {
 
 /// Reverses a posted purchase (docs/LEDGER.md "Corrections by adjusting entries"): it leaves the returns and reports,
 /// and the books keep its entries with their reversal, on the same dates. With a `replacement`, the corrected
-/// purchase is entered in the same transaction; each links to the other (`reversal.replaced_by`, `corrects`).
+/// purchase is entered in the same transaction; each links to the other (`reversal.replaced_by`, `corrects`). A
+/// replacement that needs approval waits, and the purchase is reversed when it is approved.
 async fn reverse(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1021,6 +1026,52 @@ async fn reverse(
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let e = load_one(&st, &ctx, id).await?;
+    ensure_reversible(&st, &ctx, &e).await?;
+    let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
+    if version != e.updated_at {
+        return Err(changed());
+    }
+    let replacement = match body.replacement {
+        Some(r) => Some(corrected(&st, &ctx, &e, r).await?),
+        None => None,
+    };
+    let file = match &replacement {
+        Some(_) => attachment(&st, &ctx, id).await?,
+        None => None,
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    let copy = match replacement {
+        Some((data, date, approval, allow_duplicate)) => {
+            if !allow_duplicate {
+                ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
+            }
+            let file = file.as_ref().map(|(b, m)| (b.as_slice(), m.as_str()));
+            Some(insert_row(&mut tx, &ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?)
+        }
+        None => None,
+    };
+    // A copy that waits for approval leaves the purchase in the books until an approver approves it, which reverses
+    // the purchase then (`purchasing::decide`): neither is ever out of the books together, and approvals still apply.
+    let reversed = match &copy {
+        Some(c) if c.approval.is_some() => None,
+        _ => Some(reverse_tx(&st, &ctx, &mut tx, &e, version, copy.as_ref().map(|c| c.id)).await?),
+    };
+    tx.commit().await?;
+    if reversed.is_some() {
+        let replaced_by = copy.as_ref().map(|c| c.id);
+        ctx.audit(&st.db, "expense.reversed", json!({ "expense_id": id, "replaced_by": replaced_by })).await;
+    }
+    if let Some(c) = &copy {
+        inserted(&st, &ctx, c).await;
+    }
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
+    let body = json!({ "reversed": out(reversed.as_ref().unwrap_or(&e), false, frozen),
+                       "replacement": copy.as_ref().map(|c| out(c, false, frozen)) });
+    Ok((StatusCode::CREATED, Json(body)).into_response())
+}
+
+/// `409` unless posted purchase `e` can be reversed now; checked again when an approver approves its corrected copy.
+pub(crate) async fn ensure_reversible(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
@@ -1033,65 +1084,50 @@ async fn reverse(
             "This bill was brought over with the opening balances: correct it with a journal",
         ));
     }
-    crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
+    crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
     // shortcut: the bank line would stay matched to the reversed purchase; moving the match to the copy is left to
     // the user (reset, then match the copy).
-    if crate::bank::linked_expenses(&st, &ctx).await?.contains(&id) {
+    if crate::bank::linked_expenses(st, ctx).await?.contains(&e.id) {
         return Err(AppError::conflict("reconciled", "A bank line is matched to this purchase: reset that line first"));
     }
     // The reversal is dated as the entries it reverses, a capital purchase's register entries included.
-    ensure_open(&st, &ctx, &e.data, None).await?;
+    ensure_open(st, ctx, &e.data, None).await?;
     if e.data.capitalize {
-        filings::ensure_unlocked_all(&st.db, ctx.id, crate::ledger::register_dates(&st, &ctx, &e).await?).await?;
-        crate::ledger::ensure_scheme_kept(&st, &ctx, id, None).await?;
+        filings::ensure_unlocked_all(&st.db, ctx.id, crate::ledger::register_dates(st, ctx, e).await?).await?;
+        crate::ledger::ensure_scheme_kept(st, ctx, e.id, None).await?;
     }
-    let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
-    let replacement = match body.replacement {
-        Some(r) => Some(corrected(&st, &ctx, &e, r).await?),
-        None => None,
-    };
-    let file = match &replacement {
-        Some(_) => attachment(&st, &ctx, id).await?,
-        None => None,
-    };
-    let mut tx = ctx.begin(&st.db).await?;
+    Ok(())
+}
+
+/// Reverses `e`, still the version read at `version`, inside the caller's transaction; `replaced_by` is its
+/// corrected copy. Call `ensure_reversible` first.
+pub(crate) async fn reverse_tx(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    e: &StoredExpense,
+    version: time::OffsetDateTime,
+    replaced_by: Option<Uuid>,
+) -> AppResult<StoredExpense> {
     // Landed costs took part of its cost into stock: they are cancelled first.
     let out_of_books = StoredExpense { approval: Some("reversed".into()), ..e.clone() };
-    crate::assembly::ensure_cost_kept(&st, &ctx, &mut tx, &out_of_books).await?;
-    let copy = match replacement {
-        Some((data, date, approval, allow_duplicate)) => {
-            if !allow_duplicate {
-                ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
-            }
-            let file = file.as_ref().map(|(b, m)| (b.as_slice(), m.as_str()));
-            Some(insert_row(&mut tx, &ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?)
-        }
-        None => None,
-    };
+    crate::assembly::ensure_cost_kept(st, ctx, &mut *tx, &out_of_books).await?;
     let mut reversed = e.clone();
-    reversed.data.reversal = Some(crate::ledger::Reversal::now(&ctx, copy.as_ref().map(|c| c.id)));
-    crate::revisions::track(&mut tx, &ctx, "expenses", id, &reversed.data).await?;
+    reversed.data.reversal = Some(crate::ledger::Reversal::now(ctx, replaced_by));
+    crate::revisions::track(&mut *tx, ctx, "expenses", e.id, &reversed.data).await?;
     reversed.updated_at = sqlx::query_scalar(
         "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND updated_at = $4 AND deleted_at IS NULL AND approval IS NULL \
          RETURNING updated_at",
     )
-    .bind(id)
+    .bind(e.id)
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "expenses", id, &reversed.data))
+    .bind(seal_doc(&ctx.dek, "expenses", e.id, &reversed.data))
     .bind(version)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(changed)?;
-    tx.commit().await?;
-    let replaced_by = copy.as_ref().map(|c| c.id);
-    ctx.audit(&st.db, "expense.reversed", json!({ "expense_id": id, "replaced_by": replaced_by })).await;
-    if let Some(c) = &copy {
-        inserted(&st, &ctx, c).await;
-    }
-    let body =
-        json!({ "reversed": out(&reversed, false, false), "replacement": copy.as_ref().map(|c| out(c, false, false)) });
-    Ok((StatusCode::CREATED, Json(body)).into_response())
+    Ok(reversed)
 }
 
 /// The corrected copy of `e` as a new purchase, checked as `create` checks one: `(data, date, approval,
@@ -1183,6 +1219,18 @@ async fn put_attachment(
     }
     let file = req.file.as_deref().map(parse_file).transpose()?;
     let mut tx = ctx.begin(&st.db).await?;
+    // Read under the row lock: a reversal committed since `load_one` is seen here, one after it waits.
+    let sealed: Vec<u8> = sqlx::query_scalar(
+        "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    if open_doc::<ExpenseData>(&ctx.dek, "expenses", id, &sealed)?.reversal.is_some() {
+        return Err(crate::ledger::already_reversed("purchase"));
+    }
     sqlx::query("UPDATE expenses SET attachment_enc = $3, attachment_type = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)

@@ -272,7 +272,7 @@ pub(crate) async fn open_token(st: &AppState, id: Uuid, secret: &[u8], ip: &str,
     let invalid = || AppError::unauthorized("invalid_token");
     let row = sqlx::query(
         "SELECT t.user_id, t.name, t.scope, t.secret_hash, t.wrapped_secret_key, t.public_key, t.last_used_at, \
-                u.email, u.name AS user_name, u.password_change_required, \
+                u.email, u.name AS user_name, \
                 ARRAY(SELECT k.company_id FROM token_company_keys k JOIN companies c ON c.id = k.company_id \
                       WHERE k.token_id = t.id AND (c.ai_enabled OR t.kind = 'plugin') ORDER BY k.company_id) AS companies \
          FROM api_tokens t JOIN users u ON u.id = t.user_id \
@@ -285,10 +285,6 @@ pub(crate) async fn open_token(st: &AppState, id: Uuid, secret: &[u8], ip: &str,
     .ok_or_else(invalid)?;
     if !crypto::ct_eq(token_hash(secret, id).as_slice(), &row.get::<Vec<u8>, _>("secret_hash")) {
         return Err(invalid());
-    }
-    // The owner of the token must change their password first (`team::require_password_change`).
-    if row.get::<bool, _>("password_change_required") {
-        return Err(crate::auth::password_change_required());
     }
     let companies: Vec<Uuid> = row.get("companies");
     if companies.is_empty() {

@@ -14,9 +14,10 @@ export async function authenticate(path: string, body: Record<string, unknown>):
 /** Where to go after authentication: a pending app connection or invitation first, then the app. */
 export async function afterAuth(fallback = '/') {
 	const me = await loadMe();
-	// A second factor comes first; the MFA page calls this again once it is set up.
-	if (!me.user.mfa) return goto('/mfa', { replaceState: true });
+	// A required password change comes first (the server refuses even enrolling a second factor until then), then a
+	// second factor; the MFA page calls this again once it is set up.
 	if (me.user.password_change_required) return goto('/password', { replaceState: true });
+	if (!me.user.mfa) return goto('/mfa', { replaceState: true });
 	const oauth = takeOAuthReturn();
 	if (oauth) return goto(oauth, { replaceState: true });
 	await goto(sessionStorage.getItem('invite_token') ? '/invite' : fallback, { replaceState: true });

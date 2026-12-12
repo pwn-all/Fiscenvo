@@ -260,7 +260,9 @@ ledger (and the FAF General Ledger) keeps its entries and adds their **reversal,
 reverses**, memo `Reversal: …`. Dated so, purchase, reversal and correction stay in the VAT period of the tax
 invoice, where input tax is recovered (Decree-Law 8/2017 Art. 55(1)), instead of moving part of it into the
 period of the correction (the reason given above for not posting edits as dated adjustments). The corrected copy is a
-new purchase (checked, numbered against duplicates and sent for approval as any), keeps the file, and the two
+new purchase (checked, numbered against duplicates and sent for approval as any: while it waits, the purchase
+stays in the books, and the approval reverses it; so approvals still apply and nothing is ever out of the books
+twice), keeps the file, and the two
 link both ways: `reversal: { at, by, replaced_by }` on the original (also in its History) and `corrects` on the
 copy; the audit log has `expense.reversed`. Without `replacement` it is the reversal alone (what a deletion
 was). A reversed purchase is never edited, deleted or reversed again (`409 already_reversed`). A reversed

@@ -36,7 +36,7 @@ export const en = {
 	'pwc.sub': 'An owner or admin of a company you belong to asked you to change your password. Until you do, nothing else is available.',
 	'team.pw_require': 'Require password change',
 	'team.pw_title': 'Require {name} to change their password?',
-	'team.pw_body': 'Use it after a suspected compromise. They are signed out everywhere now. At their next sign-in they must choose a new password before anything else, and their API tokens and connectors stop until then. It is recorded in the audit log.',
+	'team.pw_body': 'Use it after a suspected compromise. They are signed out everywhere now. At their next sign-in they must choose a new password before anything else. Their API tokens and connectors lose access to this company for good. It is recorded in the audit log.',
 	'team.pw_required': 'They must change their password at their next sign-in',
 	'team.pw_pending': 'Password change pending',
 	'err.password_change_required': 'Change your password first.'
@@ -79,7 +79,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'pwc.sub': 'طلب منك مالك أو مسؤول الشركة التي تنتمي إليها تغيير كلمة مرورك. ولن تتمكن من استخدام أي ميزة أخرى حتى تقوم بذلك.',
 	'team.pw_require': 'طلب تغيير كلمة المرور',
 	'team.pw_title': 'هل تطلب من {name} تغيير كلمة المرور؟',
-	'team.pw_body': 'استخدمها بعد الاشتباه في حدوث اختراق. يتم تسجيل خروجهم من جميع الأماكن الآن. وعند تسجيل دخولهم التالي، يجب عليهم اختيار كلمة مرور جديدة قبل أي شيء آخر، وتوقف عمل رموز API والموصلات الخاصة بهم حتى ذلك الحين. ويتم تسجيل ذلك في سجل التدقيق.',
+	'team.pw_body': 'استخدمها بعد الاشتباه في حدوث اختراق. يتم تسجيل خروجهم من جميع الأماكن الآن. وعند تسجيل دخولهم التالي، يجب عليهم اختيار كلمة مرور جديدة قبل أي شيء آخر. وتفقد رموز API والموصلات الخاصة بهم الوصول إلى هذه الشركة نهائيًا. ويتم تسجيل ذلك في سجل التدقيق.',
 	'team.pw_required': 'يجب عليهم تغيير كلمة المرور عند تسجيل الدخول التالي',
 	'team.pw_pending': 'تغيير كلمة المرور معلّق',
 	'err.password_change_required': 'قم بتغيير كلمة مرورك أولاً.'
