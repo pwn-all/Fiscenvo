@@ -1353,6 +1353,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-bidi",
+ "unicode-normalization",
  "url",
  "uuid",
  "wasmparser 0.261.0",

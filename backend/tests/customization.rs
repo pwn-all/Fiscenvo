@@ -291,7 +291,7 @@ async fn custom_fields_on_every_record() {
     // --- Exports and imports --------------------------------------------------------------------------------
     let (_, csv) = raw(&ceo, &url("export/customers.csv")).await;
     let head = csv.lines().next().unwrap();
-    assert!(head.ends_with(",cf_tier,cf_manager,cf_vip,cf_limit,cf_contact"), "{head}");
+    assert!(head.ends_with(",\"cf_tier\",\"cf_manager\",\"cf_vip\",\"cf_limit\",\"cf_contact\""), "{head}");
     assert!(csv.contains("\"Gold\"") && csv.contains("\"yes\""), "{csv}");
     let (_, inv_csv) = raw(&ceo, &url("export/invoices.csv")).await;
     assert!(inv_csv.contains("cf_po_ref") && inv_csv.contains("PO-778"));
@@ -602,6 +602,8 @@ async fn automation_rules() {
     let list = ceo.ok("GET", &url("automation-rules"), None).await;
     assert_eq!(list["rules"].as_array().unwrap().len(), 4);
     assert_eq!(ceo.call("DELETE", &url(&format!("automation-rules/{rule_b}")), None).await.0, StatusCode::NO_CONTENT);
+    // Its deliveries to the closed port would come due again while `tests/webhooks.rs` counts what is sent.
+    assert_eq!(ceo.call("DELETE", &url(&format!("webhooks/{hook}")), None).await.0, StatusCode::NO_CONTENT);
 }
 
 /// Rules act with the saver's access to everything they read and change (a deal's stage, stock levels, a

@@ -490,7 +490,8 @@ pub async fn pending_ids(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) 
 /// by TRN when both have one, else by name. `(trn, name, number)`; shared by manual entry and received
 /// e-invoices (FTA checklist 2.17).
 pub fn same_document(a: (Option<&str>, &str, Option<&str>), b: (Option<&str>, &str, Option<&str>)) -> bool {
-    let norm = |s: &str| s.trim().to_lowercase();
+    // Folded: the same bill typed with a decomposed accent or a zero-width space is still the same bill.
+    let norm = v::fold;
     matches!((a.2, b.2), (Some(x), Some(y)) if !x.trim().is_empty() && norm(x) == norm(y))
         && match (a.0, b.0) {
             (Some(x), Some(y)) => x == y,

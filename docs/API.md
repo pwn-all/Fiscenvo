@@ -187,7 +187,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 
 | Status | `error` codes |
 | ------ | ------------- |
-| 400 | `bad_request` |
+| 400 | `bad_request` (also a JSON body with a NUL character, `\u0000`, in any text) |
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
 | 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
@@ -974,8 +974,10 @@ saved). PDFs are supported with Anthropic, OpenAI and Google; xAI, Qwen and Deep
 **Duplicates.** A new expense (also one saved from a scanned document, `POST /documents/:id/convert` with
 `{ expense: { …, allow_duplicate? } }`, and one created by the AI assistant) whose supplier document is
 already recorded by an expense not in the trash is refused with `409 duplicate`: the same
-`document_number` (case and surrounding spaces aside) from the same supplier, by `supplier_trn` when both
-have one, otherwise by `supplier_name`, whatever the date. An edit is checked only when it changes the
+`document_number` from the same supplier, by `supplier_trn` when both have one, otherwise by `supplier_name`,
+whatever the date. Numbers and names are compared folded: case, surrounding and repeated spaces, Unicode forms
+(composed or decomposed accents, full-width letters, no-break spaces) and invisible characters (zero-width,
+bidirectional controls) aside, so a bill typed again in another form is still caught. An edit is checked only when it changes the
 supplier or the number. Send `allow_duplicate: true` once the user confirmed it is a different document
 (a supplier that restarted its numbering); it is not stored. Received e-invoices use the same rule
 (`POST /inbound/:id/convert`, `allow_duplicate`). Expenses without a document number are never checked.

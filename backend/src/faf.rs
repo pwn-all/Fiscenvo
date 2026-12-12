@@ -38,9 +38,11 @@ struct RangeIn {
     to: String,
 }
 
-/// A String[n] field: no commas (the separator) or line breaks, at most `max` characters.
+/// A String[n] field: no commas (the separator) or line breaks, at most `max` characters, never a spreadsheet
+/// formula (`filings::formula_safe`).
 fn text(s: &str, max: usize) -> String {
-    s.chars().map(|c| if c == ',' || c.is_control() { ' ' } else { c }).take(max).collect::<String>().trim().to_string()
+    let s = s.chars().map(|c| if c == ',' || c.is_control() { ' ' } else { c }).collect::<String>();
+    crate::filings::formula_safe(s.trim().to_string()).chars().take(max).collect::<String>().trim().to_string()
 }
 
 /// Dates are DD-MM-YYYY.

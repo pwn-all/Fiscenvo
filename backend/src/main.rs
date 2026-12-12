@@ -15,7 +15,7 @@ async fn main() {
     if std::env::var("LOG_FORMAT").is_ok_and(|f| f == "json") {
         logs.json().flatten_event(true).with_current_span(false).init();
     } else {
-        logs.init();
+        logs.with_writer(|| fiscenvo::OneLine(std::io::stdout())).init();
     }
     // No DATABASE_URL at all, e.g. started by a double click: local mode (docs/OPERATIONS.md "Local mode").
     if fiscenvo::local::wanted(std::env::var_os("DATABASE_URL").as_deref()) {

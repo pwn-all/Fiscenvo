@@ -687,7 +687,7 @@ impl DocIn {
             issued_on: self.issued_on.clone(),
             note: self.note.clone(),
             // Keep only the base name: clients may send a path.
-            filename: self.filename.as_deref().and_then(|f| f.rsplit(['/', '\\']).next()).map(str::to_string),
+            filename: self.filename.as_deref().map(crate::files::base_name).filter(|f| !f.is_empty()),
             mime: mime.map(str::to_string),
             added_by: by.to_string(),
             decided_by: None,

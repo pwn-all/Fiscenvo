@@ -902,8 +902,7 @@ async fn public_upload(
 ) -> AppResult<Response> {
     let r = authorize(&st, &meta, &headers, id).await?;
     st.guard.hit(&format!("supplier-upload:{id}"), 30, 86_400).await?;
-    let filename: String =
-        req.filename.rsplit(['/', '\\']).next().unwrap_or_default().trim().chars().take(200).collect();
+    let filename = crate::files::base_name(&req.filename);
     if filename.is_empty() {
         return Err(AppError::field("filename", "required"));
     }

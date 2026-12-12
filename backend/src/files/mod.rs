@@ -340,9 +340,14 @@ pub fn previewable(mime: &str) -> bool {
     mime == "application/pdf" || mime.starts_with("image/")
 }
 
-/// The base name a client sent (it may send a path), at most 200 characters.
-fn base_name(name: &str) -> String {
-    name.rsplit(['/', '\\']).next().unwrap_or_default().trim().chars().take(200).collect()
+/// The base name a client sent (it may send a path), at most 200 characters: no control characters and no
+/// bidirectional overrides (`x\u{202e}fdp.exe` shows as `xexe.pdf`), no trailing dots or spaces (Windows drops
+/// them, so `..` is no name). Every upload's name goes through here.
+pub fn base_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let bidi = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let clean: String = base.chars().filter(|c| !c.is_control() && !bidi(*c)).collect();
+    clean.trim().trim_end_matches(['.', ' ']).chars().take(200).collect::<String>().trim_end_matches(['.', ' ']).into()
 }
 
 /// Bytes and type of an upload checked for size and type.

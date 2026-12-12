@@ -3,7 +3,8 @@
 Purchases → **Suppliers** lists the suppliers of your purchase orders and purchases. Opening one makes its
 **profile**: name, TRN, email, country and its bank details (IBAN, BIC). Orders and purchases keep their own
 copy of the supplier, as before; a profile is found for them by TRN, else by name (the rule incoming
-e-invoices use, [INBOUND.md](INBOUND.md)). A supplier has one profile: creating it again returns the existing
+e-invoices use, [INBOUND.md](INBOUND.md); names compare folded: case, spaces, Unicode forms and invisible
+characters aside, so a look-alike spelling is the same supplier). A supplier has one profile: creating it again returns the existing
 one.
 
 A profile carries the company's **custom fields** of suppliers ([CUSTOMIZATION.md](CUSTOMIZATION.md), record

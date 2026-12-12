@@ -626,7 +626,7 @@ async fn apply(
         phone: req.phone,
         message: req.message,
         consent_at: rfc3339(OffsetDateTime::now_utc()),
-        cv_name: req.cv_name.as_deref().and_then(|f| f.rsplit(['/', '\\']).next()).map(str::to_string),
+        cv_name: req.cv_name.as_deref().map(crate::files::base_name).filter(|f| !f.is_empty()),
         cv_mime: mime.into(),
         cv: crypto::b64u(&cv),
     };
@@ -834,7 +834,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(a): Input<App
         phone: a.phone,
         message: a.message,
         source: "manual".into(),
-        cv_name: a.cv_name.filter(|_| cv.is_some()),
+        cv_name: a.cv_name.as_deref().map(crate::files::base_name).filter(|f| !f.is_empty() && cv.is_some()),
         cv_mime: cv.as_ref().map(|c| c.1.to_string()),
         rating: a.rating,
         offer: a.offer,

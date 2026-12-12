@@ -194,7 +194,8 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
     assert_eq!(seen.lock().unwrap().len(), 1, "nothing else reached the target");
 
     // --- 410 Gone: the receiver dropped the subscription, so it is deleted -------------------------------
-    let gone = t(&mint(&mut ceo, &base, "Gone", "full").await);
+    let gone_token = mint(&mut ceo, &base, "Gone", "full").await;
+    let gone = t(&gone_token);
     let target = json!({ "target_url": hook.replace("/hook", "/gone"), "event": "customer.created" });
     let (_, sub4) = bearer(&app, &gone, "POST", &hooks, Some(target)).await;
     ceo.ok("POST", &format!("{base}/customers"), Some(customer.clone())).await;
@@ -243,6 +244,9 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
         (Some(hook.as_str()), Some("pending"), 0),
         "kept, retried at its new URL"
     );
+    // Revoking the token deletes the subscription and its retry, which would otherwise come due while
+    // tests/webhooks.rs counts what `deliver_due` sends.
+    ceo.ok("DELETE", &format!("{base}/tokens/{}", gone_token["id"].as_str().unwrap()), None).await;
 
     // --- Sessions: owners and admins only -----------------------------------------------------------------
     let invite = ceo

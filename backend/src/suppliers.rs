@@ -57,7 +57,7 @@ pub fn is_bic(s: &str) -> bool {
 pub fn same(a_trn: Option<&str>, a_name: &str, b_trn: Option<&str>, b_name: &str) -> bool {
     match (a_trn, b_trn) {
         (Some(a), Some(b)) => a == b,
-        _ => a_name.trim().to_lowercase() == b_name.trim().to_lowercase(),
+        _ => v::fold(a_name) == v::fold(b_name),
     }
 }
 
@@ -346,7 +346,7 @@ async fn update(
         let old = load(&st, &ctx, id).await?;
         let replaced = |a: &Option<String>, b: &Option<String>| a.is_some() && a != b;
         let bank_changed = old.data.iban != data.iban || old.data.bic != data.bic;
-        let renamed = old.data.trn != data.trn || old.data.name.to_lowercase() != data.name.to_lowercase();
+        let renamed = old.data.trn != data.trn || v::fold(&old.data.name) != v::fold(&data.name);
         if replaced(&old.data.iban, &data.iban)
             || replaced(&old.data.bic, &data.bic)
             || (old.data.has_bank() && renamed)

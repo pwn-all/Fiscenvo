@@ -163,6 +163,33 @@ pub async fn body_capped(mut res: reqwest::Response, max: usize) -> Option<Vec<u
     Some(body)
 }
 
+/// The plain-text log with every record on one line: a CR or LF in a logged value (a name, a remote server's
+/// error text) is written as `\r`/`\n`, so it cannot forge another record. tracing-subscriber already escapes
+/// ANSI sequences, and the JSON format escapes both.
+pub struct OneLine<W>(pub W);
+
+impl<W: std::io::Write> std::io::Write for OneLine<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // The formatter writes one whole record per call, ending in its own newline.
+        let body = buf.strip_suffix(b"\n").unwrap_or(buf);
+        let mut out = Vec::with_capacity(buf.len() + 16);
+        for &b in body {
+            match b {
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                _ => out.push(b),
+            }
+        }
+        out.extend_from_slice(&buf[body.len()..]);
+        self.0.write_all(&out)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 pub fn rfc3339(t: OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
 }
