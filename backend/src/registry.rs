@@ -102,47 +102,49 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 }
 
 /// Runs a tool by name. Permission checks (role, area, access) are the caller's job: see `tools_for`.
+/// Each module's future is boxed: inline, debug builds keep a stack slot for every one of them, and every
+/// tool call (a messenger's included) would need that much stack.
 pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> AppResult<ToolOutput> {
-    if let Some(r) = agent::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(agent::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = ledger::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(ledger::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = items::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(items::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = inventory::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(inventory::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = sales::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(sales::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = bank::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(bank::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = payroll::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(payroll::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = inbound::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(inbound::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = projects::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(projects::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = purchasing::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(purchasing::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = claims::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(claims::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = budgets::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(budgets::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = crm::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(crm::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = contracts::call(st, ctx, name, input).await {
+    if let Some(r) = Box::pin(contracts::call(st, ctx, name, input)).await {
         return r;
     }
     Ok((json!({ "error": "unknown tool" }), None))

@@ -318,3 +318,89 @@ async fn purchase_orders_and_approvals() {
     let billed = ceo.ok("GET", &format!("{pos}/{toner_id}"), None).await;
     assert_eq!((billed["status"].as_str(), &billed["expense_id"]), (Some("billed"), &converted["expense"]["id"]));
 }
+
+/// Two receipts of the same units, or two bills of one order, at once: one lands, stock and the books
+/// count it once. An approval of an expense edited after it was reviewed is refused.
+#[tokio::test]
+async fn purchase_orders_receive_and_bill_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("once-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let item = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Chair", "item_type": "G", "unit_code": "H87", "price": "300", "track_stock": true })),
+        )
+        .await;
+    let item_id = item["id"].as_str().unwrap().to_string();
+    let pos = format!("{base}/purchase-orders");
+    let po = ceo
+        .ok(
+            "POST",
+            &pos,
+            Some(json!({ "supplier": { "name": "Seat Co", "trn": "100222333444003" }, "issue_date": "2026-05-01", "currency": "AED",
+                         "lines": [{ "item_id": item_id, "description": "Chair", "quantity": "10", "unit_code": "H87",
+                                     "unit_price": "100", "tax_category": "S" }] })),
+        )
+        .await;
+    let po_url = format!("{pos}/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{po_url}/mark-sent"), None).await;
+
+    let six = json!({ "date": "2026-05-05", "lines": [{ "line": 0, "quantity": "6" }] });
+    let (receive, bill) = (format!("{po_url}/receive"), format!("{po_url}/bill"));
+    let mut tab = ceo.clone();
+    let (a, b) =
+        tokio::join!(ceo.call("POST", &receive, Some(six.clone())), tab.call("POST", &receive, Some(six.clone())));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert!(outcomes == [200, 409] || outcomes == [200, 422], "{} / {}", a.1, b.1);
+    let stock = ceo.ok("GET", &format!("{base}/items/{item_id}"), None).await;
+    assert_eq!(stock["stock"]["on_hand"], "6", "the units arrived once");
+    assert_eq!(ceo.ok("GET", &po_url, None).await["lines"][0]["received"], "6");
+
+    let mut tab = ceo.clone();
+    let on = json!({ "date": "2026-05-20" });
+    let (a, b) = tokio::join!(ceo.call("POST", &bill, Some(on.clone())), tab.call("POST", &bill, Some(on.clone())));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    let bills = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    assert_eq!(bills.as_array().unwrap().len(), 1, "one purchase in the books: {bills}");
+
+    // Approval of the version that was reviewed only.
+    let body = |net: &str| {
+        json!({ "date": "2026-05-12", "supplier_name": "Desk Co", "supplier_trn": "100111222333003", "description": "Desks",
+                "category": "office", "currency": "AED", "net_amount": net, "vat_amount": "0", "treatment": "zero" })
+    };
+    let reviewed = ceo.ok("POST", &format!("{base}/expenses"), Some(body("100"))).await;
+    let id = reviewed["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE expenses SET approval = 'pending' WHERE id = $1::uuid").bind(&id).execute(&db).await.unwrap();
+    let reviewed = ceo.ok("GET", &format!("{base}/expenses/{id}"), None).await;
+    ceo.ok("PUT", &format!("{base}/expenses/{id}"), Some(body("500000"))).await;
+    let approve = format!("{base}/expenses/{id}/approve");
+    let (status, err) = ceo.call("POST", &approve, Some(json!({ "updated_at": reviewed["updated_at"] }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("expense_changed")));
+    let fresh = ceo.ok("GET", &format!("{base}/expenses/{id}"), None).await;
+    assert_eq!(fresh["approval"], "pending", "the edit is still waiting");
+    let ok = ceo.ok("POST", &approve, Some(json!({ "updated_at": fresh["updated_at"] }))).await;
+    assert_eq!(ok["decision"]["status"], "approved");
+}

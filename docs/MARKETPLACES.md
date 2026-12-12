@@ -207,8 +207,8 @@ is booked with a journal once it is known.
   transaction that creates it, and each payment carries the settlement's reference. Importing the same
   report again continues where it stopped and never books anything twice. Imports of one company run one
   at a time (`409 busy`).
-- **Filed periods.** A report with a document dated in a filed VAT period is refused before anything is
-  booked (`409 period_locked`).
+- **Filed periods.** A report with a document or a payment (orders mode) dated in a filed VAT period or
+  closed books is refused before anything is stored or booked (`409 period_locked`).
 
 ## Security
 
@@ -251,7 +251,7 @@ Warnings:
 | `refunds_without_invoice` | Refunds with no summary to credit |
 | `orders_unbooked` | Order money with no open invoice here |
 | `no_payout` | No payout was given |
-| `period_locked:<date>` | A document would be dated in a filed VAT period |
+| `period_locked:<date>` | A document or payment would be dated in a filed VAT period or closed books |
 
 `Settlement`: `{ id, status: "importing" | "booked", marketplace, reference, start, end, orders_mode, rows,
 orders, sales, refunds, fees, fee_vat, other, recoverable, fee_invoice, supplier_name, unbooked, left,

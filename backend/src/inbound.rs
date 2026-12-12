@@ -494,6 +494,7 @@ async fn convert(
     ctx: &CompanyCtx,
     id: Uuid,
     opts: ConvertIn,
+    mut po: Option<crate::purchasing::Po>,
 ) -> AppResult<(Stored, expenses::StoredExpense)> {
     ctx.require(Role::Accountant)?;
     let (all, expenses_list) = with_duplicates(st, ctx).await?;
@@ -570,8 +571,15 @@ async fn convert(
     if done.rows_affected() == 0 {
         return Err(AppError::conflict("not_ready", "This invoice was converted or dismissed meanwhile"));
     }
+    // The purchase order it bills is marked in the same commit: billed meanwhile, nothing is recorded.
+    if let Some(po) = po.as_mut() {
+        crate::purchasing::claim_bill(&mut tx, ctx, po, expense.id).await?;
+    }
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
+    if let Some(po) = &po {
+        crate::purchasing::billed(st, ctx, po, &expense).await?;
+    }
     ctx.audit(&st.db, "inbound.converted", json!({ "inbound_id": id, "expense_id": expense.id })).await;
     let mut item = all.into_iter().nth(pos).expect("position is valid");
     item.status = "converted".into();
@@ -681,10 +689,7 @@ async fn post_convert(
         }
         None => None,
     };
-    let (item, expense) = convert(&st, &ctx, id, opts).await?;
-    if let Some(po) = po {
-        crate::purchasing::link_bill(&st, &ctx, po, &expense).await?;
-    }
+    let (item, expense) = convert(&st, &ctx, id, opts, po).await?;
     Ok(Json(json!({ "inbound": item.detail(None), "expense": expenses::to_json(&expense) })))
 }
 
@@ -862,7 +867,7 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 .map(|x| x.id)
                 .ok_or_else(AppError::not_found)?;
             let opts = ConvertIn { category: s("category"), treatment: s("treatment"), ..Default::default() };
-            let (item, expense) = convert(st, ctx, id, opts).await?;
+            let (item, expense) = convert(st, ctx, id, opts, None).await?;
             let summary = format!(
                 "Expense from {} invoice {}: {} {}",
                 expense.data.supplier_name,

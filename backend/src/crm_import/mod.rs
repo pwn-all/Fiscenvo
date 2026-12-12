@@ -469,7 +469,21 @@ async fn callback(
     if job.status != "connecting" || !fresh || !crypto::ct_eq(&expected, &crypto::sha256(req.state.as_bytes())) {
         return Err(AppError::conflict("invalid_state", "This sign-in link expired; connect again"));
     }
-    job.state_hash = None; // single use
+    // Single use, claimed before the code exchange: a second callback with the same state stops here
+    // instead of failing the import the first one is reading.
+    let claimed = sqlx::query(
+        "UPDATE crm_imports SET state_hash = NULL WHERE id = $1 AND company_id = $2 AND status = 'connecting' \
+         AND state_hash = $3",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&expected)
+    .execute(&st.db)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Err(AppError::conflict("invalid_state", "This sign-in link expired; connect again"));
+    }
+    job.state_hash = None;
     if req.error.is_some() || req.code.is_empty() {
         let e = AppError::conflict("access_denied", "Access was not granted in the other app");
         fail(&st, &ctx, &mut job, &e).await;

@@ -394,6 +394,39 @@ async fn marketplace_settlements_end_to_end() {
     assert_eq!(list["amazon_plugin"], true);
     assert_eq!(list["profiles"]["noon"]["supplier_trn"], "100234567800003");
     assert_eq!(list["profiles"]["noon"]["mapping"]["preset"], "noon_statement");
+
+    // A payment that would land in closed books stops the import before anything is stored.
+    let late = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": "2027-02-18",
+                         "notes": "Amazon.ae order 402-9999999-9999999.",
+                         "lines": [{ "description": "Tray", "item_type": "G", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": "100", "tax_category": "S" }] })),
+        )
+        .await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", late["id"].as_str().unwrap()), None).await;
+    sqlx::query("UPDATE companies SET books_closed_until = '2027-02-20' WHERE id = $1::uuid")
+        .bind(&cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    let lreq = json!({ "marketplace": "amazon", "reference": "13579246804", "rows": [
+        { "date": "2027-02-19", "order": "402-9999999-9999999", "kind": "sale", "amount": "105.00" }
+    ], "payouts": [] });
+    for _ in 0..2 {
+        let (status, err) = ceo.call("POST", &format!("{mk}/import"), Some(lreq.clone())).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    }
+    let stuck: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM marketplace_settlements WHERE company_id = $1::uuid AND status = 'importing'",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(stuck, 0, "nothing half-imported");
 }
 
 /// Fees a marketplace kept are booked at once, also with expense approvals on (they are not a member's

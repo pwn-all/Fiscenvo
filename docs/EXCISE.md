@@ -130,10 +130,14 @@ Notes:
 - Credit notes change no excise figure. A return of released goods is flagged by the check
   `excise_credit_notes`; ask the FTA before you deduct anything.
 - The duty status of a location applies to its whole history. Once an excise return is filed, a location
-  cannot be turned into a zone or back (`409 excise_filed`); add a new location instead.
+  cannot be turned into a zone or back, nor change whether it clears customs (box 3 or 4)
+  (`409 excise_filed`); add a new location instead.
 - The excise data of an item that is in a filed return cannot change (`409 excise_filed`): a new
   designated price is a new item, as on EmaraTax, where each item code carries its price. The stamp flag
-  stays editable.
+  stays editable. Making an item excise goods, or tracking its stock, is refused the same way when its
+  earlier movements and sales would land in a filed return.
+- The registration settings (registered, its date, export evidence) change only where no event of a
+  filed return moves (`409 excise_filed`).
 
 ## Return
 
@@ -232,7 +236,9 @@ What Fiscenvo does:
 - **Override**: for an exceptional case, an owner or admin allows one draft invoice or transfer, with a
   reason (5–500 characters). The reason is sealed with the company data. The audit log records
   `excise.stamp_override` with the override and document ids only. The return lists overridden
-  documents (`excise_stamp_overrides`). API tokens need the `full` scope.
+  documents (`excise_stamp_overrides`). API tokens need the `full` scope. The units an allowed document
+  put on the market count against the next sale or release, but a document that puts none (an export,
+  a return, a move into a zone) is never held up by that shortfall.
 - **Cost**: the FTA fee is AED 0.084 a stamp, falling to AED 0.036 from 1 January 2027 (FTA Decision No. 18
   of 2026). Book the purchase under the expense category **Digital tax stamps** (account 5160). Enter its
   cost on the stamp range: the cost then moves into the stock value of the item (Dr 1200 / Cr 5160).

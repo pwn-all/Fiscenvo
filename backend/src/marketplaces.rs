@@ -640,13 +640,12 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         })
         .sum();
     let left = flow - payouts.iter().map(|p| p.amount).sum::<Decimal>();
-    // Nothing may land in a filed VAT period: checked before anything is booked.
+    // Nothing may land in a filed VAT period, payments included (they post on their date): checked before
+    // anything is booked, so a settlement never stops halfway.
     for s in &steps {
-        if s.kind != "payment" {
-            if let Some(d) = v::parse_date(&s.date) {
-                if crate::filings::is_locked(&st.db, ctx.id, Some(d)).await? {
-                    warnings.push(format!("period_locked:{d}"));
-                }
+        if let Some(d) = v::parse_date(&s.date) {
+            if crate::filings::is_locked(&st.db, ctx.id, Some(d)).await? {
+                warnings.push(format!("period_locked:{d}"));
             }
         }
     }

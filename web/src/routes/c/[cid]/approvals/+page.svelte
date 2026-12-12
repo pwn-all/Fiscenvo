@@ -54,7 +54,7 @@
 	async function approve(x: QueuedExpense) {
 		busy = x.id;
 		try {
-			await post(`${base}/expenses/${x.id}/approve`, {});
+			await post(`${base}/expenses/${x.id}/approve`, { updated_at: x.updated_at });
 			toast(t('apr.approved_toast'));
 			await load();
 		} catch (e) {
@@ -79,7 +79,7 @@
 		if (!rejecting) return;
 		busy = rejecting.id;
 		try {
-			await post(`${base}/expenses/${rejecting.id}/reject`, { comment: reason });
+			await post(`${base}/expenses/${rejecting.id}/reject`, { comment: reason, updated_at: rejecting.updated_at });
 			rejectOpen = false;
 			toast(t('apr.rejected_toast'));
 			await load();

@@ -80,8 +80,10 @@ pub fn is_https_url(s: &str) -> bool {
     s.len() <= 200 && s.starts_with("https://") && s.len() > 8 && !s.chars().any(char::is_whitespace)
 }
 
+/// A `YYYY-MM-DD` date in 1900–2199: anything wider has no business meaning here, and month-by-month
+/// schedules (`ledger::spread`, depreciation, budgets) step past the last representable date (9999-12-31).
 pub fn parse_date(s: &str) -> Option<Date> {
-    Date::parse(s, format_description!("[year]-[month]-[day]")).ok()
+    Date::parse(s, format_description!("[year]-[month]-[day]")).ok().filter(|d| (1900..2200).contains(&d.year()))
 }
 
 /// The `updated_at` (as the API returned it) of the version an edit started from: the write succeeds only
@@ -261,6 +263,8 @@ mod tests {
         assert!(!is_https_url("http://example.ae"));
         assert!(parse_date("2026-02-29").is_none());
         assert!(parse_date("2028-02-29").is_some());
+        assert!(parse_date("9999-12-31").is_none() && parse_date("0001-01-01").is_none());
+        assert!(parse_date("1900-01-01").is_some() && parse_date("2199-12-31").is_some());
     }
 
     #[test]

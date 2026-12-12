@@ -350,6 +350,20 @@ async fn moving_from_other_apps() {
     .unwrap();
     assert_eq!(failed, 1);
 
+    // The same sign-in coming back twice at once (a reload): one goes on, the move is not failed.
+    let started =
+        ceo.ok("POST", &format!("{base}/migrate"), Some(json!({ "source": "xero", "cutover": "2026-06-30" }))).await;
+    let (twice, url) = (started["id"].as_str().unwrap(), started["authorize_url"].as_str().unwrap());
+    let state = decode(url.split("state=").nth(1).unwrap().split('&').next().unwrap());
+    let cb = json!({ "state": state, "code": "code-1" });
+    let back = format!("{base}/migrate/{twice}/callback");
+    let mut tab = ceo.clone();
+    let (a, b) = tokio::join!(ceo.call("POST", &back, Some(cb.clone())), tab.call("POST", &back, Some(cb)));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    assert_ne!(ceo.ok("GET", &format!("{base}/migrate/{twice}"), None).await["status"], "failed");
+
     let (id, ready) = connect(&mut ceo, &base, "xero", json!({})).await;
     let report = &ready["report"];
     let counts = &report["counts"];
@@ -401,6 +415,30 @@ async fn moving_from_other_apps() {
         "receivables stay on 1100: {}",
         moved["report"]
     );
+    // Receivables moved to a new account would be missed by the payments that clear 1100 too.
+    let moved = ceo
+        .ok(
+            "POST",
+            &format!("{base}/migrate/{id}/import"),
+            Some(json!({ "dry_run": true, "accounts": { "a-ar": "new" } })),
+        )
+        .await;
+    assert!(
+        moved["report"]["problems"].as_array().unwrap().iter().any(|p| p["code"] == "control_account"),
+        "{}",
+        moved["report"]
+    );
+    // The opening journal is dated at the cut-over: not into closed books.
+    let close = |until: Option<&str>| {
+        sqlx::query("UPDATE companies SET books_closed_until = $2::date WHERE id = $1::uuid")
+            .bind(cid.clone())
+            .bind(until.map(str::to_string))
+    };
+    close(Some("2026-06-30")).execute(&db).await.unwrap();
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/migrate/{id}/import"), Some(json!({ "accounts": { "a-eq": "3000" } }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    close(None).execute(&db).await.unwrap();
     // Two imports at once: one lands, the other is refused.
     let path = format!("{base}/migrate/{id}/import");
     let body = json!({ "accounts": { "a-eq": "3000" } });

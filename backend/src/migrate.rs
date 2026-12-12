@@ -502,7 +502,21 @@ async fn callback(
     if m.status != "connecting" || !fresh || !crypto::ct_eq(&expected, &crypto::sha256(req.state.as_bytes())) {
         return Err(AppError::conflict("invalid_state", "This sign-in link expired; start the move again"));
     }
-    m.state_hash = None; // single use
+    // Single use, claimed before the code exchange: a second callback with the same state (a reload, a
+    // double submit) stops here instead of failing the move the first one is reading.
+    let claimed = sqlx::query(
+        "UPDATE data_migrations SET state_hash = NULL WHERE id = $1 AND company_id = $2 AND status = 'connecting' \
+         AND state_hash = $3",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&expected)
+    .execute(&st.db)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Err(AppError::conflict("invalid_state", "This sign-in link expired; start the move again"));
+    }
+    m.state_hash = None;
     if req.error.is_some() || req.code.is_empty() {
         fail(&st, &ctx, &mut m, "access_denied".into()).await;
         save_move(&st, &ctx, &m).await?;
@@ -1151,7 +1165,8 @@ async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
     let query = async |entity: &str, filter: &str| -> AppResult<Vec<Value>> {
         let mut out = Vec::new();
         let mut start = 1;
-        loop {
+        // Bounded like the other sources (200,000 rows of one kind).
+        for _ in 0..200 {
             let q = format!("SELECT * FROM {entity}{filter} STARTPOSITION {start} MAXRESULTS 1000");
             let v = get_json(st, &format!("{api}/query?query={}&minorversion=75", url_encode(&q)), &h).await?;
             let page = v["QueryResponse"][entity].as_array().cloned().unwrap_or_default();
@@ -1906,7 +1921,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
 
     // Accounts: ours, or new ones named like the source's.
     let settings = ledger::settings(st, ctx).await?;
-    let mut chart = ledger::chart(&settings);
+    let mut chart = ledger::full_chart(st, ctx, &settings).await?;
     let mut used: HashSet<String> = chart.iter().map(|a| a.code.clone()).collect();
     let mut new_accounts = Vec::new();
     let mut targets: HashMap<String, String> = HashMap::new();
@@ -1915,6 +1930,14 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     for a in &b.accounts {
         let suggested = suggest(a);
         let chosen = mapping.accounts.get(&a.id).cloned().unwrap_or_else(|| suggested.to_string());
+        if [acct::RECEIVABLES, acct::PAYABLES].contains(&suggested)
+            && chosen != suggested
+            && (chosen == "new" || used.contains(&chosen))
+        {
+            // Later receipts and payments of the open documents clear these control accounts.
+            problems.push(json!({ "code": "control_account", "account": a.name, "target": suggested }));
+            blocking.push(format!("{} must map to {suggested}: settlements clear it there", a.name));
+        }
         let code = if chosen == "new" {
             match done.get(&("account".into(), a.id.clone())) {
                 Some(code) if used.contains(code) => code.clone(),
@@ -1940,11 +1963,6 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 }
             }
         } else if used.contains(&chosen) {
-            if [acct::RECEIVABLES, acct::PAYABLES].contains(&suggested) && chosen != suggested {
-                // Later receipts and payments of the open documents clear these control accounts.
-                problems.push(json!({ "code": "control_account", "account": a.name, "target": suggested }));
-                blocking.push(format!("{} must map to {suggested}: settlements clear it there", a.name));
-            }
             chosen.clone()
         } else {
             problems.push(json!({ "code": "unknown_account", "account": a.name }));
@@ -2282,13 +2300,12 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                     ..Default::default()
                 });
             }
-            let mut number =
-                Some(d.number.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| d.id.clone());
-            if !numbers.insert(number.clone()) {
+            let number = Some(d.number.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| d.id.clone());
+            if numbers.contains(&number) {
                 problems.push(json!({ "code": "number_taken", "number": number }));
-                number = format!("{number}-{}", source.to_uppercase());
-                numbers.insert(number.clone());
             }
+            let number = free_number(&numbers, number, source);
+            numbers.insert(number.clone());
             let id = Uuid::now_v7();
             records.push((key.0, key.1, id.to_string()));
             invoices_out.push((id, d.kind.clone(), number, doc));
@@ -2429,6 +2446,18 @@ fn country_code(s: &str) -> String {
     .into()
 }
 
+/// `number`, or when it is taken `number-SOURCE`, then `-2`, `-3`…: never one a document already has.
+fn free_number(numbers: &HashSet<String>, number: String, source: &str) -> String {
+    if !numbers.contains(&number) {
+        return number;
+    }
+    let base = format!("{number}-{}", source.to_uppercase());
+    std::iter::once(base.clone())
+        .chain((2..).map(|i| format!("{base}-{i}")))
+        .find(|n| !numbers.contains(n))
+        .expect("a free number")
+}
+
 /// Writes the whole move in one transaction: all of it lands, or none.
 async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResult<()> {
     let source = done.source.as_str();
@@ -2444,6 +2473,9 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResu
     if status.as_deref() != Some("ready") {
         return Err(AppError::conflict("not_ready", "The data is not ready to import"));
     }
+    // The opening journal posts on the cut-over date: not into a filed VAT period or closed books.
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, p.journals.iter().filter_map(|(_, j)| v::parse_date(&j.date)))
+        .await?;
     if !p.new_accounts.is_empty() {
         let mut s = ledger::settings(st, ctx).await?;
         s.accounts.extend(p.new_accounts.iter().cloned());
@@ -2600,6 +2632,16 @@ mod tests {
         assert_eq!(suggest(&account("expense", "Office Rent")), acct::RENT);
         assert_eq!(suggest(&account("income", "Interest income")), acct::OTHER_INCOME);
         assert_eq!(suggest(&account("asset", "Security deposit")), "new");
+    }
+
+    #[test]
+    fn taken_numbers_get_a_free_suffix() {
+        let mut numbers: HashSet<String> = ["INV-1".to_string(), "INV-1-ZOHO".to_string()].into_iter().collect();
+        assert_eq!(free_number(&numbers, "INV-2".into(), "zoho"), "INV-2");
+        let third = free_number(&numbers, "INV-1".into(), "zoho");
+        assert_eq!(third, "INV-1-ZOHO-2");
+        numbers.insert(third);
+        assert_eq!(free_number(&numbers, "INV-1".into(), "zoho"), "INV-1-ZOHO-3");
     }
 
     #[test]

@@ -181,7 +181,14 @@ async fn locations_transfers_counts_reorder_and_valuation() {
         StatusCode::UNPROCESSABLE_ENTITY,
         "nothing counted"
     );
-    let counted = acc.ok("PUT", &count_url, Some(json!({ "lines": [{ "item_id": paper_id, "counted": "23" }] }))).await;
+    // Two people saving the same sheet at once: neither loses what the other counted.
+    let mut tab = acc.clone();
+    let (a, b) = tokio::join!(
+        acc.call("PUT", &count_url, Some(json!({ "lines": [{ "item_id": paper_id, "counted": "23" }] }))),
+        tab.call("PUT", &count_url, Some(json!({ "lines": [], "notes": "Shelf B done" })))
+    );
+    assert!(a.0.is_success() && b.0.is_success(), "{a:?} {b:?}");
+    let counted = acc.ok("GET", &count_url, None).await;
     assert_eq!(
         (counted["lines"][0]["variance"].as_str(), counted["variance_value"].as_str()),
         (Some("-2"), Some("-20.00"))

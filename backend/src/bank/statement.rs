@@ -481,8 +481,9 @@ fn camt053(text: &str) -> Result<Parsed, String> {
         }
         for (n, entry) in stmt.children().filter(|n| n.tag_name().name() == "Ntry").enumerate() {
             let value = text_at(entry, &["Amt"]).and_then(|a| a.parse::<Decimal>().ok());
+            // The booking's own direction, reversals included (ISO 20022: a returned payment is CRDT with
+            // `RvslInd`), unlike MT940's RC/RD above.
             let credit = text_at(entry, &["CdtDbtInd"]).as_deref() == Some("CRDT");
-            let reversal = text_at(entry, &["RvslInd"]).as_deref() == Some("true");
             let day = text_at(entry, &["BookgDt", "Dt"])
                 .or_else(|| text_at(entry, &["BookgDt", "DtTm"]))
                 .or_else(|| text_at(entry, &["ValDt", "Dt"]))
@@ -491,7 +492,7 @@ fn camt053(text: &str) -> Result<Parsed, String> {
                 out.errors.push((n + 1, "entry".into()));
                 continue;
             };
-            let value = if credit != reversal { value } else { -value };
+            let value = if credit { value } else { -value };
             let tx = path(entry, &["NtryDtls", "TxDtls"]);
             let party_role = if value > Decimal::ZERO { "Dbtr" } else { "Cdtr" };
             let counterparty = tx.and_then(|t| {
@@ -659,5 +660,19 @@ mod tests {
         );
         assert_eq!(b.description, "Service charge");
         assert!(parse("<Document><BkToCstmrStmt>", "camt053", None).is_err());
+    }
+
+    #[test]
+    fn camt053_reversal_keeps_its_booking_direction() {
+        let text = r#"<?xml version="1.0"?><Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.02"><BkToCstmrStmt><Stmt>
+            <Acct><Id><IBAN>AE070331234567890123456</IBAN></Id><Ccy>AED</Ccy></Acct>
+            <Ntry><Amt Ccy="AED">5000.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><RvslInd>true</RvslInd><BookgDt><Dt>2026-12-03</Dt></BookgDt>
+              <AddtlNtryInf>Returned payment</AddtlNtryInf></Ntry>
+            <Ntry><Amt Ccy="AED">70.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><RvslInd>true</RvslInd><BookgDt><Dt>2026-12-04</Dt></BookgDt>
+              <AddtlNtryInf>Reversed refund</AddtlNtryInf></Ntry>
+        </Stmt></BkToCstmrStmt></Document>"#;
+        let p = parse(text, detect(text), None).unwrap();
+        let amounts: Vec<Decimal> = p.lines.iter().map(|l| l.amount).collect();
+        assert_eq!(amounts, vec![d("5000.00"), d("-70.00")], "a returned payment comes back in");
     }
 }

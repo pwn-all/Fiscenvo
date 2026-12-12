@@ -10,13 +10,15 @@ can also arrive by themselves as bank feeds ([BANK-CONNECTORS.md](BANK-CONNECTOR
 | ------ | ----- |
 | CSV | Any bank layout. The delimiter (`,` `;` tab `|`), the header row (preamble lines before it are skipped) and the columns are detected from their names: date, description (several columns can be joined), a signed amount or separate money-in/money-out columns, balance, reference, counterparty. Day-first dates unless the file proves otherwise; month names, ISO dates, `1.234,56`, `(12.00)`, `12.00-` and `12.00 DR/CR` are understood. The mapping can be adjusted in the preview and is remembered per account. |
 | MT940 | `:61:` lines with booking dates, `RC`/`RD` reversals and `:86:` details (structured `?NN` subfields become text); running balance from `:60F:`. |
-| CAMT.053 | ISO 20022 entries (any version: elements are read by local name): booking date, credit/debit, reversals, end-to-end reference, remittance text, counterparty; running balance from `OPBD`. |
+| CAMT.053 | ISO 20022 entries (any version: elements are read by local name): booking date, credit/debit (a reversal, `RvslInd`, keeps the direction `CdtDbtInd` gives: a returned payment is money in), end-to-end reference, remittance text, counterparty; running balance from `OPBD`. |
 
 The preview shows what will be imported, flags lines that are already in the account and warns when
 the file names another IBAN or currency. Duplicates are detected with a hash of date, amount,
 description, reference and the occurrence number of identical lines in the file, salted with a secret
 kept inside the encrypted account, so the hash reveals nothing. Overlapping statements only add new
-lines. An import can be undone as long as none of its lines is reconciled. Undoing it deletes the lines
+lines. An import can be undone as long as none of its lines is reconciled (checked with its lines locked: a
+match or categorisation of one of them at that moment gets `409 already_reconciled`, and deleting an
+account works the same way). Undoing it deletes the lines
 that were never touched; a line that was ever reconciled, categorised or ignored (it has an amendment
 history) is **voided and kept** with that history, for record keeping ([API.md](API.md#trash-mandatory-recycle-bin)):
 it leaves the lists, balances and matching, and importing the statement again adds it as a new line. The
@@ -38,12 +40,14 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   (`422 links: allocations_must_equal_amount`). Only expenses whose payment the ledger books on the
   bank count: not one paid or refunded in cash, nor one pending approval or rejected. Each document is
   listed once (`422 links: duplicate`). An expense can be created from the line in one step (net and 5% VAT split from the amount paid,
-  editable); the expense and the match commit together.
+  editable; for reverse charge and imports the amount paid is the net and 5% of it is self-assessed);
+  the expense and the match commit together.
 
 A line is reconciled once: the match claims it before any payment is recorded, so a second attempt
 (another tab, automation, the assistant) gets `409 already_reconciled`, and a failure removes the
 payments it recorded. Matching and undoing one line never overlap: while either runs, the other gets
-the same 409. A Stripe payment link a recorded payment retires is switched off at Stripe only after
+the same 409. Two lines matched to the same bill or claim at once: one gets `409 already_reconciled`
+(afterwards `422 links: already_linked`), so a bill is never settled twice. A Stripe payment link a recorded payment retires is switched off at Stripe only after
 the line is released, so a slow Stripe never holds the line. Undoing a match also clears the paid date of a settled bill that is in the trash. A payment left by an interrupted match is recognised by the line id in its
 reference: undoing the line removes it, and matching again reuses it instead of adding another.
 - **Matched to expense claims** (money out): an approved employee expense claim
@@ -85,8 +89,17 @@ so it cannot run on its own):
 
 Only categorised lines post from the bank module (matched documents post themselves): money in
 debits the bank account's ledger code (1010, 1011, … one per account) and credits the chosen account,
-money out the other way round. Accounts in another currency convert at the account's AED rate. A
-transfer between two own accounts posts once, from the money-out side, when both legs are categorised.
+money out the other way round. Accounts in another currency convert at the account's AED rate, the
+rate of the day the line was categorised: changing the account's rate later converts only lines
+categorised after it (posted lines, filed periods included, keep theirs). A transfer between two own
+accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
+AED (two currencies, the bank's spread) the money-in side posts the difference to 7300 FX differences,
+so each account shows what really left and arrived.
+
+Each bank account has its own ledger code (1010, 1011, …, skipping codes of custom ledger accounts;
+allocated one creation at a time). The codes are part of the chart: manual journals (e.g. an opening
+balance) and fixed assets can use them, they are listed with their balances, and a custom account
+cannot take one (`422 code: taken`).
 Opening balances belong in the opening journal.
 
 ## Security

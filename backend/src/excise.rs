@@ -620,24 +620,40 @@ pub async fn ensure_open(st: &AppState, ctx: &CompanyCtx, date: Date, item_ids: 
 
 /// The tax of goods already in a filed return cannot change: the filed figures and the ledger of that
 /// period would move. A new designated price is a new item, as on EmaraTax, where each registered item code
-/// carries its price. The stamp flag is not part of the tax and stays editable.
+/// carries its price. The stamp flag is not part of the tax and stays editable. Making an item excise goods
+/// (or tracking its stock) is a change too when its earlier movements and sales would land in a filed return.
 pub async fn ensure_item_unchanged(
     st: &AppState,
     ctx: &CompanyCtx,
     item_id: Uuid,
-    new: &Option<ExciseItem>,
+    new: &items::ItemData,
 ) -> AppResult<()> {
     let filed = filed_periods(&st.db, ctx.id).await?;
     if filed.is_empty() {
         return Ok(());
     }
-    let Some(b) = Books::load(st, ctx, true).await? else { return Ok(()) };
-    let Some(old) = b.items.get(&item_id) else { return Ok(()) };
+    let Some(mut b) = Books::load(st, ctx, true).await? else { return Ok(()) };
     let taxed = |x: &Option<ExciseItem>| x.clone().map(|x| ExciseItem { stamps: false, ..x });
-    if taxed(&old.data.excise) == taxed(new) {
+    // The books only hold stock-tracked excise goods.
+    let old = b.items.get(&item_id).and_then(|i| taxed(&i.data.excise));
+    let now = taxed(&new.excise).filter(|_| new.track_stock);
+    if old == now {
         return Ok(());
     }
-    if derive(&b).iter().any(|e| e.item_id == item_id && filed.iter().any(|(s, end)| *s <= e.date && e.date <= *end)) {
+    let in_filed = |b: &Books| {
+        derive(b).iter().any(|e| e.item_id == item_id && filed.iter().any(|(s, end)| *s <= e.date && e.date <= *end))
+    };
+    let mut changed = in_filed(&b);
+    if !changed && now.is_some() {
+        let mut item = match b.items.remove(&item_id) {
+            Some(i) => i,
+            None => items::load_item(st, ctx, item_id).await?,
+        };
+        item.data = new.clone();
+        b.items.insert(item_id, item);
+        changed = in_filed(&b);
+    }
+    if changed {
         return Err(AppError::conflict(
             "excise_filed",
             "This item is in a filed excise return: add a new item for the new excise data",
@@ -1166,12 +1182,19 @@ pub async fn check_stamps(
     }
     let Some(b) = Books::load(st, ctx, true).await? else { return Ok(()) };
     let needed = stamps_needed(&b, Some(&pending));
+    // A document that puts no more units on the market (an export, a return, a move between zones) is
+    // never held up by a shortfall an earlier allowed document left.
+    let before = stamps_needed(&b, None);
     let mut have: HashMap<Uuid, Decimal> = HashMap::new();
     for (_, r) in load_ranges(st, ctx).await? {
         *have.entry(r.item_id).or_default() += r.quantity;
     }
     for i in stamped {
-        let short = needed.get(&i.id).copied().unwrap_or_default() - have.get(&i.id).copied().unwrap_or_default();
+        let need = needed.get(&i.id).copied().unwrap_or_default();
+        if need <= before.get(&i.id).copied().unwrap_or_default() {
+            continue;
+        }
+        let short = need - have.get(&i.id).copied().unwrap_or_default();
         if short > Decimal::ZERO {
             return Err(AppError::conflict(
                 "stamps_missing",
@@ -1219,6 +1242,26 @@ async fn put_settings(
     ctx.require(Role::Admin)?;
     p.normalize();
     p.validate()?;
+    // Registration, its date and the export evidence decide every excise event: once a return is filed
+    // they may change only where no filed period's events move.
+    let filed = filed_periods(&st.db, ctx.id).await?;
+    if !filed.is_empty() {
+        let in_filed = |b: &Books| {
+            let events: Vec<Ev> =
+                derive(b).into_iter().filter(|e| filed.iter().any(|(s, end)| *s <= e.date && e.date <= *end)).collect();
+            json!(events)
+        };
+        if let Some(mut b) = Books::load(&st, &ctx, true).await? {
+            let before = in_filed(&b);
+            b.profile = p.clone();
+            if in_filed(&b) != before {
+                return Err(AppError::conflict(
+                    "excise_filed",
+                    "Excise returns are filed: this change would alter them",
+                ));
+            }
+        }
+    }
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "INSERT INTO excise_settings (company_id, data) VALUES ($1, $2) \
