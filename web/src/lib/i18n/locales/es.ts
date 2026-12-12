@@ -8268,7 +8268,7 @@ export const es: Record<string, string> = {
   "pwc.sub": "El propietario o el administrador de la empresa a la que pertenece le ha solicitado que cambie su contraseña. Hasta que lo haga, no podrá acceder a ninguna otra función.",
   "team.pw_require": "Exigir cambio de contraseña",
   "team.pw_title": "¿Es necesario que {name} cambie su contraseña?",
-  "team.pw_body": "Utilícelo tras sospechar que se ha producido una vulneración de seguridad. En ese momento, se les desconectará de todos los sistemas. La próxima vez que inicien sesión, deberán elegir una nueva contraseña antes de realizar cualquier otra acción, y sus tokens de API y conectores quedarán inactivos hasta entonces. Esto quedará registrado en el registro de auditoría.",
+  "team.pw_body": "Utilícelo tras sospechar de una violación de seguridad. Ahora se les ha desconectado de todos los sistemas. La próxima vez que inicien sesión, deberán elegir una nueva contraseña antes de realizar cualquier otra acción. Sus tokens de API y conectores pierden el acceso a esta empresa de forma definitiva. Esto queda registrado en el registro de auditoría.",
   "team.pw_required": "Deberán cambiar su contraseña la próxima vez que inicien sesión.",
   "team.pw_pending": "Cambio de contraseña pendiente",
   "err.password_change_required": "Cambie primero su contraseña.",
