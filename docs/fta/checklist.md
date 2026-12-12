@@ -464,14 +464,16 @@ the numbers used elsewhere stay valid.
 15. *Closed 12 December 2026:* Arabic manual. The sections of the English manual corrected or added on
     12 December 2026 were translated again into `docs/manual/ar.md` (DeepL with the UAE tax glossary). A
     native speaker's terminology review is still advisable before the manual is sent.
-16. *Closed 12 December 2026:* partial exemption (test case 1, item 14). Each purchase says what its
-    input tax is used for (taxable, exempt or both); the VAT return computes the standard-method
-    percentage per period (Executive Regulation Art. 55(6)-(8) as amended by Cabinet Decisions 100/2024
-    and 149/2026: input-tax based now, supplies based for tax years commencing after 1 October 2027),
-    the yearly correction in box 9's adjustment column (Art. 55(9)-(10)), an FTA-approved percentage
-    (Art. 55(13)-(18)), and the ledger entries (7260). Left: the actual-use adjustment of Art. 55(11)
-    and the capital assets scheme are entered by hand; the tax-year ends of Art. 55(4)-(5) are not
-    modelled ([TAX-FILING.md](../TAX-FILING.md#partial-exemption)).
+16. *Closed 12 December 2026:* partial exemption (test case 1, item 14). Each purchase says what its input
+    tax is used for; the VAT return computes the standard-method percentage per period (Executive Regulation
+    Art. 55(6)-(8) as amended by Cabinet Decisions 100/2024 and 149/2026), the yearly correction
+    (Art. 55(9)-(10)) and the actual-use adjustment above AED 250,000, in proportion for a shorter year
+    (Art. 55(11)-(12)), in box 9's adjustment column; tax years that end early (Art. 55(4)-(5), 58(13)); an
+    FTA-approved percentage (Art. 55(13)-(18)); the capital assets scheme (Art. 57-58: W, X, Q per asset over 5
+    or 10 tax years, changes of use, disposal) in box 9's adjustment column; and the ledger entries (7260).
+    Left: the actual-use percentage is measured by the user with an FTA special method (the outputs method is
+    computed); a capital asset transferred with a business or into a tax group (Art. 58(13)) is not modelled
+    ([TAX-FILING.md](../TAX-FILING.md#partial-exemption)).
 17. *Closed 12 December 2026:* imports under suspension or VAT deferment (test case 1, item 11).
     Imported goods are recorded as declared in the return (the reverse charge that replaced the 2017
     "deferment scheme", boxes 6 and 10), paid at customs (box 9), or under a customs suspension or in a
