@@ -597,9 +597,9 @@ async fn fta_evidence_pack() {
         ),
         expense(
             "2026-11-18",
-            "Emirates NBD",
+            "Gulf Trust Bank",
             Some("100500600700003"),
-            "ENBD-1101",
+            "GTB-1101",
             "Loan interest",
             "bank_charges",
             ("150", "0"),

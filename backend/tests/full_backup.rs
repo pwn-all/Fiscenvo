@@ -21,7 +21,7 @@ use uuid::Uuid;
 const PW: &str = "correct horse battery staple";
 const ZIP_PW: &str = "Tawny owl over the harbour 2026";
 const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-const CSV: &str = "Emirates NBD Account Statement\nAccount;AE070331234567890123456\n\n\
+const CSV: &str = "Gulf Trust Bank Account Statement\nAccount;AE070331234567890123456\n\n\
 Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
 05/12/2026;\"TT FROM OASIS RETAIL INV-00001\";R1;;1,050.00;2,050.00\n\
 06/12/2026;DEWA ELECTRICITY;R2;1,050.00;;1,000.00\n\

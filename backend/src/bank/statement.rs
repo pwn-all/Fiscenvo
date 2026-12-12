@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn csv_with_preamble_quotes_and_debit_credit_columns() {
-        let text = "Emirates NBD Account Statement\nAccount;AE070331234567890123456\n\n\
+        let text = "Gulf Trust Bank Account Statement\nAccount;AE070331234567890123456\n\n\
                     Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
                     01/12/2026;\"Salary; December\";R1;;10,000.00;10,000.00\n\
                     02/12/2026;\"DEWA \"\"Bill\"\"\";R2;1,050.00;;8,950.00\n\

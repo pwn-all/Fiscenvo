@@ -2626,7 +2626,7 @@ mod tests {
     #[test]
     fn suggestions_follow_the_meaning() {
         assert_eq!(suggest(&account("asset", "Accounts Receivable")), acct::RECEIVABLES);
-        assert_eq!(suggest(&account("asset", "Emirates NBD current account (bank)")), acct::BANK);
+        assert_eq!(suggest(&account("asset", "Gulf Trust Bank current account (bank)")), acct::BANK);
         assert_eq!(suggest(&account("liability", "VAT Payable")), acct::VAT_OUTPUT);
         assert_eq!(suggest(&account("liability", "Accounts Payable")), acct::PAYABLES);
         assert_eq!(suggest(&account("expense", "Office Rent")), acct::RENT);

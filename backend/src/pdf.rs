@@ -1008,7 +1008,7 @@ mod tests {
                     ..Default::default()
                 },
                 bank: Some(crate::company::Bank {
-                    bank_name: Some("Emirates NBD".into()),
+                    bank_name: Some("Gulf Trust Bank".into()),
                     iban: Some("AE070331234567890123456".into()),
                     ..Default::default()
                 }),

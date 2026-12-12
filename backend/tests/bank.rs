@@ -15,7 +15,7 @@ async fn issue(b: &mut Browser, base: &str, customer: &Value) -> Value {
     b.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await
 }
 
-const CSV: &str = "Emirates NBD Account Statement\nAccount;AE070331234567890123456\n\n\
+const CSV: &str = "Gulf Trust Bank Account Statement\nAccount;AE070331234567890123456\n\n\
 Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
 05/12/2026;\"TT FROM OASIS RETAIL INV-00001\";R1;;1,050.00;2,050.00\n\
 06/12/2026;DEWA ELECTRICITY;R2;1,050.00;;1,000.00\n\
@@ -101,7 +101,7 @@ async fn bank_import_and_reconciliation() {
         .ok(
             "POST",
             &format!("{bank}/accounts"),
-            Some(json!({ "name": "Emirates NBD current", "bank": "Emirates NBD", "iban": "AE07 0331 2345 6789 0123 456", "opening_balance": "1000" })),
+            Some(json!({ "name": "Gulf Trust Bank current", "bank": "Gulf Trust Bank", "iban": "AE07 0331 2345 6789 0123 456", "opening_balance": "1000" })),
         )
         .await;
     assert_eq!((acc["ledger_code"].as_str(), acc["iban"].as_str()), (Some("1010"), Some("AE070331234567890123456")));

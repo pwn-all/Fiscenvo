@@ -8,7 +8,7 @@ Shenzhen Parts Ltd,,15-10-2026,SZP-889,101-26-0012345,1,Spare parts,20000.00,100
 Emirates,100300400500003,22-10-2026,EK-445,,1,Flight to London,2500.00,0.00,ZR,XXX,0.00,0.00
 Atlantis The Palm,100400500600003,05-11-2026,ATL-3321,,1,Client dinner,800.00,40.00,SR,XXX,0.00,0.00
 Ali Carpentry,,12-11-2026,AC-17,,1,Shelving,1200.00,0.00,OS,XXX,0.00,0.00
-Emirates NBD,100500600700003,18-11-2026,ENBD-1101,,1,Loan interest,150.00,0.00,EX,XXX,0.00,0.00
+Gulf Trust Bank,100500600700003,18-11-2026,GTB-1101,,1,Loan interest,150.00,0.00,EX,XXX,0.00,0.00
 Al Futtaim Facilities,100600700800003,25-11-2026,AFF-5521,,1,Office maintenance,3000.00,150.00,SR,XXX,0.00,0.00
 Dubai Electricity & Water Authority,100111222333003,05-12-2026,DEWA-CN-12,,1,Billing correction,-200.00,-10.00,SR,XXX,0.00,0.00
 Al Futtaim Facilities,100600700800003,12-12-2026,AFF-5521-D1,,1,Extra maintenance hours,500.00,25.00,SR,XXX,0.00,0.00
@@ -54,8 +54,8 @@ GLDataStart
 16-11-2026,1100,Accounts receivable,Invoice Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,1260.00,0.00,80407.50
 16-11-2026,2100,VAT payable (output),Invoice Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,0.00,60.00,-1503.36
 16-11-2026,4000,Sales,Invoice Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,0.00,1200.00,-79922.50
-18-11-2026,1010,Bank,Emirates NBD: Loan interest,Emirates NBD,T000012,ENBD-1101,AP,0.00,150.00,-26107.25
-18-11-2026,7100,Bank charges,Emirates NBD: Loan interest,Emirates NBD,T000012,ENBD-1101,AP,150.00,0.00,150.00
+18-11-2026,1010,Bank,Gulf Trust Bank: Loan interest,Gulf Trust Bank,T000012,GTB-1101,AP,0.00,150.00,-26107.25
+18-11-2026,7100,Bank charges,Gulf Trust Bank: Loan interest,Gulf Trust Bank,T000012,GTB-1101,AP,150.00,0.00,150.00
 20-11-2026,1100,Accounts receivable,Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,0.00,4200.00,76207.50
 20-11-2026,2100,VAT payable (output),Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,200.00,0.00,-1303.36
 20-11-2026,4000,Sales,Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,4000.00,0.00,-75922.50
