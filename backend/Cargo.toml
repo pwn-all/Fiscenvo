@@ -23,7 +23,6 @@ extism = { version = "1.42", default-features = false, features = ["wasmtime-def
 wasmparser = { version = "0.261", default-features = false, features = ["std"] }
 getrandom = "0.4"
 # Bounds what an outside PDF inflates to before the PDF reader sees it (pdf::embeddable); already in the tree.
-flate2 = "1"
 hkdf = "0.13"
 hmac = "0.13" # WhatsApp webhook signatures (X-Hub-Signature-256)
 # PDF copies of invoices (pdf.rs): krilla writes the file, rustybuzz shapes, unicode-bidi orders mixed EN/AR text.
