@@ -1752,7 +1752,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     } else {
         HashMap::new()
     };
-    let (mut lines, mut conflicts) = (Vec::with_capacity(req.lines.len()), Vec::new());
+    let (mut lines, mut conflicts) = (Vec::new(), Vec::new());
     for (i, l) in req.lines.iter().enumerate() {
         // Online the price is the catalogue's, never the request's. Offline, archived items still count (they
         // were sold), at the price the till charged.
