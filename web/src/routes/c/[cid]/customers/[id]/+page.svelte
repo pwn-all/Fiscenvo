@@ -5,7 +5,7 @@
 	import { page } from '$app/state';
 	import { del, get, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { app, canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
 	import type { Customer } from '#lib/types.ts';
@@ -57,13 +57,15 @@
 		error = '';
 		try {
 			const base = `/api/companies/${cidv}`;
+			// Without the CRM area the customer's card shows no timeline, deals, tasks or contracts.
+			const crm = level('crm') !== 'none';
 			const [c, e, d, tk, ct, s, m, all] = await Promise.all([
 				get<Customer>(`${base}/customers/${idv}`),
-				get<TimelineEvent[]>(`${base}/customers/${idv}/timeline`),
-				get<Deal[]>(`${base}/crm/deals?customer_id=${idv}`),
-				get<Task[]>(`${base}/crm/tasks?scope=all&include_done=true&customer_id=${idv}`),
-				get<Contract[]>(`${base}/contracts?customer_id=${idv}`),
-				get<CrmSettings>(`${base}/crm/settings`),
+				crm ? get<TimelineEvent[]>(`${base}/customers/${idv}/timeline`) : [],
+				crm ? get<Deal[]>(`${base}/crm/deals?customer_id=${idv}`) : [],
+				crm ? get<Task[]>(`${base}/crm/tasks?scope=all&include_done=true&customer_id=${idv}`) : [],
+				crm ? get<Contract[]>(`${base}/contracts?customer_id=${idv}`) : [],
+				crm ? get<CrmSettings>(`${base}/crm/settings`) : { stages: [], private_notes: false },
 				get<{ members: Member[] }>(`${base}/members`),
 				get<Customer[]>(`${base}/customers`)
 			]);

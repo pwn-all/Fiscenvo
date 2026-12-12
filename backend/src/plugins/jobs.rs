@@ -250,7 +250,8 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
         .map_err(|_| AppError::unauthorized("invalid_token"))?;
     let session = open_token(st, token, secret.as_slice(), "plugin", "plugin").await?;
     let r = sqlx::query(
-        "SELECT m.role, c.key_version, c.ai_enabled, k.sealed_dek FROM memberships m JOIN companies c ON c.id = m.company_id \
+        "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, k.sealed_dek \
+         FROM memberships m JOIN companies c ON c.id = m.company_id \
          JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $3 WHERE m.company_id = $1 AND m.user_id = $2",
     )
     .bind(company)
@@ -277,6 +278,8 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
         dek,
         auth: Auth(Arc::new(session)),
         ai_enabled: r.get("ai_enabled"),
+        // The granting member's restrictions follow the plugin, as of each run.
+        limits: crate::access::limits(role, r.get("access"))?,
     })
 }
 

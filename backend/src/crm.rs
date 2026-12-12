@@ -14,6 +14,7 @@ use sqlx::Row;
 use time::{Date, Duration, OffsetDateTime, PrimitiveDateTime, UtcOffset};
 use uuid::Uuid;
 
+use crate::access::Area;
 use crate::agent::ChatAction;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
@@ -1038,7 +1039,13 @@ async fn notifications(
     let now = OffsetDateTime::now_utc();
     let me = HashMap::from([(ctx.auth.user_id, ctx.auth.name.clone())]);
     let mut tasks = Vec::new();
-    for t in tasks_where(&st, &ctx, Some(ctx.auth.user_id), Some(now.to_offset(UAE).date())).await? {
+    // Each part only for a member who reaches its area (`access.rs`).
+    let due = if ctx.reaches(Area::Crm, false) {
+        tasks_where(&st, &ctx, Some(ctx.auth.user_id), Some(now.to_offset(UAE).date())).await?
+    } else {
+        Vec::new()
+    };
+    for t in due {
         let mut out = task_json(&t, &me, now);
         if let Some(c) = t.data.customer_id {
             out["customer_name"] = json!(customers::load(&st.db, &ctx, c).await.ok().map(|c| c.data.name));
@@ -1050,8 +1057,14 @@ async fn notifications(
     }
     let mut body = json!({ "tasks": tasks });
     if q.notices {
-        body["notices"] = crate::filings::overview_data(&st, &ctx).await?["notices"].take();
-        body["low_stock"] = json!(crate::inventory::low_stock_count(&st, &ctx).await?);
+        body["notices"] = if ctx.reaches(Area::Tax, false) {
+            crate::filings::overview_data(&st, &ctx).await?["notices"].take()
+        } else {
+            json!([])
+        };
+        let low =
+            if ctx.reaches(Area::Inventory, false) { crate::inventory::low_stock_count(&st, &ctx).await? } else { 0 };
+        body["low_stock"] = json!(low);
     }
     Ok(Json(body))
 }

@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import { del, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { app, errorText, fieldErrors, isAdmin, isOwner, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, errorText, fieldErrors, isAdmin, isOwner, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
 	import { isEmail } from '#lib/validators.ts';
@@ -14,6 +14,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import RecoveryKit from '#lib/components/RecoveryKit.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import MemberAccess from '#lib/components/MemberAccess.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let members = $state<Member[] | null>(null);
@@ -60,8 +61,14 @@
 	const inviteRoles = $derived<Role[]>(isOwner() ? ['admin', 'accountant', 'viewer', 'cashier', 'employee'] : ['accountant', 'viewer', 'cashier', 'employee']);
 	const me = $derived(app.me?.user.id);
 	const owners = $derived(members?.filter((m) => m.role === 'owner').length ?? 0);
+	// An admin whose team area is view only manages nobody (docs/SECURITY-MODEL.md "Access per area").
+	const manage = $derived(isAdmin() && level('team') === 'full');
 	const canRevoke = (m: Member) =>
-		m.user_id !== me && (isOwner() ? !(m.role === 'owner' && owners <= 1) : isAdmin() && ['accountant', 'viewer', 'cashier', 'employee'].includes(m.role));
+		manage && m.user_id !== me && (isOwner() ? !(m.role === 'owner' && owners <= 1) : ['accountant', 'viewer', 'cashier', 'employee'].includes(m.role));
+	// Owners restrict admins and below, admins restrict accountants and viewers; never an owner or oneself.
+	const canRestrict = (m: Member) => manage && m.user_id !== me && (isOwner() ? ['admin', 'accountant', 'viewer'] : ['accountant', 'viewer']).includes(m.role);
+	const restricted = (m: Member) => !!m.access && Object.keys(m.access).length > 0;
+	let accessFor = $state<Member | null>(null);
 
 	async function invite(e: SubmitEvent) {
 		e.preventDefault();
@@ -180,11 +187,15 @@
 								<span class="row">
 									<span class="badge {roleBadge[m.role]}">{tc('role', m.role)}</span>
 									<span class="badge {m.has_key ? 'ok' : 'warn'}"><Icon name="key" size={12} />{m.has_key ? t('team.key_ok') : t('team.key_missing')}</span>
+									{#if restricted(m)}<span class="badge info"><Icon name="lock" size={12} />{t('acc.custom')}</span>{/if}
 								</span>
 							</div>
 							<div class="row">
-								{#if !m.has_key && isAdmin()}
+								{#if !m.has_key && manage}
 									<button class="btn sm" onclick={() => regrant(m)}>{t('team.regrant')}</button>
+								{/if}
+								{#if canRestrict(m)}
+									<button class="btn sm" onclick={() => (accessFor = m)}><Icon name="shield" size={16} />{t('acc.button')}</button>
 								{/if}
 								{#if canRevoke(m)}
 									<button class="btn sm danger" onclick={() => revoke(m)} disabled={busy}>{t('team.revoke')}</button>
@@ -196,7 +207,7 @@
 			{/if}
 		</section>
 
-		{#if isAdmin()}
+		{#if manage}
 			<section class="card stack">
 				<h2>{t('team.invite')}</h2>
 				<form class="invite" onsubmit={invite} novalidate>
@@ -263,6 +274,8 @@
 		{/if}
 	</div>
 </div>
+
+<MemberAccess {cid} bind:member={accessFor} onsaved={load} />
 
 <Modal bind:open={linkOpen} title={t('team.link_title')}>
 	{#if link}

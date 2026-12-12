@@ -992,3 +992,25 @@ test('decimal input: commas are thousands separators and dropped, only "." is th
 	assert.equal(decimalInput('100.00'), '100.00');
 	assert.equal(sumAmounts(['2,000.00', '-60.00']), '1940.00', 'cash count difference');
 });
+
+import { AREAS, areaOf, choices } from './access.ts';
+
+test('access per area: pages map to the server areas; only levels up to the role are offered', () => {
+	const c = '/c/0190a1b2-0000-7000-8000-000000000001';
+	assert.equal(areaOf(c), 'reports', 'the dashboard');
+	assert.equal(areaOf(`${c}/invoices/new`), 'sales');
+	assert.equal(areaOf(`${c}/purchase-orders/x`), 'purchases');
+	assert.equal(areaOf(`${c}/reports/vat`), 'tax');
+	assert.equal(areaOf(`${c}/reports/x`), 'reports');
+	assert.equal(areaOf(`${c}/justify`), 'bank');
+	assert.equal(areaOf(`${c}/settings`), null, 'own security stays reachable');
+	assert.equal(areaOf(`${c}/trash`), null);
+	assert.equal(areaOf(`${c}/constructor`), null, 'no prototype keys');
+	assert.equal(areaOf('/onboarding'), null);
+	assert.deepEqual(choices('full'), ['full', 'view', 'none']);
+	assert.deepEqual(choices('view'), ['view', 'none']);
+	assert.deepEqual(choices('none'), ['none']);
+	assert.equal(AREAS.length, 13);
+	// Every area has a label in the access editor.
+	for (const a of AREAS) assert.ok(`acc.area.${a}` in en, a);
+});

@@ -97,7 +97,7 @@ async fn validate(st: &AppState, auth: &Auth, req: GroupIn, tax_group: Option<Ta
     }
     for (i, id) in companies.iter().enumerate() {
         match CompanyCtx::load(st, auth.clone(), *id).await {
-            Ok(ctx) if ctx.role >= Role::Accountant => {}
+            Ok(ctx) if ctx.role >= Role::Accountant && ctx.reaches(crate::access::Area::Accounting, false) => {}
             _ => e.add(format!("companies.{i}"), "accountant_required"),
         }
     }
@@ -489,7 +489,7 @@ async fn load_members(
                 "You no longer have access to a company of this group",
             )
         })?;
-        ctx.require(Role::Accountant).map_err(|_| {
+        ctx.require(Role::Accountant).and_then(|_| ctx.need(crate::access::Area::Accounting, false)).map_err(|_| {
             AppError::new(
                 StatusCode::FORBIDDEN,
                 "company_access",

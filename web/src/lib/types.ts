@@ -1,6 +1,7 @@
 // Mirrors docs/API.md. Keep in sync with the backend contract.
 import type { Party, QfzpResult, QfzpRule, TpSchedule } from './ct.ts';
 import type { ExciseFigures } from './excise.ts';
+import type { Area, Level } from './access.ts';
 
 export type Role = 'owner' | 'admin' | 'accountant' | 'viewer' | 'cashier' | 'employee';
 export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
@@ -126,6 +127,8 @@ export type Company = {
 	key_version: number;
 	created_at: string;
 	profile: CompanyProfile;
+	/** What this member reaches in each area (owners: everything). Missing in a till's offline copy. */
+	access?: Partial<Record<Area, Level>>;
 };
 
 export type Customer = {
@@ -291,6 +294,8 @@ export type Member = {
 	role: Role;
 	joined_at: string;
 	has_key: boolean;
+	/** Areas an owner or admin lowered for this member; empty: the role's own access. */
+	access: Partial<Record<Area, Level>> | null;
 };
 export type Invitation = { id: string; email: string; role: Role; invited_by: string; expires_at: string };
 export type AuditEntry = { id: string | number; at: string; actor: string; action: string; ip: string; details: unknown };

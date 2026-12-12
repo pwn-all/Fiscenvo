@@ -1,4 +1,6 @@
+import { page } from '$app/state';
 import { ApiError, get, onUnauthorized } from './api';
+import { areaOf, type Area, type Level } from './access';
 import { t, tc } from './i18n/index.svelte';
 import type { Company, Me } from './types';
 
@@ -69,7 +71,11 @@ export function fieldErrors(e: unknown): Record<string, string> {
 
 // Below viewer a member keeps no books: a cashier only sells at the point of sale (docs/POS.md), an employee
 // only submits their own expense claims (docs/EXPENSE-CLAIMS.md).
-export const canWrite = () => !!app.company && !['viewer', 'cashier', 'employee'].includes(app.company.role);
+// A member restricted to view only in an area (docs/SECURITY-MODEL.md "Access per area") keeps no books there either.
+export const canWrite = (area: Area | null = areaOf(page.url.pathname)) =>
+	!!app.company && !['viewer', 'cashier', 'employee'].includes(app.company.role) && level(area) === 'full';
+/** What this member reaches in an area; pages outside the areas (null) are the role's alone. */
+export const level = (area: Area | null): Level => (area && app.company?.access?.[area]) || 'full';
 /** Staff who only submit their own expense claims (the server refuses them everything else). */
 export const isEmployee = () => app.company?.role === 'employee';
 export const isAdmin = () => !!app.company && (app.company.role === 'owner' || app.company.role === 'admin');

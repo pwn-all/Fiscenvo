@@ -149,7 +149,7 @@
 						</div>
 						<a class="title" href="/c/{cid}/crm?tab=tasks&task={x.id}">{x.title}</a>
 						{#if x.customer_name || x.deal_title}<span class="small muted">{[x.customer_name, x.deal_title].filter(Boolean).join(' · ')}</span>{/if}
-						{#if canWrite()}
+						{#if canWrite('crm')}
 							<div class="row">
 								<button type="button" class="btn sm" onclick={() => done(x)}><Icon name="check" size={14} />{t('ntf.done')}</button>
 								<button type="button" class="btn sm ghost" onclick={() => snooze(x)}><Icon name="clock" size={14} />{t('ntf.snooze')}</button>

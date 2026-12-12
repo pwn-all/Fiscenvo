@@ -149,13 +149,20 @@ the software operates?"**
 **2.12 "If yes, does the software have the capability to assign each user account access to different
 functions and modules?"**
 
-- **Answer: Yes, through roles.** Each membership has one of six roles: owner, admin, accountant,
-  viewer, and the restricted cashier (point of sale only) and employee (own expense claims only). The
-  server checks the role on every request; API tokens have their own scopes (read, write, full). Access
-  is not configurable function by function beyond the roles ([Gap 9](#gaps)).
-- **Where:** manual [§3](../manual/en.md#3-roles-and-access) (the table of tasks by role);
-  [API.md → Roles](../API.md#roles); Evidence `access-control.md` (requests refused by role);
-  tests `backend/tests/api_flow.rs`, `amendments.rs`, `claims.rs`.
+- **Answer: Yes.** Each membership has one of six roles: owner, admin, accountant, viewer, and the
+  restricted cashier (point of sale only) and employee (own expense claims only). On top of the role, an
+  owner or admin sets each member's access to each of 13 functional areas (sales, purchases, inventory,
+  point of sale, CRM, projects, bank, accounting, tax, payroll, reports, settings, team): full, view only
+  or no access. Access is only narrowed below the role, never raised; owners are never restricted and
+  only an owner restricts an admin. The server checks the role and the area on every request, including
+  API tokens (which also have their own read, write and full scopes), AI connectors and the assistant's
+  tools; exports and reports that span areas need every area they show. Each change is in the audit log.
+- **Where:** Team → Access (the grid of areas and levels); manual [§3](../manual/en.md#3-roles-and-access)
+  (the table of tasks by role, "Access per area"); [API.md → Roles](../API.md#roles);
+  [SECURITY-MODEL.md → Access per area](../SECURITY-MODEL.md#access-per-area); Evidence `access-control.md`
+  (requests refused by role); tests `backend/tests/access.rs` (the matrix, tokens, MCP, the assistant,
+  exports), `api_flow.rs`, `amendments.rs`, `claims.rs`, and the route coverage test in
+  `backend/src/access.rs`.
 
 **2.13 "Is it mandatory for users to access their user accounts by using a password?"**
 
@@ -404,8 +411,9 @@ decision: close it before applying, or state it in the form's remarks.
 8. **Adjusting entries only (2.23).** Expenses and drafts of a period not yet filed are edited in place
    (with full history) rather than through adjusting entries. This is a design choice explained in
    [LEDGER.md](../LEDGER.md#amendments); the FTA may expect a "Yes" here.
-9. **Access per function (2.12).** Access is by six fixed roles; an administrator cannot grant or remove
-   individual functions or modules for one user.
+9. **Access per function (2.12). Closed:** an owner or admin can set each member's access per
+   functional area (full, view only or no access) below their role. Functions can be removed for one
+   user but not granted above the role (by design, so nobody gains power over members or security).
 10. **In-app restore (2.25).** The full backup file contains every module, but the in-app restore imports
     customers, invoices and expenses only. A complete restore is the operator's database restore.
 11. **Backup integrity (2.26).** The in-app backup file has no checksum or signature to detect a damaged

@@ -176,7 +176,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | ------ | ------------- |
 | 400 | `bad_request` |
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
-| 403 | `forbidden`, `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
+| 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
 | 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `exchange_rate_mismatch` |
 | 422 | `validation_failed` |
@@ -289,6 +289,34 @@ The same applies everywhere else, for both:
 - No management packs, and no CRM tasks or project time assigned to them.
 - Their own account (password, two-factor, passkeys, sessions) is under `/api/auth`, as for everyone.
 
+### Access per area
+
+An owner or admin can lower a viewer's, accountant's or admin's access to each functional area below
+what their role allows (FTA checklist 2.12; [SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area)).
+Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `bank`, `accounting`, `tax`,
+`payroll`, `reports`, `settings`, `team`. Levels: `full` (the role's own access), `view`, `none`.
+
+- Restrict-only: a stored level is always below the role's own; `full` and `default` store nothing.
+  Owners are never restricted; only an owner restricts an admin; an admin restricts accountants and
+  viewers; nobody restricts themselves; cashiers and employees cannot be restricted.
+- Every company route belongs to an area (`backend/src/access.rs`, `route_scope`). `GET`/`HEAD` need
+  `view`, other methods `full`; routes that show records of other areas also need `view` there. Refusals
+  answer `403 area_restricted`, before the role checks of the handler. A route the map does not know is
+  refused to a restricted member.
+- Areas of note: the dashboard needs `reports`, `sales` and `purchases`; `/faf` needs `tax`, `sales`,
+  `purchases`, `accounting`; `/export`, `/import`, `/archive`, `/migrate`, `/custom-reports` and
+  `/report-packs` need every area; `/customers/:id/timeline` needs `crm` and `sales`; `/history/:kind/:id`
+  the kind's area. `GET /members` (the names for pickers) stays readable; invitations, revocations, the
+  audit log and the access editor are the `team` area. Plugin buttons and widgets
+  (`/plugins/actions`, `/plugins/widgets`, `/plugins/:id/actions/:action`) stay open: the plugin runs with
+  the member's access. `GET /trash` and `GET /notifications` leave out the restricted areas' records;
+  `POST /automation/run` answers `{skipped: "access"}` for a restricted member.
+- API tokens, OAuth/MCP connections, messenger links, the assistant and plugin grants act with their
+  member's restrictions. Agent and MCP tools have areas too: the assistant is not offered a restricted
+  tool, and an MCP or plugin call to one fails ("Your access in this company does not include …").
+- `GET /api/companies/:cid` returns `access: {area: level}`, what the member reaches in each area (the
+  role's own level, lowered by the restrictions).
+
 ## Companies
 
 | Method | Path | Body | Response |
@@ -348,7 +376,8 @@ type CompanyProfile = {
   taan?: string;
 };
 
-type Company = { id: string; role: Role; key_version: number; created_at: string; profile: CompanyProfile };
+type Company = { id: string; role: Role; key_version: number; created_at: string; profile: CompanyProfile;
+                 access: Record<Area, Level> }; // what this member reaches per area (see Roles → Access per area)
 ```
 
 ## Validation codes
@@ -622,12 +651,18 @@ notifications go through it, and `email_enabled` on sales cards and settings is 
 | POST | `/api/invitations/accept` | `{token}` | `{company_id}` (signed; the user's email must match) |
 | DELETE | `/api/companies/:cid/members/:uid` | – | `204` (revokes access **and rotates the company key**) |
 | POST | `/api/companies/:cid/members/:uid/regrant` | – | `204` |
+| GET | `/api/companies/:cid/members/:uid/access` | – | `MemberAccess` (owner or admin) |
+| PUT | `/api/companies/:cid/members/:uid/access` | `{access: {area: "none" \| "view" \| "full" \| "default"}}` | `MemberAccess`; replaces every restriction (areas left out keep the role's access); `422` with `access.<area>` for an unknown area or level; `403` when the member cannot be restricted by you. Audited as `member.access_changed` `{user_id, role, access}` |
 | POST | `/api/companies/:cid/rotate-key` | – | `{key_version}` |
 | POST | `/api/companies/:cid/recovery-key` | `{password}` | `{recovery_key}` (old one stops working) |
 | GET | `/api/companies/:cid/audit` | – | `[{id, at, actor, action, ip, details}]`: the 100 most recent entries, newest first; the client pages them 10 / 25 / 50 per page |
 
 ```ts
-type Member = { user_id: string; name: string; email: string; role: Role; joined_at: string; has_key: boolean };
+type Member = { user_id: string; name: string; email: string; role: Role; joined_at: string; has_key: boolean;
+                access: Partial<Record<Area, 'view' | 'none'>> | null }; // restrictions; {} for none
+type MemberAccess = { user_id: string; role: Role; editable: boolean;
+                      defaults: Record<Area, Level>;                    // what the role reaches
+                      access: Partial<Record<Area, 'view' | 'none'>> }; // stored restrictions
 type Invitation = { id: string; email: string; role: Role; invited_by: string; expires_at: string };
 ```
 

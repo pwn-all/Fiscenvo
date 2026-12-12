@@ -108,7 +108,8 @@ Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
   companies (one company is the default otherwise). Annotations: `readOnlyHint` for read tools,
   `destructiveHint: true` for critical tools (issue, submit, delete, approve), `idempotentHint` for reads.
 - `list_companies` returns the granted companies (id, name, role); nothing else is visible.
-- `tools/call` opens the named company with the token's own key and checks the member's role there;
+- `tools/call` opens the named company with the token's own key and checks the member's role and access
+  per area there ([SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area));
   a company that was not granted is refused. It returns the result as text JSON plus
   `structuredContent`; failures come back as `isError: true` results. Write and critical calls are
   audited as `mcp.tool`.

@@ -344,6 +344,9 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   branding.
 - Roles: owner, admin, accountant, viewer, cashier (point of sale only), employee (own expense claims only).
   Invite by link; revoke instantly.
+- **Access per area**: owners and admins narrow one member's access to each of 13 areas (sales, bank,
+  payroll, tax…) to view only or no access, never above the role. Enforced on the server for the app, API
+  tokens, AI connectors and the assistant; audited ([details](docs/SECURITY-MODEL.md#access-per-area)).
 - **Your own mail server**: owners and admins can send the company's mail through its SMTP server, with
   TLS required and the password encrypted with the company key.
 - **Passkeys** (Face ID, Touch ID, security keys) that also unlock your encryption keys through the WebAuthn

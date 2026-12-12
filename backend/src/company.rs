@@ -102,6 +102,8 @@ pub struct CompanyCtx {
     pub auth: Auth,
     /// An owner or admin switched AI on for this company (`ai::load` refuses otherwise).
     pub ai_enabled: bool,
+    /// Areas an owner or admin lowered for this member (`access.rs`); empty for most members.
+    pub limits: crate::access::Limits,
 }
 
 impl FromRequestParts<AppState> for CompanyCtx {
@@ -121,6 +123,9 @@ impl FromRequestParts<AppState> for CompanyCtx {
         };
         if !allowed {
             return Err(AppError::forbidden());
+        }
+        if !crate::access::route_allowed(&ctx.limits, &parts.method, parts.uri.path()) {
+            return Err(crate::access::restricted());
         }
         Ok(ctx)
     }
@@ -155,7 +160,7 @@ impl CompanyCtx {
     async fn open(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Self> {
         let token = auth.token.as_ref().map(|t| t.id);
         let row = sqlx::query(
-            "SELECT m.role, c.key_version, c.ai_enabled, \
+            "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, \
                     CASE WHEN $3::uuid IS NULL THEN m.wrapped_dek ELSE k.sealed_dek END AS wrapped \
              FROM memberships m JOIN companies c ON c.id = m.company_id \
              LEFT JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $3 \
@@ -182,11 +187,21 @@ impl CompanyCtx {
             // before the member was moved down to one of those roles).
             return Err(AppError::not_found());
         }
-        Ok(Self { id, role, key_version, dek, auth, ai_enabled })
+        let limits = crate::access::limits(role, row.get("access"))?;
+        Ok(Self { id, role, key_version, dek, auth, ai_enabled, limits })
     }
 
     pub fn require(&self, min: Role) -> AppResult<()> {
         if self.role >= min { Ok(()) } else { Err(AppError::forbidden()) }
+    }
+
+    /// This member's access allows reading `area` (`write`: changing it); the role's checks still apply.
+    pub fn reaches(&self, area: crate::access::Area, write: bool) -> bool {
+        crate::access::Scope::In(area, &[]).allows(&self.limits, write)
+    }
+
+    pub fn need(&self, area: crate::access::Area, write: bool) -> AppResult<()> {
+        if self.reaches(area, write) { Ok(()) } else { Err(crate::access::restricted()) }
     }
 
     /// Starts a write transaction pinned to the key version this request unwrapped.
@@ -500,6 +515,8 @@ pub struct CompanyOut {
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     profile: CompanyProfile,
+    /// What this member reaches in each area (`access.rs`), for the app's navigation.
+    access: std::collections::BTreeMap<crate::access::Area, crate::access::Level>,
 }
 
 // ---------------------------------------------------------------------------
@@ -659,7 +676,8 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
     tx.commit().await?;
     audit(&st.db, Some(id), Some(auth.user_id), "company.created", json!({}), &auth.ip).await;
 
-    let company = CompanyOut { id, role: Role::Owner, key_version: 1, created_at, profile: req.profile };
+    let access = crate::access::effective(Role::Owner, &Default::default());
+    let company = CompanyOut { id, role: Role::Owner, key_version: 1, created_at, profile: req.profile, access };
     Ok((
         StatusCode::CREATED,
         Json(json!({ "company": company, "recovery_key": crypto::format_recovery_key(&recovery_raw) })),
@@ -683,6 +701,7 @@ async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
         key_version: ctx.key_version,
         created_at: row.get("created_at"),
         profile,
+        access: crate::access::effective(ctx.role, &ctx.limits),
     }))
 }
 
@@ -712,7 +731,15 @@ async fn update(
             .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "company.updated", json!({})).await;
-    Ok(Json(CompanyOut { id: ctx.id, role: ctx.role, key_version: ctx.key_version, created_at, profile: req.profile }))
+    let access = crate::access::effective(ctx.role, &ctx.limits);
+    Ok(Json(CompanyOut {
+        id: ctx.id,
+        role: ctx.role,
+        key_version: ctx.key_version,
+        created_at,
+        profile: req.profile,
+        access,
+    }))
 }
 
 async fn get_logo(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Response> {

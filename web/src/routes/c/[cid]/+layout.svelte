@@ -4,7 +4,8 @@
 	import { goto } from '$app/navigation';
 	import { ApiError, get, logoUrl, post } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
-	import { app, errorText, isEmployee, loadMe, toast } from '#lib/state.svelte.ts';
+	import { app, errorText, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
+	import { areaOf } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { applyTheme, ui } from '#lib/theme.svelte.ts';
 	import type { Company } from '#lib/types.ts';
@@ -97,8 +98,12 @@
 	// A cashier sees no books: the till and its sessions are all there is (docs/POS.md).
 	const cashier = $derived(app.company?.role === 'cashier');
 	const till = $derived(link('/pos', t('pos.nav'), 'cart'));
+	// Areas an owner or admin closed to this member are left out (docs/SECURITY-MODEL.md "Access per area").
+	const reachable = (i: NavItem) => level(areaOf(i.href)) !== 'none';
+	const withAccess = (entries: (NavItem | NavGroup)[]) =>
+		entries.flatMap((e): (NavItem | NavGroup)[] => ('items' in e ? (e.items.some(reachable) ? [{ ...e, items: e.items.filter(reachable) }] : []) : reachable(e) ? [e] : []));
 	// An employee reaches only their own claims and their own security settings; a cashier only the till.
-	const nav = $derived<(NavItem | NavGroup)[]>(isEmployee() ? [claims] : cashier ? [till] : [
+	const nav = $derived<(NavItem | NavGroup)[]>(isEmployee() ? [claims] : cashier ? [till] : withAccess([
 		home,
 		{
 			key: 'sales',
@@ -124,11 +129,11 @@
 		link('/tax', t('nav.tax'), 'chart'),
 		link('/accounting', t('nav.accounting'), 'book'),
 		link('/payroll', t('nav.payroll'), 'wallet')
-	]);
+	]));
 	const settings = $derived(link('/settings', t('nav.settings'), 'sliders'));
 	const team = $derived(link('/team', t('nav.team'), 'shield'));
 	const trash = $derived(link('/trash', t('nav.trash'), 'trash'));
-	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), ...(isEmployee() ? [settings] : cashier ? [] : [team, settings, trash])]);
+	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), ...(isEmployee() ? [settings] : cashier ? [] : [team, settings, trash].filter(reachable))]);
 	const active = (item: NavItem) =>
 		item.exact ? page.url.pathname === item.href : page.url.pathname.startsWith(item.href);
 	const openIn = (g: NavGroup) => g.items.find(active);
@@ -143,7 +148,7 @@
 	}
 
 	// Phone tab bar: four destinations plus "More"; More takes over the pill on any other section.
-	const tabs = $derived(isEmployee() ? [claims] : cashier ? [till] : [{ ...home, label: t('nav.home') }, invoices, documents, customers]);
+	const tabs = $derived(isEmployee() ? [claims] : cashier ? [till] : [{ ...home, label: t('nav.home') }, invoices, documents, customers].filter(reachable));
 	const elsewhere = $derived(pages.find((i) => active(i) && !tabs.some((x) => x.href === i.href)));
 
 	const name = $derived(app.company?.profile.trade_name || app.company?.profile.legal_name || app.me?.companies.find((c) => c.id === cid)?.name || '');
@@ -166,6 +171,14 @@
 	const offLimits = $derived(isEmployee() && !['claims', 'settings'].some((p) => page.url.pathname.startsWith(`/c/${cid}/${p}`)));
 	$effect(() => {
 		if (status === 'ready' && offLimits) untrack(() => goto(`/c/${cid}/claims`, { replaceState: true }));
+	});
+
+	// A page of an area closed to this member shows a "no access" card instead; the dashboard (reports) is
+	// the landing page, so without it the member lands on the first page they reach.
+	const noAccess = $derived(status === 'ready' && !isEmployee() && !cashier && level(areaOf(page.url.pathname)) === 'none');
+	$effect(() => {
+		const first = pages[0]?.href;
+		if (noAccess && page.url.pathname === `/c/${cid}` && first && first !== `/c/${cid}`) untrack(() => goto(first, { replaceState: true }));
 	});
 
 	// A cashier lands on the till, wherever a link or the last visit points.
@@ -266,7 +279,7 @@
 				</div>
 			</div>
 		{/if}
-		{#if !isEmployee() && !cashier}<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>{/if}
+		{#if !isEmployee() && !cashier && reachable(team)}<a class="menu-item" href={team.href} aria-current={active(team) ? 'page' : undefined}><Icon name={team.icon} />{team.label}</a>{/if}
 		{#if !cashier}<a class="menu-item" href={settings.href} aria-current={active(settings) ? 'page' : undefined}><Icon name={settings.icon} />{settings.label}</a>{/if}
 		{#if !isEmployee() && !cashier}<a class="menu-item" href={trash.href}><Icon name={trash.icon} />{trash.label}</a>{/if}
 		{#if (app.me?.companies.filter((c) => !readOnly(c.role) && c.has_key).length ?? 0) >= 2}
@@ -302,6 +315,14 @@
 			<div class="page narrow">
 				<div class="alert danger" role="alert">{error}</div>
 				<button class="btn" style="margin-top: 16px" onclick={() => load(cid)}>{t('common.retry')}</button>
+			</div>
+		{:else if noAccess}
+			<div class="page narrow">
+				<div class="card stack">
+					<div class="row"><Icon name="lock" size={22} /><h1>{t('acc.no_access_title')}</h1></div>
+					<p>{t('acc.no_access_body')}</p>
+					{#if pages[0]}<div class="row"><a class="btn" href={pages[0].href}>{pages[0].label}</a></div>{/if}
+				</div>
 			</div>
 		{:else if !offLimits}
 			{@render children()}

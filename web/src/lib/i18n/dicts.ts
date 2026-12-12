@@ -48,6 +48,7 @@ import * as printer from './modules/printer.ts';
 import * as services from './modules/services.ts';
 import * as onboarding from './modules/onboarding.ts';
 import * as notify from './modules/notify.ts';
+import * as access from './modules/access.ts';
 
 export const en = {
 	...coreEn,
@@ -96,6 +97,7 @@ export const en = {
 	...onboarding.en,
 	...notify.en,
 	...marketplaces.en,
+	...access.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -149,4 +151,5 @@ export const ar: Record<Key, string> = {
 	...onboarding.ar,
 	...notify.ar,
 	...marketplaces.ar,
+	...access.ar,
 };

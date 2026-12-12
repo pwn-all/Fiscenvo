@@ -233,6 +233,65 @@ Notes:
 - When expense approvals are on, nobody decides on their own expense except the owner (see 5.4).
 - A Tax Group (section 7) needs the owner role in every member company.
 
+### Access per area
+
+An owner or admin can narrow what one member reaches, area by area, without changing their role. The
+areas follow the app's menu:
+
+| Area | What it covers |
+| ---- | -------------- |
+| Sales and customers | Invoices, credit notes, quotes, recurring invoices, customers, items, marketplaces, online payments |
+| Purchases and expenses | Expenses, the document inbox, received e-invoices, purchase orders, expense approvals, expense claims |
+| Inventory | Stock, locations, counts, transfers, valuation |
+| Point of sale | The till, register sessions and receipts |
+| CRM and contracts | Deals, notes, tasks, contracts, calls, AI outreach |
+| Projects and time | Projects, time entries, timesheets |
+| Bank | Bank accounts, statement import, reconciliation, bank feeds |
+| Accounting | Journals, the chart of accounts, fixed assets, budgets, ledger reports |
+| Tax returns and filing | VAT, Corporate Tax and Excise returns, tax settings, the VAT report |
+| Payroll | Employees, pay runs, WPS files |
+| Dashboard and reports | The dashboard, custom reports, management packs |
+| Settings and integrations | Company profile, e-invoicing, email server, AI, API tokens, webhooks, plugins, messengers, import and export |
+| Team and audit log | The Team page: invitations, revoking, access, the audit log, key rotation (the members' names stay visible in pickers) |
+
+For each area choose one of (the default is the role's own level):
+
+- **Full**: everything the member's role allows there.
+- **View only**: they can read it but change nothing, their own entries included (time, expense claims).
+- **No access**: the area disappears from their menu, its pages show "No access", and its records are
+  left out of the trash, history and notifications.
+
+To change it:
+
+1. Open **Team**.
+2. Next to the member, choose **Access**.
+3. In the grid, pick a level for each area. The role's own level is marked **Role**; levels above it are
+   not offered.
+4. Choose **Save**. **Back to the role's access** clears every restriction.
+
+Members with a restriction show a **Custom access** badge.
+
+Rules:
+
+- Access is only ever narrowed, never raised above the role. A viewer can be set to **No access** in an
+  area, not to **Full**.
+- Owners always have full access. Only an owner can restrict an admin; an admin can restrict accountants
+  and viewers. Nobody can restrict themselves. Cashiers and employees already reach one function only.
+- The restriction applies everywhere the member works: in the app, through their API tokens, connected AI
+  apps (MCP), messenger links, the assistant and plugins they granted. The assistant is not offered the
+  tools of a restricted area.
+- Things that span the whole company need every area open (at least view only): the full backup and
+  restore, CSV exports, the archive, moving from another app, custom reports and management packs. A
+  restricted member receives no management packs by email, and their visits do not run the company's
+  automation (recurring invoices, bank rules).
+- The dashboard needs Sales and Purchases; the FTA Audit File needs Sales, Purchases and Accounting.
+- The Accounting area shows the books of every area: journals and ledger reports include sales, bank
+  and payroll postings. Restrict Accounting too when someone must not see those totals.
+- A record still shows the name of what it links to in another area, such as the customer of a deal or a
+  project. The linked record itself stays closed.
+- A change applies from the member's next request and is recorded in the audit log
+  (`member.access_changed`, with the member's id and the restricted areas).
+
 ### Changing or removing access
 
 1. Open **Team**.
@@ -244,8 +303,8 @@ role change: to give someone a different role, revoke their access and invite th
 
 ### API tokens
 
-Programs and AI assistants connect with API tokens. A token acts as you, with your role, only in the
-companies you choose.
+Programs and AI assistants connect with API tokens. A token acts as you, with your role and your access
+per area, only in the companies you choose.
 
 1. Open **Settings → Integrations → API tokens**.
 2. Enter a **Name** that says where the token is used.

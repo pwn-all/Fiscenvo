@@ -51,7 +51,7 @@ pub fn public_routes() -> Router<AppState> {
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
     let members = sqlx::query(
-        "SELECT u.id, u.name, u.email, m.role, m.created_at, m.wrapped_dek IS NOT NULL AS has_key \
+        "SELECT u.id, u.name, u.email, m.role, m.created_at, m.wrapped_dek IS NOT NULL AS has_key, m.access::text AS access \
          FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 ORDER BY m.created_at",
     )
     .bind(ctx.id)
@@ -72,6 +72,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<ser
         "members": members.iter().map(|r| json!({
             "user_id": r.get::<Uuid, _>("id"), "name": r.get::<String, _>("name"), "email": r.get::<String, _>("email"),
             "role": r.get::<String, _>("role"), "joined_at": rfc3339(r.get("created_at")), "has_key": r.get::<bool, _>("has_key"),
+            "access": Role::parse(r.get("role")).and_then(|role| crate::access::limits(role, r.get("access")).ok()),
         })).collect::<Vec<_>>(),
         "invitations": invitations.iter().map(|r| json!({
             "id": r.get::<Uuid, _>("id"), "email": r.get::<String, _>("email"), "role": r.get::<String, _>("role"),
@@ -81,7 +82,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<ser
 }
 
 /// Owners manage everyone; admins manage accountants and viewers only.
-fn can_manage(actor: Role, target: Role) -> bool {
+pub(crate) fn can_manage(actor: Role, target: Role) -> bool {
     actor == Role::Owner || (actor == Role::Admin && target < Role::Admin)
 }
 

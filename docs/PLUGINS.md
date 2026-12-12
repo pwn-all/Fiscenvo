@@ -224,7 +224,8 @@ template grants one named site) or private network access, and acting as a membe
   owner or admin grants `jobs.background`, `events.receive` or `webhooks.receive`, as for the autonomous
   assistant ([OUTREACH.md](OUTREACH.md)): a token of kind `plugin` whose secret is wrapped under
   HKDF(`PLUGIN_KEY`, token id). Unlike AI connectors it does not need AI switched on (it is its own
-  consent; switching AI off leaves it), it acts with the granting member's role capped at accountant and
+  consent; switching AI off leaves it), it acts with the granting member's role capped at accountant (and
+  their access per area, as of each run) and
   ends when that member leaves the company. Revoking all three, the kill switch or uninstalling deletes
   that grant and rotates the company key; a replaced `PLUGIN_KEY` revokes every grant at start-up (the key
   rotates at the next owner or admin visit). Jobs run every few seconds on every instance and during

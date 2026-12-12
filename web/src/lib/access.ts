@@ -1,0 +1,47 @@
+// Access per area (docs/SECURITY-MODEL.md "Access per area"; backend/src/access.rs). The server enforces it;
+// the app uses the same areas to hide what a member cannot reach and the edit actions of view-only areas.
+export type Area = 'sales' | 'purchases' | 'inventory' | 'pos' | 'crm' | 'projects' | 'bank' | 'accounting' | 'tax' | 'payroll' | 'reports' | 'settings' | 'team';
+export type Level = 'none' | 'view' | 'full';
+
+export const AREAS: Area[] = ['sales', 'purchases', 'inventory', 'pos', 'crm', 'projects', 'bank', 'accounting', 'tax', 'payroll', 'reports', 'settings', 'team'];
+export const LEVELS: Level[] = ['none', 'view', 'full'];
+
+// The first path segment after /c/{cid}/ → its area. Settings is not here: its page keeps a member's own
+// security and preferences whatever their access, and hides the company's settings itself.
+const PAGES: Record<string, Area> = {
+	'': 'reports',
+	invoices: 'sales',
+	quotes: 'sales',
+	recurring: 'sales',
+	customers: 'sales',
+	items: 'sales',
+	marketplaces: 'sales',
+	pos: 'pos',
+	crm: 'crm',
+	projects: 'projects',
+	expenses: 'purchases',
+	documents: 'purchases',
+	purchases: 'purchases',
+	'purchase-orders': 'purchases',
+	claims: 'purchases',
+	approvals: 'purchases',
+	inventory: 'inventory',
+	bank: 'bank',
+	justify: 'bank',
+	tax: 'tax',
+	accounting: 'accounting',
+	payroll: 'payroll',
+	reports: 'reports',
+	team: 'team'
+};
+
+/** The area of an app page (`/c/{cid}/invoices/…`); null for pages every member reaches (settings, trash, groups). */
+export function areaOf(path: string): Area | null {
+	const [, c, , seg = '', sub] = path.split('/');
+	if (c !== 'c') return null;
+	if (seg === 'reports' && sub === 'vat') return 'tax';
+	return Object.hasOwn(PAGES, seg) ? PAGES[seg]! : null;
+}
+
+/** The levels an owner or admin can choose for an area: the role's own, then everything below it. */
+export const choices = (roleLevel: Level): Level[] => LEVELS.slice(0, LEVELS.indexOf(roleLevel) + 1).reverse();

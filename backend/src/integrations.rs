@@ -1145,6 +1145,9 @@ async fn tools_call(st: &AppState, auth: &Auth, token: &TokenInfo, params: &Valu
     if ctx.role < tool.min_role {
         return Ok(tool_error(&format!("Your role ({}) cannot use {name}", ctx.role.as_str())));
     }
+    if !crate::access::tool_allowed(ctx, tool) {
+        return Ok(tool_error(&format!("Your access in this company does not include {name}")));
+    }
     if registry::effective_access(tool, &args) > token.scope.max_access() {
         return Ok(tool_error(&format!(
             "This connection's scope ({}) does not allow {name}; reconnect with the full scope to allow critical actions",

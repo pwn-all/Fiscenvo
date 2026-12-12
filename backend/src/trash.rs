@@ -133,6 +133,10 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
     // Private notes stay private in the trash too.
     let crm_settings = crm::settings(&st, &ctx).await?;
     for (kind, query) in QUERIES {
+        // Only records of the areas this member reaches (`access.rs`).
+        if !crate::access::kind_area(kind).is_some_and(|a| ctx.reaches(a, false)) {
+            continue;
+        }
         for r in sqlx::query(query).bind(ctx.id).fetch_all(&st.db).await? {
             let id: Uuid = r.get("id");
             let data: Vec<u8> = r.get("data");
@@ -183,6 +187,9 @@ pub async fn restore(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let (_, restore) = sql(&kind)?;
+    if !crate::access::kind_area(&kind).is_some_and(|a| ctx.reaches(a, true)) {
+        return Err(crate::access::restricted());
+    }
     if kind == "note" {
         // Only someone who may read a private note may bring it back.
         let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM crm_notes WHERE id = $1 AND company_id = $2")

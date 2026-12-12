@@ -1,5 +1,6 @@
 //! Fiscenvo server library: HTTP API, encryption, PINT AE e-invoices.
 
+pub mod access;
 pub mod agent;
 pub mod ai;
 pub mod alerts;
@@ -244,6 +245,7 @@ pub fn app(state: AppState) -> Router {
         .merge(company::routes())
         .merge(setup::routes())
         .merge(team::routes())
+        .merge(access::routes())
         .merge(customers::routes())
         .merge(invoices::routes())
         .merge(expenses::routes())

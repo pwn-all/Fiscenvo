@@ -467,8 +467,10 @@ async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, new: bool
 /// A listed address that belongs to a member is that member; only outside addresses, set by an owner or
 /// admin, get their view.
 async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<Vec<(String, Role)>> {
+    // A member with restricted access (`access.rs`) gets no pack: it spans every area.
     let members: Vec<(String, String, bool)> = sqlx::query_as(
-        "SELECT lower(u.email), m.role, m.wrapped_dek IS NOT NULL FROM memberships m JOIN users u ON u.id = m.user_id \
+        "SELECT lower(u.email), m.role, m.wrapped_dek IS NOT NULL AND (m.access = '{}' OR m.role = 'owner') \
+         FROM memberships m JOIN users u ON u.id = m.user_id \
          WHERE m.company_id = $1 AND (m.user_id = ANY($2) OR lower(u.email) = ANY($3)) ORDER BY 1",
     )
     .bind(ctx.id)

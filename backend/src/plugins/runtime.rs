@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{Install, manifest};
+use crate::access::Area;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::registry::{self, Access};
@@ -519,6 +520,11 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
         return Err(denied(&format!("use {perm}")));
     }
     let ctx = &h.ctx;
+    // The member's access applies to these reads as to tools (payments are sales, files purchases).
+    let area = if name == "list_payments" { Area::Sales } else { Area::Purchases };
+    if ["list_payments", "list_files", "get_file"].contains(&name) && !ctx.reaches(area, false) {
+        return Err(denied(&format!("{name} with the member's access")));
+    }
     match name {
         "list_payments" | "list_files" | "get_file" if write => return Err(AppError::field("op", "read_only")),
         "list_payments" => return list_payments(&h.st, ctx).await,
@@ -543,6 +549,9 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
     }
     if ctx.role < tool.min_role {
         return Err(denied(&format!("{name} with the {} role", ctx.role.as_str())));
+    }
+    if !crate::access::tool_allowed(ctx, tool) {
+        return Err(denied(&format!("{name} with the member's access")));
     }
     // Critical changes (issue, record a payment…); reading payroll is a critical grant, not an action.
     let critical = write && (manifest::is_critical(perm) || access == Access::Critical);

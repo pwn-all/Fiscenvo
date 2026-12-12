@@ -1,0 +1,237 @@
+//! Access per function (FTA checklist 2.12): an owner restricts an accountant and an admin area by area,
+//! the server enforces it on routes, exports, the trash, history, API tokens, MCP and the in-app agent, an
+//! admin cannot restrict the owner, and every change is audited.
+//! `DATABASE_URL_TEST=postgres://… cargo test --test access`.
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::{Browser, fake_ai, fake_smtp, test_config, verify_email};
+use fiscenvo::{AppState, app, crypto};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+async fn bearer(app: &axum::Router, token: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+        .unwrap();
+    req.headers_mut().insert("x-forwarded-for", common::random_ip().parse().unwrap());
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn mcp_call(app: &axum::Router, token: &str, tool: &str, args: Value) -> Value {
+    let rpc =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let (status, v) = bearer(app, token, "POST", "/mcp", Some(rpc)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    v["result"].clone()
+}
+
+fn restricted(r: (StatusCode, Value)) -> bool {
+    r.0 == StatusCode::FORBIDDEN && r.1["error"] == "area_restricted"
+}
+
+#[tokio::test]
+async fn access_per_area() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let (ai_url, seen) = fake_ai().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    cfg.ai_anthropic_url = ai_url;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let ceo_email = format!("ceo-{run}@access.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &ceo_email, pw).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let mut members = Vec::new();
+    for (name, role) in [("Omar", "accountant"), ("Sara", "admin")] {
+        let email = format!("{}-{run}@access.ae", name.to_lowercase());
+        let invite =
+            ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+        let mut b = Browser::new(&app);
+        b.register(name, &email, pw).await;
+        verify_email(&mut b, &inbox, &email).await;
+        b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+        members.push(b);
+    }
+    let [mut omar, mut sara] = members.try_into().ok().unwrap();
+    let list = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let uid = |name: &str| {
+        list["members"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap()["user_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (ceo_id, omar_id, sara_id) = (uid("Aisha"), uid("Omar"), uid("Sara"));
+    assert_eq!(list["members"][0]["access"], json!({}), "nobody is restricted by default");
+    let access = |id: &str| format!("{base}/members/{id}/access");
+
+    // Some records for the checks below.
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let customer_id = customer["id"].as_str().unwrap().to_string();
+    let gone = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Walk-in", "address": { "street": "x", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    ceo.ok("DELETE", &format!("{base}/customers/{}", gone["id"].as_str().unwrap()), None).await;
+    ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Current", "opening_balance": "1000" })))
+        .await;
+
+    // --- The editor: defaults shown, restrict-only, validation ------------------------------------------
+    let got = ceo.ok("GET", &access(&omar_id), None).await;
+    assert_eq!((got["editable"].as_bool(), got["role"].as_str()), (Some(true), Some("accountant")));
+    assert_eq!((got["defaults"]["payroll"].as_str(), got["defaults"]["bank"].as_str()), (Some("none"), Some("full")));
+    let (status, err) =
+        ceo.call("PUT", &access(&omar_id), Some(json!({ "access": { "nope": "view", "sales": "maybe" } }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(
+        (err["fields"]["access.nope"].as_str(), err["fields"]["access.sales"].as_str()),
+        (Some("invalid"), Some("invalid"))
+    );
+    let set = ceo
+        .ok(
+            "PUT",
+            &access(&omar_id),
+            // Payroll is already closed to an accountant and team is view only: neither is stored.
+            Some(json!({ "access": { "sales": "none", "bank": "view", "payroll": "none", "team": "view", "tax": "full" } })),
+        )
+        .await;
+    assert_eq!(set["access"], json!({ "sales": "none", "bank": "view" }));
+    let set = ceo.ok("PUT", &access(&sara_id), Some(json!({ "access": { "payroll": "none", "team": "view" } }))).await;
+    assert_eq!(set["access"], json!({ "payroll": "none", "team": "view" }));
+
+    // Owners are never restricted, and an admin restricts neither the owner nor an admin (themselves included).
+    let none = json!({ "access": { "sales": "none" } });
+    assert_eq!(ceo.call("PUT", &access(&ceo_id), Some(none.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(ceo.ok("GET", &access(&ceo_id), None).await["editable"], false);
+    assert!(restricted(sara.call("PUT", &access(&omar_id), Some(none.clone())).await), "Sara's team area is view only");
+    ceo.ok("PUT", &access(&sara_id), Some(json!({ "access": { "payroll": "none" } }))).await;
+    assert_eq!(sara.call("PUT", &access(&ceo_id), Some(none.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(sara.call("PUT", &access(&sara_id), Some(none.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(omar.call("PUT", &access(&omar_id), Some(json!({ "access": {} }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(sara.ok("GET", &access(&omar_id), None).await["editable"], true);
+
+    // --- Matrix: the restricted accountant -----------------------------------------------------------
+    let shell = omar.ok("GET", &base, None).await;
+    assert_eq!(
+        (shell["access"]["sales"].as_str(), shell["access"]["bank"].as_str(), shell["access"]["payroll"].as_str()),
+        (Some("none"), Some("view"), Some("none"))
+    );
+    assert_eq!(shell["access"]["purchases"], "full");
+    assert!(restricted(omar.call("GET", &format!("{base}/invoices"), None).await));
+    assert!(restricted(omar.call("GET", &format!("{base}/customers/{customer_id}"), None).await));
+    assert!(restricted(omar.call("POST", &format!("{base}/customers"), Some(json!({}))).await));
+    assert_eq!(omar.call("GET", &format!("{base}/bank/accounts"), None).await.0, StatusCode::OK);
+    let new_account = json!({ "name": "Savings", "opening_balance": "0" });
+    assert!(restricted(omar.call("POST", &format!("{base}/bank/accounts"), Some(new_account.clone())).await));
+    for path in ["payroll/runs", "employees"] {
+        assert_eq!(omar.call("GET", &format!("{base}/{path}"), None).await.0, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(omar.call("GET", &format!("{base}/expenses"), None).await.0, StatusCode::OK, "purchases untouched");
+    // Exports, reports, history and the trash leak nothing from sales.
+    for path in ["dashboard", "export/customers.csv", "custom-reports", "faf/check"] {
+        assert!(restricted(omar.call("GET", &format!("{base}/{path}"), None).await), "{path}");
+    }
+    assert!(restricted(omar.call("GET", &format!("{base}/history/customers/{customer_id}"), None).await));
+    assert!(restricted(omar.call("GET", &format!("{base}/customers/{customer_id}/timeline"), None).await));
+    let trash = omar.ok("GET", &format!("{base}/trash"), None).await;
+    assert!(trash.as_array().unwrap().iter().all(|t| t["type"] != "customer"), "{trash}");
+    let trash = ceo.ok("GET", &format!("{base}/trash"), None).await;
+    assert!(trash.as_array().unwrap().iter().any(|t| t["type"] == "customer"));
+    let restore = format!("{base}/trash/customer/{}/restore", gone["id"].as_str().unwrap());
+    assert!(restricted(omar.call("POST", &restore, None).await));
+    assert_eq!(omar.ok("POST", &format!("{base}/automation/run"), None).await["skipped"], "access");
+
+    // --- The restricted admin: no payroll, no whole-company copy ------------------------------------
+    assert!(restricted(sara.call("GET", &format!("{base}/employees"), None).await));
+    assert_eq!(ceo.call("GET", &format!("{base}/employees"), None).await.0, StatusCode::OK);
+    assert!(restricted(sara.call("POST", &format!("{base}/export"), Some(json!({}))).await));
+    assert_eq!(sara.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
+    assert_eq!(sara.call("GET", &format!("{base}/dashboard"), None).await.0, StatusCode::OK);
+
+    // --- API tokens, MCP and the in-app agent act with the member's access ---------------------------
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = omar
+        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "Claude", "scope": "full", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(restricted(bearer(&app, &token, "GET", &format!("{base}/invoices"), None).await));
+    assert_eq!(bearer(&app, &token, "GET", &format!("{base}/bank/accounts"), None).await.0, StatusCode::OK);
+    assert!(restricted(bearer(&app, &token, "POST", &format!("{base}/bank/accounts"), Some(new_account)).await));
+    let r = mcp_call(&app, &token, "list_invoices", json!({})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("access"), "{r}");
+    let r = mcp_call(&app, &token, "create_bank_rule", json!({ "pattern": "DEWA", "category": "utilities" })).await;
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("access"), "{r}");
+    assert_eq!(mcp_call(&app, &token, "list_bank_accounts", json!({})).await["isError"], false);
+    assert_eq!(mcp_call(&app, &token, "list_expenses", json!({})).await["isError"], false);
+
+    ceo.ok(
+        "PUT",
+        &format!("{base}/ai"),
+        Some(json!({ "provider": "anthropic", "api_key": "sk-test", "consent": true })),
+    )
+    .await;
+    omar.ok("POST", &format!("{base}/chats"), Some(json!({ "message": "What can you do?" }))).await;
+    let offered: Vec<String> = {
+        let seen = seen.lock().unwrap();
+        let body = &seen.last().unwrap().1;
+        body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    };
+    for tool in ["list_bank_accounts", "list_expenses", "create_expense"] {
+        assert!(offered.iter().any(|t| t == tool), "{tool} should be offered: {offered:?}");
+    }
+    for tool in ["list_invoices", "create_invoice_draft", "search_customers", "create_bank_rule", "get_dashboard"] {
+        assert!(!offered.iter().any(|t| t == tool), "{tool} must not be offered: {offered:?}");
+    }
+
+    // --- Audited with identifiers only; lifting a restriction applies to the next request -------------
+    let audit = ceo.ok("GET", &format!("{base}/audit"), None).await;
+    let change = audit.as_array().unwrap().iter().find(|a| a["action"] == "member.access_changed").unwrap().clone();
+    assert_eq!(change["details"]["user_id"], json!(sara_id), "newest first: Sara's last change");
+    assert_eq!(change["details"]["access"], json!({ "payroll": "none" }));
+    assert!(!change["details"].to_string().contains("Sara") && !change["details"].to_string().contains('@'));
+    ceo.ok("PUT", &access(&omar_id), Some(json!({ "access": {} }))).await;
+    assert_eq!(omar.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
+    assert_eq!(bearer(&app, &token, "GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
+    assert_eq!(omar.ok("GET", &base, None).await["access"]["sales"], "full");
+}

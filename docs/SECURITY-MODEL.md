@@ -107,6 +107,44 @@ encryption.
 **Revoking access.** Revoking an employee rotates the company key, as for any member. Give staff the
 employee role, not viewer, when they only need to claim expenses.
 
+### Access per area
+
+Within a role, an owner or admin can lower one member's access to each functional area (FTA checklist
+2.12): sales, purchases, inventory, point of sale, CRM, projects, bank, accounting, tax, payroll, reports,
+settings, team. Each area is **full** (the role's own access, the default), **view** or **none**
+(`memberships.access`, migration 0074; code in `backend/src/access.rs`).
+
+- **Restrict-only.** A stored level is always below the role's own (`access::role_level`); `full` means the
+  role's access and is never stored. Nothing is granted above the role, so a restriction cannot give anyone
+  power over members, security or owners. Owners are never restricted; only an owner restricts an admin,
+  an admin restricts accountants and viewers, and nobody restricts themselves. Cashiers and employees are
+  already limited to one function and cannot be restricted further.
+- **One central map, checked first.** `access::route_scope` maps every company route to its area and the
+  other areas whose records it shows. The `CompanyCtx` extractor checks it before any handler runs: reads
+  (`GET`, `HEAD`) need view, every other method needs full, and the other areas need view. A route missing
+  from the map is refused to a restricted member, and a unit test fails when a route in the source has no
+  area. The role checks in the handlers still apply on top.
+- **Every way in.** API tokens and OAuth/MCP connections act as their member, so the same restrictions
+  apply to them. Agent and MCP tools have areas too (`access::tool_scope`, a test checks every tool):
+  the in-app assistant is not offered a restricted tool, MCP and plugins refuse to run one, and plugin
+  grants carry the granting member's restrictions as of each run. Messenger links, calls and AI outreach
+  open the member's context, so their tools follow.
+- **No leaks through shared views.** Whole-company copies (full backup and restore, CSV exports, the
+  archive, migration), custom reports and management packs need every area visible. The trash, the
+  amendment history and the notification bell show only the areas the member reaches; the dashboard needs
+  sales and purchases, the FTA Audit File sales, purchases and accounting, the practice view's figures
+  sales, purchases, tax and bank, a consolidation group accounting in every member. Restricted members
+  receive no management packs, and their visits do not run the company's automation.
+- **Audited, immediate.** A change is audited as `member.access_changed` with the member's id, role and
+  the stored levels only. Restrictions are read from the membership on each request, so a change applies
+  to the next request, including requests through existing tokens.
+- **Limits.** The ledger is the books of every area, so a member who can view accounting sees totals of
+  sales, bank and payroll postings there. A record shows the names of what it links to in another area (a
+  deal's or project's customer, a bank line's matched invoice number); the linked record itself stays
+  closed. Like the roles, this is access control on the server, not
+  cryptography: the member still holds the company key (see "How the employee role is enforced"). Reads
+  sent as `POST` (report previews, the payment justification) need full access to their area.
+
 ## Session protection (cookie theft)
 
 A session must pass **all** of these checks on every request:

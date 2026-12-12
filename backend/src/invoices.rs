@@ -1482,7 +1482,7 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
         "top_customers": top_customers,
         "recent": recent,
         "recent_expenses": recent_expenses,
-        "low_stock": crate::inventory::low_stock_count(st, ctx).await?,
+        "low_stock": if ctx.reaches(crate::access::Area::Inventory, false) { crate::inventory::low_stock_count(st, ctx).await? } else { 0 },
     }))
 }
 

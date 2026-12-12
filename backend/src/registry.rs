@@ -80,7 +80,7 @@ pub fn tools() -> impl Iterator<Item = &'static Tool> {
 
 /// Tools this member may use, at most up to `max` access.
 pub fn tools_for(ctx: &CompanyCtx, max: Access) -> Vec<&'static Tool> {
-    tools().filter(|t| ctx.role >= t.min_role && t.access <= max).collect()
+    tools().filter(|t| crate::access::tool_allowed(ctx, t) && t.access <= max).collect()
 }
 
 /// What one call can change: the tool's access, raised when the input itself has an external effect
@@ -101,7 +101,7 @@ pub fn find(name: &str) -> Option<&'static Tool> {
     tools().find(|t| t.name == name)
 }
 
-/// Runs a tool by name. Permission checks (role, access) are the caller's job: see `tools_for`.
+/// Runs a tool by name. Permission checks (role, area, access) are the caller's job: see `tools_for`.
 pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> AppResult<ToolOutput> {
     if let Some(r) = agent::call(st, ctx, name, input).await {
         return r;
@@ -300,6 +300,10 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 async fn automation_run(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     if ctx.role < Role::Accountant {
         return Ok(Json(json!({ "skipped": "role" })));
+    }
+    // It issues, emails and matches across areas: a member with restricted access never triggers it.
+    if !ctx.limits.is_empty() {
+        return Ok(Json(json!({ "skipped": "access" })));
     }
     // Messenger links of a replaced MESSENGER_KEY were revoked at start-up; the key rotates here, once.
     if crate::messengers::rotate_if_requested(&st, &ctx).await? {

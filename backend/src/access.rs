@@ -1,0 +1,454 @@
+//! Access per function (FTA checklist 2.12; docs/SECURITY-MODEL.md "Access per area").
+//!
+//! Every company route, agent/MCP tool and plugin operation belongs to one functional area, and may also
+//! show records of other areas. An owner or admin can lower one member's access to an area below what
+//! their role reaches: to view only, or to none. Nothing is ever granted above the role, so a restriction
+//! cannot give anyone power over members, security or owners. Owners are never restricted, and only an
+//! owner restricts an admin. The role's own checks (`ctx.require`) still apply on top of this.
+//!
+//! Enforcement is in one place for HTTP (`route_scope`, checked by the `CompanyCtx` extractor before any
+//! handler runs) and one for tools (`tool_allowed`). Reads need view, every other method needs full.
+//! Restrictions are read from the membership on each request, so a change applies to the next one.
+
+use std::collections::BTreeMap;
+
+use axum::extract::{Path, State};
+use axum::http::{Method, StatusCode};
+use axum::{Json, Router, routing::get};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::company::{CompanyCtx, Role};
+use crate::error::{AppError, AppResult};
+use crate::registry::{Access, Tool};
+use crate::validate::{Errors, Input};
+
+/// The app's functional areas, in navigation order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Area {
+    Sales,
+    Purchases,
+    Inventory,
+    Pos,
+    Crm,
+    Projects,
+    Bank,
+    Accounting,
+    Tax,
+    Payroll,
+    Reports,
+    Settings,
+    Team,
+}
+
+impl Area {
+    pub const ALL: [Area; 13] = [
+        Area::Sales,
+        Area::Purchases,
+        Area::Inventory,
+        Area::Pos,
+        Area::Crm,
+        Area::Projects,
+        Area::Bank,
+        Area::Accounting,
+        Area::Tax,
+        Area::Payroll,
+        Area::Reports,
+        Area::Settings,
+        Area::Team,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    None,
+    View,
+    Full,
+}
+
+/// Areas lowered for one member below their role (`memberships.access`); an area not listed keeps the role's.
+pub type Limits = BTreeMap<Area, Level>;
+
+/// What a role itself reaches in an area: the most a member keeps (an owner or admin restricts from here).
+pub fn role_level(role: Role, area: Area) -> Level {
+    match (role, area) {
+        (Role::Owner | Role::Admin, _) => Level::Full,
+        (Role::Cashier, Area::Pos) => Level::Full,
+        (Role::Cashier | Role::Employee, _) | (_, Area::Payroll) => Level::None,
+        (Role::Viewer, _) | (Role::Accountant, Area::Team) => Level::View,
+        (Role::Accountant, _) => Level::Full,
+    }
+}
+
+/// A member's stored restrictions. Only viewers, accountants and admins can have any: an owner has
+/// everything, a cashier or an employee has one function only.
+pub fn limits(role: Role, stored: &str) -> AppResult<Limits> {
+    if !(Role::Viewer..=Role::Admin).contains(&role) {
+        return Ok(Limits::new());
+    }
+    // An unreadable value refuses the request rather than opening every area.
+    serde_json::from_str(stored).map_err(|_| AppError::internal("invalid member access"))
+}
+
+/// What the member reaches in every area: the role's own access, lowered by the restrictions.
+pub fn effective(role: Role, limits: &Limits) -> BTreeMap<Area, Level> {
+    Area::ALL.iter().map(|a| (*a, role_level(role, *a).min(level(limits, *a)))).collect()
+}
+
+fn level(limits: &Limits, area: Area) -> Level {
+    limits.get(&area).copied().unwrap_or(Level::Full)
+}
+
+pub fn restricted() -> AppError {
+    AppError::new(StatusCode::FORBIDDEN, "area_restricted", "Your access to this part of the company is restricted")
+}
+
+/// What a route or tool needs beyond the role: nothing (`Shell`), or its area (full to change, view to read)
+/// plus a view of the other areas whose records it shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scope {
+    Shell,
+    In(Area, &'static [Area]),
+}
+
+impl Scope {
+    pub fn allows(self, limits: &Limits, write: bool) -> bool {
+        match self {
+            Scope::Shell => true,
+            Scope::In(area, also) => {
+                level(limits, area) >= if write { Level::Full } else { Level::View }
+                    && also.iter().all(|a| level(limits, *a) >= Level::View)
+            }
+        }
+    }
+}
+
+/// Whether a member with these restrictions may make this request. A route this table does not know is
+/// refused to a restricted member (a test checks that every company route in the source is listed).
+pub fn route_allowed(limits: &Limits, method: &Method, path: &str) -> bool {
+    let tail = path.strip_prefix("/api/companies/").and_then(|r| r.split_once('/')).map_or("", |(_, t)| t);
+    let write = !matches!(*method, Method::GET | Method::HEAD);
+    limits.is_empty() || route_scope(write, tail).is_some_and(|s| s.allows(limits, write))
+}
+
+/// The scope of a company route; `tail` is the path after `/api/companies/{cid}/`.
+// shortcut: reads that are POSTs (report previews, payment justification) need full like any write; list
+// them here if view-only members need them.
+pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
+    use Area::*;
+    let seg: Vec<&str> = tail.split('/').collect();
+    let one = |a: Area| Some(Scope::In(a, &[]));
+    match seg.as_slice() {
+        // The app shell: the company's name and logo, the AI settings the assistant reads, the members'
+        // names for pickers (managing them is the team area), the chat (its tools are checked one by one),
+        // voice, and automation (which skips restricted members).
+        [""] | ["logo"] | ["members"] | ["ai", ..] if !write => Some(Scope::Shell),
+        ["chats" | "voice" | "automation", ..] => Some(Scope::Shell),
+        // Mixed records, filtered by area in their handlers (crm.rs `notifications`, trash.rs).
+        ["notifications"] | ["trash", ..] => Some(Scope::Shell),
+        // A plugin's buttons and widgets on any page run with this member's access (`tool_allowed` and the
+        // runtime's own reads); installing and configuring plugins is the settings area.
+        ["plugins", "actions" | "widgets" | "providers"] if !write => Some(Scope::Shell),
+        ["plugins", _, "actions", _] => Some(Scope::Shell),
+        // An unknown kind needs every area (the handler answers 404 to it anyway).
+        ["history", kind, ..] => Some(kind_area(kind).map_or(Scope::In(Settings, &Area::ALL), |a| Scope::In(a, &[]))),
+        [
+            "" | "logo" | "einvoicing" | "ai" | "smtp" | "tokens" | "webhooks" | "hooks" | "plugins" | "messengers",
+            ..,
+        ] => one(Settings),
+        ["payment-settings" | "setup", ..] => one(Settings),
+        // Whole-company copies: every area must be visible.
+        ["export" | "import" | "migrate" | "archive", ..] => Some(Scope::In(Settings, &Area::ALL)),
+        ["custom-reports" | "report-packs", ..] => Some(Scope::In(Reports, &Area::ALL)),
+        ["dashboard"] => Some(Scope::In(Reports, &[Sales, Purchases])),
+        ["faf", ..] => Some(Scope::In(Tax, &[Sales, Purchases, Accounting])),
+        ["members" | "invitations" | "audit" | "rotate-key" | "recovery-key", ..] => one(Team),
+        ["customers", _, "timeline"] => Some(Scope::In(Crm, &[Sales])),
+        ["items", _, "movements"] => Some(Scope::In(Inventory, &[Sales])),
+        ["projects", _, "invoice"] => Some(Scope::In(Sales, &[Projects])),
+        ["claims", _, "payroll"] => Some(Scope::In(Payroll, &[Purchases])),
+        ["invoices" | "quotes" | "recurring" | "customers" | "items" | "shares" | "sales" | "marketplaces", ..] => {
+            one(Sales)
+        }
+        ["payments", ..] => one(Sales),
+        ["expenses" | "expense-approvals" | "documents" | "inbound" | "inbox" | "purchase-orders" | "claims", ..] => {
+            one(Purchases)
+        }
+        ["stock", ..] => one(Inventory),
+        ["pos", ..] => one(Pos),
+        ["crm" | "contracts" | "outreach" | "calls" | "do-not-call", ..] => one(Crm),
+        ["projects" | "time-entries" | "timer" | "timesheet", ..] => one(Projects),
+        ["bank" | "bank-feeds", ..] => one(Bank),
+        ["justification", ..] => Some(Scope::In(Bank, &[Sales, Crm])),
+        ["ledger" | "budgets", ..] => one(Accounting),
+        ["filings" | "tax-settings" | "ct-profile" | "excise" | "filing-provider" | "reports", ..] => one(Tax),
+        ["payroll" | "employees", ..] => one(Payroll),
+        _ => None,
+    }
+}
+
+/// The area of a record kind in the trash (`customer`) or in the amendment history (`customers`).
+pub fn kind_area(kind: &str) -> Option<Area> {
+    Some(match kind {
+        "customer" | "customers" | "invoice" | "invoices" | "items" => Area::Sales,
+        "expense" | "expenses" | "document" => Area::Purchases,
+        "deal" | "note" | "task" | "contract" => Area::Crm,
+        "bank_transactions" => Area::Bank,
+        "fixed_assets" | "ledger_settings" => Area::Accounting,
+        "ct_profiles" | "tax_settings" => Area::Tax,
+        "companies" => Area::Settings,
+        _ => return None,
+    })
+}
+
+/// The scope of an agent/MCP tool: listed by name where a module's tools span areas, else its module's area.
+pub fn tool_scope(name: &str) -> Option<Scope> {
+    use Area::*;
+    let one = |a: Area| Some(Scope::In(a, &[]));
+    match name {
+        // trash.rs checks the area of each record.
+        "list_trash" | "restore_from_trash" => Some(Scope::Shell),
+        "get_dashboard" => Some(Scope::In(Reports, &[Sales, Purchases])),
+        "list_customer_timeline" => Some(Scope::In(Crm, &[Sales])),
+        "prepare_payment_justification" => Some(Scope::In(Bank, &[Sales, Crm])),
+        "invoice_project" => Some(Scope::In(Sales, &[Projects])),
+        "list_expenses" | "create_expense" | "update_expense" | "delete_expense" => one(Purchases),
+        "get_vat_return" | "get_tax_deadlines" | "request_tax_review" | "approve_tax_return" => one(Tax),
+        "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
+        _ => {
+            let modules: [(&[Tool], Area); 14] = [
+                (crate::agent::TOOLS, Sales),
+                (crate::items::TOOLS, Sales),
+                (crate::sales::TOOLS, Sales),
+                (crate::inbound::TOOLS, Purchases),
+                (crate::purchasing::TOOLS, Purchases),
+                (crate::claims::TOOLS, Purchases),
+                (crate::inventory::TOOLS, Inventory),
+                (crate::crm::TOOLS, Crm),
+                (crate::contracts::TOOLS, Crm),
+                (crate::projects::TOOLS, Projects),
+                (crate::bank::TOOLS, Bank),
+                (crate::ledger::TOOLS, Accounting),
+                (crate::budgets::TOOLS, Accounting),
+                (crate::payroll::TOOLS, Payroll),
+            ];
+            modules.iter().find(|(set, _)| set.iter().any(|t| t.name == name)).and_then(|(_, a)| one(*a))
+        }
+    }
+}
+
+/// Whether this member may use a tool: their role, and their access to the tool's area (view to read,
+/// full for anything else). The in-app agent, MCP and plugins all ask this.
+pub fn tool_allowed(ctx: &CompanyCtx, tool: &Tool) -> bool {
+    ctx.role >= tool.min_role
+        && (ctx.limits.is_empty()
+            || tool_scope(tool.name).is_some_and(|s| s.allows(&ctx.limits, tool.access != Access::Read)))
+}
+
+// ---------------------------------------------------------------------------
+// Editing a member's access (owners and admins, browser sessions only: `members` is session-only)
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/companies/{cid}/members/{uid}/access", get(read).put(update))
+}
+
+/// Owners restrict admins and everyone below; admins restrict accountants and viewers. Nobody restricts an
+/// owner or themselves, and cashiers and employees have one function only.
+fn editable(actor: Role, target: Role) -> bool {
+    (Role::Viewer..=Role::Admin).contains(&target) && crate::team::can_manage(actor, target)
+}
+
+fn out(actor: Role, uid: Uuid, role: Role, limits: &Limits) -> Value {
+    let defaults: BTreeMap<Area, Level> = Area::ALL.iter().map(|a| (*a, role_level(role, *a))).collect();
+    json!({ "user_id": uid, "role": role, "editable": editable(actor, role), "defaults": defaults, "access": limits })
+}
+
+async fn member(tx: &mut sqlx::PgConnection, company: Uuid, uid: Uuid) -> AppResult<(Role, Limits)> {
+    let (role, stored): (String, String) =
+        sqlx::query_as("SELECT role, access::text FROM memberships WHERE company_id = $1 AND user_id = $2 FOR UPDATE")
+            .bind(company)
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    let role = Role::parse(&role).ok_or_else(|| AppError::internal("unknown role"))?;
+    Ok((role, limits(role, &stored)?))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, uid)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut tx = st.db.begin().await?;
+    let (role, limits) = member(&mut tx, ctx.id, uid).await?;
+    Ok(Json(out(ctx.role, uid, role, &limits)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AccessIn {
+    /// Area → `none` or `view`; `full` and `default` (the role's own access) and absent areas store nothing.
+    access: BTreeMap<String, String>,
+}
+
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, uid)): Path<(Uuid, Uuid)>,
+    Input(req): Input<AccessIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut tx = st.db.begin().await?;
+    let (role, _) = member(&mut tx, ctx.id, uid).await?;
+    if !editable(ctx.role, role) {
+        return Err(AppError::forbidden());
+    }
+    let mut e = Errors::default();
+    let mut limits = Limits::new();
+    for (key, value) in &req.access {
+        let area: Option<Area> = serde_json::from_value(json!(key)).ok();
+        let lowered = match value.as_str() {
+            "none" => Some(Level::None),
+            "view" => Some(Level::View),
+            "full" | "default" => None,
+            _ => {
+                e.add(format!("access.{key}"), "invalid");
+                continue;
+            }
+        };
+        match (area, lowered) {
+            (None, _) => e.add(format!("access.{key}"), "invalid"),
+            // Only what is below the role is a restriction; never a grant above it.
+            (Some(a), Some(l)) if l < role_level(role, a) => {
+                limits.insert(a, l);
+            }
+            _ => {}
+        }
+    }
+    e.finish()?;
+    sqlx::query("UPDATE memberships SET access = $3::jsonb WHERE company_id = $1 AND user_id = $2")
+        .bind(ctx.id)
+        .bind(uid)
+        .bind(json!(limits).to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "member.access_changed", json!({ "user_id": uid, "role": role, "access": limits })).await;
+    Ok(Json(out(ctx.role, uid, role, &limits)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits_of(pairs: &[(Area, Level)]) -> Limits {
+        pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn reads_need_view_writes_need_full_and_shown_areas_a_view() {
+        let l = limits_of(&[(Area::Bank, Level::View), (Area::Payroll, Level::None)]);
+        let path = |t: &str| format!("/api/companies/0190a1b2-0000-7000-8000-000000000001/{t}");
+        assert!(route_allowed(&l, &Method::GET, &path("bank/accounts")));
+        assert!(!route_allowed(&l, &Method::POST, &path("bank/accounts")));
+        assert!(!route_allowed(&l, &Method::GET, &path("payroll/runs")));
+        assert!(!route_allowed(&l, &Method::GET, &path("employees")));
+        assert!(route_allowed(&l, &Method::POST, &path("invoices")));
+        assert!(route_allowed(&l, &Method::GET, &path("")), "the app shell stays open");
+        // A whole-company export shows payroll too; the justification shows the bank (view is enough there).
+        assert!(!route_allowed(&l, &Method::POST, &path("export")));
+        assert!(!route_allowed(&l, &Method::POST, &path("justification")), "bank is view only");
+        assert!(route_allowed(&l, &Method::GET, &path("dashboard")));
+        assert!(!route_allowed(&l, &Method::GET, &path("no-such-route")), "unknown routes are closed");
+        assert!(route_allowed(&Limits::new(), &Method::GET, &path("no-such-route")), "…unless unrestricted");
+        assert!(route_allowed(&l, &Method::GET, &path("history/invoices/x")));
+        let no_sales = limits_of(&[(Area::Sales, Level::None)]);
+        assert!(!route_allowed(&no_sales, &Method::GET, &path("history/invoices/x")));
+        assert!(!route_allowed(&no_sales, &Method::GET, &path("dashboard")));
+        assert!(!route_allowed(&no_sales, &Method::GET, &path("customers/x/timeline")));
+        let no_team = limits_of(&[(Area::Team, Level::None), (Area::Settings, Level::None)]);
+        assert!(route_allowed(&no_team, &Method::GET, &path("members")), "names for pickers");
+        assert!(!route_allowed(&no_team, &Method::GET, &path("members/x/access")));
+        assert!(!route_allowed(&no_team, &Method::GET, &path("audit")));
+        assert!(route_allowed(&no_team, &Method::POST, &path("plugins/x/actions/send")), "tools decide");
+        assert!(!route_allowed(&no_team, &Method::PUT, &path("plugins/x/settings")));
+    }
+
+    #[test]
+    fn role_ceilings() {
+        assert_eq!(role_level(Role::Accountant, Area::Payroll), Level::None);
+        assert_eq!(role_level(Role::Accountant, Area::Team), Level::View);
+        assert_eq!(role_level(Role::Accountant, Area::Bank), Level::Full);
+        assert_eq!(role_level(Role::Viewer, Area::Sales), Level::View);
+        assert_eq!(role_level(Role::Admin, Area::Payroll), Level::Full);
+        let e = effective(Role::Accountant, &limits_of(&[(Area::Bank, Level::View)]));
+        assert_eq!((e[&Area::Bank], e[&Area::Payroll], e[&Area::Sales]), (Level::View, Level::None, Level::Full));
+        assert!(limits(Role::Owner, r#"{"sales":"none"}"#).unwrap().is_empty(), "owners are never restricted");
+        assert!(limits(Role::Accountant, "not json").is_err(), "unreadable access fails closed");
+        assert!(!editable(Role::Admin, Role::Admin) && !editable(Role::Admin, Role::Owner));
+        assert!(editable(Role::Owner, Role::Admin) && editable(Role::Admin, Role::Accountant));
+        assert!(!editable(Role::Owner, Role::Owner) && !editable(Role::Owner, Role::Cashier));
+    }
+
+    #[test]
+    fn every_tool_and_record_kind_has_an_area() {
+        for t in crate::registry::tools() {
+            assert!(tool_scope(t.name).is_some(), "tool {} has no area in access::tool_scope", t.name);
+        }
+        for k in crate::revisions::KINDS {
+            assert!(kind_area(k).is_some(), "history kind {k} has no area");
+        }
+        for k in ["customer", "invoice", "expense", "document", "deal", "note", "task", "contract"] {
+            assert!(kind_area(k).is_some(), "trash kind {k} has no area");
+        }
+    }
+
+    /// Every company route in the source maps to an area (or the shell): a route added without one fails here.
+    #[test]
+    fn every_company_route_has_an_area() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src];
+        let mut routes = Vec::new();
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            // Literal routes and the `let p = "…"` prefixes of the `format!("{p}/…")` ones.
+            let needle = "\"/api/companies/{cid}";
+            for (i, _) in text.match_indices(needle) {
+                let tail = text[i + needle.len()..].split('"').next().unwrap();
+                routes.push((p.display().to_string(), tail.trim_start_matches('/').to_string()));
+            }
+            for (prefix, var) in [("{p}/", "p"), ("{base}/", "base")] {
+                let decl = format!("let {var} = \"/api/companies/{{cid}}");
+                let Some(start) = text.find(&decl) else { continue };
+                let base = text[start + decl.len()..].split('"').next().unwrap().trim_start_matches('/');
+                for piece in text.split("format!(\"").skip(1) {
+                    if let Some(rest) = piece.strip_prefix(prefix) {
+                        let rest = rest.split('"').next().unwrap().replace("{{", "{").replace("}}", "}");
+                        let tail = if base.is_empty() { rest } else { format!("{base}/{rest}") };
+                        routes.push((p.display().to_string(), tail));
+                    }
+                }
+            }
+        }
+        assert!(routes.len() > 250, "found only {} routes", routes.len());
+        for (file, tail) in routes {
+            for write in [false, true] {
+                assert!(route_scope(write, &tail).is_some(), "{file}: /api/companies/{{cid}}/{tail} has no area");
+            }
+        }
+    }
+}

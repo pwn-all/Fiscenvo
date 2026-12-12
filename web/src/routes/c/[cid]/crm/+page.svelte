@@ -3,7 +3,7 @@
 	import { tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get, post, put } from '#lib/api.ts';
-	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
 	import { neighbour, totals, type Contract, type CrmSettings, type Deal, type Member, type Stage, type Task } from '#lib/crm.ts';
@@ -56,7 +56,8 @@
 				get<CrmSettings>(`/api/companies/${id}/crm/settings`),
 				get<Deal[]>(`/api/companies/${id}/crm/deals`),
 				get<{ members: Member[] }>(`/api/companies/${id}/members`),
-				get<{ id: string; name: string }[]>(`/api/companies/${id}/customers`)
+				// Without the sales area deals and tasks are kept without picking a customer.
+				level('sales') === 'none' ? [] : get<{ id: string; name: string }[]>(`/api/companies/${id}/customers`)
 			]);
 			settings = s;
 			deals = d;

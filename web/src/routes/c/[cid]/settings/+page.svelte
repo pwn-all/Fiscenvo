@@ -4,7 +4,7 @@
 	import { del, forgetLogo, get, logoUrl, post, put } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { emptyProfile, normalizeProfile, profileErrors, validateStep } from '#lib/profile.ts';
-	import { app, errorText, fieldErrors, isAdmin, isEmployee, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, errorText, fieldErrors, isAdmin, isEmployee, level, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
 	import { applyLocale, i18n, intlLocale, LOCALES, t, tc, type Locale } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
@@ -43,8 +43,12 @@
 	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
 	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'services' | 'plugins' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
-	// An employee has only their own security settings and preferences here.
-	let tab = $state<Tab>(isEmployee() ? (page.url.searchParams.get('tab') === 'preferences' ? 'preferences' : 'security') : (page.url.searchParams.get('tab') as Tab) || 'company');
+	// Company settings need the settings area (docs/SECURITY-MODEL.md "Access per area"); the tax tab, the tax area.
+	const manage = $derived(isAdmin() && level('settings') === 'full');
+	const manageTax = $derived(isAdmin() && level('tax') === 'full');
+	// An employee, or a member without the settings area, has only their own security settings and preferences here.
+	const personal = isEmployee() || level('settings') === 'none';
+	let tab = $state<Tab>(personal ? (page.url.searchParams.get('tab') === 'preferences' ? 'preferences' : 'security') : (page.url.searchParams.get('tab') as Tab) || 'company');
 	let tabBar = $state<HTMLElement>();
 	// The bar scrolls sideways on narrow screens: keep the open tab in sight.
 	$effect(() => {
@@ -241,19 +245,21 @@
 	const everyTab = $derived<{ id: Tab; label: string }[]>([
 		{ id: 'company', label: t('set.tab_company') },
 		{ id: 'einvoicing', label: t('set.tab_einvoicing') },
-		...(isAdmin() ? [{ id: 'email' as const, label: t('smtp.tab') }] : []),
+		...(manage ? [{ id: 'email' as const, label: t('smtp.tab') }] : []),
 		{ id: 'payments', label: t('set.tab_payments') },
 		{ id: 'tax', label: t('set.tab_tax') },
 		{ id: 'ai', label: t('set.tab_ai') },
-		...(isAdmin() ? [{ id: 'packs' as const, label: t('mp.tab') }] : []),
+		...(manage ? [{ id: 'packs' as const, label: t('mp.tab') }] : []),
 		{ id: 'integrations', label: t('intg.tab') },
-		...(isAdmin() ? [{ id: 'services' as const, label: t('svc.tab') }] : []),
-		...(isAdmin() ? [{ id: 'plugins' as const, label: t('plg.tab') }] : []),
+		...(manage ? [{ id: 'services' as const, label: t('svc.tab') }] : []),
+		...(manage ? [{ id: 'plugins' as const, label: t('plg.tab') }] : []),
 		{ id: 'data', label: t('set.tab_data') },
 		{ id: 'security', label: t('set.tab_security') },
 		{ id: 'preferences', label: t('set.tab_preferences') }
 	]);
-	const tabs = $derived(isEmployee() ? everyTab.filter((x) => x.id === 'security' || x.id === 'preferences') : everyTab);
+	const tabs = $derived(
+		personal ? everyTab.filter((x) => x.id === 'security' || x.id === 'preferences') : everyTab.filter((x) => x.id !== 'tax' || level('tax') !== 'none')
+	);
 	const monthOpts = $derived(
 		Array.from({ length: 12 }, (_, i) => ({
 			value: i + 1,
@@ -287,7 +293,7 @@
 	</div>
 
 	{#if tab === 'company'}
-		{#if !isAdmin()}
+		{#if !manage}
 			<div class="alert">{t('set.read_only')}</div>
 		{:else}
 			<form class="stack loose" onsubmit={saveProfile} novalidate>
@@ -317,7 +323,7 @@
 				<section class="card stack">
 					<p class="muted">{t('ts.intro')}</p>
 					<form class="stack" onsubmit={saveTax} novalidate>
-						<fieldset class="stack" disabled={!isAdmin()}>
+						<fieldset class="stack" disabled={!manageTax}>
 							<div class="grid c2">
 								<Field id="ts-period" label={t('ts.vat_period')} bind:value={tax.vat_period_months} options={periodOpts} />
 								<Field
@@ -337,7 +343,7 @@
 							<label class="check"><input type="checkbox" bind:checked={tax.reminders} /><span>{t('ts.reminders')}</span></label>
 							{#if app.me?.features && !app.me.features.email}<p class="small muted">{t('ts.no_email')}</p>{/if}
 						</fieldset>
-						{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
+						{#if manageTax}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
 					</form>
 				</section>
 				<History {cid} kind="tax_settings" id={cid} />
@@ -347,14 +353,14 @@
 					<h2>{t('ts.provider')}</h2>
 					<p class="small muted">{t('ts.provider_hint')}</p>
 					<form class="stack" onsubmit={saveFprov} novalidate>
-						<fieldset class="stack tight" disabled={!isAdmin()}>
+						<fieldset class="stack tight" disabled={!manageTax}>
 							{#each ['manual', 'http'] as const as p (p)}
 								<label class="check"><input type="radio" name="fprov" value={p} bind:group={fprov.provider} /><span>{tc('fprov', p)}</span></label>
 							{/each}
 						</fieldset>
 						{#if fprov.provider === 'http'}
 							<div class="grid c2">
-								<Field id="fprov-endpoint" label={t('einv.endpoint')} type="url" bind:value={fprovEndpoint} dir="ltr" placeholder="https://" hint={residency.mode === 'ae' ? t('res.endpoint_hint') : undefined} error={fprovErrs.endpoint_url} disabled={!isAdmin()} />
+								<Field id="fprov-endpoint" label={t('einv.endpoint')} type="url" bind:value={fprovEndpoint} dir="ltr" placeholder="https://" hint={residency.mode === 'ae' ? t('res.endpoint_hint') : undefined} error={fprovErrs.endpoint_url} disabled={!manageTax} />
 								<Field
 									id="fprov-key"
 									label={t('einv.api_key')}
@@ -364,11 +370,11 @@
 									dir="ltr"
 									hint={fprov.has_api_key ? t('einv.api_key_set') : undefined}
 									error={fprovErrs.api_key}
-									disabled={!isAdmin()}
+									disabled={!manageTax}
 								/>
 							</div>
 						{/if}
-						{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
+						{#if manageTax}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
 					</form>
 				</section>
 			</div>
@@ -376,7 +382,7 @@
 	{:else if tab === 'ai'}
 		<AiSetup {cid} />
 	{:else if tab === 'email'}
-		{#if isAdmin()}
+		{#if manage}
 			<div class="stack loose">
 				<SmtpSettings {cid} />
 				<MailboxSettings {cid} />
@@ -384,14 +390,14 @@
 			</div>
 		{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
 	{:else if tab === 'packs'}
-		{#if isAdmin()}<ReportPacks {cid} />{:else}<div class="alert">{t('mp.admin_only')}</div>{/if}
+		{#if manage}<ReportPacks {cid} />{:else}<div class="alert">{t('mp.admin_only')}</div>{/if}
 	{:else if tab === 'integrations'}
 		<div class="stack loose">
 			<Integrations {cid} />
-			{#if isAdmin()}<Webhooks {cid} />{/if}
+			{#if manage}<Webhooks {cid} />{/if}
 		</div>
 	{:else if tab === 'services'}
-		{#if isAdmin()}
+		{#if manage}
 			<div class="stack loose">
 				<p class="muted">{t('svc.intro')}</p>
 				<PhoneSettings {cid} />
@@ -401,7 +407,7 @@
 			</div>
 		{:else}<div class="alert">{t('svc.admin_only')}</div>{/if}
 	{:else if tab === 'plugins'}
-		{#if isAdmin()}<PluginsSettings {cid} />{:else}<div class="alert">{t('plg.admin_only')}</div>{/if}
+		{#if manage}<PluginsSettings {cid} />{:else}<div class="alert">{t('plg.admin_only')}</div>{/if}
 	{:else if tab === 'security'}
 		<div class="stack loose">
 			<section class="card stack">
