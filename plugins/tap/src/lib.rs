@@ -395,10 +395,7 @@ mod tests {
 
     #[test]
     fn keys_must_match_the_environment() {
-        assert_eq!(
-            check_key(Some("test"), Some(" sk_test_abc ")).unwrap(),
-            "sk_test_abc"
-        );
+        assert_eq!(check_key(Some("test"), Some(" sk_test_abc ")).unwrap(), "sk_test_abc");
         assert_eq!(check_key(Some("live"), Some("sk_live_abc")).unwrap(), "sk_live_abc");
         assert!(check_key(None, Some("sk_live_abc")).is_err(), "never live by accident");
         assert!(check_key(Some("test"), Some("sk_live_abc")).is_err());
