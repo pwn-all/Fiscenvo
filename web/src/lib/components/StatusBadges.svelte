@@ -8,7 +8,8 @@
 		overdue = false,
 		einvoice,
 		kind = 'invoice',
-		debitNote = false
+		debitNote = false,
+		creditNote = false
 	}: {
 		status: 'draft' | 'issued';
 		payment: 'unpaid' | 'partial' | 'paid';
@@ -16,6 +17,8 @@
 		einvoice?: EinvoiceStatus;
 		kind?: InvoiceKind;
 		debitNote?: boolean;
+		/** A self-billed document that is a credit note. */
+		creditNote?: boolean;
 	} = $props();
 
 	const einvClass: Record<EinvoiceStatus, string> = {
@@ -29,7 +32,7 @@
 
 <span class="row badges">
 	{#if debitNote}<span class="badge info">{t('dn.badge')}</span>{/if}
-	{#if kind === 'self_billed'}<span class="badge info">{t('sb.tab')}</span>{/if}
+	{#if kind === 'self_billed'}<span class="badge info">{creditNote ? t('sb.credit_title') : t('sb.tab')}</span>{/if}
 	{#if status === 'draft'}
 		<span class="badge">{t('status.draft')}</span>
 	{:else}

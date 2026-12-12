@@ -30,6 +30,8 @@ pub const CREDIT_REASONS: [&str; 6] = ["DL8.61.1.A", "DL8.61.1.B", "DL8.61.1.C",
 pub const DEBIT_REASONS: [&str; 3] = ["DL8.61.1.B", "DL8.61.1.C", "DL8.61.1.E"];
 /// Number prefix of self-billed invoices, a series of their own (Executive Regulation Art. 59(1)(d)).
 pub const SELF_BILLING_PREFIX: &str = "SB-";
+/// Number prefix of self-billed credit notes, a series of their own like other credit notes.
+pub const SELF_BILLING_CREDIT_PREFIX: &str = "SBCN-";
 
 // ---------------------------------------------------------------------------
 // Model
@@ -202,6 +204,11 @@ impl InvoiceInput {
     pub fn agent(&self) -> bool {
         self.flag(pint_ae::FLAG_AGENT)
     }
+    /// A credit note: a sales one, or a self-billed one (`self_billed` with a credit-note reference, raised by us as
+    /// the buyer: Executive Regulation Art. 60(4)).
+    pub fn credit(&self) -> bool {
+        self.kind == "credit_note" || (self.kind == "self_billed" && self.credit_note.is_some())
+    }
     fn set_flag(&mut self, i: usize, on: bool) {
         let f = &mut self.transaction_flags;
         // Before validation the string may be anything: only a well-formed position is touched.
@@ -277,7 +284,8 @@ pub struct InvoiceDoc {
     /// The principal of a disclosed-agent invoice, frozen at issue time like the buyer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<Box<Customer>>, // boxed: documents travel through deep async call chains
-    /// A self-billed invoice: the purchase it was booked as when issued (docs/E-INVOICING.md "Self-billing").
+    /// A self-billed invoice or credit note: the purchase (or supplier credit note) it was booked as when issued
+    /// (docs/E-INVOICING.md "Self-billing").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expense_id: Option<Uuid>,
     /// The Central Bank publication its exchange rate is (docs/FX-RATES.md); `None`: typed by hand or AED.
@@ -298,7 +306,10 @@ pub struct InvoiceDoc {
 pub fn goods_move(kind: &str, input: &InvoiceInput) -> bool {
     match kind {
         "invoice" => input.debit_note.is_none(),
-        _ => input.credit_note.as_ref().is_some_and(|c| ["DL8.61.1.A", "DL8.61.1.D"].contains(&c.reason_code.as_str())),
+        "credit_note" => {
+            input.credit_note.as_ref().is_some_and(|c| ["DL8.61.1.A", "DL8.61.1.D"].contains(&c.reason_code.as_str()))
+        }
+        _ => false, // self-billed documents are purchases: no stock of ours leaves or comes back with them
     }
 }
 
@@ -392,6 +403,7 @@ impl Stored {
             "currency": self.doc.input.currency, "customer_id": self.doc.input.customer_id, "customer_name": customer_name, "total": t.tax_inclusive, "due": t.due,
             "total_aed": t.tax_inclusive_aed, "einvoice_status": self.doc.einvoice.status, "overdue": self.overdue(&t, today),
             "imported_cutover": self.imported.map(|d| d.to_string()), "debit_note": self.doc.input.debit_note.is_some(),
+            "credit_note": self.doc.input.credit(),
         })
     }
 
@@ -597,8 +609,8 @@ pub fn normalize(input: &mut InvoiceInput) {
         input.debit_note = None;
     }
     if input.kind == "self_billed" {
-        // A purchase: no credit note reference, and no stock leaves (catalogue items are for sales).
-        input.credit_note = None;
+        // A purchase: no stock leaves (catalogue items are for sales). A credit-note reference makes it a
+        // self-billed credit note.
         input.location_id = None;
         input.sales_order_id = None;
         input.deposit = false;
@@ -732,7 +744,7 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     ] {
         e.opt_text(field, value, max);
     }
-    if input.kind == "credit_note" {
+    if input.credit() {
         match &input.credit_note {
             None => e.add("credit_note.reason_code", "required"),
             Some(cn) => {
@@ -996,7 +1008,7 @@ pub async fn insert_draft_in(
 /// A document in another currency without a rate takes the Central Bank's for its date of supply; returns
 /// where its rate came from (docs/FX-RATES.md). A credit note keeps its invoice's rate, given by the caller.
 async fn vat_rate(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> AppResult<Option<crate::fx::Source>> {
-    if input.kind == "credit_note" {
+    if input.credit() {
         return Ok(None);
     }
     let date = input.supply_date.clone().unwrap_or_else(|| input.issue_date.clone());
@@ -1068,7 +1080,8 @@ pub async fn update(
         return Err(AppError::conflict("conflict", "Issued documents cannot be edited; issue a credit note instead"));
     }
     let changed = sales_fields(&st, &ctx, Some(id), &mut input).await?;
-    if input.kind != s.kind {
+    // A self-billed invoice and a self-billed credit note share their kind: neither turns into the other.
+    if input.kind != s.kind || input.credit() != s.doc.input.credit() {
         return Err(AppError::field("kind", "invalid"));
     }
     let customer = customers::load(&st.db, &ctx, input.customer_id.unwrap())
@@ -1132,7 +1145,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     .await
     .map_err(|_| AppError::field("customer_id", "invalid"))?;
     let principal = load_principal(st, ctx, s.doc.input.principal_id).await?;
-    if s.kind != "credit_note" && s.doc.input.due_date.is_none() {
+    if !s.doc.input.credit() && s.doc.input.due_date.is_none() {
         let issue =
             v::parse_date(&s.doc.input.issue_date).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
         s.doc.input.due_date = Some((issue + Duration::days(seller.payment_terms_days.into())).to_string());
@@ -1143,20 +1156,31 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     // over at cut-over never recorded it).
     // A debit note, the same way, is an e-invoice exactly when its invoice was.
     // Only a credit note corrects an invoice: the credit-note reference on an ordinary invoice is ignored.
-    let credit = s.kind == "credit_note";
+    // A self-billed credit note corrects a self-billed invoice of the same supplier, and books against its purchase.
+    let credit = s.doc.input.credit();
+    let self_billed = s.kind == "self_billed";
     let reference = if credit { &s.doc.input.credit_note } else { &s.doc.input.debit_note };
     let original = reference.as_ref().and_then(|c| c.original_invoice_id);
     let mut inherited_b2c = None;
+    let mut bill = None;
     if let Some(original) = original {
         let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
         let invalid = || AppError::field(field, "invalid");
-        let o = match load(st, ctx, original).await {
+        let o = match fetch(st, ctx, original, self_billed).await {
             Err(AppError::Api { code: "not_found", .. }) => return Err(invalid()),
             other => other?,
         };
         // Checked first: a draft moved to another buyer must not keep the status of someone else's invoice.
-        if !o.issued() || o.kind != "invoice" || o.doc.input.customer_id != s.doc.input.customer_id {
+        let invoice = if self_billed { "self_billed" } else { "invoice" };
+        if !o.issued()
+            || o.kind != invoice
+            || o.doc.input.credit()
+            || o.doc.input.customer_id != s.doc.input.customer_id
+        {
             return Err(invalid());
+        }
+        if let Some(e) = o.doc.expense_id.filter(|_| self_billed) {
+            bill = crate::expenses::load_one(st, ctx, e).await.ok(); // gone to the trash: nothing to apply to
         }
         if credit && o.doc.input.currency == s.doc.input.currency && o.doc.fx() != s.doc.fx() {
             return Err(AppError::conflict(
@@ -1182,7 +1206,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         crate::ledger::invoice_postings(&s, crate::ledger::Basis::Accrual).iter().map(|p| p.date).collect();
     dates.extend(crate::filings::tax_date(&s));
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
-    s.doc.type_code = Some(pint_ae::type_code(&s.kind, &s.doc.input.lines).into());
+    s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
     s.doc.seller = Some(Box::new(seller));
     s.doc.customer = Some(customer);
@@ -1212,14 +1236,19 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
 
     let seller = s.doc.seller.as_ref().unwrap();
     let given = number.filter(|_| s.kind == "invoice").map(str::to_string);
-    let (next_number, prefix) = match s.kind.as_str() {
-        "invoice" => (
+    let (next_number, prefix) = match (s.kind.as_str(), credit) {
+        ("invoice", _) => (
             "UPDATE companies SET invoice_seq = invoice_seq + 1 WHERE id = $1 RETURNING invoice_seq",
             seller.invoice_prefix.clone(),
         ),
-        "self_billed" => (
+        ("self_billed", false) => (
             "UPDATE companies SET self_billing_seq = self_billing_seq + 1 WHERE id = $1 RETURNING self_billing_seq",
             SELF_BILLING_PREFIX.to_string(),
+        ),
+        ("self_billed", true) => (
+            "UPDATE companies SET self_billing_credit_seq = self_billing_credit_seq + 1 WHERE id = $1 \
+             RETURNING self_billing_credit_seq",
+            SELF_BILLING_CREDIT_PREFIX.to_string(),
         ),
         _ => (
             "UPDATE companies SET credit_note_seq = credit_note_seq + 1 WHERE id = $1 RETURNING credit_note_seq",
@@ -1236,7 +1265,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         }
     };
     let booked = match s.kind.as_str() {
-        "self_billed" => Some(book_self_billed(st, ctx, &mut tx, &number, &s.doc).await?),
+        "self_billed" => Some(book_self_billed(st, ctx, &mut tx, &number, &s.doc, bill.as_ref()).await?),
         _ => None,
     };
     s.doc.expense_id = booked.as_ref().map(|e| e.id);
@@ -1278,8 +1307,8 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     s.status = "issued".into();
     s.number = Some(number);
     // A credit note first settles what the customer still owes on the invoice it corrects; whatever
-    // is left stays as credit to apply elsewhere or refund.
-    if let Some(original) = original.filter(|_| credit) {
+    // is left stays as credit to apply elsewhere or refund. (A self-billed one settled with its purchase above.)
+    if let Some(original) = original.filter(|_| credit && !self_billed) {
         // The invoice may be written meanwhile (a payment page): each try reloads both documents.
         for _ in 0..3 {
             let auto = ApplyIn { invoice_id: Some(original), amount: None, date: Some(s.doc.input.issue_date.clone()) };
@@ -1310,30 +1339,55 @@ async fn load_principal(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> Ap
 /// A self-billed invoice records our purchase: booked at once as an expense, exactly as a received supplier
 /// e-invoice is converted (inbound.rs), with its XML attached; the expense carries the books and the VAT
 /// return (input tax, box 9), never the sales side. In the issuing transaction, so both commit or neither.
+/// A self-billed credit note is booked the same way as a supplier credit note (negative costs and input tax).
+/// While `bill`, the purchase of the invoice it corrects, is still to be paid, the credit note is applied to
+/// it: it takes the bill's payment date and method, so the payable falls by the credit and only the rest is
+/// paid. Otherwise the supplier owes the refund: received on the credit note's date unless its purchase is
+/// changed.
 async fn book_self_billed(
     st: &AppState,
     ctx: &CompanyCtx,
     tx: &mut sqlx::PgConnection,
     number: &str,
     doc: &InvoiceDoc,
+    bill: Option<&crate::expenses::StoredExpense>,
 ) -> AppResult<crate::expenses::StoredExpense> {
     let xml = pint_ae::to_xml(number, doc)?;
     let parsed = crate::inbound::parse_ubl(&xml).map_err(AppError::internal)?;
     let mut data = crate::inbound::expense_from(&parsed, None, None, None, None);
-    data.notes = Some(format!("Self-billed invoice {number}, raised by us for the supplier"));
+    data.notes = Some(match &data.original_document {
+        Some(o) if data.credit_note => {
+            format!("Self-billed credit note {number} for {o}, raised by us for the supplier")
+        }
+        _ => format!("Self-billed invoice {number}, raised by us for the supplier"),
+    });
+    // Applied while the bill is still owed (approved or not) and paid no earlier than the credit note's date.
+    // shortcut: the bill's payment date is copied once; a later change to it (or a bank match of the bill) does not
+    // move the credit note's, and payment batches pay the bill in full; link them when supplier credit notes are
+    // netted against bills (supplier_payments.rs).
+    let open = bill.filter(|b| {
+        let unapproved = crate::expenses::StoredExpense { approval: None, ..(*b).clone() };
+        crate::supplier_payments::owed(&unapproved, today()).is_some()
+            && b.data.paid_date() >= v::parse_date(&data.date)
+    });
+    if let Some(b) = open {
+        (data.paid_at, data.payment_method) = (b.data.paid_at.clone(), b.data.payment_method.clone());
+    }
     let date = data.validate()?;
     let approval = crate::purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let file = Some((xml.as_bytes(), "application/xml"));
     crate::expenses::insert_row(tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await
 }
 
-/// Starts a draft credit note pre-filled from an issued invoice.
+/// Starts a draft credit note pre-filled from an issued invoice, or a self-billed credit note from an issued
+/// self-billed invoice.
 async fn credit_note(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
-    let (s, customer) = credit_note_draft(&st, &ctx, id, None, None, None).await?;
+    let orig = load_any(&st, &ctx, id, true).await?;
+    let (s, customer) = note_draft(&st, &ctx, orig, false, None, None, None).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(customer.as_ref()))).into_response())
 }
 
@@ -1344,7 +1398,7 @@ async fn debit_note(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
-    let (s, customer) = note_draft(&st, &ctx, id, true, None, None, None).await?;
+    let (s, customer) = note_draft(&st, &ctx, load(&st, &ctx, id).await?, true, None, None, None).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(customer.as_ref()))).into_response())
 }
 
@@ -1359,26 +1413,27 @@ pub async fn credit_note_draft(
     reason_code: Option<String>,
     reason: Option<String>,
 ) -> AppResult<(Stored, Option<Customer>)> {
-    note_draft(st, ctx, id, false, lines, reason_code, reason).await
+    note_draft(st, ctx, load(st, ctx, id).await?, false, lines, reason_code, reason).await
 }
 
-/// A draft credit note or (`debit`) debit note for an issued invoice.
+/// A draft credit note or (`debit`) debit note for the issued invoice `orig` (a self-billed credit note for a
+/// self-billed invoice).
 async fn note_draft(
     st: &AppState,
     ctx: &CompanyCtx,
-    id: Uuid,
+    orig: Stored,
     debit: bool,
     lines: Option<Vec<Line>>,
     reason_code: Option<String>,
     reason: Option<String>,
 ) -> AppResult<(Stored, Option<Customer>)> {
     ctx.require(Role::Accountant)?;
-    let orig = load(st, ctx, id).await?;
-    if !orig.issued() || orig.kind != "invoice" {
+    let id = orig.id;
+    if !orig.issued() || !["invoice", "self_billed"].contains(&orig.kind.as_str()) || orig.doc.input.credit() {
         return Err(AppError::conflict("conflict", "Credit and debit notes can only be created from issued invoices"));
     }
-    let kind = if debit { "invoice" } else { "credit_note" };
     let mut input = note_input(&orig, debit, lines, reason_code, reason);
+    let kind = input.kind.clone();
     normalize(&mut input);
     validate(&input)?;
     let new_id = Uuid::now_v7();
@@ -1394,7 +1449,7 @@ async fn note_draft(
     )
     .bind(new_id)
     .bind(ctx.id)
-    .bind(kind)
+    .bind(&kind)
     .bind(seal_doc(&ctx.dek, "invoices", new_id, &doc))
     .fetch_one(&mut *tx)
     .await?;
@@ -1403,7 +1458,7 @@ async fn note_draft(
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": new_id, "kind": note, "from": id })).await;
     let s = Stored {
         id: new_id,
-        kind: kind.into(),
+        kind,
         status: "draft".into(),
         number: None,
         doc,
@@ -1416,7 +1471,7 @@ async fn note_draft(
 
 /// A credit note or (`debit`) debit note for the issued invoice `orig`, dated today: its buyer, currency,
 /// rate, flags and stock location, all its lines unless `lines` are given, for a reason of Art. 61(1) of the
-/// VAT law (default C, the consideration altered).
+/// VAT law (default C, the consideration altered). A self-billed invoice's credit note is self-billed too.
 pub fn note_input(
     orig: &Stored,
     debit: bool,
@@ -1438,7 +1493,12 @@ pub fn note_input(
     let summary = o.transaction_flags.as_bytes().get(3) == Some(&b'1');
     let period = |p: &Option<String>| p.clone().filter(|_| summary);
     InvoiceInput {
-        kind: if debit { "invoice" } else { "credit_note" }.into(),
+        kind: match (debit, orig.kind.as_str()) {
+            (true, _) => "invoice",
+            (false, "self_billed") => "self_billed",
+            _ => "credit_note",
+        }
+        .into(),
         customer_id: o.customer_id,
         issue_date: today().to_string(),
         currency: o.currency.clone(),

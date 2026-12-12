@@ -3,9 +3,10 @@
 //! `check` reports, in form-field terms, everything the official Schematron would reject;
 //! `to_xml` renders the issued document. Rule ids (ibr-xxx-ae) refer to the PINT AE Schematron.
 //!
-//! Self-billed invoices (`kind: self_billed`) follow PINT AE Self-Billing 1.0.5
-//! (https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae-sb/): the same data model with their own identifiers and type
-//! codes, the supplier as seller (AccountingSupplierParty) and the company, which issues it, as buyer.
+//! Self-billed invoices and credit notes (`kind: self_billed`, a credit note with a `credit_note` reference) follow
+//! PINT AE Self-Billing 1.0.5 (https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae-sb/): the same data model with their
+//! own identifiers and type codes, the supplier as seller (AccountingSupplierParty) and the company, which issues
+//! it, as buyer.
 
 use rust_decimal::Decimal;
 
@@ -42,15 +43,16 @@ fn flag(doc: &InvoiceDoc, i: usize) -> bool {
 }
 
 /// 380/381 for documents with taxable lines, 480/81 when every line is exempt or out of scope; a self-billed
-/// invoice is 389 (UNTDID 1001 "Self-billed invoice", PINT AE BIS 1.5.1).
-pub fn type_code(kind: &str, lines: &[Line]) -> &'static str {
-    let out_of_scope = lines.iter().all(|l| l.tax_category == "E" || l.tax_category == "O");
-    match (kind, out_of_scope) {
-        ("credit_note", false) => "381",
-        ("credit_note", true) => "81",
-        ("self_billed", false) => "389",
-        (_, false) => "380",
-        (_, true) => "480",
+/// invoice is 389 and a self-billed credit note 261 (UNTDID 1001, PINT AE BIS 1.5.1; Self-Billing rule ibr-cl-01).
+pub fn type_code(input: &InvoiceInput) -> &'static str {
+    let out_of_scope = input.lines.iter().all(|l| l.tax_category == "E" || l.tax_category == "O");
+    match (input.kind == "self_billed", input.credit(), out_of_scope) {
+        (true, true, false) => "261",
+        (true, false, false) => "389",
+        (_, true, false) => "381",
+        (_, true, true) => "81",
+        (_, false, false) => "380",
+        (_, false, true) => "480",
     }
 }
 
@@ -63,6 +65,9 @@ pub const MARGIN_STATEMENT: (&str, &str) = (
 
 /// The words a self-billed tax invoice must display (Executive Regulation Art. 59(9)(d)).
 pub const SELF_BILLED_TITLE: (&str, &str) = ("Tax Invoice raised by buyer", "فاتورة ضريبية صادرة عن المشتري");
+/// The words a self-billed tax credit note must display (Executive Regulation Art. 60(4)(d)).
+pub const SELF_BILLED_CREDIT_TITLE: (&str, &str) =
+    ("Tax Credit Note created by buyer", "إشعار دائن ضريبي صادر عن المشتري");
 
 /// The statement a tax invoice must carry when the recipient accounts for the tax (Executive Regulation,
 /// Cabinet Decision 52/2017, Art. 59(1)(l)): "a statement that the Recipient is required to account for Tax,
@@ -220,7 +225,8 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
 /// supplier will not issue tax invoices for these supplies, (c) it has every particular of Art. 59(1), (d) it
 /// says "Tax Invoice raised by buyer". The supplier must be a Registrant too ("Registrant Supplier"; the MoF
 /// guidelines, section 10.3: no self-billing of commercial invoices). Here `buyer` is the supplier (the
-/// document's contact) and `seller` is us.
+/// document's contact) and `seller` is us. A self-billed tax credit note has the same conditions (Art. 60(4)):
+/// the recorded agreement must cover credit notes too.
 fn check_self_billed(doc: &InvoiceDoc, us: &CompanyProfile, supplier: &CustomerData) -> AppResult<()> {
     let mut e = Errors::default();
     if !us.vat_registered || us.trn.is_none() {
@@ -248,15 +254,20 @@ fn check_self_billed(doc: &InvoiceDoc, us: &CompanyProfile, supplier: &CustomerD
     if supplier.legal_name.is_none() {
         e.add("customer.legal_name", "required");
     }
-    if doc.type_code.as_deref() != Some("389") {
-        e.add("lines", "not_taxable"); // only tax invoices are self-billed
+    if !matches!(doc.type_code.as_deref(), Some("389" | "261")) {
+        e.add("lines", "not_taxable"); // only tax invoices and tax credit notes are self-billed
     }
     if doc.input.transaction_flags.bytes().enumerate().any(|(i, b)| b == b'1' && !SELF_BILLING_FLAGS.contains(&i)) {
         e.add("transaction_flags", "not_for_self_billing");
     }
-    // A credit transfer names the payee's account (ibr-192-ae): the supplier's, which the app does not keep.
+    // A credit transfer names the payee's account (ibr-192-ae): on an invoice the supplier's, which the app does not
+    // keep; on a credit note ours, the supplier paying the credit back.
     if doc.input.payment_means == "30" {
-        e.add("payment_means", "requires_supplier_iban");
+        match doc.input.credit() {
+            false => e.add("payment_means", "requires_supplier_iban"),
+            true if !us.bank.as_ref().is_some_and(|b| b.iban.is_some()) => e.add("payment_means", "requires_iban"),
+            true => {}
+        }
     }
     for (i, l) in doc.input.lines.iter().enumerate() {
         if (l.item_type == "G" || l.item_type == "B") && l.hs_code.is_none() {
@@ -564,7 +575,7 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
     let seller = doc.seller.as_ref().ok_or_else(|| AppError::internal("not issued"))?;
     let buyer = &doc.customer.as_ref().ok_or_else(|| AppError::internal("not issued"))?.data;
     let input = &doc.input;
-    let credit = input.kind == "credit_note";
+    let credit = input.credit();
     let self_billed = input.kind == "self_billed";
     let cur = input.currency.as_str();
     let totals = doc.totals();
@@ -690,12 +701,11 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
     }
     x.open("cac:PaymentMeans");
     x.leaf("cbc:PaymentMeansCode", &input.payment_means);
-    // Our account is where the buyer pays; on a self-billed invoice we are the one who pays.
-    if let Some(bank) = seller
-        .bank
-        .as_ref()
-        .filter(|b| !self_billed && b.iban.is_some() && ["30", "42"].contains(&input.payment_means.as_str()))
-    {
+    // Our account is where the buyer pays; on a self-billed invoice we are the one who pays, on a self-billed credit
+    // note the one paid back.
+    if let Some(bank) = seller.bank.as_ref().filter(|b| {
+        (!self_billed || credit) && b.iban.is_some() && ["30", "42"].contains(&input.payment_means.as_str())
+    }) {
         x.open("cac:PayeeFinancialAccount");
         x.leaf("cbc:ID", bank.iban.as_deref().unwrap_or_default());
         x.leaf_opt("cbc:Name", bank.account_name.as_deref());
@@ -847,7 +857,7 @@ pub mod tests {
                 l("Staff apartment rent", "S", None, "1", "6000", None, "E"),
             ],
         );
-        standard.type_code = Some(type_code("invoice", &standard.input.lines).into());
+        standard.type_code = Some(type_code(&standard.input).into());
         // An item's custom fields marked "print" travel as item attributes (IBG-32, docs/CUSTOMIZATION.md).
         standard.input.lines[0].attributes = vec![crate::invoices::Attribute {
             name: "Colour".into(),
@@ -880,7 +890,7 @@ pub mod tests {
             reason_code: "DL8.61.1.C".into(),
             ..Default::default()
         });
-        debit.type_code = Some(type_code("invoice", &debit.input.lines).into());
+        debit.type_code = Some(type_code(&debit.input).into());
 
         let mut reverse = base(
             "invoice",
@@ -894,7 +904,7 @@ pub mod tests {
         reverse.type_code = Some("380".into());
 
         let mut exempt_only = base("invoice", "AED", vec![l("Residential lease", "S", None, "1", "60000", None, "E")]);
-        exempt_only.type_code = Some(type_code("invoice", &exempt_only.input.lines).into());
+        exempt_only.type_code = Some(type_code(&exempt_only.input).into());
 
         let mut export =
             base("invoice", "AED", vec![l("Dates (export)", "G", Some("080410"), "500", "12.5", None, "Z")]);
@@ -929,7 +939,7 @@ pub mod tests {
         );
         margin.input.transaction_flags = "00100000".into();
         margin.input.margin_confirmed = true;
-        margin.type_code = Some(type_code("invoice", &margin.input.lines).into());
+        margin.type_code = Some(type_code(&margin.input).into());
 
         // Billed as a disclosed agent for a principal (BTAE-14 is its TRN).
         let mut agent = base("invoice", "AED", vec![l("Motor insurance premium", "S", None, "1", "3200", None, "S")]);
@@ -952,7 +962,21 @@ pub mod tests {
         self_billed.input.due_date = Some("2027-02-14".into());
         self_billed.input.payment_means = "42".into();
         self_billed.customer.as_mut().unwrap().data.self_billing_agreed = Some("2026-12-01".into());
-        self_billed.type_code = Some(type_code("self_billed", &self_billed.input.lines).into());
+        self_billed.type_code = Some(type_code(&self_billed.input).into());
+
+        // A self-billed credit note for it (Executive Regulation Art. 60(4)): 261, the same parties, and the
+        // supplier paying the credit back to our account.
+        let mut self_billed_credit = self_billed.clone();
+        self_billed_credit.input.lines[0].quantity = d("0.25");
+        (self_billed_credit.input.payment_means, self_billed_credit.input.due_date) = ("30".into(), None);
+        self_billed_credit.input.credit_note = Some(CreditNoteRef {
+            original_number: Some("SB-00001".into()),
+            original_issue_date: Some("2027-01-15".into()),
+            reason_code: "DL8.61.1.C".into(),
+            reason: Some("Copper weighed again: 3 t less".into()),
+            ..Default::default()
+        });
+        self_billed_credit.type_code = Some(type_code(&self_billed_credit.input).into());
 
         // A final invoice deducting a deposit (orders.rs): the advance comes off as a negative line in its category.
         let mut deposit_final = base(
@@ -966,7 +990,7 @@ pub mod tests {
                 },
             ],
         );
-        deposit_final.type_code = Some(type_code("invoice", &deposit_final.input.lines).into());
+        deposit_final.type_code = Some(type_code(&deposit_final.input).into());
 
         [
             ("standard-invoice", standard),
@@ -980,6 +1004,7 @@ pub mod tests {
             ("margin-scheme-invoice", margin),
             ("disclosed-agent-invoice", agent),
             ("self-billed-invoice", self_billed),
+            ("self-billed-credit-note", self_billed_credit),
         ]
         .into_iter()
         .map(|(name, doc)| {
@@ -1037,6 +1062,16 @@ pub mod tests {
             "<cac:AccountingCustomerParty><cac:Party><cbc:EndpointID schemeID=\"0235\">1001234567</cbc:EndpointID>"
         ));
         assert!(!sb.contains("PayeeFinancialAccount"));
+        // A self-billed credit note: the same specification, a CreditNote 261 that names the self-billed invoice.
+        let sbc = &all.iter().find(|(n, _)| *n == "self-billed-credit-note").unwrap().1;
+        assert!(sbc.contains("<CreditNote ") && sbc.contains("<cbc:CreditNoteTypeCode>261</cbc:CreditNoteTypeCode>"));
+        assert!(sbc.contains("<cbc:CustomizationID>urn:peppol:pint:selfbilling-1@ae-1</cbc:CustomizationID>"));
+        assert!(sbc.contains("<cac:InvoiceDocumentReference><cbc:ID>SB-00001</cbc:ID>"));
+        assert!(sbc.contains(
+            "<cac:AccountingSupplierParty><cac:Party><cbc:EndpointID schemeID=\"0235\">1007654321</cbc:EndpointID>"
+        ));
+        assert!(sbc.contains("<cac:PayeeFinancialAccount><cbc:ID>AE070331234567890123456</cbc:ID>"));
+        assert!(!sbc.contains("DueDate") && !sbc.contains("TaxPointDate"));
     }
 
     /// `PINT_AE_OUT=dir cargo test write_samples` dumps the samples for scripts/validate-pint-ae.sh.
@@ -1068,12 +1103,20 @@ pub mod tests {
     fn type_codes() {
         let s = l("x", "S", None, "1", "1", None, "S");
         let e = l("x", "S", None, "1", "1", None, "E");
-        assert_eq!(type_code("invoice", &[s.clone(), e.clone()]), "380");
-        assert_eq!(type_code("invoice", std::slice::from_ref(&e)), "480");
-        assert_eq!(type_code("credit_note", std::slice::from_ref(&e)), "81");
-        assert_eq!(type_code("credit_note", std::slice::from_ref(&s)), "381");
-        assert_eq!(type_code("self_billed", &[s]), "389");
-        assert_eq!(type_code("self_billed", &[e]), "480");
+        let code = |kind: &str, credit: bool, l: &Line| {
+            let credit_note = credit.then(CreditNoteRef::default);
+            type_code(&InvoiceInput { kind: kind.into(), credit_note, lines: vec![l.clone()], ..Default::default() })
+        };
+        let both = InvoiceInput { lines: vec![s.clone(), e.clone()], ..Default::default() };
+        assert_eq!(type_code(&both), "380");
+        assert_eq!(code("invoice", false, &e), "480");
+        assert_eq!(code("invoice", true, &s), "380", "a credit-note reference on an invoice is ignored");
+        assert_eq!(code("credit_note", true, &e), "81");
+        assert_eq!(code("credit_note", true, &s), "381");
+        assert_eq!(code("self_billed", false, &s), "389");
+        assert_eq!(code("self_billed", false, &e), "480");
+        assert_eq!(code("self_billed", true, &s), "261");
+        assert_eq!(code("self_billed", true, &e), "81");
     }
 
     #[test]
@@ -1136,6 +1179,14 @@ pub mod tests {
         sb.customer.as_mut().unwrap().data.self_billing_agreed = Some("2027-01-15".into());
         assert!(fields(&sb).is_empty());
         // Only a VAT-registered supplier, and only tax invoices (Art. 59(9); MoF guidelines 10.3).
+        // A self-billed credit note: the same agreement; a credit transfer pays the credit back to our account.
+        let mut sbc = sb.clone();
+        sbc.input.credit_note = Some(CreditNoteRef { reason_code: "DL8.61.1.C".into(), ..Default::default() });
+        (sbc.type_code, sbc.input.payment_means) = (Some("261".into()), "30".into());
+        assert!(fields(&sbc).is_empty());
+        sbc.seller.as_mut().unwrap().bank = None;
+        sbc.customer.as_mut().unwrap().data.self_billing_agreed = Some("2027-02-01".into());
+        assert_eq!(fields(&sbc), ["customer.self_billing_agreed=out_of_range", "payment_means=requires_iban"]);
         sb.customer.as_mut().unwrap().data.trn = None;
         sb.type_code = Some("480".into());
         assert_eq!(fields(&sb), ["customer.trn=required", "lines=not_taxable"]);

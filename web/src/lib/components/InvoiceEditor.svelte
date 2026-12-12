@@ -103,9 +103,10 @@
 	let busy = $state(false);
 	let newCustomerOpen = $state(false);
 	let dueAuto = untrack(() => !invoice && mode !== 'order');
-	const isCredit = $derived(inv.kind === 'credit_note');
-	const isDebit = $derived(inv.kind === 'invoice' && !!inv.debit_note);
 	const selfBilled = $derived(inv.kind === 'self_billed');
+	// A self-billed document with a credit-note reference is a self-billed credit note.
+	const isCredit = $derived(inv.kind === 'credit_note' || (selfBilled && !!inv.credit_note));
+	const isDebit = $derived(inv.kind === 'invoice' && !!inv.debit_note);
 	// Self-billing only with a supplier that agreed in writing (Executive Regulation Art. 59(9)).
 	const parties = $derived(selfBilled ? customers.filter((c) => c.self_billing_agreed || c.id === inv.customer_id) : customers);
 	// A principal is identified by its TRN (BTAE-14).
