@@ -3155,8 +3155,6 @@ export const ru: Record<string, string> = {
   "faf.credit": "Кредит",
   "faf.ok": "Сходится",
   "faf.differs": "Расходится",
-  "faf.warn.payroll_not_included":
-    "Проводки по зарплате не включены, так как зарплату видят только администраторы.",
   "faf.warn.drafts_in_period":
     "В этом периоде есть черновики счетов. Они не входят в файл.",
   "faf.warn.expenses_pending_approval":

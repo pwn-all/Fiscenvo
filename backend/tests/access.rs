@@ -148,6 +148,18 @@ async fn access_per_area() {
     assert_eq!(omar.call("PUT", &access(&omar_id), Some(json!({ "access": {} }))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(sara.ok("GET", &access(&omar_id), None).await["editable"], true);
 
+    // The one grant, payroll totals: only for an accountant's or a viewer's payroll (owners and admins see
+    // payroll already), and only from an owner or admin who manages that member.
+    let totals = json!({ "access": { "payroll": "totals" } });
+    let (status, err) = ceo.call("PUT", &access(&sara_id), Some(totals.clone())).await;
+    assert_eq!((status, err["fields"]["access.payroll"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let (status, err) = ceo.call("PUT", &access(&omar_id), Some(json!({ "access": { "sales": "totals" } }))).await;
+    assert_eq!((status, err["fields"]["access.sales"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    for target in [&ceo_id, &sara_id] {
+        assert_eq!(sara.call("PUT", &access(target), Some(totals.clone())).await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(omar.call("PUT", &access(&omar_id), Some(totals.clone())).await.0, StatusCode::FORBIDDEN);
+
     // --- Matrix: the restricted accountant -----------------------------------------------------------
     let shell = omar.ok("GET", &base, None).await;
     assert_eq!(
@@ -234,4 +246,28 @@ async fn access_per_area() {
     assert_eq!(omar.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
     assert_eq!(bearer(&app, &token, "GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
     assert_eq!(omar.ok("GET", &base, None).await["access"]["sales"], "full");
+
+    // Granted payroll totals (sales closed with it), the accountant is restricted only by sales: the payroll
+    // pages stay closed by the role, and the grant is audited with identifiers only.
+    let both = json!({ "access": { "payroll": "totals", "sales": "none" } });
+    assert_eq!(
+        ceo.ok("PUT", &access(&omar_id), Some(both)).await["access"],
+        json!({ "payroll": "totals", "sales": "none" })
+    );
+    assert!(restricted(omar.call("GET", &format!("{base}/invoices"), None).await));
+    // The grant alone restricts nothing: automation runs, custom reports open, the menu keeps payroll closed.
+    assert_eq!(ceo.ok("PUT", &access(&omar_id), Some(totals)).await["access"], json!({ "payroll": "totals" }));
+    let audit = ceo.ok("GET", &format!("{base}/audit"), None).await;
+    let change = audit.as_array().unwrap().iter().find(|a| a["action"] == "member.access_changed").unwrap().clone();
+    assert_eq!(
+        (&change["details"]["user_id"], &change["details"]["access"]),
+        (&json!(omar_id), &json!({ "payroll": "totals" }))
+    );
+    assert_ne!(omar.ok("POST", &format!("{base}/automation/run"), None).await["skipped"], "access");
+    assert_eq!(omar.call("GET", &format!("{base}/custom-reports"), None).await.0, StatusCode::OK);
+    assert_eq!(omar.ok("GET", &base, None).await["access"]["payroll"], "none");
+    for path in ["payroll/runs", "employees"] {
+        let (status, err) = omar.call("GET", &format!("{base}/{path}"), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "{path}");
+    }
 }

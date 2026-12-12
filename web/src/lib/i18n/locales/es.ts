@@ -3188,8 +3188,6 @@ export const es: Record<string, string> = {
   "faf.credit": "Haber",
   "faf.ok": "Concilia",
   "faf.differs": "Difiere",
-  "faf.warn.payroll_not_included":
-    "Los asientos de nómina se excluyen porque solo los administradores pueden ver la nómina.",
   "faf.warn.drafts_in_period":
     "Hay borradores de factura en este periodo. No figuran en el archivo.",
   "faf.warn.expenses_pending_approval":

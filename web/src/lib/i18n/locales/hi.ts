@@ -3050,8 +3050,6 @@ export const hi: Record<string, string> = {
   "faf.credit": "क्रेडिट",
   "faf.ok": "मिलान सही",
   "faf.differs": "अंतर है",
-  "faf.warn.payroll_not_included":
-    "पेरोल एंट्री शामिल नहीं हैं, क्योंकि पेरोल केवल एडमिन देख सकते हैं।",
   "faf.warn.drafts_in_period":
     "इस अवधि में ड्राफ़्ट इनवॉइस हैं। वे फ़ाइल में शामिल नहीं हैं।",
   "faf.warn.expenses_pending_approval":

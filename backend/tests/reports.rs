@@ -459,8 +459,8 @@ fn workbook(raw: &str) -> String {
     String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(clean).unwrap()).into_owned()
 }
 
-/// Members get the books as their role sees them (payroll for owners and admins only), members without
-/// key access get nothing, and a pack with no tables left is not sent.
+/// Members get the books as they see them (payroll postings for owners, admins and members granted payroll
+/// totals), members without key access get nothing, and a pack with no tables left is not sent.
 #[tokio::test]
 async fn management_packs_follow_each_recipients_role() {
     let Some((db, app, inbox)) = setup().await else {
@@ -576,11 +576,30 @@ async fn management_packs_follow_each_recipients_role() {
     for book in books() {
         assert!(book.contains("Sum of Debit") && !book.contains("Salaries and wages"), "{book}");
     }
-    ceo.ok("PUT", &format!("{reports}/{report}"), Some(ledger)).await;
+    ceo.ok("PUT", &format!("{reports}/{report}"), Some(ledger.clone())).await;
     assert_eq!(ceo.ok("POST", &format!("{packs}/{ledger_pack}/email"), None).await["status"], "sent");
     for book in books() {
         assert!(book.contains("Salaries and wages"), "{book}");
     }
+
+    // Payroll totals granted (to the accountant, and a viewer can have them too): a report the accountant
+    // saves now keeps payroll in an admin's pack, and their own pack carries the payroll postings.
+    for member in [&acct, &viewer] {
+        let path = format!("{base}/members/{}/access", member["user_id"].as_str().unwrap());
+        let granted = ceo.ok("PUT", &path, Some(json!({ "access": { "payroll": "totals" } }))).await;
+        assert_eq!(granted["access"], json!({ "payroll": "totals" }));
+    }
+    accountant.ok("PUT", &format!("{reports}/{report}"), Some(ledger)).await;
+    assert_eq!(ceo.ok("POST", &format!("{packs}/{ledger_pack}/email"), None).await["status"], "sent");
+    for book in books() {
+        assert!(book.contains("Salaries and wages"), "{book}");
+    }
+    let board = json!({ "name": "Board pack", "standard": ["profit_and_loss"], "period": "last_month", "formats": ["xlsx"],
+                        "schedule": { "every": "month", "day": 1 }, "members": [acct["user_id"]] });
+    ceo.ok("PUT", &format!("{packs}/{id}"), Some(board)).await;
+    assert_eq!(ceo.ok("POST", &format!("{packs}/{id}/email"), None).await["status"], "sent");
+    let raw = mail_to(&acct["email"].as_str().unwrap().to_lowercase()).pop().unwrap();
+    assert!(workbook(&raw).contains("Salaries and wages"), "the accountant's books have payroll totals now");
 }
 
 /// Concurrent automation runs send a due pack once; one pack's error does not stop the run.

@@ -205,7 +205,7 @@ role cannot be given by invitation.
 
 | Task | Owner | Admin | Accountant | Viewer |
 | ---- | :---: | :---: | :--------: | :----: |
-| Read customers, invoices, expenses, returns, reports and the books (payroll excluded) | Yes | Yes | Yes | Yes |
+| Read customers, invoices, expenses, returns, reports and the books (payroll totals: see the notes) | Yes | Yes | Yes | Yes |
 | Download VAT return exports (JSON, CSV) | Yes | Yes | Yes | Yes |
 | Create and edit customers, quotes, draft invoices and expenses | Yes | Yes | Yes | |
 | Issue invoices and credit notes, record payments, send e-invoices | Yes | Yes | Yes | |
@@ -230,7 +230,10 @@ Notes:
 
 - Two restricted roles sit below viewer and see no books: a **cashier** only works the point of sale
   (their own register sessions and receipts), an **employee** only submits their own expense claims.
-- Accountants never see employees or salaries. Reports they open leave payroll postings out.
+- Accountants and viewers never see employees or individual pay. Their books (ledger reports, profit
+  and loss, balance sheet, Corporate Tax, the FAF, management packs) leave payroll out unless an owner or
+  admin gives them payroll **Totals only** (see "Access per area" below); then their figures equal the
+  owner's.
 - When expense approvals are on, nobody decides on their own expense except the owner (see 5.4).
 - A Tax Group (section 7) needs the owner role in every member company.
 
@@ -250,7 +253,7 @@ areas follow the app's menu:
 | Bank | Bank accounts, statement import, reconciliation, bank feeds |
 | Accounting | Journals, the chart of accounts, fixed assets, budgets, ledger reports |
 | Tax returns and filing | VAT, Corporate Tax and Excise returns, tax settings, the VAT report |
-| Payroll | Employees, pay runs, WPS files |
+| Payroll | Employees, pay runs, WPS files; for an accountant or a viewer, only whether the payroll totals are in their books |
 | Dashboard and reports | The dashboard, custom reports, management packs |
 | Settings and integrations | Company profile, e-invoicing, email server, AI, API tokens, webhooks, plugins, messengers, import and export |
 | Team and audit log | The Team page: invitations, revoking, access, the audit log, key rotation (the members' names stay visible in pickers) |
@@ -261,21 +264,28 @@ For each area choose one of (the default is the role's own level):
 - **View only**: they can read it but change nothing, their own entries included (time, expense claims).
 - **No access**: the area disappears from their menu, its pages show "No access", and its records are
   left out of the trash, history and notifications.
+- **Totals only** (payroll, for an accountant or a viewer): the monthly salary totals are added to their
+  books, statements, Corporate Tax and FAF, so these match the owner's. Employees, individual pay, pay
+  runs, WPS files and payroll reports stay closed, and Payroll stays out of their menu. With one or two
+  employees, the totals can reveal a person's salary. **No access**, the role's default, leaves salaries
+  out of their figures.
 
 To change it:
 
 1. Open **Team**.
 2. Next to the member, choose **Access**.
 3. In the grid, pick a level for each area. The role's own level is marked **Role**; levels above it are
-   not offered.
+   not offered, except **Totals only** for an accountant's or a viewer's payroll.
 4. Choose **Save**. **Back to the role's access** clears every restriction.
 
-Members with a restriction show a **Custom access** badge.
+Members with a restriction or payroll totals show a **Custom access** badge.
 
 Rules:
 
 - Access is only ever narrowed, never raised above the role. A viewer can be set to **No access** in an
-  area, not to **Full**.
+  area, not to **Full**. The one exception is payroll **Totals only**, which only an owner or admin can
+  give, to an accountant or a viewer (owners and admins already see payroll). Setting payroll back to
+  **No access** takes it away from the next request on.
 - Owners always have full access. Only an owner can restrict an admin; an admin can restrict accountants
   and viewers. Nobody can restrict themselves. Cashiers and employees already reach one function only.
 - The restriction applies everywhere the member works: in the app, through their API tokens, connected AI
@@ -286,8 +296,9 @@ Rules:
   restricted member receives no management packs by email, and their visits do not run the company's
   automation (recurring invoices, bank rules).
 - The dashboard needs Sales and Purchases; the FTA Audit File needs Sales, Purchases and Accounting.
-- The Accounting area shows the books of every area: journals and ledger reports include sales, bank
-  and payroll postings. Restrict Accounting too when someone must not see those totals.
+- The Accounting area shows the books of every area: journals and ledger reports include sales and bank
+  postings, and payroll postings for owners, admins (even with Payroll restricted) and members given
+  **Totals only**. Restrict Accounting too when an admin must not see those totals.
 - A record still shows the name of what it links to in another area, such as the customer of a deal or a
   project. The linked record itself stays closed.
 - A change applies from the member's next request and is recorded in the audit log
@@ -795,8 +806,9 @@ period, in the format of Appendix 5 of the FTA *Requirements Document for Tax Ac
 
 ### 8.1 Who can generate it
 
-Owners, admins and accountants. Viewers cannot. An accountant's file leaves out payroll (see the
-warnings below); an owner or admin gets a complete file.
+Owners, admins and accountants. Viewers cannot. An accountant's file leaves out payroll unless an owner
+or admin gave them payroll **Totals only** (3, "Access per area"; see the warnings below); an owner or
+admin gets a complete file.
 
 ### 8.2 How to generate it
 
@@ -852,7 +864,7 @@ in a return, the filed figures differ from the file by exactly those adjustments
 | ------- | ------- | ---------- |
 | There are draft invoices in this period | Drafts are not in the file. | Issue or delete them, then check again. |
 | Some expenses in this period are awaiting approval | Pending expenses are not in the file. | Approve or reject them, then check again. |
-| Payroll entries are left out | An accountant is exporting, and only owners and admins can see payroll. | Ask an owner or admin to download the file if the auditor needs payroll. |
+| Payroll entries are left out | Payroll totals are not in your books (an accountant without payroll **Totals only**). | Ask an owner or admin to download the file, or to give you payroll **Totals only**, if the auditor needs payroll. |
 | The company has no TRN yet | The TRN field is empty. | Add the TRN in **Settings → Company**. |
 
 ### 8.6 Points an auditor should know
@@ -870,8 +882,8 @@ These points were checked against the FTA document and other sources on 10 and 1
    empty when the company files itself.
 7. **General ledger order** is by transaction date, then account. The FTA text says "sorted by
    InvoiceDate", which appears to be copied from the other tables.
-8. **Payroll** is left out of an accountant's file; the ledger then matches the trial balance that
-   accountant sees.
+8. **Payroll** is left out of the file of an accountant without payroll **Totals only**; the ledger then
+   matches the trial balance that accountant sees.
 9. **Excise tax**: companies registered for excise get the Excise FAF (Appendix 6 of the FTA
    document) from the **Excise Tax** tab (8.2).
 
@@ -1262,17 +1274,19 @@ company's key.
 1. Ask an owner or admin to invite you with the **Viewer** role (2.6).
 2. Create your account, confirm your email and set up two-step sign-in.
 
-A viewer can read everything except payroll, and cannot change anything. A viewer cannot download the
-FAF, open the audit log, or make the CSV exports and the full backup. Ask the company for those.
+A viewer can read everything except payroll, and cannot change anything. If the audit needs the salary
+totals in the books, ask the owner or an admin for payroll **Totals only** (3, "Access per area"). A
+viewer cannot download the FAF, open the audit log, or make the CSV exports and the full backup. Ask the
+company for those.
 
 ### 14.2 What to request
 
 | Item | Who can produce it | Where |
 | ---- | ------------------ | ----- |
-| FTA Audit File (FAF) for the audit period | Owner or admin (complete); accountant (without payroll) | **Tax → FTA Audit File (FAF)** |
+| FTA Audit File (FAF) for the audit period | Owner or admin (complete); accountant (without payroll unless given payroll totals) | **Tax → FTA Audit File (FAF)** |
 | VAT returns with filing references | Any member | **Tax → Returns**; **Export JSON** or **Export CSV** |
 | VAT summary report | Any member | **Tax → VAT summary report** |
-| Trial balance, general ledger, profit and loss, balance sheet | Any member (payroll only for owner and admin) | **Accounting → Reports** |
+| Trial balance, general ledger, profit and loss, balance sheet | Any member (payroll for owner, admin and members given payroll totals) | **Accounting → Reports** |
 | Audit log | Owner or admin (latest 100); the operator (full history) | **Team → Audit log** |
 | Invoices, credit notes and expenses | Accountant and above | **Settings → Import / Export** (CSV) |
 

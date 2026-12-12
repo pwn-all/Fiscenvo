@@ -104,6 +104,8 @@ pub struct CompanyCtx {
     pub ai_enabled: bool,
     /// Areas an owner or admin lowered for this member (`access.rs`); empty for most members.
     pub limits: crate::access::Limits,
+    /// Payroll postings are in this member's books (`access::split`).
+    pub payroll_totals: bool,
 }
 
 impl FromRequestParts<AppState> for CompanyCtx {
@@ -187,8 +189,8 @@ impl CompanyCtx {
             // before the member was moved down to one of those roles).
             return Err(AppError::not_found());
         }
-        let limits = crate::access::limits(role, row.get("access"))?;
-        Ok(Self { id, role, key_version, dek, auth, ai_enabled, limits })
+        let (limits, payroll_totals) = crate::access::split(role, crate::access::limits(role, row.get("access"))?);
+        Ok(Self { id, role, key_version, dek, auth, ai_enabled, limits, payroll_totals })
     }
 
     pub fn require(&self, min: Role) -> AppResult<()> {

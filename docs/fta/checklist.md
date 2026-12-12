@@ -154,8 +154,9 @@ functions and modules?"**
   restricted cashier (point of sale only) and employee (own expense claims only). On top of the role, an
   owner or admin sets each member's access to each of 13 functional areas (sales, purchases, inventory,
   point of sale, CRM, projects, bank, accounting, tax, payroll, reports, settings, team): full, view only
-  or no access. Access is only narrowed below the role, never raised; owners are never restricted and
-  only an owner restricts an admin. The server checks the role and the area on every request, including
+  or no access. Access is only narrowed below the role, with one explicit grant: an owner or admin can
+  give an accountant or a viewer the payroll totals in their books (never employees, pay or runs, which
+  stay owner and admin only). Owners are never restricted and only an owner restricts an admin. The server checks the role and the area on every request, including
   API tokens (which also have their own read, write and full scopes), AI connectors and the assistant's
   tools; exports and reports that span areas need every area they show. Each change is in the audit log.
 - **Where:** Team → Access (the grid of areas and levels); manual [§3](../manual/en.md#3-roles-and-access)

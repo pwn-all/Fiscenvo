@@ -1,7 +1,8 @@
 // Access per area (docs/SECURITY-MODEL.md "Access per area"; backend/src/access.rs). The server enforces it;
 // the app uses the same areas to hide what a member cannot reach and the edit actions of view-only areas.
 export type Area = 'sales' | 'purchases' | 'inventory' | 'pos' | 'crm' | 'projects' | 'bank' | 'accounting' | 'tax' | 'payroll' | 'reports' | 'settings' | 'team';
-export type Level = 'none' | 'view' | 'full';
+// `totals` exists for payroll only: an accountant's or a viewer's grant of payroll totals in their books.
+export type Level = 'none' | 'totals' | 'view' | 'full';
 
 export const AREAS: Area[] = ['sales', 'purchases', 'inventory', 'pos', 'crm', 'projects', 'bank', 'accounting', 'tax', 'payroll', 'reports', 'settings', 'team'];
 export const LEVELS: Level[] = ['none', 'view', 'full'];
@@ -43,5 +44,7 @@ export function areaOf(path: string): Area | null {
 	return Object.hasOwn(PAGES, seg) ? PAGES[seg]! : null;
 }
 
-/** The levels an owner or admin can choose for an area: the role's own, then everything below it. */
-export const choices = (roleLevel: Level): Level[] => LEVELS.slice(0, LEVELS.indexOf(roleLevel) + 1).reverse();
+/** The levels an owner or admin can choose for an area: the role's own, then everything below it; payroll
+ * closed by the role (accountant, viewer) can be raised to its totals in the books. */
+export const choices = (area: Area, roleLevel: Level): Level[] =>
+	area === 'payroll' && roleLevel === 'none' ? ['totals', 'none'] : LEVELS.slice(0, LEVELS.indexOf(roleLevel) + 1).reverse();

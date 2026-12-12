@@ -295,11 +295,18 @@ The same applies everywhere else, for both:
 An owner or admin can lower a viewer's, accountant's or admin's access to each functional area below
 what their role allows (FTA checklist 2.12; [SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area)).
 Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `bank`, `accounting`, `tax`,
-`payroll`, `reports`, `settings`, `team`. Levels: `full` (the role's own access), `view`, `none`.
+`payroll`, `reports`, `settings`, `team`. Levels: `full` (the role's own access), `view`, `none`, and
+for an accountant's or a viewer's `payroll` also `totals`.
 
 - Restrict-only: a stored level is always below the role's own; `full` and `default` store nothing.
   Owners are never restricted; only an owner restricts an admin; an admin restricts accountants and
   viewers; nobody restricts themselves; cashiers and employees cannot be restricted.
+- The one grant: `payroll: "totals"` puts the payroll postings (monthly totals) into an accountant's or a
+  viewer's books: ledger reports, statements, Corporate Tax, the FAF (no `payroll_not_included`
+  warning), budget actuals, consolidation and management packs, as an owner's. It opens no payroll route
+  (those stay owner and admin, `403 forbidden`), is not a restriction (no `skipped: "access"`, packs
+  still sent) and is refused for an admin's payroll or any other area (`422 access.<area>: invalid`). An
+  admin keeps the payroll postings with `payroll: "none"` (only the payroll routes close).
 - Every company route belongs to an area (`backend/src/access.rs`, `route_scope`). `GET`/`HEAD` need
   `view`, other methods `full`; routes that show records of other areas also need `view` there. Refusals
   answer `403 area_restricted`, before the role checks of the handler. A route the map does not know is
@@ -686,17 +693,17 @@ notifications go through it, and `email_enabled` on sales cards and settings is 
 | DELETE | `/api/companies/:cid/members/:uid` | – | `204` (revokes access **and rotates the company key**) |
 | POST | `/api/companies/:cid/members/:uid/regrant` | – | `204` |
 | GET | `/api/companies/:cid/members/:uid/access` | – | `MemberAccess` (owner or admin) |
-| PUT | `/api/companies/:cid/members/:uid/access` | `{access: {area: "none" \| "view" \| "full" \| "default"}}` | `MemberAccess`; replaces every restriction (areas left out keep the role's access); `422` with `access.<area>` for an unknown area or level; `403` when the member cannot be restricted by you. Audited as `member.access_changed` `{user_id, role, access}` |
+| PUT | `/api/companies/:cid/members/:uid/access` | `{access: {area: "none" \| "view" \| "totals" \| "full" \| "default"}}` | `MemberAccess`; replaces every restriction and the payroll totals grant (areas left out keep the role's access); `422` with `access.<area>` for an unknown area or level (`totals` only for an accountant's or a viewer's payroll); `403` when the member cannot be restricted by you. Audited as `member.access_changed` `{user_id, role, access}` |
 | POST | `/api/companies/:cid/rotate-key` | – | `{key_version}` |
 | POST | `/api/companies/:cid/recovery-key` | `{password}` | `{recovery_key}` (old one stops working) |
 | GET | `/api/companies/:cid/audit` | – | `[{id, at, actor, action, ip, details}]`: the 100 most recent entries, newest first; the client pages them 10 / 25 / 50 per page |
 
 ```ts
 type Member = { user_id: string; name: string; email: string; role: Role; joined_at: string; has_key: boolean;
-                access: Partial<Record<Area, 'view' | 'none'>> | null }; // restrictions; {} for none
+                access: Partial<Record<Area, 'view' | 'none' | 'totals'>> | null }; // restrictions and grant; {} for none
 type MemberAccess = { user_id: string; role: Role; editable: boolean;
                       defaults: Record<Area, Level>;                    // what the role reaches
-                      access: Partial<Record<Area, 'view' | 'none'>> }; // stored restrictions
+                      access: Partial<Record<Area, 'view' | 'none' | 'totals'>> }; // stored restrictions and grant
 type Invitation = { id: string; email: string; role: Role; invited_by: string; expires_at: string };
 ```
 

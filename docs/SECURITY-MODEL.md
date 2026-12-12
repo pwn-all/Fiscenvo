@@ -84,8 +84,8 @@ flowchart TD
 | ---- | ------- |
 | Owner | Everything, including admins, key rotation and the recovery key |
 | Admin | Everything but the above; payroll; deciding on expense and claim approvals |
-| Accountant | Reads everything except payroll, and writes the books |
-| Viewer | Reads everything except payroll |
+| Accountant | Reads everything except payroll, and writes the books (payroll totals only if granted, see below) |
+| Viewer | Reads everything except payroll (payroll totals only if granted, see below) |
 | Cashier | The point of sale only: its own register sessions and receipts ([POS.md](POS.md)); no books |
 | Employee | The company's name and their own expense claims ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)); nothing else |
 
@@ -112,14 +112,29 @@ employee role, not viewer, when they only need to claim expenses.
 
 Within a role, an owner or admin can lower one member's access to each functional area (FTA checklist
 2.12): sales, purchases, inventory, point of sale, CRM, projects, bank, accounting, tax, payroll, reports,
-settings, team. Each area is **full** (the role's own access, the default), **view** or **none**
-(`memberships.access`, migration 0074; code in `backend/src/access.rs`).
+settings, team. Each area is **full** (the role's own access, the default), **view** or **none**, and
+payroll can also be **totals** (`memberships.access`, migration 0074; code in `backend/src/access.rs`).
 
-- **Restrict-only.** A stored level is always below the role's own (`access::role_level`); `full` means the
-  role's access and is never stored. Nothing is granted above the role, so a restriction cannot give anyone
-  power over members, security or owners. Owners are never restricted; only an owner restricts an admin,
-  an admin restricts accountants and viewers, and nobody restricts themselves. Cashiers and employees are
-  already limited to one function and cannot be restricted further.
+- **Restrict-only, with one grant.** A stored level is always below the role's own (`access::role_level`);
+  `full` means the role's access and is never stored. The one exception is **payroll totals**
+  (`payroll: totals`), which an owner or admin can grant to an accountant or a viewer (see below). Nothing
+  else is granted above the role, so access cannot give anyone power over members, security or owners.
+  Owners are never restricted; only an owner restricts an admin, an admin restricts (and grants to)
+  accountants and viewers, and nobody restricts themselves. Cashiers and employees are already limited to
+  one function and cannot be restricted further or granted anything.
+- **Payroll totals in the books.** Payroll posts monthly aggregates to the ledger ("Salaries", "Employer
+  contributions", "Salaries paid", the gratuity provision), never per employee. They are in a member's
+  books, and so in their ledger reports, statements, Corporate Tax computation, FTA Audit File, budget
+  actuals, consolidation and management packs, when `access::split` says so: always for an owner or an
+  admin (also with payroll restricted: they approve returns, whose figures must be complete), and for an
+  accountant or a viewer only with the grant.
+  Without them those figures leave salaries out (the FAF says so with `payroll_not_included`). The grant
+  opens no payroll page: employees, individual pay, runs and their lines, WPS files and the `payroll`
+  report source stay owner and admin only, and the member's menu keeps payroll closed. It is not a
+  restriction (the member still receives management packs and runs automation), it is audited like any
+  access change, applies from the next request and is revoked by setting payroll back to **none**. With
+  one or two employees the totals can reveal a person's salary; the access editor says so. Plugins are
+  capped at accountant and never see payroll postings, whoever granted them.
 - **One central map, checked first.** `access::route_scope` maps every company route to its area and the
   other areas whose records it shows. The `CompanyCtx` extractor checks it before any handler runs: reads
   (`GET`, `HEAD`) need view, every other method needs full, and the other areas need view. A route missing
@@ -140,9 +155,9 @@ settings, team. Each area is **full** (the role's own access, the default), **vi
   the stored levels only. Restrictions are read from the membership on each request, so a change applies
   to the next request, including requests through existing tokens.
 - **Limits.** The ledger is the books of every area, so a member who can view accounting sees totals of
-  sales, bank and payroll postings there. A record shows the names of what it links to in another area (a
-  deal's or project's customer, a bank line's matched invoice number); the linked record itself stays
-  closed. Like the roles, this is access control on the server, not
+  sales and bank postings there (payroll ones only as above). A record shows the names of what it links to
+  in another area (a deal's or project's customer, a bank line's matched invoice number); the linked
+  record itself stays closed. Like the roles, this is access control on the server, not
   cryptography: the member still holds the company key (see "How the employee role is enforced"). Reads
   sent as `POST` (report previews, the payment justification) need full access to their area.
 
@@ -605,7 +620,9 @@ None of these gives the server a way to read company data on its own:
   `Permissions-Policy` allows the camera (barcodes) and WebUSB/Web Serial (receipt printers) for the app's own
   origin only. Barcode frames from the camera are read in the browser and never
   uploaded; the camera permission is limited to the app's own origin.
-- **Payroll.** Salary data is visible only to owners and admins, in the API, tools and UI.
+- **Payroll.** Salary data is visible only to owners and admins, in the API, tools and UI. An accountant or
+  a viewer sees the monthly payroll totals in the books only when an owner or admin grants them ("Access
+  per area").
 - **Projects and time** ([PROJECTS.md](PROJECTS.md)). Project details and time entries are encrypted like
   other records; the plaintext links (project, member, billing invoice, timer start) reveal who logged
   time on which project, not what or how much. Viewers may write only their own time entries.

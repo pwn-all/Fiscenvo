@@ -157,8 +157,8 @@ Decimal[14,2] and is reported this way.
 Warnings:
 - `drafts_in_period`: draft invoices are not in the file;
 - `expenses_pending_approval`: expenses awaiting approval are not in the file;
-- `payroll_not_included`: an accountant exports, and payroll postings are visible only to owners and
-  admins;
+- `payroll_not_included`: the payroll postings are not in this member's books (an accountant without the
+  payroll totals grant) and the company has payroll runs;
 - `company_trn_missing`: the company has no TRN.
 
 ## API
@@ -220,8 +220,9 @@ Checked against the sources above on 10–11 December 2026.
    (name and TAN) and tax agent (name and TAAN), and the FAF prints them.
 7. **GL sort order.** The document says the GL table is "sorted by InvoiceDate", which looks like a
    copy-paste from the other tables. Fiscenvo sorts by transaction date, then account.
-8. **Payroll** postings are left out when an accountant exports, to keep salaries private. The
-   ledger then reconciles with the trial balance that accountant sees. Owners and admins get a
+8. **Payroll** postings are left out when the exporting member does not have them in their books, to
+   keep salaries private: an accountant until an owner or admin grants payroll totals. The ledger then
+   reconciles with the trial balance that member sees. Owners, admins and granted members get a
    complete file.
 9. **Excise tax**: the Excise FAF (Appendix 6) is produced for excise-registered companies; see
    [Excise Tax FAF](#excise-tax-faf) and its own open points below.
