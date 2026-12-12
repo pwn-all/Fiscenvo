@@ -49,6 +49,7 @@ import * as services from './modules/services.ts';
 import * as onboarding from './modules/onboarding.ts';
 import * as notify from './modules/notify.ts';
 import * as access from './modules/access.ts';
+import * as vatrecovery from './modules/vatrecovery.ts';
 
 export const en = {
 	...coreEn,
@@ -98,6 +99,7 @@ export const en = {
 	...notify.en,
 	...marketplaces.en,
 	...access.en,
+	...vatrecovery.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -152,4 +154,5 @@ export const ar: Record<Key, string> = {
 	...notify.ar,
 	...marketplaces.ar,
 	...access.ar,
+	...vatrecovery.ar,
 };

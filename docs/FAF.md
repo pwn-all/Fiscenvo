@@ -62,13 +62,18 @@ Fields: SupplierName, SupplierTRN, InvoiceDate, InvoiceNo, PermitNo, LineNo (`1`
 ProductDescription, PurchaseValueAED, VATValueAED, TaxCode, FCYCode, PurchaseFCY, VATFCY.
 
 - PermitNo is the customs declaration (import permit) number of imported goods, entered on the
-  purchase form when the treatment is *Imported goods* (at most 20 characters, as the FTA field).
+  purchase form when the treatment is *Imported goods* (at most 20 characters, as the FTA field). Imports
+  under a customs suspension and their release into the UAE are listed too, each with its declaration
+  (test case 1, item 11; [TAX-FILING.md](TAX-FILING.md#imported-goods)).
 - A supplier credit note is negative; a supplier debit note (an extra invoice that raises an earlier
   one) is positive, like any purchase.
 
 The rows are the expenses the VAT return uses. The recoverable VAT (boxes 9 and 10 of the return) is
 part of the check, but it is not a FAF column: VATValueAED is the VAT on the document, including
-VAT that cannot be recovered.
+VAT that cannot be recovered. The Requirements Document has no field for the recoverable part or for
+partial exemption (test case 1, item 14), so the file is unchanged: the check adds the residual input
+tax the period's percentage recovers ([TAX-FILING.md](TAX-FILING.md#partial-exemption)) to the VAT the
+documents recover themselves, and the ledger table carries the `vat_recovery` entries (7260).
 
 ### 3. Supply listing
 
@@ -109,7 +114,7 @@ TransactionID (`T` plus the posting number), SourceDocumentID, SourceType, Debit
   | supplier credit notes | `AP Credit Note` |
   | payments received, money back from a supplier | `Cash Receipt` |
   | refunds, expenses paid later | `Cash Disbursement` |
-  | journals, revenue and costs spread over a period | `General Journal` |
+  | journals, revenue and costs spread over a period, partial exemption entries | `General Journal` |
   | bank | `Cash Book` |
   | stock | `Inventory` |
   | payroll | `Payroll` |
@@ -122,8 +127,11 @@ TransactionID (`T` plus the posting number), SourceDocumentID, SourceType, Debit
 | `SR` | standard rated (S) | standard rated |
 | `ZR` | zero rated (Z) | zero rated |
 | `EX` | exempt (E) | exempt |
-| `RC` | reverse charge (AE) | reverse charge, imports of goods |
-| `OS` | out of scope (O) | out of scope, other |
+| `RC` | reverse charge (AE) | reverse charge, imports of goods declared in the return |
+| `OS` | out of scope (O) | out of scope, other, goods under a customs suspension or in a designated zone (not imported for VAT yet, Executive Regulation Art. 47(1)) |
+
+Imported goods whose VAT was paid at customs are `SR`: an input tax paid like a standard-rated purchase and
+recovered in box 9 (RD Appendix 8: box 9 covers "other purchases for which VAT has been paid").
 
 ## Validation summary
 
@@ -132,7 +140,7 @@ The check and the download return the same summary:
 | Part | Reconciles when |
 | ---- | --------------- |
 | Supplies | The standard-rated, zero-rated and exempt net values in the file equal the return's boxes 1a–1g, 4 and 5, and the standard-rated VAT equals the VAT in boxes 1a–1g. |
-| Purchases | The recoverable VAT on the listed purchases equals boxes 9 and 10 of the return. |
+| Purchases | The recoverable VAT on the listed purchases, plus the residual input tax the period's partial exemption percentage recovers, equals boxes 9 and 10 of the return. |
 | Ledger | Debits equal credits, and every account's closing balance in the file equals the trial balance at the end of the period. |
 | File | The generated file, read back, follows Appendix 5: the start and end markers in order, the number of fields of every row, each value's data type (String[n] lengths, `DD-MM-YYYY` dates, Decimal[14,2] amounts, Long counts) and footer totals and counts that add up to the rows. |
 

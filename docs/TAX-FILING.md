@@ -60,10 +60,10 @@ filing reference stay encrypted.
 | 3 | Expenses with treatment *reverse charge* (imported services, domestic reverse-charge purchases): self-assessed VAT. |
 | 4 | Zero-rated (`Z`) sales. |
 | 5 | Exempt (`E`) sales. |
-| 6 | Expenses with treatment *import goods*. **The FTA prefills this from customs**; our figure is for reconciliation. |
+| 6 | Imported goods whose VAT you declare in the return (reverse charge). **The FTA prefills this from customs**; our figure is for reconciliation. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
 | 7 | Manual adjustment to imports. |
-| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment and private-use vehicles default to 0% recoverable). |
-| 10 | Recovery of the VAT in boxes 3 and 6. |
+| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment and private-use vehicles default to 0% recoverable), import VAT paid at customs, and the recovered part of residual input tax ([Partial exemption](#partial-exemption)). Adjustment column: your adjustment plus the yearly partial exemption correction. |
+| 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. |
 | 12–14 | Totals; box 14 = payable (negative = refundable, then box 15 asks whether to request a refund). |
 
 The **tax point** is the invoice's *date of supply* when set, otherwise the issue date. Out-of-scope
@@ -82,6 +82,111 @@ your adviser.
 | `customer_missing_trn` | Standard-rated sales to UAE businesses without a TRN on file. |
 | `einvoice_not_sent` | Invoices after 1 Jan 2027 not yet accepted by your e-invoicing provider. |
 | `domestic_reverse_charge_sales` | You made domestic reverse-charge supplies; check how to report them. |
+| `expense_recovery_percent_unknown` | Residual input tax, but no input tax attributed to only taxable or only exempt supplies (or no supplies, from 2028): the percentage cannot be worked out, so nothing of it is recovered this period; the yearly correction catches up. |
+| `expense_import_suspended` | Imports under a customs suspension or in a designated zone: no VAT yet; record the release when the goods enter the UAE. |
+
+## Partial exemption
+
+A company that also makes exempt supplies (residential rent, sales of residential buildings, bare land, local
+passenger transport, some financial services) recovers only the input tax that relates to its taxable supplies.
+Fiscenvo applies the standard method of the Executive Regulation (Cabinet Decision No. 52 of 2017, Art. 55 as
+replaced by Cabinet Decision No. 100 of 2024 and amended by No. 149 of 2026) and the FTA guide VATGIT1 "Input Tax
+Apportionment" (June 2023). Texts checked on 12 December 2026 against the consolidated versions the Ministry of
+Finance publishes; the Arabic text prevails.
+
+**Setting it up.** *Settings → Tax & filing → Input VAT recovery*: say that you make exempt supplies. From then on
+the purchase form asks what each purchase is used for:
+
+| Choice | Means | Input tax |
+| ------ | ----- | --------- |
+| Taxable supplies only (default) | Used only for supplies at 5% or 0% (Decree-Law Art. 54(1)) | Recovered in full (Art. 55(6)(a)) |
+| Exempt supplies only | Used only for exempt supplies | Not recovered: part of the cost (Art. 55(6)(b)) |
+| Both (shared costs) | Overheads used for both | Residual: recovered at the period's percentage (Art. 55(6)(c), (7)) |
+
+The *Recoverable VAT (%)* field still removes blocked input tax (Art. 53: entertainment, motor vehicles available for
+private use) first; blocked tax is in none of the three classes, as VATGIT1 says. A company without exempt supplies
+sees no change: every purchase stays "taxable".
+
+**The percentage (Art. 55(7), each VAT period, (8)).**
+
+- In force: input tax attributed to taxable supplies ÷ (that + input tax attributed to exempt supplies), "rounded to
+  the nearest whole number" (61.50 → 62, VATGIT1's example), times the residual input tax. Reverse-charge and import
+  VAT count by their attribution like any other input tax.
+- For tax years commencing after 1 October 2027 (Cabinet Decision No. 149 of 2026, footnote 39): taxable supplies
+  (standard-rated, zero-rated and domestic reverse-charge sales) ÷ all supplies (those plus exempt sales), leaving out
+  supplies of capital assets (disposal proceeds in the fixed asset register) and reverse-charge receipts, rounded the
+  same way. The switch follows each tax year's first day.
+- When it cannot be worked out (no attributed input tax, or no supplies on the 2028 basis), nothing of the residual tax
+  is recovered in that period and the check `expense_recovery_percent_unknown` says so; the yearly correction
+  catches up.
+
+The recovered residual tax goes into box 9 (standard-rated purchases, VAT paid at customs) and box 10 (reverse charge
+and imported goods); the amount column takes the same percentage of the net value.
+
+**The tax year (Art. 55(1)-(3)).** Worked out from the VAT calendar: quarterly periods ending in January, February or
+March end the tax year then (the stagger); monthly periods make up the calendar year.
+
+**The yearly correction (Art. 55(9)-(10)).** In the first return of the next tax year, Fiscenvo recalculates the
+percentage over the whole year and compares the residual tax recoverable at it with what the year's returns
+recovered. The difference goes in **box 9's adjustment column** (VATGIT1: "in the adjustments' column in its first VAT
+return of the following tax year"; the FTA "VAT User Guide | Returns" (2021) lists "end of year adjustments to the
+recoverable Tax" for the adjustment column of the expenses section). Neither names box 9 or 10: Fiscenvo uses box 9,
+the box of tax-invoiced expenses, since box 10 recovers reverse-charge VAT. Your own box 9 adjustment is added to it,
+never replaced. The return shows both calculations in the *Partial exemption* card.
+
+**FTA-approved percentage (Art. 55(13)-(18)).** In the same settings: the reference of the FTA notification, the
+percentage (a whole number), and the first (and, when it expires, last) day it applies.
+
+- *A fixed percentage based on last tax year* (Art. 55(16)): replaces each period's percentage; the yearly correction
+  still uses the standard method, since the clause is "without prejudice to Clauses 9, 10 and 11".
+- *Another method approved by the FTA* (Art. 55(13)-(14): floor space, transaction count, outputs, sector): the
+  percentage it gives applies to each period and Fiscenvo computes no yearly correction for those periods (VATGIT1: an
+  approved method is "applied ... as well as for the annual wash-up"). A method whose percentage changes each period
+  needs the difference entered in box 9's adjustment column.
+
+A change that would alter a filed VAT period or closed books is refused (`422 special.from: period_locked`).
+
+**Not computed:** the actual-use adjustment of Art. 55(11) (more than AED 250,000 a year between the standard result
+and actual use) needs an actual-use method; the card reminds you to enter it in box 9's adjustment. The tax-year ends
+of Art. 55(4)-(5) (deregistration, joining or leaving a tax group, years the FTA sets), the capital assets scheme, and
+the year's periods filed before you used Fiscenvo are not included in the correction.
+
+**Ledger.** Residual input tax is debited to 1300 with the purchase; at the end of each VAT period the part not
+recovered moves to **7260 Input VAT not recovered (partial exemption)**, a cost. The yearly correction posts the
+difference between 1300 and 7260 on the first day of the next tax year, once the year has ended. Input tax of
+purchases used only for exempt supplies is part of the purchase's own cost ([LEDGER.md](LEDGER.md)).
+
+## Imported goods
+
+For *Imported goods (customs)* the purchase form asks how the import VAT is met. Decree-Law Art. 48(1) (as amended
+by Decree-Law No. 16 of 2025: no self-invoice), 49 and 50-51; Executive Regulation Art. 47, 48, 50 and 51.
+
+| Choice | When | VAT 201 | Ledger | FAF code |
+| ------ | ---- | ------- | ------ | -------- |
+| Declared in the return (reverse charge, default) | A registered importer meeting the conditions of Executive Regulation Art. 48(1) | Box 6 (FTA-prefilled from customs) and box 10 | VAT owed to the FTA (2100) and recovered (1300); the supplier is paid the net | `RC` |
+| Paid at customs | Not registered at import, Art. 48(1) not met, or goods going on to another GCC state (Decree-Law Art. 48(2)): the VAT is paid "before these Goods may be released" (Art. 50(1)) | Box 9 (see below); not box 6 | The VAT is paid with the goods and recovered (1300) | `SR` |
+| Customs suspension or designated zone | Temporary admission, customs warehouse, transit, goods to be re-exported by the same person, or goods brought into a designated zone: "not treated as imported" (Art. 47(1)) | None: VAT must be 0 | Cost only | `OS` |
+
+**Release.** When goods under a suspension, or from a designated zone, enter the UAE they are imported then
+(Decree-Law Art. 25(4): the date of import under the Customs Legislation). Record the release declaration as another
+imported-goods purchase, dated on the release, with its VAT treatment, and tick **Released from a customs suspension
+or a designated zone**: enter the value for VAT (customs value plus duty and excise, Decree-Law Art. 35(1)) and the
+VAT. It books only the VAT; the goods' cost was booked on arrival. Goods in a designated zone that the owner consumes
+or that go missing are imported too (Executive Regulation Art. 51(9)): record them the same way. Re-exported goods
+under a suspension never meet VAT; their export sale is reported as usual.
+
+**Judgement calls.** No FTA text names the box for import VAT paid at customs. Fiscenvo uses box 9, as public
+clarification VATP012 does for the statement of VAT an import agent paid ("can be recovered via Box 9"). Goods under a
+suspension carry the FAF code `OS` (not imported for VAT yet), VAT paid at customs `SR` (RD Appendix 8: box 9 covers
+"other purchases for which VAT has been paid"). Excise designated-zone stock (*Inventory*, [EXCISE.md](EXCISE.md)) books
+excise only; VAT on the same goods is recorded here, and the two taxes stay separate.
+
+### Settings API
+
+| Method | Path | Who | Body / result |
+| ------ | ---- | --- | ------------- |
+| GET | `/api/companies/:cid/tax-settings/recovery` | members with Tax access | `{ exempt_supplies, special: null \| { kind: "specified" \| "alternative", reference, percent, from, until } }` |
+| PUT | `/api/companies/:cid/tax-settings/recovery` | admin (API tokens: `full`) | the same; `422` field errors (`special.percent` a whole number 0-100, `special.from` the 1st of a month, `period_locked`); the change is kept in the tax settings history and audited as `tax.recovery_updated` |
 
 ## Review workflow
 

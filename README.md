@@ -107,6 +107,12 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 
 - **Expenses** with the correct input-VAT treatment: standard, zero, exempt, out of scope, reverse charge
   and imports. Blocked input tax (entertainment, private vehicles) defaults to 0% recoverable.
+- **Imported goods by customs treatment**: VAT declared in the return (reverse charge), paid at customs, or
+  suspended in a customs warehouse, transit or a designated zone until the goods are released into the UAE
+  ([details](docs/TAX-FILING.md#imported-goods)).
+- **Partial exemption** for companies with exempt supplies: each purchase says what it is used for, the VAT return
+  computes the recovery percentage per period and the yearly correction (Executive Regulation Art. 55), and an
+  FTA-approved percentage can replace it ([details](docs/TAX-FILING.md#partial-exemption)).
 - **Receipt scanning on the device.** A photo of a receipt fills the expense form: supplier, TRN, date, number,
   net amount, VAT, category and VAT treatment, with 5% and net + VAT = total checks.
   - Open-source OCR (Tesseract.js) runs in the browser, plus Chrome's built-in AI when it is available.

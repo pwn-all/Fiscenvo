@@ -107,8 +107,9 @@ The claim shows, per receipt, whether its VAT is recoverable before it is submit
 
 - The VAT return warns as usual: `expense_missing_trn` cannot happen, because a receipt without a TRN
   never recovers.
-- Not modelled: partial exemption (input tax apportionment), and the 6-month payment condition of
-  Art. 55. Change the booked expense when they apply.
+- Receipts are booked as used for taxable supplies. For a company with exempt supplies, change the booked
+  expense's *used for* ([TAX-FILING.md](TAX-FILING.md#partial-exemption)). Not modelled: the 6-month payment
+  condition of Art. 55; change the booked expense when it applies.
 
 ## Approval and booking
 

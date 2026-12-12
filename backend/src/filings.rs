@@ -24,7 +24,7 @@ use crate::error::{AppError, AppResult};
 use crate::expenses::{self, StoredExpense};
 use crate::invoices::{self, Stored};
 use crate::validate::{self as v, Errors, Input};
-use crate::{AppState, asp, corporate_tax, excise, ledger, mail, qfzp, rfc3339, transfer_pricing};
+use crate::{AppState, asp, corporate_tax, excise, ledger, mail, qfzp, recovery, rfc3339, transfer_pricing};
 
 // ---------------------------------------------------------------------------
 // Calendar
@@ -34,12 +34,12 @@ fn month_index(d: Date) -> i32 {
     d.year() * 12 + d.month() as i32 - 1
 }
 
-fn first_of(index: i32) -> Date {
+pub(crate) fn first_of(index: i32) -> Date {
     let month = Month::try_from((index.rem_euclid(12) + 1) as u8).expect("1..=12");
     Date::from_calendar_date(index.div_euclid(12), month, 1).expect("valid date")
 }
 
-fn last_of(index: i32) -> Date {
+pub(crate) fn last_of(index: i32) -> Date {
     first_of(index + 1) - Duration::days(1)
 }
 
@@ -257,18 +257,25 @@ struct Inputs {
     expenses: Vec<StoredExpense>,
     /// Expenses dated in the period that still wait for approval (not counted).
     pending: Vec<Uuid>,
+    /// Issued invoices of other periods (the wash-up of a tax year reads them).
+    others: Vec<Stored>,
+    /// Input tax apportionment (VAT returns of a company with exempt supplies; `vat_inputs`). Boxed: these inputs
+    /// live in futures the assistant and MCP nest deeply.
+    recovery: Option<Box<recovery::Figures>>,
 }
 
 async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
     let all = invoices::load_all(st, ctx).await?;
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
-    let (mut invoices, mut drafts) = (Vec::new(), Vec::new());
+    let (mut invoices, mut drafts, mut others) = (Vec::new(), Vec::new(), Vec::new());
     for s in all {
         if s.imported.is_some() {
             continue; // reported in the previous app's returns (docs/MIGRATION.md)
         }
         if s.status == "issued" && in_period(&s) {
             invoices.push(s);
+        } else if s.status == "issued" {
+            others.push(s);
         } else if s.status == "draft"
             && v::parse_date(&s.doc.input.issue_date).is_some_and(|d| d >= p.start && d <= p.end)
         {
@@ -278,7 +285,21 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
     let mut expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
     expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
     let pending = expenses::pending_ids(st, ctx, p.start, p.end).await?;
-    Ok(Inputs { invoices, drafts, expenses, pending })
+    Ok(Inputs { invoices, drafts, expenses, pending, others, recovery: None })
+}
+
+/// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up).
+async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
+    let mut inp = inputs(st, ctx, p).await?;
+    let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(inp) };
+    let s = recovery::load(st, ctx).await?;
+    let from = p.start.previous_day().map_or(p.start, |d| recovery::tax_year(&cal, d).0);
+    let expenses = expenses::load_range(st, ctx, Some(from), Some(p.end)).await?;
+    let disposals = ledger::capital_disposals(st, ctx).await?;
+    let invoices = inp.invoices.iter().chain(&inp.others).collect();
+    let docs = recovery::Docs { invoices, expenses: &expenses, disposals: &disposals };
+    inp.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
+    Ok(inp)
 }
 
 /// The documents and VAT figures a return for `[start, end]` uses, so other exports (the FTA Audit
@@ -292,7 +313,7 @@ pub(crate) struct VatSnapshot {
 }
 
 pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<VatSnapshot> {
-    let inp = inputs(st, ctx, &Period { start, end, due: end }).await?;
+    let inp = Box::pin(vat_inputs(st, ctx, &Period { start, end, due: end })).await?;
     let (figures, _) = vat_figures(&ctx.profile(&st.db).await?, &inp, &BTreeMap::new(), false);
     Ok(VatSnapshot {
         drafts: inp.drafts.len(),
@@ -332,22 +353,34 @@ fn vat_figures(
         }
     }
     for e in &inp.expenses {
-        let t = e.data.totals();
-        let share = e.data.recoverable_percent / Decimal::ONE_HUNDRED;
-        match e.data.treatment.as_str() {
-            "standard" if !t.recoverable_vat_aed.is_zero() => {
-                add("9", round2(t.net_aed * share), t.recoverable_vat_aed)
+        let (d, t) = (&e.data, e.data.totals());
+        // The input tax this document recovers itself; residual input tax is added below at the period's percentage.
+        let direct =
+            if d.attribution == "taxable" { d.recoverable_percent / Decimal::ONE_HUNDRED } else { Decimal::ZERO };
+        match (d.treatment.as_str(), d.customs.as_str()) {
+            // Import VAT paid at customs is recovered like VAT on a tax invoice: no FTA text names its box; box 9 follows
+            // VATP012, where the statement of VAT paid at import is "recovered via Box 9".
+            ("standard", _) | ("import_goods", "paid_at_customs") if !t.recoverable_vat_aed.is_zero() => {
+                add("9", round2(t.net_aed * direct), t.recoverable_vat_aed)
             }
-            "reverse_charge" => {
+            ("reverse_charge", _) => {
                 add("3", t.net_aed, t.vat_aed);
-                add("10", round2(t.net_aed * share), t.recoverable_vat_aed);
+                add("10", round2(t.net_aed * direct), t.recoverable_vat_aed);
             }
-            "import_goods" => {
+            // A registered importer's reverse charge (Decree-Law Art. 48(1); Executive Regulation Art. 48(1)).
+            ("import_goods", "reverse_charge") => {
                 add("6", t.net_aed, t.vat_aed);
-                add("10", round2(t.net_aed * share), t.recoverable_vat_aed);
+                add("10", round2(t.net_aed * direct), t.recoverable_vat_aed);
             }
+            // Goods under a customs suspension or in a designated zone are not imported yet (Executive Regulation
+            // Art. 47(1)): no VAT until their release is recorded as an import.
             _ => {}
         }
+    }
+    if let Some(r) = &inp.recovery {
+        let (net9, vat9, net10, vat10) = r.period.boxes();
+        add("9", net9, vat9);
+        add("10", net10, vat10);
     }
 
     let a = |b: &str| adj.get(b).copied().unwrap_or_else(zero);
@@ -374,9 +407,11 @@ fn vat_figures(
     out_vat += a("7");
     push("8", Some(out_amount), Some(out_vat), Some(out_adj));
     let (in9, in10) = (get("9"), get("10"));
-    push("9", Some(in9.0), Some(in9.1), Some(a("9")));
+    // The partial exemption wash-up goes in box 9's adjustment column (VATGIT1; Executive Regulation Art. 55(9)-(10)).
+    let wash_up = inp.recovery.as_ref().and_then(|r| r.annual.as_ref()).map_or_else(zero, |w| w.adjustment);
+    push("9", Some(in9.0), Some(in9.1), Some(a("9") + wash_up));
     push("10", Some(in10.0), Some(in10.1), Some(a("10")));
-    let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + a("10"));
+    let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + wash_up + a("10"));
     push("11", Some(in_amount), Some(in_vat), Some(in_adj));
     let due = out_vat + out_adj;
     let recoverable = in_vat + in_adj;
@@ -393,7 +428,9 @@ fn vat_figures(
         "expense_missing_trn",
         "error",
         std_exp()
-            .filter(|e| e.data.supplier_trn.is_none() && !e.data.totals().recoverable_vat_aed.is_zero())
+            .filter(|e| {
+                e.data.supplier_trn.is_none() && !e.data.claimable_vat_aed().is_zero() && e.data.attribution != "exempt"
+            })
             .map(|e| e.id.to_string())
             .collect(),
     );
@@ -414,7 +451,8 @@ fn vat_figures(
             .iter()
             .filter(|e| {
                 ["entertainment", "vehicles"].contains(&e.data.category.as_str())
-                    && !e.data.totals().recoverable_vat_aed.is_zero()
+                    && !e.data.claimable_vat_aed().is_zero()
+                    && e.data.attribution != "exempt"
             })
             .map(|e| e.id.to_string())
             .collect(),
@@ -454,8 +492,16 @@ fn vat_figures(
     if !rc_sales.is_zero() {
         check(&mut checks, "domestic_reverse_charge_sales", "info", vec![rc_sales.to_string()]);
     }
+    let ids =
+        |f: &dyn Fn(&StoredExpense) -> bool| inp.expenses.iter().filter(|e| f(e)).map(|e| e.id.to_string()).collect();
+    if inp.recovery.as_ref().is_some_and(|r| !r.period.computed) {
+        let residual = ids(&|e| !e.data.totals().residual_vat_aed.is_zero());
+        check(&mut checks, "expense_recovery_percent_unknown", "warning", residual);
+    }
+    let suspended = ids(&|e| e.data.treatment == "import_goods" && e.data.customs == "suspended");
+    check(&mut checks, "expense_import_suspended", "info", suspended);
 
-    let figures = json!({
+    let mut figures = json!({
         "emirate": emirate,
         "boxes": boxes.iter().map(|b| json!({ "box": b.box_id, "amount": b.amount, "vat": b.vat, "adjustment": b.adjustment })).collect::<Vec<_>>(),
         "payable": due - recoverable,
@@ -467,6 +513,9 @@ fn vat_figures(
         },
         "reverse_charge_sales": rc_sales,
     });
+    if let Some(r) = &inp.recovery {
+        figures["recovery"] = json!(r);
+    }
     (figures, checks)
 }
 
@@ -838,7 +887,12 @@ async fn save(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
 }
 
 async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, Vec<Check>, Inputs)> {
-    let inp = inputs(st, ctx, &f.period).await?;
+    // Boxed: the assistant and MCP reach this deep inside their own futures.
+    let inp = if f.kind == "vat" {
+        Box::pin(vat_inputs(st, ctx, &f.period)).await?
+    } else {
+        inputs(st, ctx, &f.period).await?
+    };
     let (fig, checks) = match f.kind.as_str() {
         "vat" => vat_figures(&ctx.profile(&st.db).await?, &inp, &f.data.adjustments, f.data.refund_requested),
         "excise" => excise::figures(st, ctx, &f.period, &f.data.adjustments).await?,

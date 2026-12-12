@@ -41,6 +41,14 @@ pub const DEDUCTIBILITY: [&str; 12] = [
     "pension",
 ];
 pub const TREATMENTS: [&str; 6] = ["standard", "zero", "exempt", "out_of_scope", "reverse_charge", "import_goods"];
+/// What the input tax of a purchase is used for (Executive Regulation Art. 55, docs/TAX-FILING.md "Partial
+/// exemption"): only taxable supplies (recoverable), only exempt supplies (not recoverable), or both
+/// (residual: recovered at the period's recovery ratio).
+pub const ATTRIBUTIONS: [&str; 3] = ["taxable", "exempt", "residual"];
+/// How imported goods meet import VAT (docs/TAX-FILING.md "Imported goods"): a registered importer accounts for
+/// it in the return (reverse charge), it was paid at customs, or the goods are under a customs suspension or in a
+/// designated zone and no VAT is due until they are released into the UAE.
+pub const CUSTOMS: [&str; 3] = ["reverse_charge", "paid_at_customs", "suspended"];
 pub const CATEGORIES: [&str; 14] = [
     "cost_of_sales",
     // Digital tax stamps for excise goods: capitalised into stock when a stamp range carries their cost.
@@ -103,6 +111,13 @@ pub struct ExpenseData {
     pub original_document: Option<String>,
     /// Customs declaration (import permit) number of imported goods, for the FAF (`PermitNo`).
     pub permit_no: Option<String>,
+    /// `ATTRIBUTIONS`: "taxable" unless the company makes exempt supplies.
+    pub attribution: String,
+    /// Imported goods only, `CUSTOMS`.
+    pub customs: String,
+    /// Imported goods released from a customs suspension or a designated zone: their cost was booked when they
+    /// arrived (`customs: suspended`), so this entry books only the import VAT now due.
+    pub customs_release: bool,
     /// Project the cost belongs to (project profitability, re-billing).
     pub project_id: Option<Uuid>,
 }
@@ -137,6 +152,9 @@ impl Default for ExpenseData {
             debit_note: false,
             original_document: None,
             permit_no: None,
+            attribution: "taxable".into(),
+            customs: "reverse_charge".into(),
+            customs_release: false,
             project_id: None,
         }
     }
@@ -146,7 +164,10 @@ impl Default for ExpenseData {
 pub struct ExpenseTotals {
     pub net_aed: Decimal,
     pub vat_aed: Decimal,
+    /// Input tax recovered from this document alone (used only for taxable supplies).
     pub recoverable_vat_aed: Decimal,
+    /// Residual input tax: recovered at the VAT period's recovery ratio, in the return (`recovery.rs`).
+    pub residual_vat_aed: Decimal,
     pub total_aed: Decimal,
 }
 
@@ -155,23 +176,47 @@ impl ExpenseData {
         if self.currency == "AED" { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
     }
 
-    /// Input VAT that can be claimed: only on taxable purchases, scaled by the recoverable share.
+    /// Input VAT that can be claimed: only on taxable purchases, scaled by the recoverable share. Goods under a
+    /// customs suspension carry no VAT yet.
     pub fn claims_vat(&self) -> bool {
-        matches!(self.treatment.as_str(), "standard" | "reverse_charge" | "import_goods")
+        match self.treatment.as_str() {
+            "standard" | "reverse_charge" => true,
+            "import_goods" => self.customs != "suspended",
+            _ => false,
+        }
+    }
+
+    /// Import VAT the company itself accounts for in the return (reverse charge): owed to the FTA, not paid.
+    pub fn self_assessed(&self) -> bool {
+        self.treatment == "reverse_charge" || (self.treatment == "import_goods" && self.customs == "reverse_charge")
+    }
+
+    /// Input VAT in AED before it is attributed: blocked input tax (Executive Regulation Art. 53) is the share
+    /// `recoverable_percent` leaves out.
+    pub fn claimable_vat_aed(&self) -> Decimal {
+        let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+        if self.claims_vat() {
+            round2(sign * round2(self.vat_amount * self.fx()) * self.recoverable_percent / Decimal::ONE_HUNDRED)
+        } else {
+            round2(Decimal::ZERO)
+        }
     }
 
     pub fn totals(&self) -> ExpenseTotals {
         let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         let net_aed = sign * round2(self.net_amount * self.fx());
         let vat_aed = sign * round2(self.vat_amount * self.fx());
-        let recoverable_vat_aed = if self.claims_vat() {
-            round2(vat_aed * self.recoverable_percent / Decimal::ONE_HUNDRED)
-        } else {
-            round2(Decimal::ZERO)
+        let claimable = self.claimable_vat_aed();
+        let (recoverable_vat_aed, residual_vat_aed) = match self.attribution.as_str() {
+            "exempt" => (round2(Decimal::ZERO), round2(Decimal::ZERO)),
+            "residual" => (round2(Decimal::ZERO), claimable),
+            _ => (claimable, round2(Decimal::ZERO)),
         };
-        // Self-assessed VAT (reverse charge, imports) is not paid to the supplier.
-        let total_aed = if self.treatment == "standard" { net_aed + vat_aed } else { net_aed };
-        ExpenseTotals { net_aed, vat_aed, recoverable_vat_aed, total_aed }
+        // Self-assessed VAT is not paid to the supplier; VAT paid at customs is paid with the goods. A release
+        // from a customs suspension pays no goods again, only VAT paid at customs.
+        let paid_vat = if self.self_assessed() || !self.claims_vat() { round2(Decimal::ZERO) } else { vat_aed };
+        let total_aed = if self.customs_release { paid_vat } else { net_aed + paid_vat };
+        ExpenseTotals { net_aed, vat_aed, recoverable_vat_aed, residual_vat_aed, total_aed }
     }
 
     pub fn normalize(&mut self) {
@@ -189,6 +234,10 @@ impl ExpenseData {
         }
         if self.treatment != "import_goods" {
             self.permit_no = None;
+            self.customs = "reverse_charge".into();
+        }
+        if self.treatment != "import_goods" || self.customs == "suspended" {
+            self.customs_release = false;
         }
         for s in [&mut self.original_document, &mut self.permit_no] {
             *s = s.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
@@ -232,6 +281,15 @@ impl ExpenseData {
         }
         if !TREATMENTS.contains(&self.treatment.as_str()) {
             e.add("treatment", "invalid");
+        }
+        if !ATTRIBUTIONS.contains(&self.attribution.as_str()) {
+            e.add("attribution", "invalid");
+        }
+        if !CUSTOMS.contains(&self.customs.as_str()) {
+            e.add("customs", "invalid");
+        }
+        if self.customs_release && (self.capitalize || self.service_start.is_some()) {
+            e.add("customs_release", "invalid"); // only VAT is booked: there is no cost to capitalise or spread
         }
         if !v::is_currency(&self.currency) {
             e.add("currency", "invalid");
@@ -941,6 +999,7 @@ mod tests {
                 net_aed: d("1000.00"),
                 vat_aed: d("50.00"),
                 recoverable_vat_aed: d("50.00"),
+                residual_vat_aed: d("0.00"),
                 total_aed: d("1050.00")
             }
         );
@@ -952,6 +1011,58 @@ mod tests {
         e.exchange_rate = Some(d("3.6725"));
         let t = e.totals();
         assert_eq!((t.net_aed, t.vat_aed, t.total_aed), (d("3672.50"), d("183.63"), d("3672.50")));
+    }
+
+    #[test]
+    fn attribution_splits_input_tax_after_the_blocked_share() {
+        let mut e = ExpenseData {
+            net_amount: d("1000"),
+            vat_amount: d("50"),
+            recoverable_percent: d("60"),
+            ..Default::default()
+        };
+        let split =
+            |e: &ExpenseData| (e.totals().recoverable_vat_aed, e.totals().residual_vat_aed, e.claimable_vat_aed());
+        assert_eq!(split(&e), (d("30.00"), d("0.00"), d("30.00")));
+        e.attribution = "residual".into();
+        assert_eq!(split(&e), (d("0.00"), d("30.00"), d("30.00")));
+        e.attribution = "exempt".into();
+        assert_eq!(split(&e), (d("0.00"), d("0.00"), d("30.00")));
+        e.credit_note = true;
+        assert_eq!(e.claimable_vat_aed(), d("-30.00"));
+    }
+
+    #[test]
+    fn imported_goods_by_customs_treatment() {
+        let import = |customs: &str, release: bool| ExpenseData {
+            treatment: "import_goods".into(),
+            customs: customs.into(),
+            customs_release: release,
+            net_amount: d("1000"),
+            vat_amount: if customs == "suspended" { d("0") } else { d("50") },
+            ..Default::default()
+        };
+        let money = |e: &ExpenseData| (e.self_assessed(), e.claims_vat(), e.totals().total_aed);
+        assert_eq!(
+            money(&import("reverse_charge", false)),
+            (true, true, d("1000.00")),
+            "VAT owed to the FTA, not paid"
+        );
+        assert_eq!(money(&import("paid_at_customs", false)), (false, true, d("1050.00")), "VAT paid with the goods");
+        assert_eq!(money(&import("suspended", false)), (false, false, d("1000.00")));
+        assert_eq!(money(&import("reverse_charge", true)), (true, true, d("0.00")), "a release pays nothing");
+        assert_eq!(money(&import("paid_at_customs", true)), (false, true, d("50.00")), "a release pays the VAT only");
+        let with_vat = ExpenseData {
+            vat_amount: d("50"),
+            date: "2026-11-02".into(),
+            supplier_name: "Shanghai Co".into(),
+            description: "Goods".into(),
+            ..import("suspended", false)
+        };
+        assert!(with_vat.validate().is_err(), "goods under suspension carry no VAT yet");
+        let mut other = ExpenseData { customs: "suspended".into(), customs_release: true, ..Default::default() };
+        other.normalize();
+        assert_eq!((other.customs.as_str(), other.customs_release), ("reverse_charge", false), "only imported goods");
     }
 
     #[test]

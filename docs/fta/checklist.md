@@ -434,15 +434,24 @@ the numbers used elsewhere stay valid.
 14. **Test data (2.2, 2.4, Section 3).** The FTA's test data and desired FAF have not been received, so
     "identical to the desired output" cannot be confirmed, and the required FAF copy cannot be attached
     yet.
-15. **Arabic manual.** Sections 2.1, 4.5, 5.2, 5.3, 8, 9, 10 and 14.5 of the English manual were
-    corrected on 12 December 2026 (password history, debit notes, permit numbers, the Excise FAF, the
-    file check, amendment history, the wider period lock). The Arabic manual still has the earlier text
+15. **Arabic manual.** Sections 2.1, 4.5, 5.2, 5.3, 5.7, 6.2, 6.4, 6.8, 8, 9, 10 and 14.5 of the English
+    manual were corrected or added on 12 December 2026 (password history, debit notes, permit numbers,
+    imported goods by customs treatment, partial exemption, the Excise FAF, the file check, amendment
+    history, the wider period lock). The Arabic manual still has the earlier text
     there and must be translated again (DeepL, then terminology review) before the manual is sent.
-16. **Partial exemption (test case 1, item 14).** The recoverable share of input tax is entered per
-    purchase as a percentage. Fiscenvo does not compute the partial exemption ratio or the annual
-    adjustment (Executive Regulation Art. 55).
-17. **Imports under suspension or VAT deferment (test case 1, item 11).** Imports of goods are recorded
-    with their customs declaration number and VAT; there is no separate treatment for imports under
-    customs suspension or a deferment scheme.
+16. *Closed 12 December 2026:* partial exemption (test case 1, item 14). Each purchase says what its
+    input tax is used for (taxable, exempt or both); the VAT return computes the standard-method
+    percentage per period (Executive Regulation Art. 55(6)-(8) as amended by Cabinet Decisions 100/2024
+    and 149/2026: input-tax based now, supplies based for tax years commencing after 1 October 2027),
+    the yearly correction in box 9's adjustment column (Art. 55(9)-(10)), an FTA-approved percentage
+    (Art. 55(13)-(18)), and the ledger entries (7260). Left: the actual-use adjustment of Art. 55(11)
+    and the capital assets scheme are entered by hand; the tax-year ends of Art. 55(4)-(5) are not
+    modelled ([TAX-FILING.md](../TAX-FILING.md#partial-exemption)).
+17. *Closed 12 December 2026:* imports under suspension or VAT deferment (test case 1, item 11).
+    Imported goods are recorded as declared in the return (the reverse charge that replaced the 2017
+    "deferment scheme", boxes 6 and 10), paid at customs (box 9), or under a customs suspension or in a
+    designated zone (no VAT, Executive Regulation Art. 47(1)), with their release into the UAE as a
+    VAT-only entry ([TAX-FILING.md](../TAX-FILING.md#imported-goods)). Left: no FTA text names the box
+    for import VAT paid at customs; box 9 follows public clarification VATP012.
 18. **Password change on first logon (2.14).** Answered "Not applicable" because no flow assigns a
     password to another user; a reviewer expecting a forced change may ask about it.

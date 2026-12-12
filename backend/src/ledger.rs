@@ -79,6 +79,8 @@ pub mod acct {
     pub const BANK_CHARGES: &str = "7100";
     pub const DEPRECIATION: &str = "7200";
     pub const CAPITAL_PURCHASES: &str = "7250";
+    /// Residual input VAT the partial exemption percentage does not recover (`recovery.rs`).
+    pub const VAT_NOT_RECOVERED: &str = "7260";
     pub const FX_DIFFERENCES: &str = "7300";
     /// Differences between counted and expected cash when a register session closes (docs/POS.md).
     pub const CASH_OVER_SHORT: &str = "7350";
@@ -140,6 +142,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::BANK_CHARGES, "Bank charges", AccountType::Expense),
     (acct::DEPRECIATION, "Depreciation", AccountType::Expense),
     (acct::CAPITAL_PURCHASES, "Capital purchases expensed (cash basis)", AccountType::Expense),
+    (acct::VAT_NOT_RECOVERED, "Input VAT not recovered (partial exemption)", AccountType::Expense),
     (acct::FX_DIFFERENCES, "Exchange differences", AccountType::Expense),
     (acct::CASH_OVER_SHORT, "Cash over and short", AccountType::Expense),
     (acct::OTHER_EXPENSES, "Other expenses", AccountType::Expense),
@@ -590,10 +593,12 @@ fn paid_from(method: Option<&str>) -> &'static str {
     }
 }
 
-/// Cost of an expense in AED: net plus the VAT that cannot be recovered.
+/// Cost of an expense in AED: net plus the VAT that cannot be recovered. Residual input tax waits in 1300 until
+/// the VAT period's apportionment (`recovery::postings`); a release from customs suspension adds no goods again.
 pub fn expense_cost(e: &StoredExpense) -> Decimal {
     let t = e.data.totals();
-    t.net_aed + t.vat_aed - t.recoverable_vat_aed
+    let goods = if e.data.customs_release { Decimal::ZERO } else { t.net_aed };
+    goods + t.vat_aed - t.recoverable_vat_aed - t.residual_vat_aed
 }
 
 pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
@@ -650,12 +655,10 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     let reference = d.document_number.clone().unwrap_or_default();
     let memo = format!("{}: {}", d.supplier_name, d.description);
     let money = paid_from(d.payment_method.as_deref());
-    let reverse_charge = matches!(d.treatment.as_str(), "reverse_charge" | "import_goods");
-    // Self-assessed VAT is owed to the FTA, not paid to the supplier.
-    let (self_assessed, to_pay) =
-        if reverse_charge { (t.vat_aed, t.net_aed) } else { (Decimal::ZERO, t.net_aed + t.vat_aed) };
+    // Self-assessed VAT is owed to the FTA, not paid to the supplier (`total_aed` leaves it out).
+    let (self_assessed, to_pay) = (if d.self_assessed() { t.vat_aed } else { Decimal::ZERO }, t.total_aed);
     let mut lines = vec![
-        PostLine::debit(acct::VAT_INPUT, t.recoverable_vat_aed),
+        PostLine::debit(acct::VAT_INPUT, t.recoverable_vat_aed + t.residual_vat_aed),
         PostLine::credit(acct::VAT_OUTPUT, self_assessed),
     ];
     if basis == Basis::Cash {
@@ -868,6 +871,15 @@ async fn load_assets(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredAss
         .collect()
 }
 
+/// Capital assets sold, `(date, proceeds)` (the supplies-based recovery percentage leaves them out, `recovery.rs`).
+fn disposals(stored: &[StoredAsset]) -> Vec<(Date, Decimal)> {
+    stored.iter().filter_map(|s| Some((opt_day(&s.data.disposed)?, s.data.proceeds.unwrap_or_default()))).collect()
+}
+
+pub(crate) async fn capital_disposals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Date, Decimal)>> {
+    Ok(disposals(&load_assets(st, ctx).await?))
+}
+
 /// The register: manual assets plus every capitalised expense (with its overlay, if any).
 fn assets(stored: &[StoredAsset], expenses: &[StoredExpense]) -> Vec<Asset> {
     let mut out: Vec<Asset> =
@@ -1056,6 +1068,8 @@ pub struct Sources {
     journals: Vec<Journal>,
     /// Module postings with the only basis each belongs to (`None`: both).
     module: Vec<(Option<Basis>, Posting)>,
+    /// The VAT calendar and input tax apportionment settings, when the calendar is set (`recovery::postings`).
+    recovery: Option<Box<(crate::filings::Settings, crate::recovery::Settings)>>,
 }
 
 pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
@@ -1065,6 +1079,14 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
         assets: load_assets(st, ctx).await?,
         journals: load_journals(st, ctx).await?,
         module: registry::module_postings(st, ctx).await?,
+        // Boxed: the books are loaded deep inside the assistant's and MCP's own futures.
+        recovery: Box::pin(async {
+            match crate::filings::settings(&st.db, ctx.id).await? {
+                Some(cal) => Ok::<_, AppError>(Some(Box::new((cal, crate::recovery::load(st, ctx).await?)))),
+                None => Ok(None),
+            }
+        })
+        .await?,
     })
 }
 
@@ -1075,6 +1097,12 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     out.extend(assets(&src.assets, &src.expenses).iter().flat_map(|a| asset_postings(a, basis)));
     out.extend(src.journals.iter().filter_map(journal_posting));
     out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
+    if let Some((cal, s)) = src.recovery.as_deref() {
+        let disposals = disposals(&src.assets);
+        let invoices = src.invoices.iter().collect();
+        let docs = crate::recovery::Docs { invoices, expenses: &src.expenses, disposals: &disposals };
+        out.extend(crate::recovery::postings(s, cal, &docs, crate::filings::today()));
+    }
     out.sort_by_key(|p| p.date);
     if basis == Basis::Cash {
         cash_gratuity(&mut out);
@@ -2854,7 +2882,7 @@ mod tests {
     }
 
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {
-        Sources { invoices, expenses, assets: vec![], journals: vec![], module: vec![] }
+        Sources { invoices, expenses, assets: vec![], journals: vec![], module: vec![], recovery: None }
     }
 
     #[test]

@@ -134,7 +134,9 @@ export function sumAmounts(values: (string | null | undefined)[]): string {
 	return fmtCents(values.reduce((acc, v) => acc + round2(parseDec(v) ?? ZERO), 0n));
 }
 
-/** Suggested VAT for a purchase: 5% when charged or self-assessed (reverse charge, imports), otherwise 0. */
-export function suggestVat(net: string, treatment: string): string {
-	return ['standard', 'reverse_charge', 'import_goods'].includes(treatment) ? percentOf(net, 5) : '0.00';
+/** Suggested VAT for a purchase: 5% when charged or self-assessed (reverse charge, imports), otherwise 0. Goods
+ * under a customs suspension carry no VAT until released. */
+export function suggestVat(net: string, treatment: string, customs = 'reverse_charge'): string {
+	const vat = ['standard', 'reverse_charge', 'import_goods'].includes(treatment) && !(treatment === 'import_goods' && customs === 'suspended');
+	return vat ? percentOf(net, 5) : '0.00';
 }
