@@ -1824,11 +1824,33 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         crate::payments::ensure_refunds_covered(&inv)?;
         payments.push((l.id, pid));
     }
+    let paid: Vec<&Link> = links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())).collect();
+    // The expenses' payments go back (date, account): no entry of a closed period may change.
+    for l in &paid {
+        let now = match expenses::load_one(st, ctx, l.id).await {
+            Ok(e) => e,
+            Err(AppError::Api { code: "not_found", .. }) => continue, // in the trash: it posts nothing
+            Err(e) => return Err(e),
+        };
+        let mut back = now.clone();
+        let p = l.before.clone().unwrap_or_default();
+        (back.data.paid_at, back.data.payment_method, back.data.paid_account) = (p.at, p.method, p.account);
+        let entries = |e: &expenses::StoredExpense| -> std::collections::BTreeSet<(Date, &'static str, String)> {
+            [ledger::Basis::Accrual, ledger::Basis::Cash]
+                .into_iter()
+                .flat_map(|b| ledger::expense_postings(e, b))
+                .map(|p| (p.date, p.source, format!("{:?}", p.lines)))
+                .collect()
+        };
+        let (old, new) = (entries(&now), entries(&back));
+        let changed: Vec<Date> = old.symmetric_difference(&new).map(|e| e.0).collect();
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed).await?;
+    }
     let claims: Vec<Uuid> = links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
     if !claims.is_empty() {
         crate::claims::settle_bank(st, ctx, &claims, line, None).await?;
     }
-    for l in links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())) {
+    for l in paid {
         match expenses::set_paid(st, ctx, l.id, l.before.clone().unwrap_or_default(), true).await {
             Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill purged from the trash
             Err(e) => return Err(e),

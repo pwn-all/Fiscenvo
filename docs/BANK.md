@@ -154,7 +154,8 @@ picker. Unarchiving brings it all back.
 
 A line dated in a filed VAT period cannot be matched, categorised, turned into an expense or reset
 (`409 period_locked`): each of these posts on the line's date. Ignoring it posts nothing and stays
-allowed.
+allowed. Resetting a line also gives its expenses back their own payment date and account: it is refused
+too when that would change an entry in a closed period.
 
 ## API
 

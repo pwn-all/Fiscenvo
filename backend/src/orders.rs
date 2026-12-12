@@ -895,7 +895,7 @@ pub async fn check_invoice(
     }
     below_zero(s, &t, &mut e);
     e.finish()?;
-    freeze_rates(&book.invoices, &mut s.doc.input.lines);
+    freeze_rates(&book.invoices, s);
     let mut taken: HashMap<OrderLine, Decimal> = HashMap::new();
     let mut places: Vec<Uuid> = Vec::new();
     for l in s.doc.input.lines.iter_mut() {
@@ -977,7 +977,7 @@ async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnecti
     }
     below_zero(s, &t, &mut e);
     e.finish()?;
-    freeze_rates(&docs, &mut s.doc.input.lines);
+    freeze_rates(&docs, s);
     Ok(())
 }
 
@@ -1012,11 +1012,55 @@ fn below_zero(s: &Stored, t: &Totals, e: &mut Errors) {
     }
 }
 
-/// Each deduction line takes its deposit's exchange rate (`Line::deposit_rate`; none in AED).
-fn freeze_rates(docs: &[Stored], lines: &mut [Line]) {
-    for l in lines {
+/// Each deduction line takes its deposit's exchange rate (`Line::deposit_rate`; none in AED). The lines that
+/// leave nothing of a foreign deposit in 2400 (a credit note's: nothing of what its invoice deducted of it) end
+/// on one taking the AED left there (`Line::deposit_aed`), so rounding each part strands nothing.
+fn freeze_rates(docs: &[Stored], s: &mut Stored) {
+    for l in s.doc.input.lines.iter_mut() {
         let dep = l.deposit_id.and_then(|d| docs.iter().find(|x| x.id == d));
         l.deposit_rate = dep.filter(|x| x.doc.input.currency != "AED").map(|x| x.doc.fx());
+        l.deposit_aed = None;
+    }
+    let sign = |x: &Stored| if x.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+    let corrects = |x: &Stored| x.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id);
+    let (id, credit, t) = (s.id, s.kind == "credit_note", s.doc.totals());
+    let (original, mine_sign) = (corrects(s).filter(|_| credit), sign(s));
+    // The issued documents the lines take from: a credit note's invoice and its other credit notes, else all.
+    let pool: Vec<&Stored> = docs
+        .iter()
+        .filter(|x| x.issued() && x.id != id)
+        .filter(|x| {
+            !credit || original.is_some_and(|o| x.id == o || (x.kind == "credit_note" && corrects(x) == Some(o)))
+        })
+        .collect();
+    let mut foreign: Vec<Uuid> =
+        s.doc.input.lines.iter().filter(|l| l.deposit_rate.is_some()).filter_map(|l| l.deposit_id).collect();
+    foreign.sort();
+    foreign.dedup();
+    for d in foreign {
+        // What the pool holds of `d` in 2400, in the deposit's currency and in AED.
+        let (mut net, mut aed) = (Decimal::ZERO, Decimal::ZERO);
+        for x in &pool {
+            let tx = x.doc.totals();
+            if x.doc.input.deposit && (x.id == d || (x.kind == "credit_note" && corrects(x) == Some(d))) {
+                net += sign(x) * tx.line_total;
+                aed += sign(x) * (tx.tax_inclusive_aed - tx.tax_total_aed - tx.margin_vat_aed);
+            }
+            for (l, lt) in x.doc.input.lines.iter().zip(&tx.lines).filter(|(l, _)| l.deposit_id == Some(d)) {
+                net += sign(x) * lt.net;
+                aed += sign(x) * crate::ledger::advance_aed(l, lt);
+            }
+        }
+        let lines = &mut s.doc.input.lines;
+        let mine: Vec<usize> = (0..lines.len()).filter(|j| lines[*j].deposit_id == Some(d)).collect();
+        net += mine_sign * mine.iter().map(|j| t.lines[*j].net).sum::<Decimal>();
+        aed += mine_sign * mine.iter().map(|j| crate::ledger::advance_aed(&lines[*j], &t.lines[*j])).sum::<Decimal>();
+        // Nothing left of it: the last line takes the AED rounding would leave behind.
+        // shortcut: a credit note of the advance itself posts its own AED, so one clearing what rounded partial
+        // deductions left can still leave 0.01 in 2400; give it a remainder too if that shows up.
+        if let Some(&last) = mine.last().filter(|_| net.is_zero()) {
+            lines[last].deposit_aed = Some(crate::ledger::advance_aed(&lines[last], &t.lines[last]) - aed * mine_sign);
+        }
     }
 }
 

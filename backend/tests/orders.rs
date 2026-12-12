@@ -561,6 +561,16 @@ async fn credit_notes_direct_invoices_and_foreign_deposits_keep_the_advance_righ
     let cn_inv = id(&b.ok("POST", &format!("{base}/invoices/{inv}/credit-note"), None).await);
     b.ok("POST", &issue(&cn_inv), None).await;
     let dep_doc = b.ok("GET", &format!("{base}/invoices/{dep}"), None).await;
+    // Saved as an ordinary credit note, its negative "deduction" of the advance is no longer one once it becomes
+    // the advance's credit note on issue: it would add to the advance instead of giving it back.
+    let mut negative = cn(json!([{ "description": "Advance", "item_type": "S", "quantity": "-1", "unit_code": "C62",
+                                   "unit_price": "100", "tax_category": "S", "deposit_id": dep }]));
+    negative["credit_note"] = json!({ "reason_code": "DL8.61.1.A", "original_invoice_id": dep,
+                                      "original_number": dep_doc["number"], "original_issue_date": dep_doc["issue_date"] });
+    let negative = id(&b.ok("POST", &format!("{base}/invoices"), Some(negative)).await);
+    let (status, err) = b.call("POST", &issue(&negative), None).await;
+    assert_eq!((status, err["fields"]["lines.0.quantity"].as_str()), (unprocessable, Some("out_of_range")), "{err}");
+    b.ok("DELETE", &format!("{base}/invoices/{negative}"), None).await;
     let mut back = dep_doc["lines"][0].clone();
     back["item_id"] = json!(paper);
     let mut cn_body = cn(json!([back]));
@@ -619,6 +629,37 @@ async fn credit_notes_direct_invoices_and_foreign_deposits_keep_the_advance_righ
     // Revenue 400 × 3.67 + 600 × 3.70; VAT 20 × 3.67 on the advance, 30 × 3.70 on the rest.
     assert_eq!((account(&t, "2400"), account(&t, "4000")), (Decimal::ZERO, "-3688".parse().unwrap()));
     assert_eq!(account(&t, "2100"), "-184.40".parse().unwrap());
+
+    // --- Deducted in halves: each half is 1.835 AED, the last one takes what is left (3.67 − 1.84) ---------
+    let usd = |lines: Value, deposit: bool| {
+        json!({ "kind": "invoice", "customer_id": oasis, "issue_date": today().to_string(), "currency": "USD",
+                "exchange_rate": if deposit { "3.67" } else { "3.70" }, "payment_means": "30",
+                "transaction_flags": "00000000", "deposit": deposit, "lines": lines })
+    };
+    let service = |price: &str| {
+        json!({ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                "unit_price": price, "tax_category": "S" })
+    };
+    let dep3 = id(&b.ok("POST", &format!("{base}/invoices"), Some(usd(json!([service("1.00")]), true))).await);
+    b.ok("POST", &issue(&dep3), None).await;
+    let half = json!({ "description": "Less advance", "item_type": "S", "quantity": "-1", "unit_code": "C62",
+                       "unit_price": "0.50", "tax_category": "S", "deposit_id": dep3 });
+    let deduct = async |b: &mut Browser| {
+        let f = id(&b
+            .ok("POST", &format!("{base}/invoices"), Some(usd(json!([service("10"), half.clone()]), false)))
+            .await);
+        b.ok("POST", &issue(&f), None).await;
+        f
+    };
+    deduct(&mut b).await;
+    let second = deduct(&mut b).await;
+    assert_eq!(account(&trial(&mut b, &base).await, "2400"), Decimal::ZERO, "nothing stranded in 2400");
+    // Its credit note gives back what it took, so the next deduction clears it again.
+    let back = id(&b.ok("POST", &format!("{base}/invoices/{second}/credit-note"), None).await);
+    b.ok("POST", &issue(&back), None).await;
+    assert_eq!(account(&trial(&mut b, &base).await, "2400"), "-1.83".parse().unwrap());
+    deduct(&mut b).await;
+    assert_eq!(account(&trial(&mut b, &base).await, "2400"), Decimal::ZERO);
 }
 
 #[tokio::test]

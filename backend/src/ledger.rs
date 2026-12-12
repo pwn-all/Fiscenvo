@@ -478,6 +478,12 @@ fn overpayment_refunds(s: &Stored, after: Option<Date>) -> Vec<Posting> {
         .collect()
 }
 
+/// What a deduction line moves in 2400 in AED, signed as its net: the amount set on issue, else its net at its
+/// deposit's rate (in AED, the document's).
+pub fn advance_aed(l: &crate::invoices::Line, lt: &crate::calc::LineTotals) -> Decimal {
+    l.deposit_aed.unwrap_or_else(|| l.deposit_rate.map_or(lt.net_aed, |r| round2(lt.net * r)))
+}
+
 pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     let mut out = document_postings(s, basis);
     out.extend(overpayment_refunds(s, s.imported));
@@ -504,8 +510,8 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     // Accrual basis (IFRS 15.106): an advance invoiced before the supply is a contract liability (2400), not
     // revenue; the invoice that deducts it (negative `deposit_id` lines) takes it back out of 2400 and books the
     // supply's full revenue. On the cash basis an advance is revenue when received, so nothing changes there.
-    // In another currency the advance leaves 2400 at its deposit's rate (`Line::deposit_rate`): the revenue
-    // takes the difference.
+    // In another currency the advance leaves 2400 at its deposit's rate (`advance_aed`; the line that clears it,
+    // at what is left there): the revenue takes the difference.
     let advance: Decimal = -s
         .doc
         .input
@@ -513,7 +519,7 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
         .iter()
         .zip(&t.lines)
         .filter(|(l, _)| l.deposit_id.is_some())
-        .map(|(l, lt)| l.deposit_rate.map_or(lt.net_aed, |r| round2(lt.net * r)))
+        .map(|(l, lt)| advance_aed(l, lt))
         .sum::<Decimal>();
     let accrual_revenue = if s.doc.input.deposit && !agent { acct::DEFERRED_REVENUE } else { revenue };
     let reference = s.number.clone().unwrap_or_default();
@@ -2382,6 +2388,7 @@ mod tests {
             order_line: None,
             deposit_id: None,
             deposit_rate: None,
+            deposit_aed: None,
             lots: Vec::new(),
             components: Vec::new(),
             attributes: Vec::new(),

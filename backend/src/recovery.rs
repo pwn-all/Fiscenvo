@@ -762,6 +762,7 @@ mod tests {
             order_line: None,
             deposit_id: None,
             deposit_rate: None,
+            deposit_aed: None,
             lots: Vec::new(),
             components: Vec::new(),
             attributes: Vec::new(),

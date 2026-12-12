@@ -253,11 +253,8 @@ async fn update(
     let old = load(&st, &ctx, id).await?;
     let replaced = |a: &Option<String>, b: &Option<String>| a.is_some() && a != b;
     let bank_changed = old.data.iban != data.iban || old.data.bic != data.bic;
-    if replaced(&old.data.iban, &data.iban)
-        || replaced(&old.data.bic, &data.bic)
-        || (old.data.has_bank()
-            && (old.data.trn != data.trn || old.data.name.to_lowercase() != data.name.to_lowercase()))
-    {
+    let renamed = old.data.trn != data.trn || old.data.name.to_lowercase() != data.name.to_lowercase();
+    if replaced(&old.data.iban, &data.iban) || replaced(&old.data.bic, &data.bic) || (old.data.has_bank() && renamed) {
         ctx.require(Role::Admin)?;
     }
     if find(&load_all(&st, &ctx).await?, data.trn.as_deref(), &data.name).is_some_and(|p| p.id != id) {
@@ -265,19 +262,23 @@ async fn update(
     }
     let fields = crate::custom_fields::check(&st, &ctx, "supplier", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    let updated_at: OffsetDateTime = sqlx::query_scalar(
-        "UPDATE suppliers SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+    // Another TRN or name makes it a new profile (as deleting and adding it would): it comes after every
+    // profile already there, so an older one it now also matches keeps its documents (`find`).
+    let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "UPDATE suppliers SET data = $3, updated_at = now(), created_at = CASE WHEN $4 THEN now() ELSE created_at END \
+         WHERE id = $1 AND company_id = $2 RETURNING created_at, updated_at",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "suppliers", id, &data))
+    .bind(renamed)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(AppError::not_found)?;
     tx.commit().await?;
     ctx.audit(&st.db, "supplier.updated", json!({ "supplier_id": id, "bank_details_changed": bank_changed })).await;
     crate::rules::emit(&st, ctx.id, "supplier", id, "updated", &fields, &[]).await;
-    Ok(Json(Profile { id, data, created_at: old.created_at, updated_at }.to_json()))
+    Ok(Json(Profile { id, data, created_at, updated_at }.to_json()))
 }
 
 /// Deletes the profile and its portal link. Orders, bills and payment batches keep their own copies. A profile

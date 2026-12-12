@@ -1313,6 +1313,10 @@ async fn put_person(
     crate::payroll::load_employee(&st, &ctx, id).await?;
     if user_of(&st, &ctx, id).await? != req.user_id {
         ctx.need(Area::People, true)?;
+        // Linking oneself would let an admin approve their own time: the owner only (as people.rs).
+        if ctx.role != Role::Owner && req.user_id == Some(ctx.auth.user_id) {
+            return Err(AppError::conflict("own_request", "Another admin or the owner must change your own link"));
+        }
     }
     let mut e = Errors::default();
     e.opt("probation_end", &req.person.probation_end, |d| v::parse_date(d).is_some(), "invalid_date");

@@ -126,7 +126,9 @@ happens). The document for it is a **tax invoice**, due within 14 days like any 
   takes the advance back out of 2400 and books the supply's full revenue: Dr 1100 (rest) + Dr 2400 (advance)
   / Cr 4000 (full net) + Cr 2100 (VAT on the rest). In another currency the advance leaves 2400 at its
   deposit's exchange rate, frozen on the deduction line on issue (`deposit_rate`), and the revenue takes the
-  rest at the invoice's rate (IAS 21.23, IFRIC 22): 2400 nets to zero whatever the rates. The VAT stays each
+  rest at the invoice's rate (IAS 21.23, IFRIC 22): 2400 nets to zero whatever the rates. Partial deductions
+  round each part at that rate; the one that leaves nothing of the deposit takes the AED left in 2400 instead
+  (`deposit_aed`), and so does the credit note that gives back all its invoice deducted. The VAT stays each
   tax invoice's own: the advance's at its rate, the remainder's (supply less advance) at the final invoice's.
 - **Cash basis.** An advance is revenue when received, so deposit and deduction post to sales like any
   invoice and the total is the supply's.

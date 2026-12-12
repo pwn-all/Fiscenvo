@@ -683,6 +683,7 @@ async fn supplier_payment_guards() {
 
     // --- Bank details on file stay an admin's decision, whatever the way round ----------------------
     let sup = format!("{base}/suppliers");
+    let old = id(&acc.ok("POST", &sup, Some(json!({ "name": "Old Stationers" }))).await);
     let gulf = acc
         .ok(
             "POST",
@@ -742,6 +743,24 @@ async fn supplier_payment_guards() {
     let due = ceo.ok("GET", &format!("{base}/payment-batches/bills?account_id={main_id}"), None).await;
     let row = due["bills"].as_array().unwrap().iter().find(|b| b["id"] == ink_bill.as_str()).unwrap().clone();
     assert_eq!(row["iban"], "AE070331234567890123456", "the older profile keeps its bills: {row}");
+    // An older profile without bank details renamed to match Gulf Paper's bill by name, then given an IBAN:
+    // renamed, it counts as new, so the bill stays with Gulf Paper's bank details.
+    let gp = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper LLC", Some(gulf_trn), "GP-0", "AED", "10", "0.5"))).await);
+    acc.ok("PUT", &format!("{sup}/{old}"), Some(json!({ "name": "Gulf Paper LLC" }))).await;
+    acc.ok(
+        "PUT",
+        &format!("{sup}/{old}"),
+        Some(json!({ "name": "Gulf Paper LLC", "iban": "AE750350000000123456789" })),
+    )
+    .await;
+    let due = ceo.ok("GET", &format!("{base}/payment-batches/bills?account_id={main_id}"), None).await;
+    let row = due["bills"].as_array().unwrap().iter().find(|b| b["id"] == gp.as_str()).unwrap().clone();
+    assert_eq!(
+        (row["supplier_id"].as_str(), row["iban"].as_str()),
+        (Some(gulf_id.as_str()), Some("AE580260001015333439201"))
+    );
+    ceo.ok("DELETE", &format!("{exp}/{gp}"), None).await;
+    ceo.ok("DELETE", &format!("{sup}/{old}"), None).await;
 
     // --- The approval amount is in AED at the bills' own rates, not the account's editable one ------
     let batches = format!("{base}/payment-batches");
@@ -825,7 +844,7 @@ async fn supplier_payment_guards() {
 
     // --- Card lines: an expense matched to a purchase is paid from the card; money in is no customer's --
     let fuel = ceo
-        .ok("POST", &exp, Some(json!({ "date": day(0), "supplier_name": "ADNOC", "description": "Fuel", "category": "vehicles",
+        .ok("POST", &exp, Some(json!({ "date": day(-1), "supplier_name": "ADNOC", "description": "Fuel", "category": "vehicles",
                                         "currency": "AED", "net_amount": "200", "vat_amount": "10", "treatment": "standard",
                                         "payment_method": "card" })))
         .await;
@@ -846,6 +865,14 @@ async fn supplier_payment_guards() {
     assert_eq!(ceo.ok("GET", &format!("{exp}/{fuel_id}"), None).await["paid_account"], "2020");
     let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of={}", day(1)), None).await;
     assert_eq!(amount(&bs["liabilities"], "2020"), Decimal::new(210, 0), "owed on the card, not paid from the bank");
+    // Undoing it moves the expense's payment back to 1010 on its own date: not once that date's books are closed.
+    let ledger_settings = format!("{base}/ledger/settings");
+    ceo.ok("PUT", &ledger_settings, Some(json!({ "books_closed_until": day(-1) }))).await;
+    let (status, err) = acc.call("POST", &format!("{purchase}/reset"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{fuel_id}"), None).await["paid_account"], "2020");
+    let reopen = json!({ "books_closed_until": null, "reason": "Card statement matched by mistake" });
+    ceo.ok("PUT", &ledger_settings, Some(reopen)).await;
     acc.ok("POST", &format!("{purchase}/reset"), None).await;
     assert_eq!(ceo.ok("GET", &format!("{exp}/{fuel_id}"), None).await["paid_account"], Value::Null, "undone");
     let refund = format!("{bank}/transactions/{}", card_line("25.00"));

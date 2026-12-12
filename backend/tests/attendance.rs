@@ -638,6 +638,15 @@ async fn attendance_integrity() {
     sara.ok("PUT", &format!("{att}/people/{e_karim}"), Some(person(Value::Null, json!({ "overtime_exempt": true }))))
         .await;
     sara.ok("PUT", &format!("{att}/people/{e_karim}"), Some(person(Value::Null, json!({})))).await;
+    // Unlinked and with People, she still cannot link herself to an employee: she could then approve her time.
+    let sara_access = format!("{base}/members/{}/access", user("Sara").as_str().unwrap());
+    ceo.ok("PUT", &format!("{att}/people/{e_sara}"), Some(person(Value::Null, json!({})))).await;
+    ceo.ok("PUT", &sara_access, Some(json!({ "access": { "people": "full" } }))).await;
+    let (status, err) =
+        sara.call("PUT", &format!("{att}/people/{e_karim}"), Some(person(user("Sara"), json!({})))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_request")), "nor linking oneself");
+    ceo.ok("PUT", &format!("{att}/people/{e_sara}"), Some(person(user("Sara"), json!({})))).await;
+    ceo.ok("PUT", &sara_access, Some(json!({ "access": { "people": "none" } }))).await;
     // Deciding is checked before anything is read: no 404 that tells a record exists.
     let nobody = uuid::Uuid::now_v7();
     for path in [format!("{att}/shifts/{nobody}/approve"), format!("{att}/leave/{nobody}/approve")] {

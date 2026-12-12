@@ -69,6 +69,11 @@ pub struct Line {
     /// leaves 2400 at the rate it came in at (IAS 21.23, IFRIC 22), so nothing is stranded there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deposit_rate: Option<Decimal>,
+    /// What the line takes out of 2400 in AED when not its net at `deposit_rate`, set on issue: the line that
+    /// leaves nothing of a foreign deposit (or, on a credit note, of what its invoice deducted) takes the AED
+    /// left there, so rounding the parts strands nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deposit_aed: Option<Decimal>,
     /// Batches, serials and bins of a stock item's units (docs/ITEMS.md "Batches, serials and bins"); filled in
     /// and frozen when the document is issued.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1155,6 +1160,8 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
             for l in s.doc.input.lines.iter_mut().filter(|_| o.doc.input.deposit) {
                 (l.order_line, l.deposit_id, l.item_id) = (None, None, None);
             }
+            // Checked again as what it now is: a deduction line saved on the draft is no longer one.
+            validate(&s.doc.input)?;
         }
     }
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date

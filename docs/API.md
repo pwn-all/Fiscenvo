@@ -491,6 +491,8 @@ type Line = {
   deposit_id?: string;             // deducts the advance of this issued deposit invoice: quantity −1 (the only negative
                                    // quantity), the advance as unit_price, in the deposit's tax category, no discount
   deposit_rate?: string;           // read-only: that deposit's exchange rate, set on issue (2400 leaves at it)
+  deposit_aed?: string;            // read-only, set on issue: the AED left of a foreign deposit in 2400, taken by
+                                   // the line that leaves nothing of it (a credit note's: of what its invoice deducted)
 };
 
 type Payment = { id: string; date: string; amount: string; method: string; reference?: string;

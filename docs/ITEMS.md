@@ -393,7 +393,9 @@ bringing the goods to their present location; taxes the entity recovers are not 
   they are (transfers carry them along), and the share already sold, used or written off is cost of sales
   (IAS 2.34). Under the weighted average every unit leaving a location takes the receipt's units there in
   proportion, so freight on 10 units of which 9 were sold adds 10% to stock and 90% to cost of sales, whatever
-  was received since.
+  was received since. Units a customer returns bring back the receipt's share of the units used up, and units
+  transferred to a location short of stock carry the receipt's units only for those left once the shortage is
+  settled.
 - A purchase with posted landed costs keeps at least the cost they and the receipts it bills took: an edit that
   lowers it, or makes it a capital purchase or a supplier credit note, is refused (`409 landed_cost`); cancel the
   landed costs first.

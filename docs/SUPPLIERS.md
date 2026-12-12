@@ -15,7 +15,8 @@ accountant may add them), because "our bank details changed" is the classic supp
 change is audited (`supplier.updated` with `bank_details_changed`, ids only). The ways round it need an admin
 too: **deleting** a profile with bank details (and adding it again with others), and another **TRN or name** on
 one (its documents would no longer find it, and a new profile would take them). When two profiles match a
-document (one by TRN, the other by name), the older one is its supplier.
+document (one by TRN, the other by name), the older one is its supplier; a profile given another TRN or name
+counts as new there, so it never takes over the documents of a profile already on file.
 
 ## Supplier portal
 

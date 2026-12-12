@@ -32,7 +32,8 @@ timesheets suggest overtime pay and unpaid days to payroll.
     needs the People area as well (`403 area_restricted` otherwise).
 - **Nobody decides on their own time.** Only the owner may approve or correct their own requests,
   corrections, leave or timesheet, or change their own profile (schedule, probation, exemption, leave
-  adjustment, link: `409 own_request`). This is the same rule as for expense claims.
+  adjustment, link: `409 own_request`), or link their own login to an employee. This is the same rule as
+  for expense claims.
 - **Managers are the owner and admins.** There is no separate team-lead role.
 
 ## Access area
