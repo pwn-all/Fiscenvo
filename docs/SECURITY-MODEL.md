@@ -764,10 +764,11 @@ its default), and a failure prints the input and reproduces from the fixed seed.
 | Bank statements: CSV (with random column mappings), MT940, CAMT.053, OFX, QIF | `fuzz_bank_csv`, `fuzz_bank_mt940`, `fuzz_bank_camt053`, `fuzz_bank_ofx`, `fuzz_bank_qif`, `fuzz_bank_extreme_amounts` | 3,000 each |
 | CSV edge cases: formula prefixes kept as text and neutralised on export (`=`, `+`, `-`, `@`, tab, CR), mixed delimiters, unterminated quotes, 1 MB lines, BOMs | `fuzz_csv_edge_cases` | corpus |
 | Inbound UBL / PINT AE, Tally XML | `fuzz_inbound_ubl`, `fuzz_tally_xml`, `fuzz_tally_extreme_amounts` | 3,000 each |
-| XML attacks on UBL, CAMT.053 and Tally: XXE (`file://`, `http://`), parameter entities, billion laughs, quadratic blowup, 200,000-deep nesting, 1 MB attributes, CDATA, namespace look-alikes | `fuzz_xml_attacks` | corpus |
+| XML attacks on UBL, CAMT.053 and Tally: XXE (`file://`, `http://`), parameter entities, billion laughs, quadratic blowup, 200,000-deep nesting, 1 MB attributes, 50,000 attributes behind a quote in a comment, CDATA, namespace look-alikes | `fuzz_xml_attacks` | corpus |
 | GS1 barcodes; dates, times, IBAN, TRN, BIC, email, phone, amounts | `fuzz_gs1`, `fuzz_dates_and_identifiers` | 5,000 each |
 | PDF active content, file type sniffing, data URLs (receipts, CVs, logos, audio) | `fuzz_pdf_active`, `fuzz_file_sniff`, `fuzz_data_urls` | 3,000 / 2,000 / 3,000 |
-| Polyglots and type confusion: PDF/ZIP, PDF/HTML, PNG with a script after the image, JPEG with a payload in EXIF, GIFAR, SVG with script, HTML named `.pdf`, `.docm` and `.xlsx`/`.docx` with a VBA project, encrypted PDFs, `/Launch` and `/EmbeddedFile` behind `#` escapes or in compressed object streams | `fuzz_file_polyglots` | corpus |
+| The guard before the PDF reader: brackets in strings, escaped strings, hex strings and comments, object streams behind `#` escapes, a `%obj` comment, `(stream)`, `stream` and a lone CR, uncompressed or with a predictor, a Flate stream that does not inflate, malformed ASCII85 or ASCIIHex before Flate, a 65 MB Flate bomb (also behind ASCIIHex) | `fuzz_pdf_reader_guard` | corpus |
+| Polyglots and type confusion: PDF/ZIP, PDF/HTML, PNG with a script after the image, JPEG with a payload in EXIF, GIFAR, SVG with script, HTML named `.pdf`, `.docm` and `.xlsx`/`.docx` with a VBA project (also behind 1 MiB of padding, a character reference or UTF-16 content types), encrypted PDFs, `/Launch` and `/EmbeddedFile` behind `#` escapes or in compressed object streams (also behind a `%obj` comment, `(stream)` or `endstream`) | `fuzz_file_polyglots` | corpus |
 | Full backup: signed manifest, mutated parts on disk | `fuzz_backup_manifest`, `fuzz_backup_parts` | 2,000 / 300 |
 | Zip tricks: `../../x`, absolute, `C:\`, NUL and RTL names, symlinks, unlisted entries, a part given twice or from another backup, huge declared sizes, sizes that do not match, 65,535 claimed entries, nested zips, a 64 MiB zip bomb, encrypted entries | `fuzz_zip_attacks` | corpus |
 | CRM import bundle, marketplace settlement rows | `fuzz_crm_import_bundle`, `fuzz_marketplace_settlement` | 3,000 each |
@@ -786,7 +787,19 @@ What the tests established and the code now enforces:
   entities and billion laughs end in a parse error; the tests prove it for each XML reader.
 - **Archive entry names are never paths.** A full backup is read into memory entry by entry and checked
   against its signed manifest (size, SHA-256); nothing is extracted next to the parts. Office files are
-  opened only to check their main part, their content types and that they carry no VBA project.
+  opened only to check their main part, their content types (read whole, as UTF-8, with references decoded,
+  as Office reads them; anything else is refused) and that they carry no VBA project. Zips we write name each
+  entry once as unpacked (after paths and trailing dots are made safe, case aside).
+- **Outside PDFs are read as a PDF reader tokenises them.** The active-content check and the guard before
+  the PDF reader (bundles, signature requests) share one tokenizer: strings, comments and stream data are opaque,
+  names are compared with `#xx` decoded, and every `stream` a reader may start data at (the line
+  after the keyword, or a reader's fallback to the first `stream` past the dictionary) is checked with every
+  name back to the last stream boundary. ASCIIHex and ASCII85 before Flate are decoded as the reader does,
+  under the same budget. The guard refuses nesting past 64 (also brackets a reader sent into a comment or a
+  string would see), a Flate stream that does not decode, and an object stream that is not Flate (behind
+  ASCIIHex or ASCII85 at most) or holds a stream.
+- **XML attribute cap.** The count of attributes per element skips comments, CDATA and processing
+  instructions, so a quote in one (`<!-- Seller's copy -->`) cannot hide an attribute flood from it.
 - **Amounts at the edge of `Decimal`.** Bank statements and Tally exports read amounts beyond 10^13 as
   unreadable (as inbound e-invoices already did), so running balances and sums cannot overflow, and
   divisions by a near-zero quantity are checked.

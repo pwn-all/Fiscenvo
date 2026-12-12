@@ -115,12 +115,24 @@ pub fn is_hex_color(s: &str) -> bool {
 /// within the body limit would keep a worker busy for minutes. Real documents stay far below both. DTDs (and
 /// so entities) are refused by the parser.
 pub fn xml(text: &str) -> Result<roxmltree::Document<'_>, String> {
-    let (mut in_tag, mut quote, mut attributes) = (false, 0u8, 0);
-    for b in text.bytes() {
+    let (mut in_tag, mut quote, mut attributes, mut i) = (false, 0u8, 0, 0);
+    while let Some(&b) = text.as_bytes().get(i) {
+        i += 1;
         match b {
             b'"' | b'\'' if in_tag && quote == 0 => quote = b,
             _ if quote != 0 => quote = if b == quote { 0 } else { quote },
-            b'<' => (in_tag, attributes) = (true, 0),
+            b'<' => {
+                // A quote in a comment, a CDATA section or a processing instruction (`<!-- Seller's copy -->`)
+                // opens nothing: skipped whole.
+                let skip = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
+                    .into_iter()
+                    .find(|(o, _)| text[i..].starts_with(o));
+                if let Some((open, close)) = skip {
+                    i = text[i + open.len()..].find(close).map_or(text.len(), |p| i + open.len() + p + close.len());
+                    continue;
+                }
+                (in_tag, attributes) = (true, 0)
+            }
             b'>' => in_tag = false,
             b'=' if in_tag => {
                 attributes += 1;
@@ -286,6 +298,17 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Patch<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_attribute_cap_skips_comments_cdata_and_instructions() {
+        let attrs: String = (0..300).map(|i| format!(" a{i}=\"1\"")).collect();
+        for before in ["", "<!-- Seller's copy -->", "<![CDATA[ it's ]]>", "<?note it's?>", "<!-- \" -->"] {
+            let doc = format!("<?xml version=\"1.0\"?><r>{before}<e{attrs}/></r>");
+            assert!(xml(&doc).is_err(), "300 attributes after {before:?}");
+        }
+        let fine = "<?xml version=\"1.0\"?><!-- Seller's copy --><r a=\"it's\"><![CDATA[ \" ]]><?pi ' ?><e b='\"'>x > y</e></r>";
+        assert!(xml(fine).is_ok());
+    }
 
     #[test]
     fn fold_compares_unicode_forms_alike() {

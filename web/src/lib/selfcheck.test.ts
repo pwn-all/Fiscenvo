@@ -1608,6 +1608,8 @@ test('fuzz_xml_attacks', async (t) => {
 	await t.test('character_references_out_of_range', async () => {
 		assert.equal(await cell(inline('&#99999999;&#x110000;&#xFFFFFFFFFFFF;&#abc;&#65;&#x1F600;&amp;lt;')), '\uFFFD\uFFFD\uFFFD\uFFFDA\u{1F600}&lt;');
 		assert.equal(xmlText('&#1114111;&#1114112;'), '\u{10FFFF}\uFFFD');
+		// Surrogates are no characters: a lone one would make the import's JSON unreadable to the server.
+		assert.equal(xmlText('&#xD800;&#56319;&#xDC00;&#xDFFF;&#xD7FF;&#xE000;'), '\uFFFD\uFFFD\uFFFD\uFFFD\uD7FF\uE000');
 	});
 	await t.test('far_right_columns', async () => {
 		assert.deepEqual((await readSheet('<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="ZZZZZZZZZZ1"><v>2</v></c></row></sheetData></worksheet>')).headers, ['1'], 'past XFD: dropped');

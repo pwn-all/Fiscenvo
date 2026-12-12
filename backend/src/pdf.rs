@@ -855,60 +855,282 @@ pub fn declared_pixels(b: &[u8]) -> Option<u64> {
 const PDF_DEPTH: usize = 64;
 const PDF_INFLATED: u64 = 64 << 20;
 
+/// What a PDF reader nests by in outside bytes, as it tokenises them (ISO 32000-1 7.2, 7.3).
+enum Tok<'a> {
+    /// `[` or `<<`.
+    Open,
+    /// `]` or `>>`.
+    Close,
+    /// A comment, a literal string or a hexadecimal string.
+    Text(&'a [u8]),
+    /// A stream: where its data starts (on the line after the `stream` keyword) and where its `endstream` ends.
+    Stream(usize, usize),
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Where the line after `at` starts: past the next CR, LF or CR LF.
+fn next_line(b: &[u8], at: usize) -> usize {
+    match b[at..].iter().position(|c| matches!(c, b'\r' | b'\n')) {
+        Some(p) => at + p + if b[at + p..].starts_with(b"\r\n") { 2 } else { 1 },
+        None => b.len(),
+    }
+}
+
+fn tokens(b: &[u8]) -> impl Iterator<Item = Tok<'_>> {
+    const BREAK: &[u8] = b"\x00\t\n\x0c\r ()<>[]{}/%";
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let start = i;
+            let c = *b.get(i)?;
+            let pair = b.get(i..i + 2);
+            i += 1;
+            match c {
+                b'[' => return Some(Tok::Open),
+                b']' => return Some(Tok::Close),
+                b'<' | b'>' if pair == Some(&[c, c]) => {
+                    i += 1;
+                    return Some(if c == b'<' { Tok::Open } else { Tok::Close });
+                }
+                b'%' => i = b[i..].iter().position(|c| matches!(c, b'\r' | b'\n')).map_or(b.len(), |p| i + p),
+                b'<' => i = b[i..].iter().position(|c| *c == b'>').map_or(b.len(), |p| i + p + 1),
+                b'(' => {
+                    // Balanced parentheses; a backslash escapes the next byte.
+                    let mut open = 1;
+                    while open > 0 && i < b.len() {
+                        match b[i] {
+                            b'\\' => i += 1,
+                            b'(' => open += 1,
+                            b')' => open -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    i = i.min(b.len());
+                }
+                _ if c != b'/' && BREAK.contains(&c) => continue,
+                // A keyword, a number or a name (with its `/`: `/stream` is no keyword).
+                _ => {
+                    i = b[i..].iter().position(|c| BREAK.contains(c)).map_or(b.len(), |p| i + p);
+                    if &b[start..i] == b"stream" {
+                        let data = next_line(b, i);
+                        i = find(&b[data..], b"endstream").map_or(b.len(), |e| data + e + 9);
+                        return Some(Tok::Stream(data, i));
+                    }
+                    continue;
+                }
+            }
+            return Some(Tok::Text(&b[start..i]));
+        }
+    })
+}
+
+/// Whether nesting stays within `PDF_DEPTH` in outside PDF bytes, or in an object stream's (which holds no
+/// streams).
+fn shallow(bytes: &[u8], objstm: bool) -> bool {
+    let mut depth = 0;
+    tokens(bytes).all(|t| match t {
+        Tok::Open => {
+            depth += 1;
+            depth <= PDF_DEPTH
+        }
+        Tok::Close => {
+            depth = depth.saturating_sub(1);
+            true
+        }
+        // An offset (in the xref or an object stream) may start the reader inside a comment or a string.
+        Tok::Text(s) => {
+            depth + s.iter().filter(|c| **c == b'[').count() + s.windows(2).filter(|w| *w == b"<<").count() <= PDF_DEPTH
+        }
+        // Data skipped as a stream's could hide nesting an offset points the reader at.
+        Tok::Stream(..) => !objstm,
+    })
+}
+
+/// Name tokens of PDF bytes with `#xx` escapes decoded (ISO 32000-1 7.3.5: `/J#61vaScript` is `/JavaScript`). A
+/// name ends at a delimiter or whitespace (7.2.2); longer ones than any checked name are cut, not kept whole.
+pub(crate) fn names(bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    const END: &[u8] = b"\x00 \t\r\n\x0c()<>[]{}/%";
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let start = i + bytes.get(i..)?.iter().position(|b| *b == b'/')? + 1;
+        let mut name = Vec::new();
+        let mut j = start;
+        while let Some(&b) = bytes.get(j).filter(|b| !END.contains(b)) {
+            let decoded = match (b, bytes.get(j + 1).and_then(|h| hex(*h)), bytes.get(j + 2).and_then(|l| hex(*l))) {
+                (b'#', Some(h), Some(l)) => {
+                    j += 2;
+                    (h * 16 + l) as u8
+                }
+                _ => b,
+            };
+            if name.len() <= 16 {
+                name.push(decoded);
+            }
+            j += 1;
+        }
+        i = j;
+        Some(name)
+    })
+}
+
+/// What the dictionary of a stream may say about its data.
+#[derive(Clone, Default)]
+pub(crate) struct StreamDict {
+    pub objstm: bool,
+    pub flate: bool,
+    /// ASCIIHex (`true`) and ASCII85 (`false`) before Flate, in their order (at most two).
+    pub ascii: Vec<bool>,
+    /// Another filter (also one of those after Flate), `Crypt` or `DecodeParms`: `decode` cannot read the data.
+    pub other: bool,
+}
+
+/// Every place where a reader may start the data of a stream, and what the dictionary it reads it with may say.
+/// Readers start the data on the line after the `stream` keyword (browsers skip the rest of that line); hayro,
+/// when that fails, after the first `stream` and end of line past the dictionary, even inside a string, a comment
+/// or `endstream`. So every `stream` counts, and its dictionary is every name back to the last stream boundary the
+/// tokens see, which a crafted string or comment cannot move.
+pub(crate) fn streams(pdf: &[u8]) -> impl Iterator<Item = (StreamDict, &[u8])> {
+    let bounds: Vec<usize> = tokens(pdf)
+        .filter_map(|t| match t {
+            Tok::Stream(data, end) => Some([data, end]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let (mut at, mut line, mut window, mut dict) = (0, 0, usize::MAX, StreamDict::default());
+    std::iter::from_fn(move || {
+        let kw = at + find(&pdf[at..], b"stream")?;
+        let w = bounds.partition_point(|b| *b <= kw);
+        if w != window {
+            (window, dict, at) = (w, StreamDict::default(), w.checked_sub(1).map_or(0, |i| bounds[i]));
+        }
+        // Readers take the abbreviated filter names in any stream's dictionary too.
+        for n in names(&pdf[at..kw]) {
+            let first = !dict.flate && dict.ascii.len() < 2;
+            match n.as_slice() {
+                b"ObjStm" => dict.objstm = true,
+                b"FlateDecode" | b"Fl" => dict.flate = true,
+                b"ASCIIHexDecode" | b"AHx" if first => dict.ascii.push(true),
+                b"ASCII85Decode" | b"A85" if first => dict.ascii.push(false),
+                n => {
+                    dict.other |= n.ends_with(b"Decode")
+                        || matches!(
+                            n,
+                            b"AHx" | b"A85" | b"LZW" | b"RL" | b"CCF" | b"DCT" | b"Crypt" | b"DecodeParms" | b"DP"
+                        )
+                }
+            }
+        }
+        at = kw + 6;
+        // Kept across keywords: a run of them on one line is not searched again for its end.
+        if line <= at {
+            line = next_line(pdf, at);
+        }
+        Some((dict.clone(), &pdf[line..]))
+    })
+}
+
+const WHITE: &[u8] = b"\x00\t\n\x0c\r ";
+
+/// ASCIIHex data up to its `>` (whitespace skipped, an odd last digit as if followed by 0), and the bytes read.
+/// Some writers leave the `>` out: `endstream` ends it too (a reader that reads on fails on its letters).
+fn ascii_hex(data: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let end = (0..data.len()).find(|&i| data[i] == b'>' || data[i..].starts_with(b"endstream"))?;
+    let digits = data[..end].iter().filter(|c| !WHITE.contains(c)).map(|c| (*c as char).to_digit(16).map(|d| d as u8));
+    let digits: Vec<u8> = digits.collect::<Option<_>>()?;
+    Some((digits.chunks(2).map(|p| p[0] << 4 | p.get(1).unwrap_or(&0)).collect(), end + 1))
+}
+
+/// ASCII85 data up to its `~` (whitespace skipped, `z` for four zero bytes), and the bytes read. As hayro reads it:
+/// a group of one character, a value past 32 bits or any other character is an error.
+fn ascii85(data: &[u8]) -> Option<(Vec<u8>, usize)> {
+    fn flush(group: &mut Vec<u8>, out: &mut Vec<u8>) -> Option<()> {
+        match group.len() {
+            0 => return Some(()),
+            1 => return None,
+            _ => {}
+        }
+        // A short group is padded with `u`, and gives one byte less than its characters.
+        let value = (0..5)
+            .try_fold(0u32, |v, i| v.checked_mul(85)?.checked_add(u32::from(group.get(i).unwrap_or(&b'u') - b'!')))?;
+        out.extend_from_slice(&value.to_be_bytes()[..group.len().saturating_sub(1)]);
+        group.clear();
+        Some(())
+    }
+    let (mut out, mut group) = (Vec::new(), Vec::with_capacity(5));
+    for (i, &c) in data.iter().enumerate() {
+        match c {
+            b'!'..=b'u' => {
+                group.push(c);
+                if group.len() == 5 {
+                    flush(&mut group, &mut out)?;
+                }
+            }
+            b'z' => {
+                flush(&mut group, &mut out)?;
+                out.extend_from_slice(&[0; 4]);
+            }
+            b'~' => {
+                flush(&mut group, &mut out)?;
+                return Some((out, i + 1));
+            }
+            _ if WHITE.contains(&c) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A stream's data decoded by its ASCIIHex and ASCII85 filters, then inflated if it is Flate, with the work
+/// (what is read and what comes out) charged to `budget`; `None` when it does not decode or the budget runs out.
+pub(crate) fn decode(d: &StreamDict, data: &[u8], budget: &mut u64) -> Option<Vec<u8>> {
+    let mut data = std::borrow::Cow::Borrowed(data);
+    for &hex in &d.ascii {
+        let (out, read) = if hex { ascii_hex(&data) } else { ascii85(&data) }?;
+        *budget = budget.checked_sub((out.len() + read) as u64)?;
+        data = out.into();
+    }
+    if d.flate { inflate(&data, budget) } else { Some(data.into_owned()) }
+}
+
+/// The zlib (or raw deflate) data at the start of `data` inflated as readers do, without its checksum (it ends
+/// itself); `None` when it is broken or the work would take `budget` past zero. The work is what comes out, what
+/// is read and a little per call, which bounds it on overlapping streams too.
+fn inflate(data: &[u8], budget: &mut u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let zlib = data.len() > 1
+        && data[0] & 0x0F == 8
+        && data[1] & 0x20 == 0
+        && u16::from_be_bytes([data[0], data[1]]) % 31 == 0;
+    let mut d = flate2::read::DeflateDecoder::new(&data[if zlib { 2 } else { 0 }..]);
+    let mut out = Vec::new();
+    let read = d.by_ref().take(*budget + 1).read_to_end(&mut out);
+    *budget = budget.checked_sub(out.len() as u64 + d.total_in() + 1024)?;
+    read.ok().map(|_| out)
+}
+
 /// Whether an outside PDF may go to the PDF reader, which recurses into nested arrays and dictionaries and inflates
 /// streams without a limit: a crafted file would overflow the stack or fill the memory and stop the server. Nesting
-/// is checked in the file and in its object streams; every Flate stream counts against the inflated size.
-// shortcut: streams with other filters (LZW, ASCII85, chains) are not inflated here; parse outside PDFs in a
-// sandboxed process if such object streams ever reach this.
+/// is counted as the reader tokenises, in the file and in its object streams; every Flate stream (also behind
+/// ASCIIHex or ASCII85) counts against the inflated size, and one that does not decode, or an object stream that
+/// is not Flate that way, is refused.
+// shortcut: streams compressed without Flate (LZW) are not inflated here, and an object the xref places inside a
+// stream's data is not seen; parse outside PDFs in a sandboxed process if such files ever reach this.
 pub fn embeddable(pdf: &[u8]) -> bool {
-    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-        hay.windows(needle.len()).position(|w| w == needle)
-    }
-    fn shallow(bytes: &[u8]) -> bool {
-        let (mut depth, mut i) = (0usize, 0);
-        while i < bytes.len() {
-            let pair = bytes.get(i..i + 2);
-            if bytes[i] == b'[' || pair == Some(b"<<") {
-                depth += 1;
-                if depth > PDF_DEPTH {
-                    return false;
-                }
-            } else if bytes[i] == b']' || pair == Some(b">>") {
-                depth = depth.saturating_sub(1);
+    // Reading the file's own streams once is on top.
+    let mut budget = PDF_INFLATED + pdf.len() as u64;
+    shallow(pdf, false)
+        && streams(pdf).all(|(d, data)| {
+            if !d.flate {
+                return !d.objstm;
             }
-            i += if matches!(pair, Some(b"<<" | b">>")) { 2 } else { 1 };
-        }
-        true
-    }
-    let mut budget = PDF_INFLATED;
-    let mut inflate = |data: &[u8]| -> Option<Vec<u8>> {
-        use std::io::Read;
-        let data = data.strip_prefix(b"\r\n").or_else(|| data.strip_prefix(b"\n")).unwrap_or(data);
-        let mut out = Vec::new();
-        let _ = flate2::read::ZlibDecoder::new(data).take(budget + 1).read_to_end(&mut out);
-        if out.is_empty() {
-            let _ = flate2::read::DeflateDecoder::new(data).take(budget + 1).read_to_end(&mut out);
-        }
-        budget = budget.checked_sub(out.len() as u64)?;
-        Some(out)
-    };
-    let mut rest = pdf;
-    while let Some(s) = find(rest, b"stream") {
-        let (head, body) = (&rest[..s], &rest[s + 6..]);
-        let end = find(body, b"endstream").unwrap_or(body.len());
-        let dict = head.windows(3).rposition(|w| w == b"obj").map_or(head, |o| &head[o..]);
-        if !shallow(head) {
-            return false;
-        }
-        if find(dict, b"/FlateDecode").is_some() {
-            let Some(plain) = inflate(&body[..end]) else { return false };
-            if find(dict, b"/ObjStm").is_some() && !shallow(&plain) {
-                return false;
-            }
-        }
-        rest = body.get(end + 9..).unwrap_or_default();
-    }
-    shallow(rest)
+            decode(&d, data, &mut budget).is_some_and(|plain| !d.objstm || (!d.other && shallow(&plain, true)))
+        })
 }
 
 /// One PDF: the cover letter, then each attachment's pages. An attachment that cannot be read gets a
@@ -1110,6 +1332,19 @@ mod tests {
     use crate::invoices::Line;
 
     #[test]
+    fn ascii_filters_decode_as_the_reader_does() {
+        assert_eq!(ascii85(b"9jqo^ z\n%K~>rest"), Some((b"Man \0\0\0\0\x0e".to_vec(), 11)));
+        assert_eq!(ascii85(b"!!!!!~>"), Some((vec![0; 4], 6)));
+        for bad in [b"9jqo^ v~>".as_slice(), b"9~>", b"s8W-\"~>", b"9jqo^"] {
+            assert_eq!(ascii85(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        assert_eq!(ascii_hex(b"48 65\n6c6C6f7>>"), Some((b"Hellop".to_vec(), 14)));
+        assert_eq!(ascii_hex(b"4865\nendstream"), Some((b"He".to_vec(), 6)), "no `>`");
+        assert_eq!(ascii_hex(b"4g>"), None);
+        assert_eq!(ascii_hex(b"48"), None, "no end");
+    }
+
+    #[test]
     fn long_invoice_with_arabic_buyer_spans_pages() {
         let lines: Vec<Line> = (0..60)
             .map(|n| Line {
@@ -1223,6 +1458,7 @@ mod tests {
             std::fs::write(path, &pdf).unwrap(); // to look at the layout
         }
         assert!(pdf.starts_with(b"%PDF-"));
+        assert!(embeddable(&pdf) && !crate::recruit::pdf_active(&pdf), "our own PDF passes the checks of outside ones");
         let text = String::from_utf8_lossy(&pdf);
         let pages = text.matches("/Type/Page").count() - text.matches("/Type/Pages").count();
         assert!(pages > 1, "expected several pages, found {pages}");
