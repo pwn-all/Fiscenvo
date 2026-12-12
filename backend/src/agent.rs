@@ -926,7 +926,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     let vat = ctx.profile(&st.db).await?.vat_registered;
                     draft.lines = lines.iter().map(|l| draft_line(l, vat)).collect();
                 }
-                let edit = invoices::DraftEdit { input: draft, updated_at: None };
+                // Saved against the version the changes were made to: an edit since is not overwritten (409).
+                let edit = invoices::DraftEdit { input: draft, updated_at: Some(rfc3339(inv.updated_at)) };
                 let v = invoices::update(State(st.clone()), ctx.clone(), Path((ctx.id, inv.id)), Input(edit)).await?.0;
                 Ok((
                     json!({ "updated": { "id": inv.id, "total": v["totals"]["tax_inclusive"] } }),

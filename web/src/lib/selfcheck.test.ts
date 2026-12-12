@@ -9,7 +9,7 @@ import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice }
 import { expiryState, lotsLeft, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
-import { payeeOf } from './suppliers.ts';
+import { fold, payeeOf } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
@@ -357,6 +357,12 @@ test('suppliers: a bill\'s payee is its linked profile; otherwise the profiles t
 	assert.deepEqual(payeeOf(all, bill(null, '100444555800003')).fits.map((x) => x.id), ['b'], 'both have one: by TRN');
 	const gone = payeeOf(all, bill('deleted'));
 	assert.deepEqual([gone.linked, gone.dangling, gone.fits.length], [false, true, 2]);
+	// Names compare as the server folds them: Unicode forms, invisible characters and spaces aside.
+	const cafe = [p('n', 'Caf\u00e9 Supplies', '100444555600003'), p('d', 'Cafe\u0301  Supplies', '100444555800003'), p('z', 'Caf\u00e9\u200b Supplies', null)];
+	for (const name of ['caf\u00e9 supplies', 'CAFE\u0301 SUPPLIES', 'Caf\u00e9\u00a0Supplies\u200b', '\ufeffCaf\u00e9\u2003Supplies ']) {
+		assert.deepEqual(payeeOf(cafe, { supplier_name: name, supplier_id: null }).fits.map((x) => x.id), ['n', 'd', 'z'], name);
+	}
+	assert.equal(fold('\uff21\uff23\uff2d\u00ad  Ltd'), 'acm ltd', 'full-width letters, soft hyphen');
 });
 
 test('inventory: reorder suggestions grouped by supplier, unassigned last; low-stock notice per day', () => {

@@ -15,9 +15,15 @@ export type Supplier = {
 	custom_fields?: Record<string, unknown>;
 };
 
+/** A name as the server compares it (`validate::fold`): NFKC, without invisible characters, spaces collapsed, lower-cased. */
+export function fold(s: string): string {
+	const invisible = /[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]/g;
+	return s.normalize('NFKC').replace(invisible, '').split(/[\s\u0085]+/).filter(Boolean).join(' ').toLowerCase();
+}
+
 /** Whether a profile can be a bill's supplier: the same TRN where both have one, else the same name (`SupplierData::is`). */
 export function fitsBill(p: Pick<Supplier, 'name' | 'trn'>, b: { supplier_name: string; supplier_trn?: string | null }): boolean {
-	return p.trn && b.supplier_trn ? p.trn === b.supplier_trn : p.name.trim().toLowerCase() === b.supplier_name.trim().toLowerCase();
+	return p.trn && b.supplier_trn ? p.trn === b.supplier_trn : fold(p.name) === fold(b.supplier_name);
 }
 
 /** A bill's payee: linked to an existing profile, or else the profiles an admin may link it to. */

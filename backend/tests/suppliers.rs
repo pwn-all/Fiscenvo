@@ -1085,3 +1085,119 @@ async fn supplier_payment_guards() {
     assert_eq!(adm.call("DELETE", &format!("{sup}/{gulf_id}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(ceo.ok("GET", &format!("{pos}/{}", po_ids[1]), None).await["supplier_ack"]["decision"], "accepted");
 }
+
+/// Bills saved before links (none on them) keep working: a payment batch made then still makes its file and is
+/// still matched, paying the profile it froze, and they join their profile's history, paid ones too. An admin's
+/// link survives an edit that only respells the name and goes only to a profile of the bill's supplier; a profile
+/// deleted while a bill is being saved with it leaves the bill unlinked.
+#[tokio::test]
+async fn bills_from_before_links() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("prelink-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100765432100003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let mut adm = member(&app, &mut ceo, &base, "admin", &run).await;
+    let mut acc = member(&app, &mut ceo, &base, "accountant", &run).await;
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let (sup, exp, bank, batches) = (
+        format!("{base}/suppliers"),
+        format!("{base}/expenses"),
+        format!("{base}/bank"),
+        format!("{base}/payment-batches"),
+    );
+    let main = json!({ "name": "Current", "iban": "AE950210000000693123456" });
+    let main_id = id(&ceo.ok("POST", &format!("{bank}/accounts"), Some(main)).await);
+    // Two profiles of one name: a bill of that name without a TRN fits both, so none is chosen for it.
+    let iota = |trn: &str, iban: &str| json!({ "name": "Iota Paper", "trn": trn, "iban": iban });
+    let p1 = id(&acc.ok("POST", &sup, Some(iota("100777888900003", "AE070331234567890123456"))).await);
+    let p2 = id(&acc.ok("POST", &sup, Some(iota("100777888800003", "AE750350000000123456789"))).await);
+    let bill = |name: &str, number: &str| {
+        json!({ "date": day(-3), "supplier_name": name, "document_number": number, "description": "Paper",
+                "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard",
+                "paid_at": day(10), "payment_method": "bank_transfer" })
+    };
+    let b1 = id(&ceo.ok("POST", &exp, Some(bill("Iota Paper", "IO-1"))).await);
+    let relink = format!("{exp}/{b1}/supplier");
+    // Not to another supplier's profile: the bill would be paid to someone else.
+    let omega =
+        id(&acc.ok("POST", &sup, Some(json!({ "name": "Omega Inks", "iban": "AE110300000000555666777" }))).await);
+    let r = adm.call("PUT", &relink, Some(json!({ "supplier_id": omega }))).await;
+    assert_eq!((r.0, r.1["fields"]["supplier_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    adm.ok("PUT", &relink, Some(json!({ "supplier_id": p1 }))).await;
+    // Respelled (case, spaces, an invisible character): still the profile the admin chose.
+    let respelled = ceo.ok("PUT", &format!("{exp}/{b1}"), Some(bill(" IOTA\u{200b}  paper", "IO-1"))).await;
+    assert_eq!(respelled["supplier_id"], p1.as_str());
+    let batch = acc.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [b1] }))).await;
+    let batch_id = id(&batch);
+    // As if saved before links: no profile on the bill (renamed away and back, both profiles fit it again).
+    let unlink = async |ceo: &mut Browser| {
+        ceo.ok("PUT", &format!("{exp}/{b1}"), Some(bill("Iota Stationery", "IO-1"))).await;
+        let back = ceo.ok("PUT", &format!("{exp}/{b1}"), Some(bill("Iota Paper", "IO-1"))).await;
+        assert_eq!(back["supplier_id"], Value::Null);
+    };
+    unlink(&mut ceo).await;
+    // The batch froze its supplier and profile: the file pays that profile's account.
+    let (status, file) = acc.call("GET", &format!("{batches}/{batch_id}/file?format=csv"), None).await;
+    assert_eq!(status, StatusCode::OK, "{file}");
+    assert!(file.as_str().unwrap().contains("AE070331234567890123456"), "{file}");
+    acc.ok("POST", &format!("{batches}/{batch_id}/mark-sent"), None).await;
+    unlink(&mut ceo).await;
+    let statement = format!("Date,Description,Amount\n{},BULK {},-105.00\n", day(0), batch["number"].as_str().unwrap());
+    ceo.ok("POST", &format!("{bank}/accounts/{main_id}/import"), Some(json!({ "content": statement }))).await;
+    let line = id(&ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await["items"][0]);
+    let to_batch = json!({ "links": [{ "kind": "batch", "id": batch_id }] });
+    assert_eq!(acc.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(to_batch)).await["status"], "matched");
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await["status"], "paid");
+    // Paid, it is in the history of the profile the batch paid, not of the other one of its name.
+    let bills_of = async |b: &mut Browser, p: &str| {
+        let page = b.ok("GET", &format!("{sup}/{p}"), None).await;
+        page["bills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| (id(x), x["state"].as_str().unwrap().to_string()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bills_of(&mut acc, &p1).await, [(b1.clone(), "paid".to_string())]);
+    assert!(bills_of(&mut acc, &p2).await.is_empty());
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{b1}"), None).await["supplier_id"], p1.as_str());
+    // A purchase paid in cash before its supplier had a profile joins the profile's history.
+    let mut cash = bill("Kappa Stores", "K-1");
+    cash["paid_at"] = json!(day(-3));
+    cash["payment_method"] = json!("cash");
+    let k1 = id(&ceo.ok("POST", &exp, Some(cash)).await);
+    let kappa = id(&acc.ok("POST", &sup, Some(json!({ "name": "Kappa Stores" }))).await);
+    assert_eq!(bills_of(&mut acc, &kappa).await, [(k1, "paid".to_string())]);
+
+    // A profile deleted while a bill is being saved with it: the save waits and leaves the bill unlinked.
+    let rho = id(&acc.ok("POST", &sup, Some(json!({ "name": "Rho Office" }))).await);
+    let mut deleting = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM suppliers WHERE id = $1::uuid FOR UPDATE")
+        .bind(&rho)
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    let gone = rho.clone();
+    let (saved, ()) = tokio::join!(ceo.call("POST", &exp, Some(bill("Rho Office", "R-1"))), async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sqlx::query("DELETE FROM suppliers WHERE id = $1::uuid").bind(&gone).execute(&mut *deleting).await.unwrap();
+        deleting.commit().await.unwrap();
+    });
+    assert_eq!((saved.0, &saved.1["supplier_id"]), (StatusCode::CREATED, &Value::Null), "{}", saved.1);
+}

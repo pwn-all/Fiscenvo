@@ -18,7 +18,9 @@ The preview shows what will be imported, flags lines that are already in the acc
 the file names another IBAN or currency. Duplicates are detected with a hash of date, amount,
 description, reference and the occurrence number of identical lines in the file, salted with a secret
 kept inside the encrypted account, so the hash reveals nothing. Overlapping statements only add new
-lines. An import can be undone as long as none of its lines is reconciled (checked with its lines locked: a
+lines. With a running balance, the account shows the statement's closing balance beside the books' one: the
+last day's, whatever order the file lists that day's lines in (a day that ends where it began closes on the day
+before's). An import can be undone as long as none of its lines is reconciled (checked with its lines locked: a
 match or categorisation of one of them at that moment gets `409 already_reconciled`, and deleting an
 account works the same way). Undoing it deletes the lines
 that were never touched; a line that was ever reconciled, categorised or ignored (it has an amendment
@@ -38,11 +40,12 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   its suggestions list no invoices or payouts.
 - **Matched to expenses** (money out): linked; the expense posts itself, paid from the line's account: an
   expense whose payment posts to another bank code (one entered on its own posts to 1010) gets this
-  account's code (a credit card's 202x, a second bank account's), so it needs its dates in open periods
-  (`409 period_locked`); undoing the match restores it. A bill planned to be paid later (its `paid_at` after
-  the line's date) is paid on the line's date the same way, so the books show the money leaving when the
-  statement does. An open bill brought over
-  from another app ([MIGRATION.md](MIGRATION.md)) is paid by the match, in full: the line (or its
+  account's code (a credit card's 202x, a second bank account's), so the entries that changes must be in open
+  periods (`409 period_locked`); undoing the match restores it. A bill planned to be paid later (its `paid_at`
+  after the line's date) is paid on the line's date the same way, so the books show the money leaving when the
+  statement does (a bill dated in closed books moves only its payment, between open periods). An open bill brought over
+  from another app ([MIGRATION.md](MIGRATION.md)) is paid by the match, in full, by a line dated after the
+  cut-over (it was open then: `422 links: before_cutover`): the line (or its
   allocation) must equal what the bill owes, in its currency (`422 links: bill_amount_mismatch`), and
   the bills plus the other expenses matched with them (at what the supplier is paid: self-assessed
   VAT is left out; supplier credit notes count negative) must add up to the line
@@ -174,7 +177,7 @@ All under `/api/companies/:cid/bank`.
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
 | GET | `/transactions?account_id&status&limit` | – | `{ total, items }` |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
-| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount? }] }` | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
+| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount? }] }` | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
 | POST | `/transactions/:id/categorise` | `{ account, note? }` | line |
 | POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |

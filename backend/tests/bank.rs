@@ -381,6 +381,16 @@ async fn bank_match_is_exact_and_once() {
         )
         .await;
     let bill_id = bill["id"].as_str().unwrap().to_string();
+    // A bill to pay later, dated in books closed before its payment (below).
+    let later = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-11-25", "supplier_name": "Desert Ink", "document_number": "DI-9", "description": "Ink",
+                         "category": "office", "currency": "AED", "net_amount": "95.24", "vat_amount": "4.76", "treatment": "standard",
+                         "paid_at": "2026-12-20", "payment_method": "bank_transfer" })),
+        )
+        .await;
     // An open bill brought over at a cut-over (docs/MIGRATION.md): the bank match is its payment.
     sqlx::query("UPDATE expenses SET imported_cutover = '2026-11-30' WHERE id = $1::uuid")
         .bind(&bill_id)
@@ -388,7 +398,8 @@ async fn bank_match_is_exact_and_once() {
         .await
         .unwrap();
     let acc = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current" }))).await;
-    let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n05/12/2026;GULF SUPPLIES;P1;100.00;\n\
+    let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n29/11/2026;GULF SUPPLIES;P0;1,050.00;\n\
+                     05/12/2026;GULF SUPPLIES;P1;100.00;\n\
                      06/12/2026;GULF SUPPLIES;P2;1,050.00;\n07/12/2026;TRANSFER FROM CLIENT;C1;;1,050.00\n\
                      08/12/2026;GULF SUPPLIES;P3;1,500.00;\n";
     ceo.ok(
@@ -421,6 +432,9 @@ async fn bank_match_is_exact_and_once() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount")),
         "{err}"
     );
+    // Open at the cut-over: no line of that day or before paid it (the payment would not post).
+    let (status, err) = ceo.call("POST", &matching("P0"), Some(to_bill(None))).await;
+    assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("before_cutover")));
     let bill_path = format!("{base}/expenses/{bill_id}");
     assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null, "nothing was paid");
     assert_eq!(ceo.ok("POST", &matching("P2"), Some(to_bill(None))).await["status"], "matched");
@@ -458,6 +472,13 @@ async fn bank_match_is_exact_and_once() {
     ceo.ok("POST", &path, Some(to(&x))).await;
     let inv = ceo.ok("GET", &x_path, None).await;
     assert_eq!((paid(&inv), inv["payments"][0]["amount"].as_str()), (1, Some("1050.00")), "replaced: {inv}");
+
+    // Paid early in an open period, a bill dated in closed books: only its payment moves, so the match is allowed.
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-11-30" }))).await;
+    let early = json!({ "links": [{ "kind": "expense", "id": later["id"] }] });
+    assert_eq!(ceo.ok("POST", &matching("P1"), Some(early)).await["status"], "matched");
+    let later = ceo.ok("GET", &format!("{base}/expenses/{}", later["id"].as_str().unwrap()), None).await;
+    assert_eq!(later["paid_at"], "2026-12-05");
 }
 
 /// A withdrawal that settles an imported bill must add up exactly: each bill once, self-assessed VAT

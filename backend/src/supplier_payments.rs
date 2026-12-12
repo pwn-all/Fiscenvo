@@ -183,6 +183,8 @@ pub struct BatchRef {
     pub id: Uuid,
     pub number: String,
     pub status: String,
+    /// The profile the batch pays the bill to, while the bill is still that supplier's (`Item::same_supplier`).
+    pub payee: Option<Uuid>,
 }
 
 /// A purchase as a bill to pay, with its payment state: `unpaid`, `scheduled` (in a batch not sent yet),
@@ -222,6 +224,7 @@ pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
                 id: i.batch_id,
                 number: i.number.clone(),
                 status: i.status.clone(),
+                payee: i.item.supplier_id.filter(|_| i.item.same_supplier(&e.data)),
             });
             let state = match batch.as_ref().map(|b| b.status.as_str()) {
                 Some("paid") => "paid",
@@ -296,8 +299,21 @@ impl Item {
             && !d.credit_note
             && d.currency == currency
             && payable(e) == self.amount
-            && d.supplier_id.is_some()
-            && d.supplier_id == self.supplier_id
+            && self.same_supplier(d)
+    }
+
+    /// The bill is linked to this item's profile; one from before links (none yet) is still the supplier the batch
+    /// froze (TRN, else name), as batches made then checked it.
+    pub fn same_supplier(&self, d: &crate::expenses::ExpenseData) -> bool {
+        match d.supplier_id {
+            Some(id) => self.supplier_id == Some(id),
+            None => suppliers::same(
+                self.supplier_trn.as_deref(),
+                &self.supplier_name,
+                d.supplier_trn.as_deref(),
+                &d.supplier_name,
+            ),
+        }
     }
 }
 
@@ -949,8 +965,8 @@ async fn debtor(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Debtor>
     Ok(Debtor { name: a.name, iban, bic: a.bic })
 }
 
-/// Before the first file: every bill is still what the batch pays (`Item::pays`) and the profile it is linked
-/// to still has the bank details the batch pays to. An edit since would pay the wrong amount or payee: cancel
+/// Before the first file: every bill is still what the batch pays (`Item::pays`) and the batch's profile still
+/// has the bank details the batch pays to. An edit since would pay the wrong amount or payee: cancel
 /// the batch and make a new one.
 async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
     let rows: HashMap<Uuid, BillRow> = bills(st, ctx).await?.into_iter().map(|r| (r.e.id, r)).collect();
@@ -958,7 +974,9 @@ async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> 
     let stale = b.data.items.iter().any(|i| {
         rows.get(&i.expense_id).is_none_or(|r| {
             !i.pays(&r.e, &b.data.currency)
-                || profile_of(&profiles, &r.e)
+                || profiles
+                    .iter()
+                    .find(|p| Some(p.id) == i.supplier_id)
                     .is_none_or(|p| p.data.iban.as_ref() != Some(&i.iban) || p.data.bic != i.bic)
         })
     });

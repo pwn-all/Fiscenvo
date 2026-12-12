@@ -180,7 +180,25 @@ pub async fn link_new(
     ctx: &CompanyCtx,
     d: &mut crate::expenses::ExpenseData,
 ) -> AppResult<()> {
-    link_to(&profiles_in(conn, ctx).await?, d)
+    link_to(&profiles_in(&mut *conn, ctx).await?, d)?;
+    hold(conn, ctx, d).await
+}
+
+/// Keeps the profile a bill is being linked to until the bill's transaction commits (`FOR SHARE`): a delete
+/// (`remove`) waits for it and then finds the bill; a profile deleted first leaves the bill unlinked.
+pub async fn hold(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    d: &mut crate::expenses::ExpenseData,
+) -> AppResult<()> {
+    if let Some(id) = d.supplier_id {
+        d.supplier_id = sqlx::query_scalar("SELECT id FROM suppliers WHERE id = $1 AND company_id = $2 FOR SHARE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(conn)
+            .await?;
+    }
+    Ok(())
 }
 
 /// The company's supplier lease: profile saves, deletes and bill links happen one at a time.
@@ -192,21 +210,31 @@ async fn locked(st: &AppState, ctx: &CompanyCtx) -> AppResult<crate::Lease> {
     lock(st, ctx).await?.ok_or_else(|| AppError::conflict("conflict", "Another supplier is being saved; retry"))
 }
 
-/// Open bills (`rows`, read before the profiles) without a profile yet, from before links or from before their
-/// supplier had one, are linked to `payee` now, once and audited; a bill changed since it was read waits for the
-/// next time. Under the lease: `held` by a profile save, else taken here if free (if not, they stay unlinked and
-/// unpayable until then); a viewer's reads link nothing. Returns whether any was linked.
+/// Bills (`rows`, read before the profiles) without a profile yet, from before links or from before their
+/// supplier had one, paid ones too (their history), are linked now, once and audited: one in a payment batch to the
+/// profile the batch pays it to, else to `payee`; a bill changed since it was read waits for the next time. Under
+/// the lease: `held` by a profile save, else taken here if free (if not, they stay unlinked and unpayable until
+/// then); a viewer's reads link nothing. Returns whether any was linked.
 pub async fn link_bills(st: &AppState, ctx: &CompanyCtx, rows: &[BillRow], held: bool) -> AppResult<bool> {
     if ctx.role < Role::Accountant {
         return Ok(false);
     }
-    let open: Vec<&BillRow> = rows.iter().filter(|b| b.state != "paid" && b.e.data.supplier_id.is_none()).collect();
+    let unlinked: Vec<&BillRow> = rows.iter().filter(|b| b.e.data.supplier_id.is_none()).collect();
     let fits = |all: &[Profile]| {
-        open.iter()
-            .filter_map(|b| payee(all, b.e.data.supplier_trn.as_deref(), &b.e.data.supplier_name).map(|p| (*b, p.id)))
+        // Once per supplier spelling: the history holds many bills of each.
+        let mut found = std::collections::HashMap::new();
+        unlinked
+            .iter()
+            .filter_map(|b| {
+                let (trn, name) = (b.e.data.supplier_trn.as_deref(), b.e.data.supplier_name.as_str());
+                let batch = b.batch.as_ref().and_then(|x| x.payee).filter(|id| all.iter().any(|p| p.id == *id));
+                batch
+                    .or_else(|| *found.entry((trn, name)).or_insert_with(|| payee(all, trn, name).map(|p| p.id)))
+                    .map(|p| (*b, p))
+            })
             .collect::<Vec<_>>()
     };
-    if open.is_empty() || (!held && fits(&load_all(st, ctx).await?).is_empty()) {
+    if unlinked.is_empty() || (!held && fits(&load_all(st, ctx).await?).is_empty()) {
         return Ok(false);
     }
     let lease = match held {
@@ -394,27 +422,31 @@ async fn remove(
         if load(&st, &ctx, id).await?.data.has_bank() {
             ctx.require(Role::Admin)?;
         }
-        let mut rows = crate::supplier_payments::bills(&st, &ctx).await?;
-        if link_bills(&st, &ctx, &rows, true).await? {
-            rows = crate::supplier_payments::bills(&st, &ctx).await?;
-        }
+        link_bills(&st, &ctx, &crate::supplier_payments::bills(&st, &ctx).await?, true).await?;
+        // Its answers and the invoices it sent through its portal are kept before the link goes with the profile.
+        crate::supplier_portal::apply_answers(&st, &ctx).await?;
+        crate::supplier_portal::open_uploads(&st, &ctx).await?;
+        // Locked before the bills are read: a bill being saved with this profile (`hold`) commits first.
+        let mut tx = ctx.begin(&st.db).await?;
+        sqlx::query("SELECT id FROM suppliers WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+        let rows = crate::supplier_payments::bills(&st, &ctx).await?;
         if rows.iter().any(|b| b.state != "paid" && b.e.data.supplier_id == Some(id)) {
             return Err(AppError::conflict(
                 "supplier_bills",
                 "Open bills are paid to this supplier profile: pay them, or have an admin link them to another first",
             ));
         }
-        // Its answers and the invoices it sent through its portal are kept before the link goes with the profile.
-        crate::supplier_portal::apply_answers(&st, &ctx).await?;
-        crate::supplier_portal::open_uploads(&st, &ctx).await?;
-        let done = sqlx::query("DELETE FROM suppliers WHERE id = $1 AND company_id = $2")
+        sqlx::query("DELETE FROM suppliers WHERE id = $1 AND company_id = $2")
             .bind(id)
             .bind(ctx.id)
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
-        if done.rows_affected() == 0 {
-            return Err(AppError::not_found());
-        }
+        tx.commit().await?;
         ctx.audit(&st.db, "supplier.deleted", json!({ "supplier_id": id })).await;
         Ok(StatusCode::NO_CONTENT)
     }
@@ -440,7 +472,9 @@ async fn relink(
     let lease = locked(&st, &ctx).await?;
     let done = async {
         let e = crate::expenses::load_one(&st, &ctx, id).await?;
-        load(&st, &ctx, req.supplier_id).await.map_err(|_| AppError::field("supplier_id", "invalid"))?;
+        // Only a profile of the bill's supplier (`link_to`): another would pay this bill to someone else.
+        let mut chosen = crate::expenses::ExpenseData { supplier_id: Some(req.supplier_id), ..e.data.clone() };
+        link_to(&load_all(&st, &ctx).await?, &mut chosen)?;
         if !crate::expenses::set_supplier(&st, &ctx, id, Some(req.supplier_id), e.updated_at).await? {
             return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
         }
@@ -473,5 +507,10 @@ mod tests {
         assert!(same(Some("100123456700003"), "Gulf Paper", Some("100123456700003"), "GULF PAPER LLC"));
         assert!(!same(Some("100123456700003"), "Gulf Paper", Some("100765432100003"), "Gulf Paper"));
         assert!(same(None, " Gulf Paper ", Some("100123456700003"), "gulf paper"), "no TRN on one side: the name");
+        // The cases web/src/lib/suppliers.ts `fold` mirrors (selfcheck.test.ts).
+        for name in ["CAFE\u{301} SUPPLIES", "Caf\u{e9}\u{a0}Supplies\u{200b}", "\u{feff}Caf\u{e9}\u{2003}Supplies "] {
+            assert!(same(None, "caf\u{e9} supplies", None, name), "{name}");
+        }
+        assert_eq!(v::fold("\u{ff21}\u{ff23}\u{ff2d}\u{ad}  Ltd"), "acm ltd");
     }
 }

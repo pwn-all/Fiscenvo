@@ -742,8 +742,8 @@ pub async fn update(
     // The bank account a reconciliation paid it from stays while the payment does.
     data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
     // Its supplier profile stays with its supplier; another supplier is linked as a new bill's would be.
-    let same_supplier = data.supplier_trn == e.data.supplier_trn
-        && data.supplier_name.to_lowercase() == e.data.supplier_name.to_lowercase();
+    let same_supplier =
+        data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
     if !same_supplier {
         crate::suppliers::link_to(&crate::suppliers::load_all(&st, &ctx).await?, &mut data)?;
@@ -756,6 +756,9 @@ pub async fn update(
     let resubmit = !claimed && purchasing::approval_needed(&st, &ctx, &data).await?;
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
+    if !same_supplier {
+        crate::suppliers::hold(&mut tx, &ctx, &mut data).await?;
+    }
     if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }

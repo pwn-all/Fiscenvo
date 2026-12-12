@@ -344,8 +344,9 @@
 		try {
 			if (onsave) await onsave(payload());
 			else {
+				// Against the version loaded: another member's save since is refused (409), not overwritten.
 				const saved = invoice
-					? await put<Invoice>(`/api/companies/${cid}/invoices/${invoice.id}`, payload())
+					? await put<Invoice>(`/api/companies/${cid}/invoices/${invoice.id}`, { ...payload(), updated_at: invoice.updated_at })
 					: await post<Invoice>(`/api/companies/${cid}/invoices`, payload());
 				toast(t('ed.saved'));
 				await goto(`/c/${cid}/invoices/${saved.id}`);

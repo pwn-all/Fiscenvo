@@ -472,16 +472,27 @@ fn apply_account(a: &mut AccountData, req: AccountIn) -> AppResult<()> {
     e.finish()
 }
 
+/// The statement's closing balance. Lines arrive newest first, but one day's lines in no set order (a file may
+/// list them either way): a day's closing balance is what its balances end on beyond what its lines start from
+/// (balance less amount), counted as multisets so a balance the day returns to counts; a day that ends where it
+/// began closes on the day before's.
+fn statement_balance(lines: &[&Tx]) -> Option<Decimal> {
+    let with: Vec<&&Tx> = lines.iter().filter(|t| t.data.balance.is_some()).collect();
+    let closing = with.chunk_by(|a, b| a.date == b.date).find_map(|day| {
+        let mut starts: Vec<Decimal> = day.iter().filter_map(|t| t.data.balance.map(|b| b - t.data.amount)).collect();
+        day.iter().filter_map(|t| t.data.balance).find(|b| match starts.iter().position(|s| s == b) {
+            Some(i) => {
+                starts.swap_remove(i);
+                false
+            }
+            None => true,
+        })
+    });
+    closing.or_else(|| with.first().and_then(|t| t.data.balance))
+}
+
 fn account_json(id: Uuid, a: &AccountData, lines: &[&Tx]) -> Value {
-    // Lines arrive newest first, but one day's lines in no set order: the day's closing balance is the one
-    // no other line of that day starts from (its balance less its amount).
-    let last = lines.iter().find(|t| t.data.balance.is_some()).map(|t| t.date);
-    let day: Vec<&&Tx> = lines.iter().filter(|t| Some(t.date) == last && t.data.balance.is_some()).collect();
-    let statement = day
-        .iter()
-        .filter_map(|t| t.data.balance)
-        .find(|b| !day.iter().any(|o| o.data.balance.map(|ob| ob - o.data.amount) == Some(*b)))
-        .or_else(|| day.first().and_then(|t| t.data.balance));
+    let statement = statement_balance(lines);
     let unmatched = lines.iter().filter(|t| t.data.status() == "unmatched").count();
     json!({
         "id": id, "name": a.name, "kind": if a.card() { "card" } else { "bank" }, "bank": a.bank, "iban": a.iban,
@@ -1673,8 +1684,12 @@ async fn match_locked(
             if from_batch.get(&e.id).is_some_and(|b| batch.is_none_or(|i| i.batch_id != *b)) {
                 return Err(AppError::field("links", "batch_not_payable"));
             }
+            // A bill brought over at a cut-over was open then: no earlier line paid it (its payment would not post).
+            if e.imported.is_some_and(|c| t.date <= c) {
+                return Err(AppError::field("links", "before_cutover"));
+            }
             // An imported bill posts only its payment, and only once it has a paid date: the match is it.
-            let settle = batch.is_some() || (e.imported.is_some_and(|c| t.date > c) && e.data.paid_at.is_none());
+            let settle = batch.is_some() || (e.imported.is_some() && e.data.paid_at.is_none());
             if settle {
                 // The ledger then pays what the bill owes out of this bank account: the money must be that.
                 // shortcut: no part payments of imported bills; add them when bills carry their own payments.
@@ -1701,7 +1716,13 @@ async fn match_locked(
                 !settle && books_on_bank(&e) && e.data.paid_at.as_deref().and_then(v::parse_date) > Some(t.date);
             let moved = moved || early;
             if moved {
-                expenses::ensure_open(st, ctx, &e.data, e.imported).await?;
+                // Only the entries the move changes (`record_links`) must be in open periods.
+                let mut after = e.clone();
+                after.data.paid_account = Some(a.ledger_code.clone());
+                if early {
+                    after.data.paid_at = Some(t.date.to_string());
+                }
+                crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&e, &after)).await?;
             }
             out.push(Link {
                 kind: "expense".into(),
@@ -1853,16 +1874,7 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         let mut back = now.clone();
         let p = l.before.clone().unwrap_or_default();
         (back.data.paid_at, back.data.payment_method, back.data.paid_account) = (p.at, p.method, p.account);
-        let entries = |e: &expenses::StoredExpense| -> std::collections::BTreeSet<(Date, &'static str, String)> {
-            [ledger::Basis::Accrual, ledger::Basis::Cash]
-                .into_iter()
-                .flat_map(|b| ledger::expense_postings(e, b))
-                .map(|p| (p.date, p.source, format!("{:?}", p.lines)))
-                .collect()
-        };
-        let (old, new) = (entries(&now), entries(&back));
-        let changed: Vec<Date> = old.symmetric_difference(&new).map(|e| e.0).collect();
-        crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed).await?;
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&now, &back)).await?;
     }
     let claims: Vec<Uuid> = links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
     if !claims.is_empty() {
@@ -1887,6 +1899,18 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         }
     }
     Ok(())
+}
+
+/// The dates of the ledger entries (either basis) that differ between two versions of an expense.
+fn changed_dates(old: &expenses::StoredExpense, new: &expenses::StoredExpense) -> Vec<Date> {
+    let entries = |e: &expenses::StoredExpense| -> std::collections::BTreeSet<(Date, &'static str, String)> {
+        [ledger::Basis::Accrual, ledger::Basis::Cash]
+            .into_iter()
+            .flat_map(|b| ledger::expense_postings(e, b))
+            .map(|p| (p.date, p.source, format!("{:?}", p.lines)))
+            .collect()
+    };
+    entries(old).symmetric_difference(&entries(new)).map(|e| e.0).collect()
 }
 
 async fn match_tx(
@@ -2887,6 +2911,39 @@ mod tests {
         assert_eq!(p[0].lines, [PostLine::debit("7100", d("25.00")), PostLine::credit("1010", d("25.00"))]);
         assert_eq!(p[1].lines, [PostLine::debit("1011", d("3672.50")), PostLine::credit("1010", d("3672.50"))]);
         assert_eq!(p[2].lines[1], PostLine::credit("1011", d("36.73")), "USD converted at the account rate");
+    }
+
+    #[test]
+    fn statement_balance_survives_repeated_balances_and_days_netting_to_zero() {
+        // (date, amount, balance), newest day first as the lines are loaded.
+        let closing = |lines: &[(&str, &str, Option<&str>)]| {
+            let txs: Vec<Tx> = lines
+                .iter()
+                .map(|(date, amount, balance)| Tx {
+                    id: Uuid::nil(),
+                    account_id: Uuid::nil(),
+                    import_id: None,
+                    date: day(date),
+                    data: TxData { balance: balance.map(d), ..line(amount, "x") },
+                    updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                })
+                .collect();
+            statement_balance(&txs.iter().collect::<Vec<_>>())
+        };
+        // 100 -> 120 -> 110 -> 120 in one day, in any file order: every balance is also a start.
+        let day2 =
+            [("2026-12-02", "10", Some("120")), ("2026-12-02", "-10", Some("110")), ("2026-12-02", "20", Some("120"))];
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]] {
+            assert_eq!(closing(&order.map(|i| day2[i])), Some(d("120")), "{order:?}");
+        }
+        // A day that ends where it began closes on the day before's, listed either way.
+        let (down, up) = (("2026-12-03", "-20", Some("500")), ("2026-12-03", "20", Some("520")));
+        let (before, first) = (("2026-12-02", "400", Some("500")), ("2026-12-01", "-50", Some("100")));
+        assert_eq!(closing(&[down, up, before, first]), Some(d("500")));
+        assert_eq!(closing(&[up, down, before, first]), Some(d("500")));
+        assert_eq!(closing(&[down, up]), Some(d("500")), "nothing before: as listed");
+        assert_eq!(closing(&[("2026-12-04", "5", None), first]), Some(d("100")), "lines without a balance");
+        assert_eq!(closing(&[("2026-12-04", "5", None)]), None);
     }
 
     #[test]
