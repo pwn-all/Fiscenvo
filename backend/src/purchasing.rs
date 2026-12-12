@@ -29,7 +29,7 @@ use crate::expenses::{self, ExpenseData, StoredExpense};
 use crate::mail::{self, Outgoing};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
-use crate::{AppState, filings, invoices, items, rfc3339};
+use crate::{AppState, invoices, items, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[
     Rotated {
@@ -973,7 +973,9 @@ pub async fn bill_po(
     data.normalize();
     let day = data.validate()?;
     let mut po = po;
-    let (expense, mut tx) = expenses::insert_tx(st, ctx, data, day, None).await?;
+    // shortcut: billing takes no `allow_duplicate`, so a supplier number already recorded is not refused here;
+    // add the flag to the bill request to check it like a purchase entered by hand.
+    let (expense, mut tx) = expenses::insert_tx(st, ctx, data, day, None, true).await?;
     claim_bill(&mut tx, ctx, &mut po, expense.id).await?;
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
@@ -1206,8 +1208,8 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
         err.text("comment", comment.as_deref().unwrap_or(""), 1, 500);
     }
     err.finish()?;
-    if approve && let Some(d) = v::parse_date(&e.data.date) {
-        filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+    if approve {
+        expenses::ensure_open(st, ctx, &e.data, e.imported).await?; // its payment and spread months post too
     }
     let decision = Decision {
         status: if approve { "approved" } else { "rejected" }.into(),
@@ -1220,10 +1222,11 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
     let mut tx = ctx.begin(&st.db).await?;
     // Only the version that was reviewed, still waiting and not in the trash: an edit meanwhile (which may
     // change the amount) needs a new look.
-    let decided = sqlx::query(
+    let decided: Option<OffsetDateTime> = sqlx::query_scalar(
         "UPDATE expenses SET approval = $3, approval_enc = $4, \
          updated_at = greatest(now(), updated_at + interval '1 microsecond') \
-         WHERE id = $1 AND company_id = $2 AND updated_at = $5 AND approval = $6 AND deleted_at IS NULL",
+         WHERE id = $1 AND company_id = $2 AND updated_at = $5 AND approval = $6 AND deleted_at IS NULL \
+         RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
@@ -1231,12 +1234,13 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
     .bind(seal_doc(&ctx.dek, "expenses-approval", id, &decision))
     .bind(reviewed)
     .bind(e.approval.as_deref())
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if decided.rows_affected() == 0 {
+    let Some(updated) = decided else {
         return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
-    }
+    };
     tx.commit().await?;
+    e.updated_at = updated;
     ctx.audit(&st.db, if approve { "expense.approved" } else { "expense.rejected" }, json!({ "expense_id": id })).await;
     if approve {
         let data = json!({ "object": "expense", "id": id, "status": "approved" });

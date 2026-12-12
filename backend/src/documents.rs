@@ -281,13 +281,11 @@ async fn convert(
         }
         other => other,
     })?;
-    if !req.expense.allow_duplicate {
-        expenses::ensure_not_recorded(&st, &ctx, &data, None).await?; // as an expense entered by hand
-    }
     let bytes = load_file(&st, &ctx, id).await?;
     // One commit for the expense and the converted mark: a retry or a second tab gets a 409 and its
-    // expense is rolled back.
-    let (expense, mut tx) = expenses::insert_tx(&st, &ctx, data, date, Some((&bytes, &doc.mime))).await?;
+    // expense is rolled back. Duplicates are checked as for an expense entered by hand.
+    let file = Some((bytes.as_slice(), doc.mime.as_str()));
+    let (expense, mut tx) = expenses::insert_tx(&st, &ctx, data, date, file, req.expense.allow_duplicate).await?;
     doc.data.expense_id = Some(expense.id);
     doc.status = "converted".into();
     save_in(&mut tx, &ctx, &doc).await?;

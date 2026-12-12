@@ -381,6 +381,14 @@ async fn imported_goods_by_customs_treatment() {
         [("BOE-1", "500.00", "RC"), ("BOE-2", "100.00", "SR"), ("BOE-3", "0.00", "OS"), ("BOE-4", "260.00", "RC")]
             .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
     );
+
+    // The dashboard counts the goods once too (its 12 months reach back to these dates until mid-2027).
+    let dash = b.ok("GET", &format!("{base}/dashboard"), None).await;
+    let month =
+        |m: &str| dash["monthly"].as_array().unwrap().iter().find(|x| x["month"] == m).map(|x| n(&x["expenses"]));
+    for (m, want) in [("2026-07", "17000"), ("2026-08", "0")] {
+        assert!(month(m).is_none_or(|got| got == want), "{m}: {dash}");
+    }
 }
 
 #[tokio::test]

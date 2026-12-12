@@ -268,18 +268,16 @@ pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<LedgerSettin
     row.map(|d| open_doc(&ctx.dek, "ledger_settings", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
 }
 
-async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettings) -> AppResult<()> {
-    let mut tx = ctx.begin(&st.db).await?;
-    crate::revisions::track(&mut tx, ctx, "ledger_settings", ctx.id, s).await?;
+async fn save_settings(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &LedgerSettings) -> AppResult<()> {
+    crate::revisions::track(&mut *db, ctx, "ledger_settings", ctx.id, s).await?;
     sqlx::query(
         "INSERT INTO ledger_settings (company_id, data) VALUES ($1, $2) \
          ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
     )
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "ledger_settings", ctx.id, s))
-    .execute(&mut *tx)
+    .execute(db)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -561,23 +559,19 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
             let fx = s.doc.fx();
             let applied: Decimal =
                 s.doc.payments.iter().filter(|p| p.applied_with.is_some()).map(|p| round2(p.amount * fx)).sum();
-            let mut open = gross - applied;
-            // Sales of all receipts together: the last one that earns takes the rounding of the others.
-            let mut sales_left = if gross.is_zero() { Decimal::ZERO } else { round2(open * net / gross) };
+            let mut open = (gross - applied).max(Decimal::ZERO);
             // The earliest receipt is the sale, whatever order the receipts were recorded in (e.g. a Stripe sync).
             let mut receipts = payments_aed(s, gross, t.due.is_zero());
             receipts.sort_by_key(|r| r.0);
+            // Sales follow the running total received, so each receipt's part stays within it and the parts add
+            // up to the sales of the whole.
+            let (mut received, mut booked) = (Decimal::ZERO, Decimal::ZERO);
             for (d, aed, account) in receipts {
                 let earned = aed.min(open);
                 open -= earned;
-                let sales = if gross.is_zero() || earned.is_zero() {
-                    Decimal::ZERO
-                } else if open.is_zero() {
-                    sales_left
-                } else {
-                    round2(earned * net / gross)
-                };
-                sales_left -= sales;
+                received += earned;
+                let sales = if gross.is_zero() { Decimal::ZERO } else { round2(received * net / gross) - booked };
+                booked += sales;
                 let p = entry(
                     d,
                     kind,
@@ -915,13 +909,15 @@ async fn load_assets(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredAss
         .collect()
 }
 
-/// Capital assets sold, `(date, proceeds)` (the supplies-based recovery percentage leaves them out, `recovery.rs`).
-fn disposals(stored: &[StoredAsset]) -> Vec<(Date, Decimal)> {
-    stored.iter().filter_map(|s| Some((opt_day(&s.data.disposed)?, s.data.proceeds.unwrap_or_default()))).collect()
+/// Capital assets of the register sold, `(date, proceeds)` (the supplies-based recovery percentage leaves them out,
+/// `recovery.rs`).
+fn disposals(assets: &[Asset]) -> Vec<(Date, Decimal)> {
+    assets.iter().filter_map(|a| Some((a.disposed?, a.proceeds))).collect()
 }
 
 pub(crate) async fn capital_disposals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Date, Decimal)>> {
-    Ok(disposals(&load_assets(st, ctx).await?))
+    let expenses = expenses::load_range(st, ctx, None, None).await?;
+    Ok(disposals(&assets(&load_assets(st, ctx).await?, &expenses)))
 }
 
 /// The register: manual assets plus every capitalised expense (with its overlay, if any).
@@ -1138,11 +1134,12 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
 pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     let mut out: Vec<Posting> = src.invoices.iter().flat_map(|s| invoice_postings(s, basis)).collect();
     out.extend(src.expenses.iter().flat_map(|e| expense_postings(e, basis)));
-    out.extend(assets(&src.assets, &src.expenses).iter().flat_map(|a| asset_postings(a, basis)));
+    let register = assets(&src.assets, &src.expenses);
+    out.extend(register.iter().flat_map(|a| asset_postings(a, basis)));
     out.extend(src.journals.iter().filter_map(journal_posting));
     out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
     if let Some((cal, s)) = src.recovery.as_deref() {
-        let disposals = disposals(&src.assets);
+        let disposals = disposals(&register);
         let invoices = src.invoices.iter().collect();
         let docs = crate::recovery::Docs { invoices, expenses: &src.expenses, disposals: &disposals };
         out.extend(crate::recovery::postings(s, cal, &docs, crate::filings::today()));
@@ -1699,18 +1696,24 @@ struct SettingsIn {
 
 /// Closes the books up to `until` (`None` reopens them all): nothing dated on or before it can be added,
 /// changed or deleted, as in a filed VAT period (FTA checklist 2.22). Moving the date back reopens closed
-/// periods: the owner only, with a reason kept, sealed, in the accounting settings' history.
-async fn close_books(st: &AppState, ctx: &CompanyCtx, until: Option<Date>, reason: Option<&str>) -> AppResult<()> {
+/// periods: the owner only, with a reason kept, sealed, in the accounting settings' history. Returns the audit entry
+/// to write once committed, `None` when the date stays.
+async fn close_books(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    until: Option<Date>,
+    reason: Option<&str>,
+) -> AppResult<Option<(&'static str, Value)>> {
     if until.is_some_and(|d| d > invoices::today()) {
         return Err(AppError::field("books_closed_until", "out_of_range"));
     }
-    let mut tx = ctx.begin(&st.db).await?;
+    // `FOR UPDATE` waits for every write that began before (`CompanyCtx::begin` holds the row `FOR KEY SHARE`).
     let before: Option<Date> = sqlx::query_scalar("SELECT books_closed_until FROM companies WHERE id = $1 FOR UPDATE")
         .bind(ctx.id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *db)
         .await?;
     if before == until {
-        return Ok(());
+        return Ok(None);
     }
     let reopens = before.is_some_and(|b| until.is_none_or(|u| u < b));
     if reopens {
@@ -1722,16 +1725,13 @@ async fn close_books(st: &AppState, ctx: &CompanyCtx, until: Option<Date>, reaso
     sqlx::query("UPDATE companies SET books_closed_until = $2 WHERE id = $1")
         .bind(ctx.id)
         .bind(until)
-        .execute(&mut *tx)
+        .execute(&mut *db)
         .await?;
     let after = json!({ "books_closed_until": until.map(|d| d.to_string()), "reason": reason.map(str::trim) });
     let before = json!({ "books_closed_until": before.map(|d| d.to_string()) });
-    crate::revisions::record(&mut tx, ctx, "ledger_settings", ctx.id, Some(&before), &after).await?;
-    tx.commit().await?;
+    crate::revisions::record(db, ctx, "ledger_settings", ctx.id, Some(&before), &after).await?;
     let action = if reopens { "ledger.books_reopened" } else { "ledger.books_closed" };
-    ctx.audit(&st.db, action, json!({ "from": before["books_closed_until"], "until": after["books_closed_until"] }))
-        .await;
-    Ok(())
+    Ok(Some((action, json!({ "from": before["books_closed_until"], "until": after["books_closed_until"] }))))
 }
 
 /// Income measured on the cash basis over the last 12 months, for the cash-basis limit.
@@ -1746,20 +1746,31 @@ async fn put_settings(
     v::Patch(body, cleared): v::Patch<SettingsIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
+    // Both changes are checked before either is saved, and saved together: a refused one leaves both unchanged.
+    let close = match &body.books_closed_until {
+        Some(d) => Some(Some(v::parse_date(d).ok_or_else(|| AppError::field("books_closed_until", "invalid_date"))?)),
+        None => cleared.iter().any(|f| f == "books_closed_until").then_some(None),
+    };
+    if body.basis == Some(Basis::Cash) && recent_cash_income(&st, &ctx).await? > Decimal::from(CASH_BASIS_REVENUE_LIMIT)
+    {
+        return Err(AppError::field("basis", "cash_basis_over_limit"));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    let closed = match close {
+        Some(until) => close_books(&mut tx, &ctx, until, body.reason.as_deref()).await?,
+        None => None,
+    };
     if let Some(basis) = body.basis {
-        if basis == Basis::Cash && recent_cash_income(&st, &ctx).await? > Decimal::from(CASH_BASIS_REVENUE_LIMIT) {
-            return Err(AppError::field("basis", "cash_basis_over_limit"));
-        }
         let mut s = settings(&st, &ctx).await?;
         s.basis = basis;
-        save_settings(&st, &ctx, &s).await?;
-        ctx.audit(&st.db, "ledger.settings_updated", json!({ "basis": s.basis })).await;
+        save_settings(&mut tx, &ctx, &s).await?;
     }
-    if let Some(d) = &body.books_closed_until {
-        let until = v::parse_date(d).ok_or_else(|| AppError::field("books_closed_until", "invalid_date"))?;
-        close_books(&st, &ctx, Some(until), body.reason.as_deref()).await?;
-    } else if cleared.iter().any(|f| f == "books_closed_until") {
-        close_books(&st, &ctx, None, body.reason.as_deref()).await?;
+    tx.commit().await?;
+    if let Some(basis) = body.basis {
+        ctx.audit(&st.db, "ledger.settings_updated", json!({ "basis": basis })).await;
+    }
+    if let Some((action, details)) = closed {
+        ctx.audit(&st.db, action, details).await;
     }
     get_settings(State(st), ctx).await
 }
@@ -1770,6 +1781,12 @@ async fn add_account(
     Input(a): Input<CustomAccount>,
 ) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // The lock `bank::create_account` allocates codes under: a new bank account cannot take this code meanwhile.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("bank_accounts:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
     let mut s = settings(&st, &ctx).await?;
     let mut e = Errors::default();
     if a.code.len() != 4 || !a.code.bytes().all(|b| b.is_ascii_digit()) || a.code.starts_with('0') {
@@ -1782,7 +1799,8 @@ async fn add_account(
     e.text("name", &a.name, 1, 100);
     e.finish()?;
     s.accounts.push(a.clone());
-    save_settings(&st, &ctx, &s).await?;
+    save_settings(&mut tx, &ctx, &s).await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "ledger.account_added", json!({ "code": a.code })).await;
     Ok((StatusCode::CREATED, Json(json!(full_chart(&st, &ctx, &s).await?))).into_response())
 }
@@ -2572,6 +2590,49 @@ mod tests {
         let tb = trial_balance(&ps, &chart0(), day("2026-11-30"), Basis::Cash);
         let row = |code: &str| tb.rows.iter().find(|r| r.code == code).map(|r| r.debit - r.credit).unwrap_or_default();
         assert_eq!((row(acct::SALES), row(acct::VAT_OUTPUT)), (d("-10.00"), d("-0.50")));
+    }
+
+    #[test]
+    fn small_receipts_never_post_negative_sales_or_vat() {
+        // AED 1.00 + 0.05 VAT paid in nine receipts of 0.11 and one of 0.06.
+        let mut paid = vec![("2026-11-02", "0.11"); 9];
+        paid.push(("2026-11-03", "0.06"));
+        let inv = invoice("invoice", "2026-11-01", "1", None, &paid);
+        let ps = invoice_postings(&inv, Basis::Cash);
+        all_balanced(&ps);
+        assert!(
+            ps.iter().flat_map(|p| &p.lines).all(|l| l.debit >= Decimal::ZERO && l.credit >= Decimal::ZERO),
+            "{ps:?}"
+        );
+        let tb = trial_balance(&ps, &chart0(), day("2026-11-30"), Basis::Cash);
+        let row = |code: &str| tb.rows.iter().find(|r| r.code == code).map(|r| r.debit - r.credit).unwrap_or_default();
+        assert_eq!((row(acct::SALES), row(acct::VAT_OUTPUT)), (d("-1.00"), d("-0.05")));
+    }
+
+    #[test]
+    fn disposals_come_from_the_register() {
+        let sold = |expense_id: Option<Uuid>| StoredAsset {
+            id: Uuid::now_v7(),
+            expense_id,
+            data: AssetData {
+                name: "Van".into(),
+                acquired: "2026-01-15".into(),
+                cost: d("60000"),
+                disposed: Some("2026-06-15".into()),
+                proceeds: Some(d("55000")),
+                ..Default::default()
+            },
+        };
+        let mut laptop = expense("2026-02-01", "5000", "office", |e| {
+            e.capitalize = true;
+            e.useful_life_months = Some(36);
+        });
+        let stored = [sold(None), sold(Some(laptop.id)), sold(Some(Uuid::now_v7()))];
+        let got = |expenses: &[StoredExpense]| disposals(&assets(&stored, expenses));
+        // The overlay of an expense in the trash (not loaded) is no disposal.
+        assert_eq!(got(std::slice::from_ref(&laptop)).len(), 2);
+        laptop.data.capitalize = false;
+        assert_eq!(got(&[laptop]), vec![(day("2026-06-15"), d("55000"))], "nor one no longer capitalised");
     }
 
     #[test]

@@ -125,20 +125,24 @@ sees no change: every purchase stays "taxable".
 - For tax years commencing after 1 October 2027 (Cabinet Decision No. 149 of 2026, footnote 39): taxable supplies
   (standard-rated, zero-rated and domestic reverse-charge sales) ÷ all supplies (those plus exempt sales), leaving out
   supplies of capital assets (disposal proceeds in the fixed asset register) and reverse-charge receipts, rounded the
-  same way. The switch follows each tax year's first day.
+  same way. The switch follows each tax year's first day. The sales are the return's: profit margin scheme sales
+  are standard-rated supplies (Decree-Law Art. 43) at their box 1 value, the price less the VAT on the margin
+  (VATGPM1 section 6.2); sales billed as a disclosed agent are the principal's and count for neither.
 - When it cannot be worked out (no attributed input tax, or no supplies on the 2028 basis), nothing of the residual tax
   is recovered in that period and the check `expense_recovery_percent_unknown` says so; the yearly correction
   catches up.
 
 The recovered residual tax goes into box 9 (standard-rated purchases, VAT paid at customs) and box 10 (reverse charge
-and imported goods); the amount column takes the same percentage of the net value.
+and imported goods); the amount column takes the same percentage of the net value. A purchase marked "Both" that
+carries no input tax (zero-rated, out of scope, margin goods) has nothing to apportion and adds nothing.
 
 **The tax year (Art. 55(1)-(3)).** Worked out from the VAT calendar: quarterly periods ending in January, February or
 March end the tax year then (the stagger); monthly periods make up the calendar year.
 
 **The yearly correction (Art. 55(9)-(10)).** In the first return of the next tax year, Fiscenvo recalculates the
 percentage over the whole year and compares the residual tax recoverable at it with what the year's returns
-recovered. The difference goes in **box 9's adjustment column** (VATGIT1: "in the adjustments' column in its first VAT
+recovered, also when the year's residual tax nets to nil (a purchase and its credit note recovered at different
+percentages). The difference goes in **box 9's adjustment column** (VATGIT1: "in the adjustments' column in its first VAT
 return of the following tax year"; the FTA "VAT User Guide | Returns" (2021) lists "end of year adjustments to the
 recoverable Tax" for the adjustment column of the expenses section). Neither names box 9 or 10: Fiscenvo uses box 9,
 the box of tax-invoiced expenses, since box 10 recovers reverse-charge VAT. Your own box 9 adjustment is added to it,

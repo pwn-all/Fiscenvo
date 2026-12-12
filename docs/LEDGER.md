@@ -221,6 +221,10 @@ one stays open until its own return is filed, so a late return can still be comp
 in plaintext (`companies.books_closed_until`), like the filed periods, because the lock is checked where
 no company key is at hand.
 
+Closing waits for the writes already under way, and a write whose request started before the books were
+closed is refused at its transaction (`409 conflict`; retrying it checks the new date). A request that
+changes `basis` and `books_closed_until` together saves both or neither.
+
 ## Corporate Tax tags on expenses
 
 Expenses carry tax tags that do not change the books but are summarised for the Corporate Tax

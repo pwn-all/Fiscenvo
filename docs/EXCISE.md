@@ -137,7 +137,9 @@ Notes:
   stays editable. Making an item excise goods, or tracking its stock, is refused the same way when its
   earlier movements and sales would land in a filed return.
 - The registration settings (registered, its date, export evidence) change only where no event of a
-  filed return moves (`409 excise_filed`).
+  filed return moves (`409 excise_filed`), registering from an earlier date included.
+- Closed books ([LEDGER.md](LEDGER.md#closing-the-books)) count as filed for all of these: excise events
+  post to the ledger, so none dated on or before the close date may move.
 
 ## Return
 

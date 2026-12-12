@@ -398,9 +398,11 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         }
         for (i, l) in doc.input.lines.iter().enumerate() {
             let (mut net, mut vat) = cells.get(&i).copied().unwrap_or_default();
+            let (mut fcy_net, mut fcy_vat) = (sign * t.lines[i].net, sign * t.lines[i].tax);
             // The VAT on a margin-scheme line is on its margin, as in box 1 (selling price less that VAT).
             if l.tax_category == crate::calc::MARGIN {
                 (net, vat) = (net - sign * t.lines[i].margin_vat_aed, sign * t.lines[i].margin_vat_aed);
+                (fcy_net, fcy_vat) = (fcy_net - sign * t.lines[i].margin_vat, sign * t.lines[i].margin_vat);
             }
             (s_net, s_vat, s_count) = (s_net + net, s_vat + vat, s_count + 1);
             if ["S", "Z", "E", "N"].contains(&l.tax_category.as_str()) {
@@ -422,8 +424,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
                 supply_code(&l.tax_category).into(),
                 if export { text(customer.map_or("", |c| c.address.country.as_str()), 50) } else { String::new() },
                 if foreign { text(&doc.input.currency, 3) } else { "XXX".into() },
-                money(if foreign { sign * t.lines[i].net } else { Decimal::ZERO }),
-                money(if foreign { sign * t.lines[i].tax } else { Decimal::ZERO }),
+                money(if foreign { fcy_net } else { Decimal::ZERO }),
+                money(if foreign { fcy_vat } else { Decimal::ZERO }),
             ]);
         }
     }
