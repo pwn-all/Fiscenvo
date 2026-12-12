@@ -552,6 +552,7 @@ fn pdf_doc(po: &Po, us: crate::company::CompanyProfile) -> crate::pdf::Doc {
         pay_url: None,
         uuid: None,
         simplified: false,
+        principal: None,
     }
 }
 

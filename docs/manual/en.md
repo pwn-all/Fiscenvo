@@ -365,6 +365,27 @@ You can always choose **Download XML**. Invoices to consumers are not e-invoices
 are never sent to the ASP, but they are numbered in the same series and counted in the VAT return.
 Details: [E-INVOICING.md](../E-INVOICING.md).
 
+#### Profit margin scheme, disclosed agent and self-billing
+
+- **Profit margin scheme** (second-hand goods, antiques, collectors' items). In the invoice editor tick
+  **Profit margin scheme**, enter the **purchase price per unit** on each line, and tick the
+  confirmation of the conditions once you have checked them. The buyer sees the total only, with a note
+  that VAT was charged on the margin; the app books the VAT on your margin and puts it in box 1. Record
+  the goods you buy for the scheme as expenses with the treatment **Goods for the margin scheme**. When the
+  return page says so, answer **Yes** to the return's profit margin scheme question.
+- **Disclosed agent.** When you sell in the name and on behalf of someone else (for example as an
+  insurance broker), tick **Billing as a disclosed agent** and choose the principal (a customer with a
+  TRN). The invoice carries your details and the principal's TRN. The sale is not your revenue and is
+  not in your VAT return; the money collected is owed to the principal. Invoice your commission to the
+  principal as a normal invoice.
+- **Self-billing** (you, the buyer, issue your supplier's tax invoice). First open the supplier under
+  **Customers** (or create it from the editor) and enter the **date of the written self-billing
+  agreement**; the supplier must have a TRN. Then go to **Invoices → Self-billed → New self-billed
+  invoice**. The issued invoice is titled *Tax Invoice raised by buyer*, numbered `SB-…`, and booked at
+  once as a purchase with its input VAT: record its payment on that expense (**Open the purchase**).
+
+Details: [E-INVOICING.md](../E-INVOICING.md#profit-margin-scheme).
+
 ### 4.5 Credit notes
 
 To correct or cancel an issued invoice:

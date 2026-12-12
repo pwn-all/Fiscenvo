@@ -28,6 +28,8 @@ pub const CREDIT_REASONS: [&str; 6] = ["DL8.61.1.A", "DL8.61.1.B", "DL8.61.1.C",
 /// The Art. 61(1) cases that can raise the tax on a supply: the tax treatment changed, the consideration
 /// went up, or too little tax was charged.
 pub const DEBIT_REASONS: [&str; 3] = ["DL8.61.1.B", "DL8.61.1.C", "DL8.61.1.E"];
+/// Number prefix of self-billed invoices, a series of their own (Executive Regulation Art. 59(1)(d)).
+pub const SELF_BILLING_PREFIX: &str = "SB-";
 
 // ---------------------------------------------------------------------------
 // Model
@@ -52,6 +54,9 @@ pub struct Line {
     pub item_id: Option<Uuid>,
     /// Project the line bills (project profitability).
     pub project_id: Option<Uuid>,
+    /// Profit margin scheme (`N` lines): what one unit cost when it was bought, in the document's currency,
+    /// with the purchase costs whose input tax could not be recovered (Executive Regulation Art. 29(4)-(5)).
+    pub purchase_price: Option<Decimal>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -91,6 +96,13 @@ pub struct InvoiceInput {
     pub terms: Option<String>,
     /// Stock location the goods leave from (or return to); set on issue when a line has a catalogue item.
     pub location_id: Option<Uuid>,
+    /// Disclosed agent billing: the contact we sell for, in its name and on its behalf (Decree-Law Art. 9(1),
+    /// Executive Regulation Art. 59(11)). Sets transaction flag 6; its TRN is the Principal ID (BTAE-14).
+    pub principal_id: Option<Uuid>,
+    /// Profit margin scheme: the user confirms the conditions of Executive Regulation Art. 29(1)-(3) for every
+    /// line (eligible goods, how they were bought, no tax invoice showing VAT). Asked on issue; the app cannot
+    /// know how the goods were bought.
+    pub margin_confirmed: bool,
 }
 
 impl Default for InvoiceInput {
@@ -115,6 +127,30 @@ impl Default for InvoiceInput {
             notes: None,
             terms: None,
             location_id: None,
+            principal_id: None,
+            margin_confirmed: false,
+        }
+    }
+}
+
+impl InvoiceInput {
+    /// Transaction flag `i` (BTAE-02, `pint_ae::FLAG_*`).
+    pub fn flag(&self, i: usize) -> bool {
+        self.transaction_flags.as_bytes().get(i) == Some(&b'1')
+    }
+    /// A profit margin scheme invoice (flag 3, every line `N`).
+    pub fn margin(&self) -> bool {
+        self.flag(pint_ae::FLAG_MARGIN)
+    }
+    /// Billed as a disclosed agent for `principal_id` (flag 6): the principal's supply, not ours.
+    pub fn agent(&self) -> bool {
+        self.flag(pint_ae::FLAG_AGENT)
+    }
+    fn set_flag(&mut self, i: usize, on: bool) {
+        let f = &mut self.transaction_flags;
+        // Before validation the string may be anything: only a well-formed position is touched.
+        if f.len() == 8 && f.is_ascii() {
+            f.replace_range(i..i + 1, if on { "1" } else { "0" });
         }
     }
 }
@@ -163,7 +199,7 @@ pub struct InvoiceDoc {
     pub type_code: Option<String>,
     /// Buyer and seller frozen at issue time, so later edits never change an issued document.
     pub customer: Option<Customer>,
-    pub seller: Option<CompanyProfile>,
+    pub seller: Option<Box<CompanyProfile>>, // boxed: documents travel through deep async call chains
     pub payments: Vec<Payment>,
     pub einvoice: EInvoiceState,
     /// Issued to a consumer (`pint_ae::consumer`): a simplified tax invoice, not an e-invoice.
@@ -178,6 +214,12 @@ pub struct InvoiceDoc {
     /// issued before it was recorded keep their old meaning (`excise::moves_goods`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moves_goods: Option<bool>,
+    /// The principal of a disclosed-agent invoice, frozen at issue time like the buyer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Box<Customer>>, // boxed: documents travel through deep async call chains
+    /// A self-billed invoice: the purchase it was booked as when issued (docs/E-INVOICING.md "Self-billing").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expense_id: Option<Uuid>,
 }
 
 /// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
@@ -296,13 +338,26 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
     })
 }
 
+/// A sales document (invoice or credit note). Self-billed invoices are purchases: every module that works on
+/// sales (payments, credit notes, reminders, the portal, reports) never sees them; only the invoice
+/// endpoints load them, through [`load_any`].
 pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    fetch(st, ctx, id, false).await
+}
+
+/// A sales document or a self-billed invoice.
+pub async fn load_any(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    fetch(st, ctx, id, true).await
+}
+
+async fn fetch(st: &AppState, ctx: &CompanyCtx, id: Uuid, self_billed: bool) -> AppResult<Stored> {
     let r = sqlx::query(
         "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices WHERE id = $1 AND company_id = $2 \
-         AND deleted_at IS NULL",
+         AND deleted_at IS NULL AND ($3 OR kind <> 'self_billed')",
     )
     .bind(id)
     .bind(ctx.id)
+    .bind(self_billed)
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(AppError::not_found)?;
@@ -311,12 +366,19 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored
 
 // shortcut: list, dashboard and reports decrypt every document in memory; fine for SME volumes,
 // add encrypted per-period aggregates when a tenant reaches hundreds of thousands of invoices.
+/// Every sales document (invoices and credit notes, not self-billed invoices: see [`load`]).
 pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
+    load_kinds(st, ctx, false).await
+}
+
+/// Sales documents, or (`self_billed`) only the self-billed invoices.
+async fn load_kinds(st: &AppState, ctx: &CompanyCtx, self_billed: bool) -> AppResult<Vec<Stored>> {
     let rows = sqlx::query(
         "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices WHERE company_id = $1 \
-         AND deleted_at IS NULL ORDER BY created_at DESC",
+         AND deleted_at IS NULL AND (kind = 'self_billed') = $2 ORDER BY created_at DESC",
     )
     .bind(ctx.id)
+    .bind(self_billed)
     .fetch_all(&st.db)
     .await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
@@ -353,7 +415,7 @@ async fn store_einvoice(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, state: 
         s.doc.einvoice = state.clone();
         match save(st, ctx, s).await {
             Err(AppError::Api { code: "invoice_changed", .. }) => {
-                *s = load(st, ctx, s.id).await?;
+                *s = load_any(st, ctx, s.id).await?;
                 // Another submit or refresh recorded a newer answer meanwhile (even with the same status,
                 // its reference may be newer): keep it.
                 if s.doc.einvoice != from {
@@ -435,6 +497,22 @@ pub fn normalize(input: &mut InvoiceInput) {
     if input.kind != "invoice" {
         input.debit_note = None;
     }
+    if input.kind == "self_billed" {
+        // A purchase: no credit note reference, and no stock leaves (catalogue items are for sales).
+        input.credit_note = None;
+        input.location_id = None;
+        for l in &mut input.lines {
+            l.item_id = None;
+        }
+    }
+    // Choosing a principal is choosing disclosed agent billing (flag 6 follows it).
+    if input.principal_id.is_some() {
+        input.set_flag(pint_ae::FLAG_AGENT, true);
+    }
+    let margin = input.margin();
+    if !margin {
+        input.margin_confirmed = false;
+    }
     if input.debit_note.is_some() {
         // The additional tax is due in the period the increase is identified (Art. 62(1)): the debit
         // note's own date, never the original date of supply.
@@ -445,6 +523,12 @@ pub fn normalize(input: &mut InvoiceInput) {
     }
     for l in &mut input.lines {
         l.tax_category = l.tax_category.to_ascii_uppercase();
+        // A margin-scheme invoice has every line in `N` (ibr-116-ae); only those lines carry a purchase price.
+        if margin {
+            l.tax_category = calc::MARGIN.into();
+        } else if l.tax_category != calc::MARGIN {
+            l.purchase_price = None;
+        }
         l.item_type = l.item_type.to_ascii_uppercase();
         l.unit_code = l.unit_code.to_ascii_uppercase();
         l.hs_code = l.hs_code.take().map(|h| h.replace(['.', ' '], ""));
@@ -462,8 +546,14 @@ pub fn normalize(input: &mut InvoiceInput) {
 
 pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     let mut e = Errors::default();
-    if !["invoice", "credit_note"].contains(&input.kind.as_str()) {
+    if !["invoice", "credit_note", "self_billed"].contains(&input.kind.as_str()) {
         e.add("kind", "invalid");
+    }
+    if input.agent() && input.principal_id.is_none() {
+        e.add("principal_id", "required"); // BTAE-14, ibr-137-ae
+    }
+    if input.kind == "self_billed" && (input.margin() || input.agent()) {
+        e.add("transaction_flags", "not_for_self_billing"); // we buy: neither margin-scheme sales nor agent billing
     }
     if input.customer_id.is_none() {
         e.add("customer_id", "required");
@@ -588,8 +678,17 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         if !(1..=3).contains(&l.unit_code.len()) || !l.unit_code.bytes().all(|b| b.is_ascii_alphanumeric()) {
             e.add(f("unit_code"), "invalid");
         }
-        if !calc::CATEGORIES.contains(&l.tax_category.as_str()) {
+        // `N` only on a margin-scheme invoice, where normalize puts every line in it.
+        if !calc::CATEGORIES.contains(&l.tax_category.as_str()) && !(input.margin() && l.tax_category == calc::MARGIN) {
             e.add(f("tax_category"), "invalid");
+        }
+        if let Some(p) = l.purchase_price {
+            e.decimal(&f("purchase_price"), p, Decimal::ZERO, max, 4);
+        }
+        // The reverse charge on a self-billed invoice would make us account for the supplier's tax on our own
+        // document: not supported.
+        if input.kind == "self_billed" && l.tax_category == "AE" {
+            e.add(f("tax_category"), "not_for_self_billing");
         }
         if l.tax_category == "E" && !l.exemption_code.as_deref().is_some_and(|c| EXEMPTION_CODES.contains(&c)) {
             e.add(f("exemption_code"), "required");
@@ -638,7 +737,8 @@ struct ListQuery {
 }
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
-    let (all, customers, today) = (load_all(&st, &ctx).await?, customer_map(&st, &ctx).await?, today());
+    let all = load_kinds(&st, &ctx, q.kind.as_deref() == Some("self_billed")).await?;
+    let (customers, today) = (customer_map(&st, &ctx).await?, today());
     Ok(Json(
         all.iter()
             .filter(|s| q.kind.as_deref().is_none_or(|k| k == s.kind))
@@ -652,7 +752,7 @@ async fn read(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
-    let mut s = load(&st, &ctx, id).await?;
+    let mut s = load_any(&st, &ctx, id).await?;
     // Pick up card payments made through the invoice's payment link (at most once a minute).
     if let Err(e) = crate::payments::sync_one(&st, &ctx, &mut s, false).await {
         tracing::warn!("payment link sync failed for invoice {id}: {e:?}");
@@ -670,7 +770,7 @@ async fn read(
         Ok(false)
     };
     match synced {
-        Ok(true) => s = load(&st, &ctx, id).await?,
+        Ok(true) => s = load_any(&st, &ctx, id).await?,
         Ok(false) => {}
         Err(e) => tracing::warn!("refund check failed for invoice {id}: {e:?}"),
     }
@@ -679,6 +779,10 @@ async fn read(
         _ => None,
     };
     let mut out = s.to_json(live.as_ref());
+    // A draft names its principal as it is now (the issued document keeps its own copy).
+    if let (None, Some(p)) = (&s.doc.principal, s.doc.input.principal_id) {
+        out["principal"] = json!(customers::load(&st.db, &ctx, p).await.ok());
+    }
     if let Some(r) = refunds {
         out["online_refunds"] = json!(r);
     }
@@ -768,7 +872,7 @@ pub async fn update(
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
     validate(&input)?;
-    let mut s = load(&st, &ctx, id).await?;
+    let mut s = load_any(&st, &ctx, id).await?;
     if s.issued() {
         return Err(AppError::conflict("conflict", "Issued documents cannot be edited; issue a credit note instead"));
     }
@@ -790,7 +894,7 @@ pub async fn remove(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    if load(&st, &ctx, id).await?.issued() {
+    if load_any(&st, &ctx, id).await?.issued() {
         return Err(AppError::conflict("conflict", "Only drafts can be deleted"));
     }
     crate::trash::move_to_trash(&st, &ctx, "invoice", id).await?;
@@ -817,7 +921,7 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
 /// Credit notes always use the credit note series.
 pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: Option<&str>) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
-    let mut s = load(st, ctx, id).await?;
+    let mut s = load_any(st, ctx, id).await?;
     if s.issued() {
         return Err(AppError::conflict("conflict", "Already issued"));
     }
@@ -829,7 +933,8 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     )
     .await
     .map_err(|_| AppError::field("customer_id", "invalid"))?;
-    if s.kind == "invoice" && s.doc.input.due_date.is_none() {
+    let principal = load_principal(st, ctx, s.doc.input.principal_id).await?;
+    if s.kind != "credit_note" && s.doc.input.due_date.is_none() {
         let issue =
             v::parse_date(&s.doc.input.issue_date).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
         s.doc.input.due_date = Some((issue + Duration::days(seller.payment_terms_days.into())).to_string());
@@ -870,8 +975,9 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     }
     s.doc.type_code = Some(pint_ae::type_code(&s.kind, &s.doc.input.lines).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
-    s.doc.seller = Some(seller);
+    s.doc.seller = Some(Box::new(seller));
     s.doc.customer = Some(customer);
+    s.doc.principal = principal;
     pint_ae::check(&s.doc)?;
     s.doc.moves_goods = Some(goods_move(&s.kind, &s.doc.input));
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
@@ -895,6 +1001,10 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
             "UPDATE companies SET invoice_seq = invoice_seq + 1 WHERE id = $1 RETURNING invoice_seq",
             seller.invoice_prefix.clone(),
         ),
+        "self_billed" => (
+            "UPDATE companies SET self_billing_seq = self_billing_seq + 1 WHERE id = $1 RETURNING self_billing_seq",
+            SELF_BILLING_PREFIX.to_string(),
+        ),
         _ => (
             "UPDATE companies SET credit_note_seq = credit_note_seq + 1 WHERE id = $1 RETURNING credit_note_seq",
             seller.credit_note_prefix.clone(),
@@ -909,6 +1019,11 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
             format!("{prefix}{seq:05}")
         }
     };
+    let booked = match s.kind.as_str() {
+        "self_billed" => Some(book_self_billed(st, ctx, &mut tx, &number, &s.doc).await?),
+        _ => None,
+    };
+    s.doc.expense_id = booked.as_ref().map(|e| e.id);
     // Only the draft as loaded is issued: an edit (or issue) committed meanwhile is never overwritten.
     let updated: Result<Option<OffsetDateTime>, _> = sqlx::query_scalar(
         "UPDATE invoices SET status = 'issued', number = $3, data = $4, \
@@ -931,10 +1046,17 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         Err(e) => return Err(e.into()),
     }
     tx.commit().await?;
-    ctx.audit(&st.db, "invoice.issued", json!({ "invoice_id": id, "number": number })).await;
-    let event = if s.kind == "credit_note" { "credit_note.issued" } else { "invoice.issued" };
-    let data = json!({ "object": s.kind, "id": id, "number": number, "status": "issued" });
-    crate::webhooks::emit(st, ctx.id, event, data).await;
+    ctx.audit(&st.db, "invoice.issued", json!({ "invoice_id": id, "number": number, "expense_id": s.doc.expense_id }))
+        .await;
+    match &booked {
+        // A purchase, not a sale: integrations hear of the expense it booked.
+        Some(e) => crate::expenses::inserted(st, ctx, e).await,
+        None => {
+            let event = if s.kind == "credit_note" { "credit_note.issued" } else { "invoice.issued" };
+            let data = json!({ "object": s.kind, "id": id, "number": number, "status": "issued" });
+            crate::webhooks::emit(st, ctx.id, event, data).await;
+        }
+    }
     s.status = "issued".into();
     s.number = Some(number);
     // A credit note first settles what the customer still owes on the invoice it corrects; whatever
@@ -958,6 +1080,33 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     }
     crate::portal::touch(st, ctx, s.doc.input.customer_id).await;
     Ok(s)
+}
+
+/// The principal of an agent-billed draft, frozen with the document on issue.
+async fn load_principal(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<Option<Box<Customer>>> {
+    let Some(id) = id else { return Ok(None) };
+    let c = customers::load(&st.db, ctx, id).await.map_err(|_| AppError::field("principal_id", "invalid"))?;
+    Ok(Some(Box::new(c)))
+}
+
+/// A self-billed invoice records our purchase: booked at once as an expense, exactly as a received supplier
+/// e-invoice is converted (inbound.rs), with its XML attached; the expense carries the books and the VAT
+/// return (input tax, box 9), never the sales side. In the issuing transaction, so both commit or neither.
+async fn book_self_billed(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    number: &str,
+    doc: &InvoiceDoc,
+) -> AppResult<crate::expenses::StoredExpense> {
+    let xml = pint_ae::to_xml(number, doc)?;
+    let parsed = crate::inbound::parse_ubl(&xml).map_err(AppError::internal)?;
+    let mut data = crate::inbound::expense_from(&parsed, None, None, None, None);
+    data.notes = Some(format!("Self-billed invoice {number}, raised by us for the supplier"));
+    let date = data.validate()?;
+    let approval = crate::purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
+    let file = Some((xml.as_bytes(), "application/xml"));
+    crate::expenses::insert_row(tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await
 }
 
 /// Starts a draft credit note pre-filled from an issued invoice.
@@ -1072,6 +1221,9 @@ pub fn note_input(
         period_end: o.period_end.clone(),
         payment_means: o.payment_means.clone(),
         location_id: o.location_id, // returned goods go back where they left from
+        // A note for a margin-scheme or agent-billed sale is one too: same scheme, same principal.
+        principal_id: o.principal_id,
+        margin_confirmed: o.margin_confirmed,
         lines: lines.unwrap_or_else(|| o.lines.clone()),
         credit_note,
         debit_note,
@@ -1317,7 +1469,7 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
 }
 
 async fn xml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
-    let s = load(&st, &ctx, id).await?;
+    let s = load_any(&st, &ctx, id).await?;
     if !s.issued() {
         return Err(AppError::conflict("conflict", "Only issued documents have an e-invoice"));
     }
@@ -1341,7 +1493,7 @@ pub async fn submit(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut s = load(&st, &ctx, id).await?;
+    let mut s = load_any(&st, &ctx, id).await?;
     if !s.issued() {
         return Err(AppError::conflict("conflict", "Issue the document before submitting it"));
     }
@@ -1372,7 +1524,7 @@ async fn refresh(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut s = load(&st, &ctx, id).await?;
+    let mut s = load_any(&st, &ctx, id).await?;
     let asp_ref = s.doc.einvoice.asp_ref.clone().ok_or_else(|| AppError::conflict("conflict", "Not submitted yet"))?;
     let settings = load_asp(&st, &ctx).await?;
     let state = asp::status(&st, &settings, &asp_ref).await?;
@@ -1435,11 +1587,14 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
                 overdue_count += 1;
             }
         }
-        if s.imported.is_some() {
-            continue; // revenue of the previous app's books; the receivable above still counts
+        // Revenue of the previous app's books, or the principal's sale we billed as its agent (Decree-Law
+        // Art. 9(1)); the receivable above still counts.
+        if s.imported.is_some() || s.doc.input.agent() {
+            continue;
         }
         let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
-        let revenue = sign(s) * round2(t.tax_exclusive * fx);
+        // The price of a margin-scheme sale includes the VAT on its margin.
+        let revenue = sign(s) * (round2(t.tax_exclusive * fx) - t.margin_vat_aed);
         if date.year() == today.year() {
             year += revenue;
             if let Some(id) = s.doc.input.customer_id {
@@ -1448,7 +1603,7 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
         }
         if let Some(m) = monthly.get_mut(&month_key(date)) {
             m.0 += revenue;
-            m.1 += sign(s) * t.tax_total_aed;
+            m.1 += sign(s) * (t.tax_total_aed + t.margin_vat_aed);
         }
     }
     // Purchases (net of VAT, like revenue) over the same 12 months.
@@ -1504,24 +1659,30 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
     };
     let profile = ctx.profile(&st.db).await?;
     let zero = round2(Decimal::ZERO);
+    let categories = calc::CATEGORIES.into_iter().chain([calc::MARGIN]);
     let mut rows: Vec<(String, Option<Decimal>, Decimal, Decimal, u32)> =
-        calc::CATEGORIES.iter().map(|c| (c.to_string(), calc::display_rate(c), zero, zero, 0)).collect();
-    for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued()) {
+        categories.map(|c| (c.to_string(), calc::display_rate(c), zero, zero, 0)).collect();
+    // A disclosed agent's invoices are the principal's supplies, in the principal's return (Decree-Law Art. 9(1)).
+    for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued() && !s.doc.input.agent()) {
         let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
         if date < from || date > to {
             continue;
         }
         let fx = s.doc.fx();
-        for b in s.doc.totals().breakdown {
+        let t = s.doc.totals();
+        for b in t.breakdown {
+            // Margin-scheme sales: the price less the VAT on the margins, and that VAT (FTA guide VATGPM1 6.2).
+            let margin_vat = if b.category == calc::MARGIN { t.margin_vat_aed } else { zero };
             if let Some(row) = rows.iter_mut().find(|r| r.0 == b.category) {
-                row.2 += sign(s) * round2(b.taxable * fx);
-                row.3 += sign(s) * round2(b.tax * fx);
+                row.2 += sign(s) * (round2(b.taxable * fx) - margin_vat);
+                row.3 += sign(s) * (round2(b.tax * fx) + margin_vat);
                 row.4 += 1;
             }
         }
     }
     let get = |cat: &str| rows.iter().find(|r| r.0 == cat).map(|r| (r.2, r.3)).unwrap_or((zero, zero));
-    let (s_base, s_vat) = get("S");
+    let ((s_base, s_vat), (n_base, n_vat)) = (get("S"), get(calc::MARGIN));
+    let (s_base, s_vat) = (s_base + n_base, s_vat + n_vat);
     Ok(Json(json!({
         "from": from.to_string(), "to": to.to_string(), "emirate": profile.address.emirate,
         "rows": rows.iter().filter(|r| r.4 > 0).map(|r| json!({

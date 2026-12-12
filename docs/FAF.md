@@ -119,7 +119,7 @@ TransactionID (`T` plus the posting number), SourceDocumentID, SourceType, Debit
 
 | Code | Supplies | Purchases |
 | ---- | -------- | --------- |
-| `SR` | standard rated (S) | standard rated |
+| `SR` | standard rated (S), profit margin scheme (N: the selling price less the VAT on the margin, and that VAT, as in box 1) | standard rated, goods bought for the margin scheme (`margin_goods`) |
 | `ZR` | zero rated (Z) | zero rated |
 | `EX` | exempt (E) | exempt |
 | `RC` | reverse charge (AE) | reverse charge, imports of goods |

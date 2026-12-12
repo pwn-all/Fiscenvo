@@ -41,7 +41,8 @@ const RED: Rgb = (220, 38, 38);
 /// Everything one document needs, already decrypted (serialised only to fingerprint it, `portal.rs`).
 #[derive(Clone, serde::Serialize)]
 pub struct Doc {
-    /// "invoice", "credit_note", "quote" or "purchase_order" (then `seller` is us, `buyer` the supplier).
+    /// "invoice", "credit_note", "quote", "purchase_order" (then `seller` is us, `buyer` the supplier) or
+    /// "self_billed" (then `seller` is the supplier, `buyer` us: we raise its tax invoice).
     pub kind: String,
     pub draft: bool,
     pub number: String,
@@ -54,6 +55,8 @@ pub struct Doc {
     pub uuid: Option<Uuid>,
     /// Sold to a consumer (B2C, `pint_ae::consumer`): a simplified tax invoice.
     pub simplified: bool,
+    /// Billed as a disclosed agent: the principal we sell for.
+    pub principal: Option<Box<crate::customers::CustomerData>>,
 }
 
 impl Doc {
@@ -266,6 +269,7 @@ fn category(c: &str) -> &'static str {
         "E" => "Exempt",
         "O" => "Out of scope",
         "AE" => "Reverse charge",
+        "N" => "Margin scheme",
         _ => "",
     }
 }
@@ -445,6 +449,8 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         }
         let rate = match line.tax_category.as_str() {
             "S" | "AE" => "5%",
+            // VAT is on the margin and its amount is not shown (Executive Regulation Art. 29(7)).
+            "N" => "Margin",
             "Z" => "0%",
             c => category(c),
         };
@@ -465,19 +471,26 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
 
     // Totals on the right, payment details and notes on the left.
     let sx = W - M - 280.0;
-    let mut sums: Vec<(String, String, bool)> =
-        vec![(bi("Total excl. VAT", "الإجمالي دون الضريبة"), grouped(t.tax_exclusive), false)];
-    for b in &t.breakdown {
-        sums.push((format!("{} · {}", category(&b.category), grouped(b.taxable)), grouped(b.tax), false));
+    // A margin-scheme invoice states the total only: no VAT amount, no net (Executive Regulation Art. 29(7)).
+    let margin = i.lines.iter().any(|l| l.tax_category == crate::calc::MARGIN);
+    let mut sums: Vec<(String, String, bool)> = Vec::new();
+    if !margin {
+        sums.push((bi("Total excl. VAT", "الإجمالي دون الضريبة"), grouped(t.tax_exclusive), false));
+        for b in &t.breakdown {
+            sums.push((format!("{} · {}", category(&b.category), grouped(b.taxable)), grouped(b.tax), false));
+        }
+        sums.push((bi("VAT", "ضريبة القيمة المضافة"), grouped(t.tax_total), false));
     }
-    sums.push((bi("VAT", "ضريبة القيمة المضافة"), grouped(t.tax_total), false));
     let grand = sums.len();
-    sums.push((
-        bi("Total incl. VAT", "الإجمالي شامل الضريبة"),
-        format!("{} {}", i.currency, grouped(t.tax_inclusive)),
-        true,
-    ));
-    if foreign {
+    let total_label = if margin {
+        bi("Total", "الإجمالي")
+    } else {
+        bi("Total incl. VAT", "الإجمالي شامل الضريبة")
+    };
+    sums.push((total_label, format!("{} {}", i.currency, grouped(t.tax_inclusive)), true));
+    if foreign && margin {
+        sums.push((bi("Total (AED)", "الإجمالي (درهم)"), format!("AED {}", grouped(t.tax_inclusive_aed)), false));
+    } else if foreign {
         sums.push((bi("VAT (AED)", "الضريبة (درهم)"), format!("AED {}", grouped(t.tax_total_aed)), false));
         sums.push((
             bi("Total incl. VAT (AED)", "الإجمالي شامل الضريبة (درهم)"),
@@ -495,7 +508,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     }
     let mut sy = y;
     for (k, (label, value, strong)) in sums.iter().enumerate() {
-        let small = k > 0 && k < grand - 1;
+        let small = k > 0 && k + 1 < grand;
         if k == grand {
             l.rect(sx - 6.0, sy - 12.0, W - M - sx + 6.0, 20.0, SHADE);
         }
@@ -516,10 +529,22 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     let mut notes: Vec<(String, f32, bool, Rgb)> = Vec::new();
     let mut add = |text: String, size: f32, bold: bool, color: Rgb| notes.push((text, size, bold, color));
     // Executive Regulation Art. 59(1)(l): the recipient accounts for the tax on reverse-charge lines.
-    let tax_document = d.kind == "invoice" || d.kind == "credit_note";
+    let tax_document = ["invoice", "credit_note", "self_billed"].contains(&d.kind.as_str());
     for (en, ar) in crate::pint_ae::reverse_charge_statements(&i.lines).into_iter().filter(|_| tax_document) {
         add(en.to_string(), 8.5, true, INK);
         add(ar.to_string(), 8.5, true, INK);
+    }
+    // Executive Regulation Art. 29(7): the invoice must clearly state that the tax was charged on the margin.
+    if margin && tax_document {
+        add(crate::pint_ae::MARGIN_STATEMENT.0.to_string(), 8.5, true, INK);
+        add(crate::pint_ae::MARGIN_STATEMENT.1.to_string(), 8.5, true, INK);
+    }
+    // Disclosed agent billing: we issue it as if we made the supply (Art. 59(11)); the buyer learns whose it is.
+    if let Some(p) = d.principal.as_ref() {
+        let trn = p.trn.as_deref().map(|t| format!(", TRN {t}")).unwrap_or_default();
+        add(bi("Issued as disclosed agent", "صادرة بصفة وكيل مُفصَح عنه"), 7.5, true, MUTED);
+        add(format!("In the name and on behalf of {}{trn}", p.legal_name()), 8.5, true, INK);
+        add(format!("باسم ولحساب {}{trn}", p.legal_name()), 8.5, true, INK);
     }
     // An order is paid by us: our bank details would only confuse the supplier.
     if let Some(bank) = s.bank.as_ref().filter(|b| b.iban.is_some() && !po) {
@@ -601,6 +626,8 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
         // Only a VAT document is a tax credit note (Executive Regulation Art. 60): 81, like 480, has no VAT.
         ("credit_note", Some("81")) => ("Credit Note", "إشعار دائن"),
         ("credit_note", _) => ("Tax Credit Note", "إشعار دائن ضريبي"),
+        // Executive Regulation Art. 59(9)(d): the words "Tax Invoice raised by buyer".
+        ("self_billed", _) => crate::pint_ae::SELF_BILLED_TITLE,
         // A debit note is an additional tax invoice (Decree-Law Art. 62(1)), so it keeps the invoice's words.
         ("invoice", Some("480")) if d.input.debit_note.is_some() => ("Debit Note", "إشعار مدين"),
         ("invoice", _) if d.input.debit_note.is_some() && d.simplified => {
@@ -997,6 +1024,7 @@ mod tests {
             pay_url: Some("https://checkout.stripe.com/c/pay/cs_test_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0".into()),
             uuid: Some(Uuid::nil()),
             simplified: false,
+            principal: None,
         };
         assert_eq!(title(&doc).0, "Tax Invoice");
         assert_eq!(title(&Doc { simplified: true, ..doc.clone() }).0, "Simplified Tax Invoice");
@@ -1012,9 +1040,27 @@ mod tests {
         assert_eq!(title(&debit).0, "Tax Invoice · Debit Note");
         assert_eq!(title(&Doc { simplified: true, ..debit.clone() }).0, "Simplified Tax Invoice · Debit Note");
         assert_eq!(title(&Doc { type_code: Some("480".into()), ..debit.clone() }).0, "Debit Note");
+        // Executive Regulation Art. 59(9)(d).
+        assert_eq!(title(&Doc { kind: "self_billed".into(), ..doc.clone() }).0, "Tax Invoice raised by buyer");
+        // A margin-scheme invoice by a disclosed agent renders with its statements.
+        let mut margin = doc.clone();
+        for l in &mut margin.input.lines {
+            (l.tax_category, l.purchase_price) = ("N".into(), Some(Decimal::from(100)));
+        }
+        margin.totals = crate::calc::compute(&margin.input.lines, &[], Decimal::ONE);
+        margin.principal = Some(Box::new(CustomerData {
+            name: "Gulf Insurance".into(),
+            trn: Some("100555666700003".into()),
+            ..Default::default()
+        }));
+        let margin_pdf = render(&margin).unwrap();
+        if let Ok(path) = std::env::var("PDF_SAMPLE_MARGIN") {
+            std::fs::write(path, &margin_pdf).unwrap();
+        }
         // The seller column never runs under the title.
         let sh = Shaper::new();
         for t in [
+            crate::pint_ae::SELF_BILLED_TITLE,
             ("Simplified Tax Invoice", "فاتورة ضريبية مبسطة"),
             ("Tax Credit Note", "إشعار دائن ضريبي"),
             ("Simplified Tax Invoice · Debit Note", "فاتورة ضريبية مبسطة · إشعار مدين"),

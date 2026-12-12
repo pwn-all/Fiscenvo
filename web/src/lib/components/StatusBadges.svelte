@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import type { EinvoiceStatus } from '#lib/types.ts';
+	import type { EinvoiceStatus, InvoiceKind } from '#lib/types.ts';
 
 	let {
 		status,
@@ -14,7 +14,7 @@
 		payment: 'unpaid' | 'partial' | 'paid';
 		overdue?: boolean;
 		einvoice?: EinvoiceStatus;
-		kind?: 'invoice' | 'credit_note';
+		kind?: InvoiceKind;
 		debitNote?: boolean;
 	} = $props();
 
@@ -29,10 +29,13 @@
 
 <span class="row badges">
 	{#if debitNote}<span class="badge info">{t('dn.badge')}</span>{/if}
+	{#if kind === 'self_billed'}<span class="badge info">{t('sb.tab')}</span>{/if}
 	{#if status === 'draft'}
 		<span class="badge">{t('status.draft')}</span>
 	{:else}
-		{#if kind === 'invoice'}
+		{#if kind === 'self_billed'}
+			<!-- A purchase: paid through the expense it was booked as. -->
+		{:else if kind === 'invoice'}
 			{#if overdue && payment !== 'paid'}
 				<span class="badge danger">{t('inv.overdue')}</span>
 			{:else}

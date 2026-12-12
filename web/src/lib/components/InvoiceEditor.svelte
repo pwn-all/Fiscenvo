@@ -43,19 +43,19 @@
 	}: {
 		cid: string;
 		invoice?: Invoice | null;
-		kind?: 'invoice' | 'credit_note';
+		kind?: 'invoice' | 'credit_note' | 'self_billed';
 		mode?: 'invoice' | 'quote' | 'template';
 		onsave?: (input: InvoiceInput) => Promise<void>;
 		extra?: Snippet;
 	} = $props();
 
-	const emptyLine = (): Line => ({
+	const emptyLine = (margin = false): Line => ({
 		description: '',
 		item_type: 'S',
 		quantity: '1',
 		unit_code: 'C62',
 		unit_price: '',
-		tax_category: 'S'
+		tax_category: margin ? 'N' : 'S'
 	});
 
 	function initial(): InvoiceInput {
@@ -63,7 +63,8 @@
 			const keys: (keyof InvoiceInput)[] = [
 				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
-				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id'
+				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
+				'margin_confirmed'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
 			return $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as InvoiceInput;
@@ -74,10 +75,11 @@
 			kind,
 			customer_id: new URLSearchParams(location.search).get('customer') ?? '', // dashboard "top customers"
 			issue_date: issue,
-			due_date: kind === 'invoice' ? addDays(issue, terms) : undefined,
+			due_date: kind !== 'credit_note' ? addDays(issue, terms) : undefined,
 			currency: 'AED',
 			transaction_flags: '00000000',
-			payment_means: '30',
+			// We pay a self-billed invoice: a credit transfer would need the supplier's IBAN (ibr-192-ae).
+			payment_means: kind === 'self_billed' ? '42' : '30',
 			credit_note: kind === 'credit_note' ? { reason_code: 'DL8.61.1.C' } : undefined,
 			lines: [emptyLine()]
 		};
@@ -99,6 +101,11 @@
 	let dueAuto = untrack(() => !invoice);
 	const isCredit = $derived(inv.kind === 'credit_note');
 	const isDebit = $derived(inv.kind === 'invoice' && !!inv.debit_note);
+	const selfBilled = $derived(inv.kind === 'self_billed');
+	// Self-billing only with a supplier that agreed in writing (Executive Regulation Art. 59(9)).
+	const parties = $derived(selfBilled ? customers.filter((c) => c.self_billing_agreed || c.id === inv.customer_id) : customers);
+	// A principal is identified by its TRN (BTAE-14).
+	const principals = $derived(customers.filter((c) => (c.trn && c.id !== inv.customer_id) || c.id === inv.principal_id));
 
 	onMount(async () => {
 		get<Item[]>(`/api/companies/${cid}/items`).then((list) => (catalogue = list), () => {}); // the picker is optional
@@ -149,11 +156,31 @@
 		(locs?.locations.filter((l) => !l.archived).length ?? 0) > 1 && inv.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock)
 	);
 	const flags = $derived(inv.transaction_flags.split('').map((c) => c === '1'));
+	// Margin scheme (3) and agent billing (6) have their own section; a self-billed invoice may only be a summary
+	// or a continuous supply.
+	const MARGIN = 2;
+	const AGENT = 5;
+	const generalFlags = $derived(TX_FLAGS.map((f, i) => ({ f, i })).filter(({ i }) => (selfBilled ? i === 3 || i === 4 : i !== MARGIN && i !== AGENT)));
 
 	function setFlag(i: number, on: boolean) {
 		const f = inv.transaction_flags.padEnd(8, '0').split('');
 		f[i] = on ? '1' : '0';
 		inv.transaction_flags = f.join('');
+	}
+
+	/** Every line of a margin-scheme invoice is in category N (ibr-116-ae); leaving the scheme puts them back at 5%. */
+	function setMargin(on: boolean) {
+		setFlag(MARGIN, on);
+		for (const l of inv.lines) {
+			l.tax_category = on ? 'N' : 'S';
+			onCategory(l);
+		}
+		if (!on) inv.margin_confirmed = false;
+	}
+
+	function setAgent(on: boolean) {
+		setFlag(AGENT, on);
+		if (!on) inv.principal_id = undefined;
 	}
 
 	function onIssueDate() {
@@ -185,7 +212,8 @@
 			exchange_rate: inv.currency !== 'AED' ? decimal(inv.exchange_rate, 6) : null,
 			period_start: flags[3] && !inv.period_start ? 'required' : null,
 			period_end: flags[3] && !inv.period_end ? 'required' : null,
-			lines: inv.lines.length ? null : 'min_one_line'
+			lines: inv.lines.length ? null : 'min_one_line',
+			principal_id: flags[AGENT] && !inv.principal_id ? 'required' : null
 		};
 		if (isCredit && inv.credit_note) {
 			e['credit_note.original_number'] =
@@ -207,6 +235,7 @@
 			e[p + 'exemption_code'] = l.tax_category === 'E' && !l.exemption_code ? 'required' : null;
 			e[p + 'rc_goods_type'] = l.tax_category === 'AE' && !l.rc_goods_type ? 'required' : null;
 			e[p + 'gtin'] = l.tax_category === 'AE' && !/^\d{8,14}$/.test(l.gtin ?? '') ? (l.gtin ? 'invalid' : 'required') : null;
+			e[p + 'purchase_price'] = l.tax_category === 'N' ? decimal(l.purchase_price, 4, false) : null;
 		});
 		return clean(e);
 	}
@@ -239,8 +268,10 @@
 				quantity: l.quantity.trim(),
 				unit_price: l.unit_price.trim(),
 				discount_percent: opt(l.discount_percent),
-				gtin: opt(l.gtin)
-			}))
+				gtin: opt(l.gtin),
+				purchase_price: l.tax_category === 'N' ? opt(l.purchase_price) : undefined
+			})),
+			principal_id: flags[AGENT] ? inv.principal_id || undefined : undefined
 		};
 	}
 
@@ -290,15 +321,19 @@
 				<div class="grow">
 					<Field
 						id="inv-customer"
-						label={t('ed.customer')}
+						label={selfBilled ? t('sb.supplier') : t('ed.customer')}
 						bind:value={inv.customer_id}
-						options={customers.map((c) => ({ value: c.id, label: c.trn ? `${c.name} · ${c.trn}` : c.name }))}
-						placeholder={t('ed.choose_customer')}
+						options={parties.map((c) => ({ value: c.id, label: c.trn ? `${c.name} · ${c.trn}` : c.name }))}
+						placeholder={selfBilled ? t('sb.choose_supplier') : t('ed.choose_customer')}
 						error={errors.customer_id}
 					/>
 				</div>
-				<button type="button" class="btn" onclick={() => (newCustomerOpen = true)}><Icon name="plus" size={18} />{t('ed.new_customer')}</button>
+				<button type="button" class="btn" onclick={() => (newCustomerOpen = true)}><Icon name="plus" size={18} />{selfBilled ? t('sb.new_supplier') : t('ed.new_customer')}</button>
 			</div>
+			{#if selfBilled}
+				<p class="alert info small">{t('sb.intro')}</p>
+				{#if !parties.length}<p class="small muted">{t('sb.no_suppliers')}</p>{/if}
+			{/if}
 
 			<div class="grid c3">
 				<Field id="inv-issue" label={mode === 'template' ? t('rec.start') : t('ed.issue_date')} type="date" bind:value={inv.issue_date} error={errors.issue_date} oninput={onIssueDate} />
@@ -326,6 +361,39 @@
 		</section>
 
 		{#if extra}{@render extra()}{/if}
+
+		{#if !selfBilled && mode !== 'quote'}
+			<section class="card stack">
+				<label class="check">
+					<input type="checkbox" checked={flags[MARGIN]} onchange={(e) => setMargin(e.currentTarget.checked)} />
+					<span class="strong">{t('mg.toggle')}</span>
+				</label>
+				<p class="small muted">{t('mg.intro')}</p>
+				{#if flags[MARGIN]}
+					<label class="check confirm">
+						<input type="checkbox" bind:checked={inv.margin_confirmed} aria-invalid={!!errors.margin_confirmed} />
+						<span class="small">{t('mg.confirm')}</span>
+					</label>
+					<p class="hint">{t('mg.confirm_hint')}</p>
+				{/if}
+				<hr class="divider" />
+				<label class="check">
+					<input type="checkbox" checked={flags[AGENT]} onchange={(e) => setAgent(e.currentTarget.checked)} />
+					<span class="strong">{t('ag.toggle')}</span>
+				</label>
+				<p class="small muted">{t('ag.intro')}</p>
+				{#if flags[AGENT]}
+					<Field
+						id="inv-principal"
+						label={t('ag.principal')}
+						bind:value={inv.principal_id}
+						options={principals.map((c) => ({ value: c.id, label: `${c.name} · ${c.trn ?? ''}` }))}
+						placeholder={t('ag.choose')}
+						error={errors.principal_id}
+					/>
+				{/if}
+			</section>
+		{/if}
 
 		{#if isCredit && inv.credit_note}
 			<section class="card stack">
@@ -416,12 +484,20 @@
 								<input id="l{i}-disc" bind:value={line.discount_percent} inputmode="decimal" dir="ltr" placeholder="0" aria-invalid={!!lineErr(i, 'discount_percent')} />
 								{#if lineErr(i, 'discount_percent')}<span class="err">{tc('v', lineErr(i, 'discount_percent'))}</span>{/if}
 							</div>
-							<div class="field">
-								<label for="l{i}-tax">{t('line.tax')}</label>
-								<select id="l{i}-tax" bind:value={line.tax_category} onchange={() => onCategory(line)}>
-									{#each TAX_CATEGORIES as c (c)}<option value={c}>{tc('tax', c)}</option>{/each}
-								</select>
-							</div>
+							{#if line.tax_category === 'N'}
+								<div class="field">
+									<label for="l{i}-cost">{t('mg.purchase_price')}</label>
+									<input id="l{i}-cost" bind:value={line.purchase_price} inputmode="decimal" dir="ltr" placeholder="0.00" title={t('mg.purchase_hint')} aria-invalid={!!lineErr(i, 'purchase_price')} />
+									{#if lineErr(i, 'purchase_price')}<span class="err">{tc('v', lineErr(i, 'purchase_price'))}</span>{/if}
+								</div>
+							{:else}
+								<div class="field">
+									<label for="l{i}-tax">{t('line.tax')}</label>
+									<select id="l{i}-tax" bind:value={line.tax_category} onchange={() => onCategory(line)}>
+										{#each TAX_CATEGORIES.filter((c) => !selfBilled || c !== 'AE') as c (c)}<option value={c}>{tc('tax', c)}</option>{/each}
+									</select>
+								</div>
+							{/if}
 							<div class="field">
 								<label for="l{i}-type">{t('line.item_type')}</label>
 								<select id="l{i}-type" bind:value={line.item_type}>
@@ -470,7 +546,7 @@
 				{/each}
 			</ol>
 			<div>
-				<button type="button" class="btn" onclick={() => inv.lines.push(emptyLine())}><Icon name="plus" size={18} />{t('ed.add_line')}</button>
+				<button type="button" class="btn" onclick={() => inv.lines.push(emptyLine(flags[MARGIN]))}><Icon name="plus" size={18} />{t('ed.add_line')}</button>
 			</div>
 		</section>
 
@@ -481,7 +557,7 @@
 					<legend class="label">{t('ed.flags')}</legend>
 					<p class="hint">{t('ed.flags_hint')}</p>
 					<div class="flags">
-						{#each TX_FLAGS as f, i (f)}
+						{#each generalFlags as { f, i } (f)}
 							<label class="check">
 								<input type="checkbox" checked={flags[i]} onchange={(e) => setFlag(i, e.currentTarget.checked)} />
 								<span>{tc('flag', f)}</span>
@@ -507,16 +583,23 @@
 
 	<aside class="side">
 		<div class="card totals stack tight" aria-live="polite">
-			<div class="row between detail"><span class="muted">{t('tot.subtotal')}</span><span class="num">{money(totals.tax_exclusive, inv.currency)}</span></div>
-			{#each totals.breakdown as b (b.category + b.rate)}
-				<div class="row between small detail">
-					<span class="muted">{t('tot.vat_line', { label: tc('tax', b.category), amount: money(b.taxable, inv.currency) })}</span>
-					<span class="num">{money(b.tax, inv.currency)}</span>
-				</div>
-			{/each}
-			<div class="row between"><span class="muted">{t('tot.vat')}</span><span class="num">{money(totals.tax_total, inv.currency)}</span></div>
-			<hr class="divider detail" style="margin: 4px 0" />
-			<div class="row between total"><span>{t('tot.total')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
+			{#if flags[MARGIN]}
+				<!-- The buyer sees only the total (Executive Regulation Art. 29(7)); the VAT on the margin is ours to pay. -->
+				<div class="row between small"><span class="muted">{t('mg.vat')}</span><span class="num">{money(totals.margin_vat, inv.currency)}</span></div>
+				<hr class="divider detail" style="margin: 4px 0" />
+				<div class="row between total"><span>{t('p.total_margin')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
+			{:else}
+				<div class="row between detail"><span class="muted">{t('tot.subtotal')}</span><span class="num">{money(totals.tax_exclusive, inv.currency)}</span></div>
+				{#each totals.breakdown as b (b.category + b.rate)}
+					<div class="row between small detail">
+						<span class="muted">{t('tot.vat_line', { label: tc('tax', b.category), amount: money(b.taxable, inv.currency) })}</span>
+						<span class="num">{money(b.tax, inv.currency)}</span>
+					</div>
+				{/each}
+				<div class="row between"><span class="muted">{t('tot.vat')}</span><span class="num">{money(totals.tax_total, inv.currency)}</span></div>
+				<hr class="divider detail" style="margin: 4px 0" />
+				<div class="row between total"><span>{t('tot.total')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
+			{/if}
 			{#if inv.currency !== 'AED'}
 				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{money(totals.tax_total_aed)}</span></div>
 				<div class="row between small"><span class="muted">{t('tot.aed_total')}</span><span class="num">{money(totals.tax_inclusive_aed)}</span></div>
@@ -614,6 +697,9 @@
 		.line-grid .wide {
 			grid-column: span 2;
 		}
+	}
+	.confirm {
+		align-items: flex-start;
 	}
 	.flags {
 		display: grid;

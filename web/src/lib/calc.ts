@@ -47,7 +47,7 @@ export function fmtCents(c: bigint): string {
 }
 
 export function rateOf(cat: TaxCategory): string | null {
-	if (cat === 'S' || cat === 'AE') return '5';
+	if (cat === 'S' || cat === 'AE' || cat === 'N') return '5';
 	if (cat === 'Z') return '0';
 	return null;
 }
@@ -71,6 +71,15 @@ function chargedRate(cat: TaxCategory): bigint {
 const taxOf = (netCents: bigint, cat: TaxCategory): bigint =>
 	round2({ v: netCents * chargedRate(cat), s: 4 });
 
+/** VAT on the profit margin of a margin-scheme line, in cents: the margin (net − quantity × purchase price) is
+ * VAT-inclusive, so the VAT is 5/105 of it, and a sale at a loss owes none (Executive Regulation Art. 29(4); FTA
+ * guide VATGPM1 4.3). Mirrors `calc::margin_vat` on the server. */
+export function marginVat(netCents: bigint, quantity: string, purchasePrice: string | undefined): bigint {
+	const cost = round2(mul(parseDec(quantity) ?? ZERO, parseDec(purchasePrice) ?? ZERO));
+	const margin = netCents - cost;
+	return margin > 0n ? (margin * 10n + 105n) / 210n : 0n; // margin × 5/105, half up
+}
+
 export function computeTotals(
 	lines: Line[],
 	payments: Pick<Payment, 'amount'>[] = [],
@@ -83,9 +92,16 @@ export function computeTotals(
 	const groups = new Map<string, { category: TaxCategory; rate: string | null; taxable: bigint }>();
 	const lineOut: Totals['lines'] = [];
 	let net = 0n;
+	let margin = 0n;
+	let marginAed = 0n;
 
 	for (const line of lines) {
 		const n = lineNet(line);
+		if (line.tax_category === 'N') {
+			const m = marginVat(n, line.quantity, line.purchase_price);
+			margin += m;
+			marginAed += aed(m);
+		}
 		const tax = taxOf(n, line.tax_category);
 		net += n;
 		lineOut.push({ net: fmtCents(n), tax: fmtCents(tax), net_aed: fmtCents(aed(n)), tax_aed: fmtCents(aed(tax)) });
@@ -117,6 +133,8 @@ export function computeTotals(
 		breakdown,
 		tax_total_aed: fmtCents(aed(taxTotal)),
 		tax_inclusive_aed: fmtCents(aed(inclusive)),
+		margin_vat: fmtCents(margin),
+		margin_vat_aed: fmtCents(marginAed),
 		lines: lineOut
 	};
 }

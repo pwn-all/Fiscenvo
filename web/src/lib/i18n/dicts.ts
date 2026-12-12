@@ -39,6 +39,7 @@ import * as plugins from './modules/plugins.ts';
 import * as about from './modules/about.ts';
 import * as history from './modules/history.ts';
 import * as taxdocs from './modules/taxdocs.ts';
+import * as pintae from './modules/pintae.ts';
 import * as portal from './modules/portal.ts';
 import * as claims from './modules/claims.ts';
 import * as marketplaces from './modules/marketplaces.ts';
@@ -86,6 +87,7 @@ export const en = {
 	...about.en,
 	...history.en,
 	...taxdocs.en,
+	...pintae.en,
 	...portal.en,
 	...claims.en,
 	...excise.en,
@@ -138,6 +140,7 @@ export const ar: Record<Key, string> = {
 	...about.ar,
 	...history.ar,
 	...taxdocs.ar,
+	...pintae.ar,
 	...portal.ar,
 	...claims.ar,
 	...excise.ar,

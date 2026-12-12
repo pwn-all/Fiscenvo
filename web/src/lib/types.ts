@@ -5,7 +5,8 @@ import type { ExciseFigures } from './excise.ts';
 export type Role = 'owner' | 'admin' | 'accountant' | 'viewer' | 'cashier' | 'employee';
 export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
 export type LegalIdType = 'TL' | 'EID' | 'PAS' | 'CD';
-export type TaxCategory = 'S' | 'Z' | 'E' | 'O' | 'AE';
+/** `N`: every line of a profit margin scheme invoice (set by the server; not a catalogue category). */
+export type TaxCategory = 'S' | 'Z' | 'E' | 'O' | 'AE' | 'N';
 export type ItemType = 'G' | 'S' | 'B';
 
 export const EMIRATES: Emirate[] = ['AUH', 'DXB', 'SHJ', 'AJM', 'UAQ', 'RAK', 'FUJ'];
@@ -149,6 +150,8 @@ export type Customer = {
 	phone?: string;
 	address: Address;
 	notes?: string;
+	/** Date of the written self-billing agreement with this contact as our supplier (Executive Regulation Art. 59(9)). */
+	self_billing_agreed?: string;
 };
 export type CustomerInput = Omit<Customer, 'id' | 'created_at' | 'updated_at'>;
 
@@ -169,6 +172,8 @@ export type Line = {
 	item_id?: string;
 	/** Project the line bills (project profitability). */
 	project_id?: string | null;
+	/** Profit margin scheme: what one unit cost to buy. */
+	purchase_price?: string;
 };
 
 /** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */
@@ -203,6 +208,9 @@ export type Totals = {
 	breakdown: { category: TaxCategory; rate: string | null; taxable: string; tax: string }[];
 	tax_total_aed: string;
 	tax_inclusive_aed: string;
+	/** VAT owed on the margins of margin-scheme lines; never shown to the buyer. */
+	margin_vat: string;
+	margin_vat_aed?: string;
 	lines: { net: string; tax: string; net_aed: string; tax_aed: string }[];
 };
 
@@ -216,8 +224,10 @@ export type CreditNoteInfo = {
 	reason?: string;
 };
 
+export type InvoiceKind = 'invoice' | 'credit_note' | 'self_billed';
 export type InvoiceInput = {
-	kind: 'invoice' | 'credit_note';
+	/** `self_billed`: a tax invoice we raise as the buyer for a supplier with a self-billing agreement. */
+	kind: InvoiceKind;
 	customer_id: string;
 	issue_date: string;
 	due_date?: string;
@@ -238,6 +248,10 @@ export type InvoiceInput = {
 	terms?: string;
 	/** Stock location goods leave from (catalogue items); set on issue when empty. */
 	location_id?: string;
+	/** Disclosed agent billing: the contact we sell for (sets transaction flag 6). */
+	principal_id?: string;
+	/** Profit margin scheme: the user confirmed the conditions of Executive Regulation Art. 29. */
+	margin_confirmed?: boolean;
 };
 
 export type Invoice = InvoiceInput & {
@@ -260,6 +274,10 @@ export type Invoice = InvoiceInput & {
 	overpaid?: string;
 	/** Brought over from another app at this cut-over date: never e-invoiced here, not in VAT returns. */
 	imported_cutover?: string | null;
+	/** Disclosed agent billing: the principal (frozen on issue). */
+	principal?: Customer | null;
+	/** Self-billed: the purchase it was booked as. */
+	expense_id?: string;
 	created_at: string;
 	updated_at: string;
 	issued_at?: string;
@@ -267,7 +285,7 @@ export type Invoice = InvoiceInput & {
 
 export type InvoiceSummary = {
 	id: string;
-	kind: 'invoice' | 'credit_note';
+	kind: InvoiceKind;
 	status: 'draft' | 'issued';
 	payment_status: 'unpaid' | 'partial' | 'paid';
 	number: string | null;
@@ -332,7 +350,7 @@ export type EinvoicingSettings = { provider: 'none' | 'sandbox' | 'http'; endpoi
 
 // Phase 2 ------------------------------------------------------------------------------
 
-export const EXPENSE_TREATMENTS = ['standard', 'zero', 'exempt', 'out_of_scope', 'reverse_charge', 'import_goods'] as const;
+export const EXPENSE_TREATMENTS = ['standard', 'zero', 'exempt', 'out_of_scope', 'reverse_charge', 'import_goods', 'margin_goods'] as const;
 export type ExpenseTreatment = (typeof EXPENSE_TREATMENTS)[number];
 export const EXPENSE_CATEGORIES = [
 	'cost_of_sales',
@@ -467,6 +485,8 @@ export type Filing = {
 		payable: string;
 		documents: { invoices: number; credit_notes: number; expenses: number };
 		reverse_charge_sales: string;
+		/** Margin-scheme supplies or purchases in the period: answer Yes to the return's margin scheme question. */
+		profit_margin_scheme?: boolean;
 		refund_requested?: boolean; // box 15, only meaningful when payable < 0
 	};
 	ct?: CtFigures;

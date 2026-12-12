@@ -258,6 +258,7 @@
 						<span class="small muted">{t('fw.documents', { invoices: f.vat.documents.invoices, credit_notes: f.vat.documents.credit_notes, expenses: f.vat.documents.expenses })}</span>
 					</div>
 					{#if Number(f.vat.reverse_charge_sales) > 0}<p class="small muted">{t('fw.rc_sales', { amount: money(f.vat.reverse_charge_sales) })}</p>{/if}
+					{#if f.vat.profit_margin_scheme}<p class="alert info small">{t('vat.margin_scheme')}</p>{/if}
 					<p class="small muted">{t('fw.disclaimer_vat')}</p>
 				</section>
 

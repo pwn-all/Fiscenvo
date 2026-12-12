@@ -57,7 +57,8 @@ fn money(d: Decimal) -> String {
 /// FTA tax codes (Appendix 3). "OS" (out of scope) is not in the FTA list: see docs/FAF.md.
 fn supply_code(category: &str) -> &'static str {
     match category {
-        "S" => "SR",
+        // A margin-scheme sale is standard rated, taxed on its margin (Executive Regulation Art. 29).
+        "S" | "N" => "SR",
         "Z" => "ZR",
         "E" => "EX",
         "AE" => "RC",
@@ -67,7 +68,8 @@ fn supply_code(category: &str) -> &'static str {
 
 fn purchase_code(treatment: &str) -> &'static str {
     match treatment {
-        "standard" => "SR",
+        // Goods bought for the margin scheme are reported in box 9, standard-rated expenses (VATGPM1 6.3).
+        "standard" | "margin_goods" => "SR",
         "zero" => "ZR",
         "exempt" => "EX",
         "reverse_charge" | "import_goods" => "RC",
@@ -392,12 +394,16 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
             }
         }
         for (i, l) in doc.input.lines.iter().enumerate() {
-            let (net, vat) = cells.get(&i).copied().unwrap_or_default();
+            let (mut net, mut vat) = cells.get(&i).copied().unwrap_or_default();
+            // The VAT on a margin-scheme line is on its margin, as in box 1 (selling price less that VAT).
+            if l.tax_category == crate::calc::MARGIN {
+                (net, vat) = (net - sign * t.lines[i].margin_vat_aed, sign * t.lines[i].margin_vat_aed);
+            }
             (s_net, s_vat, s_count) = (s_net + net, s_vat + vat, s_count + 1);
-            if ["S", "Z", "E"].contains(&l.tax_category.as_str()) {
+            if ["S", "Z", "E", "N"].contains(&l.tax_category.as_str()) {
                 reported_net += net;
             }
-            if l.tax_category == "S" {
+            if ["S", "N"].contains(&l.tax_category.as_str()) {
                 reported_vat += vat;
             }
             let export = l.tax_category == "Z" && customer.is_some_and(|c| c.address.country != "AE");

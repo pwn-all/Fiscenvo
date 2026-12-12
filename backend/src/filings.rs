@@ -245,6 +245,10 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         if s.imported.is_some() {
             continue; // reported in the previous app's returns (docs/MIGRATION.md)
         }
+        // Billed as a disclosed agent: the principal's supply, in the principal's return (Decree-Law Art. 9(1)).
+        if s.doc.input.agent() {
+            continue;
+        }
         if s.status == "issued" && in_period(&s) {
             invoices.push(s);
         } else if s.status == "draft"
@@ -296,12 +300,21 @@ fn vat_figures(
     };
     let box1 = EMIRATE_BOXES.iter().find(|(_, e)| *e == emirate).map(|(b, _)| *b).unwrap_or("1b");
     let mut rc_sales = zero();
+    let mut margin_scheme = false;
     for s in &inp.invoices {
         let fx = s.doc.fx();
-        for b in s.doc.totals().breakdown {
+        let t = s.doc.totals();
+        for b in t.breakdown {
             let (amount, vat) = (sign(s) * round2(b.taxable * fx), sign(s) * round2(b.tax * fx));
             match b.category.as_str() {
                 "S" => add(box1, amount, vat),
+                // Profit margin scheme: the selling price less the VAT on the margins, and that VAT, in box 1
+                // of the emirate (FTA guide VATGPM1, January 2026, section 6.2).
+                "N" => {
+                    margin_scheme = true;
+                    let margin_vat = sign(s) * t.margin_vat_aed;
+                    add(box1, amount - margin_vat, margin_vat);
+                }
                 "Z" => add("4", amount, zero()),
                 "E" => add("5", amount, zero()),
                 "AE" => rc_sales += amount,
@@ -323,6 +336,12 @@ fn vat_figures(
             "import_goods" => {
                 add("6", t.net_aed, t.vat_aed);
                 add("10", round2(t.net_aed * share), t.recoverable_vat_aed);
+            }
+            // Goods bought to resell under the profit margin scheme: their price in box 9, without VAT, in the
+            // period they are bought (VATGPM1 section 6.3).
+            "margin_goods" => {
+                margin_scheme = true;
+                add("9", t.net_aed, zero());
             }
             _ => {}
         }
@@ -444,6 +463,9 @@ fn vat_figures(
             "expenses": inp.expenses.len(),
         },
         "reverse_charge_sales": rc_sales,
+        // The return asks whether the profit margin scheme was used in the period: answer Yes when true. That is
+        // how the FTA is told the scheme is applied (Decree-Law Art. 43(1); VATGPM1 section 6.1).
+        "profit_margin_scheme": margin_scheme,
     });
     (figures, checks)
 }

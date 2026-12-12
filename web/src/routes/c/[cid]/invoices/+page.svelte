@@ -4,12 +4,13 @@
 	import { get, post } from '#lib/api.ts';
 	import { canWrite, errorText, toast } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
-	import type { InvoiceSummary } from '#lib/types.ts';
+	import type { InvoiceKind, InvoiceSummary } from '#lib/types.ts';
 	import InvoiceList from '#lib/components/InvoiceList.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
 	const cid = $derived(page.params.cid!);
-	let kind = $state<'invoice' | 'credit_note'>(page.url.searchParams.get('kind') === 'credit_note' ? 'credit_note' : 'invoice');
+	const asked = page.url.searchParams.get('kind');
+	let kind = $state<InvoiceKind>(asked === 'credit_note' || asked === 'self_billed' ? asked : 'invoice');
 	let items = $state<InvoiceSummary[] | null>(null);
 	let error = $state('');
 	let q = $state('');
@@ -84,8 +85,12 @@
 		<h1>{t('inv.title')}</h1>
 		{#if canWrite()}
 			<div class="row">
-				<a class="btn" href="/c/{cid}/invoices/new?kind=credit_note">{t('inv.new_credit')}</a>
-				<a class="btn primary" href="/c/{cid}/invoices/new"><Icon name="plus" size={18} />{t('inv.new')}</a>
+				{#if kind === 'self_billed'}
+					<a class="btn primary" href="/c/{cid}/invoices/new?kind=self_billed"><Icon name="plus" size={18} />{t('sb.new')}</a>
+				{:else}
+					<a class="btn" href="/c/{cid}/invoices/new?kind=credit_note">{t('inv.new_credit')}</a>
+					<a class="btn primary" href="/c/{cid}/invoices/new"><Icon name="plus" size={18} />{t('inv.new')}</a>
+				{/if}
 			</div>
 		{/if}
 	</div>
@@ -93,6 +98,7 @@
 	<div class="tabs" role="tablist">
 		<button role="tab" aria-selected={kind === 'invoice'} onclick={() => (kind = 'invoice')}>{t('inv.tab_invoices')}</button>
 		<button role="tab" aria-selected={kind === 'credit_note'} onclick={() => (kind = 'credit_note')}>{t('inv.tab_credit')}</button>
+		<button role="tab" aria-selected={kind === 'self_billed'} onclick={() => (kind = 'self_billed')}>{t('sb.tab')}</button>
 	</div>
 
 	<div class="row filters">
@@ -114,10 +120,11 @@
 			<InvoiceList items={shown} {cid} />
 		{:else}
 			<div class="empty">
-				<h3>{items.length ? t('inv.empty_filtered') : t('inv.empty')}</h3>
+				<h3>{items.length ? t('inv.empty_filtered') : kind === 'self_billed' ? t('sb.empty') : t('inv.empty')}</h3>
+				{#if !items.length && kind === 'self_billed'}<p class="small muted">{t('sb.intro')}</p>{/if}
 				{#if !items.length && canWrite()}
-					<a class="btn primary" style="margin-top: 16px" href="/c/{cid}/invoices/new{kind === 'credit_note' ? '?kind=credit_note' : ''}">
-						<Icon name="plus" size={18} />{kind === 'credit_note' ? t('inv.new_credit') : t('inv.new')}
+					<a class="btn primary" style="margin-top: 16px" href="/c/{cid}/invoices/new{kind === 'invoice' ? '' : `?kind=${kind}`}">
+						<Icon name="plus" size={18} />{kind === 'credit_note' ? t('inv.new_credit') : kind === 'self_billed' ? t('sb.new') : t('inv.new')}
 					</a>
 				{/if}
 			</div>

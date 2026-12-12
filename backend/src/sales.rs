@@ -523,11 +523,47 @@ struct DocView {
     print: pdf::Doc,
 }
 
+/// The supplier of a self-billed invoice in the seller's place (our brand colour: we produce the document).
+fn supplier_as_seller(c: &customers::CustomerData, us: &CompanyProfile) -> CompanyProfile {
+    CompanyProfile {
+        legal_name: c.legal_name().to_string(),
+        legal_name_ar: c.legal_name_ar.clone(),
+        trn: c.trn.clone(),
+        tin: c.tin.clone(),
+        address: c.address.clone(),
+        phone: c.phone.clone(),
+        email: c.email.clone(),
+        brand_color: us.brand_color.clone(),
+        invoice_prefix: String::new(),
+        credit_note_prefix: String::new(),
+        ..Default::default()
+    }
+}
+
+/// Us as the buyer of a self-billed invoice.
+fn us_as_buyer(p: &CompanyProfile) -> Customer {
+    Customer {
+        id: Uuid::nil(),
+        data: customers::CustomerData {
+            kind: "business".into(),
+            name: p.display_name().to_string(),
+            legal_name: Some(p.legal_name.clone()),
+            legal_name_ar: p.legal_name_ar.clone(),
+            trn: p.trn.clone(),
+            tin: p.tin.clone(),
+            address: p.address.clone(),
+            ..Default::default()
+        },
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
 /// The printable form of an invoice or credit note (drafts too, for the download button).
 pub(crate) async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<pdf::Doc> {
     let totals = s.doc.totals();
     let seller = match s.doc.seller.clone() {
-        Some(p) => p,
+        Some(p) => *p,
         None => ctx.profile(&st.db).await?,
     };
     let buyer = match (&s.doc.customer, s.doc.input.customer_id) {
@@ -535,7 +571,18 @@ pub(crate) async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -
         (None, Some(c)) => customers::load(&st.db, ctx, c).await.ok(),
         _ => None,
     };
+    let principal = match (&s.doc.principal, s.doc.input.principal_id) {
+        (Some(p), _) => Some(Box::new(p.data.clone())),
+        (None, Some(p)) => customers::load(&st.db, ctx, p).await.ok().map(|c| Box::new(c.data)),
+        _ => None,
+    };
+    // A self-billed invoice is the supplier's tax invoice that we raise: the supplier heads it, we are billed.
+    let (seller, buyer) = match (s.kind.as_str(), buyer) {
+        ("self_billed", Some(supplier)) => (supplier_as_seller(&supplier.data, &seller), Some(us_as_buyer(&seller))),
+        (_, buyer) => (seller, buyer),
+    };
     Ok(pdf::Doc {
+        principal,
         kind: s.kind.clone(),
         draft: !s.issued(),
         number: s.number.clone().unwrap_or_default(),
@@ -573,6 +620,7 @@ fn quote_doc(q: &Quote, seller: CompanyProfile, buyer: Option<Customer>) -> pdf:
         pay_url: None,
         uuid: None,
         simplified: false,
+        principal: None,
     }
 }
 
@@ -672,7 +720,7 @@ async fn invoice_pdf(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
-    let s = invoices::load(&st, &ctx, id).await?;
+    let s = invoices::load_any(&st, &ctx, id).await?;
     pdf_response(invoice_print(&st, &ctx, &s).await?).await
 }
 

@@ -2253,7 +2253,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 uuid: Some(Uuid::now_v7()),
                 type_code: Some(if d.kind == "invoice" { "380".into() } else { "381".into() }),
                 customer: Some(snapshot),
-                seller: Some(profile.clone()),
+                seller: Some(Box::new(profile.clone())),
                 ..Default::default()
             };
             // The document shows what is still due: what our arithmetic adds up to beyond the

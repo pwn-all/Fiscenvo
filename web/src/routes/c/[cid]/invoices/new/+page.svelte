@@ -4,8 +4,9 @@
 	import InvoiceEditor from '#lib/components/InvoiceEditor.svelte';
 
 	const cid = $derived(page.params.cid!);
-	const kind = $derived(page.url.searchParams.get('kind') === 'credit_note' ? 'credit_note' : 'invoice');
-	const title = $derived(kind === 'credit_note' ? t('ed.new_credit') : t('ed.new_invoice'));
+	const asked = $derived(page.url.searchParams.get('kind'));
+	const kind = $derived(asked === 'credit_note' || asked === 'self_billed' ? asked : 'invoice');
+	const title = $derived(kind === 'credit_note' ? t('ed.new_credit') : kind === 'self_billed' ? t('sb.new') : t('ed.new_invoice'));
 </script>
 
 <svelte:head><title>{title} · {t('app.name')}</title></svelte:head>

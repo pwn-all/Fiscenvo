@@ -33,6 +33,9 @@ pub struct CustomerData {
     pub phone: Option<String>,
     pub address: Address,
     pub notes: Option<String>,
+    /// Date of the written agreement with this contact, as our supplier, that we raise the tax invoices for its
+    /// supplies to us and it does not (Executive Regulation Art. 59(9)(b)): self-billed invoices need it.
+    pub self_billing_agreed: Option<String>,
 }
 
 impl CustomerData {
@@ -87,6 +90,11 @@ impl CustomerData {
         e.opt("email", &self.email, v::is_email, "invalid_email");
         e.opt("phone", &self.phone, v::is_phone, "invalid_phone");
         e.opt_text("notes", &self.notes, 2000);
+        e.opt("self_billing_agreed", &self.self_billing_agreed, |d| v::parse_date(d).is_some(), "invalid_date");
+        // Self-billing is for VAT-registered suppliers only (Art. 59(9): a "Registrant Supplier").
+        if self.self_billing_agreed.is_some() && self.trn.is_none() {
+            e.add("trn", "required");
+        }
         self.address.validate(&mut e, "address.");
         e.finish()
     }

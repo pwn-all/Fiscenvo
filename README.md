@@ -102,6 +102,10 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   with idempotent retries.
 - **Sales to consumers (B2C)**, outside e-invoicing: simplified tax invoices that are numbered and counted in
   the VAT return but never sent to the ASP ([details](docs/E-INVOICING.md#sales-to-consumers-b2c)).
+- **Profit margin scheme, disclosed agent billing and self-billing**: VAT on the margin of second-hand goods
+  with no VAT shown, invoices issued for a principal (its TRN as Principal ID, kept out of your sales and VAT),
+  and tax invoices raised as the buyer under a recorded agreement and booked as purchases
+  ([details](docs/E-INVOICING.md#profit-margin-scheme)).
 
 **Purchases, VAT returns and Corporate Tax**
 
@@ -629,10 +633,10 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example
 - [x] Point of sale with register sessions, barcode scanning, 80 mm receipts and Z reports
+- [x] Margin scheme, disclosed agent and self-billing PINT AE scenarios
 - [ ] Native adapters for popular ASPs
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
 - [ ] DBSC device-bound sessions
-- [ ] Margin scheme, disclosed agent and self-billing PINT AE scenarios
 - [ ] An independent security audit
 
 ## Contributing
