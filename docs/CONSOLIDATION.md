@@ -53,7 +53,10 @@ removed.
 - VAT, which is owed to or reclaimed from the FTA, not between members.
 - Cash and bank movements.
 - Stock and fixed assets. Unrealised profit in stock or assets bought from another member is not
-  eliminated. This is a shortcut.
+  eliminated. This is a shortcut. The seller's cost of goods sold (and excise) on an intercompany sale
+  is removed with the sale, which is right while the buyer still holds the goods; once the buyer has
+  used or resold them, the group's cost of those goods is understated until stock is tracked across
+  members.
 
 **When the two sides differ.**
 

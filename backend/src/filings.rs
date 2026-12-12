@@ -1178,7 +1178,7 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         .await?
         .iter()
         .filter(|s| s.status == "issued" && tax_date(s).is_some_and(|d| d >= year_ago))
-        .map(|s| sign(s) * s.doc.totals().tax_exclusive * s.doc.fx())
+        .map(|s| sign(s) * s.doc.booked_aed().0) // our revenue: not an agent's sales for its principals
         .sum();
     let (asp_by, golive) = if revenue >= Decimal::from(50_000_000) {
         (date(2026, Month::October, 30), date(2027, Month::January, 1))

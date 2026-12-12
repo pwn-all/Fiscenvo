@@ -148,7 +148,7 @@ impl PayrollSettings {
         }
         e.opt_text("reference", &self.reference, 35);
         if let Some(r) = &self.reference {
-            if r.contains(',') {
+            if r.chars().any(|c| c == ',' || c.is_control()) {
                 e.add("reference", "invalid");
             }
         }
@@ -231,6 +231,8 @@ pub struct RunData {
     pub approved_at: Option<String>,
     pub paid_on: Option<String>,
     pub paid_by: Option<String>,
+    /// Ledger account the run was paid from, kept so a later change of the payroll account moves no old payment.
+    pub paid_from: Option<String>,
     /// "imported" when the run came from an external payroll system's register.
     pub source: Option<String>,
 }
@@ -240,6 +242,8 @@ struct Run {
     month: Date,
     status: String,
     data: RunData,
+    /// The version this copy was read at: a save over a newer one is a conflict.
+    updated_at: OffsetDateTime,
 }
 
 impl Run {
@@ -375,15 +379,17 @@ fn decode_run(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Run> {
         month: r.get("month"),
         status: r.get("status"),
         data: open_doc(&ctx.dek, "payroll_runs", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        updated_at: r.get("updated_at"),
     })
 }
 
 async fn load_runs(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Run>> {
-    let rows =
-        sqlx::query("SELECT id, month, status, data FROM payroll_runs WHERE company_id = $1 ORDER BY month DESC")
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?;
+    let rows = sqlx::query(
+        "SELECT id, month, status, data, updated_at FROM payroll_runs WHERE company_id = $1 ORDER BY month DESC",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
     rows.iter().map(|r| decode_run(ctx, r)).collect()
 }
 
@@ -398,17 +404,18 @@ pub(crate) async fn report_lines(st: &AppState, ctx: &CompanyCtx) -> AppResult<V
 }
 
 async fn load_run(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Run> {
-    let r = sqlx::query("SELECT id, month, status, data FROM payroll_runs WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .fetch_optional(&st.db)
-        .await?
-        .ok_or_else(AppError::not_found)?;
+    let r =
+        sqlx::query("SELECT id, month, status, data, updated_at FROM payroll_runs WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
     decode_run(ctx, &r)
 }
 
-/// Saves a run that was `from` when loaded. A run replaced or moved on meanwhile (an import replacing
-/// a draft, a second approval) is a conflict, never a silent success.
+/// Saves a run that was `from` when loaded. A run replaced or changed meanwhile (an import replacing a
+/// draft, a second approval, an edit saved while it was being approved) is a conflict, never a silent success.
 async fn save_run(st: &AppState, ctx: &CompanyCtx, run: &Run, from: &str) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     save_run_in(&mut tx, ctx, run, from).await?;
@@ -418,13 +425,15 @@ async fn save_run(st: &AppState, ctx: &CompanyCtx, run: &Run, from: &str) -> App
 
 async fn save_run_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: &Run, from: &str) -> AppResult<()> {
     let done = sqlx::query(
-        "UPDATE payroll_runs SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2 AND status = $5",
+        "UPDATE payroll_runs SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6",
     )
     .bind(run.id)
     .bind(ctx.id)
     .bind(&run.status)
     .bind(seal_doc(&ctx.dek, "payroll_runs", run.id, &run.data))
     .bind(from)
+    .bind(run.updated_at)
     .execute(conn)
     .await?;
     if done.rows_affected() == 0 {
@@ -441,12 +450,14 @@ pub(crate) async fn ensure_draft_run(
     id: Uuid,
     employee: Option<Uuid>,
 ) -> AppResult<()> {
-    let r = sqlx::query("SELECT id, month, status, data FROM payroll_runs WHERE id = $1 AND company_id = $2 FOR SHARE")
-        .bind(id)
-        .bind(ctx.id)
-        .fetch_optional(conn)
-        .await?
-        .ok_or_else(|| AppError::field("run_id", "not_found"))?;
+    let r = sqlx::query(
+        "SELECT id, month, status, data, updated_at FROM payroll_runs WHERE id = $1 AND company_id = $2 FOR SHARE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| AppError::field("run_id", "not_found"))?;
     let run = decode_run(ctx, &r)?;
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft payroll run can take or give back a claim"));
@@ -471,6 +482,30 @@ async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<PayrollSett
     let enc: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT payroll_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
     enc.map(|e| open_doc(&ctx.dek, "companies-payroll", ctx.id, &e)).transpose().map(Option::unwrap_or_default)
+}
+
+/// Changes the settings under the company row's lock: the WPS details and the import presets are saved on
+/// separate routes, and neither may overwrite a change the other made meanwhile.
+async fn update_settings(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    change: impl FnOnce(&mut PayrollSettings),
+) -> AppResult<PayrollSettings> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT payroll_enc FROM companies WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut s: PayrollSettings =
+        enc.map(|e| open_doc(&ctx.dek, "companies-payroll", ctx.id, &e)).transpose()?.unwrap_or_default();
+    change(&mut s);
+    sqlx::query("UPDATE companies SET payroll_enc = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "companies-payroll", ctx.id, &s))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(s)
 }
 
 /// Unpaid leave days per employee up to and including `until`, from approved and paid runs.
@@ -516,23 +551,21 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     if lines.is_empty() {
         return Err(AppError::conflict("no_employees", "No employees are employed in this month"));
     }
-    let run =
-        Run { id: Uuid::now_v7(), month: start, status: "draft".into(), data: RunData { lines, ..Default::default() } };
+    let (id, data) = (Uuid::now_v7(), RunData { lines, ..Default::default() });
     let mut tx = ctx.begin(&st.db).await?;
-    let inserted = sqlx::query(
+    let updated_at: OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO payroll_runs (id, company_id, month, status, data) VALUES ($1, $2, $3, 'draft', $4) \
-         ON CONFLICT (company_id, month) DO NOTHING",
+         ON CONFLICT (company_id, month) DO NOTHING RETURNING updated_at",
     )
-    .bind(run.id)
+    .bind(id)
     .bind(ctx.id)
     .bind(start)
-    .bind(seal_doc(&ctx.dek, "payroll_runs", run.id, &run.data))
-    .execute(&mut *tx)
-    .await?;
-    if inserted.rows_affected() == 0 {
-        return Err(AppError::conflict("run_exists", "A payroll run for this month already exists"));
-    }
+    .bind(seal_doc(&ctx.dek, "payroll_runs", id, &data))
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::conflict("run_exists", "A payroll run for this month already exists"))?;
     tx.commit().await?;
+    let run = Run { id, month: start, status: "draft".into(), data, updated_at };
     ctx.audit(&st.db, "payroll.run_created", json!({ "run_id": run.id, "month": month_key(start) })).await;
     Ok(run)
 }
@@ -705,6 +738,7 @@ fn run_postings(runs: &[Run], employees: &[Employee], pay_account: &str) -> Vec<
             ));
         }
         if let Some(paid) = r.data.paid_on.as_deref().and_then(v::parse_date) {
+            let pay_account = r.data.paid_from.as_deref().unwrap_or(pay_account);
             let posting = |debit: &str| Posting {
                 date: paid,
                 source: "payroll",
@@ -729,8 +763,15 @@ fn run_postings(runs: &[Run], employees: &[Employee], pay_account: &str) -> Vec<
             let before = provided.insert(e.id, accrued).unwrap_or_default();
             provision += accrued - before;
         }
+        // Gratuity counts on the last basic wage (Decree-Law 33/2021 Art. 51): after a pay cut the lower accrual
+        // releases the excess, so 2300 always equals the accrued gratuity.
         let provision = round2(provision);
-        if provision > Decimal::ZERO {
+        let (debit, credit) = if provision > Decimal::ZERO {
+            (acct::GRATUITY, acct::GRATUITY_PROVISION)
+        } else {
+            (acct::GRATUITY_PROVISION, acct::GRATUITY)
+        };
+        if !provision.is_zero() {
             out.push((
                 accrual,
                 Posting {
@@ -739,10 +780,7 @@ fn run_postings(runs: &[Run], employees: &[Employee], pay_account: &str) -> Vec<
                     source_id: Some(r.id),
                     reference,
                     memo: "End-of-service gratuity provision".into(),
-                    lines: vec![
-                        PostLine::debit(acct::GRATUITY, provision),
-                        PostLine::credit(acct::GRATUITY_PROVISION, provision),
-                    ],
+                    lines: vec![PostLine::debit(debit, provision.abs()), PostLine::credit(credit, provision.abs())],
                 },
             ));
         }
@@ -783,14 +821,11 @@ async fn put_settings(
     s.employer_id = v::compact_upper(&s.employer_id);
     s.routing_code = v::compact_upper(&s.routing_code);
     s.validate()?;
-    s.import_presets = load_settings(&st, &ctx).await?.import_presets; // saved on their own route
-    let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE companies SET payroll_enc = $2 WHERE id = $1")
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "companies-payroll", ctx.id, &s))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    // The presets are saved on their own route.
+    let s = update_settings(&st, &ctx, |old| {
+        *old = PayrollSettings { import_presets: std::mem::take(&mut old.import_presets), ..s }
+    })
+    .await?;
     ctx.audit(&st.db, "payroll.settings_updated", json!({})).await;
     Ok(Json(s))
 }
@@ -960,11 +995,15 @@ async fn delete_run(
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be deleted"));
     }
-    sqlx::query("DELETE FROM payroll_runs WHERE id = $1 AND company_id = $2")
+    // Approved or paid since it was read: its salaries are booked, so it stays.
+    let deleted = sqlx::query("DELETE FROM payroll_runs WHERE id = $1 AND company_id = $2 AND status = 'draft'")
         .bind(id)
         .bind(ctx.id)
         .execute(&st.db)
         .await?;
+    if deleted.rows_affected() == 0 {
+        return Err(AppError::conflict("run_changed", "This payroll run was changed or replaced meanwhile; reload it"));
+    }
     ctx.audit(&st.db, "payroll.run_deleted", json!({ "run_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1000,6 +1039,7 @@ async fn post_paid(
     run.data.paid_on = Some(date.to_string());
     run.data.paid_by = Some(ctx.auth.name.clone());
     let account = load_settings(&st, &ctx).await?.payment_account.unwrap_or_else(|| acct::BANK.into());
+    run.data.paid_from = Some(account.clone());
     // The expense claims paid with the run are reimbursed in the same transaction.
     let mut tx = ctx.begin(&st.db).await?;
     save_run_in(&mut tx, &ctx, &run, "approved").await?;
@@ -1289,6 +1329,7 @@ mod tests {
                 paid_on: paid.map(str::to_string),
                 ..Default::default()
             },
+            updated_at: OffsetDateTime::UNIX_EPOCH,
         };
         let runs = [
             mk(date!(2026 - 10 - 01), "paid", Some("2026-10-28")),
@@ -1315,5 +1356,53 @@ mod tests {
         // October catches up from the joining date; November adds about one month (21 days / 12).
         assert_eq!(provisions.len(), 2);
         assert!(provisions[0] > d("10000") && (provisions[1] - d("350")).abs() < d("10"), "{provisions:?}");
+    }
+
+    #[test]
+    fn a_pay_cut_releases_the_gratuity_provision() {
+        let id = Uuid::now_v7();
+        let data = EmployeeData { joining_date: "2024-01-01".into(), nationality: "IN".into(), ..Default::default() };
+        let employee = Employee { id, data };
+        let mk = |month: Date, basic: &str| Run {
+            id: Uuid::now_v7(),
+            month,
+            status: "approved".into(),
+            data: RunData {
+                lines: vec![RunLine {
+                    employee_id: id,
+                    nationality: "IN".into(),
+                    ..line(basic, "0", "0", 0, &month.to_string(), &month_bounds(month).1.to_string())
+                }],
+                ..Default::default()
+            },
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let runs =
+            [mk(date!(2026 - 10 - 01), "10000"), mk(date!(2026 - 11 - 01), "4000"), mk(date!(2026 - 12 - 01), "4000")];
+        let posts = run_postings(&runs, &[employee], "1010");
+        // Debit minus credit of 2300 Gratuity provision after each month.
+        let mut provision = Decimal::ZERO;
+        let mut balances = Vec::new();
+        for (_, p) in posts.iter().filter(|(_, p)| p.memo.starts_with("End-of-service")) {
+            assert!(p.is_balanced());
+            provision += p
+                .lines
+                .iter()
+                .filter(|l| l.account == acct::GRATUITY_PROVISION)
+                .map(|l| l.credit - l.debit)
+                .sum::<Decimal>();
+            balances.push(provision);
+        }
+        // The provision always equals the accrual on the last basic wage, also after the cut.
+        let accrued = |basic: &str, until: Date| gratuity(d(basic), date!(2024 - 01 - 01), until, 0, false).1;
+        assert_eq!(
+            balances,
+            [
+                accrued("10000", date!(2026 - 10 - 31)),
+                accrued("4000", date!(2026 - 11 - 30)),
+                accrued("4000", date!(2026 - 12 - 31))
+            ]
+        );
+        assert!(balances[1] < balances[0], "the cut is released: {balances:?}");
     }
 }

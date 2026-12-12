@@ -207,6 +207,8 @@ pub struct Mismatch {
     pub difference: Decimal,
 }
 
+// shortcut: the seller's stock cost (5000, 5150) on an intercompany sale goes with the sale, right while the
+// buyer holds the goods; eliminate unrealised profit instead once stock is tracked across members.
 fn eliminated(code: &str, kind: AccountType) -> bool {
     matches!(kind, AccountType::Income | AccountType::Expense) || INTERCOMPANY_BALANCES.contains(&code)
 }

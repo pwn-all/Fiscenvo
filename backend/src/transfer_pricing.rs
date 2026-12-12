@@ -176,13 +176,14 @@ pub fn collect(
     manual: &[Manual],
 ) -> Vec<Txn> {
     let mut out = Vec::new();
-    for s in invoices {
+    // A disclosed agent's invoices are its principal's transactions (Decree-Law Art. 9(1)), not ours.
+    for s in invoices.iter().filter(|s| !s.doc.input.agent()) {
         let Some(p) = parties.iter().find(|p| p.is_sale(s)) else { continue };
         let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         let mut by_type: BTreeMap<&str, Decimal> = BTreeMap::new();
         for (line, t) in s.doc.input.lines.iter().zip(s.doc.totals().lines) {
             let kind = overrides.get(&s.id).map(String::as_str).unwrap_or(default_sale_type(&line.item_type));
-            *by_type.entry(kind).or_default() += sign * t.net_aed;
+            *by_type.entry(kind).or_default() += sign * (t.net_aed - t.margin_vat_aed); // as booked
         }
         for (kind, amount) in by_type {
             out.push(Txn {
@@ -465,6 +466,50 @@ mod tests {
         // The owner is also a Related Party; the director is not.
         assert!(s.rows.iter().all(|r| r.party == owner.id));
         assert!(!s.related_required);
+    }
+
+    /// Sales count as booked: a margin sale less the VAT on its margin; an agent's sale is its principal's.
+    #[test]
+    fn margin_and_agent_sales_as_booked() {
+        use crate::customers::{Customer, CustomerData};
+        use crate::invoices::{InvoiceDoc, InvoiceInput, Line};
+        let mut p = party(true, false);
+        let customer = Customer {
+            id: Uuid::now_v7(),
+            data: CustomerData::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        p.customer_id = Some(customer.id);
+        let sale = |flags: &str| Stored {
+            id: Uuid::now_v7(),
+            kind: "invoice".into(),
+            status: "issued".into(),
+            number: None,
+            doc: InvoiceDoc {
+                input: InvoiceInput {
+                    transaction_flags: flags.into(),
+                    lines: vec![Line {
+                        description: "Used car".into(),
+                        item_type: "G".into(),
+                        quantity: Decimal::ONE,
+                        unit_code: "H87".into(),
+                        unit_price: d("21000"),
+                        tax_category: "N".into(),
+                        purchase_price: Some(d("0")),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                customer: Some(customer.clone()),
+                ..Default::default()
+            },
+            imported: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let txns = collect(std::slice::from_ref(&p), &[sale("00100000"), sale("00000100")], &[], &BTreeMap::new(), &[]);
+        assert_eq!(txns.iter().map(|t| t.amount).collect::<Vec<_>>(), [d("20000.00")], "21,000 less 1,000 margin VAT");
     }
 
     #[test]

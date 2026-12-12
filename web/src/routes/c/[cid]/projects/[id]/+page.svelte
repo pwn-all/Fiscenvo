@@ -41,7 +41,8 @@
 
 	const hourly = $derived(p?.billing === 'project_rate' || p?.billing === 'member_rate');
 	const unbilled = $derived((p?.entries ?? []).filter((e) => e.billable && !e.invoice_id && !e.running_since));
-	const openExpenses = $derived((p?.expenses ?? []).filter((e) => !e.invoice_id));
+	// Supplier credit notes lower the project's cost but are not re-billed.
+	const openExpenses = $derived((p?.expenses ?? []).filter((e) => !e.invoice_id && !e.credit_note));
 	const canBill = $derived(canWrite() && !!p?.customer_id && p.billing !== 'non_billable');
 	const mine = (e: TimeEntry) => e.user_id === app.me?.user.id;
 	const editable = (e: TimeEntry) => !e.invoice_id && !e.running_since && (mine(e) || canWrite());

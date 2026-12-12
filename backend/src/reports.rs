@@ -755,6 +755,7 @@ fn invoice_rec(s: &invoices::Stored, customers: &HashMap<Uuid, Customer>, today:
     };
     let due = s.doc.input.due_date.as_deref().and_then(v::parse_date);
     let late = due.filter(|_| status == "overdue").map_or(0, |d| (today - d).whole_days());
+    let (net_aed, vat_aed) = s.doc.booked_aed();
     Rec::from([
         ("date", day(&s.doc.input.issue_date)),
         ("number", opt(&s.number)),
@@ -767,8 +768,9 @@ fn invoice_rec(s: &invoices::Stored, customers: &HashMap<Uuid, Customer>, today:
         ("net", n(sign * tot.tax_exclusive)),
         ("vat", n(sign * tot.tax_total)),
         ("total", n(sign * tot.tax_inclusive)),
-        ("net_aed", n(sign * (tot.tax_inclusive_aed - tot.tax_total_aed))), // as posted: net + VAT = total
-        ("vat_aed", n(sign * tot.tax_total_aed)),
+        // As posted: our revenue and VAT (none on an agent's invoice; a margin sale's VAT on its margins).
+        ("net_aed", n(sign * net_aed)),
+        ("vat_aed", n(sign * vat_aed)),
         ("total_aed", n(sign * tot.tax_inclusive_aed)),
         ("balance_aed", n(if s.issued() { sign * round2(tot.due * fx) } else { round2(Decimal::ZERO) })),
         ("days_overdue", n(Decimal::from(late))),
@@ -848,7 +850,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                 e.0 += u32::from(s.kind == "invoice");
                 e.2 += sign * round2(tot.due * fx);
                 if s.imported.is_none() {
-                    e.1 += sign * (tot.tax_inclusive_aed - tot.tax_total_aed);
+                    e.1 += sign * s.doc.booked_aed().0;
                 }
             }
             crate::customers::load_all(&st.db, ctx)
@@ -908,10 +910,14 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
             // without documents brought over from another app (reported in its returns).
             let customers = invoices::customer_map(st, ctx).await?;
             let mut out = Vec::new();
-            for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued() && s.imported.is_none()) {
+            // An agent's invoices are in its principal's return; a margin sale is taxed on its margins.
+            let ours = |s: &&invoices::Stored| s.issued() && s.imported.is_none() && !s.doc.input.agent();
+            for s in invoices::load_all(st, ctx).await?.iter().filter(ours) {
                 let (fx, date) = (s.doc.fx(), filings::tax_date(s).map_or(Cell::Empty, Cell::Date));
                 let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-                for b in s.doc.totals().breakdown {
+                let tot = s.doc.totals();
+                for b in tot.breakdown {
+                    let margin_vat = if b.category == crate::calc::MARGIN { tot.margin_vat_aed } else { Decimal::ZERO };
                     out.push(Rec::from([
                         ("date", date.clone()),
                         ("side", t("output")),
@@ -919,8 +925,8 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                         ("party", t(s.customer_name(&customers))),
                         ("customer_id", customer_cell(s.doc.input.customer_id)),
                         ("category", t(&b.category)),
-                        ("taxable_aed", n(sign * round2(b.taxable * fx))),
-                        ("vat_aed", n(sign * round2(b.tax * fx))),
+                        ("taxable_aed", n(sign * (round2(b.taxable * fx) - margin_vat))),
+                        ("vat_aed", n(sign * (round2(b.tax * fx) + margin_vat))),
                         ("recoverable_vat_aed", n(round2(Decimal::ZERO))),
                     ]));
                 }

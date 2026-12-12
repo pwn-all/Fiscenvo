@@ -5,7 +5,7 @@
 	import { app, errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { isDecimal } from '#lib/validators.ts';
-	import { CURRENCIES, TAX_CATEGORIES, type Customer } from '#lib/types.ts';
+	import { CURRENCIES, EXEMPTION_CODES, TAX_CATEGORIES, type Customer } from '#lib/types.ts';
 	import { BILLING, PROJECT_STATUSES, emptyProject, type Member, type ProjectData, type ProjectDetail } from '#lib/projects.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -36,6 +36,7 @@
 			end_date: s.end_date,
 			notes: s.notes,
 			tax_category: s.tax_category,
+			exemption_code: s.exemption_code,
 			members: s.members
 		};
 	};
@@ -68,6 +69,7 @@
 			if (bad && !e[k]) e[k] = bad;
 		}
 		if (d.start_date && d.end_date && d.end_date < d.start_date) e.end_date = 'out_of_range';
+		if (d.tax_category === 'E' && !d.exemption_code) e.exemption_code = 'required';
 		return e;
 	}
 
@@ -87,6 +89,7 @@
 			start_date: d.start_date || null,
 			end_date: d.end_date || null,
 			notes: opt(d.notes),
+			exemption_code: d.tax_category === 'E' ? d.exemption_code || null : null,
 			members: d.members.filter((m) => m.user_id).map((m) => ({ user_id: m.user_id, rate: hourly ? opt(m.rate) : null, cost_rate: opt(m.cost_rate) }))
 		};
 		busy = true;
@@ -124,7 +127,11 @@
 		{/if}
 		{#if d.billing !== 'non_billable'}
 			<Field id="pj-currency" label={t('pj.currency')} bind:value={d.currency} options={CURRENCIES.map((c) => ({ value: c, label: c }))} />
-			<Field id="pj-tax" label={t('pj.tax_category')} bind:value={d.tax_category} options={TAX_CATEGORIES.map((c) => ({ value: c, label: tc('tax', c) }))} />
+			<!-- The domestic reverse charge (AE) covers listed goods, never project work. -->
+			<Field id="pj-tax" label={t('pj.tax_category')} bind:value={d.tax_category} error={errors.tax_category} options={TAX_CATEGORIES.filter((c) => c !== 'AE').map((c) => ({ value: c, label: tc('tax', c) }))} />
+			{#if d.tax_category === 'E'}
+				<Field id="pj-ex" label={t('line.exemption')} bind:value={d.exemption_code} error={errors.exemption_code} options={EXEMPTION_CODES.map((c) => ({ value: c, label: tc('ex', c) }))} />
+			{/if}
 		{/if}
 		<Field id="pj-bh" label={t('pj.budget_hours')} bind:value={d.budget_hours} inputmode="decimal" dir="ltr" optional error={errors.budget_hours} />
 		<Field id="pj-ba" label={t('pj.budget_amount')} bind:value={d.budget_amount} inputmode="decimal" dir="ltr" optional hint={t('pj.budget_amount_hint')} error={errors.budget_amount} />

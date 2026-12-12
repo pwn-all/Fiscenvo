@@ -196,3 +196,105 @@ async fn payroll_wps_and_gratuity() {
     assert_eq!(ceo.ok("GET", &format!("{base}/payroll/settings"), None).await["employer_id"], "330894");
     assert_eq!(ceo.ok("GET", &format!("{base}/employees"), None).await.as_array().unwrap().len(), 3);
 }
+
+/// Races and history: a run approved while it is being deleted stays, an approval that read a run before
+/// another save landed is refused, settings and import presets saved together both stay, and a paid run
+/// keeps the account it was paid from. A bad SIF reference cannot add lines to the file.
+#[tokio::test]
+async fn payroll_runs_and_settings_survive_concurrent_changes() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("race-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let cid = base.rsplit('/').next().unwrap().to_string();
+    let db = &db;
+    ceo.ok("POST", &format!("{base}/employees"), Some(employee("Ravi Kumar", "12345678", "2023-01-01", 6000))).await;
+
+    // The SCR record is one line: no line breaks in the reference.
+    let wps = json!({ "employer_id": "330894", "routing_code": "203526101", "reference": "NOV\r\nEDR" });
+    let (status, err) = ceo.call("PUT", &format!("{base}/payroll/settings"), Some(wps)).await;
+    assert_eq!((status, err["fields"]["reference"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+
+    // WPS details and import presets saved at the same time: neither overwrites the other.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1::uuid FOR NO KEY UPDATE")
+        .bind(&cid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (mut a, mut b) = (ceo.clone(), ceo.clone());
+    let wps = json!({ "employer_id": "330895", "routing_code": "203526101" });
+    let presets =
+        json!({ "presets": [{ "name": "Old system", "columns": { "basic": "Basic" }, "date_format": "DMY" }] });
+    let (settings_url, presets_url) = (format!("{base}/payroll/settings"), format!("{base}/payroll/import-presets"));
+    let (settings, saved, _) =
+        tokio::join!(a.call("PUT", &settings_url, Some(wps)), b.call("PUT", &presets_url, Some(presets)), async move {
+            common::wait_blocked(db, 2, "payroll_enc").await;
+            tx.commit().await.unwrap();
+        });
+    assert_eq!((settings.0, saved.0), (StatusCode::OK, StatusCode::OK));
+    let s = ceo.ok("GET", &format!("{base}/payroll/settings"), None).await;
+    assert_eq!(
+        (s["employer_id"].as_str(), s["import_presets"].as_array().map(Vec::len)),
+        (Some("330895"), Some(1)),
+        "{s}"
+    );
+
+    // A payment keeps the account it was made from when the payroll account changes later.
+    let oct = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-10" }))).await;
+    let oct = oct["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/payroll/runs/{oct}/approve"), None).await;
+    ceo.ok("POST", &format!("{base}/payroll/runs/{oct}/paid"), Some(json!({ "date": "2026-10-28" }))).await;
+    let wps = json!({ "employer_id": "330894", "routing_code": "203526101", "payment_account": "1000" });
+    ceo.ok("PUT", &format!("{base}/payroll/settings"), Some(wps)).await;
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-10-31"), None).await;
+    let bal = |code: &str| {
+        let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code);
+        row.map_or(Decimal::ZERO, |r| {
+            r["debit"].as_str().unwrap().parse::<Decimal>().unwrap()
+                - r["credit"].as_str().unwrap().parse::<Decimal>().unwrap()
+        })
+    };
+    assert_eq!((bal("1010"), bal("1000")), (Decimal::from(-8500), Decimal::ZERO), "{tb}");
+
+    // A draft approved while a delete is under way is not deleted.
+    let nov = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let nov = nov["id"].as_str().unwrap().to_string();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE payroll_runs SET status = 'approved' WHERE id = $1::uuid")
+        .bind(&nov)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (mut tab, url) = (ceo.clone(), format!("{base}/payroll/runs/{nov}"));
+    let (deleted, _) = tokio::join!(tab.call("DELETE", &url, None), async move {
+        common::wait_blocked(db, 1, "DELETE FROM payroll_runs").await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!((deleted.0, deleted.1["error"].as_str()), (StatusCode::CONFLICT, Some("run_changed")));
+    assert_eq!(ceo.ok("GET", &format!("{base}/payroll/runs/{nov}"), None).await["status"], "approved");
+
+    // An approval that read the draft before another save landed would book the old figures: refused.
+    let dec = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let dec = dec["id"].as_str().unwrap().to_string();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE payroll_runs SET updated_at = now() WHERE id = $1::uuid")
+        .bind(&dec)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (mut tab, url) = (ceo.clone(), format!("{base}/payroll/runs/{dec}/approve"));
+    let (approved, _) = tokio::join!(tab.call("POST", &url, None), async move {
+        common::wait_blocked(db, 1, "UPDATE payroll_runs").await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!((approved.0, approved.1["error"].as_str()), (StatusCode::CONFLICT, Some("run_changed")));
+    assert_eq!(ceo.ok("POST", &format!("{base}/payroll/runs/{dec}/approve"), None).await["status"], "approved");
+}

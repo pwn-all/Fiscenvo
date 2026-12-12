@@ -138,7 +138,8 @@ The Tax page also shows **notices**:
   Decree-Law 16/2025, Art. 74);
 - the deadline to appoint an e-invoicing ASP;
 - the date e-invoicing becomes mandatory for you. That date is estimated from your last 12 months of
-  revenue: AED 50 M or more means 1 Jan 2027, otherwise 1 Jul 2027.
+  revenue (as booked: not what you billed as a disclosed agent, and a margin-scheme sale less the VAT on
+  its margins): AED 50 M or more means 1 Jan 2027, otherwise 1 Jul 2027.
 
 Penalties since 14 Apr 2026 (Cabinet Decision 129/2025):
 - late filing: AED 1,000 (AED 2,000 for a repeat within 24 months);

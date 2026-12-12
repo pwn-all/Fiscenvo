@@ -127,7 +127,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      - revenue is at most AED 3m in this **and every earlier** Tax Period;
      - the period starts on or after 1 June 2023 and ends by 31 December 2029.
    - If elected, taxable income is deemed nil. That period's losses are neither used nor created; earlier
-     losses are kept.
+     losses are kept, unless the ownership and business continuity of item 7 fails in that period: then
+     they are lost as in any other period (Art. 39).
    - The pack shows the tax without the relief so you can compare.
 7. **Losses** (Art. 37–39).
    - A loss is added to a pool.
@@ -208,7 +209,8 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
     supplier, whatever the name.
   - Accountants can tag; the rest of the profile stays admin-only.
 - **Aggregation.** Invoices, credit notes and expenses of the Tax Period (the same documents as the
-  return), in AED net of VAT, by party and type, income and expenditure apart.
+  return), in AED net of VAT as booked (a margin-scheme sale less the VAT on its margins; a disclosed
+  agent's invoices are its principal's and left out), by party and type, income and expenditure apart.
   - Types (CTGTXR1 field 16.1.2): goods, services, intellectual property, interest, assets,
     liabilities, other. Dividends are kept apart: neither disclosed nor counted, for Related Parties
     or Connected Persons (they are not deductible, Art. 33(4), so Art. 36(1) does not reach them).
@@ -245,7 +247,8 @@ UI: the QFZP card in the CT return.
   - order: your choice on the document, then a rule for the item, the customer, the item type
     (goods / services) or the income account;
   - invoice revenue is split in the proportion of its lines (also when it is spread over a service
-    period or counted when paid);
+    period or counted when paid), each line at its revenue as booked (a margin-scheme line less the VAT
+    on its margin);
   - revenue nothing covers stays **unclassified**, counts as non-qualifying and is flagged until you
     classify it. Nothing is assumed.
 - **De minimis** (CD100 Art. 4; MD229 Art. 3). Non-qualifying revenue (unclassified included) must be
@@ -254,7 +257,9 @@ UI: the QFZP card in the CT return.
 - **Tax.** When met, taxable income (after losses) is split in proportion to revenue: the share of
   non-qualifying, unclassified and excluded revenue is taxed at 9%. Costs are rarely spread evenly,
   so you can enter your adviser's own figure (*Taxable income of non-qualifying revenue*), which
-  replaces the split. A class that credit notes make negative keeps the share between 0% and 100%.
+  replaces the split. A class that credit notes make negative keeps the share between 0% and 100%; when
+  total revenue is negative, the share is all of the income if the taxed revenue is positive and none
+  of it if not, so the split never flips.
 - **Foreign tax credit.** Limited to this tax (Art. 47(2)), not to the tax at the normal rates.
 - **Breach.** The status is lost from the start of that Tax Period and for the next four (Art. 18(2);
   MD229 Art. 5(2)). The app taxes the period at the normal rates, shows until when, and asks you to
