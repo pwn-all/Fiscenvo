@@ -3278,7 +3278,7 @@ export const es: Record<string, string> = {
   "crm.empty_tasks_sub":
     "Planifique su próxima llamada o seguimiento para que no se le escape nada.",
   "crm.reminder_hint":
-    "La persona asignada recibe un correo electrónico al día mientras haya tareas vencidas. El correo no incluye detalles de las tareas.",
+    "El responsable recibe un correo electrónico cuando vence la tarea (a la hora o en la fecha prevista) y, posteriormente, una vez al día mientras permanezca pendiente. El correo electrónico no incluye detalles de la tarea.",
   "crm.compose": "Añadir a la cronología",
   "crm.compose_placeholder":
     "Escriba una nota o registre una llamada, reunión o correo electrónico…",
@@ -6127,4 +6127,34 @@ export const es: Record<string, string> = {
     "Este pago no se puede eliminar: parte del importe abonado en esta factura se ha reembolsado al cliente por haber pagado de más.",
   "olp.paid_hint":
     "Esta factura está pagada, por lo que su enlace de pago solo indica eso. Desactívelo si no desea que la factura siga apareciendo.",
+  "ntf.title": "Notificaciones",
+  "ntf.open": "Notificaciones",
+  "ntf.open_n": "Notificaciones: {n} tareas vencen",
+  "ntf.empty": "Todo al día",
+  "ntf.empty_sub":
+    "Aquí aparecen las tareas que vencen hoy y los recordatorios, como la renovación de la licencia.",
+  "ntf.browser": "Alertas del navegador",
+  "ntf.browser_hint":
+    "Muestre una notificación cuando venza una tarea mientras la aplicación esté abierta.",
+  "ntf.browser_blocked":
+    "Las notificaciones de este sitio web están bloqueadas en la configuración de su navegador.",
+  "ntf.due_toast": "Vence ahora: {title}",
+  "ntf.due_title": "Tarea pendiente",
+  "ntf.overdue": "Vencida",
+  "ntf.due_now": "Vence ahora",
+  "ntf.due_today": "Vence hoy",
+  "ntf.later_today": "Más tarde hoy",
+  "ntf.critical": "Urgente",
+  "ntf.warning": "Atención",
+  "ntf.info": "Para su información",
+  "ntf.done": "Hecho",
+  "ntf.snooze": "Aplazar 1 hora",
+  "ntf.done_toast": "Tarea completada",
+  "ntf.snoozed": "Trasladado a {time}",
+  "ntf.task_time": "Hora",
+  "ntf.quick": "Vencimiento rápido",
+  "ntf.in_1h": "En 1 hora",
+  "ntf.in_2h": "En 2 horas",
+  "ntf.in_5h": "En 5 horas",
+  "ntf.tomorrow_at": "Mañana {time}",
 };
