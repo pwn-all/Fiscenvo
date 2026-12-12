@@ -69,6 +69,13 @@
 </details>
 
 <style>
+	/* Pages place the history after their last card; inside a stack the gap already spaces it. */
+	.history {
+		margin-block-start: var(--s3);
+	}
+	:global(.stack) > .history {
+		margin-block-start: 0;
+	}
 	summary {
 		cursor: pointer;
 	}
