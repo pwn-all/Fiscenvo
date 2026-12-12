@@ -3,6 +3,7 @@ import type { Party, QfzpResult, QfzpRule, TpSchedule } from './ct.ts';
 import type { ExciseFigures } from './excise.ts';
 import type { Area, Level } from './access.ts';
 import type { LotLine } from './items.ts';
+import type { Reversal } from './ledger.ts';
 
 export type Role = 'owner' | 'admin' | 'accountant' | 'viewer' | 'cashier' | 'employee';
 export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
@@ -66,6 +67,8 @@ export type User = {
 	passkeys?: number;
 	/** This session proved a second factor; without it only the MFA setup page works. */
 	mfa?: boolean;
+	/** An owner or admin asked for a new password: until it is changed only /password works. */
+	password_change_required?: boolean;
 };
 export type CompanyRef = { id: string; name: string; role: Role; has_logo: boolean; has_key: boolean; ai_enabled: boolean };
 export type Me = { user: User; companies: CompanyRef[]; features?: { email: boolean } };
@@ -339,6 +342,8 @@ export type Member = {
 	has_key: boolean;
 	/** Areas an owner or admin lowered for this member; empty: the role's own access. */
 	access: Partial<Record<Area, Level>> | null;
+	/** An owner or admin asked them to change their password at the next sign-in. */
+	password_change_required?: boolean;
 };
 export type Invitation = { id: string; email: string; role: Role; invited_by: string; expires_at: string };
 export type AuditEntry = { id: string | number; at: string; actor: string; action: string; ip: string; details: unknown };
@@ -467,6 +472,12 @@ export type Expense = ExpenseInput & {
 	decision?: { status: 'approved' | 'rejected'; by_name: string; at: string; comment?: string | null } | null;
 	/** The supplier profile a bill is paid to (docs/SUPPLIERS.md); an admin changes it (PayeePicker). */
 	supplier_id?: string | null;
+	/** Posted while "corrections by adjusting entries only" is on: only notes, project, payment, Corporate Tax tags,
+	 * custom fields and the file change; corrections reverse it (docs/LEDGER.md "Corrections by adjusting entries"). */
+	adjusting_only?: boolean;
+	reversal?: Reversal;
+	/** The reversed purchase this one corrects. */
+	corrects?: string;
 };
 export type ExtractResult = { suggestion: Partial<ExpenseInput>; confidence: 'high' | 'medium' | 'low'; notes?: string };
 

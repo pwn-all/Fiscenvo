@@ -13,7 +13,23 @@ export const en = {
 	'exp.void_body': 'It is in the books, so it is voided rather than deleted: it leaves the books and the tax returns now, and is kept in the trash with its history for as long as the law requires records. You can restore it.',
 	'trash.voided': 'Voided',
 	'trash.kept': 'Was in the books: kept with its history, never deleted automatically.',
-	'trash.sub_kept': 'Expenses that were already in the books are voided instead: they stay here with their history for as long as the law requires records.'
+	'trash.sub_kept': 'Expenses that were already in the books are voided instead: they stay here with their history for as long as the law requires records.',
+	'exp.adjusting_banner': 'This purchase is in the books and corrections by adjusting entries only is on: its amounts, tax, dates, supplier and accounts stay as they are. Notes, project, payment, Corporate Tax tags, custom fields and the file can change. To correct the rest, reverse it and enter it again, or record a supplier credit or debit note.',
+	'exp.correcting_banner': 'Correct the copy below. Saving reverses the purchase (its entries stay in the books with their reversal, in the same VAT period) and enters this copy.',
+	'exp.correct_title': 'Reverse and re-enter',
+	'exp.reenter': 'Reverse and re-enter',
+	'exp.reenter_save': 'Reverse and save the copy',
+	'exp.reverse': 'Reverse',
+	'exp.reverse_title': 'Reverse this purchase?',
+	'exp.reverse_body': 'It leaves the VAT return and the reports. Its entries stay in the books with their reversal, on the same dates. This cannot be undone.',
+	'exp.reversed_done': 'Purchase reversed',
+	'exp.reversed_badge': 'Reversed',
+	'exp.correction_badge': 'Correction',
+	'exp.reversed_on': 'Reversed on {date}: kept as it is.',
+	'exp.open_correction': 'Open the corrected copy',
+	'exp.open_reversed': 'Open the reversed original',
+	'err.adjusting_entries_only': 'Corrections by adjusting entries only is on: reverse it and enter it again instead.',
+	'err.already_reversed': 'It is reversed and stays as it is.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -30,5 +46,21 @@ export const ar: Record<keyof typeof en, string> = {
 	'exp.void_body': 'إنها موجودة في السجلات، لذا يتم إبطالها بدلاً من حذفها: تُحذف من السجلات والإقرارات الضريبية الآن، وتُحفظ في سلة المهملات مع سجلها طالما كان القانون يقتضي الاحتفاظ بالسجلات. يمكنك استعادتها.',
 	'trash.voided': 'مُلغى',
 	'trash.kept': 'كانت موجودة في السجلات: تم الاحتفاظ بها مع سجلها التاريخي، ولم يتم حذفها تلقائيًا أبدًا.',
-	'trash.sub_kept': 'أما المصروفات التي كانت مسجلة بالفعل في الدفاتر، فيتم إلغاؤها بدلاً من ذلك: وتبقى هنا مع سجلها التاريخي طالما كان القانون يقتضي الاحتفاظ بالسجلات.'
+	'trash.sub_kept': 'أما المصروفات التي كانت مسجلة بالفعل في الدفاتر، فيتم إلغاؤها بدلاً من ذلك: وتبقى هنا مع سجلها التاريخي طالما كان القانون يقتضي الاحتفاظ بالسجلات.',
+	'exp.adjusting_banner': 'هذه المشتريات مسجلة في الدفاتر والتصحيح بقيود التسوية فقط مفعّل: تبقى مبالغها وضريبتها وتواريخها والمورد والحسابات كما هي. يمكن تغيير الملاحظات والمشروع والدفع وعلامات ضريبة الشركات والحقول المخصصة والملف. لتصحيح الباقي، اعكسها وأدخلها مجددًا، أو سجّل إشعارًا دائنًا أو مدينًا من المورد.',
+	'exp.correcting_banner': 'صحّح النسخة أدناه. الحفظ يعكس المشتريات (تبقى قيودها في الدفاتر مع عكسها، في الفترة الضريبية نفسها) ويُدخل هذه النسخة.',
+	'exp.correct_title': 'عكس وإعادة الإدخال',
+	'exp.reenter': 'عكس وإعادة الإدخال',
+	'exp.reenter_save': 'عكس وحفظ النسخة',
+	'exp.reverse': 'عكس',
+	'exp.reverse_title': 'عكس هذه المشتريات؟',
+	'exp.reverse_body': 'تخرج من إقرار ضريبة القيمة المضافة والتقارير. تبقى قيودها في الدفاتر مع عكسها، بالتواريخ نفسها. لا يمكن التراجع عن ذلك.',
+	'exp.reversed_done': 'تم عكس المشتريات',
+	'exp.reversed_badge': 'معكوسة',
+	'exp.correction_badge': 'تصحيح',
+	'exp.reversed_on': 'عُكست في {date}: تبقى كما هي.',
+	'exp.open_correction': 'فتح النسخة المصحّحة',
+	'exp.open_reversed': 'فتح الأصل المعكوس',
+	'err.adjusting_entries_only': 'التصحيح بقيود التسوية فقط مفعّل: اعكسها وأدخلها مجددًا بدلًا من ذلك.',
+	'err.already_reversed': 'تم عكسها وتبقى كما هي.'
 };

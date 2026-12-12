@@ -95,7 +95,7 @@ Password rules:
 | Length | At least 12 and at most 256 characters. The server refuses anything else. |
 | Strength | The form shows a strength indicator (Weak, Good, Strong). The server refuses common passwords (a common word with digits or symbols), repeated or sequential characters (such as `123456789012`) and passwords built from your email address. A passphrase of several words works well. |
 | Complexity, history, expiry | No character-class rules: the list of refused passwords replaces them, as NIST SP 800-63B recommends. You cannot reuse your current password or any of the four before it, when you change, reset or recover it. No forced expiry. |
-| First sign-in | Nobody else ever sets your password. Invitations do not contain a password, and a reset link lets you choose a new one. So there is no "change your password at first sign-in" step. |
+| First sign-in | Nobody else ever sets your password. Invitations do not contain a password, and a reset link lets you choose a new one. So there is no "change your password at first sign-in" step. An owner or admin can still require you to change it at your next sign-in, for example after a suspected compromise ([§3](#changing-or-removing-access)). |
 | Storage | The server never stores your password. It stores only a value derived from it with Argon2id. |
 | Changing it | **Settings → Security → Change password**. You must enter the current password. Your other sessions are signed out. |
 | Guessing | Sign-in attempts are rate-limited per network address and per account. |
@@ -225,6 +225,7 @@ role cannot be given by invitation.
 | Restore a full backup into a new company | Yes | | | |
 | Invite and revoke accountants, viewers, cashiers and employees | Yes | Yes | | |
 | Restore a member's access after a password reset | Yes | Yes | | |
+| Require a member to change their password at the next sign-in | Yes | Yes | | |
 | Invite and revoke admins | Yes | | | |
 | Rotate the company key, create a new recovery key | Yes | | | |
 
@@ -318,6 +319,18 @@ Rules:
 The person loses access at once. Fiscenvo then rotates the company key and re-encrypts all data, so an
 old copy of their key no longer works. Pending invitations must be sent again. There is no separate
 role change: to give someone a different role, revoke their access and invite them again.
+
+To make a member change their password, for example after a suspected compromise:
+
+1. Open **Team**.
+2. Next to the member, choose **Require password change** and confirm.
+
+They are signed out everywhere at once, and the member list shows **Password change pending**. At their
+next sign-in (password and second step as usual) they see only **Choose a new password** and **Sign out**
+until they change it; their API tokens and connectors stop working until then too. The new password keeps
+their access to every company. The password belongs to their account, so this applies in all their
+companies. The audit log records `member.password_change_required`. An owner can require it of anyone
+except themselves; an admin of accountants, viewers, cashiers and employees.
 
 ### API tokens
 
@@ -1122,11 +1135,11 @@ Some of the recorded actions:
 | Area | Actions |
 | ---- | ------- |
 | Sign-in and security | `user.login`, `user.login_failed`, `user.password_changed`, `user.totp_enabled`, `user.passkey_added`, `user.recovered`, `session.revoked_suspicious` |
-| Team and keys | `member.invited`, `member.revoked`, `member.regranted`, `company.key_rotated`, `company.recovery_key_replaced` |
+| Team and keys | `member.invited`, `member.revoked`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced` |
 | Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `customer.updated` |
-| Purchases | `expense.created`, `expense.updated`, `expense.attachment_updated`, `purchase_order.billed` |
+| Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated`, `purchase_order.billed` |
 | Trash | `<record>.trashed`, `<record>.restored`, for example `expense.trashed` |
-| Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.settings_updated`, `ledger.books_closed`, `ledger.books_reopened` |
+| Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.asset_reversed`, `ledger.settings_updated`, `ledger.adjusting_entries_only`, `ledger.books_closed`, `ledger.books_reopened` |
 | Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `tax.settings_updated` |
 | Data | `data.exported`, `data.imported` |
 | Access | `token.created`, `token.revoked`, `ai.enabled`, `ai.disabled` |
@@ -1151,15 +1164,38 @@ Fiscenvo is built so that the record of what happened is not overwritten:
 | Record | How to correct it |
 | ------ | ----------------- |
 | Issued invoice or credit note | Never edited or deleted. Issue a credit note, or a new invoice. |
-| Manual journal entry | Never edited or deleted. Choose **Reverse**: Fiscenvo posts the opposite entry; then post the correct one. Both must be dated in an open period. |
+| Manual journal entry | Never edited or deleted. Choose **Reverse**: Fiscenvo posts the opposite entry; then post the correct one. **Reverse and re-enter** does both: it reverses the entry and opens a copy to correct and save. Both must be dated in an open period. |
 | Filed VAT return | Never reopened. Correct in a later return or by voluntary disclosure. |
 | Approved return | A snapshot is kept. Later changes are flagged as "changed since approval". |
-| Expense | Can be edited until its VAT period is filed. Each change is kept in its History: who, when, and the previous and new values. |
+| Expense | Can be edited until its VAT period is filed. Each change is kept in its History: who, when, and the previous and new values. With **Corrections by adjusting entries only** on (below), a posted expense is corrected by **Reverse and re-enter** or a supplier credit or debit note instead. |
+| Fixed asset | Can be edited while its entries are in open periods. With **Corrections by adjusting entries only** on, only its notes and a first disposal; correct the rest with **Reverse and re-enter**. |
 | Draft invoice | Can be edited until it is issued. |
 
 The books (**Accounting**) are not typed separately. Fiscenvo builds the postings from the documents
 each time you open a report. So the books always agree with the documents, and a correction to a
 document corrects the books.
+
+#### Corrections by adjusting entries only
+
+For FTA-accredited use, switch on **Accounting → Settings → Corrections by adjusting entries only** (owner
+or admin). It is off unless you switch it on. Each switch is kept in the History below it and in the audit
+log. While it is on:
+
+- A purchase in the books can no longer be deleted, nor changed in its date, supplier, document number,
+  description, category, currency, amounts, VAT treatment, recoverable share, customs fields, service period
+  or capitalisation. Fiscenvo shows these fields locked.
+- You can still change its notes, project, custom fields, Corporate Tax tags, file and payment (paid date
+  and method: recording when a bill is paid is not a correction). Purchases waiting for approval or
+  rejected are not in the books: you can still edit and delete them.
+- To correct a purchase, open it and choose **Reverse and re-enter**. A copy opens; correct it and choose
+  **Reverse and save the copy**. Fiscenvo removes the original from the VAT return and the reports, keeps its
+  entries in the books with a reversal dated as they were (so the VAT period stays right), and records the
+  copy as a new purchase. Each links to the other (**Open the corrected copy**, **Open the reversed
+  original**), and the original's History shows the reversal. **Reverse** alone removes a purchase that
+  should not be there. A reversed purchase stays as it is.
+- A purchase matched to a bank line: reset the line first, then reverse and re-enter, then match the copy.
+- A fixed asset keeps its acquisition and depreciation; you can record a disposal once and edit its notes.
+  Correct a manual asset with **Reverse and re-enter**, a capitalised purchase by reversing the purchase.
 
 ### 9.4 The trash
 
@@ -1501,8 +1537,9 @@ company's key.
 2. Choose **Sign out** for every session you do not recognise.
 3. Change your password.
 4. In **Settings → Integrations**, revoke any token you do not recognise.
-5. Tell an owner or admin. They can check **Team → Audit log** and remove a member with **Revoke
-   access**, which also replaces the company key.
+5. Tell an owner or admin. They can check **Team → Audit log**, make a member change their password at
+   the next sign-in with **Require password change**, and remove a member with **Revoke access**, which
+   also replaces the company key.
 6. If you think the recovery key was exposed, an owner creates a new one in **Team → New recovery
    key**.
 7. Report it to the operator, who can review the server's security log.

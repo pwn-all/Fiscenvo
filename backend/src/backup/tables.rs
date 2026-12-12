@@ -205,6 +205,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "reminders",
     "ai_autonomy",
     "books_closed_until",
+    "adjusting_entries_only",
 ];
 
 const CONSENT: &str = "A person's consent to switch AI, messengers or agents on: switch them on again";

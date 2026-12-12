@@ -5,7 +5,16 @@ import type { Key } from '#lib/i18n/index.svelte.ts';
 export type Basis = 'accrual' | 'cash';
 export type AccountType = 'asset' | 'liability' | 'equity' | 'income' | 'expense';
 export type Account = { code: string; name: string; type: AccountType; custom: boolean; balance?: string };
-export type LedgerSettings = { basis: Basis; accounts: Account[]; cash_basis_limit: number; books_closed_until: string | null };
+export type LedgerSettings = {
+	basis: Basis;
+	accounts: Account[];
+	cash_basis_limit: number;
+	books_closed_until: string | null;
+	adjusting_entries_only: boolean;
+};
+
+/** A posted record reversed by an adjusting entry (docs/LEDGER.md "Corrections by adjusting entries"). */
+export type Reversal = { at: string; by: string; replaced_by: string | null };
 
 export type PostLine = { account: string; debit: string; credit: string };
 export type Posting = { date: string; source: string; source_id: string | null; reference: string; memo: string; lines: PostLine[] };
@@ -86,6 +95,8 @@ export type FixedAsset = {
 	disposed: string | null;
 	proceeds: string;
 	notes?: string | null;
+	reversal?: Reversal;
+	corrects?: string;
 	accumulated_depreciation: string;
 	net_book_value: string;
 	monthly_depreciation: string;

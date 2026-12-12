@@ -16,6 +16,7 @@ export async function afterAuth(fallback = '/') {
 	const me = await loadMe();
 	// A second factor comes first; the MFA page calls this again once it is set up.
 	if (!me.user.mfa) return goto('/mfa', { replaceState: true });
+	if (me.user.password_change_required) return goto('/password', { replaceState: true });
 	const oauth = takeOAuthReturn();
 	if (oauth) return goto(oauth, { replaceState: true });
 	await goto(sessionStorage.getItem('invite_token') ? '/invite' : fallback, { replaceState: true });

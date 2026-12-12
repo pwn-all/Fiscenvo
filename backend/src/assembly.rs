@@ -388,9 +388,9 @@ pub struct LandedIn {
 
 /// What a purchase booked as cost (AED, its expense account's debits: net, plus VAT that cannot be
 /// recovered); recoverable VAT, import VAT included, is in 1300 and never part of it. `None` for purchases
-/// whose cost cannot go to stock (credit notes, capital purchases, pending or rejected ones).
+/// whose cost cannot go to stock (credit notes, capital purchases, pending, rejected or reversed ones).
 pub fn booked_cost(e: &StoredExpense) -> Option<Decimal> {
-    if e.data.credit_note || e.data.capitalize || e.approval.is_some() {
+    if e.data.credit_note || e.data.capitalize || !e.booked() {
         return None;
     }
     let account = ledger::expense_account(&e.data.category);

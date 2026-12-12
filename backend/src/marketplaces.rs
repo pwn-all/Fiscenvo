@@ -704,8 +704,8 @@ async fn last_fee_recovered(st: &AppState, ctx: &CompanyCtx, marketplace: &str) 
     for s in earlier {
         for id in s.data.steps.iter().filter(|x| x.kind == "expense" && x.vat > Decimal::ZERO).filter_map(|x| x.id) {
             match expenses::load_one(st, ctx, id).await {
-                // Waiting for approval or rejected: not in the books, so nothing it recovered to reverse.
-                Ok(e) if e.approval.is_some() => continue,
+                // Waiting for approval, rejected or reversed: not in the books, so nothing it recovered to reverse.
+                Ok(e) if !e.booked() => continue,
                 Ok(e) => {
                     return Ok(Some(if e.data.claims_vat() { e.data.recoverable_percent } else { Decimal::ZERO }));
                 }

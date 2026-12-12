@@ -94,16 +94,24 @@
 		}
 	}
 
-	async function reverse(j: Journal) {
-		const yes = await ask({ title: t('lg.reverse_title'), body: t('lg.reverse_body', { memo: j.memo }), confirm: t('lg.reverse') });
+	// `reenter`: then opens a corrected copy of it to save (docs/LEDGER.md "Corrections by adjusting entries").
+	async function reverse(j: Journal, reenter = false) {
+		const yes = reenter
+			? await ask({ title: t('lg.reenter_title'), body: t('lg.reenter_body', { memo: j.memo }), confirm: t('lg.reenter') })
+			: await ask({ title: t('lg.reverse_title'), body: t('lg.reverse_body', { memo: j.memo }), confirm: t('lg.reverse') });
 		if (!yes) return;
 		try {
 			await post(`${base}/journals/${j.id}/reverse`, { date: today() });
 			toast(t('lg.reversed_done'));
 			await loadJournals();
 		} catch (e) {
-			toastError(e);
+			return toastError(e);
 		}
+		if (!reenter) return;
+		const side = (v: string) => (Number(v) ? v : '');
+		form = { date: today(), memo: j.memo, reference: j.reference ?? '', lines: j.lines.map((l) => ({ account: l.account, debit: side(l.debit), credit: side(l.credit) })) };
+		errors = {};
+		open = true;
 	}
 	const total = (j: Journal) => j.lines.reduce((s, l) => s + Number(l.debit || 0), 0).toFixed(2);
 </script>
@@ -137,7 +145,10 @@
 								{#if j.reverses}<span class="badge info">{t('lg.reversal')}</span>{/if}
 								{#if j.reversed}<span class="badge">{t('lg.reversed')}</span>{/if}
 								<span class="strong num">{money(total(j))}</span>
-								{#if canWrite() && !j.reversed && !j.reverses}<button class="btn sm ghost" onclick={() => reverse(j)}>{t('lg.reverse')}</button>{/if}
+								{#if canWrite() && !j.reversed && !j.reverses}
+									<button class="btn sm ghost" onclick={() => reverse(j)}>{t('lg.reverse')}</button>
+									<button class="btn sm ghost" onclick={() => reverse(j, true)}>{t('lg.reenter')}</button>
+								{/if}
 							</div>
 						</div>
 						<table class="lines">

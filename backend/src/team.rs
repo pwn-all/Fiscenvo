@@ -36,6 +36,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/members", get(list))
         .route("/api/companies/{cid}/members/{uid}", delete(revoke))
         .route("/api/companies/{cid}/members/{uid}/regrant", post(regrant))
+        .route("/api/companies/{cid}/members/{uid}/require-password-change", post(require_password_change))
         .route("/api/companies/{cid}/invitations", post(invite))
         .route("/api/companies/{cid}/invitations/{id}", delete(cancel_invite))
         .route("/api/invitations/accept", post(accept))
@@ -51,8 +52,8 @@ pub fn public_routes() -> Router<AppState> {
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
     let members = sqlx::query(
-        "SELECT u.id, u.name, u.email, m.role, m.created_at, m.wrapped_dek IS NOT NULL AS has_key, m.access::text AS access \
-         FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 ORDER BY m.created_at",
+        "SELECT u.id, u.name, u.email, m.role, m.created_at, m.wrapped_dek IS NOT NULL AS has_key, m.access::text AS access, \
+                u.password_change_required FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 ORDER BY m.created_at",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
@@ -79,6 +80,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<ser
             "user_id": r.get::<Uuid, _>("id"), "name": r.get::<String, _>("name"), "email": r.get::<String, _>("email"),
             "role": r.get::<String, _>("role"), "joined_at": rfc3339(r.get("created_at")), "has_key": r.get::<bool, _>("has_key"),
             "access": Role::parse(r.get("role")).and_then(|role| crate::access::limits(role, r.get("access")).ok()),
+            "password_change_required": r.get::<bool, _>("password_change_required"),
         })).collect::<Vec<_>>(),
         "invitations": invitations.iter().map(|r| json!({
             "id": r.get::<Uuid, _>("id"), "email": r.get::<String, _>("email"), "role": r.get::<String, _>("role"),
@@ -347,6 +349,37 @@ async fn revoke(
     let version = rotate(&mut tx, &ctx).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "member.revoked", json!({ "user_id": uid, "role": role.as_str(), "key_version": version })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Makes a member change their password at their next sign-in, e.g. after a suspected compromise (FTA checklist
+/// 2.14): their sessions end now, and until they choose a new password their sessions reach only the password
+/// change and sign-out and their API tokens nothing (`auth::authenticate`, `integrations::open_token`). The
+/// change itself re-wraps their key material as any password change does.
+async fn require_password_change(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, uid)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    if uid == ctx.auth.user_id {
+        return Err(AppError::bad_request("Change your own password in Settings → Security"));
+    }
+    let role: Option<String> =
+        sqlx::query_scalar("SELECT role FROM memberships WHERE company_id = $1 AND user_id = $2")
+            .bind(ctx.id)
+            .bind(uid)
+            .fetch_optional(&st.db)
+            .await?;
+    let role = role.and_then(|r| Role::parse(&r)).ok_or_else(AppError::not_found)?;
+    if !can_manage(ctx.role, role) {
+        return Err(AppError::forbidden());
+    }
+    let mut tx = st.db.begin().await?;
+    sqlx::query("UPDATE users SET password_change_required = true WHERE id = $1").bind(uid).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1").bind(uid).execute(&mut *tx).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "member.password_change_required", json!({ "user_id": uid, "role": role.as_str() })).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

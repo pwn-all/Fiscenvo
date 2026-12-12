@@ -189,7 +189,9 @@ test cases of Appendix 6 and the gaps, is in [fta/](fta/README.md).
   [SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area).
 - **Mandatory password, change on first logon.** Every account has a password and a second factor. No
   flow sets a password for someone else (invitees create their own account), so the first password is
-  always the user's own choice. [SECURITY-MODEL.md → Passwords](SECURITY-MODEL.md#passwords).
+  always the user's own choice. An owner or admin can also require a member to change their password at the
+  next sign-in (e.g. after a suspected compromise); until then the member reaches nothing else.
+  [SECURITY-MODEL.md → Passwords](SECURITY-MODEL.md#passwords).
 - **Minimum length, complexity.** 12–256 characters; complexity as NIST SP 800-63B recommends it: a
   blocklist of repeated or sequential characters, common words with digits or symbols, and the email's
   name, instead of composition rules.
@@ -200,9 +202,11 @@ test cases of Appendix 6 and the gaps, is in [fta/](fta/README.md).
   `409 period_locked`. [LEDGER.md → Amendments](LEDGER.md#amendments).
 - **Amendments only through adjusting entries.** Posted records (issued invoices and credit notes,
   journals, anything in a filed period) are never edited: credit notes, supplier credit notes and journal
-  reversals dated in an open period correct them. Records of an unfiled period can still be corrected
-  in place, with the history below; why a dated adjustment would be wrong there is explained in
-  [LEDGER.md → Amendments](LEDGER.md#amendments).
+  reversals dated in an open period correct them. With **corrections by adjusting entries only** switched on
+  (recommended for accredited use), posted purchases and fixed assets of an unfiled period are no longer
+  edited or deleted either: **reverse and re-enter** posts their reversal on their own dates and enters the
+  corrected copy. With it off, they are corrected in place with the history below.
+  [LEDGER.md → Corrections by adjusting entries](LEDGER.md#corrections-by-adjusting-entries).
 - **Person, date, previous and current entry.** Every amendment of expenses, invoices (drafts, payments,
   applied credit, e-invoice status), customers, items, bank categorisation and matching, fixed assets,
   the company profile, tax settings, the Corporate Tax profile and the ledger settings keeps the user,

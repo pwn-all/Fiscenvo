@@ -119,6 +119,19 @@
 		}
 	}
 
+	// After a suspected compromise: their sessions end and the next sign-in asks for a new password first.
+	async function requirePassword(m: Member) {
+		const ok = await ask({ title: t('team.pw_title', { name: m.name }), body: t('team.pw_body'), confirm: t('team.pw_require'), danger: true });
+		if (!ok) return;
+		try {
+			await post(`/api/companies/${cid}/members/${m.user_id}/require-password-change`);
+			toast(t('team.pw_required'));
+			await load();
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
 	async function regrant(m: Member) {
 		try {
 			await post(`/api/companies/${cid}/members/${m.user_id}/regrant`);
@@ -188,6 +201,7 @@
 									<span class="badge {roleBadge[m.role]}">{tc('role', m.role)}</span>
 									<span class="badge {m.has_key ? 'ok' : 'warn'}"><Icon name="key" size={12} />{m.has_key ? t('team.key_ok') : t('team.key_missing')}</span>
 									{#if restricted(m)}<span class="badge info"><Icon name="lock" size={12} />{t('acc.custom')}</span>{/if}
+									{#if m.password_change_required}<span class="badge warn">{t('team.pw_pending')}</span>{/if}
 								</span>
 							</div>
 							<div class="row">
@@ -196,6 +210,9 @@
 								{/if}
 								{#if canRestrict(m)}
 									<button class="btn sm" onclick={() => (accessFor = m)}><Icon name="shield" size={16} />{t('acc.button')}</button>
+								{/if}
+								{#if canRevoke(m) && !m.password_change_required}
+									<button class="btn sm" onclick={() => requirePassword(m)}>{t('team.pw_require')}</button>
 								{/if}
 								{#if canRevoke(m)}
 									<button class="btn sm danger" onclick={() => revoke(m)} disabled={busy}>{t('team.revoke')}</button>

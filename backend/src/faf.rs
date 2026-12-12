@@ -527,13 +527,14 @@ async fn gl_table(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppR
     let books = Books::load(st, ctx).await?;
     let basis = ledger::settings(st, ctx).await?.basis;
     let postings = books.postings(basis);
-    let supplier_credits: HashSet<Uuid> =
-        books.expenses().iter().filter(|e| e.data.credit_note).map(|e| e.id).collect();
+    // Reversed purchases too: the General Ledger keeps their entries and the reversal.
+    let purchases = || books.expenses().iter().chain(books.reversed());
+    let supplier_credits: HashSet<Uuid> = purchases().filter(|e| e.data.credit_note).map(|e| e.id).collect();
     let names: HashMap<Uuid, String> = books
         .invoices()
         .iter()
         .filter_map(|s| Some((s.id, s.doc.customer.as_ref()?.data.name.clone())))
-        .chain(books.expenses().iter().map(|e| (e.id, e.data.supplier_name.clone())))
+        .chain(purchases().map(|e| (e.id, e.data.supplier_name.clone())))
         .collect();
     let mut balance: BTreeMap<String, Decimal> = BTreeMap::new();
     let (mut g_debit, mut g_credit, mut g_count) = (Decimal::ZERO, Decimal::ZERO, 0usize);

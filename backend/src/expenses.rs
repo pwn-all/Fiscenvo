@@ -137,6 +137,13 @@ pub struct ExpenseData {
     /// (`suppliers::link_to`); profile edits never move it, an admin may (`suppliers::relink`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supplier_id: Option<Uuid>,
+    /// Reversed by an adjusting entry (`reverse`): out of the returns and reports, its entries and their reversal
+    /// stay in the books. Set by the server only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reversal: Option<crate::ledger::Reversal>,
+    /// The reversed purchase this one corrects. Set by the server only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<Uuid>,
 }
 
 impl Default for ExpenseData {
@@ -177,6 +184,8 @@ impl Default for ExpenseData {
             fx_source: None,
             custom_fields: Default::default(),
             supplier_id: None,
+            reversal: None,
+            corrects: None,
         }
     }
 }
@@ -263,6 +272,24 @@ impl ExpenseData {
         for s in [&mut self.original_document, &mut self.permit_no] {
             *s = s.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
         }
+    }
+
+    /// The purchase as posted, which "corrections by adjusting entries only" keeps (docs/LEDGER.md "Corrections by
+    /// adjusting entries"): everything but what never reaches the books or the VAT return (notes, project, custom
+    /// fields, the Corporate Tax tags), the payment (paid date, method and bank account: the settlement, which bank
+    /// matching and payment batches record as well) and the link to a supplier profile.
+    pub fn posted(&self) -> Value {
+        let mut d = ExpenseData { custom_fields: Default::default(), ..self.clone() };
+        (d.notes, d.project_id, d.deductibility, d.private_percent, d.connected_person) =
+            (None, None, None, Decimal::ZERO, false);
+        (d.paid_at, d.payment_method, d.paid_account, d.supplier_id, d.fx_source) = (None, None, None, None, None);
+        (d.reversal, d.corrects) = (None, None);
+        // "1000" and "1000.00" are the same amount.
+        for x in [&mut d.net_amount, &mut d.vat_amount, &mut d.recoverable_percent] {
+            *x = x.normalize();
+        }
+        d.exchange_rate = d.exchange_rate.map(|r| r.normalize());
+        serde_json::to_value(d).expect("expense serialises")
     }
 
     /// The day the expense was paid: `paid_at`, else its date.
@@ -401,6 +428,13 @@ pub struct StoredExpense {
     pub updated_at: time::OffsetDateTime,
 }
 
+impl StoredExpense {
+    /// In the books: approved (or approvals off) and not reversed.
+    pub fn booked(&self) -> bool {
+        self.approval.is_none() && self.data.reversal.is_none()
+    }
+}
+
 fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<StoredExpense> {
     let id: Uuid = r.get("id");
     Ok(StoredExpense {
@@ -431,7 +465,12 @@ pub async fn load_range(
     load(&st.db, ctx, from, to, false).await
 }
 
-/// Every expense, including those pending approval or rejected (lists, backups).
+/// Reversed purchases: their entries and the reversal stay in the books (`ledger::derive`).
+pub async fn load_reversed(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredExpense>> {
+    Ok(load(&st.db, ctx, None, None, true).await?.into_iter().filter(|e| e.data.reversal.is_some()).collect())
+}
+
+/// Every expense, including those pending approval, rejected or reversed (lists, backups).
 pub async fn load_range_all(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -458,7 +497,9 @@ async fn load(
     .bind(all)
     .fetch_all(db)
     .await?;
-    rows.iter().map(|r| decode(ctx, r)).collect()
+    let decoded = rows.iter().map(|r| decode(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    // The reversal is in the sealed document, so reversed purchases leave the books here.
+    Ok(decoded.into_iter().filter(|e| all || e.data.reversal.is_none()).collect())
 }
 
 /// Expenses waiting for approval or rejected, newest first (the approval queue).
@@ -525,7 +566,8 @@ async fn ensure_not_recorded(
         .await?;
     // On the lock's own connection: saves waiting for the lock may hold every other one of the pool.
     let all = load(tx, ctx, None, None, true).await?;
-    if all.iter().any(|e| Some(e.id) != except && same_document(document_of(d), document_of(&e.data))) {
+    let recorded = |e: &&StoredExpense| Some(e.id) != except && e.data.reversal.is_none();
+    if all.iter().filter(recorded).any(|e| same_document(document_of(d), document_of(&e.data))) {
         return Err(AppError::conflict(
             "duplicate",
             "A purchase with this supplier and document number is already recorded",
@@ -546,7 +588,9 @@ pub struct ExpenseIn {
     pub allow_duplicate: bool,
 }
 
-fn out(e: &StoredExpense, locked: bool) -> Value {
+/// `frozen`: corrections by adjusting entries only applies to it (posted, the setting on): only the fields
+/// `ExpenseData::posted` leaves out can change.
+fn out(e: &StoredExpense, locked: bool, frozen: bool) -> Value {
     let mut v = serde_json::to_value(&e.data).expect("expense serialises");
     let o = v.as_object_mut().expect("object");
     o.insert("id".into(), json!(e.id));
@@ -554,6 +598,7 @@ fn out(e: &StoredExpense, locked: bool) -> Value {
     o.insert("attachment_type".into(), json!(e.attachment_type));
     o.insert("totals".into(), json!(e.data.totals()));
     o.insert("locked".into(), json!(locked));
+    o.insert("adjusting_only".into(), json!(frozen && e.booked()));
     o.insert("imported_cutover".into(), json!(e.imported.map(|d| d.to_string())));
     o.insert("approval".into(), json!(e.approval));
     o.insert("ever_booked".into(), json!(e.ever_booked || e.approval.is_none())); // also right after an approval
@@ -569,6 +614,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/expenses", get(list).post(create))
         .route("/api/companies/{cid}/expenses/extract", post(extract))
         .route("/api/companies/{cid}/expenses/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/expenses/{id}/reverse", post(reverse))
         .route("/api/companies/{cid}/expenses/{id}/attachment", put(put_attachment).get(get_attachment))
 }
 
@@ -584,12 +630,10 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range
     };
     let (from, to) = (parse(&q.from, "from")?, parse(&q.to, "to")?);
     let locked_until = filings::locked_until(&st.db, ctx.id).await?;
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let all = load_range_all(&st, &ctx, from, to).await?;
-    Ok(Json(
-        all.iter()
-            .map(|e| out(e, locked_until.is_some_and(|l| v::parse_date(&e.data.date).is_some_and(|d| d <= l))))
-            .collect(),
-    ))
+    let locked = |e: &StoredExpense| locked_until.is_some_and(|l| v::parse_date(&e.data.date).is_some_and(|d| d <= l));
+    Ok(Json(all.iter().map(|e| out(e, locked(e), frozen)).collect()))
 }
 
 pub async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<StoredExpense> {
@@ -611,7 +655,7 @@ async fn read(
 ) -> AppResult<Json<Value>> {
     let e = load_one(&st, &ctx, id).await?;
     let locked = filings::is_locked(&st.db, ctx.id, v::parse_date(&e.data.date)).await?;
-    Ok(Json(out(&e, locked)))
+    Ok(Json(out(&e, locked, filings::adjusting_only(&st.db, ctx.id).await?)))
 }
 
 /// Stores a validated expense, optionally with its source file (receipt photo or PDF) as attachment;
@@ -635,12 +679,13 @@ pub async fn insert(
 pub async fn insert_tx(
     st: &AppState,
     ctx: &CompanyCtx,
-    data: ExpenseData,
+    mut data: ExpenseData,
     date: Date,
     file: Option<(&[u8], &str)>,
     allow_duplicate: bool,
 ) -> AppResult<(StoredExpense, sqlx::Transaction<'static, sqlx::Postgres>)> {
     ensure_open(st, ctx, &data, None).await?;
+    data.corrects = None; // only `reverse` enters a corrected copy
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
     if !allow_duplicate {
@@ -660,6 +705,7 @@ pub(crate) async fn insert_row(
     approval: Option<String>,
     submitted_by: Option<Uuid>,
 ) -> AppResult<StoredExpense> {
+    data.reversal = None; // a new purchase is in the books until `reverse` takes it out
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
     let r = sqlx::query(
@@ -701,7 +747,7 @@ pub async fn inserted(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) {
 }
 
 pub fn to_json(e: &StoredExpense) -> Value {
-    out(e, false)
+    out(e, false, false)
 }
 
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<ExpenseIn>) -> AppResult<Response> {
@@ -713,7 +759,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     let date = data.validate()?;
     crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
     let e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
-    Ok((StatusCode::CREATED, Json(out(&e, false))).into_response())
+    Ok((StatusCode::CREATED, Json(out(&e, false, false))).into_response())
 }
 
 pub async fn update(
@@ -729,6 +775,10 @@ pub async fn update(
     let date = data.validate()?;
     let fields_changed = crate::custom_fields::check(&st, &ctx, "expense", Some(id), &mut data.custom_fields).await?;
     let mut e = load_one(&st, &ctx, id).await?;
+    if e.data.reversal.is_some() {
+        return Err(crate::ledger::already_reversed("purchase"));
+    }
+    (data.reversal, data.corrects) = (None, e.data.corrects);
     // Without the client's version, at least nothing written since this request read the expense is lost.
     // Checked by the UPDATE itself, so a locked period is reported as such first.
     let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
@@ -748,12 +798,18 @@ pub async fn update(
     if !same_supplier {
         crate::suppliers::link_to(&crate::suppliers::load_all(&st, &ctx).await?, &mut data)?;
     }
+    // A posted purchase is then corrected by reversing it (FTA checklist 2.23); the rest of it stays editable.
+    let frozen = e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?;
+    if frozen && data.posted() != e.data.posted() {
+        return Err(filings::adjusting_entries_only("purchase"));
+    }
     // Neither the old nor the new version may post into a filed period.
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
     ensure_open(&st, &ctx, &data, e.imported).await?;
     // A change that would need approval sends the expense (back) to the approvers; a rejected one is resubmitted.
     // Not one booked from an approved claim: out of the books, 2210 would no longer clear.
-    let resubmit = !claimed && purchasing::approval_needed(&st, &ctx, &data).await?;
+    // Nor one kept as posted: what approvers decide on did not change.
+    let resubmit = !claimed && !frozen && purchasing::approval_needed(&st, &ctx, &data).await?;
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
     if !same_supplier {
@@ -797,7 +853,7 @@ pub async fn update(
             crate::rules::emit(&st, ctx.id, "expense", id, "submitted", &[], &[]).await;
         }
     }
-    Ok(Json(out(&e, false)))
+    Ok(Json(out(&e, false, frozen)))
 }
 
 /// The expense changed after the edit started: saving would undo that change (FTA checklist 2.20).
@@ -924,10 +980,150 @@ pub async fn remove(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let e = load_one(&st, &ctx, id).await?;
+    if e.data.reversal.is_some() {
+        return Err(crate::ledger::already_reversed("purchase"));
+    }
+    if e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
+        return Err(filings::adjusting_entries_only("purchase"));
+    }
     crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
     crate::trash::move_to_trash(&st, &ctx, "expense", id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReverseIn {
+    /// `updated_at` of the version the reversal started from.
+    updated_at: Option<String>,
+    /// The corrected purchase, entered with the reversal.
+    replacement: Option<ExpenseIn>,
+}
+
+/// Reverses a posted purchase (docs/LEDGER.md "Corrections by adjusting entries"): it leaves the returns and reports,
+/// and the books keep its entries with their reversal, on the same dates. With a `replacement`, the corrected
+/// purchase is entered in the same transaction; each links to the other (`reversal.replaced_by`, `corrects`).
+async fn reverse(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(body): Input<ReverseIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let e = load_one(&st, &ctx, id).await?;
+    if e.data.reversal.is_some() {
+        return Err(crate::ledger::already_reversed("purchase"));
+    }
+    if e.approval.is_some() {
+        return Err(AppError::conflict("not_posted", "This purchase is not in the books: edit or delete it instead"));
+    }
+    if e.imported.is_some() {
+        return Err(AppError::conflict(
+            "opening_balance",
+            "This bill was brought over with the opening balances: correct it with a journal",
+        ));
+    }
+    crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
+    // shortcut: the bank line would stay matched to the reversed purchase; moving the match to the copy is left to
+    // the user (reset, then match the copy).
+    if crate::bank::linked_expenses(&st, &ctx).await?.contains(&id) {
+        return Err(AppError::conflict("reconciled", "A bank line is matched to this purchase: reset that line first"));
+    }
+    // The reversal is dated as the entries it reverses, a capital purchase's register entries included.
+    ensure_open(&st, &ctx, &e.data, None).await?;
+    if e.data.capitalize {
+        filings::ensure_unlocked_all(&st.db, ctx.id, crate::ledger::register_dates(&st, &ctx, &e).await?).await?;
+    }
+    let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
+    let replacement = match body.replacement {
+        Some(r) => Some(corrected(&st, &ctx, &e, r).await?),
+        None => None,
+    };
+    let file = match &replacement {
+        Some(_) => attachment(&st, &ctx, id).await?,
+        None => None,
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    // Landed costs took part of its cost into stock: they are cancelled first.
+    let out_of_books = StoredExpense { approval: Some("reversed".into()), ..e.clone() };
+    crate::assembly::ensure_cost_kept(&st, &ctx, &mut tx, &out_of_books).await?;
+    let copy = match replacement {
+        Some((data, date, approval, allow_duplicate)) => {
+            if !allow_duplicate {
+                ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
+            }
+            let file = file.as_ref().map(|(b, m)| (b.as_slice(), m.as_str()));
+            Some(insert_row(&mut tx, &ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?)
+        }
+        None => None,
+    };
+    let mut reversed = e.clone();
+    reversed.data.reversal = Some(crate::ledger::Reversal::now(&ctx, copy.as_ref().map(|c| c.id)));
+    crate::revisions::track(&mut tx, &ctx, "expenses", id, &reversed.data).await?;
+    reversed.updated_at = sqlx::query_scalar(
+        "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $4 AND deleted_at IS NULL AND approval IS NULL \
+         RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "expenses", id, &reversed.data))
+    .bind(version)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(changed)?;
+    tx.commit().await?;
+    let replaced_by = copy.as_ref().map(|c| c.id);
+    ctx.audit(&st.db, "expense.reversed", json!({ "expense_id": id, "replaced_by": replaced_by })).await;
+    if let Some(c) = &copy {
+        inserted(&st, &ctx, c).await;
+    }
+    let body =
+        json!({ "reversed": out(&reversed, false, false), "replacement": copy.as_ref().map(|c| out(c, false, false)) });
+    Ok((StatusCode::CREATED, Json(body)).into_response())
+}
+
+/// The corrected copy of `e` as a new purchase, checked as `create` checks one: `(data, date, approval,
+/// allow_duplicate)`. It keeps the bank account that paid `e` while the payment stays, and the supplier profile
+/// while the supplier does.
+async fn corrected(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+    body: ExpenseIn,
+) -> AppResult<(ExpenseData, Date, Option<String>, bool)> {
+    let mut data = body.data;
+    data.normalize();
+    data.fx_source = crate::fx::vat_rate(st, ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
+    let date = data.validate()?;
+    crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
+    data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
+    let same_supplier =
+        data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
+    data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
+    (data.reversal, data.corrects) = (None, Some(e.id));
+    ensure_open(st, ctx, &data, None).await?;
+    let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
+    Ok((data, date, approval, body.allow_duplicate))
+}
+
+/// The purchase's file and its type, decrypted.
+async fn attachment(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<(Vec<u8>, String)>> {
+    let r = sqlx::query(
+        "SELECT attachment_enc, attachment_type FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let (Some(enc), Some(mime)) =
+        (r.get::<Option<Vec<u8>>, _>("attachment_enc"), r.get::<Option<String>, _>("attachment_type"))
+    else {
+        return Ok(None);
+    };
+    Ok(Some((crypto::decrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), &enc)?.to_vec(), mime)))
 }
 
 /// Sniffs PNG/JPEG/WebP/PDF from magic bytes; anything else (including SVG) is refused.
@@ -994,20 +1190,7 @@ async fn get_attachment(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
-    let r = sqlx::query(
-        "SELECT attachment_enc, attachment_type FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
-    )
-    .bind(id)
-    .bind(ctx.id)
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(AppError::not_found)?;
-    let (Some(enc), Some(mime)) =
-        (r.get::<Option<Vec<u8>>, _>("attachment_enc"), r.get::<Option<String>, _>("attachment_type"))
-    else {
-        return Err(AppError::not_found());
-    };
-    let bytes = crypto::decrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), &enc)?.to_vec();
+    let (bytes, mime) = attachment(&st, &ctx, id).await?.ok_or_else(AppError::not_found)?;
     Ok((
         [
             (header::CONTENT_TYPE, mime),
@@ -1194,6 +1377,34 @@ mod tests {
         let mut other = ExpenseData { customs: "suspended".into(), customs_release: true, ..Default::default() };
         other.normalize();
         assert_eq!((other.customs.as_str(), other.customs_release), ("reverse_charge", false), "only imported goods");
+    }
+
+    #[test]
+    fn posted_leaves_out_what_does_not_post() {
+        let base = ExpenseData {
+            date: "2026-11-02".into(),
+            supplier_name: "DEWA".into(),
+            description: "Electricity".into(),
+            net_amount: d("100"),
+            vat_amount: d("5"),
+            ..Default::default()
+        };
+        let notes = ExpenseData {
+            notes: Some("Meter 42".into()),
+            private_percent: d("10"),
+            paid_at: Some("2026-11-05".into()),
+            net_amount: d("100.00"),
+            ..base.clone()
+        };
+        assert_eq!(base.posted(), notes.posted(), "notes, tags, payment; the same amount written otherwise");
+        for changed in [
+            ExpenseData { vat_amount: d("6"), ..base.clone() },
+            ExpenseData { category: "rent".into(), ..base.clone() },
+            ExpenseData { description: "Water".into(), ..base.clone() },
+            ExpenseData { supplier_trn: Some("100111222333003".into()), ..base.clone() },
+        ] {
+            assert_ne!(base.posted(), changed.posted());
+        }
     }
 
     #[test]

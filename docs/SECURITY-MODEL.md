@@ -75,7 +75,7 @@ flowchart TD
 | **A member is invited** | The DEK is encrypted with a key derived from a random 256-bit token. Only `SHA-256(token)` is stored. The token travels in the link's URL fragment (`/invite#token`), so it never appears in server logs or `Referer` headers. It is single-use and expires after 7 days. Accepting requires being signed in with the invited email address. |
 | **A member is revoked** | Their sealed DEK is deleted **and the company key is rotated in the same transaction**: a new DEK re-encrypts every record, is sealed to the remaining members and the recovery key, and pending invitations are dropped. A copy of the old DEK, for example from an old backup, no longer matches current data. |
 | **Key rotation races** | Writers lock the company row `FOR KEY SHARE` and verify the key version; rotation locks it `FOR UPDATE`. A request that unwrapped the old key gets `409 key_rotated` and retries. |
-| **Password change** | The user secret and TOTP secret are re-encrypted under the new KEK; other sessions are revoked. The old password's verifier moves to the password history (see [Passwords](#passwords)). |
+| **Password change** | The user secret and TOTP secret are re-encrypted under the new KEK; other sessions are revoked. The old password's verifier moves to the password history (see [Passwords](#passwords)). It also clears a change an owner or admin required. |
 | **Forgotten password** | The owner uses the company recovery key **and a code emailed to the account**: a new password and key pair are created, and the recovered companies are re-sealed. Every other membership of that user is marked *waiting for re-grant* until an owner or admin of that company re-grants it. The old TOTP and passkeys are removed, so the new session must enrol a new factor first. |
 
 ## Roles
@@ -285,6 +285,19 @@ data or keys.
   an account the invitee creates (or already has); no flow sets, imports or mails a password for
   someone else. "Change on first logon" therefore holds by construction: the first password is already
   the user's own. A reset or recovery is again chosen by the user.
+- **Change required at the next sign-in** (FTA checklist 2.14). An owner or admin can require a member
+  they manage (an owner anyone but themselves, an admin accountants, viewers, cashiers and employees) to
+  change their password, e.g. after a suspected compromise: **Team → Require password change**,
+  `POST /api/companies/:cid/members/:uid/require-password-change` (`team::require_password_change`), in
+  the company's audit log as `member.password_change_required`. It sets `users.password_change_required`
+  and ends every session of that user at once. A password is the account's, not the company's, so it
+  applies to all their companies. Until the user changes it, a session of theirs (after the password and
+  the second factor) reaches only `/api/me`, `/api/auth/logout` and `/api/auth/password`; anything else
+  answers `403 password_change_required` (`auth::authenticate`), and their API tokens, connectors and
+  messenger links answer the same (`integrations::open_token`). The change is the ordinary one: the
+  current password is proven, and the user's X25519 secret and TOTP secret are re-encrypted under the new
+  KEK, so company keys sealed to the user stay readable; other sessions end, and the flag clears in the
+  same `UPDATE`. A reset or a recovery clears it as well (the user chose a new password).
 - **Length and guessability** (NIST SP 800-63B §3.1.1.2: a minimum length, no composition rules, a
   blocklist instead): 12 to 256 characters, and not `too_common`: fewer than five different characters,
   part of a keyboard, alphabet or digit sequence, one of the most used base words (`password`,
