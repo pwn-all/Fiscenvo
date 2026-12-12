@@ -60,7 +60,8 @@ currency:
 - one line per **task and rate** (on `member_rate` projects also per member), in the order the work
   was first done, quantity in hours (2 decimals), unit `HUR`;
 - one line per selected expense at its net AED amount (converted at `exchange_rate` for non-AED
-  projects); supplier credit notes lower the project's cost but are not re-billed;
+  projects); supplier credit notes lower the project's cost but are not re-billed, nor are releases of
+  imported goods from a customs suspension (see Limits);
 - for fixed-fee projects, one line for `fixed_amount`.
 
 Lines carry the project's VAT category (with its exemption reason on an exempt `E` project) and
@@ -132,3 +133,6 @@ Projects are found by id, exact name or code, or a single partial match among ac
 - Draft invoices keep their lines when edited: removing a time line from a draft does not unbill the
   entries (delete the draft to release them).
 - Profitability uses each expense's net amount; non-recoverable VAT is not added to project cost.
+- Imported goods count once, as the ledger books them: on arrival (also under a customs suspension or in
+  a designated zone). Their release from the suspension books only the import VAT ([TAX-FILING.md](TAX-FILING.md#imported-goods)),
+  so a release tagged to a project is left out of it: not listed, not a cost, not re-billed (`422 expense_ids invalid`).

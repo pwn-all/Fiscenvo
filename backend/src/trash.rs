@@ -145,6 +145,9 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
                 "customer" => open_doc::<CustomerData>(&ctx.dek, "customers", id, &data)?.name,
                 "invoice" => {
                     let d: InvoiceDoc = open_doc(&ctx.dek, "invoices", id, &data)?;
+                    if crate::invoices::need_purchases(&ctx, &d.input.kind, false).is_err() {
+                        continue;
+                    }
                     format!("{} · {} {}", d.input.issue_date, d.input.currency, d.totals().tax_inclusive)
                 }
                 "expense" => {
@@ -189,6 +192,9 @@ pub async fn restore(
     let (_, restore) = sql(&kind)?;
     if !crate::access::kind_area(&kind).is_some_and(|a| ctx.reaches(a, true)) {
         return Err(crate::access::restricted());
+    }
+    if kind == "invoice" {
+        crate::invoices::need_purchases_of(&st, &ctx, id, true).await?;
     }
     if kind == "note" {
         // Only someone who may read a private note may bring it back.

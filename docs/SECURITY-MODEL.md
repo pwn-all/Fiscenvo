@@ -149,7 +149,10 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   open the member's context, so their tools follow.
 - **No leaks through shared views.** Whole-company copies (full backup and restore, CSV exports, the
   archive, migration), custom reports and management packs need every area visible. The trash, the
-  amendment history and the notification bell show only the areas the member reaches; the dashboard needs
+  amendment history and the notification bell show only the areas the member reaches (a self-billed
+  invoice is a purchase there too: it needs purchases as well as sales, to list, restore or read its
+  history); bank match suggestions list open invoices only with sales and expenses or expense claims only
+  with purchases (a view is enough), so the bank area alone shows neither; the dashboard needs
   sales and purchases, the FTA Audit File sales, purchases and accounting, the practice view's figures
   sales, purchases, tax and bank, a consolidation group accounting in every member, and a project (its
   invoices, expenses and profit) sales and purchases; time entries, the timer and the timesheet need only

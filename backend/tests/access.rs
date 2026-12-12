@@ -300,7 +300,7 @@ async fn access_per_area() {
     assert_eq!(omar.call("GET", &sb_path, None).await.0, StatusCode::OK);
     assert_eq!(omar.call("GET", &format!("{base}/invoices?kind=self_billed"), None).await.0, StatusCode::OK);
     assert!(restricted(omar.call("POST", &format!("{base}/invoices"), Some(self_billed.clone())).await));
-    assert!(restricted(omar.call("PUT", &sb_path, Some(self_billed)).await));
+    assert!(restricted(omar.call("PUT", &sb_path, Some(self_billed.clone())).await));
     assert!(restricted(omar.call("POST", &format!("{sb_path}/issue"), None).await));
     assert!(restricted(omar.call("DELETE", &sb_path, None).await));
 
@@ -324,12 +324,25 @@ async fn access_per_area() {
     };
     let rides = json!({ "date": "2026-11-15", "supplier_name": "Careem", "description": "Rides", "category": "travel",
                         "currency": "AED", "net_amount": "50", "vat_amount": "2.50", "treatment": "standard" });
-    assert!(restricted(omar.call("POST", &format!("{}/expense", line("Q1")), Some(rides)).await));
+    assert!(restricted(omar.call("POST", &format!("{}/expense", line("Q1")), Some(rides.clone())).await));
     let invoice = json!({ "kind": "invoice", "customer_id": customer_id, "issue_date": "2026-11-10", "currency": "AED",
         "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_price": "100", "tax_category": "S" }] });
     let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice)).await;
     let inv_id = inv["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &format!("{base}/invoices/{inv_id}/issue"), None).await;
+    // Suggestions list open invoices only to sales, expenses only to purchases (view is enough).
+    ceo.ok("POST", &format!("{base}/expenses"), Some(rides)).await;
+    let suggested = async |b: &mut Browser, r: &str| {
+        let s = b.ok("GET", &format!("{}/suggestions", line(r)), None).await;
+        s.as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "sales": "none", "purchases": "none" })))).await;
+    assert_eq!((suggested(&mut omar, "Q1").await, suggested(&mut omar, "Q2").await), (vec![], vec![]));
+    ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "sales": "view", "purchases": "view" })))).await;
+    assert_eq!(
+        (suggested(&mut omar, "Q1").await, suggested(&mut omar, "Q2").await),
+        (vec!["expense".into()], vec!["invoice".into()])
+    );
     let pay = json!({ "links": [{ "kind": "invoice", "id": inv_id }] });
     ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "sales": "view" })))).await;
     assert!(restricted(omar.call("POST", &format!("{}/match", line("Q2")), Some(pay.clone())).await));
@@ -347,6 +360,20 @@ async fn access_per_area() {
     assert!(restricted(omar.call("GET", &sb_path, None).await));
     assert!(restricted(omar.call("GET", &format!("{base}/invoices?kind=self_billed"), None).await));
     assert_eq!(omar.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
+    // ...and so are its amendments and, once trashed, its name and its restore.
+    let sb_id = sb["id"].as_str().unwrap();
+    let mut edited = ceo.ok("GET", &sb_path, None).await;
+    edited["lines"][0]["description"] = json!("Scrap and cable collection");
+    ceo.ok("PUT", &sb_path, Some(edited)).await;
+    let history = format!("{base}/history/invoices/{sb_id}");
+    assert_eq!(ceo.ok("GET", &history, None).await.as_array().unwrap().len(), 1);
+    assert!(restricted(omar.call("GET", &history, None).await));
+    assert_eq!(omar.call("GET", &format!("{base}/history/invoices/{inv_id}"), None).await.0, StatusCode::OK);
+    ceo.ok("DELETE", &sb_path, None).await;
+    assert!(ceo.ok("GET", &format!("{base}/trash"), None).await.to_string().contains(sb_id));
+    let trash = omar.ok("GET", &format!("{base}/trash"), None).await;
+    assert!(!trash.to_string().contains(sb_id) && !trash.as_array().unwrap().is_empty(), "{trash}");
+    assert!(restricted(omar.call("POST", &format!("{base}/trash/invoice/{sb_id}/restore"), None).await));
 
     // A token granted another company needs the settings area there too, as creating one there does.
     let profile = json!({ "legal_name": "Falcon Two LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2",

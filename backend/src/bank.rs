@@ -1145,7 +1145,16 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
     let matched = payout_lines(st, ctx).await?;
     let payouts =
         crate::marketplaces::payouts(st, ctx).await?.into_iter().filter(|p| !matched.contains_key(&p.id)).collect();
-    Ok(Book { invoices, expenses, claims, payouts })
+    let mut book = Book { invoices, expenses, claims, payouts };
+    // Only documents of the areas this member sees (`access.rs`): the bank area alone shows neither.
+    if !ctx.reaches(Area::Sales, false) {
+        book.invoices.clear();
+    }
+    if !ctx.reaches(Area::Purchases, false) {
+        book.expenses.clear();
+        book.claims.clear();
+    }
+    Ok(book)
 }
 
 /// What the supplier is paid, in the expense's currency: self-assessed VAT is owed to the FTA instead.
