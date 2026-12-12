@@ -62,7 +62,8 @@ for traceability; customers keep theirs in the import ledger below.
 
 ### Links between records
 
-Links are resolved by the other app's id first, then by name:
+Links are resolved by the other app's id first, then by name (a record exported without an id links by
+name only):
 
 - a person → their company (`AccountId`, `Associated Company IDs`, `COMPANY_ID`…, else the company name; a
   company named but not exported becomes a new business customer);
@@ -98,8 +99,9 @@ Every record brought over is remembered by its source id in `migration_records` 
 kinds `account`, `contact`, `deal`, `note`, `task`); rows without an id (Dynamics without its hidden
 column, some Kommo exports) are remembered by a fingerprint of their content. A second run, a run after
 more records were added in the other app, or an interrupted import brings nothing twice: those records
-count as "already imported". A record deleted here is not brought back. Changes made in the other app to
-a record already imported are not carried over: the import adds, it does not synchronise.
+count as "already imported". A record that appears twice in one import (overlapping export files) comes
+over once, in the dry run and the import alike. A record deleted here is not brought back. Changes made in
+the other app to a record already imported are not carried over: the import adds, it does not synchronise.
 
 Customers matched to ones you already had are not changed. The import writes everything in one database
 transaction, and one import runs per company at a time (`409 busy`).
@@ -114,7 +116,8 @@ transaction, and one import runs per company at a time (`409 busy`).
 - Signed-in sessions only: API tokens, AI connectors and messenger links get `403`.
 - Tokens, API keys, the Bitrix24 webhook URL and the Salesforce consumer secret, access and refresh tokens
   and PKCE verifier are sealed with the company key in `crm_imports` (AAD `crm_imports:id`), covered by key
-  rotation and left out of backups. They are deleted when the read finishes or fails; the data read is
+  rotation and left out of backups. They are deleted when the read finishes or fails (a read that cannot be
+  saved because the company key was rotated meanwhile deletes the whole connection); the data read is
   deleted when it is imported; every row is deleted after 24 hours whatever its state.
 - Hosts the user types are held to the vendor's own domains: `*.pipedrive.com`, `*.myfreshworks.com` /
   `*.freshsales.io`, `*.kommo.com` / `*.amocrm.ru` / `*.amocrm.com`, Bitrix24's cloud domains

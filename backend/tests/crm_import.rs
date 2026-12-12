@@ -367,6 +367,44 @@ async fn file_imports_from_every_app() {
         "lead",
         "an unknown stage goes to the first open one"
     );
+
+    // An export without ids links by name only: an empty id is no link to the last id-less record.
+    let no_ids = json!({
+        "accounts": [{ "name": "Alpha Trading LLC" }, { "name": "Beta Trading LLC" }],
+        "contacts": [{ "name": "Rami Aziz", "account_name": "Alpha Trading LLC" }],
+        "deals": [{ "title": "Alpha deal", "account_name": "Alpha Trading LLC" }, { "title": "Beta deal", "account_name": "Beta Trading LLC" }],
+        "notes": [{ "body": "Floating note" }]
+    });
+    let done = ceo
+        .ok("POST", &format!("{base}/crm/import"), Some(json!({ "source": "other", "bundle": no_ids })))
+        .await["result"]
+        .clone();
+    assert_eq!(counts(&done), [2, 1, 2, 0, 0], "the unlinked note stays out: {done}");
+    let deals = ceo.ok("GET", &format!("{base}/crm/deals"), None).await;
+    assert_eq!(by(&deals, "title", "Alpha deal")["customer_name"], "Alpha Trading LLC");
+    let customers = ceo.ok("GET", &format!("{base}/customers"), None).await;
+    let alpha = by(&customers, "name", "Alpha Trading LLC")["id"].as_str().unwrap().to_string();
+    let timeline = ceo.ok("GET", &format!("{base}/customers/{alpha}/timeline"), None).await;
+    assert!(timeline.to_string().contains("Contact: Rami Aziz"), "{timeline}");
+
+    // Two overlapping files in one bundle: each record comes over once, in the dry run and the import.
+    let row = |v: Value| json!([v.clone(), v]);
+    let overlap = json!({
+        "accounts": row(json!({ "id": "a1", "name": "Gamma LLC" })),
+        "contacts": row(json!({ "id": "c1", "name": "Huda Nasser", "account": "a1" })),
+        "deals": row(json!({ "id": "d1", "title": "Gamma deal", "account": "a1" })),
+        "notes": row(json!({ "id": "n1", "body": "Call notes", "deal": "d1" })),
+        "tasks": row(json!({ "id": "t1", "subject": "Follow up", "deal": "d1" }))
+    });
+    let body = |dry: bool| json!({ "source": "other", "bundle": overlap, "dry_run": dry });
+    let report = ceo.ok("POST", &format!("{base}/crm/import"), Some(body(true))).await["report"].clone();
+    assert_eq!(counts(&report["counts"]), [1, 1, 1, 1, 1], "{report}");
+    let done = ceo.ok("POST", &format!("{base}/crm/import"), Some(body(false))).await["result"].clone();
+    assert_eq!(counts(&done), [1, 1, 1, 1, 1], "{done}");
+    let deals = ceo.ok("GET", &format!("{base}/crm/deals"), None).await;
+    assert_eq!(deals.as_array().unwrap().iter().filter(|d| d["title"] == "Gamma deal").count(), 1);
+    let tasks = ceo.ok("GET", &format!("{base}/crm/tasks?scope=all&include_done=true"), None).await;
+    assert_eq!(tasks.as_array().unwrap().len(), 1, "{tasks}");
 }
 
 // ---------------------------------------------------------------------------
@@ -428,6 +466,11 @@ async fn fake(State(f): State<Arc<Fake>>, uri: Uri, headers: HeaderMap, body: By
     let rows = |key: &str, v: Value| json!({ key: v });
 
     if let Some(p) = path.strip_prefix("/hubspot/crm/v3") {
+        if auth == "Bearer pat-slow" {
+            // Slow enough for the test to rotate the company key while the read runs.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            return refuse(StatusCode::UNAUTHORIZED);
+        }
         if auth != "Bearer pat-test" {
             return refuse(StatusCode::UNAUTHORIZED);
         }
@@ -984,4 +1027,27 @@ async fn api_connections() {
     let blocked = wait(&mut ceo2, &base, &id).await;
     assert_eq!(blocked["status"], "failed");
     assert!(blocked["error"].as_str().unwrap().contains("residency"), "{blocked}");
+
+    // The company key is rotated while a read runs: the result cannot be saved, so the connection is
+    // deleted rather than left with its re-sealed token until it expires.
+    let id = ceo
+        .ok("POST", &format!("{base}/crm/import/connect"), Some(json!({ "source": "hubspot", "token": "pat-slow" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    let mut left = Some("fetching".to_string());
+    for _ in 0..50 {
+        left = sqlx::query_scalar("SELECT status FROM crm_imports WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+        if left.as_deref() != Some("fetching") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(left, None, "a connection that could not be saved keeps no credentials");
 }

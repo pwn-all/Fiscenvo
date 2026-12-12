@@ -418,12 +418,9 @@ fn read_in_background(st: AppState, ctx: CompanyCtx, mut job: Job) {
             Err(e) => fail(&st, &ctx, &mut job, &e).await,
         }
         if let Err(e) = save_job(&st, &ctx, &job).await {
-            // Typically the company key was rotated meanwhile: the copy read is dropped.
+            // Typically the company key was rotated meanwhile: the job goes, with the credentials still sealed in it.
             tracing::warn!("crm import {} could not be saved: {e:?}", job.id);
-            let _ = sqlx::query("UPDATE crm_imports SET status = 'failed', updated_at = now() WHERE id = $1")
-                .bind(job.id)
-                .execute(&st.db)
-                .await;
+            let _ = sqlx::query("DELETE FROM crm_imports WHERE id = $1").bind(job.id).execute(&st.db).await;
         }
     });
 }
@@ -670,6 +667,11 @@ impl Builder {
     fn recorded(&self, kind: &str, key: &str) -> Option<Option<Uuid>> {
         self.done.get(&(kind.to_string(), key.to_string())).map(|t| Some(*t).filter(|t| self.live.contains(t)))
     }
+    /// Planned in this run: the same source key again (overlapping export files) counts as already there.
+    fn remember(&mut self, kind: &'static str, key: String, target: Uuid) {
+        self.done.insert((kind.to_string(), key.clone()), target);
+        self.records.push((kind, key, target));
+    }
     /// An existing customer with the same TRN or name, or a new one.
     fn customer(&mut self, d: CustomerData) -> Uuid {
         if let Some(id) = self.index.find(&d) {
@@ -708,23 +710,13 @@ impl Builder {
         Some(id.trim()).filter(|i| !i.is_empty()).and_then(|i| self.recorded(kind, i)).flatten()
     }
     fn account(&self, id: &str, name: &str) -> Option<Uuid> {
-        self.accounts
-            .get(id.trim())
-            .copied()
-            .or_else(|| self.prior("account", id))
-            .or_else(|| self.account_names.get(name))
+        by_id(&self.accounts, id).or_else(|| self.prior("account", id)).or_else(|| self.account_names.get(name))
     }
     fn contact(&self, id: &str, name: &str) -> Option<Uuid> {
-        self.contacts
-            .get(id.trim())
-            .copied()
-            .or_else(|| self.prior("contact", id))
-            .or_else(|| self.contact_names.get(name))
+        by_id(&self.contacts, id).or_else(|| self.prior("contact", id)).or_else(|| self.contact_names.get(name))
     }
     fn deal(&self, id: &str, name: &str) -> Option<(Uuid, Option<Uuid>)> {
-        self.deals
-            .get(id.trim())
-            .copied()
+        by_id(&self.deals, id)
             .or_else(|| self.prior("deal", id).map(|d| (d, self.deal_customer.get(&d).copied().flatten())))
             .or_else(|| self.deal_names.get(name))
     }
@@ -732,6 +724,11 @@ impl Builder {
     fn source(&self, kind: &str, key: &str) -> Option<String> {
         Some(format!("{}:{kind}:{key}", &self.tag[4..]))
     }
+}
+
+/// A record planned in this run, by the other app's id; rows without one (filed under "") link by name only.
+fn by_id<T: Copy>(map: &HashMap<String, T>, id: &str) -> Option<T> {
+    Some(id.trim()).filter(|i| !i.is_empty()).and_then(|i| map.get(i)).copied()
 }
 
 /// The other app's id, or a fingerprint of the row when the export has no ids (a second run of the
@@ -1187,7 +1184,7 @@ async fn plan(
         let id = x.customer(d);
         x.accounts.insert(a.id.trim().to_string(), id);
         x.account_names.add(&a.name, id);
-        x.records.push(("account", k, id));
+        x.remember("account", k, id);
     }
 
     // Contacts: a person at a company is a note on its timeline (and fills its email and phone when
@@ -1272,7 +1269,7 @@ async fn plan(
             }
         };
         register(&mut x, id);
-        x.records.push(("contact", k, id));
+        x.remember("contact", k, id);
     }
 
     // Deals.
@@ -1343,7 +1340,7 @@ async fn plan(
         };
         x.deals.insert(d.id.trim().to_string(), (id, customer));
         x.deal_names.add(&title, (id, customer));
-        x.records.push(("deal", k, id));
+        x.remember("deal", k, id);
         x.count("deals");
         deals.push((id, data, created));
     }
@@ -1411,7 +1408,7 @@ async fn plan(
                 author: name_of(author),
                 source: x.source(record, &k),
             };
-            x.records.push((record, k, id));
+            x.remember(record, k, id);
             x.count("notes");
             notes.push((id, data, when(&a.date).unwrap_or(now)));
         } else {
@@ -1431,7 +1428,7 @@ async fn plan(
                 deal_id: deal.map(|d| d.0),
                 source: x.source(record, &k),
             };
-            x.records.push((record, k, id));
+            x.remember(record, k, id);
             x.count("tasks");
             tasks.push((id, data, owner(&a.owner).unwrap_or(me), day(&a.date), a.done));
         }
