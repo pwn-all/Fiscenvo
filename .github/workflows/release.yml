@@ -205,7 +205,7 @@ jobs:
           name: fiscenvo-${{ needs.identity.outputs.label }}
           path: dist/*
       - if: github.event_name == 'push'
-        uses: sigstore/cosign-installer@v4
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4 (no moving v4 tag)
       # No long-lived key: the signature is bound to this repository, this workflow and this tag, and is
       # recorded in the public Rekor transparency log.
       - name: Sign the checksums
