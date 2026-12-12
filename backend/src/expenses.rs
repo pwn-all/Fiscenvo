@@ -1043,6 +1043,7 @@ async fn reverse(
     ensure_open(&st, &ctx, &e.data, None).await?;
     if e.data.capitalize {
         filings::ensure_unlocked_all(&st.db, ctx.id, crate::ledger::register_dates(&st, &ctx, &e).await?).await?;
+        crate::ledger::ensure_scheme_kept(&st, &ctx, id, None).await?;
     }
     let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
     let replacement = match body.replacement {

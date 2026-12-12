@@ -659,3 +659,85 @@ async fn a_return_reads_only_the_purchases_its_rules_need() {
     let w = &f["vat"]["recovery"]["annual"];
     assert_eq!([&w["percent"], &w["recovered"], &w["adjustment"]].map(n), ["50", "50", "0"]);
 }
+
+/// Marks the VAT period `start..=end` filed (the period lock reads only these columns).
+async fn file_vat(base: &str, start: &str, end: &str) {
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO filings (company_id, kind, period_start, period_end, due_date, status, data) \
+         VALUES ($1::uuid, 'vat', $2::date, $3::date, $3::date, 'filed', '\\x00')",
+    )
+    .bind(base.rsplit('/').next().unwrap())
+    .bind(start)
+    .bind(end)
+    .execute(&db)
+    .await
+    .unwrap();
+}
+
+/// A manual asset added by hand under the scheme, not depreciated (residual value = cost), adjusted from year 2.
+fn scheme_asset(name: &str, scheme: Value) -> Value {
+    json!({ "name": name, "acquired": "2023-05-10", "cost": "6000000", "residual": "6000000", "useful_life_months": 120,
+            "paid_from": "1010", "capital_scheme": scheme })
+}
+
+/// Under "corrections by adjusting entries only", a change of use and the first disposal's treatment of a scheme asset
+/// are not corrections; a recorded treatment is.
+#[tokio::test]
+async fn scheme_asset_under_adjusting_entries_only() {
+    let Some((mut b, base)) = setup().await else { return };
+    let capital = json!({ "category": "other", "capitalize": true, "useful_life_months": 300 });
+    let building = post(&mut b, &base, purchase("2023-05-10", "20000000", "1000000", "taxable", capital)).await;
+    let asset = format!("{base}/ledger/fixed-assets/{building}");
+    let scheme = |uses: Value, disposal: Option<&str>| json!({ "building": true, "uses": uses, "disposal": disposal });
+    b.ok("PUT", &asset, Some(json!({ "capital_scheme": scheme(json!([]), None) }))).await;
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
+
+    let uses = json!([{ "year": 4, "attribution": "exempt" }]);
+    b.ok("PUT", &asset, Some(json!({ "capital_scheme": scheme(uses.clone(), None) }))).await;
+    let sold = |how: &str| json!({ "disposed": "2026-05-20", "proceeds": "18000000", "capital_scheme": scheme(uses.clone(), Some(how)) });
+    b.ok("PUT", &asset, Some(sold("exempt"))).await;
+    let (status, err) = b.call("PUT", &asset, Some(sold("taxable"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("adjusting_entries_only")));
+}
+
+/// Reversing a scheme asset whose adjustment is in a filed return is refused, though none of its own entries is there.
+#[tokio::test]
+async fn reversing_a_scheme_asset_keeps_filed_adjustments() {
+    let Some((mut b, base)) = setup().await else { return };
+    let exempt_from_2 =
+        json!({ "input_tax": "300000", "initial_percent": "100", "uses": [{ "year": 2, "attribution": "exempt" }] });
+    let id =
+        b.ok("POST", &format!("{base}/ledger/fixed-assets"), Some(scheme_asset("Works", exempt_from_2))).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    // A capitalised purchase too, not depreciated either.
+    let capital = json!({ "category": "other", "capitalize": true, "useful_life_months": 300 });
+    let building = post(&mut b, &base, purchase("2023-05-10", "20000000", "1000000", "taxable", capital)).await;
+    let overlay = json!({ "residual": "20000000", "capital_scheme": { "building": true, "uses": [{ "year": 2, "attribution": "exempt" }] } });
+    b.ok("PUT", &format!("{base}/ledger/fixed-assets/{building}"), Some(overlay)).await;
+    // Year 2 (April 2024 to March 2025) is reported in the return from 1 April 2025, now filed.
+    file_vat(&base, "2025-04-01", "2025-06-30").await;
+    for path in [format!("{base}/ledger/fixed-assets/{id}/reverse"), format!("{base}/expenses/{building}/reverse")] {
+        let (status, err) = b.call("POST", &path, Some(json!({}))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{path}");
+    }
+}
+
+/// Two assets with the same adjustment on the same day: taking one out of the scheme changes a filed return.
+#[tokio::test]
+async fn identical_scheme_adjustments_count_each() {
+    let Some((mut b, base)) = setup().await else { return };
+    let taxable_from_2 =
+        json!({ "input_tax": "500000", "initial_percent": "40", "uses": [{ "year": 2, "attribution": "taxable" }] });
+    let assets = format!("{base}/ledger/fixed-assets");
+    b.ok("POST", &assets, Some(scheme_asset("Crane A", taxable_from_2.clone()))).await;
+    let second =
+        b.ok("POST", &assets, Some(scheme_asset("Crane B", taxable_from_2))).await["id"].as_str().unwrap().to_string();
+    file_vat(&base, "2025-04-01", "2025-06-30").await;
+    let mut plain = scheme_asset("Crane B", Value::Null);
+    plain.as_object_mut().unwrap().remove("capital_scheme");
+    let (status, err) = b.call("PUT", &format!("{assets}/{second}"), Some(plain)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+}

@@ -422,6 +422,12 @@ impl Reversal {
     pub fn now(ctx: &CompanyCtx, replaced_by: Option<Uuid>) -> Self {
         Self { at: crate::rfc3339(time::OffsetDateTime::now_utc()), by: ctx.auth.user_id, replaced_by }
     }
+
+    /// The day it was reversed, in the UAE.
+    fn on(&self) -> Option<Date> {
+        let at = time::OffsetDateTime::parse(&self.at, &time::format_description::well_known::Rfc3339).ok()?;
+        Some(at.to_offset(time::macros::offset!(+4)).date())
+    }
 }
 
 /// `409 already_reversed`.
@@ -1047,7 +1053,8 @@ async fn ensure_recovery_unlocked(
     let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(()) };
     let s = crate::recovery::load(st, ctx).await?;
     let invoices: Vec<Stored> = invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect();
-    let entries = |register: &[Asset]| -> std::collections::BTreeSet<(Date, String)> {
+    // Counted: two assets' identical adjustments on one day are two entries.
+    let entries = |register: &[Asset]| -> BTreeMap<(Date, String), usize> {
         let (disposals, capital) = (disposals(register), capital(register, expenses));
         let docs = crate::recovery::Docs {
             invoices: invoices.iter().collect(),
@@ -1055,11 +1062,32 @@ async fn ensure_recovery_unlocked(
             disposals: &disposals,
             capital: &capital,
         };
-        let postings = crate::recovery::postings(&s, &cal, &docs, crate::filings::today());
-        postings.into_iter().map(|p| (p.date, format!("{:?}", p.lines))).collect()
+        let mut out = BTreeMap::new();
+        for p in crate::recovery::postings(&s, &cal, &docs, crate::filings::today()) {
+            *out.entry((p.date, format!("{:?}", p.lines))).or_insert(0) += 1;
+        }
+        out
     };
     let (old, new) = (entries(before), entries(after));
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, old.symmetric_difference(&new).map(|e| e.0)).await
+    let changed: Vec<Date> = old.keys().chain(new.keys()).filter(|k| old.get(*k) != new.get(*k)).map(|k| k.0).collect();
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed).await
+}
+
+/// `ensure_recovery_unlocked` for taking the register entry `id` out (a reversal), `replacement` entered in its place.
+pub(crate) async fn ensure_scheme_kept(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    replacement: Option<Asset>,
+) -> AppResult<()> {
+    let expenses = expenses::load_range(st, ctx, None, None).await?;
+    let register = assets(&load_assets(st, ctx).await?, &expenses);
+    let schemed = |a: &Asset| a.capital_scheme.is_some();
+    if !register.iter().any(|a| a.id == id && schemed(a)) && !replacement.as_ref().is_some_and(schemed) {
+        return Ok(());
+    }
+    let after: Vec<Asset> = register.iter().filter(|a| a.id != id).cloned().chain(replacement).collect();
+    ensure_recovery_unlocked(st, ctx, &expenses, &register, &after).await
 }
 
 /// The register: manual assets plus every capitalised expense (with its overlay, if any).
@@ -1116,12 +1144,20 @@ pub(crate) async fn register_dates(st: &AppState, ctx: &CompanyCtx, e: &StoredEx
 /// disposal: only its notes change, and a disposal is recorded once (docs/LEDGER.md).
 fn posted_changed(before: &Asset, after: &Asset) -> bool {
     let recorded = before.disposed.is_some();
+    // Under the capital assets scheme a change of use and the first disposal's treatment record what happens next
+    // (Executive Regulation Art. 58(6), (12)), not a correction; the period locks still guard them.
+    let treated = recorded && before.capital_scheme.as_ref().is_some_and(|c| c.disposal.is_some());
     let keep = |a: &Asset| Asset {
         notes: None,
         cost: a.cost.normalize(),
         residual: a.residual.normalize(),
         disposed: a.disposed.filter(|_| recorded),
         proceeds: if recorded { a.proceeds.normalize() } else { Decimal::ZERO },
+        capital_scheme: a.capital_scheme.clone().map(|c| crate::recovery::CapitalScheme {
+            uses: Vec::new(),
+            disposal: c.disposal.filter(|_| treated),
+            ..c
+        }),
         ..a.clone()
     };
     json!(keep(before)) != json!(keep(after))
@@ -1319,7 +1355,11 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     let register = assets(&src.assets, &src.expenses);
     out.extend(register.iter().flat_map(|a| asset_postings(a, basis)));
     let reversed = reversed_assets(&src.assets, &src.reversed);
-    out.extend(reversed.iter().flat_map(|a| with_reversal(asset_postings(a, basis))));
+    // Nothing after the reversal: a reversed asset is not depreciated for the months it is out of the register.
+    out.extend(reversed.iter().flat_map(|a| {
+        let until = a.reversal.as_ref().and_then(Reversal::on);
+        with_reversal(asset_postings(a, basis).into_iter().filter(|p| until.is_none_or(|u| p.date <= u)).collect())
+    }));
     out.extend(src.journals.iter().filter_map(journal_posting));
     out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
     if let Some((cal, s)) = src.recovery.as_deref() {
@@ -2222,7 +2262,7 @@ fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal, &
     }
     e.opt_text("notes", &a.notes, 1000);
     if let Some(c) = &a.capital_scheme {
-        c.validate(&mut e, acquired, linked.map(|l| l.2), a.disposed.is_some());
+        c.validate(&mut e, acquired, linked.map(|l| l.2), a.disposed.as_deref());
     }
     e.finish()
 }
@@ -2306,6 +2346,19 @@ async fn update_asset(
     }
     let before = stored.iter().find(|s| s.id == row_id).map(|s| &s.data);
     let mut tx = ctx.begin(&st.db).await?;
+    // Read again under the row lock: a reversal committed since the read above is not undone by this write.
+    if expense_id.is_none() {
+        let sealed: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM fixed_assets WHERE id = $1 AND company_id = $2 FOR UPDATE")
+                .bind(row_id)
+                .bind(ctx.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let now: AssetData = open_doc(&ctx.dek, "fixed_assets", row_id, &sealed)?;
+        if now.reversal.is_some() {
+            return Err(already_reversed("asset"));
+        }
+    }
     // Under the asset id the register shows (the expense id for a capitalised expense).
     crate::revisions::record(&mut tx, &ctx, "fixed_assets", id, before, &a).await?;
     sqlx::query(
@@ -2363,6 +2416,9 @@ async fn reverse_asset(
         None => None,
     };
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
+    // Its capital assets scheme adjustments, and the replacement's, may sit in a closed period of their own.
+    let entered = replacement.as_ref().and_then(|(rid, r)| manual_asset(*rid, r));
+    ensure_scheme_kept(&st, &ctx, id, entered).await?;
     let mut tx = ctx.begin(&st.db).await?;
     // Read again under the row lock: a second reversal at once finds this one.
     let sealed: Vec<u8> =
@@ -3360,6 +3416,27 @@ mod tests {
         };
         assert_eq!(revenue("2900000"), (d("2960000"), d("2960000"), ct::Basis::Cash));
         assert_eq!(revenue("2950000"), (d("3010000"), d("3010000"), ct::Basis::Accrual), "over AED 3m");
+    }
+
+    /// A reversed asset posts nothing after its reversal: no depreciation (and its reversal) for the months after.
+    #[test]
+    fn a_reversed_asset_is_not_depreciated_after_its_reversal() {
+        let id = Uuid::now_v7();
+        let data = AssetData {
+            name: "Laptop".into(),
+            acquired: "2026-01-15".into(),
+            cost: d("3600"),
+            useful_life_months: 36,
+            paid_from: acct::BANK.into(),
+            // 10 February 2026 in the UAE.
+            reversal: Some(Reversal { at: "2026-02-09T21:00:00Z".into(), by: Uuid::nil(), replaced_by: None }),
+            ..Default::default()
+        };
+        let src = Sources { assets: vec![StoredAsset { id, expense_id: None, data }], ..sources_of(vec![], vec![]) };
+        let dates: Vec<Date> =
+            derive(&src, Basis::Accrual).iter().filter(|p| p.source_id == Some(id)).map(|p| p.date).collect();
+        // The acquisition and January's depreciation, each with its reversal.
+        assert_eq!(dates, [day("2026-01-15"), day("2026-01-15"), day("2026-01-31"), day("2026-01-31")]);
     }
 
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {

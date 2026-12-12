@@ -248,8 +248,10 @@ While it is on:
   Invoice payments and applied credit are recorded and removed as before.
 - **Drafts** stay editable and deletable: purchases waiting for approval or rejected are not in the books.
 - **A fixed asset** keeps its acquisition (date, cost, account paid from) and depreciation (residual value,
-  useful life) and its name; a disposal is recorded once and then kept; notes stay editable. A capitalised
-  purchase's asset is corrected through the purchase.
+  useful life) and its name; a disposal is recorded once and then kept; notes stay editable. Under the VAT
+  capital assets scheme its changes of use and the first disposal's treatment stay open too: they record what
+  happens next, not a correction (the period locks still apply). A capitalised purchase's asset is corrected
+  through the purchase.
 
 The correction is **Reverse and re-enter** (also available with the setting off). `POST
 /expenses/:id/reverse` with the corrected purchase as `replacement`, in one transaction: the purchase leaves
@@ -263,9 +265,10 @@ link both ways: `reversal: { at, by, replaced_by }` on the original (also in its
 copy; the audit log has `expense.reversed`. Without `replacement` it is the reversal alone (what a deletion
 was). A reversed purchase is never edited, deleted or reversed again (`409 already_reversed`). A reversed
 capital purchase leaves the register; its acquisition, depreciation and disposal stay in the ledger with their
-reversal. Manual fixed assets have the same action (`POST /fixed-assets/:id/reverse`). A journal is reversed and
+reversal, up to the day of the reversal (it is not depreciated after it). Manual fixed assets have the same action (`POST /fixed-assets/:id/reverse`). A journal is reversed and
 entered again ([Journals](#journals)). Every entry of the reversal must be in an open period
-(`409 period_locked`); a closed period is corrected by an entry dated in an open one.
+(`409 period_locked`), and so must the capital assets scheme adjustments the reversal takes away; a closed period
+is corrected by an entry dated in an open one.
 
 Not reversed so, and why: a purchase matched to a bank line (`409 reconciled`: reset the line, reverse and
 re-enter, match the copy), one booked from an approved expense claim (`409 claim_expense`: the claim fixes
@@ -337,7 +340,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
 | GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
 | POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes?, capital_scheme? }` |
-| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes`, `capital_scheme` apply. `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes and a first disposal |
+| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes`, `capital_scheme` apply. `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes, a first disposal (with its capital assets scheme treatment) and the scheme's changes of use |
 | POST | `/fixed-assets/:id/reverse` | accountant | `{ replacement?: { name, acquired, cost, … } }` → `201 { id, replaced_by }`: a manual asset leaves the register, its entries stay with their reversal; the replacement is entered in the same transaction. `409 from_purchase` (reverse the purchase), `already_reversed`, `period_locked` |
 
 `capital_scheme` (the VAT capital assets scheme, [TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)): `{ building,
