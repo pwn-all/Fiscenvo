@@ -6118,7 +6118,9 @@ export const es: Record<string, string> = {
   "onb.continue": "Continuar con la configuración",
   "onb.hide": "Ocultar",
   "onb.hidden": "Oculto. Todos los servicios se encuentran en «Configuración».",
-  "pos.no_terminal": "No hay ningún terminal de tarjetas conectado, por lo que la tarjeta se registra manualmente. Un complemento de terminal (Adyen Terminal) envía el importe al terminal y registra su respuesta.",
+  "pos.no_terminal":
+    "No hay ningún terminal de tarjetas conectado, por lo que la tarjeta se registra manualmente. Un complemento de terminal (Adyen Terminal) envía el importe al terminal y registra su respuesta.",
   "pos.no_terminal_link": "Configuración → Complementos",
-  "err.bridge_changed": "El puente bancario ha cambiado mientras se realizaba la conexión. Vuelva a conectarse.",
+  "err.bridge_changed":
+    "El puente bancario ha cambiado mientras se realizaba la conexión. Vuelva a conectarse.",
 };
