@@ -447,11 +447,15 @@
 
 					{#if inv.kind === 'invoice'}
 						{@const link = inv.online_payment?.active ? inv.online_payment : null}
-						<!-- A paid invoice has nothing left to pay online; its link shows again if something becomes due. -->
-						{#if Number(inv.totals.due) > 0}
+						{@const paid = Number(inv.totals.due) <= 0}
+						{#if link || !paid}
 							<section class="card stack tight">
 								<h2>{t('olp.title')}</h2>
-								{#if link}
+								{#if link && paid}
+									<!-- Nothing left to pay online: only revoking a link already shared stays. -->
+									<p class="small muted">{t('olp.paid_hint')}</p>
+									{#if canWrite()}<div class="row"><button class="btn sm ghost danger" onclick={deactivateLink} disabled={!!busy}>{t('olp.deactivate')}</button></div>{/if}
+								{:else if link}
 									<input class="mono" readonly value={link.url} dir="ltr" aria-label={t('olp.title')} onfocus={(e) => e.currentTarget.select()} />
 									<div class="row wrap">
 										<button class="btn sm" onclick={() => copyLink(link.url)}><Icon name="copy" size={16} />{t('common.copy')}</button>

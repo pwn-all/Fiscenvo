@@ -1049,6 +1049,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'olp.open': "فتح",
 	'olp.share': "مشاركة",
 	'olp.deactivate': "إيقاف",
+	'olp.paid_hint': "هذه الفاتورة مدفوعة، لذا فإن رابط الدفع الخاص بها يشير إلى ذلك فقط. قم بإلغاء تنشيطه إذا لم يكن من المفترض أن تظهر الفاتورة بعد الآن.",
 	'olp.deactivate_title': "إيقاف رابط الدفع؟",
 	'olp.deactivate_body': "لن يتمكن العميل من الدفع عبر هذا الرابط بعد الآن.",
 	'olp.deactivated': "تم إيقاف رابط الدفع",

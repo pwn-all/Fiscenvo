@@ -1047,6 +1047,7 @@ export const en = {
 	'olp.open': "Open",
 	'olp.share': "Share",
 	'olp.deactivate': "Deactivate",
+	'olp.paid_hint': "This invoice is paid, so its payment link only says so. Deactivate it if it should not show the invoice any more.",
 	'olp.deactivate_title': "Deactivate the payment link?",
 	'olp.deactivate_body': "The customer will no longer be able to pay with this link.",
 	'olp.deactivated': "Payment link deactivated",

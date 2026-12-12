@@ -6125,4 +6125,6 @@ export const es: Record<string, string> = {
     "El puente bancario ha cambiado mientras se realizaba la conexión. Vuelva a conectarse.",
   "err.overpayment_refunded":
     "Este pago no se puede eliminar: parte del importe abonado en esta factura se ha reembolsado al cliente por haber pagado de más.",
+  "olp.paid_hint":
+    "Esta factura está pagada, por lo que su enlace de pago solo indica eso. Desactívelo si no desea que la factura siga apareciendo.",
 };
