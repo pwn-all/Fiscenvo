@@ -455,11 +455,15 @@ impl CapitalScheme {
 
     /// Field errors under `capital_scheme.*`; W and X are required without a purchase to take them from (`purchase`:
     /// its use), X also for a purchase used for both.
-    pub fn validate(&self, e: &mut Errors, acquired: Option<Date>, purchase: Option<&str>, disposed: bool) {
+    pub fn validate(&self, e: &mut Errors, acquired: Option<Date>, purchase: Option<&str>, disposed: Option<&str>) {
         if let Some(f) = &self.first_use {
             match (v::parse_date(f), acquired) {
                 (None, _) => e.add("capital_scheme.first_use", "invalid_date"),
                 (Some(f), Some(a)) if f < a => e.add("capital_scheme.first_use", "out_of_range"),
+                // First used after it was disposed of: every year of the scheme would count as after the disposal.
+                (Some(f), _) if disposed.and_then(v::parse_date).is_some_and(|d| f > d) => {
+                    e.add("capital_scheme.first_use", "out_of_range")
+                }
                 _ => {}
             }
         }
@@ -486,7 +490,7 @@ impl CapitalScheme {
             }
         }
         match self.disposal.as_deref() {
-            None if disposed => e.add("capital_scheme.disposal", "required"),
+            None if disposed.is_some() => e.add("capital_scheme.disposal", "required"),
             Some(d) if !DISPOSALS.contains(&d) => e.add("capital_scheme.disposal", "invalid"),
             _ => {}
         }
@@ -1413,6 +1417,36 @@ mod tests {
             ..s
         };
         assert_eq!(annual(&full, &cal, &docs, year).unwrap().actual_use.unwrap().adjustment, d("0.00"));
+    }
+
+    #[test]
+    fn first_use_after_the_disposal_is_refused() {
+        let c = CapitalScheme {
+            first_use: Some("2026-06-01".into()),
+            disposal: Some("exempt".into()),
+            ..Default::default()
+        };
+        let check = |disposed: &str| {
+            let mut e = Errors::default();
+            c.validate(&mut e, Some(day("2026-01-10")), Some("taxable"), Some(disposed));
+            e.0
+        };
+        assert_eq!(check("2026-05-20"), [("capital_scheme.first_use".to_string(), "out_of_range")]);
+        assert!(check("2026-06-01").is_empty());
+    }
+
+    /// Early year ends stored in any order: the latest one before the day starts its year, the earliest on or after
+    /// it ends the year.
+    #[test]
+    fn year_ends_in_any_order() {
+        let q = cal(3, "2026-01-01"); // tax years April to March
+        let end = |date: &str| YearEnd { date: date.into(), reason: "fta".into() };
+        for year_ends in [vec![end("2026-06-30"), end("2026-09-30")], vec![end("2026-09-30"), end("2026-06-30")]] {
+            let s = Settings { year_ends, ..Default::default() };
+            assert_eq!(tax_year(&s, &q, day("2026-05-01")), (day("2026-04-01"), day("2026-06-30")));
+            assert_eq!(tax_year(&s, &q, day("2026-08-01")), (day("2026-07-01"), day("2026-09-30")));
+            assert_eq!(tax_year(&s, &q, day("2026-11-15")), (day("2026-10-01"), day("2027-03-31")));
+        }
     }
 
     #[test]
