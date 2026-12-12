@@ -28,6 +28,33 @@ fn employee(name: &str, person: &str, joining: &str, basic: u32) -> Value {
     })
 }
 
+/// Invites a member with this role; returns their browser and user id.
+async fn join(app: &axum::Router, ceo: &mut Browser, base: &str, email: &str, role: &str) -> (Browser, String) {
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+    let mut b = Browser::new(app);
+    b.register(role, email, "correct horse battery staple").await;
+    b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await["members"].clone();
+    let me = members.as_array().unwrap().iter().find(|m| m["email"] == email).unwrap();
+    (b, me["user_id"].as_str().unwrap().to_string())
+}
+
+/// The 2026 profit and loss, the balance sheet at its end, the 2026 Corporate Tax figures and the FAF warnings
+/// for November and December, as this member sees them.
+async fn books(b: &mut Browser, base: &str) -> [Value; 4] {
+    [
+        b.ok("GET", &format!("{base}/ledger/reports/profit-and-loss?from=2026-01-01&to=2026-12-31"), None).await,
+        b.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of=2026-12-31"), None).await,
+        b.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await["ct"].clone(),
+        b.ok("GET", &format!("{base}/faf/check?from=2026-11-01&to=2026-12-31"), None).await["warnings"].clone(),
+    ]
+}
+
+fn salaries(pl: &Value) -> Decimal {
+    let line = pl["lines"].as_array().unwrap().iter().find(|l| l["code"] == "6300");
+    line.map_or(Decimal::ZERO, |l| l["amount"].as_str().unwrap().parse().unwrap())
+}
+
 #[tokio::test]
 async fn payroll_wps_and_gratuity() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -43,17 +70,8 @@ async fn payroll_wps_and_gratuity() {
     ceo.register("Aisha", &format!("ceo-{run}@payroll.ae"), pw).await;
     let base = company(&mut ceo).await;
 
-    // An accountant never sees salaries.
-    let invite = ceo
-        .ok(
-            "POST",
-            &format!("{base}/invitations"),
-            Some(json!({ "email": format!("acc-{run}@payroll.ae"), "role": "accountant" })),
-        )
-        .await;
-    let mut acc = Browser::new(&app);
-    acc.register("Omar", &format!("acc-{run}@payroll.ae"), pw).await;
-    acc.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    // An accountant never sees employees or pay.
+    let (mut acc, acc_id) = join(&app, &mut ceo, &base, &format!("acc-{run}@payroll.ae"), "accountant").await;
     for path in ["employees", "payroll/runs", "payroll/settings", "payroll/gratuity"] {
         assert_eq!(acc.call("GET", &format!("{base}/{path}"), None).await.0, StatusCode::FORBIDDEN, "{path}");
     }
@@ -189,6 +207,39 @@ async fn payroll_wps_and_gratuity() {
     assert_eq!(costs("2027-01-01", "2027-01-31", "cash").await, (Decimal::from(20000), Decimal::ZERO));
     assert_eq!(costs("2027-01-01", "2027-01-31", "accrual").await, (Decimal::ZERO, Decimal::ZERO));
     assert_eq!(costs("2026-01-01", "2026-12-31", "cash").await, ("14366.67".parse().unwrap(), Decimal::ZERO));
+
+    // Payroll totals reach an accountant's books only when an owner or admin grants them: without the grant
+    // no salaries and the FAF warns; with it the statements and Corporate Tax equal the owner's while
+    // employees, runs and payroll reports stay closed; revoking applies to the next request.
+    let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    let owner = books(&mut ceo, &base).await;
+    assert!(salaries(&owner[0]) > Decimal::ZERO && !owner[3].to_string().contains("payroll_not_included"));
+    let hidden = books(&mut acc, &base).await;
+    assert_eq!(salaries(&hidden[0]), Decimal::ZERO);
+    assert_ne!((&hidden[1], &hidden[2]), (&owner[1], &owner[2]), "no gratuity provision or salary cost");
+    assert!(hidden[3].as_array().unwrap().contains(&json!("payroll_not_included")), "{}", hidden[3]);
+    let grant =
+        |id: &str, level: &str| (format!("{base}/members/{id}/access"), json!({ "access": { "payroll": level } }));
+    let (path, body) = grant(&acc_id, "totals");
+    assert_eq!(ceo.ok("PUT", &path, Some(body)).await["access"], json!({ "payroll": "totals" }));
+    assert_eq!(books(&mut acc, &base).await, owner);
+    for path in ["employees", "payroll/runs", &format!("payroll/runs/{rid}"), &format!("payroll/runs/{rid}/sif")] {
+        assert_eq!(acc.call("GET", &format!("{base}/{path}"), None).await.0, StatusCode::FORBIDDEN, "{path}");
+    }
+    let by_employee = json!({ "name": "Wages", "source": "payroll", "columns": ["employee", "net"] });
+    let preview = acc.call("POST", &format!("{base}/custom-reports/preview"), Some(by_employee)).await;
+    assert_eq!(preview.0, StatusCode::FORBIDDEN, "{}", preview.1);
+    let (path, body) = grant(&acc_id, "none");
+    assert_eq!(ceo.ok("PUT", &path, Some(body)).await["access"], json!({}));
+    assert_eq!(books(&mut acc, &base).await, hidden);
+
+    // An admin whose payroll pages are closed keeps the totals: the returns they approve must be complete.
+    let (mut sara, sara_id) = join(&app, &mut ceo, &base, &format!("admin-{run}@payroll.ae"), "admin").await;
+    let (path, body) = grant(&sara_id, "none");
+    ceo.ok("PUT", &path, Some(body)).await;
+    assert_eq!(sara.call("GET", &format!("{base}/employees"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(books(&mut sara, &base).await, owner);
 
     // Key rotation keeps payroll readable.
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;

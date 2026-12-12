@@ -2,9 +2,10 @@
 //!
 //! Every company route, agent/MCP tool and plugin operation belongs to one functional area, and may also
 //! show records of other areas. An owner or admin can lower one member's access to an area below what
-//! their role reaches: to view only, or to none. Nothing is ever granted above the role, so a restriction
-//! cannot give anyone power over members, security or owners. Owners are never restricted, and only an
-//! owner restricts an admin. The role's own checks (`ctx.require`) still apply on top of this.
+//! their role reaches: to view only, or to none. The one grant above a role is payroll totals in the books
+//! for an accountant or a viewer (`split`); nothing else is granted, so access cannot give anyone power
+//! over members, security or owners. Owners are never restricted, and only an owner restricts an admin.
+//! The role's own checks (`ctx.require`) still apply on top of this.
 //!
 //! Enforcement is in one place for HTTP (`route_scope`, checked by the `CompanyCtx` extractor before any
 //! handler runs) and one for tools (`tool_allowed`). Reads need view, every other method needs full.
@@ -66,6 +67,8 @@ impl Area {
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     None,
+    /// Payroll only, granted to an accountant or a viewer: the payroll postings in their books, no payroll pages.
+    Totals,
     View,
     Full,
 }
@@ -84,14 +87,27 @@ pub fn role_level(role: Role, area: Area) -> Level {
     }
 }
 
-/// A member's stored restrictions. Only viewers, accountants and admins can have any: an owner has
-/// everything, a cashier or an employee has one function only.
+/// A member's stored access (restrictions, and the payroll grant: `split`). Only viewers, accountants and
+/// admins can have any: an owner has everything, a cashier or an employee has one function only.
 pub fn limits(role: Role, stored: &str) -> AppResult<Limits> {
     if !(Role::Viewer..=Role::Admin).contains(&role) {
         return Ok(Limits::new());
     }
     // An unreadable value refuses the request rather than opening every area.
     serde_json::from_str(stored).map_err(|_| AppError::internal("invalid member access"))
+}
+
+/// A member's restrictions, and whether payroll postings (monthly totals, never per employee) are in their
+/// books: an owner's or an admin's always (they approve returns, whose figures must be complete, even with
+/// payroll pages closed), an accountant's or a viewer's only when an owner or admin granted them
+/// (`payroll: totals`, the one level stored above a role).
+pub fn split(role: Role, mut limits: Limits) -> (Limits, bool) {
+    let totals = match role {
+        Role::Owner | Role::Admin => true,
+        Role::Accountant | Role::Viewer => limits.remove(&Area::Payroll) == Some(Level::Totals),
+        Role::Cashier | Role::Employee => false,
+    };
+    (limits, totals)
 }
 
 /// What the member reaches in every area: the role's own access, lowered by the restrictions.
@@ -294,7 +310,8 @@ async fn read(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct AccessIn {
-    /// Area → `none` or `view`; `full` and `default` (the role's own access) and absent areas store nothing.
+    /// Area → `none` or `view` (or `totals` for an accountant's or a viewer's payroll); `full` and `default`
+    /// (the role's own access) and absent areas store nothing.
     access: BTreeMap<String, String>,
 }
 
@@ -317,6 +334,7 @@ async fn update(
         let lowered = match value.as_str() {
             "none" => Some(Level::None),
             "view" => Some(Level::View),
+            "totals" => Some(Level::Totals),
             "full" | "default" => None,
             _ => {
                 e.add(format!("access.{key}"), "invalid");
@@ -325,7 +343,12 @@ async fn update(
         };
         match (area, lowered) {
             (None, _) => e.add(format!("access.{key}"), "invalid"),
-            // Only what is below the role is a restriction; never a grant above it.
+            // The one grant: admins already see payroll, and other areas have no totals level.
+            (Some(Area::Payroll), Some(Level::Totals)) if role < Role::Admin => {
+                limits.insert(Area::Payroll, Level::Totals);
+            }
+            (Some(_), Some(Level::Totals)) => e.add(format!("access.{key}"), "invalid"),
+            // Only what is below the role is a restriction; nothing else is granted above it.
             (Some(a), Some(l)) if l < role_level(role, a) => {
                 limits.insert(a, l);
             }
@@ -395,6 +418,18 @@ mod tests {
         assert!(!editable(Role::Admin, Role::Admin) && !editable(Role::Admin, Role::Owner));
         assert!(editable(Role::Owner, Role::Admin) && editable(Role::Admin, Role::Accountant));
         assert!(!editable(Role::Owner, Role::Owner) && !editable(Role::Owner, Role::Cashier));
+    }
+
+    #[test]
+    fn payroll_totals_are_a_grant_not_a_restriction() {
+        let grant = limits_of(&[(Area::Payroll, Level::Totals)]);
+        assert_eq!(split(Role::Accountant, grant.clone()), (Limits::new(), true));
+        assert_eq!(split(Role::Viewer, grant.clone()), (Limits::new(), true));
+        assert_eq!(split(Role::Accountant, Limits::new()), (Limits::new(), false), "never by default");
+        assert!(!split(Role::Cashier, grant).1 && !split(Role::Employee, Limits::new()).1);
+        assert!(split(Role::Owner, Limits::new()).1 && split(Role::Admin, Limits::new()).1);
+        let closed = limits_of(&[(Area::Payroll, Level::None)]);
+        assert_eq!(split(Role::Admin, closed.clone()), (closed, true), "an admin approves complete returns");
     }
 
     #[test]

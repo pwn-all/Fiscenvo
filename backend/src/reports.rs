@@ -392,14 +392,22 @@ pub struct Def {
     pub chart: Option<Chart>,
     /// The role of whoever last saved it, set by the server (absent on reports saved before it was kept).
     pub saved_by: Option<Role>,
+    /// Whether payroll postings were in that saver's books, set by the server (absent: by `saved_by`'s role).
+    pub saved_payroll: Option<bool>,
 }
 
 impl Def {
-    /// The widest view of the books the report shows in a pack: its last saver's, so an accountant's
-    /// edit never makes an admin's pack carry payroll. Payroll reports were always saved by an owner or admin.
+    /// The widest view of the books the report shows in a pack: its last saver's, so an edit by someone
+    /// without payroll never makes an admin's pack carry payroll. Payroll reports were always saved by an
+    /// owner or admin.
     pub fn saver(&self) -> Role {
         let payroll = source(&self.source).is_some_and(|s| s.admin);
         self.saved_by.unwrap_or(if payroll { Role::Admin } else { Role::Accountant })
+    }
+
+    /// Whether the last saver's books had payroll postings (`access::split`).
+    pub fn saver_payroll(&self) -> bool {
+        self.saved_payroll.unwrap_or(self.saver() >= Role::Admin)
     }
 }
 
@@ -875,7 +883,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                 .collect()
         }
         "postings" => {
-            // Payroll postings are left out for members below admin, as in every ledger report.
+            // Payroll postings only for members who see them (`access::split`), as in every ledger report.
             let books = Books::load(st, ctx).await?;
             let basis = ledger::settings(st, ctx).await?.basis;
             let mut out = Vec::new();
@@ -1084,13 +1092,13 @@ async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Saved> {
     Ok(saved)
 }
 
-fn validate(def: &mut Def, role: Role) -> AppResult<()> {
+fn validate(def: &mut Def, ctx: &CompanyCtx) -> AppResult<()> {
     normalize(def);
-    def.saved_by = Some(role);
+    (def.saved_by, def.saved_payroll) = (Some(ctx.role), Some(ctx.payroll_totals));
     if def.name.is_empty() || def.name.chars().count() > 100 {
         return Err(AppError::field("name", if def.name.is_empty() { "required" } else { "too_long" }));
     }
-    check(def, role).map(|_| ())
+    check(def, ctx.role).map(|_| ())
 }
 
 async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, def: &Def, new: bool) -> AppResult<()> {
@@ -1140,7 +1148,7 @@ async fn sources_route(ctx: CompanyCtx) -> Json<Value> {
 
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut def): Input<Def>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    validate(&mut def, ctx.role)?;
+    validate(&mut def, &ctx)?;
     let id = Uuid::now_v7();
     store(&st, &ctx, id, &def, true).await?;
     ctx.audit(&st.db, "custom_report.created", json!({ "report_id": id })).await;
@@ -1163,7 +1171,7 @@ async fn update(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     load(&st, &ctx, id).await?;
-    validate(&mut def, ctx.role)?;
+    validate(&mut def, &ctx)?;
     store(&st, &ctx, id, &def, false).await?;
     ctx.audit(&st.db, "custom_report.updated", json!({ "report_id": id })).await;
     Ok(Json(load(&st, &ctx, id).await?.to_json()))

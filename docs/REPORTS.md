@@ -26,10 +26,10 @@ against that list on the server (`reports::check`); anything else is a `422` fie
 | `expenses` | booked expense | expenses waiting for approval or rejected stay out, as in the books; supplier credit notes count negative |
 | `payments` | payment received on an issued invoice | applied credit notes are not payments |
 | `customers` | customer | issued invoices, revenue (net of VAT and credit notes, as posted: nothing from an agent's invoices) and balance due (open invoices less open credit notes, so negative when the customer is in credit); no dates |
-| `postings` | debit or credit line of the ledger | on the company's accounting basis; payroll postings only for owners and admins, as in every ledger report |
+| `postings` | debit or credit line of the ledger | on the company's accounting basis; payroll postings (monthly totals) only for members who have them in their books (owners, admins, accountants and viewers granted payroll totals: [SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area)), as in every ledger report |
 | `vat` | VAT category of an issued document, or an expense | documents by tax point, expenses by date, without documents brought over from another app or billed as a disclosed agent, and a margin-scheme sale at its price less the VAT on its margins and that VAT (as the VAT return counts them) |
 | `time` | time entry | hours, billable value (project currency), cost (AED), status `unbilled`, `billed`, `non_billable`, `running` |
-| `payroll` | pay run line | **owners and admins only**, like the payroll pages |
+| `payroll` | pay run line | **owners and admins only**, like the payroll pages (the payroll totals grant does not open it: the lines are per employee) |
 
 Field kinds: `money` (AED or ledger amounts), `amount` (in the record's own currency), `number`, `date`,
 `text`, and `id` (filters only). Amounts in a record's own currency are added up only where every record
@@ -149,14 +149,16 @@ instances never send it twice, then sent once for the latest scheduled day. Sche
 nobody opened the app are not sent again, nor is a claimed run that failed; one pack's failure does not
 stop the others or the automation run.
 
-Whoever's visit produced it, each recipient gets the pack as their role sees the books: payroll (payroll
-reports, and payroll postings in the statements and in ledger reports) goes only to owners and admins
-and to the outside addresses, which only an owner or admin can set. Accountants and viewers get the
-pack without payroll reports and with the books as their ledger reports show them. A saved report in a
-pack shows at most what its last saver sees (`saved_by`; reports saved before it was recorded count as
-an accountant's, payroll reports as an admin's), so an accountant who edits a report an admin's pack
-uses (e.g. switches it to `postings`) cannot make the pack carry payroll until an owner or admin saves it
-again. The visiting member
+Whoever's visit produced it, each recipient gets the pack as they see the books: payroll reports go only
+to owners and admins and to the outside addresses, which only an owner or admin can set; payroll postings
+in the statements and in ledger reports go to them and to accountants and viewers granted payroll totals.
+Other accountants and viewers get the pack without payroll reports and with the books as their ledger
+reports show them. A saved report in a pack shows at most what its last saver sees (`saved_by`, and
+`saved_payroll`: whether payroll postings were in that saver's books, by the role when absent; reports
+saved before `saved_by` was recorded count as an accountant's, payroll reports as an admin's), so a
+member without payroll totals who edits a report an admin's pack uses (e.g. switches it to `postings`)
+cannot make the pack carry payroll until an owner, an admin or a granted member saves it again. The
+visiting member
 gets only counts back (`{"packs": {"sent": n, "failed": n}}`), never the content. A pack with no table
 left for a recipient (every saved report deleted, or only payroll reports for an accountant) is not
 sent to them: the delivery is `failed` or `partial` with `build_failed`.

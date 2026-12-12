@@ -279,7 +279,9 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
         auth: Auth(Arc::new(session)),
         ai_enabled: r.get("ai_enabled"),
         // The granting member's restrictions follow the plugin, as of each run.
-        limits: crate::access::limits(role, r.get("access"))?,
+        limits: crate::access::split(role, crate::access::limits(role, r.get("access"))?).0,
+        // Capped at accountant, a plugin sees no payroll, whatever its granting member sees.
+        payroll_totals: false,
     })
 }
 

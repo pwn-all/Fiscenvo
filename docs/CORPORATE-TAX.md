@@ -63,6 +63,11 @@ accounting basis**:
   - Capital purchases are deducted when paid; there is no depreciation (CTGDTI1 §10.3.7).
   - Salaries are deducted when the pay run is paid (December pay paid in January counts in January).
     Payroll and gratuity provisions exist only on the accrual basis; gratuity counts when paid out.
+- **Salaries in the figures.** The computation uses the books of the member who opens it. Payroll
+  postings (monthly totals) are in them for owners and admins (whatever their payroll area) and for
+  accountants or viewers an owner or admin granted payroll totals ([SECURITY-MODEL.md → Access per
+  area](SECURITY-MODEL.md#access-per-area)); for anyone else the accounting income leaves salaries out and
+  is overstated. Only owners and admins approve a return, so an approved snapshot includes payroll.
 - **Choosing and switching the basis.**
   - The basis is chosen in each return (CTGTXR1 §4.1.4).
   - Above AED 3m of cash revenue, the accrual basis is required.

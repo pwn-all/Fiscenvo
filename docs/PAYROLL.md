@@ -2,7 +2,9 @@
 
 Payroll covers employees, monthly pay runs, the WPS salary information file (SIF) and end-of-service
 gratuity. Salaries are sensitive: every page, API route and assistant tool requires the **Owner** or
-**Admin** role. Accountants and viewers cannot see employees or pay.
+**Admin** role. Accountants and viewers cannot see employees or pay. An owner or admin can give an
+accountant or a viewer the payroll totals in their books (Team → Access, payroll **Totals only**; see
+[SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area)); the pages below stay closed to them.
 
 Employees, pay runs and the employer WPS settings are encrypted with the company key, like all other
 business records, and re-encrypted on key rotation.
@@ -160,8 +162,11 @@ These are the accrual-basis postings. On the cash basis a paid run books only 63
 against the payment account on the payment date; unpaid runs and the gratuity provision post nothing.
 Employer costs stay at the month end on both bases, as payroll does not record their payment.
 
-Deductions reduce the salary cost. Payroll postings appear only in reports viewed by owners and
-admins, so they don't reveal salaries to other roles.
+Deductions reduce the salary cost. Payroll postings are monthly totals, never per employee. They are in
+the books (ledger reports, statements, Corporate Tax, the FAF, management packs) of owners and admins
+(also with their payroll area restricted: they approve returns) and of accountants and viewers an owner
+or admin granted payroll totals; for everyone else those figures leave salaries out. With one or two employees the totals can reveal a
+person's salary, so the grant is never automatic.
 
 ## API
 

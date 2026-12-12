@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Access per area for one member (docs/SECURITY-MODEL.md "Access per area"): a grid of areas and levels,
-	// the role's own level marked. Only levels up to the role's are offered: access is restricted, never granted.
+	// the role's own level marked. Only levels up to the role's are offered, plus the one grant: payroll
+	// totals for an accountant or a viewer.
 	import { untrack } from 'svelte';
 	import { get, put } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -12,9 +13,11 @@
 	let { cid, member = $bindable(null), onsaved }: { cid: string; member: Member | null; onsaved?: () => void } = $props();
 
 	type Info = { role: string; defaults: Record<Area, Level>; access: Partial<Record<Area, Level>> };
-	const COLUMNS: Level[] = ['full', 'view', 'none'];
+	const COLUMNS: Level[] = ['full', 'view', 'totals', 'none'];
 	let open = $state(false);
 	let info = $state<Info | null>(null);
+	// The totals column only where it is offered: payroll closed by the role (`choices`).
+	const columns = $derived(COLUMNS.filter((l) => l !== 'totals' || info?.defaults.payroll === 'none'));
 	let chosen = $state<Record<Area, Level>>({} as Record<Area, Level>);
 	let busy = $state(false);
 
@@ -63,15 +66,15 @@
 					<thead>
 						<tr>
 							<th scope="col">{t('acc.area')}</th>
-							{#each COLUMNS as l (l)}<th scope="col" class="c">{t(`acc.level.${l}`)}</th>{/each}
+							{#each columns as l (l)}<th scope="col" class="c">{t(`acc.level.${l}`)}</th>{/each}
 						</tr>
 					</thead>
 					<tbody>
 						{#each AREAS as a (a)}
-							{@const offered = choices(info.defaults[a])}
+							{@const offered = choices(a, info.defaults[a])}
 							<tr class:changed={chosen[a] !== info.defaults[a]}>
 								<th scope="row">{t(`acc.area.${a}`)}</th>
-								{#each COLUMNS as l (l)}
+								{#each columns as l (l)}
 									<td class="c">
 										{#if offered.includes(l)}
 											<label class="cell">
@@ -88,6 +91,7 @@
 					</tbody>
 				</table>
 			</div>
+			{#if columns.includes('totals')}<p class="small muted">{t('acc.totals_note')}</p>{/if}
 			<p class="small muted">{t('acc.note')}</p>
 			<div class="row end">
 				<button type="button" class="btn ghost" onclick={() => (chosen = { ...info!.defaults })}>{t('acc.reset')}</button>

@@ -1009,7 +1009,7 @@ test('decimal input: commas are thousands separators and dropped, only "." is th
 
 import { AREAS, areaOf, choices } from './access.ts';
 
-test('access per area: pages map to the server areas; only levels up to the role are offered', () => {
+test('access per area: pages map to the server areas; only levels up to the role (and payroll totals) are offered', () => {
 	const c = '/c/0190a1b2-0000-7000-8000-000000000001';
 	assert.equal(areaOf(c), 'reports', 'the dashboard');
 	assert.equal(areaOf(`${c}/invoices/new`), 'sales');
@@ -1021,9 +1021,11 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(areaOf(`${c}/trash`), null);
 	assert.equal(areaOf(`${c}/constructor`), null, 'no prototype keys');
 	assert.equal(areaOf('/onboarding'), null);
-	assert.deepEqual(choices('full'), ['full', 'view', 'none']);
-	assert.deepEqual(choices('view'), ['view', 'none']);
-	assert.deepEqual(choices('none'), ['none']);
+	assert.deepEqual(choices('sales', 'full'), ['full', 'view', 'none']);
+	assert.deepEqual(choices('sales', 'view'), ['view', 'none']);
+	assert.deepEqual(choices('sales', 'none'), ['none']);
+	assert.deepEqual(choices('payroll', 'full'), ['full', 'view', 'none'], 'an admin has no totals level');
+	assert.deepEqual(choices('payroll', 'none'), ['totals', 'none'], 'the one grant: payroll totals');
 	assert.equal(AREAS.length, 13);
 	// Every area has a label in the access editor.
 	for (const a of AREAS) assert.ok(`acc.area.${a}` in en, a);

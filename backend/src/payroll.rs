@@ -677,8 +677,8 @@ pub fn sif(settings: &PayrollSettings, month: Date, lines: &[RunLine], created: 
 
 /// Payroll postings, each with the only basis it belongs to (`None`: both).
 pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
-    if ctx.role < Role::Admin {
-        // Salaries are visible to admins only; reports for others show payroll from the expense lines.
+    if !ctx.payroll_totals {
+        // Owners, admins and members granted payroll totals only (`access::split`).
         return Ok(Vec::new());
     }
     let mut runs = load_runs(st, ctx).await?;

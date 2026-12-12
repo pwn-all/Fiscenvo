@@ -505,9 +505,9 @@ fn company_table(profile: &crate::company::CompanyProfile, trn: Option<&str>, fr
     out + "CompInfoEnd\r\n"
 }
 
-/// Payroll postings are hidden from an accountant (docs/FAF.md, open point 8).
+/// Payroll postings are hidden from this member (`access::split`; docs/FAF.md, open point 8).
 async fn payroll_hidden(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
-    Ok(ctx.role < Role::Admin
+    Ok(!ctx.payroll_totals
         && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM payroll_runs WHERE company_id = $1 AND status <> 'draft')",
         )

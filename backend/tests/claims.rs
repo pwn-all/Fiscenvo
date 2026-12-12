@@ -352,7 +352,7 @@ async fn expense_claims_end_to_end() {
     assert_eq!((c2["status"].as_str(), c2["reimbursement"]["date"].as_str()), (Some("reimbursed"), Some("2026-12-28")));
     let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-12-31"), None).await;
     assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::from(20), "only Sara's parking is still owed");
-    // An accountant's books clear the payroll reimbursement too (payroll postings are admin-only).
+    // An accountant's books clear the payroll reimbursement too, without the payroll postings (not granted).
     let bs = omar.ok("GET", &format!("{l}/balance-sheet?as_of=2026-12-31"), None).await;
     assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::from(20));
 

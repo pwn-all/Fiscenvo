@@ -2926,8 +2926,6 @@ export const zh: Record<string, string> = {
   "faf.credit": "贷方",
   "faf.ok": "一致",
   "faf.differs": "不一致",
-  "faf.warn.payroll_not_included":
-    "未包含工资分录，因为只有管理员可以查看工资数据。",
   "faf.warn.drafts_in_period": "此期间内有草稿发票，它们不包含在文件中。",
   "faf.warn.expenses_pending_approval":
     "此期间内有部分费用正在等待审批，它们不包含在文件中。",

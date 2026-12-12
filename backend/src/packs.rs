@@ -290,7 +290,7 @@ fn vat_sheet(figures: &Value, note: String) -> Sheet {
     s
 }
 
-/// Every table of the pack for `[from, to]` as `ctx.role` sees the books (saved reports: at most as
+/// Every table of the pack for `[from, to]` as `ctx` sees the books (saved reports: at most as
 /// their last saver does). Saved reports use the pack's period instead of their own (unless their source
 /// has no dates); reports deleted since, and payroll reports below admin, are skipped.
 async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Date) -> AppResult<Vec<Sheet>> {
@@ -303,7 +303,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
             def.filters.period = Some("custom".into());
             (def.filters.from, def.filters.to) = (Some(from.to_string()), Some(to.to_string()));
         }
-        let view = CompanyCtx { role: ctx.role.min(def.saver()), ..ctx.clone() };
+        let payroll_totals = ctx.payroll_totals && def.saver_payroll();
+        let view = CompanyCtx { role: ctx.role.min(def.saver()), payroll_totals, ..ctx.clone() };
         let out = reports::execute(st, &view, &def, reports::MAX_ROWS).await?;
         sheets.push(reports::to_sheet(&def.name, &out));
     }
@@ -488,10 +489,9 @@ async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, new: bool
 /// awaits an admin's re-grant after a password reset), then the outside ones, without duplicates.
 /// A listed address that belongs to a member is that member; only outside addresses, set by an owner or
 /// admin, get their view.
-async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<Vec<(String, Role)>> {
-    // A member with restricted access (`access.rs`) gets no pack: it spans every area.
-    let members: Vec<(String, String, bool)> = sqlx::query_as(
-        "SELECT lower(u.email), m.role, m.wrapped_dek IS NOT NULL AND (m.access = '{}' OR m.role = 'owner') \
+async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<Vec<(String, Role, bool)>> {
+    let members: Vec<(String, String, bool, String)> = sqlx::query_as(
+        "SELECT lower(u.email), m.role, m.wrapped_dek IS NOT NULL, m.access::text \
          FROM memberships m JOIN users u ON u.id = m.user_id \
          WHERE m.company_id = $1 AND (m.user_id = ANY($2) OR lower(u.email) = ANY($3)) ORDER BY 1",
     )
@@ -500,15 +500,20 @@ async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<V
     .bind(&p.emails)
     .fetch_all(&st.db)
     .await?;
-    let mut to: Vec<(String, Role)> = members
-        .iter()
-        .filter(|(_, _, key)| *key)
+    let mut to = Vec::new();
+    for (e, r, key, access) in &members {
         // A cashier sees no books, so receives no pack (nor does its address as an outside recipient).
-        .filter_map(|(e, r, _)| Role::parse(r).filter(|r| *r >= Role::Viewer).map(|r| (e.clone(), r.min(Role::Admin))))
-        .collect();
+        let Some(role) = Role::parse(r).filter(|r| *r >= Role::Viewer) else { continue };
+        let Ok(stored) = crate::access::limits(role, access) else { continue };
+        let (limits, payroll) = crate::access::split(role, stored);
+        // A member with restricted access (`access.rs`) gets no pack: it spans every area.
+        if *key && limits.is_empty() {
+            to.push((e.clone(), role.min(Role::Admin), payroll));
+        }
+    }
     for e in &p.emails {
         if !members.iter().any(|(x, ..)| x == e) {
-            to.push((e.clone(), Role::Admin));
+            to.push((e.clone(), Role::Admin, true));
         }
     }
     Ok(to)
@@ -555,23 +560,24 @@ async fn deliver(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, on: Dat
         (None, _) => ("failed", Some("email_off")),
         (_, true) => ("failed", Some("no_recipients")),
         (Some(mailer), false) => {
-            // Built once per recipient role, whoever's visit produced it (they get only the status
-            // back): payroll goes to owners and admins and the outside addresses they chose.
-            let mut by_role: BTreeMap<Role, Vec<&String>> = BTreeMap::new();
-            for (address, role) in &addresses {
-                by_role.entry(*role).or_default().push(address);
+            // Built once per recipient view, whoever's visit produced it (they get only the status
+            // back): payroll goes to owners and admins, the members granted payroll totals and the
+            // outside addresses an owner or admin chose.
+            let mut by_view: BTreeMap<(Role, bool), Vec<&String>> = BTreeMap::new();
+            for (address, role, payroll) in &addresses {
+                by_view.entry((*role, *payroll)).or_default().push(address);
             }
             let (mut failed, mut error) = (0, None);
-            for (role, group) in by_role {
-                let (title, contents, attachments) =
-                    match render(st, &CompanyCtx { role, ..ctx.clone() }, p, from, to, &company).await {
-                        Ok(built) => built,
-                        Err(e) => {
-                            tracing::warn!("management pack {id} could not be built: {e:?}");
-                            (failed, error) = (failed + group.len(), error.or(Some("build_failed")));
-                            continue;
-                        }
-                    };
+            for ((role, payroll_totals), group) in by_view {
+                let view = CompanyCtx { role, payroll_totals, ..ctx.clone() };
+                let (title, contents, attachments) = match render(st, &view, p, from, to, &company).await {
+                    Ok(built) => built,
+                    Err(e) => {
+                        tracing::warn!("management pack {id} could not be built: {e:?}");
+                        (failed, error) = (failed + group.len(), error.or(Some("build_failed")));
+                        continue;
+                    }
+                };
                 let body = format!(
                     "{company}: management pack \"{}\" for {from} – {to} is attached.\n\n{}\n\n\
                      Amounts are in AED from the books unless a report shows another currency.\n\n\
