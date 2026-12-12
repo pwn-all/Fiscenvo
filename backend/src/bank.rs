@@ -1419,8 +1419,12 @@ async fn apply_match(
         };
     }
     let lease = lock_line(st, t).await?;
-    let mut retired = Vec::new();
-    let done = match_locked(st, ctx, t, a, links, by, &mut retired).await;
+    let (mut retired, mut claimed) = (Vec::new(), Vec::new());
+    let done = match_locked(st, ctx, t, a, links, by, &mut retired, &mut claimed).await;
+    // Released here on every path: a refused match must not leave the next one waiting for dropped leases.
+    for doc in claimed {
+        doc.release().await;
+    }
     lease.release().await;
     for link in retired {
         crate::payments::switch_off(st, ctx, Some(link)).await;
@@ -1428,6 +1432,7 @@ async fn apply_match(
     done
 }
 
+#[allow(clippy::too_many_arguments)] // the two out-lists are released by the caller on every path
 async fn match_locked(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1436,6 +1441,7 @@ async fn match_locked(
     links: Vec<LinkIn>,
     by: Option<&str>,
     retired: &mut Vec<String>,
+    claimed: &mut Vec<crate::Lease>,
 ) -> AppResult<()> {
     require_open(t)?;
     if links.is_empty() || links.len() > 20 {
@@ -1449,9 +1455,8 @@ async fn match_locked(
     let mut out = Vec::new();
     // Per invoice link: the payment of an interrupted earlier match of this line, to replace.
     let mut stale = Vec::new();
-    // Held until this line is saved with its links: another line matched to the same bill or claim at
-    // once gets a 409 instead of passing the `already_linked` check too.
-    let mut claimed = Vec::new();
+    // `claimed`: held until this line is saved with its links: another line matched to the same bill or
+    // claim at once gets a 409 instead of passing the `already_linked` check too.
     if incoming {
         // Validate every allocation before recording anything.
         let mut remaining = t.data.amount;
@@ -1557,7 +1562,7 @@ async fn match_locked(
     t.data.links = out;
     t.data.by = by.map(str::to_string);
     save_tx(st, ctx, t, "unmatched").await?;
-    for lease in claimed {
+    for lease in claimed.drain(..) {
         lease.release().await;
     }
     if let Err(e) = record_links(st, ctx, t, &a.ledger_code, &stale, retired).await {
