@@ -756,9 +756,8 @@ pub async fn update(
     let resubmit = !claimed && purchasing::approval_needed(&st, &ctx, &data).await?;
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
-    if !same_supplier {
-        crate::suppliers::hold(&mut tx, &ctx, &mut data).await?;
-    }
+    // Also a kept link: a bill reopened (unpaid again) must not keep, or race the delete of, a profile.
+    crate::suppliers::hold(&mut tx, &ctx, std::slice::from_mut(&mut data)).await?;
     if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }

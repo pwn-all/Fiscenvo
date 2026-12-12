@@ -183,7 +183,8 @@ pub struct BatchRef {
     pub id: Uuid,
     pub number: String,
     pub status: String,
-    /// The profile the batch pays the bill to, while the bill is still that supplier's (`Item::same_supplier`).
+    /// The profile a sent or paid batch paid the bill to, while the bill is still that supplier's
+    /// (`Item::same_supplier`); one not sent yet pins nothing (`unchanged` checks it).
     pub payee: Option<Uuid>,
 }
 
@@ -224,7 +225,10 @@ pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
                 id: i.batch_id,
                 number: i.number.clone(),
                 status: i.status.clone(),
-                payee: i.item.supplier_id.filter(|_| i.item.same_supplier(&e.data)),
+                payee: i
+                    .item
+                    .supplier_id
+                    .filter(|_| matches!(i.status.as_str(), "sent" | "paid") && i.item.same_supplier(&e.data)),
             });
             let state = match batch.as_ref().map(|b| b.status.as_str()) {
                 Some("paid") => "paid",
@@ -966,14 +970,19 @@ async fn debtor(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Debtor>
 }
 
 /// Before the first file: every bill is still what the batch pays (`Item::pays`) and the batch's profile still
-/// has the bank details the batch pays to. An edit since would pay the wrong amount or payee: cancel
-/// the batch and make a new one.
+/// has the bank details the batch pays to; a bill without a link (from before links, or edited to fit several
+/// profiles) only while the batch's profile is the one that fits it. An edit since would pay the wrong amount
+/// or payee: cancel the batch and make a new one.
 async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
     let rows: HashMap<Uuid, BillRow> = bills(st, ctx).await?.into_iter().map(|r| (r.e.id, r)).collect();
     let profiles = suppliers::load_all(st, ctx).await?;
     let stale = b.data.items.iter().any(|i| {
         rows.get(&i.expense_id).is_none_or(|r| {
+            let d = &r.e.data;
             !i.pays(&r.e, &b.data.currency)
+                || (d.supplier_id.is_none()
+                    && suppliers::payee(&profiles, d.supplier_trn.as_deref(), &d.supplier_name).map(|p| p.id)
+                        != i.supplier_id)
                 || profiles
                     .iter()
                     .find(|p| Some(p.id) == i.supplier_id)
