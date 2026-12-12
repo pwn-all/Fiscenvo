@@ -745,6 +745,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Native adapters for ASPs with public APIs (A-Cube, Flick Network)
 - [x] Supplier portal, supplier payments by ISO 20022 pain.001 or CSV file, credit card accounts, WooCommerce
 - [x] Custom fields and automation rules (no scripting language)
+- [x] Self-billed credit notes, sealed VAT return files (also XML) with an in-app check, the capital assets scheme and the actual-use adjustment, corrections by adjusting entries only, a required password change
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
 - [ ] DBSC device-bound sessions
 - [ ] An independent security audit
