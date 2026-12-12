@@ -190,10 +190,10 @@ pub fn allowed(ctx: &CompanyCtx, o: &Object, write: bool) -> AppResult<()> {
     o.also.iter().try_for_each(|a| ctx.need(*a, false))
 }
 
-/// One record of an object is visible to this member: files also need their folder (files.rs), the rest only
-/// `allowed`.
-pub async fn visible(st: &AppState, ctx: &CompanyCtx, o: &Object, id: Uuid) -> AppResult<bool> {
-    if o.key == "file" { crate::files::visible(st, ctx, id).await } else { Ok(true) }
+/// One record of an object is visible to this member (`write`: they may change it): files also need their
+/// folder (files.rs), the rest only `allowed`.
+pub async fn visible(st: &AppState, ctx: &CompanyCtx, o: &Object, id: Uuid, write: bool) -> AppResult<bool> {
+    if o.key == "file" { crate::files::visible(st, ctx, id, write).await } else { Ok(true) }
 }
 
 // ---------------------------------------------------------------------------
@@ -683,7 +683,7 @@ pub async fn record_json(st: &AppState, ctx: &CompanyCtx, o: &Object, id: Uuid) 
         "person" => return crate::people::rule_json(st, ctx, Some(id)).await?.pop().ok_or_else(AppError::not_found),
         _ => {}
     }
-    if !visible(st, ctx, o, id).await? {
+    if !visible(st, ctx, o, id, false).await? {
         return Err(AppError::not_found());
     }
     let r = sqlx::query(sqlx::AssertSqlSafe(format!("{} WHERE id = $1 AND company_id = $2{}", select_sql(o), o.live)))
@@ -718,7 +718,7 @@ pub async fn all_json(st: &AppState, ctx: &CompanyCtx, o: &Object) -> AppResult<
     for r in &rows {
         let rec = row_json(ctx, o, r)?;
         let id = rec["id"].as_str().and_then(|s| s.parse().ok()).unwrap_or_default();
-        if o.key != "file" || visible(st, ctx, o, id).await? {
+        if o.key != "file" || visible(st, ctx, o, id, false).await? {
             out.push(rec);
         }
     }
@@ -738,8 +738,12 @@ pub async fn set_values(
     chain: &[Uuid],
 ) -> AppResult<Values> {
     allowed(ctx, o, true)?;
-    if o.record == NONE || !visible(st, ctx, o, id).await? {
+    if o.record == NONE || !visible(st, ctx, o, id, false).await? {
         return Err(AppError::not_found());
+    }
+    // A file in a folder this member only reads (its area or members) keeps its values, as `PUT files/{id}` does.
+    if !visible(st, ctx, o, id, true).await? {
+        return Err(crate::access::restricted());
     }
     let defs = load(st, ctx).await?;
     let mut tx = ctx.begin(&st.db).await?;

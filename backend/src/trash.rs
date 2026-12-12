@@ -101,6 +101,17 @@ pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
+    if kind == "file" || kind == "folder" {
+        // Its public links stop with it (files.rs "Links"); restoring it does not bring them back.
+        sqlx::query(
+            "UPDATE file_links SET revoked_at = now() WHERE company_id = $1 AND (file_id = $2 OR folder_id = $2) \
+             AND revoked_at IS NULL",
+        )
+        .bind(ctx.id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     ctx.audit(&st.db, &format!("{kind}.trashed"), json!({ "id": id })).await;
     Ok(())

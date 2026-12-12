@@ -536,15 +536,22 @@ pub(crate) async fn store_profile(
         sqlx::Error::Database(d) if d.constraint() == Some("employees_user_idx") => AppError::field("user_id", "taken"),
         _ => e.into(),
     })?;
+    sync_leaver(conn, id, data.end_date.is_some()).await?;
+    Ok(Person { id, data, hr: p.hr.clone(), user_id: p.user_id })
+}
+
+/// A leaver's documents stop reminding (`reminded = 0`), and start again when the end date is cleared; pending
+/// uploads too, so an approval later keeps the right state. Every write of `end_date` (People, Payroll) calls it.
+pub(crate) async fn sync_leaver(conn: &mut sqlx::PgConnection, employee: Uuid, leaver: bool) -> AppResult<()> {
     sqlx::query(
         "UPDATE employee_documents SET reminded = CASE WHEN $2 THEN 0 END \
-         WHERE employee_id = $1 AND status = 'current' AND (reminded IS NOT DISTINCT FROM 0) <> $2",
+         WHERE employee_id = $1 AND status IN ('current', 'pending') AND (reminded IS NOT DISTINCT FROM 0) <> $2",
     )
-    .bind(id)
-    .bind(data.end_date.is_some())
-    .execute(&mut *conn)
+    .bind(employee)
+    .bind(leaver)
+    .execute(conn)
     .await?;
-    Ok(Person { id, data, hr: p.hr.clone(), user_id: p.user_id })
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -662,6 +669,10 @@ impl DocIn {
         }
         e.finish()?;
         let file = self.file.as_deref().map(crate::expenses::parse_file).transpose()?;
+        // HR opens these in the browser: the same refusal as the careers form (`recruit::pdf_active`).
+        if file.as_ref().is_some_and(|(b, m)| *m == "application/pdf" && crate::recruit::pdf_active(b)) {
+            return Err(AppError::field("file", "active_content"));
+        }
         Ok((expires.flatten(), file))
     }
 
@@ -793,10 +804,13 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
              أو انتهت. افتح Fiscenvo ← الموظفون ← المستندات لمعرفتها وتجديدها.{}",
             crate::mail::FOOTER
         );
-        if crate::mail::send_later(st, to, "Employee documents expiring / مستندات موظفين تنتهي".into(), body)
+        // Without a mail server (or anyone to tell) the stage is not spent: it goes out once mail is set up.
+        if to.is_empty()
+            || !crate::mail::send_later(st, to, "Employee documents expiring / مستندات موظفين تنتهي".into(), body)
         {
-            sent += 1;
+            continue;
         }
+        sent += 1;
         for (id, stage) in docs {
             sqlx::query("UPDATE employee_documents SET reminded = $2 WHERE id = $1")
                 .bind(id)
@@ -1162,6 +1176,13 @@ async fn reject_doc(
 async fn read_me(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let me = load_mine(&st, &ctx).await?;
     let mut out = me.to_json();
+    // HR's own notes on the person: the on/offboarding checklist and a planned end date (an exit not yet
+    // announced), the admin-only custom fields, Payroll's readiness.
+    if let Some(o) = out.as_object_mut() {
+        for k in ["checklist", "end_date", "custom_fields", "payroll_ready"] {
+            o.remove(k);
+        }
+    }
     let manager = match me.hr.manager_id {
         Some(m) => load_one(&st, &ctx, m).await.ok().map(|p| p.data.name),
         None => None,

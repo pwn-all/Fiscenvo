@@ -309,7 +309,7 @@ async fn audience(
         let (user, email): (Uuid, String) = (r.get("user_id"), r.get("email"));
         if let Some((run, id)) = record {
             let member = as_member(run, user, email.clone(), r.get("name"), role, limits, totals);
-            if !cf::visible(st, &member, o, id).await? {
+            if !cf::visible(st, &member, o, id, false).await? {
                 continue;
             }
         }
@@ -703,7 +703,7 @@ async fn run(
     };
     let rec = match known {
         // A file found by a scheduled scan: its folder must be the saver's to see too.
-        Some(r) if cf::visible(st, &actor, o, record).await? => r.clone(),
+        Some(r) if cf::visible(st, &actor, o, record, false).await? => r.clone(),
         Some(_) => return Ok(()),
         None => match cf::record_json(st, &actor, o, record).await {
             Ok(r) => r,
@@ -1007,7 +1007,7 @@ pub async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
         let object: String = r.get("object");
         let Some(o) = cf::object_of(&object).filter(|o| cf::allowed(ctx, o, false).is_ok()) else { continue };
         if let Some(rid) = r.get::<Option<Uuid>, _>("record_id")
-            && !cf::visible(st, ctx, o, rid).await?
+            && !cf::visible(st, ctx, o, rid, false).await?
         {
             continue;
         }

@@ -80,7 +80,7 @@
 </script>
 
 {#if made}
-	<LinkReady url={made.url} emailed={send ? made.emailed : undefined} email={made.email} />
+	<LinkReady url={made.url ?? ''} emailed={send ? made.emailed : undefined} email={made.email} />
 {:else}
 	<form class="stack" onsubmit={create}>
 		<p class="small muted">{t('fl.request_intro')}</p>

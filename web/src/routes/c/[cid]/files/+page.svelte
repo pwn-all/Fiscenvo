@@ -148,6 +148,8 @@
 	// The file custom fields new uploads get (a required one must be filled before uploading).
 	let uploadFields = $state<Values>({});
 	let uploadErrors = $state<Record<string, string>>({});
+	// Files refused only for those fields wait here, so a drop is not lost: fill them in and send them again.
+	let held = $state<File[]>([]);
 	let dragging = $state(false);
 	async function upload(list: File[]) {
 		if (!list.length || !writable) return;
@@ -171,7 +173,10 @@
 				job.state = 'error';
 				job.error = errorText(e);
 				const errs = fieldErrors(e);
-				if (Object.keys(errs).some((k) => k.startsWith('custom_fields.'))) uploadErrors = errs;
+				if (Object.keys(errs).some((k) => k.startsWith('custom_fields.'))) {
+					uploadErrors = errs;
+					held.push(f);
+				}
 			}
 		}
 		reload();
@@ -267,7 +272,8 @@
 			toastError(e);
 		}
 	}
-	async function copy(url: string) {
+	async function copy(url: string | null) {
+		if (!url) return;
 		await navigator.clipboard.writeText(url);
 		toast(t('fl.copied'));
 	}
@@ -415,6 +421,12 @@
 							<p class="small muted">{t('fl.drop_hint')}</p>
 						</div>
 						<CustomFields {cid} record="file" bind:values={uploadFields} errors={uploadErrors} fresh idp="up-cf" />
+						{#if held.length}
+							<div class="card row between" role="status">
+								<span class="small">{t('fl.held', { n: held.length })}</span>
+								<button class="btn sm primary" disabled={active > 0} onclick={() => upload(held.splice(0))}><Icon name="upload" size={16} />{t('fl.upload_held')}</button>
+							</div>
+						{/if}
 						{#if jobs.length}
 							<div class="card stack tight" aria-live="polite">
 								{#if active}<p class="small strong">{t('fl.progress', { done: jobs.length - active, total: jobs.length })}</p>{/if}
@@ -518,8 +530,8 @@
 									</span>
 								</span>
 								{#if !l.revoked && !l.expired}
-									<button class="btn sm icon ghost" aria-label={t('fl.copy')} onclick={() => copy(l.url)}><Icon name="copy" size={16} /></button>
-									{#if canWrite('files')}<button class="btn sm ghost" onclick={() => revoke(l)}>{t('fl.revoke')}</button>{/if}
+									{#if l.url}<button class="btn sm icon ghost" aria-label={t('fl.copy')} onclick={() => copy(l.url)}><Icon name="copy" size={16} /></button>{/if}
+									{#if l.can_write}<button class="btn sm ghost" onclick={() => revoke(l)}>{t('fl.revoke')}</button>{/if}
 								{/if}
 							</li>
 						{/each}
@@ -554,8 +566,8 @@
 								</span>
 							</span>
 							{#if live(l)}
-								<button class="btn sm icon ghost" aria-label={t('fl.copy')} onclick={() => copy(l.url)}><Icon name="copy" size={16} /></button>
-								{#if canWrite('files')}<button class="btn sm ghost" onclick={() => revoke(l)}>{t('fl.revoke')}</button>{/if}
+								{#if l.url}<button class="btn sm icon ghost" aria-label={t('fl.copy')} onclick={() => copy(l.url)}><Icon name="copy" size={16} /></button>{/if}
+								{#if l.can_write}<button class="btn sm ghost" onclick={() => revoke(l)}>{t('fl.revoke')}</button>{/if}
 							{/if}
 						</li>
 					{/each}

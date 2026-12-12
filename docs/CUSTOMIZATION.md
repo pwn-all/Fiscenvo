@@ -28,7 +28,7 @@ Owners and admins set both up under **Settings → Customize**. Code: `backend/s
 | `project` | projects | projects |
 | `deal` | CRM deals | CRM |
 | `employee` | employees, in Payroll (payroll area) and in People (the HR profile, people area): the same values; owners and admins | payroll / people |
-| `file` | files of Files ([FILES.md](FILES.md)); a file's folder limits who sees its values like the file | files |
+| `file` | files of Files ([FILES.md](FILES.md)); a file's folder limits who sees its values like the file, and who changes them like the file (`403 area_restricted` in a folder the member only reads) | files |
 
 Orders and purchases keep their own copy of the supplier; supplier fields belong to the supplier's profile. A
 supplier kept as a contact (self-billing) has the customer fields. Self-billed invoices are the supplier's
@@ -240,7 +240,7 @@ All under `/api/companies/:cid`.
 | --- | --- | --- | --- |
 | GET | `/custom-fields` | any member | `{fields: FieldDef[]}` |
 | PUT | `/custom-fields` | owner, admin (settings area; tokens: full scope) | `{fields: FieldDef[]}` (the whole list) → `{fields}`; `422 fields.N.<setting>: invalid \| required \| too_many \| locked \| not_supported`, `fields.<record>: too_many` |
-| PUT | `/custom-fields/values/:object/:id` | the record's write role and areas (a file: its folder; `404` for objects without fields) | `{values: {key: value \| null}}` → `{custom_fields}`; `422 custom_fields.<key>: invalid \| required \| invalid_choice \| invalid_number \| invalid_date \| invalid_email \| invalid_url \| too_long \| out_of_range \| not_found \| locked` |
+| PUT | `/custom-fields/values/:object/:id` | the record's write role and areas (a file: its folder, `403 area_restricted` when the member only reads it; `404` for objects without fields) | `{values: {key: value \| null}}` → `{custom_fields}`; `422 custom_fields.<key>: invalid \| required \| invalid_choice \| invalid_number \| invalid_date \| invalid_email \| invalid_url \| too_long \| out_of_range \| not_found \| locked` |
 | GET | `/automation-rules` | owner, admin | `{rules: Rule[], runs: Run[]}` (the company's last 50 runs) |
 | POST | `/automation-rules` | owner, admin | `RuleDef` → `201 Rule`; `409 too_many` past 50 |
 | GET / PUT / DELETE | `/automation-rules/:id` | owner, admin | `Rule` with its last 50 `runs` / `RuleDef` → `Rule` / `204` |

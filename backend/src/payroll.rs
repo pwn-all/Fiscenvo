@@ -994,6 +994,7 @@ async fn update_employee(
         .bind(seal_doc(&ctx.dek, "employees", id, &data))
         .execute(&mut *tx)
         .await?;
+    crate::people::sync_leaver(&mut tx, id, data.end_date.is_some()).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.employee_updated", json!({ "employee_id": id })).await;
     crate::people::emit(&st, &ctx, id, "updated", &changed).await;

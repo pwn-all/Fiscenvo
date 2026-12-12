@@ -115,7 +115,7 @@
 		} catch (err) {
 			const code = err instanceof PortalError ? err.code : (err as Error).message;
 			fileError =
-				code === 'invalid_type' ? t('sp.err_type') : code === 'invalid_document' ? t('sp.err_document') : code === 'too_large' ? t('sp.err_large') : code === 'closed' ? t('sp.order_closed') : t('err.unknown');
+				code === 'invalid_type' ? t('sp.err_type') : code === 'invalid_document' ? t('sp.err_document') : code === 'active_content' ? t('sp.err_active') : code === 'too_large' ? t('sp.err_large') : code === 'closed' ? t('sp.order_closed') : t('err.unknown');
 		} finally {
 			busy = false;
 		}

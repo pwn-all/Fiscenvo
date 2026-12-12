@@ -66,7 +66,9 @@ export type PublicLink = {
 	id: string;
 	kind: 'share' | 'signature' | 'request';
 	status: 'open' | 'received' | 'accepted' | 'signed';
-	url: string;
+	/** The key: only for members who may change its file or folder (`can_write`) and the member a request is for. */
+	url: string | null;
+	can_write: boolean;
 	file_id: string | null;
 	folder_id: string | null;
 	file_name: string | null;

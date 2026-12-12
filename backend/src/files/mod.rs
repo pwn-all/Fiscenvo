@@ -184,7 +184,7 @@ async fn load(st: &AppState, ctx: &CompanyCtx, tree: &Tree, id: Uuid, write: boo
         .await?
         .ok_or_else(AppError::not_found)?;
     let f = decode(ctx, &r)?;
-    if !tree.reaches(ctx, f.folder_id, false) || !shown(ctx, &f.data) {
+    if !tree.reaches(ctx, f.folder_id, false) || !shown(ctx, &f.data.links) {
         return Err(AppError::not_found());
     }
     if write && !tree.reaches(ctx, f.folder_id, true) {
@@ -394,13 +394,23 @@ pub fn sees_link(ctx: &CompanyCtx, kind: &str) -> bool {
 /// A file linked to an employee or an applicant is their personal data: only members who reach People see
 /// it at all (docs/FILES.md "Links to records"). Links to other records are left out of what a member who
 /// cannot see them is shown (`file_json`), the file is not.
-fn shown(ctx: &CompanyCtx, d: &FileData) -> bool {
-    sees(ctx, Area::People, false) || !d.links.iter().any(|l| matches!(l.kind.as_str(), "employee" | "applicant"))
+fn shown(ctx: &CompanyCtx, links: &[RecordLink]) -> bool {
+    sees(ctx, Area::People, false) || !people_linked(links)
 }
 
-/// A live file this member sees (its folders and `shown`): automation rules and custom fields
-/// (`custom_fields::visible`).
-pub async fn visible(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<bool> {
+fn people_linked(links: &[RecordLink]) -> bool {
+    links.iter().any(|l| matches!(l.kind.as_str(), "employee" | "applicant"))
+}
+
+/// Whether this member may change what is in the folder (and manage its links): a role that keeps books,
+/// the files area in full, and every folder of the chain.
+pub fn can_write(ctx: &CompanyCtx, tree: &Tree, folder: Option<Uuid>) -> bool {
+    ctx.role >= Role::Accountant && sees(ctx, Area::Files, true) && tree.reaches(ctx, folder, true)
+}
+
+/// A live file this member sees (its folders and `shown`; `write`: may change): automation rules and custom
+/// fields (`custom_fields::visible`).
+pub async fn visible(st: &AppState, ctx: &CompanyCtx, id: Uuid, write: bool) -> AppResult<bool> {
     let Some(r) =
         sqlx::query("SELECT folder_id, data FROM files WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL")
             .bind(id)
@@ -414,7 +424,9 @@ pub async fn visible(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<boo
         return Ok(false);
     }
     let d: FileData = open_doc(&ctx.dek, "files", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-    Ok(Tree::load(st, ctx, false).await?.reaches(ctx, r.get("folder_id"), false) && shown(ctx, &d))
+    let tree = Tree::load(st, ctx, false).await?;
+    let folder = r.get("folder_id");
+    Ok(tree.reaches(ctx, folder, false) && shown(ctx, &d.links) && (!write || can_write(ctx, &tree, folder)))
 }
 
 async fn sealed<T: serde::de::DeserializeOwned>(
@@ -593,7 +605,7 @@ fn file_json(tree: &Tree, ctx: &CompanyCtx, f: &Stored) -> Value {
         "custom_fields": f.data.custom_fields,
         "uploaded_by": f.data.uploaded_by, "mime": f.mime, "size": f.size, "versions": f.versions,
         "version_id": f.version_id, "keep_until": file_keep(tree, f).map(|d| d.to_string()),
-        "can_write": tree.reaches(ctx, f.folder_id, true),
+        "can_write": can_write(ctx, tree, f.folder_id),
         "created_at": rfc3339(f.created_at), "updated_at": rfc3339(f.updated_at),
     })
 }
@@ -658,7 +670,7 @@ async fn find(st: &AppState, ctx: &CompanyCtx, tree: &Tree, q: &ListQuery) -> Ap
         if (!search && f.folder_id != q.folder)
             || (f.data.archived && !q.archived)
             || !tree.reaches(ctx, f.folder_id, false)
-            || !shown(ctx, &f.data)
+            || !shown(ctx, &f.data.links)
         {
             continue;
         }
@@ -836,7 +848,7 @@ async fn read(
     let f = load(&st, &ctx, &tree, id, false).await?;
     let mut out = file_json(&tree, &ctx, &f);
     out["history"] = json!(versions_json(&st, &ctx, id).await?);
-    out["public_links"] = json!(links::of_target(&st, &ctx, Some(id), None).await?);
+    out["public_links"] = json!(links::of_target(&st, &ctx, &tree, Some(id), None).await?);
     Ok(Json(out))
 }
 
@@ -1026,7 +1038,7 @@ fn folder_json(tree: &Tree, ctx: &CompanyCtx, f: &Folder) -> Value {
     json!({
         "id": f.id, "parent_id": f.parent_id, "name": f.data.name, "path": tree.path(Some(f.id)),
         "area": f.data.area, "members": f.data.members, "retention_years": f.data.retention_years,
-        "keep_years": tree.retention(Some(f.id)), "can_write": tree.reaches(ctx, Some(f.id), true),
+        "keep_years": tree.retention(Some(f.id)), "can_write": can_write(ctx, tree, Some(f.id)),
     })
 }
 
@@ -1225,13 +1237,14 @@ pub fn trash_label(
     data: &[u8],
     parent: Option<Uuid>,
 ) -> Option<String> {
-    if !tree.reaches(ctx, parent, false) {
+    // A folder's own access rules count too, as for restoring it.
+    if !tree.reaches(ctx, if kind == "folder" { Some(id) } else { parent }, false) {
         return None;
     }
     let name = if kind == "folder" {
         open_doc::<FolderData>(&ctx.dek, "file_folders", id, data).ok()?.name
     } else {
-        Some(open_doc::<FileData>(&ctx.dek, "files", id, data).ok()?).filter(|d| shown(ctx, d))?.name
+        Some(open_doc::<FileData>(&ctx.dek, "files", id, data).ok()?).filter(|d| shown(ctx, &d.links))?.name
     };
     let path = tree.path(parent);
     Some(if path.is_empty() { name } else { format!("{path} / {name}") })
