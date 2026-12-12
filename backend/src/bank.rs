@@ -20,6 +20,7 @@ use sqlx::Row;
 use time::Date;
 use uuid::Uuid;
 
+use crate::access::Area;
 use crate::agent::ChatAction;
 use crate::ai::{self, Part};
 use crate::calc::round2;
@@ -1368,6 +1369,19 @@ async fn reconcilable(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<()> 
     Ok(())
 }
 
+/// Reconciling writes the documents it links, each in its own area (`access.rs`): payments on invoices are
+/// sales, expenses and expense claims purchases; the bank area alone does not change them.
+fn need_areas<'a>(ctx: &CompanyCtx, kinds: impl IntoIterator<Item = &'a str>) -> AppResult<()> {
+    for kind in kinds {
+        match kind {
+            "invoice" => ctx.need(Area::Sales, true)?,
+            "expense" | "claim" => ctx.need(Area::Purchases, true)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn lock_line(st: &AppState, t: &Tx) -> AppResult<crate::Lease> {
     crate::try_lock(&st.db, &format!("bank-line:{}", t.id))
         .await?
@@ -1386,6 +1400,7 @@ async fn apply_match(
     by: Option<&str>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
+    need_areas(ctx, links.iter().map(|l| l.kind.as_str()))?;
     reconcilable(st, ctx, t).await?;
     if links.iter().any(|l| l.kind == "payout") {
         return match links.as_slice() {
@@ -1664,6 +1679,7 @@ async fn match_tx(
 
 async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
+    need_areas(ctx, t.data.links.iter().map(|l| l.kind.as_str()))?;
     reconcilable(st, ctx, t).await?;
     let lease = lock_line(st, t).await?;
     let done: AppResult<()> = async {
@@ -1816,6 +1832,7 @@ async fn expense_for_line(
     by: Option<&str>,
 ) -> AppResult<expenses::StoredExpense> {
     ctx.require(Role::Accountant)?;
+    need_areas(ctx, ["expense"])?;
     require_open(t)?;
     reconcilable(st, ctx, t).await?;
     if t.data.amount >= Decimal::ZERO {

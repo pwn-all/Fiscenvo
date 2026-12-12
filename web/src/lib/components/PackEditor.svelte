@@ -35,7 +35,8 @@
 				reports: p.reports.filter((id) => reports.some((r) => r.id === id)),
 				standard: [...p.standard],
 				period: p.period,
-				schedule: { ...p.schedule },
+				// Packs saved before the month was asked have month 0: start a switch to yearly at January.
+				schedule: { ...p.schedule, month: p.schedule.month || 1 },
 				members: p.members.filter((id) => members.some((m) => m.user_id === id)),
 				emails: [...p.emails],
 				formats: [...p.formats]

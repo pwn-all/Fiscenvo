@@ -2,7 +2,7 @@
 	// "Close the books up to" a date (docs/LEDGER.md "Closing the books"): admins close or close further; moving the
 	// date back reopens closed periods, the owner only and with a reason. The server checks all of it again.
 	import { put } from '#lib/api.ts';
-	import { errorText, fieldErrors, isAdmin, isOwner, toast } from '#lib/state.svelte.ts';
+	import { errorText, fieldErrors, isAdmin, isOwner, level, toast } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -45,7 +45,7 @@
 		{#if closed}<span class="badge warn">{t('lg.close.closed', { date: date(closed) })}</span>{:else}<span class="badge">{t('lg.close.none')}</span>{/if}
 	</div>
 	<p class="small muted">{t('lg.close.intro')}</p>
-	{#if isAdmin()}
+	{#if isAdmin() && level('accounting') === 'full'}
 		<div class="grid c2">
 			<Field id="lg-close-until" type="date" label={t('lg.close.until')} bind:value={until} max={today()} error={errors.books_closed_until} />
 			{#if reopens && isOwner()}

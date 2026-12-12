@@ -309,8 +309,9 @@ async fn automation_run(State(st): State<AppState>, ctx: CompanyCtx) -> AppResul
     if ctx.role < Role::Accountant {
         return Ok(Json(json!({ "skipped": "role" })));
     }
-    // It issues, emails and matches across areas: a member with restricted access never triggers it.
-    if !ctx.limits.is_empty() {
+    // It issues, emails and matches across areas: a member with restricted access never triggers it. Payroll
+    // is not among them, so an admin with only payroll pages closed still does (`access::split`).
+    if ctx.limits.keys().any(|a| *a != crate::access::Area::Payroll) {
         return Ok(Json(json!({ "skipped": "access" })));
     }
     // Messenger links of a replaced MESSENGER_KEY were revoked at start-up; the key rotates here, once.

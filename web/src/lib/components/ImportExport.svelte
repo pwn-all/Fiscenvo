@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { downloadBlob, getBlob, post } from '#lib/api.ts';
-	import { canWrite, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
+	import { AREAS } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { today } from '#lib/format.ts';
 	import { autoMap, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
@@ -13,6 +14,10 @@
 
 	let { cid }: { cid: string } = $props();
 	const MAX_ROWS = 5000;
+	// Whole-company copies need the settings area and a view of every area (`access::route_scope`).
+	const whole = $derived(level('settings') === 'full' && AREAS.every((a) => level(a) !== 'none'));
+	const writer = $derived(canWrite() && whole);
+	const admin = $derived(isAdmin() && whole);
 
 	// Export -------------------------------------------------------------------------------------
 	async function exportCsv(entity: 'customers' | 'invoices' | 'expenses') {
@@ -167,11 +172,11 @@
 {/snippet}
 
 <div class="stack loose">
-	{#if !canWrite()}<div class="alert">{t('set.read_only')}</div>{/if}
+	{#if !writer}<div class="alert">{t('set.read_only')}</div>{/if}
 
-	{#if isAdmin()}<FullBackup {cid} />{/if}
+	{#if admin}<FullBackup {cid} />{/if}
 
-	{#if canWrite()}
+	{#if writer}
 		<section class="card stack">
 			<h2>{t('io.export')}</h2>
 			<p class="small muted">{t('io.export_sub')}</p>
@@ -183,9 +188,9 @@
 		</section>
 	{/if}
 
-	{#if isAdmin()}<MigrateWizard {cid} />{/if}
+	{#if admin}<MigrateWizard {cid} />{/if}
 
-	{#if isAdmin()}
+	{#if admin}
 		<details class="card stack">
 			<summary class="strong">{t('bk.legacy_title')}</summary>
 			<p class="small muted">{t('io.restore_sub')}</p>
@@ -206,7 +211,7 @@
 		</details>
 	{/if}
 
-	{#if canWrite()}
+	{#if writer}
 		<section class="card stack">
 			<h2>{t('io.csv_import')}</h2>
 			<p class="small muted">{t('io.csv_sub')}</p>

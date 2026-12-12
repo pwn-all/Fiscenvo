@@ -1014,7 +1014,7 @@ test('decimal input: commas are thousands separators and dropped, only "." is th
 	assert.equal(sumAmounts(['2,000.00', '-60.00']), '1940.00', 'cash count difference');
 });
 
-import { AREAS, areaOf, choices } from './access.ts';
+import { AREAS, areaOf, areasOf, choices } from './access.ts';
 
 test('access per area: pages map to the server areas; only levels up to the role (and payroll totals) are offered', () => {
 	const c = '/c/0190a1b2-0000-7000-8000-000000000001';
@@ -1028,6 +1028,11 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(areaOf(`${c}/trash`), null);
 	assert.equal(areaOf(`${c}/constructor`), null, 'no prototype keys');
 	assert.equal(areaOf('/onboarding'), null);
+	// The dashboard and projects show sales and purchases too, as on the server (review agy#37, codex#3).
+	assert.deepEqual(areasOf(c), ['reports', 'sales', 'purchases']);
+	assert.deepEqual(areasOf(`${c}/projects/x`), ['projects', 'sales', 'purchases']);
+	assert.deepEqual(areasOf(`${c}/reports/vat`), ['tax']);
+	assert.deepEqual(areasOf(`${c}/settings`), []);
 	assert.deepEqual(choices('sales', 'full'), ['full', 'view', 'none']);
 	assert.deepEqual(choices('sales', 'view'), ['view', 'none']);
 	assert.deepEqual(choices('sales', 'none'), ['none']);

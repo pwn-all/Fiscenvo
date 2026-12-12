@@ -32,7 +32,8 @@ active one with the current document (same key, new nonce, expiry extended to 90
 Invoices must be issued. The link is `PUBLIC_URL/s/{id}#{key}`.
 
 - The snapshot (document, seller, logo, pay-online URL) holds what the customer may see: the contact's notes,
-  the payment provider's state and errors, refund handling and e-invoice messages are left out. It is
+  the payment provider's state and errors, refund handling, e-invoice messages and a margin-scheme sale's
+  purchase prices and margin VAT (the buyer is shown no VAT, Executive Regulation Art. 29(7)) are left out. It is
   encrypted with a random 256-bit key using AES-256-GCM with AAD `share:{id}`, so a snapshot cannot be moved
   to another link.
 - The key exists only in the URL fragment, which browsers never send to servers, and sealed with the

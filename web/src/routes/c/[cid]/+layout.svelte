@@ -6,7 +6,7 @@
 	import { logout } from '#lib/auth.ts';
 	import { hasDeviceKey } from '#lib/device.ts';
 	import { app, errorText, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
-	import { areaOf } from '#lib/access.ts';
+	import { areasOf } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { applyTheme, ui } from '#lib/theme.svelte.ts';
 	import type { Company } from '#lib/types.ts';
@@ -108,7 +108,7 @@
 	const cashier = $derived(app.company?.role === 'cashier');
 	const till = $derived(link('/pos', t('pos.nav'), 'cart'));
 	// Areas an owner or admin closed to this member are left out (docs/SECURITY-MODEL.md "Access per area").
-	const reachable = (i: NavItem) => level(areaOf(i.href)) !== 'none';
+	const reachable = (i: NavItem) => areasOf(i.href).every((a) => level(a) !== 'none');
 	const withAccess = (entries: (NavItem | NavGroup)[]) =>
 		entries.flatMap((e): (NavItem | NavGroup)[] => ('items' in e ? (e.items.some(reachable) ? [{ ...e, items: e.items.filter(reachable) }] : []) : reachable(e) ? [e] : []));
 	// An employee reaches only their own claims and their own security settings; a cashier only the till.
@@ -184,7 +184,7 @@
 
 	// A page of an area closed to this member shows a "no access" card instead; the dashboard (reports) is
 	// the landing page, so without it the member lands on the first page they reach.
-	const noAccess = $derived(status === 'ready' && !isEmployee() && !cashier && level(areaOf(page.url.pathname)) === 'none');
+	const noAccess = $derived(status === 'ready' && !isEmployee() && !cashier && areasOf(page.url.pathname).some((a) => level(a) === 'none'));
 	$effect(() => {
 		const first = pages[0]?.href;
 		if (noAccess && page.url.pathname === `/c/${cid}` && first && first !== `/c/${cid}`) untrack(() => goto(first, { replaceState: true }));

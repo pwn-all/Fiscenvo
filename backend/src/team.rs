@@ -57,6 +57,12 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<ser
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
+    // Pickers everywhere need the names; the rest is the team area's (`access.rs`).
+    if !ctx.reaches(crate::access::Area::Team, false) {
+        let names =
+            members.iter().map(|r| json!({ "user_id": r.get::<Uuid, _>("id"), "name": r.get::<String, _>("name") }));
+        return Ok(Json(json!({ "members": names.collect::<Vec<_>>(), "invitations": [] })));
+    }
     let invitations = if ctx.role >= Role::Admin {
         sqlx::query(
             "SELECT i.id, i.email, i.role, i.expires_at, u.name AS invited_by FROM invitations i \
