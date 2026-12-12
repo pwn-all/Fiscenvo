@@ -592,6 +592,10 @@ async fn files_workspace() {
     assert_eq!((status, up["uploads"].as_i64()), (StatusCode::OK, Some(1)), "{up}");
     let bad = b"{\"name\":\"run.exe\"}\nMZ\x90\x00".to_vec();
     public(&mut visitor, "POST", &format!("{rpath}/upload"), &rl.proof, None, Some(seal(&rl, &aad, &bad))).await;
+    // A PDF with a script is refused like on the careers page and the supplier portal.
+    let active =
+        b"{\"name\":\"form.pdf\"}\n%PDF-1.7\n<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\n%%EOF".to_vec();
+    public(&mut visitor, "POST", &format!("{rpath}/upload"), &rl.proof, None, Some(seal(&rl, &aad, &active))).await;
     let stored: Vec<Vec<u8>> = sqlx::query_scalar("SELECT blob FROM file_link_items WHERE link_id = $1 AND incoming")
         .bind(Uuid::parse_str(&rl.id).unwrap())
         .fetch_all(&db)
@@ -615,10 +619,14 @@ async fn files_workspace() {
     .fetch_one(&db)
     .await
     .unwrap();
-    assert_eq!(refused, 1);
+    assert_eq!(refused, 2, "the executable and the active PDF");
     let mine = ceo.ok("GET", &at("files/links"), None).await;
     let req = mine.as_array().unwrap().iter().find(|x| x["id"] == to_oasis["id"]).unwrap();
-    assert_eq!((req["status"].as_str(), req["uses"].as_i64()), (Some("received"), Some(2)));
+    assert_eq!(
+        (req["status"].as_str(), req["uses"].as_i64()),
+        (Some("received"), Some(3)),
+        "three uploads arrived, two refused"
+    );
     sqlx::query("UPDATE file_links SET due_date = current_date - 3 WHERE id = $1")
         .bind(Uuid::parse_str(to_omar["id"].as_str().unwrap()).unwrap())
         .execute(&db)
