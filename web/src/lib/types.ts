@@ -242,7 +242,8 @@ export type CreditNoteInfo = {
 
 export type InvoiceKind = 'invoice' | 'credit_note' | 'self_billed';
 export type InvoiceInput = {
-	/** `self_billed`: a tax invoice we raise as the buyer for a supplier with a self-billing agreement. */
+	/** `self_billed`: a tax invoice we raise as the buyer for a supplier with a self-billing agreement (with
+	 * `credit_note`, a self-billed tax credit note for one). */
 	kind: InvoiceKind;
 	customer_id: string;
 	issue_date: string;
@@ -326,6 +327,8 @@ export type InvoiceSummary = {
 	einvoice_status: EinvoiceStatus;
 	overdue: boolean;
 	debit_note?: boolean;
+	/** A credit note (a sales one, or a self-billed one: `kind` is `self_billed`). */
+	credit_note?: boolean;
 	/** In the invoice list: the document's custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
 };

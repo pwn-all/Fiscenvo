@@ -66,9 +66,10 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Profit margin scheme | flag 3; purchase price per line; the user confirms the conditions | every line `N` at 5% with no VAT (ibr-116/108-ae), see below |
 | Disclosed agent billing | a principal (a customer with a TRN) | flag 6, Principal ID (BTAE-14) in `SellerSupplierParty`, see below |
 | Self-billing | `kind=self_billed`, a supplier with a recorded agreement | PINT AE Self-Billing: `selfbilling-1@ae-1`, `389`, supplier as seller, see below |
+| Self-billed tax credit note | from an issued self-billed invoice, with a credit-note reason | PINT AE Self-Billing `CreditNote`, `261`, `BillingReference`, see below |
 
-**Not yet supported:** self-billed credit notes (`261`), document-level allowances and charges,
-attachments, and the Tax Data Document itself (the ASP produces it).
+**Not yet supported:** document-level allowances and charges, attachments, and the Tax Data Document
+itself (the ASP produces it).
 
 ## Sales to consumers (B2C)
 
@@ -169,8 +170,9 @@ The buyer may raise the tax invoice for a supply it receives when it is a Regist
 the buyer **agreed in writing** that the supplier will not issue tax invoices for these supplies, the
 invoice has every particular of a tax invoice and displays the words **"Tax Invoice raised by buyer"**
 (Executive Regulation Art. 59(9); the supplier's own invoice is then not a tax invoice, Art. 59(10)).
-The MoF guidelines (section 10.3) add that self-billing exists for tax invoices only, so the supplier
-must be registered for VAT, and that the buyer must be on the e-invoicing system.
+The MoF guidelines (section 10.3) add that self-billing exists for tax invoices and tax credit notes only
+(never commercial invoices), so the supplier must be registered for VAT, and that the buyer must be on the
+e-invoicing system.
 
 - **The agreement** is recorded on the supplier's customer record: *Self-billing agreement*, the date of
   the written agreement (`self_billing_agreed`; a TRN is required with it). Keep the signed agreement.
@@ -198,6 +200,42 @@ The assistant's `create_invoice_draft` tool takes `kind: "self_billed"`, `margin
 `purchase_price` on lines) and `principal_id`; it only ever writes drafts, and the margin confirmation is
 given by the user before issuing.
 
+### Self-billed credit notes
+
+Under the same kind of agreement the buyer may raise the supplier's **tax credit note**: it is then treated as
+issued by the supplier when the buyer is a Registrant, both agreed that the supplier will not issue tax credit
+notes for these supplies, it has every particular of a tax credit note and displays the words **"Tax Credit
+Note created by buyer"** (Executive Regulation Art. 60(4)); a credit note the supplier issues for such a supply
+is then not a tax credit note (Art. 60(5)). The MoF guidelines (section 10.1) list the self-billed electronic
+Tax Credit Note as one of the six e-invoice categories. Fiscenvo reads the recorded `self_billing_agreed` as
+covering credit notes too (the conservative reading: one written agreement, which should say so).
+
+- **Self-billed invoice → Create self-billed credit note** (next to the invoice's other actions) drafts it
+  from an issued self-billed invoice: the same supplier, currency, rate and lines, reason C (consideration
+  altered). Cut the lines down to the credit, choose the reason (A–E or VD, as for any credit note) and issue
+  it. It is refused with the same checks as a self-billed invoice (agreement on or before its date, the
+  supplier's TRN, TIN and legal ID, a taxable line), and when its invoice is not an issued self-billed
+  invoice of the same supplier (`credit_note.original_invoice_id: invalid`) or has another exchange rate.
+  A credit transfer is the supplier paying the credit back to our account (our IBAN is the payee account).
+- **Numbering:** a series of its own, `SBCN-00001`, `SBCN-00002`, …
+- **XML:** PINT AE Self-Billing 1.0.5 `CreditNote`: the same `CustomizationID` and `ProfileID`,
+  `CreditNoteTypeCode 261` (BIS section 1.5.1 "Self-Billing Credit Note"; rule ibr-cl-01 allows 261 and 81
+  only), the reason as `DiscrepancyResponse` (BTAE-03), the self-billed invoice as `BillingReference`
+  (IBG-03), no due date (rules ibr-127-ae and ibr-191-ae exempt 261), the supplier as seller, as in the
+  official sample *Self billing tax credit note.xml*. It is submitted to our ASP like any e-invoice.
+- **Books:** it is a supplier credit note. Issuing books it as an expense marked *Credit note*, with the XML
+  attached and the invoice's number as the original document: its cost and input VAT count negative, so box 9
+  of the return falls in the period of its date and the FTA Audit File lists it as an `AP Credit Note`. How it
+  is settled follows the invoice's purchase, as a sales credit note first settles its invoice:
+  - **applied**: while that purchase is still to be paid (*paid later*, with a payment date not passed), the
+    credit note takes the same payment date and method, so the payable (2000) falls by the credit at once and
+    the payment on that date takes only the rest from the bank. Pay that rest by hand: a payment batch pays the
+    purchase's own amount (supplier credit notes are not netted there);
+  - **refunded**: once the purchase is paid, the supplier owes the credit back; it counts as received on the
+    credit note's date until its purchase is given the day the money arrives (*Open the purchase*).
+- PDF and print: headed by the supplier, titled **Tax Credit Note created by buyer** / إشعار دائن ضريبي صادر
+  عن المشتري, with the original invoice and the reason.
+
 ### Sources (checked 12 December 2026)
 
 - PINT AE Billing 1.0.5, <https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/>: BIS sections 1.5.1 (document
@@ -207,17 +245,21 @@ given by the user before issuing.
   VAT); jurisdiction Schematron rules ibr-102/105/108/111/114/115/116/137/157/176-ae; samples
   *Margin scheme.xml* and *Disclosed.agent.billing.xml* in `resources.zip`.
 - PINT AE Self-Billing 1.0.5, <https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae-sb/>: BIS sections 1.1
-  (roles) and 5.1.1 (identifiers); Schematron rule ibr-cl-01 (389/480, 261/81); sample *Self Billing.xml*.
+  (roles), 1.5.1 (261 "Self billed credit note") and 5.1.1 (identifiers); Schematron rules ibr-cl-01
+  (389/480, 261/81), ibr-127-ae, ibr-191-ae and ibr-192-ae; samples *Self Billing.xml* and *Self billing tax
+  credit note.xml*.
 - Ministry of Finance, *UAE Electronic Invoicing Guidelines* v2.1 (25 November 2026),
   <https://mof.gov.ae/wp-content/uploads/2026/10/UAE-Electronic-Invoicing-Guidelines_En.pdf>: sections
-  6.2, 10.1, 10.3 and 10.4 (scenarios 3 margin scheme and 6 agent billing); *UAE Electronic Invoice
-  Mandatory Fields* v1.1 (28 October 2026).
+  6.2, 10.1 (the six categories, self-billed electronic Tax Credit Notes among them), 10.3 and 10.4
+  (scenarios 3 margin scheme and 6 agent billing); *UAE Electronic Invoice Mandatory Fields* v1.1 (28
+  October 2026).
 - Federal Decree-Law No. 8 of 2017 and its amendments, as published by the Ministry of Finance
   (consolidated to Federal Decree-Law 16/2025, FTA copy of 28 November 2025): Art. 9 (supply via agent),
   Art. 43 (profit margin).
 - Cabinet Decision No. 52 of 2017 and its amendments, as published by the Ministry of Finance (October
   2026), <https://mof.gov.ae/wp-content/uploads/2026/10/Cabinet-Decision-No.-52-of-2017-of-the-Executive-Regulation-of-Federal-Decree-Law-No-8-of-2017-and-its-amendments_En.pdf>:
-  Art. 29 (profit margin scheme), Art. 59(9)–(11) (self-billing, agents).
+  Art. 29 (profit margin scheme), Art. 59(9)–(11) (self-billing, agents), Art. 60(4)–(5) (self-billed tax
+  credit notes).
 - FTA, *Profit Margin Scheme* VAT guide VATGPM1 (January 2026),
   <https://tax.gov.ae/Datafolder/Files/Pdf/2026/Guide/Profit%20Margin-Scheme-EN-02-01-2026-re.pdf>:
   sections 3.5, 4.3, 5.2 and 6 (return boxes 1 and 9, the scheme question).
@@ -282,12 +324,14 @@ Run the official artefacts against generated samples of every scenario:
 ./scripts/validate-pint-ae.sh
 # ok    credit-note.xml
 # ok    debit-note.xml
+# ok    deposit-final-invoice.xml
 # ok    disclosed-agent-invoice.xml
 # ok    export-invoice.xml
 # ok    foreign-currency-invoice.xml
 # ok    margin-scheme-invoice.xml
 # ok    out-of-scope-invoice.xml
 # ok    reverse-charge-invoice.xml
+# ok    self-billed-credit-note.xml
 # ok    self-billed-invoice.xml
 # ok    standard-invoice.xml
 ```

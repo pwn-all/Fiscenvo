@@ -322,7 +322,7 @@ async fn self_billing_books_a_purchase_and_needs_an_agreement() {
     assert!(sales.as_array().unwrap().iter().all(|i| i["id"] != json!(id)), "not a sale");
     let own = ceo.ok("GET", &format!("{base}/invoices?kind=self_billed"), None).await;
     assert_eq!(own.as_array().unwrap().len(), 1);
-    // Payments, credit notes and the customer's statement are for sales.
+    // Payments, debit notes and the customer's statement are for sales (its credit note is self-billed too, below).
     let (status, _) = ceo
         .call(
             "POST",
@@ -331,7 +331,7 @@ async fn self_billing_books_a_purchase_and_needs_an_agreement() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = ceo.call("POST", &format!("{base}/invoices/{id}/credit-note"), None).await;
+    let (status, _) = ceo.call("POST", &format!("{base}/invoices/{id}/debit-note"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-02-28"), None).await;
@@ -352,4 +352,130 @@ async fn self_billing_books_a_purchase_and_needs_an_agreement() {
         (status, err["fields"]["customer.self_billing_agreed"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
     );
+}
+
+/// Sum of every account's debit minus credit: zero when the books balance.
+fn unbalanced(tb: &Value) -> Decimal {
+    tb["rows"].as_array().unwrap().iter().map(|r| num(&r["debit"]) - num(&r["credit"])).sum()
+}
+
+/// Issues a self-billed invoice for 12,000 + 600 VAT dated `day`; returns its id and the expense it was booked as.
+async fn self_billed_invoice(ceo: &mut Browser, base: &str, supplier: &str, day: &str) -> (String, String) {
+    let draft = json!({ "kind": "self_billed", "customer_id": supplier, "issue_date": day, "payment_means": "42",
+        "lines": [{ "description": "Scrap collection services", "item_type": "S", "quantity": "1",
+                    "unit_price": "12000", "tax_category": "S" }] });
+    let id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    (id, issued["expense_id"].as_str().unwrap().to_string())
+}
+
+/// A self-billed credit note (Executive Regulation Art. 60(4)) of a quarter of `invoice`, dated `day`: drafted from it,
+/// issued, and the purchase it was booked as.
+async fn self_billed_credit(ceo: &mut Browser, base: &str, invoice: &str, day: &str) -> (Value, Value) {
+    let mut cn = ceo.ok("POST", &format!("{base}/invoices/{invoice}/credit-note"), None).await;
+    assert_eq!(
+        (cn["kind"].as_str(), cn["credit_note"]["original_invoice_id"].as_str()),
+        (Some("self_billed"), Some(invoice))
+    );
+    let id = cn["id"].as_str().unwrap().to_string();
+    (cn["issue_date"], cn["lines"][0]["quantity"]) = (json!(day), json!("0.25"));
+    cn["credit_note"]["reason"] = json!("Weighed again: a quarter less");
+    ceo.ok("PUT", &format!("{base}/invoices/{id}"), Some(cn)).await;
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    let e = ceo.ok("GET", &format!("{base}/expenses/{}", issued["expense_id"].as_str().unwrap()), None).await;
+    (issued, e)
+}
+
+#[tokio::test]
+async fn self_billed_credit_notes_reverse_the_purchase() {
+    let Some((app, mut ceo, base)) = company("selfcredit").await else { return };
+    // Dates around today: a bill is open only while its payment date is still ahead.
+    let today = time::OffsetDateTime::now_utc().date();
+    let (day, later) = (today.to_string(), (today + time::Duration::days(30)).to_string());
+    let quarter = today
+        .replace_day(1)
+        .unwrap()
+        .replace_month(time::Month::try_from((u8::from(today.month()) - 1) / 3 * 3 + 1).unwrap())
+        .unwrap();
+    let mut body = contact("Copper Recyclers", Some("100765432100003"));
+    body["self_billing_agreed"] = json!("2026-01-01");
+    let supplier = add_contact(&mut ceo, &base, body).await;
+
+    // 1. Applied: the invoice's purchase is still to be paid in 30 days, so the credit note is set against it.
+    let (sb, bill) = self_billed_invoice(&mut ceo, &base, &supplier, &day).await;
+    let mut e = ceo.ok("GET", &format!("{base}/expenses/{bill}"), None).await;
+    (e["paid_at"], e["payment_method"]) = (json!(later), json!("bank_transfer"));
+    ceo.ok("PUT", &format!("{base}/expenses/{bill}"), Some(e)).await;
+    let (cn, credit) = self_billed_credit(&mut ceo, &base, &sb, &day).await;
+    assert_eq!((cn["number"].as_str(), cn["type_code"].as_str()), (Some("SBCN-00001"), Some("261")), "{cn}");
+    assert_eq!(cn["payment_status"], "unpaid", "a purchase: paid through its expense, nothing on the document");
+    assert_eq!(
+        (credit["credit_note"].as_bool(), credit["original_document"].as_str(), credit["supplier_trn"].as_str()),
+        (Some(true), Some("SB-00001"), Some("100765432100003"))
+    );
+    assert_eq!((num(&credit["net_amount"]), num(&credit["vat_amount"])), (dec("3000"), dec("150")));
+    assert_eq!(
+        (credit["paid_at"].as_str(), credit["payment_method"].as_str()),
+        (Some(later.as_str()), Some("bank_transfer"))
+    );
+
+    // XML: the Self-Billing specification's CreditNote 261, naming the self-billed invoice; the supplier sells.
+    let cn_id = cn["id"].as_str().unwrap();
+    let (_, xml) = ceo.call("GET", &format!("{base}/invoices/{cn_id}/xml"), None).await;
+    let xml = xml.as_str().unwrap();
+    assert!(xml.contains("<CreditNote ") && xml.contains("<cbc:CreditNoteTypeCode>261</cbc:CreditNoteTypeCode>"));
+    assert!(xml.contains("<cbc:CustomizationID>urn:peppol:pint:selfbilling-1@ae-1</cbc:CustomizationID>"));
+    assert!(xml.contains("<cac:InvoiceDocumentReference><cbc:ID>SB-00001</cbc:ID>"));
+    assert!(xml[..xml.find("<cac:AccountingCustomerParty>").unwrap()].contains("Copper Recyclers LLC"));
+    // The PDF is titled as Art. 60(4)(d) asks.
+    let (status, _) = ceo.call("GET", &format!("{base}/invoices/{cn_id}/pdf"), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Books: cost and input VAT fall by the credit, the payable to the rest; paid, only the rest leaves the bank.
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={day}"), None).await;
+    assert_eq!((balance(&tb, "7900"), balance(&tb, "1300")), (dec("9000"), dec("450")));
+    assert_eq!((balance(&tb, "2000"), balance(&tb, "1010")), (dec("-9450"), dec("0")));
+    assert_eq!((balance(&tb, "4000"), balance(&tb, "2100"), balance(&tb, "1100")), (dec("0"), dec("0"), dec("0")));
+    assert_eq!(unbalanced(&tb), dec("0"));
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={later}"), None).await;
+    assert_eq!((balance(&tb, "2000"), balance(&tb, "1010")), (dec("0"), dec("-9450")));
+
+    // Never among sales; listed with the self-billed documents as a credit note.
+    let sales = ceo.ok("GET", &format!("{base}/invoices"), None).await;
+    assert!(sales.as_array().unwrap().iter().all(|i| i["id"] != cn["id"]), "not a sale");
+    let own = ceo.ok("GET", &format!("{base}/invoices?kind=self_billed"), None).await;
+    let listed = own.as_array().unwrap().iter().find(|i| i["id"] == cn["id"]).unwrap();
+    assert_eq!((listed["kind"].as_str(), listed["credit_note"].as_bool()), (Some("self_billed"), Some(true)));
+    // Neither a credit note of a credit note, nor a debit note of a self-billed invoice.
+    let (status, _) = ceo.call("POST", &format!("{base}/invoices/{cn_id}/credit-note"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 2. Refunded: a second invoice paid on its date; its credit note is money the supplier pays back.
+    let (sb2, _) = self_billed_invoice(&mut ceo, &base, &supplier, &day).await;
+    let (cn2, refund) = self_billed_credit(&mut ceo, &base, &sb2, &day).await;
+    assert_eq!(cn2["number"].as_str(), Some("SBCN-00002"));
+    // A self-billed draft stays what it was drafted as: a credit note never turns into an invoice.
+    let mut draft = ceo.ok("POST", &format!("{base}/invoices/{sb2}/credit-note"), None).await;
+    let path = format!("{base}/invoices/{}", draft["id"].as_str().unwrap());
+    draft["credit_note"] = Value::Null;
+    let (status, err) = ceo.call("PUT", &path, Some(draft)).await;
+    assert_eq!((status, err["fields"]["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "{err}");
+    ceo.ok("DELETE", &path, None).await;
+    assert_eq!((refund["paid_at"].as_str(), refund["original_document"].as_str()), (None, Some("SB-00002")));
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={day}"), None).await;
+    // Both purchases: 24,000 less 6,000 of credit; input VAT 1,200 less 300; the second paid 12,600, 3,150 back.
+    assert_eq!((balance(&tb, "7900"), balance(&tb, "1300")), (dec("18000"), dec("900")));
+    assert_eq!((balance(&tb, "1010"), balance(&tb, "2000")), (dec("-9450"), dec("-9450")));
+    assert_eq!(unbalanced(&tb), dec("0"));
+
+    // VAT 201: box 9 nets the credit notes in the period of their date; nothing in the sales boxes.
+    let vat = ceo.ok("GET", &format!("{base}/filings/vat/{quarter}"), None).await;
+    let b9 = vat_box(&vat, "9");
+    assert_eq!((num(&b9["amount"]), num(&b9["vat"])), (dec("18000"), dec("900")), "{vat}");
+    assert_eq!((num(&vat_box(&vat, "1b")["amount"]), num(&vat_box(&vat, "1b")["vat"])), (dec("0"), dec("0")));
+    assert_eq!(num(&vat_box(&vat, "14")["vat"]), dec("-900"));
+    // The FTA Audit File lists the credit notes as negative purchases and reconciles with the return.
+    let check = ceo.ok("GET", &format!("{base}/faf/check?from={quarter}&to={day}"), None).await;
+    assert_eq!(check["purchases"]["ok"], true, "{check}");
+    let _ = app;
 }

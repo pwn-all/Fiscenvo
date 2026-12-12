@@ -165,6 +165,10 @@ Postings for the scenarios of [E-INVOICING.md](E-INVOICING.md#profit-margin-sche
 - **Self-billing.** A self-billed invoice is a purchase: issuing it books an expense (its category,
   supplier, net, VAT), whose postings are those of any purchase (Dr cost and 1300 input VAT / Cr bank,
   or 2000 when paid later). The self-billed document itself posts nothing, so it is never counted twice.
+  A self-billed credit note books a supplier credit note expense (the same postings reversed: Dr bank or
+  2000 / Cr cost and 1300). While its invoice's purchase is still to be paid it takes that purchase's payment
+  date, so 2000 falls by the credit at once and the payment takes only the rest from the bank; otherwise the
+  refund counts on its own date (E-INVOICING.md "Self-billed credit notes").
 
 ## Journals
 

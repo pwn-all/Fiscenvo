@@ -49,7 +49,7 @@
 			: invoice.deposit && invoice.kind === 'invoice'
 				? bi(invoice.b2c ? 'p.deposit_simplified' : 'p.deposit') // still a tax invoice (Decree-Law Art. 25(7))
 			: selfBilled
-				? bi('p.self_billed') // Executive Regulation Art. 59(9)(d)
+				? bi(invoice.credit_note ? 'p.self_billed_credit' : 'p.self_billed') // Executive Regulation Art. 60(4)(d), 59(9)(d)
 				: invoice.kind === 'credit_note'
 				? bi(invoice.type_code === '81' ? 'p.credit_note_out_of_scope' : 'p.credit_note')
 				: invoice.debit_note
@@ -61,7 +61,7 @@
 						: bi('p.tax_invoice')
 	);
 	// What a credit note corrects or a debit note adds to.
-	const ref = $derived(invoice.kind === 'credit_note' ? invoice.credit_note : invoice.debit_note);
+	const ref = $derived(invoice.kind === 'credit_note' || selfBilled ? invoice.credit_note : invoice.debit_note);
 	// A self-billed invoice is the supplier's: the supplier heads it and we are billed.
 	const issuer = $derived(
 		selfBilled && invoice.customer

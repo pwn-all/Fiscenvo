@@ -385,7 +385,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     if let Some(po) = i.purchase_order.as_deref() {
         facts.push((bi("PO", "أمر الشراء"), po.to_string()));
     }
-    let reference = if d.kind == "credit_note" { &i.credit_note } else { &i.debit_note };
+    let reference = if i.credit() { &i.credit_note } else { &i.debit_note };
     if let Some(cn) = reference {
         if let Some(n) = cn.original_number.as_deref() {
             let date = cn.original_issue_date.as_deref().map(day).unwrap_or_default();
@@ -668,7 +668,8 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
         // Only a VAT document is a tax credit note (Executive Regulation Art. 60): 81, like 480, has no VAT.
         ("credit_note", Some("81")) => ("Credit Note", "إشعار دائن"),
         ("credit_note", _) => ("Tax Credit Note", "إشعار دائن ضريبي"),
-        // Executive Regulation Art. 59(9)(d): the words "Tax Invoice raised by buyer".
+        // Executive Regulation Art. 60(4)(d) and 59(9)(d): "Tax Credit Note created by buyer", "Tax Invoice raised by buyer".
+        ("self_billed", _) if d.input.credit_note.is_some() => crate::pint_ae::SELF_BILLED_CREDIT_TITLE,
         ("self_billed", _) => crate::pint_ae::SELF_BILLED_TITLE,
         // A debit note is an additional tax invoice (Decree-Law Art. 62(1)), so it keeps the invoice's words.
         ("invoice", Some("480")) if d.input.debit_note.is_some() => ("Debit Note", "إشعار مدين"),
@@ -1428,6 +1429,9 @@ mod tests {
         assert_eq!(title(&Doc { type_code: Some("480".into()), ..advance }).0, "Invoice · Advance Payment");
         // Executive Regulation Art. 59(9)(d).
         assert_eq!(title(&Doc { kind: "self_billed".into(), ..doc.clone() }).0, "Tax Invoice raised by buyer");
+        let mut sbc = Doc { kind: "self_billed".into(), ..doc.clone() };
+        sbc.input.credit_note = Some(crate::invoices::CreditNoteRef::default());
+        assert_eq!(title(&sbc).0, "Tax Credit Note created by buyer");
         // A margin-scheme invoice by a disclosed agent renders with its statements.
         let mut margin = doc.clone();
         for l in &mut margin.input.lines {
@@ -1447,6 +1451,7 @@ mod tests {
         let sh = Shaper::new();
         for t in [
             crate::pint_ae::SELF_BILLED_TITLE,
+            crate::pint_ae::SELF_BILLED_CREDIT_TITLE,
             ("Simplified Tax Invoice", "فاتورة ضريبية مبسطة"),
             ("Tax Credit Note", "إشعار دائن ضريبي"),
             ("Simplified Tax Invoice · Debit Note", "فاتورة ضريبية مبسطة · إشعار مدين"),

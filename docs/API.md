@@ -513,12 +513,14 @@ type Totals = {
 
 type Invoice = {
   id: string;
-  kind: "invoice" | "credit_note" | "self_billed";       // self_billed: we raise the supplier's tax invoice (below)
+  kind: "invoice" | "credit_note" | "self_billed";       // self_billed: we raise the supplier's tax invoice, or with
+                                                        // credit_note its tax credit note (below)
   status: "draft" | "issued";
   payment_status: "unpaid" | "partial" | "paid";         // credit notes are always "paid"
-  number: string | null;          // assigned on issue (self-billed: their own series, SB-00001)
+  number: string | null;          // assigned on issue (self-billed: their own series, SB-00001; their credit
+                                  // notes another, SBCN-00001)
   uuid: string | null;            // BTAE-07, assigned on issue
-  type_code: string | null;       // 380, 480, 381, 81 or (self-billed) 389 — assigned on issue
+  type_code: string | null;       // 380, 480, 381, 81 or (self-billed) 389 and 261 — assigned on issue
   customer_id: string;
   customer: Customer | null;      // snapshot frozen on issue; live record for drafts
   issue_date: string; due_date?: string; supply_date?: string; // supply_date must be before issue_date
@@ -545,7 +547,7 @@ type Invoice = {
   sales_order_id?: string;        // the sales order it bills or takes an advance for
   deposit: boolean;               // a tax invoice for an advance payment (Decree-Law Art. 25(7)): accrual net to 2400
                                   // until deducted; a credit note of it takes this from the deposit (SALES-ORDERS.md)
-  expense_id?: string;            // self-billed: the expense it was booked as on issue
+  expense_id?: string;            // self-billed: the expense (a supplier credit note for 261) it was booked as on issue
   payments: Payment[];
   totals: Totals;
   einvoice: { status: "not_sent" | "submitted" | "accepted" | "rejected" | "failed";
@@ -559,7 +561,8 @@ type Invoice = {
 
 type InvoiceSummary = Pick<Invoice, "id" | "kind" | "status" | "payment_status" | "number" |
   "issue_date" | "due_date" | "currency" | "customer_id"> & { customer_name: string; total: string; due: string;
-  total_aed: string; einvoice_status: string; overdue: boolean; debit_note: boolean };
+  total_aed: string; einvoice_status: string; overdue: boolean; debit_note: boolean;
+  credit_note: boolean };        // a credit note, sales or (kind self_billed) self-billed
 ```
 
 Credit-note reasons (Art. 61(1) of the VAT Decree-Law): `A` supply cancelled, `B` tax treatment
@@ -575,13 +578,13 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET | `/api/companies/:cid/invoices?kind=invoice\|credit_note\|self_billed` | – | `[InvoiceSummary]` newest first; self-billed invoices only with `kind=self_billed` |
+| GET | `/api/companies/:cid/invoices?kind=invoice\|credit_note\|self_billed` | – | `[InvoiceSummary]` newest first; self-billed invoices and credit notes only with `kind=self_billed` |
 | POST | `/api/companies/:cid/invoices` | `InvoiceInput` | `201 Invoice` (draft) |
 | GET | `/api/companies/:cid/invoices/:id` | – | `Invoice` |
 | PUT | `/api/companies/:cid/invoices/:id` | `InvoiceInput & { updated_at? }` | `Invoice` (drafts only); `409 invoice_changed` when it changed since the `updated_at` the editor read (the app's editor and the assistant always send it; without it the last write wins) |
 | DELETE | `/api/companies/:cid/invoices/:id` | – | `204` (drafts only) |
 | POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice, which must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`; ignored on an invoice). A debit note's `original_invoice_id` must be an issued invoice of the same customer too (`422 debit_note.original_invoice_id: invalid`); nothing is applied |
-| POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice, without its service period unless it is a summary invoice, which must state one: the note's revenue is of its own date, [LEDGER.md](LEDGER.md#revenue-and-expense-schedules); the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason; `…/debit-note` the same) |
+| POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice, without its service period unless it is a summary invoice, which must state one: the note's revenue is of its own date, [LEDGER.md](LEDGER.md#revenue-and-expense-schedules); the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason and only sales invoices; `…/debit-note` the same). From an issued self-billed invoice: a self-billed credit note draft (`kind: "self_billed"` with `credit_note`, below; purchases access). `409 conflict` from a draft or a credit note |
 | POST | `/api/companies/:cid/invoices/:id/debit-note` | – | `201 Invoice` (draft debit note from an issued invoice: its customer, currency, rate and lines, reason `DL8.61.1.C`; cut the lines down to the increase, then issue it). `409 conflict` unless the source is an issued invoice |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
 | POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today. `422 date: before_cutover` when either document was brought over at a migration cut-over on or after `date` |
@@ -611,7 +614,17 @@ period_end?, payment_means, credit_note?, debit_note?, lines, notes?, terms?, pr
   `out_of_range`), the supplier's TRN, TIN and legal ID, our TRN, a taxable line (`422 lines: not_taxable`),
   a payment means other than credit transfer (`422 payment_means: requires_supplier_iban`), no reverse charge
   line and only flags 4 and 5 (`not_for_self_billing`). On issue it books an expense (the XML attached) and
-  sets `expense_id`; payments, credit and debit notes, sending and payment links are for sales (`404`).
+  sets `expense_id`; payments, debit notes, sending and payment links are for sales (`404`).
+- *Self-billed credit notes*: `POST …/invoices/:id/credit-note` on an issued self-billed invoice drafts one:
+  `kind: "self_billed"` with `credit_note` (its reasons and rules as for credit notes) naming the invoice. A
+  self-billed draft never changes between invoice and credit note (`422 kind: invalid`). Issuing needs what a
+  self-billed invoice needs (the agreement dated on or before it, Executive Regulation Art. 60(4)); a credit
+  transfer is paid back to our account (`422 payment_means: requires_iban` without our IBAN). Its
+  `original_invoice_id` must be an issued self-billed invoice of the same supplier (`422
+  credit_note.original_invoice_id: invalid`) at the same exchange rate (`409 exchange_rate_mismatch`). It is
+  numbered `SBCN-00001`, `261` in a PINT AE Self-Billing `CreditNote`, and books a supplier credit note
+  expense (`credit_note: true`, `original_document` the invoice number): with the invoice's purchase still to
+  be paid, at that purchase's `paid_at` and `payment_method` (applied to it), else as a refund on its date.
 
 ### Totals algorithm (the client mirrors it for live previews; the server is authoritative)
 

@@ -4,7 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { app, canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { isDecimal, safeUrl } from '#lib/validators.ts';
@@ -347,8 +347,11 @@
 			!inv.b2c &&
 			(['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status) || (inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()))
 	);
-	const title = $derived(inv?.number ?? (inv?.kind === 'credit_note' ? t('ed.new_credit') : inv?.kind === 'self_billed' ? t('sb.title') : t('inv.draft_number')));
 	const selfBilled = $derived(inv?.kind === 'self_billed');
+	const sbCredit = $derived(selfBilled && !!inv?.credit_note);
+	const title = $derived(
+		inv?.number ?? (inv?.kind === 'credit_note' ? t('ed.new_credit') : sbCredit ? t('sb.credit_title') : selfBilled ? t('sb.title') : t('inv.draft_number'))
+	);
 </script>
 
 <svelte:head><title>{title} · {t('app.name')}</title></svelte:head>
@@ -364,7 +367,7 @@
 				<a href="/c/{cid}/invoices{inv.kind === 'invoice' ? '' : `?kind=${inv.kind}`}" class="small">← {t('inv.title')}</a>
 				<div class="row">
 					<h1 class="mono">{title}</h1>
-					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} debitNote={!!inv.debit_note} />
+					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} debitNote={!!inv.debit_note} creditNote={sbCredit} />
 					{#if inv.b2c}<span class="badge info">{t('b2c.badge')}</span>{/if}
 					{#if inv.deposit}<span class="badge accent">{t('dep.badge')}</span>{/if}
 					{#if inv.imported_cutover}<span class="badge info" title={date(inv.imported_cutover)}>{t('mig.imported_badge')}</span>{/if}
@@ -388,6 +391,10 @@
 							{#if inv.payment_status !== 'paid'}
 								<button class="btn" onclick={openPay} disabled={!!busy}>{t('view.record_payment')}</button>
 							{/if}
+						{/if}
+						{#if selfBilled && !sbCredit && level('purchases') === 'full'}
+							<!-- Executive Regulation Art. 60(4): corrected by a self-billed credit note, booked against its purchase. -->
+							<button class="btn" onclick={() => note('credit')} disabled={!!busy}><Icon name="receipt" size={18} />{t('sb.credit_note')}</button>
 						{/if}
 						{#if canSubmit}
 							<button class="btn primary" onclick={() => act('submit', () => post<Invoice>(`${base}/submit`), t('view.submitted_toast'))} disabled={!!busy}>
@@ -452,8 +459,8 @@
 					{#if selfBilled}
 						<!-- A purchase: paid and tracked through the expense it was booked as. -->
 						<section class="card stack tight">
-							<h2>{t('sb.booked')}</h2>
-							<p class="small muted">{t('sb.booked_hint')}</p>
+							<h2>{sbCredit ? t('sb.credit_booked') : t('sb.booked')}</h2>
+							<p class="small muted">{sbCredit ? t('sb.credit_booked_hint') : t('sb.booked_hint')}</p>
 							{#if inv.expense_id}<a class="btn sm" href="/c/{cid}/expenses?open={inv.expense_id}">{t('sb.open_expense')}</a>{/if}
 						</section>
 					{:else}

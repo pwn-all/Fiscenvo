@@ -69,7 +69,8 @@ filing reference stay encrypted.
 The **tax point** is the invoice's *date of supply* when set, otherwise the issue date. Out-of-scope
 (`O`) sales are not reported. Invoices billed as a **disclosed agent** are the principal's supplies
 (Federal Decree-Law 8/2017 Art. 9(1)) and are left out: the principal reports them. **Self-billed
-invoices** are purchases: the expense booked when they are issued counts in box 9.
+invoices** are purchases: the expense booked when they are issued counts in box 9, and a self-billed credit
+note's (a supplier credit note) reduces box 9 in the period of its date.
 Documents brought over at a migration cut-over were reported by the previous app ([MIGRATION.md](MIGRATION.md))
 and are left out too. The **VAT summary** report (`/reports/vat`) selects documents exactly so, by tax point
 (Decree-Law Art. 25-26), so for a return's dates it shows the same sales figures as the return.

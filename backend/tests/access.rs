@@ -302,6 +302,7 @@ async fn access_per_area() {
     assert!(restricted(omar.call("POST", &format!("{base}/invoices"), Some(self_billed.clone())).await));
     assert!(restricted(omar.call("PUT", &sb_path, Some(self_billed.clone())).await));
     assert!(restricted(omar.call("POST", &format!("{sb_path}/issue"), None).await));
+    assert!(restricted(omar.call("POST", &format!("{sb_path}/credit-note"), None).await));
     assert!(restricted(omar.call("DELETE", &sb_path, None).await));
 
     // Reconciling a bank line writes the documents it links: an expense needs purchases, an invoice sales.
