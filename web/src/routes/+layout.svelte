@@ -10,6 +10,7 @@
 	import ConfirmHost from '#lib/components/ConfirmHost.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import AccountBanner from '#lib/components/AccountBanner.svelte';
+	import { decimalInput } from '#lib/calc.ts';
 
 	let { children }: { children: Snippet } = $props();
 
@@ -27,6 +28,18 @@
 		});
 	});
 
+	// Every decimal field: "100,00" becomes "100.00" when the value is committed (leaving the field or Enter),
+	// so the bound state and what the server receives agree with the live totals.
+	function commitDecimal(e: Event) {
+		const el = e.target;
+		if (!(el instanceof HTMLInputElement) || el.inputMode !== 'decimal') return;
+		if (e instanceof KeyboardEvent && e.key !== 'Enter') return;
+		const v = decimalInput(el.value);
+		if (v === el.value) return;
+		el.value = v;
+		el.dispatchEvent(new Event('input', { bubbles: true }));
+	}
+
 	onMount(() => {
 		applyLocale();
 		loadResidency();
@@ -39,6 +52,8 @@
 		};
 	});
 </script>
+
+<svelte:document onfocusoutcapture={commitDecimal} onkeydowncapture={commitDecimal} />
 
 {#if !app.online}
 	<div class="offline no-print" role="status">

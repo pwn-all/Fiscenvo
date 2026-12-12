@@ -8,7 +8,7 @@
 	import { app, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num } from '#lib/format.ts';
-	import { computeTotals, sumAmounts } from '#lib/calc.ts';
+	import { computeTotals, parseDec, sumAmounts } from '#lib/calc.ts';
 	import {
 		AED, byCode, cardDue, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
 		sameAmount, shelfPrice, tenderState, tenders, toLine, valueIn, zNumber,
@@ -615,7 +615,7 @@
 	let printerOpen = $state(false);
 	// Expected cash can be negative (refunds above takings): negate the string, never prefix a second minus.
 	const negate = (v: string) => (v.startsWith('-') ? v.slice(1) : `-${v}`);
-	const diff = $derived(session && counted.trim() ? sumAmounts([counted, negate(session.report.expected_cash)]) : null);
+	const diff = $derived(session && parseDec(counted) ? sumAmounts([counted, negate(session.report.expected_cash)]) : null);
 	async function closeSession(e: SubmitEvent) {
 		e.preventDefault();
 		busy = true;
@@ -885,6 +885,8 @@
 		{#if terminals.length}
 			<Field id="pay-terminal" label={t('pos.terminal_choice')} bind:value={terminalChoice}
 				options={[...terminals.map((x) => ({ value: `${x.install}|${x.id}`, label: x.name })), { value: '', label: t('pos.manual_card') }]} />
+		{:else if isAdmin}
+			<p class="small muted">{t('pos.no_terminal')} <a href="/c/{cid}/settings?tab=plugins">{t('pos.no_terminal_link')}</a></p>
 		{/if}
 		{#if terminalBusy || terminalTx}
 			<div class="alert {terminalTx?.status === 'approved' ? 'ok' : terminalTx?.status === 'pending' || !terminalTx ? '' : 'danger'} row between" role="status" aria-live="polite">

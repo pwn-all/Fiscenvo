@@ -5583,4 +5583,6 @@ export const zh: Record<string, string> = {
   "onb.continue": "继续设置",
   "onb.hide": "隐藏",
   "onb.hidden": "隐藏。所有服务均位于“设置”中。",
+  "pos.no_terminal": "由于未连接刷卡终端，因此需手动录入卡片信息。刷卡终端插件（Adyen Terminal）会将金额发送至终端，并记录终端的响应结果。",
+  "pos.no_terminal_link": "设置 → 插件",
 };

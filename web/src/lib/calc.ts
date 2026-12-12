@@ -6,8 +6,16 @@ type Dec = { v: bigint; s: number };
 
 const DEC_RE = /^-?\d+(\.\d+)?$/;
 
+/** A typed decimal as the server reads it: "100,00" (decimal comma, one or two decimals) and Arabic-Indic digits
+ * become "100.00"; anything else is returned unchanged, so "1,000" stays ambiguous and invalid, never 1. */
+export function decimalInput(input: string): string {
+	const s = input.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x660)).replace('٫', '.');
+	const m = /^\s*(-?\d+),(\d{1,2})\s*$/.exec(s);
+	return m ? `${m[1]}.${m[2]}` : s;
+}
+
 export function parseDec(input: string | undefined | null): Dec | null {
-	const str = (input ?? '').trim();
+	const str = decimalInput(input ?? '').trim();
 	if (!DEC_RE.test(str)) return null;
 	const [int, frac = ''] = str.split('.');
 	return { v: BigInt(int + frac), s: frac.length };

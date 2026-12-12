@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeTotals, lineNet, fmtCents, percentOf, sumAmounts, suggestVat } from './calc.ts';
+import { computeTotals, decimalInput, lineNet, fmtCents, percentOf, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
@@ -932,4 +932,14 @@ test('CRM import strings: every app, kind, field and activity has its words', ()
 	for (const k of [...FILE_KINDS, 'skip']) assert.ok(keys[`crmi.kind.${k}`], `crmi.kind.${k}`);
 	for (const f of new Set(Object.values(FIELDS).flat())) assert.ok(keys[`crmi.f.${f}`], `crmi.f.${f}`);
 	for (const a of ['note', 'call', 'meeting', 'email', 'task']) assert.ok(keys[`crmi.act.${a}`], `crmi.act.${a}`);
+});
+
+test('decimal input: a decimal comma and Arabic-Indic digits read as the server reads them; "1,000" stays invalid', () => {
+	assert.equal(decimalInput('100,00'), '100.00');
+	assert.equal(decimalInput(' -7,5 '), '-7.5');
+	assert.equal(decimalInput('١٠٠٫٥٠'), '100.50');
+	assert.equal(decimalInput('1,000'), '1,000', 'a thousands comma is never read as a decimal');
+	assert.equal(decimalInput('100.00'), '100.00');
+	assert.equal(sumAmounts(['100,00', '-60.00']), '40.00', 'cash count difference');
+	assert.equal(sumAmounts(['1,000']), '0.00', 'ambiguous input does not count');
 });
