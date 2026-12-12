@@ -8,6 +8,7 @@
 	import { date } from '#lib/format.ts';
 	import { formatMessage } from '#lib/chat.ts';
 	import { safeUrl } from '#lib/validators.ts';
+	import { lightDismiss } from '#lib/dismiss.ts';
 	import type { AiSettings, Chat, ChatSummary } from '#lib/types.ts';
 	import { browserRecognizer, loadPrefs, recognize, savePrefs, speak, startRecording, stopSpeaking, transcribe, type VoiceInfo } from '#lib/voice.ts';
 	import Icon from './Icon.svelte';
@@ -46,6 +47,9 @@
 		return typeof MediaRecorder !== 'undefined' && !!navigator.mediaDevices ? 'cloud' : null;
 	});
 	const canSpeak = $derived((voice && voice.speaker !== 'browser') || typeof speechSynthesis !== 'undefined');
+
+	// The draft and the chat stay in the component, so a tap outside loses nothing.
+	$effect(() => lightDismiss(el, () => el.close()));
 
 	async function open() {
 		el.showModal();
@@ -323,7 +327,7 @@
 		}
 	}}
 >
-	<header>
+	<header data-handle>
 		<h2 id="chat-title">{t('chat.title')}</h2>
 		<div class="row tools">
 			<button type="button" class="btn ghost sm" onclick={newChat} disabled={!!pending}><Icon name="plus" size={16} />{t('chat.new')}</button>
@@ -554,12 +558,16 @@
 		background: rgb(9 9 11 / 0.2);
 	}
 	@media (max-width: 639px) {
+		/* A bottom sheet with backdrop left above it to tap; swipe its header down to close. */
 		.panel {
-			inset: 0;
+			inset: auto 0 0;
 			width: 100vw;
-			height: 100dvh;
-			border-radius: 0;
+			height: 88dvh;
+			border-radius: 16px 16px 0 0;
 			border: 0;
+		}
+		.panel::backdrop {
+			background: rgb(9 9 11 / 0.45);
 		}
 	}
 	header {
@@ -569,6 +577,24 @@
 		gap: 8px;
 		padding: 10px 10px 10px var(--s3);
 		border-block-end: 1px solid var(--border);
+	}
+	/* On phones the header is the handle to swipe the sheet down. */
+	@media (max-width: 639px) {
+		header {
+			position: relative;
+			padding-block-start: 18px;
+			touch-action: none;
+		}
+		header::before {
+			content: '';
+			position: absolute;
+			top: 6px;
+			inset-inline-start: calc(50% - 20px);
+			width: 40px;
+			height: 5px;
+			border-radius: 3px;
+			background: var(--surface-3);
+		}
 	}
 	header h2 {
 		font-size: 1.05rem;

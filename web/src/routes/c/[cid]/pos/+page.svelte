@@ -919,7 +919,8 @@
 	</div>
 </Modal>
 
-<Modal bind:open={printerOpen} title={t('pos.printer')}>
+<!-- The printer settings save each change themselves: nothing to lose on closing. -->
+<Modal bind:open={printerOpen} title={t('pos.printer')} dirty={false}>
 	{#if printerOpen}<PrinterSettings {cid} />{/if}
 </Modal>
 

@@ -44,6 +44,11 @@ Menu paths are written in bold, for example **Tax → FTA Audit File (FAF)**. Th
 interface. The interface is also available in Arabic and other languages; the menu structure is the
 same in every language.
 
+To jump to any page, settings tab or "New …" action, use the search button next to the house icon (or
+press Ctrl+K or `/`); on a phone, type in the search field at the top of the **More** sheet. Only pages
+you can open are listed. A window or sheet closes when you tap outside it (on a phone you can also swipe
+it down); if you have typed something that is not saved, it asks before discarding it.
+
 ### The accredited product
 
 Fiscenvo is open-source software. Anyone can build and change it. For this reason the accredited
