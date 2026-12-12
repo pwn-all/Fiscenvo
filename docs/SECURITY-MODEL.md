@@ -22,7 +22,8 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
   observe data of users who log in during that time.
 - **Metadata is plaintext:** user emails and display names, row counts, timestamps, invoice numbers,
   draft/issued status, membership roles, expense dates, expense claim numbers, statuses and claimants, document file types and sizes, trash timestamps,
-  the tax calendar (VAT period length, period start, financial year end), filing statuses, and the next
+  the tax calendar (VAT period length, period start, financial year end), filing statuses, the date the
+  books are closed up to (the period lock is checked before a company key is at hand), and the next
   send day and delivery history (status, period, recipient count) of management packs, and the
   first-setup checklist (which setup steps were marked done or skipped). Reminders
   need the calendar while nobody is logged in. Everything a customer, line item, amount, address,

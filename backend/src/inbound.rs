@@ -342,13 +342,9 @@ struct Duplicate {
     id: Uuid,
 }
 
+/// The rule a purchase entered by hand is checked with (`expenses::same_document`).
 fn same_document(p: &Parsed, trn: Option<&str>, name: &str, number: Option<&str>) -> bool {
-    let norm = |s: &str| s.trim().to_lowercase();
-    number.is_some_and(|n| norm(n) == norm(&p.number))
-        && match (p.supplier.trn.as_deref(), trn) {
-            (Some(a), Some(b)) => a == b,
-            _ => norm(name) == norm(&p.supplier.name),
-        }
+    expenses::same_document((p.supplier.trn.as_deref(), &p.supplier.name, Some(&p.number)), (trn, name, number))
 }
 
 impl Stored {

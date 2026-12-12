@@ -1,0 +1,314 @@
+//! FTA Tax Accounting Software checklist (docs/fta/checklist.md): closing the books (2.22) across every
+//! module, fixed assets and payroll in a closed period, duplicate purchases (2.17), stale edits (2.20) and
+//! the VAT return as XLSX (RD 3.1). `DATABASE_URL_TEST=postgres://… cargo test --test fta_gaps`.
+mod common;
+
+use axum::Router;
+use axum::http::StatusCode;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+
+const PW: &str = "correct horse battery staple";
+
+async fn setup(vat_registered: bool) -> Option<(Router, Browser, String, String)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = Browser::new(&app);
+    owner.register("Aisha Owner", &format!("owner-{run}@falcon.ae"), PW).await;
+    let mut profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": vat_registered, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    if vat_registered {
+        profile["trn"] = json!("100123456700003");
+    }
+    let cid = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    owner.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    Some((app, owner, base, run))
+}
+
+fn expense(date: &str, supplier: &str, trn: Option<&str>, number: Option<&str>) -> Value {
+    json!({ "date": date, "supplier_name": supplier, "supplier_trn": trn, "supplier_country": "AE", "document_number": number,
+            "description": "Office supplies", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5",
+            "treatment": "standard", "recoverable_percent": "100" })
+}
+
+fn code((status, body): (StatusCode, Value)) -> (StatusCode, Option<String>) {
+    (status, body["error"].as_str().map(str::to_string))
+}
+
+fn id(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn closing_the_books_locks_every_module() {
+    let Some((app, mut owner, base, run)) = setup(true).await else { return };
+    let (l, bank) = (format!("{base}/ledger"), format!("{base}/bank"));
+    let customer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let invoice = |date: &str| {
+        json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1",
+                "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] })
+    };
+    // Before closing: records on both sides of the close date, all in the open first VAT quarter.
+    let issued = id(&owner.ok("POST", &format!("{base}/invoices"), Some(invoice("2026-03-05"))).await);
+    owner.ok("POST", &format!("{base}/invoices/{issued}/issue"), None).await;
+    let draft = id(&owner.ok("POST", &format!("{base}/invoices"), Some(invoice("2026-02-10"))).await);
+    let feb = id(&owner
+        .ok("POST", &format!("{base}/expenses"), Some(expense("2026-02-12", "Office Mart", None, None)))
+        .await);
+    let march =
+        owner.ok("POST", &format!("{base}/expenses"), Some(expense("2026-03-10", "Office Mart", None, None))).await;
+    let account = owner
+        .ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Main", "iban": "AE070331234567890123456" })))
+        .await;
+    let csv = "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+               15/02/2026;PARKING;F1;100.00;;900.00\n";
+    owner
+        .ok(
+            "POST",
+            &format!("{bank}/accounts/{}/import", id(&account)),
+            Some(json!({ "content": csv, "filename": "s" })),
+        )
+        .await;
+    let lines = owner.ok("GET", &format!("{bank}/transactions"), None).await;
+    let line = id(lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == "F1").unwrap());
+    let paper = owner
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Paper", "item_type": "G", "unit_code": "H87", "price": "10", "hs_code": "480256", "track_stock": true })),
+        )
+        .await;
+    let van =
+        json!({ "name": "Van", "acquired": "2026-01-15", "cost": "60000", "residual": "0", "useful_life_months": 60 });
+    let van_id = id(&owner.ok("POST", &format!("{l}/fixed-assets"), Some(van.clone())).await);
+    owner
+        .ok(
+            "PUT",
+            &format!("{base}/payroll/settings"),
+            Some(json!({ "employer_id": "1234567", "routing_code": "803320101" })),
+        )
+        .await;
+    owner
+        .ok(
+            "POST",
+            &format!("{base}/employees"),
+            Some(json!({ "name": "Omar Saleh", "person_id": "12345678", "nationality": "EG", "joining_date": "2025-01-01",
+                         "routing_code": "803320101", "iban": "AE070331234567890123456", "basic": "6000", "housing": "0",
+                         "transport": "0", "other_allowances": "0" })),
+        )
+        .await;
+
+    // Close the books up to 28 February: inside the first VAT quarter, whose return is not filed.
+    let settings = format!("{l}/settings");
+    let (status, err) = owner.call("PUT", &settings, Some(json!({ "books_closed_until": "2099-12-31" }))).await;
+    assert_eq!(
+        (status, err["fields"]["books_closed_until"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let closed = owner.ok("PUT", &settings, Some(json!({ "books_closed_until": "2026-02-28" }))).await;
+    assert_eq!(
+        (closed["books_closed_until"].as_str(), closed["basis"].as_str()),
+        (Some("2026-02-28"), Some("accrual"))
+    );
+
+    let want = (StatusCode::CONFLICT, Some("period_locked".to_string()));
+    let refused = async |b: &mut Browser, method: &str, path: String, body: Option<Value>| {
+        assert_eq!(code(b.call(method, &path, body).await), want, "{method} {path}");
+    };
+    // Purchases: new, moved into the closed month, deleted.
+    refused(&mut owner, "POST", format!("{base}/expenses"), Some(expense("2026-02-20", "Office Mart", None, None)))
+        .await;
+    let mut moved = march.clone();
+    moved["date"] = json!("2026-02-20");
+    refused(&mut owner, "PUT", format!("{base}/expenses/{}", id(&march)), Some(moved)).await;
+    refused(&mut owner, "DELETE", format!("{base}/expenses/{feb}"), None).await;
+    // Imports.
+    let rows = json!({ "rows": [expense("2026-02-20", "Paper Co", None, Some("P-1"))] });
+    let report = owner.ok("POST", &format!("{base}/import/expenses"), Some(rows)).await;
+    assert_eq!(report["errors"][0]["fields"]["date"], "period_locked", "{report}");
+    // Sales and payments.
+    refused(&mut owner, "POST", format!("{base}/invoices/{draft}/issue"), None).await;
+    let pay = json!({ "date": "2026-02-20", "amount": "100", "method": "30" });
+    refused(&mut owner, "POST", format!("{base}/invoices/{issued}/payments"), Some(pay)).await;
+    // Journals, bank reconciliation, stock.
+    let journal = json!({ "date": "2026-02-27", "memo": "Accrual", "lines": [{ "account": "6900", "debit": "100" }, { "account": "2500", "credit": "100" }] });
+    refused(&mut owner, "POST", format!("{l}/journals"), Some(journal)).await;
+    refused(&mut owner, "POST", format!("{bank}/transactions/{line}/categorise"), Some(json!({ "account": "6600" })))
+        .await;
+    let receipt = json!({ "kind": "receipt", "date": "2026-02-15", "quantity": "5", "unit_cost": "2" });
+    refused(&mut owner, "POST", format!("{base}/items/{}/movements", id(&paper)), Some(receipt)).await;
+    // Fixed assets: an acquisition, and a cost change that would rewrite January's depreciation.
+    let mut bought = van.clone();
+    bought["acquired"] = json!("2026-02-01");
+    refused(&mut owner, "POST", format!("{l}/fixed-assets"), Some(bought)).await;
+    let mut dearer = van.clone();
+    dearer["cost"] = json!("66000");
+    refused(&mut owner, "PUT", format!("{l}/fixed-assets/{van_id}"), Some(dearer)).await;
+    // Payroll: a run for the closed month, and a payment dated in it.
+    refused(&mut owner, "POST", format!("{base}/payroll/runs"), Some(json!({ "month": "2026-02" }))).await;
+    let pay_run = id(&owner.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-03" }))).await);
+    owner.ok("POST", &format!("{base}/payroll/runs/{pay_run}/approve"), None).await;
+    let paid = format!("{base}/payroll/runs/{pay_run}/paid");
+    refused(&mut owner, "POST", paid.clone(), Some(json!({ "date": "2026-02-27" }))).await;
+
+    // After the close date, in the same open VAT quarter, work goes on.
+    owner.ok("POST", &format!("{base}/expenses"), Some(expense("2026-03-01", "Office Mart", None, None))).await;
+    owner.ok("POST", &paid, Some(json!({ "date": "2026-03-31" }))).await;
+    let mut sold = van.clone();
+    sold["disposed"] = json!("2026-03-15");
+    sold["proceeds"] = json!("55000");
+    owner.ok("PUT", &format!("{l}/fixed-assets/{van_id}"), Some(sold)).await;
+    let (status, file) = owner.call("GET", &format!("{base}/filings/vat/2026-01-01/export?format=xlsx"), None).await;
+    let text = file.as_str().unwrap_or_default();
+    assert_eq!(status, StatusCode::OK);
+    for want in ["VAT Return (VAT 201)", "TRN 100123456700003", "Fiscenvo ", "Standard rated supplies in Dubai"] {
+        assert!(text.contains(want), "{want} in the XLSX");
+    }
+
+    // Reopening: only the owner, only with a reason, kept in the history and the audit log.
+    let invite = owner
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("admin-{run}@falcon.ae"), "role": "admin" })),
+        )
+        .await;
+    let mut admin = Browser::new(&app);
+    admin.register("Sara Admin", &format!("admin-{run}@falcon.ae"), PW).await;
+    admin.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    admin.ok("PUT", &settings, Some(json!({ "books_closed_until": "2026-03-01" }))).await; // closing further is an admin's
+    let back = json!({ "books_closed_until": "2026-02-28", "reason": "Supplier invoice found late" });
+    assert_eq!(admin.call("PUT", &settings, Some(back.clone())).await.0, StatusCode::FORBIDDEN);
+    let (status, err) = owner.call("PUT", &settings, Some(json!({ "books_closed_until": "2026-02-28" }))).await;
+    assert_eq!((status, err["fields"]["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    assert_eq!(owner.ok("PUT", &settings, Some(back)).await["books_closed_until"], "2026-02-28");
+    let all = json!({ "books_closed_until": null, "reason": "Year-end audit adjustments" });
+    assert_eq!(owner.ok("PUT", &settings, Some(all)).await["books_closed_until"], Value::Null);
+    owner.ok("DELETE", &format!("{base}/expenses/{feb}"), None).await;
+    let history = owner.ok("GET", &format!("{base}/history/ledger_settings/{}", &base[15..]), None).await;
+    let reasons: Vec<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| r["changes"].as_array().unwrap())
+        .filter(|c| c["field"] == "reason")
+        .filter_map(|c| c["new"].as_str())
+        .collect();
+    assert_eq!(reasons, ["Year-end audit adjustments", "Supplier invoice found late"], "{history}");
+    let audit = owner.ok("GET", &format!("{base}/audit"), None).await;
+    let reopened = audit.as_array().unwrap().iter().filter(|a| a["action"] == "ledger.books_reopened").count();
+    assert_eq!(reopened, 2);
+
+    // A company that is not registered for VAT closes its books the same way.
+    let Some((_, mut small, sbase, _)) = setup(false).await else { return };
+    small.ok("PUT", &format!("{sbase}/ledger/settings"), Some(json!({ "books_closed_until": "2026-06-30" }))).await;
+    let mut cash = expense("2026-06-15", "Office Mart", None, None);
+    cash["treatment"] = json!("out_of_scope");
+    cash["vat_amount"] = json!("0");
+    assert_eq!(code(small.call("POST", &format!("{sbase}/expenses"), Some(cash.clone())).await), want);
+    cash["date"] = json!("2026-07-01");
+    small.ok("POST", &format!("{sbase}/expenses"), Some(cash)).await;
+}
+
+#[tokio::test]
+async fn duplicate_purchases_need_a_confirmation() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let url = format!("{base}/expenses");
+    let trn = Some("100111222333003");
+    b.ok("POST", &url, Some(expense("2026-03-01", "DEWA", trn, Some("INV-77")))).await;
+    let dup = (StatusCode::CONFLICT, Some("duplicate".to_string()));
+    // Same supplier TRN and number, whatever the case, spaces, name or date (a later year too).
+    assert_eq!(
+        code(b.call("POST", &url, Some(expense("2025-06-01", "Dubai Electricity", trn, Some(" inv-77 ")))).await),
+        dup
+    );
+    // Without a TRN on one side, the supplier's name decides.
+    assert_eq!(code(b.call("POST", &url, Some(expense("2026-03-02", "dewa", None, Some("INV-77")))).await), dup);
+    // Another supplier, or no number at all, is no duplicate.
+    b.ok("POST", &url, Some(expense("2026-03-01", "Etisalat", Some("100222333444003"), Some("INV-77")))).await;
+    b.ok("POST", &url, Some(expense("2026-03-01", "DEWA", trn, None))).await;
+    b.ok("POST", &url, Some(expense("2026-03-01", "DEWA", trn, None))).await;
+    // A confirmed duplicate (the supplier restarted its numbering) is recorded.
+    let mut again = expense("2025-06-01", "DEWA", trn, Some("INV-77"));
+    again["allow_duplicate"] = json!(true);
+    let confirmed = b.ok("POST", &url, Some(again)).await;
+    assert!(confirmed.get("allow_duplicate").is_none(), "not stored");
+    // Editing other fields of it needs no new confirmation; renumbering another purchase onto it does.
+    let mut edit = confirmed.clone();
+    edit["description"] = json!("Electricity, June 2025");
+    b.ok("PUT", &format!("{url}/{}", id(&confirmed)), Some(edit)).await;
+    let other = b.ok("POST", &url, Some(expense("2026-03-05", "DEWA", trn, Some("INV-78")))).await;
+    let mut renumbered = other.clone();
+    renumbered["document_number"] = json!("INV-77");
+    assert_eq!(code(b.call("PUT", &format!("{url}/{}", id(&other)), Some(renumbered)).await), dup);
+    // A purchase in the trash no longer counts.
+    b.ok("DELETE", &format!("{url}/{}", id(&other)), None).await;
+    b.ok("POST", &url, Some(expense("2026-03-05", "DEWA", trn, Some("INV-78")))).await;
+}
+
+#[tokio::test]
+async fn stale_edits_are_refused() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let check = async |b: &mut Browser, path: String, first: Value, field: &str, conflict: &str| {
+        let mut mine = first.clone();
+        mine[field] = json!("Changed by me");
+        let saved = b.ok("PUT", &path, Some(mine.clone())).await;
+        // A second edit started from the same version would undo the first.
+        let mut theirs = first.clone();
+        theirs[field] = json!("Changed by someone else");
+        assert_eq!(
+            code(b.call("PUT", &path, Some(theirs.clone())).await),
+            (StatusCode::CONFLICT, Some(conflict.into()))
+        );
+        // From the saved version it goes through; without a version the last write wins (API scripts).
+        theirs["updated_at"] = saved["updated_at"].clone();
+        b.ok("PUT", &path, Some(theirs.clone())).await;
+        theirs.as_object_mut().unwrap().remove("updated_at");
+        b.ok("PUT", &path, Some(theirs.clone())).await;
+        theirs["updated_at"] = json!("yesterday");
+        let (status, err) = b.call("PUT", &path, Some(theirs)).await;
+        assert_eq!((status, err["fields"]["updated_at"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    };
+    let e = b.ok("POST", &format!("{base}/expenses"), Some(expense("2026-03-01", "DEWA", None, None))).await;
+    check(&mut b, format!("{base}/expenses/{}", id(&e)), e, "description", "expense_changed").await;
+    let c = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    check(&mut b, format!("{base}/customers/{}", id(&c)), c, "name", "customer_changed").await;
+    let i = b
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Freight", "item_type": "S", "unit_code": "C62", "price": "900" })),
+        )
+        .await;
+    check(&mut b, format!("{base}/items/{}", id(&i)), i, "name", "item_changed").await;
+}

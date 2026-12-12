@@ -199,7 +199,20 @@ export const en = {
 	'err.unbalanced': 'Debits and credits must be equal and not zero.',
 	'err.one_side': 'Enter either a debit or a credit.',
 	'err.taken': 'Already used.',
-	'err.cash_basis_over_limit': 'Revenue on the cash basis is over AED 3,000,000: the accrual basis is required.'
+	'err.cash_basis_over_limit': 'Revenue on the cash basis is over AED 3,000,000: the accrual basis is required.',
+	'lg.close.title': 'Close the books',
+	'lg.close.intro': 'Nothing dated on or before this date can be added, changed or deleted in any module, as in a period whose VAT return is filed. Close a month or a year this way, also inside an open VAT quarter or without VAT registration.',
+	'lg.close.until': 'Books closed up to',
+	'lg.close.none': 'Not closed',
+	'lg.close.closed': 'Closed up to {date}',
+	'lg.close.save': 'Close the books',
+	'lg.close.saved': 'Books closed up to {date}',
+	'lg.close.reopen': 'Reopen',
+	'lg.close.reopened': 'Books reopened',
+	'lg.close.reason': 'Reason for reopening',
+	'lg.close.reopen_hint': 'Moving the date back or clearing it reopens closed periods: only the owner can, with a reason. The reason is kept in the history below and the change in the audit log.',
+	'lg.close.owner_only': 'Only the owner can reopen closed books.',
+	'lg.close.filed_note': 'Filed VAT returns lock their periods as well, whatever this date.'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -402,5 +415,18 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.unbalanced': 'يجب أن يتساوى المدين والدائن وألا يكونا صفراً.',
 	'err.one_side': 'أدخل مبلغاً مديناً أو دائناً.',
 	'err.taken': 'مستخدم بالفعل.',
-	'err.cash_basis_over_limit': 'الإيرادات على الأساس النقدي تتجاوز 3,000,000 درهم: أساس الاستحقاق مطلوب.'
+	'err.cash_basis_over_limit': 'الإيرادات على الأساس النقدي تتجاوز 3,000,000 درهم: أساس الاستحقاق مطلوب.',
+	'lg.close.title': 'إقفال الدفاتر',
+	'lg.close.intro': 'لا يمكن إضافة أو تعديل أو حذف أي شيء مؤرخ في هذا التاريخ أو قبله في أي وحدة، كما في فترة قُدّم إقرارها الضريبي. أقفل بهذه الطريقة شهرًا أو سنة، حتى داخل ربع ضريبي مفتوح أو دون تسجيل في ضريبة القيمة المضافة.',
+	'lg.close.until': 'الدفاتر مقفلة حتى',
+	'lg.close.none': 'غير مقفلة',
+	'lg.close.closed': 'مقفلة حتى {date}',
+	'lg.close.save': 'إقفال الدفاتر',
+	'lg.close.saved': 'أُقفلت الدفاتر حتى {date}',
+	'lg.close.reopen': 'إعادة الفتح',
+	'lg.close.reopened': 'أُعيد فتح الدفاتر',
+	'lg.close.reason': 'سبب إعادة الفتح',
+	'lg.close.reopen_hint': 'إرجاع التاريخ إلى الوراء أو مسحه يعيد فتح الفترات المقفلة: يملك ذلك المالك وحده، مع ذكر السبب. يُحفظ السبب في السجل أدناه والتغيير في سجل التدقيق.',
+	'lg.close.owner_only': 'لا يمكن إعادة فتح الدفاتر المقفلة إلا للمالك.',
+	'lg.close.filed_note': 'الإقرارات الضريبية المقدَّمة تقفل فتراتها أيضًا، أيًّا كان هذا التاريخ.'
 };

@@ -14,7 +14,7 @@ return is filed and Q4 2026 (1 October to 31 December) is approved. Figures belo
 | ---- | ------- | ------ |
 | [1](#case-1-vat-return-data-elements) | VAT return data elements | Met; items 2, 4, 6 and 12 not applicable in the UAE today; items 11 and 14 partly |
 | [2](#case-2-encrypted-vat-return-file-automatically) | Encrypted VAT return file, automatically | Partly: automatic, not encrypted |
-| [3](#case-3-vat-return-file-in-the-fta-format) | VAT return file in the FTA format | Partly: EmaraTax VAT 201 boxes, JSON and CSV, not `.xlsx`/`.xml` |
+| [3](#case-3-vat-return-file-in-the-fta-format) | VAT return file in the FTA format | Partly: EmaraTax VAT 201 boxes, `.xlsx`, JSON and CSV, not `.xml` |
 | [4](#case-4-credentials-in-the-encrypted-vat-return-file) | Credentials in the encrypted file | Partly: software name, version and TRN; no vendor number or encryption |
 | [5](#case-5-automatic-filing-on-the-e-tax-portal) | Automatic filing on the e-Tax portal | Not met (no public FTA API) |
 | [6](#case-6-vat-faf-data-elements) | VAT FAF data elements | Met |
@@ -71,14 +71,15 @@ transaction with its tax code), `invoices/*.pdf`.
 > software vendor or any other IT specialist."
 
 **Steps.** **Tax → Returns** → the period → confirm the checklist (accountant) → **Approve** (owner or
-admin) → **Export JSON** or **Export CSV**.
+admin) → **Export JSON**, **Export CSV** or **XLSX**.
 
 **Result: partly met.** The user produces the return file alone, from the approved snapshot, in one
 click. The file is **not encrypted** and can be edited. The RD (section 5, p. 11) describes the encryption
 only as credentials the e-Tax portal would authenticate; no scheme or key has been published
 ([Gap 1](checklist.md#gaps)).
 
-**Evidence.** `vat-return/2026Q4-export.json`, `vat-return/2026Q4-export.csv`. **Screens.** 13.
+**Evidence.** `vat-return/2026Q4-export.json`, `vat-return/2026Q4-export.csv`, `vat-return/2026Q4-export.xlsx`.
+**Screens.** 13.
 **Manual.** [§6.6](../manual/en.md#66-filing).
 
 ## Case 3: VAT return file in the FTA format
@@ -89,9 +90,12 @@ only as credentials the e-Tax portal would authenticate; no scheme or key has be
 adjustment columns) in the form's order, with the taxpayer and the period. The RD asks for `.xlsx` and
 `.xml` (section 5) in its Appendix 8 layout, the 2017 ITAS form whose box numbers differ from today's
 (for example the reverse charge is box 2 there and box 3 in EmaraTax); Fiscenvo follows EmaraTax and
-writes JSON and CSV ([Gap 1](checklist.md#gaps)).
+writes JSON, CSV and `.xlsx`, not `.xml` ([Gap 1](checklist.md#gaps)). The `.xlsx` names the taxpayer and
+its TRN, the tax period, its due date and status, and the software name and version (row 2) above the
+boxes.
 
-**Evidence.** `vat-return/2026Q4-export.csv` (one row per box: box, label, amount, VAT, adjustment).
+**Evidence.** `vat-return/2026Q4-export.csv` and `vat-return/2026Q4-export.xlsx` (one row per box: box,
+label, amount, VAT, adjustment).
 **Doc.** [TAX-FILING.md → VAT 201 prefill](../TAX-FILING.md#vat-201-prefill).
 
 ## Case 4: Credentials in the encrypted VAT return file
@@ -103,9 +107,9 @@ writes JSON and CSV ([Gap 1](checklist.md#gaps)).
 | ----------------- | ------------- |
 | "Registration Number - a unique number which will be assigned to the vendor by the FTA at the time of certification and registration" | No: assigned only at certification |
 | "Company Name - tax accounting software vendor name" | No |
-| "Tax Accounting Software (TAS) name" | Yes: `generator` |
+| "Tax Accounting Software (TAS) name" | Yes: `generator` (JSON), row 2 of the `.xlsx` |
 | "Tax Accounting Software (TAS) version number" | Yes: `generator` (for example `Fiscenvo 0.1.0-beta.1 (official build …)`) |
-| "Tax Registration Number (TRN) for which the VAT return is generated" | Yes: `taxpayer.trn` |
+| "Tax Registration Number (TRN) for which the VAT return is generated" | Yes: `taxpayer.trn` (JSON), row 2 of the `.xlsx` |
 
 **Result: partly met**, and not encrypted ([Gap 1](checklist.md#gaps)). Adding the vendor's registration
 number and name is simple once the number is assigned.
@@ -273,8 +277,8 @@ as a record of attempts. The evidence generator makes those attempts through the
 | File | Checklist heading | What was attempted |
 | ---- | ----------------- | ------------------ |
 | `access-control.md` | System Access | A viewer recording an expense or exporting the FAF, an accountant approving a return, downloading a backup, reading the audit log or inviting a user, an account without a second factor, short, common and reused passwords: all refused |
-| `input-validation.md` | Data Capture | Non-numeric amounts, an impossible date, an invalid TRN, empty forms, issuing twice: refused. A repeated manual purchase: accepted (a gap) |
-| `period-lock.md` | Data Security Controls | Changing, moving, deleting and adding expenses, posting a journal and issuing an invoice in the filed Q3 2026, editing an issued invoice, reopening the filed return: all refused |
+| `input-validation.md` | Data Capture | Non-numeric amounts, an impossible date, an invalid TRN, empty forms, issuing twice, a repeated purchase (same supplier and document number): refused. The repeated purchase is accepted only with an explicit confirmation |
+| `period-lock.md` | Data Security Controls | Changing, moving, deleting and adding expenses, posting a journal, issuing an invoice, adding a fixed asset and running payroll in the filed Q3 2026, editing an issued invoice, reopening the filed return: all refused. The books closed up to 31 October 2026 (inside the open Q4): an expense and a journal refused, reopening refused to the admin and to the owner without a reason, then done by the owner with a reason |
 | `amendments/expense-history.json`, `amendments/journals.json` | Data Security Controls | An expense amended by the admin (who, when, before, after); a journal on the wrong account, reversed and posted again |
 | `backup/fiscenvo-backup.json`, `backup/restore-report.json` | Backup Controls | A full backup restored into a new company: 4 customers, 11 invoices and 11 expenses, all present after the restore |
 | `audit-log.json` | Audit trail | The audit entries of all of the above |

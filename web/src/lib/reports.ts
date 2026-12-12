@@ -35,7 +35,7 @@ export type Column = { key: string; field: string; func: string | null; kind: Ki
 export type Cell = string | null;
 export type Output = { columns: Column[]; rows: Cell[][]; totals: Cell[] | null; count: number; truncated: boolean; from: string | null; to: string | null };
 
-export type Schedule = { every: 'week' | 'month'; weekday: number; day: number };
+export type Schedule = { every: 'week' | 'month' | 'quarter' | 'year'; weekday: number; day: number; month?: number };
 export type Delivery = {
 	id: string;
 	at: string;
@@ -50,7 +50,7 @@ export type PackDef = { name: string; reports: string[]; standard: string[]; per
 export type Pack = PackDef & { id: string; next_run: string; deliveries: Delivery[] };
 
 export const STANDARD = ['profit_and_loss', 'balance_sheet', 'cash_flow', 'aged_receivables', 'vat_summary'];
-export const PACK_PERIODS = ['last_month', 'last_quarter', 'year_to_date'];
+export const PACK_PERIODS = ['last_month', 'last_quarter', 'year_to_date', 'last_year'];
 /** Each value filter and the field it matches (the server checks the same pairs). */
 export const FILTERS = [
 	['customer', 'customer_id'],
@@ -110,10 +110,17 @@ export function outputKeys(def: ReportDef): string[] {
 
 export const aggKey = (a: Agg) => (a.func === 'count' || !a.field ? 'count' : `${a.func}_${a.field}`);
 
-/** "Monthly on day 1" / "Every Monday". */
+/** "Monthly on day 1" / "Every Monday" / "Quarterly on day 5" / "Yearly on 15 January". */
 export function scheduleText(s: Schedule): string {
 	if (s.every === 'month') return t('mp.sched.month', { day: s.day });
+	if (s.every === 'quarter') return t('mp.sched.quarter', { day: s.day });
+	if (s.every === 'year') return t('mp.sched.year', { day: s.day, month: monthName(s.month ?? 1) });
 	return t('mp.sched.week', { day: weekdayName(s.weekday) });
+}
+
+/** 1 = January … 12 = December, in the interface language. */
+export function monthName(n: number): string {
+	return new Intl.DateTimeFormat(intlLocale(), { month: 'long', timeZone: 'UTC' }).format(new Date(Date.UTC(2026, n - 1, 1)));
 }
 
 /** 1 = Monday … 7 = Sunday, in the interface language. */

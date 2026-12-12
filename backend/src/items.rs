@@ -1109,26 +1109,45 @@ async fn read(
     Ok(Json(detail(&st, &ctx, id).await?))
 }
 
+/// An item as an edit sends it: with `updated_at` of the version the edit started from, the save is
+/// refused (`409 item_changed`) if someone changed the item since; without it, the last write wins.
+#[derive(Deserialize)]
+struct ItemIn {
+    #[serde(flatten)]
+    data: ItemData,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
 async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut data): Input<ItemData>,
+    Input(body): Input<ItemIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    let mut data = body.data;
     data.normalize();
     data.validate()?;
+    let version = v::version(&body.updated_at)?;
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
     crate::excise::ensure_item_unchanged(&st, &ctx, id, &data.excise).await?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "items", id, &data).await?;
-    sqlx::query("UPDATE items SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING id")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "items", id, &data))
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(AppError::not_found)?;
+    sqlx::query(
+        "UPDATE items SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND ($4::timestamptz IS NULL OR updated_at = $4) RETURNING id",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "items", id, &data))
+    .bind(version)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| match version {
+        Some(_) => AppError::conflict("item_changed", "This item was changed meanwhile; reload it"),
+        None => AppError::not_found(),
+    })?;
     tx.commit().await?;
     ctx.audit(&st.db, "item.updated", json!({ "item_id": id })).await;
     Ok(Json(detail(&st, &ctx, id).await?))

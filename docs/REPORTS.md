@@ -3,7 +3,8 @@
 Besides the fixed reports (profit and loss, balance sheet, trial balance, general ledger, budgets, VAT,
 consolidation), a member builds **custom reports**: a table over one data source, filtered, grouped and
 totalled, with an optional chart. Owners and admins bundle saved reports and the main statements into
-**management packs** that are emailed as PDF and Excel on a schedule.
+**management packs** that are emailed as PDF and Excel on a schedule: weekly, monthly, quarterly or
+yearly.
 
 Code: `backend/src/reports.rs` (sources, the query engine, saved reports, exports),
 `backend/src/packs.rs` (packs, schedules, delivery), `io.rs` (XLSX), `pdf.rs` (`pdf::tables`), migration
@@ -122,11 +123,15 @@ formats. Owners and admins manage packs under **Settings → Management packs**.
 | `vat_summary` | the VAT 201 boxes as the return would prefill them for the period (Federal Decree-Law No. 8 of 2017 on VAT and its Executive Regulation; box layout as in EmaraTax), before return adjustments; a summary, not a filed return |
 
 **Period** of a pack sent on day *D*: `last_month` and `last_quarter` are the last full calendar month or
-quarter before *D*; `year_to_date` runs from the start of the financial year to the day before *D*. Saved
-reports in a pack use this period instead of their own (except sources without dates).
+quarter before *D*; `year_to_date` runs from the start of the financial year to the day before *D*;
+`last_year` is the last full financial year before the one *D* is in. Saved reports in a pack use this
+period instead of their own (except sources without dates).
 
-**Schedule**: weekly on a weekday (1 Monday … 7 Sunday) or monthly on day 1–28. `next_run` is the first
-scheduled day after the day the pack was saved.
+**Schedule** (the FTA Requirements Document asks for reports configured "weekly, monthly, quarterly,
+annually", RD 3.2.4 item 12): weekly on a weekday (1 Monday … 7 Sunday), monthly on day 1–28, quarterly on
+day 1–28 of January, April, July and October (after each calendar quarter, with `last_quarter`), or
+yearly on day 1–28 of a chosen month (`month`, 1–12; with `last_year`, the month after the financial year
+ends). `next_run` is the first scheduled day after the day the pack was saved.
 
 **Recipients**: members (current members with key access; someone who left, or whose access awaits an
 admin's re-grant after a password reset, is skipped) and outside addresses, at most 20 in total. An
@@ -191,8 +196,8 @@ type PackDef = {
   name: string;                                   // 1–100 characters
   reports: string[];                              // saved report ids, up to 20
   standard: ("profit_and_loss" | "balance_sheet" | "cash_flow" | "aged_receivables" | "vat_summary")[];
-  period: "last_month" | "last_quarter" | "year_to_date";
-  schedule: { every: "week" | "month"; weekday: number; day: number };
+  period: "last_month" | "last_quarter" | "year_to_date" | "last_year";
+  schedule: { every: "week" | "month" | "quarter" | "year"; weekday: number; day: number; month?: number };
   members: string[];                              // user ids of current members
   emails: string[];                               // outside addresses (stored lower-case)
   formats: ("pdf" | "xlsx")[];
@@ -204,7 +209,7 @@ type Delivery = { id: string; at: string; trigger: "schedule" | "manual";
 ```
 
 Field errors: `name`, `reports: required | too_many`, `reports.N: invalid`, `standard.N: invalid`,
-`period: invalid`, `schedule.every: invalid`, `schedule.weekday | schedule.day: out_of_range`,
+`period: invalid`, `schedule.every: invalid`, `schedule.weekday | schedule.day | schedule.month: out_of_range`,
 `members: required`, `members.N: invalid`, `emails.N: invalid_email | invalid`, `emails: too_many`,
 `formats: required | invalid`.
 

@@ -187,7 +187,8 @@ export const en = {
 	'err.currency_unsupported': 'Online payment is not available in this currency.',
 	'err.currency_mismatch': 'The credit note and the invoice are in different currencies.',
 	'err.refund_exceeds': 'More than can still be refunded from this payment.',
-	'err.overpayment_refunded': 'This payment cannot be removed: part of what was paid on this invoice was refunded to the customer as an overpayment.'
+	'err.overpayment_refunded': 'This payment cannot be removed: part of what was paid on this invoice was refunded to the customer as an overpayment.',
+	'err.customer_changed': 'Someone else changed this customer after you opened it. Close it and open it again to see their changes, then make yours.'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -374,5 +375,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.currency_unsupported': 'الدفع عبر الإنترنت غير متاح بهذه العملة.',
 	'err.currency_mismatch': 'إشعار دائن والفاتورة بعملتين مختلفتين.',
 	'err.refund_exceeds': 'لا يزال من الممكن استرداد مبلغ أكبر من هذا المبلغ المدفوع.',
-	'err.overpayment_refunded': 'لا يمكن حذف هذا الدفع: فقد تم رد جزء مما تم دفعه في هذه الفاتورة إلى العميل باعتباره دفعة زائدة.'
+	'err.overpayment_refunded': 'لا يمكن حذف هذا الدفع: فقد تم رد جزء مما تم دفعه في هذه الفاتورة إلى العميل باعتباره دفعة زائدة.',
+	'err.customer_changed': 'غيّر شخص آخر بيانات هذا العميل بعد أن فتحتها. أغلقها وافتحها مجددًا لترى تغييراته، ثم أجرِ تغييراتك.'
 };

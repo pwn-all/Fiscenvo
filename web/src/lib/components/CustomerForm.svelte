@@ -75,7 +75,7 @@
 		error = '';
 		try {
 			const saved = customer
-				? await put<Customer>(`/api/companies/${cid}/customers/${customer.id}`, body)
+				? await put<Customer>(`/api/companies/${cid}/customers/${customer.id}`, { ...body, updated_at: customer.updated_at })
 				: await post<Customer>(`/api/companies/${cid}/customers`, body);
 			onsaved(saved);
 		} catch (err) {

@@ -129,9 +129,11 @@ pub fn today() -> Date {
 }
 
 // ---------------------------------------------------------------------------
-// Period lock (filed VAT periods are read-only)
+// Period lock (filed VAT periods and closed books are read-only)
 // ---------------------------------------------------------------------------
 
+/// Date ranges closed to changes: each filed VAT period and, as one range, every date up to the
+/// "close the books" date (docs/LEDGER.md "Closing the books"). Every module's lock check goes through here.
 pub async fn filed_vat_periods(db: &PgPool, company: Uuid) -> AppResult<Vec<(Date, Date)>> {
     let rows = sqlx::query(
         "SELECT period_start, period_end FROM filings WHERE company_id = $1 AND kind = 'vat' AND status = 'filed'",
@@ -139,7 +141,18 @@ pub async fn filed_vat_periods(db: &PgPool, company: Uuid) -> AppResult<Vec<(Dat
     .bind(company)
     .fetch_all(db)
     .await?;
-    Ok(rows.iter().map(|r| (r.get("period_start"), r.get("period_end"))).collect())
+    let mut out: Vec<(Date, Date)> = rows.iter().map(|r| (r.get("period_start"), r.get("period_end"))).collect();
+    out.extend(books_closed_until(db, company).await?.map(|d| (Date::MIN, d)));
+    Ok(out)
+}
+
+/// The "close the books up to" date an owner or admin set, if any.
+pub async fn books_closed_until(db: &PgPool, company: Uuid) -> AppResult<Option<Date>> {
+    Ok(sqlx::query_scalar("SELECT books_closed_until FROM companies WHERE id = $1")
+        .bind(company)
+        .fetch_optional(db)
+        .await?
+        .flatten())
 }
 
 pub async fn locked_until(db: &PgPool, company: Uuid) -> AppResult<Option<Date>> {
@@ -152,8 +165,17 @@ pub async fn is_locked(db: &PgPool, company: Uuid, date: Option<Date>) -> AppRes
 }
 
 pub async fn ensure_unlocked(db: &PgPool, company: Uuid, date: Date) -> AppResult<()> {
-    if is_locked(db, company, Some(date)).await? {
-        return Err(AppError::conflict("period_locked", "This date is in a VAT period that is already filed"));
+    ensure_unlocked_all(db, company, [date]).await
+}
+
+/// `409 period_locked` when any of `dates` is in a filed VAT period or in closed books.
+pub async fn ensure_unlocked_all(db: &PgPool, company: Uuid, dates: impl IntoIterator<Item = Date>) -> AppResult<()> {
+    let locked = filed_vat_periods(db, company).await?;
+    if dates.into_iter().any(|d| locked.iter().any(|(s, e)| *s <= d && d <= *e)) {
+        return Err(AppError::conflict(
+            "period_locked",
+            "This date is in a closed period: its VAT return is filed or the books are closed",
+        ));
     }
     Ok(())
 }
@@ -1751,6 +1773,28 @@ async fn export(
     ctx.audit(&st.db, "filing.exported", json!({ "kind": kind, "period_start": start })).await;
     if kind == "excise" && q.format.as_deref().is_some_and(|x| x != "json") {
         return excise::export_table(q.format.as_deref().unwrap_or_default(), &name, &p, &doc["figures"]).await;
+    }
+    if kind == "vat" && q.format.as_deref() == Some("xlsx") {
+        // The return in EmaraTax VAT 201 box order, with the taxpayer and the software that produced it (RD 3.1).
+        let text = |v: &Value| match v {
+            Value::Null => String::new(),
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let rows = doc["figures"]["boxes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|b| ["box", "label", "amount", "vat", "adjustment"].iter().map(|k| text(&b[*k])).collect())
+            .collect();
+        let t = &doc["taxpayer"];
+        let notes = vec![
+            format!("{} · TRN {}", text(&t["legal_name"]), text(&t["trn"])),
+            format!("Tax period {} – {} · due {} · {}", p.start, p.end, p.due, text(&doc["status"])),
+            format!("{} · {}", text(&doc["generator"]), text(&doc["generated_at"])),
+        ];
+        let header = ["Box", "Description", "Amount (AED)", "VAT amount (AED)", "Adjustment (AED)"].map(String::from);
+        return crate::io::table("xlsx", &name, "VAT Return (VAT 201)", notes, header.to_vec(), rows).await;
     }
     if q.format.as_deref() == Some("csv") {
         let mut out = String::new();

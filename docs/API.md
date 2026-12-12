@@ -178,7 +178,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
 | 403 | `forbidden`, `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
-| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `exchange_rate_mismatch` |
+| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `period_locked` (the date is in a filed VAT period or in closed books), `exchange_rate_mismatch` |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
 | 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `payment_not_found`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason); `payment_not_found`: Stripe does not know the invoice's payment link (another Stripe account or mode since). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
@@ -360,6 +360,11 @@ Field errors use these codes: `required`, `too_short`, `too_long`, `invalid`, `i
 ## Customers
 
 `GET|POST /api/companies/:cid/customers`, `GET|PUT|DELETE /api/companies/:cid/customers/:id`.
+
+`PUT` takes the customer as read, with its `updated_at`: if the customer changed since, nothing is saved
+and the answer is `409 customer_changed` (reload and retry). Without `updated_at` the last write wins (both
+versions are kept in the history). Items (`PUT /items/:id`, `409 item_changed`) and expenses
+(`PUT /expenses/:id`, `409 expense_changed`) work the same way.
 
 ```ts
 type Customer = {
@@ -749,8 +754,8 @@ type Expense = ExpenseInput & {
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/expenses?from=&to=` | – | `[Expense]` newest first |
-| POST | `/api/companies/:cid/expenses` | `ExpenseInput` | `201 Expense` |
-| GET / PUT / DELETE | `/api/companies/:cid/expenses/:id` | `ExpenseInput` | `Expense` / `204` |
+| POST | `/api/companies/:cid/expenses` | `ExpenseInput & { allow_duplicate? }` | `201 Expense` |
+| GET / PUT / DELETE | `/api/companies/:cid/expenses/:id` | `ExpenseInput & { updated_at?, allow_duplicate? }` | `Expense` / `204` |
 | PUT | `/api/companies/:cid/expenses/:id/attachment` | `{file: dataUrl \| null}` | `204` (png, jpeg, webp, pdf; max 5 MiB) |
 | GET | `/api/companies/:cid/expenses/:id/attachment` | – | file bytes |
 | POST | `/api/companies/:cid/expenses/extract` | `{file: dataUrl}` | `{suggestion: Partial<ExpenseInput>, confidence: "high"\|"medium"\|"low", notes?: string}` |
@@ -759,13 +764,28 @@ type Expense = ExpenseInput & {
 saved). PDFs are supported with Anthropic, OpenAI and Google; xAI, Qwen and DeepSeek accept images only (DeepSeek reads them with `deepseek-flash`, whatever model is set) (`422 fields.file = unsupported_for_provider`).
 `409 ai_not_configured` when AI is off.
 
-Writes whose date falls inside a **filed** VAT period are refused with `409 period_locked`. This applies to
-expenses, to issuing invoices whose tax date (`supply_date` or `issue_date`) is in such a period, to
-recording or removing an invoice payment or applied credit dated in it, to journals, to stock movements
-(manual and purchase-order receipts), to a digital tax stamp range with a cost, to reconciling a bank line
-dated in it (match, categorise, create an expense, reset; ignoring stays allowed) and to closing a POS
-session while today is in it (cash over and short posts on the closing day). See docs/LEDGER.md,
-"Amendments".
+**Duplicates.** A new expense (also one saved from a scanned document, `POST /documents/:id/convert` with
+`{ expense: { …, allow_duplicate? } }`, and one created by the AI assistant) whose supplier document is
+already recorded by an expense not in the trash is refused with `409 duplicate`: the same
+`document_number` (case and surrounding spaces aside) from the same supplier, by `supplier_trn` when both
+have one, otherwise by `supplier_name`, whatever the date. An edit is checked only when it changes the
+supplier or the number. Send `allow_duplicate: true` once the user confirmed it is a different document
+(a supplier that restarted its numbering); it is not stored. Received e-invoices use the same rule
+(`POST /inbound/:id/convert`, `allow_duplicate`). Expenses without a document number are never checked.
+
+**Concurrent edits.** `PUT /expenses/:id` with the `updated_at` the expense was read with is refused with
+`409 expense_changed` when someone changed it since; without it the version the request itself read is
+used.
+
+Writes whose date falls inside a **closed** period, that is a filed VAT period or on or before the date
+the books are closed up to ([LEDGER.md → Closing the books](LEDGER.md#closing-the-books)), are refused
+with `409 period_locked`. This applies to expenses, to issuing invoices whose tax date (`supply_date` or
+`issue_date`) is in such a period, to recording or removing an invoice payment or applied credit dated in
+it, to journals, to stock movements (manual and purchase-order receipts), to a digital tax stamp range with
+a cost, to reconciling a bank line dated in it (match, categorise, create an expense, reset; ignoring stays
+allowed), to closing a POS session while today is in it (cash over and short posts on the closing day), to
+fixed asset changes that would alter an entry dated in it, and to payroll runs whose month ends in it
+(create, import, approve) or paid on a date in it. See docs/LEDGER.md, "Amendments".
 
 An expense booked from an approved expense claim keeps its AED total and `payment_method: "employee"`, and
 cannot be deleted (`409 claim_expense`, [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#approval-and-booking)).
@@ -877,7 +897,7 @@ Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, 
 | POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`) |
 | POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http`) → `submitted`/`filed`; `manual` → `409` |
 | POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock") |
-| GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download); excise also `xlsx` and `pdf`: the EX200 boxes and every declaration line |
+| GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download); VAT also `xlsx` (the VAT 201 boxes in EmaraTax order under the taxpayer's name and TRN, the period, due date, status and the software name and version); excise also `xlsx` and `pdf`: the EX200 boxes and every declaration line |
 
 Every change is written only over the filing as the request read it: a request that raced another
 change (a reopen or AI review against marking the return filed) gets `409 filing_changed`; reload and retry.
@@ -957,7 +977,7 @@ which applies to a company, so voided records are kept as long as the company's 
 | Method | Path | Response |
 | ------ | ---- | -------- |
 | GET | `/api/companies/:cid/trash` | `TrashItem[]` newest first |
-| POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense dated in a filed VAT period) |
+| POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense dated in a closed period) |
 
 A record purged from the trash takes its amendment history with it.
 

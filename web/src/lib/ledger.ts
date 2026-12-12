@@ -5,7 +5,7 @@ import type { Key } from '#lib/i18n/index.svelte.ts';
 export type Basis = 'accrual' | 'cash';
 export type AccountType = 'asset' | 'liability' | 'equity' | 'income' | 'expense';
 export type Account = { code: string; name: string; type: AccountType; custom: boolean; balance?: string };
-export type LedgerSettings = { basis: Basis; accounts: Account[]; cash_basis_limit: number };
+export type LedgerSettings = { basis: Basis; accounts: Account[]; cash_basis_limit: number; books_closed_until: string | null };
 
 export type PostLine = { account: string; debit: string; credit: string };
 export type Posting = { date: string; source: string; source_id: string | null; reference: string; memo: string; lines: PostLine[] };

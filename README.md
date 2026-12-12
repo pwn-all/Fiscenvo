@@ -125,7 +125,7 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   expenses, with the original attached.
 - A **VAT 201 return prefilled** in EmaraTax box order (1a–14), with adjustments, automatic data checks and an
   **accountant checklist**. "Request review" emails the team asking them to confirm everything is in place;
-  approval freezes a snapshot; *Mark as filed* locks the period. JSON and CSV exports.
+  approval freezes a snapshot; *Mark as filed* locks the period. Excel (XLSX), JSON and CSV exports.
 - A **Corporate Tax computation** built on the ledger ([rules and sources](docs/CORPORATE-TAX.md)):
   - Accrual or cash basis per return. Prepayments are deducted over the period they cover (accrual) or when
     paid (cash, revenue up to AED 3M).
@@ -194,7 +194,7 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - **Custom reports**: your own tables and charts from invoices, expenses, payments, customers, ledger
   postings, VAT lines or time, with relative periods, grouping and totals, exported to CSV, Excel and PDF.
   **Management packs** email them with the P&L, balance sheet, cash flow, aged receivables and VAT
-  summary on a weekly or monthly schedule ([details](docs/REPORTS.md)).
+  summary on a weekly, monthly, quarterly or yearly schedule ([details](docs/REPORTS.md)).
 - **Group consolidation** of your companies: profit and loss, balance sheet and trial balance with
   the trade between them eliminated by TRN ([details](docs/CONSOLIDATION.md)).
 - **Bank** ([details](docs/BANK.md)):
@@ -350,7 +350,10 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   PRF extension, plus email verification ([details](docs/PASSKEYS.md)).
 - An audit log of every sensitive action, and a **History** on every accounting record and tax setting:
   who changed what and when, with the values before and after, encrypted like the record. A filed VAT
-  period is locked; corrections go through credit notes and journal reversals ([details](docs/LEDGER.md#amendments)).
+  period is locked, and the books can be **closed up to a date** (reopened only by the owner, with a reason);
+  corrections go through credit notes and journal reversals ([details](docs/LEDGER.md#amendments)).
+- A purchase whose supplier and document number are already recorded is refused unless confirmed, and an
+  edit of an expense, customer or item that someone else changed meanwhile is refused instead of overwriting it.
 - Passwords of at least 12 characters; common and sequential ones are refused, and none of the last five can be reused.
 
 **Experience**

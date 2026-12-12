@@ -201,27 +201,44 @@ async fn read(
     Ok(Json(out))
 }
 
+/// A customer as an edit sends it: with `updated_at` of the version the edit started from, the save is
+/// refused (`409 customer_changed`) if someone changed the customer since; without it, the last write wins.
+#[derive(Deserialize)]
+pub struct CustomerIn {
+    #[serde(flatten)]
+    pub data: CustomerData,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
 pub async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut data): Input<CustomerData>,
+    Input(body): Input<CustomerIn>,
 ) -> AppResult<Json<Customer>> {
     ctx.require(Role::Accountant)?;
+    let mut data = body.data;
     data.normalize();
     data.validate()?;
+    let version = v::version(&body.updated_at)?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "customers", id, &data).await?;
     let r = sqlx::query(
-        "UPDATE customers SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL \
+        "UPDATE customers SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL AND ($4::timestamptz IS NULL OR updated_at = $4) \
          RETURNING created_at, updated_at",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "customers", id, &data))
+    .bind(version)
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(AppError::not_found)?;
+    .ok_or_else(|| match version {
+        Some(_) => AppError::conflict("customer_changed", "This customer was changed meanwhile; reload it"),
+        None => AppError::not_found(),
+    })?;
     tx.commit().await?;
     ctx.audit(&st.db, "customer.updated", json!({ "customer_id": id })).await;
     Ok(Json(Customer { id, data, created_at: rfc3339(r.get("created_at")), updated_at: rfc3339(r.get("updated_at")) }))

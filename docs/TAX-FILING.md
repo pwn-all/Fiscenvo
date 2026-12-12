@@ -19,7 +19,8 @@ markets itself as an FTA "Digital Tax Integrator", but how a vendor obtains that
 What the app does today:
 
 1. **Manual filing (default).** You approve the return, then type the figures into EmaraTax (or use its
-   offline template). Export JSON or CSV in EmaraTax box order, then *Mark as filed* with the FTA
+   offline template). Export JSON, CSV or XLSX in EmaraTax box order (the XLSX names the taxpayer and
+   TRN, the period and the software name and version above the boxes), then *Mark as filed* with the FTA
    reference number. Marking it filed **locks the period**: nothing dated inside it can be added,
    edited or deleted.
 2. **Integrator bridge (prepared).** If you work with an FTA-approved tax integrator, set

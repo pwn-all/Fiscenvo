@@ -36,18 +36,20 @@ pub const STANDARD: &[(&str, &str)] = &[
     ("aged_receivables", "Aged receivables"),
     ("vat_summary", "VAT summary"),
 ];
-const PERIODS: &[&str] = &["last_month", "last_quarter", "year_to_date"];
+const PERIODS: &[&str] = &["last_month", "last_quarter", "year_to_date", "last_year"];
 const MAX_RECIPIENTS: usize = 20;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Schedule {
-    /// "week" or "month".
+    /// "week", "month", "quarter" or "year" (RD 3.2.4 item 12: weekly, monthly, quarterly, annually).
     pub every: String,
     /// Weekly: 1 = Monday … 7 = Sunday.
     pub weekday: u8,
-    /// Monthly: 1–28, so every month has the day.
+    /// Monthly, quarterly and yearly: 1–28, so every month has the day.
     pub day: u8,
+    /// Yearly: the month (1–12). Quarterly runs in January, April, July and October.
+    pub month: u8,
 }
 
 /// A pack (sealed in `report_packs.data`).
@@ -74,25 +76,38 @@ pub struct PackDef {
 // Schedule and period (pure)
 // ---------------------------------------------------------------------------
 
+/// Whether the `day` of month `m` is a scheduled day (monthly every month, quarterly in the first month of
+/// each calendar quarter, yearly in `month`).
+fn runs_in(s: &Schedule, m: Date) -> bool {
+    let n = u8::from(m.month());
+    match s.every.as_str() {
+        "quarter" => n % 3 == 1,
+        "year" => n == s.month,
+        _ => true,
+    }
+}
+
 /// The first scheduled day after `d`.
 pub fn next_after(s: &Schedule, d: Date) -> Date {
     if s.every == "week" {
         let ahead = (i64::from(s.weekday) - i64::from(d.weekday().number_from_monday())).rem_euclid(7);
-        d + Duration::days(if ahead == 0 { 7 } else { ahead })
-    } else {
-        let this = d.replace_day(s.day).expect("days 1-28 exist in every month");
-        if this > d { this } else { add_months(d, 1).replace_day(s.day).expect("days 1-28 exist in every month") }
+        return d + Duration::days(if ahead == 0 { 7 } else { ahead });
     }
+    (0..=12)
+        .map(|i| add_months(d, i).replace_day(s.day).expect("days 1-28 exist in every month"))
+        .find(|c| *c > d && runs_in(s, *c))
+        .expect("a scheduled day within 13 months")
 }
 
 /// The last scheduled day on or before `d`.
 pub fn last_on_or_before(s: &Schedule, d: Date) -> Date {
     if s.every == "week" {
-        d - Duration::days((i64::from(d.weekday().number_from_monday()) - i64::from(s.weekday)).rem_euclid(7))
-    } else {
-        let this = d.replace_day(s.day).expect("days 1-28 exist in every month");
-        if this <= d { this } else { add_months(d, -1).replace_day(s.day).expect("days 1-28 exist in every month") }
+        return d - Duration::days((i64::from(d.weekday().number_from_monday()) - i64::from(s.weekday)).rem_euclid(7));
     }
+    (0..=12)
+        .map(|i| add_months(d, -i).replace_day(s.day).expect("days 1-28 exist in every month"))
+        .find(|c| *c <= d && runs_in(s, *c))
+        .expect("a scheduled day within 13 months")
 }
 
 /// What a pack sent on `on` covers: the last full calendar month or quarter before that day, or the
@@ -391,8 +406,9 @@ async fn validate(st: &AppState, ctx: &CompanyCtx, p: &mut PackDef) -> AppResult
     match p.schedule.every.as_str() {
         "week" if (1..=7).contains(&p.schedule.weekday) => {}
         "week" => e.add("schedule.weekday", "out_of_range"),
-        "month" if (1..=28).contains(&p.schedule.day) => {}
-        "month" => e.add("schedule.day", "out_of_range"),
+        "year" if !(1..=12).contains(&p.schedule.month) => e.add("schedule.month", "out_of_range"),
+        "month" | "quarter" | "year" if (1..=28).contains(&p.schedule.day) => {}
+        "month" | "quarter" | "year" => e.add("schedule.day", "out_of_range"),
         _ => e.add("schedule.every", "invalid"),
     }
     let members: Vec<Uuid> =
@@ -766,11 +782,27 @@ mod tests {
     use time::macros::date;
 
     fn weekly(weekday: u8) -> Schedule {
-        Schedule { every: "week".into(), weekday, day: 0 }
+        Schedule { every: "week".into(), weekday, ..Default::default() }
     }
 
     fn monthly(day: u8) -> Schedule {
-        Schedule { every: "month".into(), weekday: 0, day }
+        Schedule { every: "month".into(), day, ..Default::default() }
+    }
+
+    #[test]
+    fn quarterly_and_yearly_due_dates() {
+        let quarterly = Schedule { every: "quarter".into(), day: 5, ..Default::default() };
+        let fri = date!(2026 - 12 - 11);
+        assert_eq!(next_after(&quarterly, fri), date!(2027 - 01 - 05));
+        assert_eq!(last_on_or_before(&quarterly, fri), date!(2026 - 10 - 05));
+        assert_eq!(next_after(&quarterly, date!(2026 - 10 - 05)), date!(2027 - 01 - 05), "today is not after today");
+        assert_eq!(last_on_or_before(&quarterly, date!(2026 - 10 - 05)), date!(2026 - 10 - 05));
+        let yearly = Schedule { every: "year".into(), day: 15, month: 1, ..Default::default() };
+        assert_eq!(next_after(&yearly, fri), date!(2027 - 01 - 15));
+        assert_eq!(last_on_or_before(&yearly, fri), date!(2026 - 01 - 15));
+        assert_eq!(next_after(&yearly, date!(2027 - 01 - 15)), date!(2028 - 01 - 15));
+        assert_eq!(last_on_or_before(&yearly, date!(2027 - 01 - 14)), date!(2026 - 01 - 15));
+        assert_eq!(period("last_year", date!(2027 - 01 - 15), 12), (date!(2026 - 01 - 01), date!(2026 - 12 - 31)));
     }
 
     #[test]

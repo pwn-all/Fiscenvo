@@ -8,7 +8,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
 	import type { Member } from '#lib/types.ts';
-	import { PACK_PERIODS, STANDARD, weekdayName, type Pack, type PackDef, type SavedReport } from '#lib/reports.ts';
+	import { PACK_PERIODS, STANDARD, monthName, weekdayName, type Pack, type PackDef, type SavedReport } from '#lib/reports.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
 	import Stepper from './Stepper.svelte';
@@ -46,7 +46,7 @@
 			reports: [],
 			standard: [...STANDARD],
 			period: 'last_month',
-			schedule: { every: 'month', weekday: 1, day: 1 },
+			schedule: { every: 'month', weekday: 1, day: 1, month: 1 },
 			members: [],
 			emails: [],
 			formats: ['pdf', 'xlsx']
@@ -65,7 +65,7 @@
 
 	async function save() {
 		busy = true;
-		const body = { ...$state.snapshot(form), emails: emailsText.split(/[\s,;]+/).filter(Boolean), schedule: { ...form.schedule, day: Number(form.schedule.day), weekday: Number(form.schedule.weekday) } };
+		const body = { ...$state.snapshot(form), emails: emailsText.split(/[\s,;]+/).filter(Boolean), schedule: { ...form.schedule, day: Number(form.schedule.day), weekday: Number(form.schedule.weekday), month: Number(form.schedule.month ?? 1) } };
 		try {
 			const url = `/api/companies/${cid}/report-packs`;
 			const saved = pack ? await put<Pack>(`${url}/${pack.id}`, body) : await post<Pack>(url, body);
@@ -94,7 +94,8 @@
 	}
 
 	const periodOpts = $derived(PACK_PERIODS.map((p) => ({ value: p, label: tc('mp.period', p) })));
-	const everyOpts = $derived(['month', 'week'].map((e) => ({ value: e, label: tc('mp.every', e) })));
+	const everyOpts = $derived(['month', 'week', 'quarter', 'year'].map((e) => ({ value: e, label: tc('mp.every', e) })));
+	const monthOpts = $derived(Array.from({ length: 12 }, (_, i) => ({ value: i + 1, label: monthName(i + 1) })));
 	const weekdayOpts = $derived([1, 2, 3, 4, 5, 6, 7].map((n) => ({ value: n, label: weekdayName(n) })));
 	const dayOpts = Array.from({ length: 28 }, (_, i) => ({ value: i + 1, label: String(i + 1) }));
 	const err = (prefix: string) => Object.entries(errs).find(([k]) => k === prefix || k.startsWith(`${prefix}.`))?.[1];
@@ -139,11 +140,14 @@
 			<Picker id="mp-period-{pack?.id ?? 'new'}" label={t('mp.period')} bind:value={form.period} options={periodOpts} hint={t('mp.period_hint')} error={errs.period} />
 		{:else if step === 2}
 			<div class="grid c2">
-				<Picker id="mp-every-{pack?.id ?? 'new'}" label={t('mp.every')} value={form.schedule.every} options={everyOpts} error={errs['schedule.every']} onchange={(v) => (form.schedule.every = v as 'week' | 'month')} />
+				<Picker id="mp-every-{pack?.id ?? 'new'}" label={t('mp.every')} value={form.schedule.every} options={everyOpts} error={errs['schedule.every']} onchange={(v) => (form.schedule.every = v as PackDef['schedule']['every'])} />
 				{#if form.schedule.every === 'week'}
 					<Field id="mp-weekday-{pack?.id ?? 'new'}" label={t('mp.weekday')} bind:value={form.schedule.weekday} options={weekdayOpts} error={errs['schedule.weekday']} />
 				{:else}
-					<Field id="mp-day-{pack?.id ?? 'new'}" label={t('mp.day')} bind:value={form.schedule.day} options={dayOpts} hint={t('mp.day_hint')} error={errs['schedule.day']} />
+					<Field id="mp-day-{pack?.id ?? 'new'}" label={t('mp.day')} bind:value={form.schedule.day} options={dayOpts} hint={t(form.schedule.every === 'quarter' ? 'mp.day_hint_quarter' : 'mp.day_hint')} error={errs['schedule.day']} />
+				{/if}
+				{#if form.schedule.every === 'year'}
+					<Field id="mp-month-{pack?.id ?? 'new'}" label={t('mp.month')} bind:value={form.schedule.month} options={monthOpts} error={errs['schedule.month']} />
 				{/if}
 			</div>
 		{:else}

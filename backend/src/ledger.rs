@@ -870,48 +870,66 @@ async fn load_assets(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredAss
 
 /// The register: manual assets plus every capitalised expense (with its overlay, if any).
 fn assets(stored: &[StoredAsset], expenses: &[StoredExpense]) -> Vec<Asset> {
-    let date = |s: &Option<String>| s.as_deref().and_then(v::parse_date);
-    let mut out: Vec<Asset> = stored
-        .iter()
-        .filter(|s| s.expense_id.is_none())
-        .filter_map(|s| {
-            Some(Asset {
-                id: s.id,
-                source: "manual",
-                name: s.data.name.clone(),
-                acquired: v::parse_date(&s.data.acquired)?,
-                cost: s.data.cost,
-                residual: s.data.residual,
-                useful_life_months: s.data.useful_life_months,
-                paid_from: Some(s.data.paid_from.clone()),
-                disposed: date(&s.data.disposed),
-                proceeds: s.data.proceeds.unwrap_or_default(),
-                notes: s.data.notes.clone(),
-            })
-        })
-        .collect();
+    let mut out: Vec<Asset> =
+        stored.iter().filter(|s| s.expense_id.is_none()).filter_map(|s| manual_asset(s.id, &s.data)).collect();
     for e in expenses.iter().filter(|e| e.data.capitalize) {
-        let Some(acquired) = v::parse_date(&e.data.date) else { continue };
         let overlay = stored.iter().find(|s| s.expense_id == Some(e.id)).map(|s| &s.data);
-        out.push(Asset {
-            id: e.id,
-            source: "expense",
-            name: overlay
-                .map(|o| o.name.clone())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| format!("{}: {}", e.data.supplier_name, e.data.description)),
-            acquired,
-            cost: expense_cost(e),
-            residual: overlay.map(|o| o.residual).unwrap_or_default(),
-            useful_life_months: e.data.useful_life_months.unwrap_or(0),
-            paid_from: None,
-            disposed: overlay.and_then(|o| date(&o.disposed)),
-            proceeds: overlay.and_then(|o| o.proceeds).unwrap_or_default(),
-            notes: overlay.and_then(|o| o.notes.clone()),
-        });
+        out.extend(expense_asset(e, overlay));
     }
     out.sort_by_key(|a| a.acquired);
     out
+}
+
+fn opt_day(s: &Option<String>) -> Option<Date> {
+    s.as_deref().and_then(v::parse_date)
+}
+
+fn manual_asset(id: Uuid, d: &AssetData) -> Option<Asset> {
+    Some(Asset {
+        id,
+        source: "manual",
+        name: d.name.clone(),
+        acquired: v::parse_date(&d.acquired)?,
+        cost: d.cost,
+        residual: d.residual,
+        useful_life_months: d.useful_life_months,
+        paid_from: Some(d.paid_from.clone()),
+        disposed: opt_day(&d.disposed),
+        proceeds: d.proceeds.unwrap_or_default(),
+        notes: d.notes.clone(),
+    })
+}
+
+fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset> {
+    Some(Asset {
+        id: e.id,
+        source: "expense",
+        name: overlay
+            .map(|o| o.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("{}: {}", e.data.supplier_name, e.data.description)),
+        acquired: v::parse_date(&e.data.date)?,
+        cost: expense_cost(e),
+        residual: overlay.map(|o| o.residual).unwrap_or_default(),
+        useful_life_months: e.data.useful_life_months.unwrap_or(0),
+        paid_from: None,
+        disposed: overlay.and_then(|o| opt_day(&o.disposed)),
+        proceeds: overlay.and_then(|o| o.proceeds).unwrap_or_default(),
+        notes: overlay.and_then(|o| o.notes.clone()),
+    })
+}
+
+/// Dates whose entries differ between two versions of an asset on either basis (names and notes aside):
+/// the acquisition, the depreciation months and the disposal a change reaches, for the period lock.
+fn changed_dates(before: Option<&Asset>, after: Option<&Asset>) -> Vec<Date> {
+    let entries = |a: Option<&Asset>| -> std::collections::BTreeSet<(Date, &'static str, String)> {
+        a.into_iter()
+            .flat_map(|a| [Basis::Accrual, Basis::Cash].into_iter().flat_map(move |b| asset_postings(a, b)))
+            .map(|p| (p.date, p.source, format!("{:?}", p.lines)))
+            .collect()
+    };
+    let (old, new) = (entries(before), entries(after));
+    old.symmetric_difference(&new).map(|e| e.0).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1590,12 +1608,56 @@ async fn report_ctx(st: &AppState, ctx: &CompanyCtx, q: &ReportQuery) -> AppResu
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let s = settings(&st, &ctx).await?;
-    Ok(Json(json!({ "basis": s.basis, "accounts": chart(&s), "cash_basis_limit": CASH_BASIS_REVENUE_LIMIT })))
+    let closed = crate::filings::books_closed_until(&st.db, ctx.id).await?;
+    Ok(Json(json!({ "basis": s.basis, "accounts": chart(&s), "cash_basis_limit": CASH_BASIS_REVENUE_LIMIT,
+                    "books_closed_until": closed.map(|d| d.to_string()) })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct SettingsIn {
-    basis: Basis,
+    basis: Option<Basis>,
+    /// Close the books up to this date; sent as `null`, reopens them all.
+    books_closed_until: Option<String>,
+    /// Why closed books are reopened (moving the date back).
+    reason: Option<String>,
+}
+
+/// Closes the books up to `until` (`None` reopens them all): nothing dated on or before it can be added,
+/// changed or deleted, as in a filed VAT period (FTA checklist 2.22). Moving the date back reopens closed
+/// periods: the owner only, with a reason kept, sealed, in the accounting settings' history.
+async fn close_books(st: &AppState, ctx: &CompanyCtx, until: Option<Date>, reason: Option<&str>) -> AppResult<()> {
+    if until.is_some_and(|d| d > invoices::today()) {
+        return Err(AppError::field("books_closed_until", "out_of_range"));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    let before: Option<Date> = sqlx::query_scalar("SELECT books_closed_until FROM companies WHERE id = $1 FOR UPDATE")
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if before == until {
+        return Ok(());
+    }
+    let reopens = before.is_some_and(|b| until.is_none_or(|u| u < b));
+    if reopens {
+        ctx.require(Role::Owner)?;
+        let mut e = Errors::default();
+        e.text("reason", reason.unwrap_or_default().trim(), 3, 500);
+        e.finish()?;
+    }
+    sqlx::query("UPDATE companies SET books_closed_until = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(until)
+        .execute(&mut *tx)
+        .await?;
+    let after = json!({ "books_closed_until": until.map(|d| d.to_string()), "reason": reason.map(str::trim) });
+    let before = json!({ "books_closed_until": before.map(|d| d.to_string()) });
+    crate::revisions::record(&mut tx, ctx, "ledger_settings", ctx.id, Some(&before), &after).await?;
+    tx.commit().await?;
+    let action = if reopens { "ledger.books_reopened" } else { "ledger.books_closed" };
+    ctx.audit(&st.db, action, json!({ "from": before["books_closed_until"], "until": after["books_closed_until"] }))
+        .await;
+    Ok(())
 }
 
 /// Income measured on the cash basis over the last 12 months, for the cash-basis limit.
@@ -1607,16 +1669,24 @@ async fn recent_cash_income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Decima
 async fn put_settings(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(body): Input<SettingsIn>,
+    v::Patch(body, cleared): v::Patch<SettingsIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    if body.basis == Basis::Cash && recent_cash_income(&st, &ctx).await? > Decimal::from(CASH_BASIS_REVENUE_LIMIT) {
-        return Err(AppError::field("basis", "cash_basis_over_limit"));
+    if let Some(basis) = body.basis {
+        if basis == Basis::Cash && recent_cash_income(&st, &ctx).await? > Decimal::from(CASH_BASIS_REVENUE_LIMIT) {
+            return Err(AppError::field("basis", "cash_basis_over_limit"));
+        }
+        let mut s = settings(&st, &ctx).await?;
+        s.basis = basis;
+        save_settings(&st, &ctx, &s).await?;
+        ctx.audit(&st.db, "ledger.settings_updated", json!({ "basis": s.basis })).await;
     }
-    let mut s = settings(&st, &ctx).await?;
-    s.basis = body.basis;
-    save_settings(&st, &ctx, &s).await?;
-    ctx.audit(&st.db, "ledger.settings_updated", json!({ "basis": s.basis })).await;
+    if let Some(d) = &body.books_closed_until {
+        let until = v::parse_date(d).ok_or_else(|| AppError::field("books_closed_until", "invalid_date"))?;
+        close_books(&st, &ctx, Some(until), body.reason.as_deref()).await?;
+    } else if cleared.iter().any(|f| f == "books_closed_until") {
+        close_books(&st, &ctx, None, body.reason.as_deref()).await?;
+    }
     get_settings(State(st), ctx).await
 }
 
@@ -1836,6 +1906,7 @@ async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -
     }
     validate_asset(&a, &Chart::new(&settings(st, ctx).await?), None)?;
     let id = Uuid::now_v7();
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(None, manual_asset(id, &a).as_ref())).await?;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO fixed_assets (id, company_id, data) VALUES ($1, $2, $3)")
         .bind(id)
@@ -1864,22 +1935,23 @@ async fn update_asset(
     ctx.require(Role::Accountant)?;
     let chart = Chart::new(&settings(&st, &ctx).await?);
     let stored = load_assets(&st, &ctx).await?;
-    let (row_id, expense_id) = if let Some(s) = stored.iter().find(|s| s.id == id && s.expense_id.is_none()) {
+    let expenses = expenses::load_range(&st, &ctx, None, None).await?;
+    let (row_id, expense_id, after) = if let Some(s) = stored.iter().find(|s| s.id == id && s.expense_id.is_none()) {
         if a.paid_from.is_empty() {
             a.paid_from = s.data.paid_from.clone();
         }
         validate_asset(&a, &chart, None)?;
-        (s.id, None)
+        (s.id, None, manual_asset(id, &a))
     } else {
-        let e = expenses::load_range(&st, &ctx, None, None)
-            .await?
-            .into_iter()
-            .find(|e| e.id == id && e.data.capitalize)
-            .ok_or_else(AppError::not_found)?;
+        let e = expenses.iter().find(|e| e.id == id && e.data.capitalize).ok_or_else(AppError::not_found)?;
         let acquired = v::parse_date(&e.data.date).ok_or_else(AppError::not_found)?;
-        validate_asset(&a, &chart, Some((acquired, expense_cost(&e))))?;
-        (stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7), Some(id))
+        validate_asset(&a, &chart, Some((acquired, expense_cost(e))))?;
+        let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
+        (row, Some(id), expense_asset(e, Some(&a)))
     };
+    // Acquisition, depreciation and disposal dated in a filed VAT period or closed books stay as they were.
+    let before_asset = assets(&stored, &expenses).into_iter().find(|x| x.id == id);
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(before_asset.as_ref(), after.as_ref())).await?;
     let before = stored.iter().find(|s| s.id == row_id).map(|s| &s.data);
     let mut tx = ctx.begin(&st.db).await?;
     // Under the asset id the register shows (the expense id for a capitalised expense).

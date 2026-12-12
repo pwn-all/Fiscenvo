@@ -194,7 +194,8 @@ async fn amendments_keep_before_and_after() {
     let customer_id = customer["id"].as_str().unwrap().to_string();
     assert_eq!(ceo.ok("GET", &hist("customers", &customer_id), None).await, json!([]), "creating is not an amendment");
     customer["trn"] = json!("100765432200003");
-    ceo.ok("PUT", &format!("{base}/customers/{customer_id}"), Some(customer.clone())).await;
+    // The saved version (its `updated_at`) is what the next edit starts from.
+    customer = ceo.ok("PUT", &format!("{base}/customers/{customer_id}"), Some(customer.clone())).await;
     let h = ceo.ok("GET", &hist("customers", &customer_id), None).await;
     assert_eq!(newest(&h, "trn"), (json!("100765432100003"), json!("100765432200003")));
     ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
