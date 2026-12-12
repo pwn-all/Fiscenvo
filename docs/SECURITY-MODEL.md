@@ -806,8 +806,8 @@ What the tests established and the code now enforces:
   space, 20 s of CPU and a 1 MiB stack (less than the server's 2 MiB), and is killed after 20 s. A failure, a
   signal or the timeout refuses the file (a "could not include" page in a bundle, `409 file_type` for a
   signature request), so a page tree that loops or runs thousands deep, which the guard cannot see, stops the
-  child and not the server. Our own invoices in a bundle skip both checks. On Windows (the desktop build) only
-  the timeout applies.
+  child and not the server. At most two children run at once; further files wait their turn. Our own invoices
+  in a bundle skip both checks. On Windows (the desktop build) only the timeout applies.
 - **XML attribute cap.** The count of attributes per element skips comments, CDATA and processing
   instructions, so a quote in one (`<!-- Seller's copy -->`) cannot hide an attribute flood from it.
 - **Amounts at the edge of `Decimal`.** Bank statements and Tally exports read amounts beyond 10^13 as

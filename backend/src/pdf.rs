@@ -1266,6 +1266,27 @@ const PROBE_STACK: usize = 1 << 20;
 const PROBE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 static PROBE_PROGRAM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// At most `PROBE_SLOTS` probe children at once (each may use 1 GiB): the rest wait. Callers are on the blocking pool.
+const PROBE_SLOTS: usize = 2;
+static PROBES: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+struct ProbeSlot;
+impl ProbeSlot {
+    fn take() -> Self {
+        let mut busy = PROBES.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= PROBE_SLOTS {
+            busy = PROBES.1.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy += 1;
+        ProbeSlot
+    }
+}
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        *PROBES.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        PROBES.1.notify_one();
+    }
+}
+
 /// The program `probe` starts: this one unless set first (tests run the server binary, not themselves).
 pub fn set_probe_program(path: impl Into<std::path::PathBuf>) {
     let _ = PROBE_PROGRAM.set(path.into());
@@ -1279,6 +1300,7 @@ pub fn set_probe_program(path: impl Into<std::path::PathBuf>) {
 fn probe(pdf: &[u8]) -> bool {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
+    let _slot = ProbeSlot::take();
     let Some(program) = PROBE_PROGRAM.get().cloned().or_else(|| std::env::current_exe().ok()) else { return false };
     let mut command = Command::new(program);
     command.arg(PROBE_ARG).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
