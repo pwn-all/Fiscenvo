@@ -171,7 +171,7 @@ differ, this section is newer.
   ([E-INVOICING.md](E-INVOICING.md#connecting-an-asp)).
 - Live bank feeds need a separately deployed bank bridge ([BANK-CONNECTORS.md](BANK-CONNECTORS.md));
   statement files work without one.
-- 19 plugins ([plugins](plugins/)): 17 payment plugins plus Shopify and Amazon.ae. With Stripe built in,
+- 20 plugins ([plugins](plugins/)): 17 payment plugins plus Shopify, Amazon.ae and WooCommerce. With Stripe built in,
   that makes 17 payment providers (Adyen has two plugins: card terminals and Pay by Link). Zapier and Make apps are also available.
 - Corporate Tax: Tax Groups, transfer pricing disclosure and QFZP ([CORPORATE-TAX.md](CORPORATE-TAX.md)).
   Point of sale with offline sales, terminals and printers ([POS.md](POS.md)). VAT and excise FAF and EX200
@@ -189,3 +189,142 @@ differ, this section is newer.
 - Odoo: its privacy page names India and Saudi Arabia for the region; Dammam is not confirmed. The PINT AE
   module exists, but Peppol is not enabled for the UAE in the documentation.
 - Xero: e-invoicing is included in the plan, not a separate cost.
+
+## Re-check of 12 December 2026
+
+Sales orders, inventory depth, time and attendance, HR and recruitment, documents, custom fields and
+automation, and supplier portals and payment files, checked against official pages only. The README table
+uses these cells. In the tables below CE is Odoo Community and EE is Odoo Enterprise.
+
+|  | Zoho Books | QuickBooks | Xero | Odoo | Wafeq |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Sales orders, delivery notes, deposits | SO Professional+; challans all plans¹ | SO Plus+; packing slips; deposit workaround | Quotes, packing slip, prepayments; no SO | CE: Sales + Inventory apps | No SO; delivery notes Plus+ |
+| Batches/expiry, serials, bins, landed costs | Batch/serial/bins Elite+; landed cost Professional+² | Basic FIFO, Plus+; lots/serials –³ | Basic tracked items; apps only | CE: Inventory app, all four | Basic, Premium+; no lots/serials/bins |
+| Time and attendance → payroll | Separate app Zoho Payroll (Premium) or People | Timesheets only; no UAE payroll | Projects time add-on; payroll apps | Attendances, Time Off CE; Payroll EE | Payroll Premium+; no attendance/leave |
+| HR records with expiring documents, recruitment | Separate apps Zoho Payroll/People, Recruit | Basic employee profile only | Apps only | CE: Employees + Recruitment apps | Basic employee records only |
+| Document management, e-signature, requests | Folders; Zoho Sign Premium+ | E-sign Plus+; requests accountant-only | Folders; e-sign, requests accountant-only | EE: Documents + Sign apps | Attachments only |
+| Custom fields, no-code automation | Fields Standard+; workflows Professional+ | Fields Essentials+; workflows Advanced only | – | Rules CE (dev mode); Studio EE | Fields Plus+; approvals Premium+; no rules |
+| Supplier portal, supplier payment files | Portal Premium+; batch file BillPay add-on⁴ | Portal ?; Bill Pay US only | No portal; generic CSV batch file | PO portal CE; ISO 20022 EE | No portal; bank payouts, no files |
+
+¹ Partial deliveries (packages/shipments) come from the Zoho Inventory add-on, which "must have a paid Zoho
+Inventory organization". Retainer invoices (Professional+) cover advances.<br>
+² Zoho's pricing page sells Elite as "bundled with full-fledged inventory management", but its help says the
+Inventory add-ons need a paid Zoho Inventory organisation. Treat Elite+ as a lower bound.<br>
+³ QuickBooks' inventory articles for QBO do not mention lots, serials, expiry, bins or landed cost. The only
+official serial/lot article is for QuickBooks Desktop Enterprise. So "–" rests on omission.<br>
+⁴ BillPay add-on (AED 120 / 159 a month) exports a batch file for the bank portal; the formats are not listed,
+so ISO 20022 pain.001: **?**
+
+### Per vendor: claim | finding | source
+
+#### Zoho Books
+
+| Claim | Finding | Source |
+| --- | --- | --- |
+| Plan gating (rows 1, 2, 5, 6, 7) | "Sales orders", "Retainer invoicing", "Apply landed costs to purchases": Professional+. "Delivery Challans": all plans. "Batch tracking", "Track serial numbers": Elite, Ultimate. "Track bin locations": Elite 2,000, Ultimate 5,000 bins per warehouse. "Vendor portal", "Zoho Sign", "Custom functions": Premium+. "Custom fields": Standard+. "Workflow rules": Professional 10, Premium+ 200. "Custom approval workflows": Premium+. "Document management": all plans. Re-checked by me today. | https://www.zoho.com/ae/books/pricing/pricing-comparison.html |
+| Partial deliveries | Packages and shipments come from the "Zoho Inventory add-on"; "You must have a paid Zoho Inventory organization to enable Zoho Inventory add-ons". "You can create multiple packages for a single sales order." | https://www.zoho.com/ae/books/help/items/advanced-inventory.html, https://www.zoho.com/inventory/help/sales-orders/packages.html |
+| Batch expiry | Batch tracking with "details like expiry dates" | https://www.zoho.com/ae/books/accounting-software/inventory-accounting/ |
+| Customer advances | Retainer invoices for "advance payment", held as a liability; excess payments kept as credit | https://www.zoho.com/ae/books/help/retainer-invoice/, https://www.zoho.com/ae/books/help/payments-received/basic-functions.html |
+| Time and attendance | Books has project timesheets (Professional+). Zoho Payroll UAE (a separate product): "Employee check-in and check-out", "Defining working hours", "Overtime calculation" on its Premium plan only; "WPS - SIF download" included | https://www.zoho.com/en-ae/payroll/pricing-comparison/ |
+| People ↔ Payroll | Zoho People can sync payable days and overtime to Payroll, but "You cannot integrate Zoho Payroll with Zoho People if the Leave and Attendance module is enabled" | https://www.zoho.com/en-ae/payroll/help/employer/integrations/integrations-people.html |
+| HR documents, recruitment | Zoho Payroll UAE: "Personal documents with expiry notification" on all plans. Recruitment is Zoho People + Zoho Recruit (job boards) | https://www.zoho.com/en-ae/payroll/pricing-comparison/, https://www.zoho.com/people/ats-recruitment-software.html |
+| Documents module | Folders, folder permissions, autoscan. Versions, share links and document requests are not mentioned | https://www.zoho.com/ae/books/help/documents/documents.html |
+| E-signature | Zoho Sign integration, "Available Plans Premium Elite Ultimate"; sign invoices and quotes | https://www.zoho.com/ae/books/help/integrations/sign-integration.html |
+| Automation | Workflow rules plus Deluge custom functions linked to workflow rules | https://www.zoho.com/ae/books/help/settings/automation/workflow-actions/custom-functions.html |
+| Vendor portal | Vendors "Upload transaction documents which you can verify and convert to bills" and track payments | https://www.zoho.com/ae/books/help/vendor-portal/ |
+| Supplier payment files | BillPay add-on, "Vendor batch payments", AED 120 / 159 a month; batch is exported and "upload[ed] into your bank portal". The file formats are not listed: pain.001 **?** | https://www.zoho.com/ae/books/pricing/, https://www.zoho.com/ae/books/help/billpay-addon/batch-payments.html |
+
+#### QuickBooks Online
+
+| Claim | Finding | Source |
+| --- | --- | --- |
+| Plan gating (UAE) | "Sales orders", "Purchase orders", "Inventory", "Contract upload and e-signature": Plus and Advanced. "Custom fields": Essentials 4, Plus 4, Advanced 12. "Workflow automation": Advanced only. "Enter time": all plans. Payroll not listed. Re-checked by me today. | https://quickbooks.intuit.com/ae/pricing/ |
+| Sales orders | "You can create sales orders manually if you have QuickBooks Online Plus or QuickBooks Online Advanced"; one order can link to several invoices | https://quickbooks.intuit.com/learn-support/en-global/help-article/sales-orders/create-manage-sales-orders/L1K2AQ1Lx_ROW_en |
+| Delivery notes | One non-editable packing slip per invoice | https://quickbooks.intuit.com/learn-support/en-global/help-article/manage-customers/create-print-packing-slip/L6t0iNK2k_ROW_en |
+| Deposits | Workaround: liability account plus a "retainer item" deducted on the final invoice | https://quickbooks.intuit.com/learn-support/en-global/help-article/service-items/record-retainer-deposit/L6B5RsY6l_ROW_en |
+| Inventory | "Inventory features are available only for QuickBooks Online Plus and Advanced", FIFO. No lots, serials, expiry, bins or landed cost. UAE FAQ: "separate QBO subscription per location" | https://quickbooks.intuit.com/learn-support/en-global/help-article/stock-management/set-track-inventory-quickbooks-online/L22FZLBGN_ROW_en, https://quickbooks.intuit.com/ae/inventory-management/ |
+| Payroll | "the QuickBooks Online International version doesn't have a payroll functionality inbuilt" | https://quickbooks.intuit.com/learn-support/en-global/help-article/journal-entries/recording-payroll-transactions-manually/L3yNUtHNu_ROW_en |
+| Time | Manual timesheets with clock in and out; no schedules, leave or overtime. QuickBooks Time is not offered for the Global edition (community answer confirmed by a moderator) | https://quickbooks.intuit.com/learn-support/en-global/help-article/time-tracking/enter-single-time-activity-timesheet/L4TgOVQju_ROW_en, https://quickbooks.intuit.com/learn-support/global/manage-your-account/qb-time-is-not-sync-with-out-qbonline-please-help-us-on-this/00/1316321 |
+| HR | Employee profile: personal info, employment details, emergency contact, one government ID field. No documents, expiry or recruitment | https://quickbooks.intuit.com/learn-support/en-global/help-article/worker-profile/manage-employees-quickbooks-without-payroll/L7uQajLwW_ROW_en |
+| Documents | E-signature on proposals (Plus+); "An accountant can create a client request to request documents"; only accountants create folders | https://quickbooks.intuit.com/learn-support/en-global/help-article/client-relationships/create-send-proposals/L6nlEXigC_ROW_en, https://quickbooks.intuit.com/learn-support/en-global/help-article/bookkeeping-processes/using-shared-documents-quickbooks-online/L2VkU6hGi_ROW_en |
+| Workflows | Advanced only, "60+ workflow automation templates" | https://quickbooks.intuit.com/learn-support/en-global/help-article/feature-preferences/use-workflows-quickbooks-online-advanced-send/L6uaB8H5G_ROW_en |
+| Supplier payments | Bill Pay: "Not available in U.S. territories or outside the U.S." Supplier portal and bank payment files: none found either way (**?**) | https://quickbooks.intuit.com/learn-support/en-us/help-article/pay-bills/pay-payable-network-members-quickbooks-bill-pay/L323IjtnI_US_en_US, https://quickbooks.intuit.com/ae/accounts-payable/ |
+
+#### Xero
+
+| Claim | Finding | Source |
+| --- | --- | --- |
+| Sales orders | Not on the UAE feature list (quotes and purchase orders only). Sales orders are in Xero Inventory Plus, "only available in the United States" | https://www.xero.com/ae/accounting-software/all-features/, https://www.xero.com/us/accounting-software/manage-inventory/inventory-plus/ |
+| Delivery notes | Basic packing slip ("also sometimes called a delivery note") printed from an approved invoice; no partial deliveries | https://central.xero.com/0/article/Print-a-packing-slip |
+| Deposits | Prepayments, base currency only | https://central.xero.com/0/article/Record-a-prepayment |
+| Inventory | "Manage up to 4,000 finished items"; lots, serials, expiry, bins, landed costs not mentioned; points to App Store apps | https://www.xero.com/ae/accounting-software/manage-inventory/ |
+| Payroll, time | Payroll needs "a third-party payroll app". Projects has a timer, an add-on from USD 7 a month (not on Lite). No clock in/out, schedules or overtime | https://www.xero.com/ae/accounting-software/payroll/, https://www.xero.com/ae/accounting-software/track-projects/, https://www.xero.com/ae/pricing-plans/ |
+| HR | "Xero integrates with specialist payroll apps that provide a wide range of payroll and HR functions"; nothing native | https://central.xero.com/0/article/Options-to-manage-your-payroll-with-Xero |
+| Documents | File library with Inbox, Archive and your own folders; no versions or share links mentioned. Xero Ask (document requests) and e-signature are Partner Hub / Xero HQ tools for accountants | https://central.xero.com/0/article/Manage-your-file-library, https://www.xero.com/ae/accountants-bookkeepers/partner-hub/, https://central.xero.com/0/article/Set-up-document-packs-for-your-practice-in-Xero-HQ-AU |
+| Custom fields, automation | Custom fields idea "Not in pipeline"; Xero, 21 Nov 2025: "not on our current development roadmap". Only fixed automations (reminders, repeating invoices, bank rules) | https://productideas.xero.com/forums/967115-invoices-quotes/suggestions/44960422-contacts-custom-fields-on-invoices-and-contacts, https://www.xero.com/ae/accounting-software/all-features/ |
+| Supplier payments | Global edition: "Xero will create an export file using a generic file format which you can edit"; base currency only. Bank-specific formats only in NZ (and BACS in the UK). No ISO 20022. No supplier portal in the UAE feature list | https://central.xero.com/0/article/Pay-multiple-bills-GL, https://central.xero.com/0/article/Pay-multiple-bills-UK |
+
+#### Odoo (19.0)
+
+| Claim | Finding | Source |
+| --- | --- | --- |
+| Editions | Sales, Inventory, Purchase, Employees, Recruitment, Time Off: both editions. Accounting, Payroll, Documents, Sign, Planning, Studio: Enterprise only | https://www.odoo.com/page/editions |
+| Down payments, backorders | Down payments in the Sales app; operation type "Create Backorder" (Ask / Always / Never) | https://www.odoo.com/documentation/19.0/applications/sales/sales/invoicing/down_payment.html, https://www.odoo.com/documentation/19.0/applications/inventory_and_mrp/inventory/warehouses_storage/inventory_management/operation_type.html |
+| Lots, expiry, serials | Expiration dates after enabling lots and serials; `product_expiry` is LGPL (Community) | https://www.odoo.com/documentation/19.0/applications/inventory_and_mrp/inventory/product_management/product_tracking/expiration_dates.html |
+| Bins | Storage locations and putaway rules | https://www.odoo.com/documentation/19.0/applications/inventory_and_mrp/inventory/shipping_receiving/daily_operations/putaway.html |
+| Landed costs | Inventory settings; `stock_landed_costs` is LGPL in Community | https://www.odoo.com/documentation/19.0/applications/inventory_and_mrp/inventory/inventory_valuation/landed_costs.html, https://raw.githubusercontent.com/odoo/odoo/19.0/addons/stock_landed_costs/__manifest__.py |
+| Attendance | Attendances app "functions as a time clock", kiosk mode, "Extra Hours"; `hr_attendance` is LGPL in Community | https://www.odoo.com/documentation/19.0/applications/hr/attendances.html |
+| UAE payroll | Payroll (Enterprise) takes work entries from Attendances, Planning or Timesheets; UAE localisation has WPS, end of service and an overtime allowance | https://www.odoo.com/documentation/19.0/applications/hr/payroll.html, https://www.odoo.com/documentation/19.0/applications/hr/payroll/payroll_localizations/united_arab_emirates.html |
+| HR documents, recruitment | Employee form: visa and work permit numbers with "Expires on" fields; Recruitment app with applicant stages | https://www.odoo.com/documentation/19.0/applications/hr/employees/new_employee.html, https://www.odoo.com/documentation/19.0/applications/hr/recruitment.html |
+| Documents, Sign | Folders, "Manage versions", share links, "Requesting files"; Sign for e-signature (both Enterprise) | https://www.odoo.com/documentation/19.0/applications/productivity/documents.html, https://www.odoo.com/documentation/19.0/applications/productivity/sign.html |
+| Automation | Automation rules via Studio "or activate developer mode"; `base_automation` is LGPL in Community. Custom fields without Studio: code only, no docs page | https://www.odoo.com/documentation/19.0/applications/studio/automated_actions.html |
+| Vendor portal | Vendors as portal users see RFQs and POs ("Our Orders"); no bill upload found | https://www.odoo.com/documentation/19.0/applications/inventory_and_mrp/purchase/advanced/edi.html |
+| Payment files | Batch payments in one electronic file; ISO 20022 "supports any currency worldwide", default "PAIN.001.001.09". In Accounting (Enterprise) | https://www.odoo.com/documentation/19.0/applications/finance/accounting/payments/batch.html, https://www.odoo.com/documentation/19.0/applications/finance/accounting/payments/sepa_payments.html |
+
+#### Wafeq
+
+| Claim | Finding | Source |
+| --- | --- | --- |
+| Plans | Starter AED 69, Plus 99, Premium 249, Enterprise on request; feature lists from the pricing page. No sales orders, document management, e-signature or vendor portal in the list; "Accounts payable automation" Enterprise | https://www.wafeq.com/en-ae/pricing |
+| Delivery notes | Made from quotes or invoices; they "do not currently affect the quantity of inventory items"; nothing on partial deliveries | https://www.wafeq.com/en/wafeq-help/items-and-inventory/using-delivery-notes |
+| Advances | "Invoice Payment / Advance" creates a linked credit note | https://help.wafeq.com/hc/en-ae/articles/21799124075548-How-to-record-a-customer-advance-payment |
+| Inventory | "Inventory tracking and multiple warehouses are included in the Premium and Enterprise plans"; no lots, expiry or bins. "Wafeq doesn't track a serial number for each unit". Landed cost only by manual value adjustment | https://www.wafeq.com/en-ae/features/inventory, https://help.wafeq.com/hc/en-ae/articles/27097284945436-Custom-Fields, https://help.wafeq.com/hc/en-ae/articles/20727798355228-Wafeq-Inventory-Full-Setup-and-Workflow |
+| Payroll, attendance | UAE payroll with WPS SIF, GPSSA and end of service; overtime entered by hand; no attendance or leave. HR and attendance via the PalmHR integration | https://help.wafeq.com/hc/en-ae/articles/19497199800476-Wafeq-Payroll-Cycle-A-Complete-Guide, https://help.wafeq.com/hc/en-ae/articles/22792349683356-Wafeq-PalmHR-Integration |
+| HR records | Name, email, linked user, date hired, country, city, address. No documents, expiry or recruitment | https://help.wafeq.com/hc/en-ae/articles/27070879469980-Employee-Management-in-Wafeq |
+| Custom fields, approvals | "Plus includes 1 custom field, Premium includes 10 and Enterprise has no limit"; "Approval workflows are included in the Premium and Enterprise plans"; no automation rules | https://www.wafeq.com/en-ae/features/customization, https://www.wafeq.com/en-ae/features/approval-workflows |
+| Supplier payments | Payout automation from bills with maker/checker/authoriser roles through connected banks (Wio, HSBC, Al Rajhi, SAB); no bank file formats mentioned | https://www.wafeq.com/en-ae/payout-automation, https://help.wafeq.com/hc/en-ae/articles/22556845249436-Wio-integration |
+
+### Re-check of existing cells
+
+#### FTA tax accounting software register: no change
+
+Register: https://tax.gov.ae/en/tax.support/tax.accounting.software.vendors/accredited.tax.accounting.software.vendors.aspx
+— 46 entries on 4 pages, header "Page last updated: Tuesday, November 17, 2026". I read all four pages.
+
+| Vendor | Entry | Valid till | Status on 12 Dec 2026 |
+| --- | --- | --- | --- |
+| Zoho Books | Zoho Corporation Pte. Ltd., Zoho Books, release_Oct_14 | Nov 2026 | Expired |
+| QuickBooks | not listed | – | – |
+| Xero | Xero, Xero, 2026 | Mar 2027 | Valid |
+| Odoo | Odoo Middle East DMCC, Odoo, 17 | Jun 2025 | Expired |
+| Wafeq | Wafeq FZ-LLC, Wafeq, 26 | Aug 2026 | Expired |
+
+The README row stays as it is.
+
+#### Apps and integrations: one change
+
+| Vendor | README now | Finding | Source | Change |
+| --- | --- | --- | --- | --- |
+| Zoho Books | 2,000+ (all of Zoho) | Marketplace JSON `"totalExtensions":175` for product=books; "over 2000" is all Zoho products | https://marketplace.zoho.com/getdata?startFrom=0&limit=15&product=books&plan=All&price=All&rating=0&categoryId=-1&pageaction=viewall&deployment=0, https://www.zoho.com/marketplace/faq.html | **175 (2,000+ across Zoho)** |
+| QuickBooks | 750+ | "750+" supported apps | https://quickbooks.intuit.com/ae/accounting-software/ | none |
+| Xero | 1,000+ | "Integrate with 1000+ apps" | https://www.xero.com/ae/ | none |
+| Odoo | 120k+ listings | "121039 Apps found" (each version counted separately) | https://apps.odoo.com/apps/modules/browse | none (120k+ still true) |
+| Wafeq | 21 | Category filters total 21 (AI 5, analytics 2, banking 5, HR 2, inventory 4, payments 3) | https://www.wafeq.com/en-ae/integrations | none |
+
+### Uncertainties
+
+- Zoho: whether batches, serials and bins on Elite also need a paid Zoho Inventory organisation (pricing page and help disagree). BillPay export formats (pain.001) not listed.
+- QuickBooks: supplier portal not documented either way. "–" for lots and serials rests on omission. The QuickBooks Time and non-US bill payment answers come from community threads (2023–2024), not help articles.
+- Xero: assumes the UAE uses the Global (-GL) help articles. The custom-fields source is Xero's ideas forum. Xero Central pages need JavaScript.
+- Odoo: Enterprise-only status of `account_sepa`, `account_batch_payment` and UAE payroll is inferred from the editions page plus absence from the Community repository. Whether UAE banks accept the generic ISO 20022 file was not checked.
+- Wafeq: which plan the Wio "Prepare Payments" flow needs. Help-centre pages return 403 to plain fetches and were read through the help centre's public API.

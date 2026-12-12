@@ -46,15 +46,22 @@ Fiscenvo takes the other path. The table also shows where established products a
 | Where data is hosted | Where you choose | UAE?⁵ | AWS, region ? | US (AWS)⁵ | India or KSA⁵ | KSA |
 | Users and currencies | Unlimited | By plan | By plan | Currencies on Premium only | Per user | Unlimited⁶ |
 | Live UAE bank feeds | Through a separate bridge⁷ | Direct feeds + aggregator | 5 major UAE banks | 2 direct + partner | Enterprise; UAE ? | 1 direct |
-| Apps and integrations | 19 plugins, Zapier, Make | 2,000+ (all of Zoho) | 750+ | 1,000+ | 120k+ listings⁸ | 21 |
+| Apps and integrations | 20 plugins, Zapier, Make | 175 for Books (2,000+ all of Zoho) | 750+ | 1,000+ | 120k+ listings⁸ | 21 |
 | Payment providers | 17, incl. N-Genius, Telr, Tap, Tabby, Tamara | PayTabs, Stripe, PayPal; Telr add-on | ? | PayTabs (its plugin) | Paymob, Stripe, Adyen | Stripe |
 | Corporate Tax | ✅ groups, transfer pricing, QFZP | Return figures | – | – | CT report | Taxable income report |
 | Point of sale | ✅ offline, terminals, printers | Zoho POS (separate) | Apps only | Apps only | ✅ offline | – |
+| Sales orders, delivery notes, deposits | ✅ partial deliveries, deposits | Orders Professional+; challans | Orders Plus+; packing slips | Quotes, packing slips, prepayments | ✅ Sales + Inventory | Delivery notes Plus+; no orders |
+| Batches, expiry, serials, bins, landed costs | ✅ all | Elite+¹⁰; landed cost Professional+ | Basic FIFO (Plus+) | Apps only | ✅ Inventory | Basic (Premium+) |
+| Time and attendance → payroll | ✅ clock-in, schedules, leave, overtime | Zoho Payroll or People (separate) | Timesheets; no UAE payroll | Projects add-on; payroll apps | Attendance (Community); payroll Enterprise | Payroll Premium+; no attendance |
+| HR records with expiring documents, recruitment | ✅ incl. careers page | Zoho People, Recruit (separate) | Basic employee profile | Apps only | ✅ Employees, Recruitment | Basic records |
+| Documents, e-signature, document requests | ✅ simple e-signature | Folders; Zoho Sign Premium+ | E-signature Plus+ | Folders | Enterprise (Documents, Sign) | Attachments only |
+| Custom fields, no-code automation | ✅ | Fields Standard+; workflows Professional+ | Workflows Advanced only | – | Rules (Community); Studio Enterprise | Fields Plus+; approvals Premium+ |
+| Supplier portal, bank payment files | ✅ pain.001 or CSV | Portal Premium+; BillPay add-on | Bill Pay US only | Generic CSV; no portal | PO portal; ISO 20022 Enterprise | – |
 | FTA Audit File (FAF) | ✅ VAT and excise | ✅ VAT and excise | ? | ✅ | ? | ? |
 | Per-company encryption, device-bound sessions | ✅⁹ | – | – | – | – | – |
 
 <sub>✅ yes · – not offered or not found in official documentation · ? could not verify. Checked on
-11 December 2026 against vendor pages, help centres, app stores, the FTA register and the MoF ASP list;
+11–12 December 2026 against vendor pages, help centres, app stores, the FTA register and the MoF ASP list;
 sources in [docs/MARKET-RESEARCH.md](docs/MARKET-RESEARCH.md).<br>
 ¹ LGPL-3; full accounting and the UAE reports are Enterprise-only.<br>
 ² Status on the register on the check date. Fiscenvo is new and not accredited yet; its official signed releases
@@ -68,7 +75,8 @@ older GDPR page; Odoo's Middle East region runs in India and Saudi Arabia.<br>
 ⁷ Statement files (CSV, MT940, CAMT.053) are built in; live feeds need a bank bridge deployed separately,
 with its adapters distributed under their own terms.<br>
 ⁸ Every version of a module counts separately.<br>
-⁹ Not yet independently audited.</sub>
+⁹ Not yet independently audited.<br>
+¹⁰ Zoho's help adds that batches, serials and bins need a paid Zoho Inventory organisation.</sub>
 
 **Scope.** Fiscenvo covers invoicing and e-invoicing, VAT and Corporate Tax, the books, bank, payroll, time
 and attendance, HR and recruitment, purchasing, projects and a CRM with AI outreach, for small and medium
