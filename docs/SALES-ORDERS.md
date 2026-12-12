@@ -18,8 +18,9 @@ plaintext columns hold only ids, numbers (`SO-00001`, `DN-00001`), statuses and 
    `location_id` *ships from*. **Confirm** it: the buyer is frozen and the goods not yet delivered are
    **reserved** (items and inventory show *on hand*, *reserved* and *available* = on hand − reserved).
 2. **Deliver.** **Deliver** makes a delivery note with everything still to deliver (or chosen quantities);
-   **Mark delivered** takes the goods out of stock at the note's location on its date. Partial deliveries
-   are fine; no line can be delivered beyond what was ordered (checked again under the order's lock, so two
+   **Mark delivered** takes the goods out of stock at the note's location on its date (delivered at once,
+   `deliver: true`, the note is made only if the goods leave; under the order's lock, so an edit or a
+   cancellation committed meanwhile is seen, as when asking for a deposit). Partial deliveries are fine; no line can be delivered beyond what was ordered (checked again under the order's lock, so two
    notes never deliver the same units). Record the **proof of delivery**: who received the goods, when, and
    optionally a photo or a signature drawn on the screen. A note is never a tax invoice.
 3. **Invoice.** **Invoice delivered** drafts an invoice of the delivered goods and the services not yet
@@ -38,7 +39,9 @@ hear `sales_order.confirmed`, `delivery_note.delivered` and `delivery_note.invoi
 `days` or fewer away).
 
 Delivery notes can also be made **on their own** (Deliveries → New): customer, location and lines (catalogue
-items or free text). **Create invoice** bills their lines at catalogue prices.
+items or free text). **Create invoice** bills their lines at catalogue prices in AED (an item priced in another
+currency comes without a price, as in the invoice editor); a reverse-charge (`AE`) item takes the editor's
+goods type (electronic devices) and its barcode as the GTIN, to check before issuing.
 
 | Order status | Meaning |
 | ------------ | ------- |
@@ -55,7 +58,7 @@ show how far an order is. Credit notes and returns are handled on the invoice; t
 A delivered note is a stock movement (`delivery`) valued like a sale at the weighted average of its date
 ([ITEMS.md](ITEMS.md#valuation)), posted Dr 5000 Cost of sales / Cr 1200 Inventory on the delivery date. An
 invoice line that bills an order line or a standalone note (`order_line`) moves no stock, so goods never leave
-twice. Invoices made without an order keep moving stock when issued, as before; the point of sale and
+twice; it must bill the item that left (`422 lines.N.item_id: invalid` on issue). Invoices made without an order keep moving stock when issued, as before; the point of sale and
 marketplace orders are invoices without an order, so nothing changes for them. A credit note for returned
 goods (reasons A and D) brings them back as usual.
 
@@ -74,6 +77,10 @@ PDF prints each line's batches or serial numbers and bins.
 A delivery is refused on or before a closed period (a filed VAT period or closed books: `409 period_locked`)
 and in the future. Cancelling a delivered note undoes its movement, so it needs the same: and nothing it
 delivered may be invoiced or on a draft invoice (`409 invoiced`; issue a credit note for returns instead).
+Invoices bill the earliest deliveries first and take their batches and serials, so this holds for every unit
+of the note in that order (two lines of one note on the same order line count together): of two deliveries
+with one invoiced, the later can be cancelled, not the earlier. Its batches and serials come back under the
+lot lock; a serial in stock again meanwhile is refused (`422 lines.N.lots.M.lot: duplicate`).
 Excise goods are sold by invoice only (`422 lines.N.item_id: excise_goods`): their release from a designated
 zone is an excise event of the invoice ([EXCISE.md](EXCISE.md)).
 
@@ -106,7 +113,8 @@ happens). The document for it is a **tax invoice**, due within 14 days like any 
 
 - **Request deposit** on an order (a percent of its net, or an amount excl. VAT) drafts a tax invoice with
   one line per tax category of the order, in proportion (`deposit: true`, printed *Tax Invoice · Advance
-  Payment*). It is numbered in the invoice series, is an e-invoice like any other, and its VAT goes in the
+  Payment*, or *Invoice · Advance Payment* with no VAT on it: a seller not registered, or only exempt or
+  out-of-scope lines). It is numbered in the invoice series, is an e-invoice like any other, and its VAT goes in the
   return of the period it is issued in. Issuing it is the date of supply: if the money arrived first, set
   the day it arrived as its date of supply and issue it within 14 days.
 - **Ledger (accrual basis).** Its net is not revenue: Dr 1100 Receivables / Cr **2400 Deferred revenue and
@@ -116,15 +124,26 @@ happens). The document for it is a **tax invoice**, due within 14 days like any 
   so the line's quantity is negative). The invoice's base and VAT are the supply's less the advance:
   box 1 gets the remainder in its period, so across both returns the whole supply is taxed once. Its posting
   takes the advance back out of 2400 and books the supply's full revenue: Dr 1100 (rest) + Dr 2400 (advance)
-  / Cr 4000 (full net) + Cr 2100 (VAT on the rest).
+  / Cr 4000 (full net) + Cr 2100 (VAT on the rest). In another currency the advance leaves 2400 at its
+  deposit's exchange rate, frozen on the deduction line on issue (`deposit_rate`), and the revenue takes the
+  rest at the invoice's rate (IAS 21.23, IFRIC 22): 2400 nets to zero whatever the rates. The VAT stays each
+  tax invoice's own: the advance's at its rate, the remainder's (supply less advance) at the final invoice's.
 - **Cash basis.** An advance is revenue when received, so deposit and deduction post to sales like any
   invoice and the total is the supply's.
 - **Checks on issue.** A deduction needs an issued deposit of the same customer and currency, at most what is
   left of it in that category (drafts count, so two drafts never deduct the same advance), and never takes a
-  category below zero (`422 lines.N.unit_price` or `lines.N.deposit_id`).
+  category below zero (`422 lines.N.unit_price` or `lines.N.deposit_id`). It takes no discount
+  (`422 lines.N.discount_percent: invalid`, a negative allowance in the e-invoice) and is not on a
+  disclosed-agent or margin-scheme invoice (`lines.N.deposit_id: invalid`); an invoice made by hand with
+  `deposit: true` is refused on those schemes and with reverse-charge lines (`422 deposit: invalid`).
 - **Credit notes and refunds.** A credit note of a deposit (cancelled order) gives the advance back:
-  Dr 2400; refund it as any credit note. A credit note of a final invoice copies its deduction lines, so the
-  advance is available again. The deposit's *remaining* follows both.
+  Dr 2400; refund it as any credit note. It moves no goods and deducts nothing, whatever its draft said, and
+  gives back at most what is left of the advance in each category (`422 lines.N.unit_price: out_of_range`):
+  an advance a final invoice deducted already left 2400 and had its VAT reduced there, so it comes back by
+  crediting that invoice. A credit note of a final invoice copies its deduction lines, so the advance is
+  available again: at most what that invoice deducted of each deposit, less what its other credit notes gave
+  back, never another deposit (`lines.N.deposit_id: invalid`) and never below zero in a category. These
+  checks run under a lock of the invoices involved. The deposit's *remaining* follows both.
 - **Portal.** Deposits are listed with the customer's documents, labelled *Advance payment*.
 
 Not supported: deposits on margin-scheme, disclosed-agent or reverse-charge orders (`409 deposit_unsupported`);
@@ -132,14 +151,15 @@ deductions of a standalone deposit (no order) are added by hand (a line with `de
 
 ## API
 
-All routes are under `/api/companies/:cid` (area **Sales**; delivery notes also need a view of **Inventory**).
+All routes are under `/api/companies/:cid` (area **Sales**; delivery notes also need a view of **Inventory**,
+as do delivering an order, `POST /sales-orders/:id/deliver` (full), and the report `view=uninvoiced`).
 Reading needs any role, changes need accountant or above. Every write applies to the version it read
 (`409 order_changed` / `note_changed`).
 
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
 | GET / POST | `/sales-orders` | `InvoiceInput` | `OrderSummary[]` / `201 Order` |
-| GET / PUT | `/sales-orders/:id` | `InvoiceInput` | `Order`; PUT while nothing is delivered or invoiced |
+| GET / PUT | `/sales-orders/:id` | `InvoiceInput` | `Order`; PUT while nothing is delivered or invoiced (a new customer: both portals refresh) |
 | POST | `/sales-orders/:id/status` | `{ status: "confirmed" \| "draft" \| "closed" \| "cancelled" }` | `Order` |
 | POST | `/sales-orders/:id/deliver` | `{ date?, location_id?, lines?: [{ line, quantity, lots? }], notes?, deliver?: boolean, custom_fields? }` | `201 Delivery` (a draft, or delivered at once) |
 | POST | `/sales-orders/:id/invoice` | – | `201 { invoice_id }` (draft); `409 nothing_to_invoice` |
@@ -215,8 +235,6 @@ Issuing the drafts stays a separate, confirmed step (`issue_invoice`).
 
 ## Limits
 
-- Foreign-currency deposits are deducted at the final invoice's exchange rate; a rate difference stays in
-  2400 until journalled.
 - One order per quote; one order's lines cannot change after something is delivered or invoiced (close it and
   make another).
 - The PDF of a delivery note shows the proof as text; the photo or signature is in the app and the API.

@@ -234,6 +234,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
             one(Sales)
         }
         ["payments", ..] => one(Sales),
+        // Delivering an order makes a delivery note (stock leaves): as the delivery note routes.
+        ["sales-orders", _, "deliver"] => Some(Scope::In(Sales, &[Inventory])),
         ["sales-orders", ..] => one(Sales),
         // A delivery note moves stock at a location: it shows the inventory area's locations.
         ["delivery-notes", ..] => Some(Scope::In(Sales, &[Inventory])),
@@ -577,6 +579,8 @@ mod tests {
         assert!(!can(Role::Accountant, &no_stock, "list_deliveries_to_invoice"));
         assert!(!can(Role::Accountant, &no_stock, "deliver_sales_order"));
         assert!(can(Role::Accountant, &no_stock, "list_sales_orders"));
+        assert_eq!(route_scope(true, "sales-orders/x/deliver"), Some(Scope::In(Area::Sales, &[Area::Inventory])));
+        assert_eq!(route_scope(true, "sales-orders/x/invoice"), Some(Scope::In(Area::Sales, &[])));
         let no_bank = limits_of(&[(Area::Bank, Level::None)]);
         assert!(
             !can(Role::Accountant, &no_bank, "list_payment_batches")

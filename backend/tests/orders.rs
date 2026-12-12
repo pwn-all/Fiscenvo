@@ -96,6 +96,32 @@ fn account(tb: &Value, code: &str) -> Decimal {
     r.map(|r| dec(&r["debit"]) - dec(&r["credit"])).unwrap_or_default()
 }
 
+/// A customer's portal link.
+async fn open_portal(b: &mut Browser, base: &str, customer: &str) -> String {
+    let portal = b.ok("POST", &format!("{base}/customers/{customer}/portal"), Some(json!({}))).await;
+    portal["url"].as_str().unwrap().to_string()
+}
+
+/// A portal page as the visitor's browser decrypts it.
+async fn portal_page(app: &axum::Router, url: &str) -> Value {
+    let (path, key) = url.split_once("/p/").unwrap().1.split_once('#').unwrap();
+    let key: [u8; 32] = crypto::b64u_decode(key).unwrap().try_into().unwrap();
+    let proof = crypto::b64u(&crypto::sha256(&[b"fiscenvo-portal:".as_slice(), &key].concat()));
+    let mut visitor = Browser::new(app);
+    let mut req = visitor.request("GET", &format!("/api/portal/{path}"), "", false);
+    req.headers_mut().insert("x-portal-proof", proof.parse().unwrap());
+    let (status, body) = visitor.send(req).await;
+    assert_eq!(status, StatusCode::OK);
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let nonce: [u8; 12] = crypto::b64u_decode(body["nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let mut data = crypto::b64u_decode(body["data"].as_str().unwrap()).unwrap();
+    let plain = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap())
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(format!("portal:{path}").as_bytes()), &mut data)
+        .unwrap()
+        .to_vec();
+    serde_json::from_slice(&plain).unwrap()
+}
+
 #[tokio::test]
 async fn quote_order_deliveries_invoices_and_deposit() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -415,30 +441,7 @@ async fn deposit_credit_deadline_closed_periods_portal_and_access() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoiced")));
 
     // --- Customer portal: the order, its delivery and the deposit (an advance) -----------------------------------
-    let portal = b.ok("POST", &format!("{base}/customers/{oasis}/portal"), Some(json!({}))).await;
-    let url = portal["url"].as_str().unwrap();
-    let (path, key) = url.split_once("/p/").unwrap().1.split_once('#').unwrap();
-    let key: [u8; 32] = crypto::b64u_decode(key).unwrap().try_into().unwrap();
-    let proof = crypto::b64u(&crypto::sha256(&[b"fiscenvo-portal:".as_slice(), &key].concat()));
-    let mut visitor = Browser::new(&app);
-    let mut req = visitor.request("GET", &format!("/api/portal/{path}"), "", false);
-    req.headers_mut().insert("x-portal-proof", proof.parse().unwrap());
-    let (status, body) = visitor.send(req).await;
-    assert_eq!(status, StatusCode::OK);
-    let page: Value = {
-        use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-        let nonce: [u8; 12] = crypto::b64u_decode(body["nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
-        let mut data = crypto::b64u_decode(body["data"].as_str().unwrap()).unwrap();
-        let plain = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap())
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(format!("portal:{path}").as_bytes()),
-                &mut data,
-            )
-            .unwrap()
-            .to_vec();
-        serde_json::from_slice(&plain).unwrap()
-    };
+    let page = portal_page(&app, &open_portal(&mut b, &base, &oasis).await).await;
     assert_eq!(
         (page["orders"][0]["id"].as_str(), page["orders"][0]["delivered"].as_str()),
         (Some(so.as_str()), Some("partial"))
@@ -493,6 +496,12 @@ async fn deposit_credit_deadline_closed_periods_portal_and_access() {
     b.ok("PUT", &access, Some(json!({ "access": { "inventory": "none" } }))).await;
     assert_eq!(omar.call("GET", &format!("{base}/sales-orders"), None).await.0, StatusCode::OK);
     assert_eq!(omar.call("GET", &format!("{base}/delivery-notes"), None).await.0, StatusCode::FORBIDDEN);
+    // Delivering an order moves stock, and the deliveries report lists delivery notes: Inventory as well.
+    let deliver = json!({ "lines": [{ "line": 0, "quantity": "1" }], "deliver": true });
+    assert_eq!(omar.call("POST", &format!("{o}/deliver"), Some(deliver)).await.0, StatusCode::FORBIDDEN);
+    let report = |v: &str| format!("{base}/sales-orders/report?view={v}");
+    assert_eq!(omar.call("GET", &report("uninvoiced"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(omar.call("GET", &report("open"), None).await.0, StatusCode::OK);
     b.ok("PUT", &access, Some(json!({ "access": { "sales": "view" } }))).await;
     assert_eq!(omar.call("GET", &o, None).await.0, StatusCode::OK);
     assert_eq!(omar.call("POST", &format!("{o}/invoice"), None).await.0, StatusCode::FORBIDDEN, "view only");
@@ -500,4 +509,233 @@ async fn deposit_credit_deadline_closed_periods_portal_and_access() {
     assert_eq!(omar.call("GET", &format!("{base}/sales-orders"), None).await.0, StatusCode::FORBIDDEN);
     let bell = omar.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
     assert!(bell["to_invoice"].is_null(), "no sales, no deliveries to invoice");
+}
+
+#[tokio::test]
+async fn credit_notes_direct_invoices_and_foreign_deposits_keep_the_advance_right() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let issue = |id: &str| format!("{base}/invoices/{id}/issue");
+    let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+    let so = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(order_body(&oasis, &paper))).await);
+    let o = format!("{base}/sales-orders/{so}");
+    b.ok("POST", &format!("{o}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let dep = id(&b.ok("POST", &format!("{o}/deposit"), Some(json!({ "percent": "20" }))).await);
+    b.ok("POST", &issue(&dep), None).await;
+    b.ok("POST", &format!("{o}/deliver"), Some(json!({ "deliver": true }))).await;
+    let inv = id(&b.ok("POST", &format!("{o}/invoice"), None).await);
+    let final_doc = b.ok("POST", &issue(&inv), None).await;
+
+    // --- Credit notes give back only what was taken (Art. 25(7), Executive Regulation Art. 19) ---------------
+    // The advance is deducted: crediting the deposit would reduce its VAT and 2400 a second time.
+    let cn_dep = id(&b.ok("POST", &format!("{base}/invoices/{dep}/credit-note"), None).await);
+    let (status, err) = b.call("POST", &issue(&cn_dep), None).await;
+    assert_eq!((status, err["fields"]["lines.0.unit_price"].as_str()), (unprocessable, Some("out_of_range")));
+    let lines = final_doc["lines"].as_array().unwrap();
+    let deduction = lines.iter().find(|l| !l["deposit_id"].is_null()).unwrap().clone();
+    let cn = |lines: Value| {
+        json!({ "kind": "credit_note", "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED",
+                "payment_means": "30", "transaction_flags": "00000000", "lines": lines,
+                "credit_note": { "reason_code": "DL8.61.1.C", "original_invoice_id": inv, "original_number": final_doc["number"],
+                                 "original_issue_date": final_doc["issue_date"] } })
+    };
+    // Its deduction alone would be a negative credit note.
+    let only = id(&b.ok("POST", &format!("{base}/invoices"), Some(cn(json!([deduction])))).await);
+    let (status, err) = b.call("POST", &issue(&only), None).await;
+    assert_eq!((status, err["fields"]["lines.0.unit_price"].as_str()), (unprocessable, Some("out_of_range")), "{err}");
+    // A deduction of an advance the invoice never deducted.
+    let mut stranger = deduction.clone();
+    stranger["deposit_id"] = json!(inv);
+    let wrong = id(&b.ok("POST", &format!("{base}/invoices"), Some(cn(json!([lines[1], stranger])))).await);
+    let (status, err) = b.call("POST", &issue(&wrong), None).await;
+    assert_eq!((status, err["fields"]["lines.1.deposit_id"].as_str()), (unprocessable, Some("invalid")), "{err}");
+    for draft in [&only, &wrong, &cn_dep] {
+        b.ok("DELETE", &format!("{base}/invoices/{draft}"), None).await;
+    }
+    // Crediting the final invoice gives the advance back to the deposit, which can then be credited; a return
+    // reason on it moves no goods (an advance never moved any).
+    let cn_inv = id(&b.ok("POST", &format!("{base}/invoices/{inv}/credit-note"), None).await);
+    b.ok("POST", &issue(&cn_inv), None).await;
+    let dep_doc = b.ok("GET", &format!("{base}/invoices/{dep}"), None).await;
+    let mut back = dep_doc["lines"][0].clone();
+    back["item_id"] = json!(paper);
+    let mut cn_body = cn(json!([back]));
+    cn_body["credit_note"] = json!({ "reason_code": "DL8.61.1.A", "original_invoice_id": dep,
+                                     "original_number": dep_doc["number"], "original_issue_date": dep_doc["issue_date"] });
+    let cn_dep = id(&b.ok("POST", &format!("{base}/invoices"), Some(cn_body)).await);
+    let on_hand = |v: Value| dec(&v["stock"]["on_hand"]);
+    let before = on_hand(b.ok("GET", &format!("{base}/items/{paper}"), None).await);
+    let credited = b.ok("POST", &issue(&cn_dep), None).await;
+    assert_eq!((credited["deposit"].as_bool(), credited["lines"][0]["item_id"].as_str()), (Some(true), None));
+    assert_eq!(on_hand(b.ok("GET", &format!("{base}/items/{paper}"), None).await), before);
+    let t = trial(&mut b, &base).await;
+    assert_eq!(
+        (account(&t, "2400"), account(&t, "4000"), account(&t, "2100")),
+        (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO)
+    );
+
+    // --- Invoices made by hand: an advance is deposit-shaped, a deduction takes no discount ---------------------
+    let direct = |lines: Value, deposit: bool| {
+        json!({ "kind": "invoice", "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED",
+                "payment_means": "30", "transaction_flags": "00000000", "deposit": deposit, "lines": lines })
+    };
+    let rc = json!([{ "description": "Phones", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100",
+                      "tax_category": "AE", "rc_goods_type": "DL8.48.8.2", "gtin": "6291234567890" }]);
+    let (status, err) = b.call("POST", &format!("{base}/invoices"), Some(direct(rc, true))).await;
+    assert_eq!((status, err["fields"]["deposit"].as_str()), (unprocessable, Some("invalid")));
+    let mut discounted = deduction.clone();
+    discounted["discount_percent"] = json!("10");
+    let (status, err) =
+        b.call("POST", &format!("{base}/invoices"), Some(direct(json!([lines[1], discounted]), false))).await;
+    assert_eq!((status, err["fields"]["lines.1.discount_percent"].as_str()), (unprocessable, Some("invalid")));
+
+    // --- A dollar advance leaves 2400 at its own rate (IAS 21.23, IFRIC 22), the final invoice at today's ------
+    let usd = json!({ "customer_id": oasis, "issue_date": today().to_string(), "currency": "USD", "exchange_rate": "3.67",
+                      "payment_means": "30", "transaction_flags": "00000000",
+                      "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                  "unit_price": "1000", "tax_category": "S" }] });
+    let so2 = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(usd.clone())).await);
+    b.ok("POST", &format!("{base}/sales-orders/{so2}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let dep2 = id(&b.ok("POST", &format!("{base}/sales-orders/{so2}/deposit"), Some(json!({ "amount": "400" }))).await);
+    b.ok("POST", &issue(&dep2), None).await;
+    let mut fin = usd;
+    fin["kind"] = json!("invoice");
+    fin["exchange_rate"] = json!("3.70");
+    fin["sales_order_id"] = json!(so2);
+    fin["lines"][0]["order_line"] = json!({ "id": so2, "line": 0 });
+    fin["lines"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "description": "Less advance", "item_type": "S", "quantity": "-1",
+        "unit_code": "C62", "unit_price": "400", "tax_category": "S", "deposit_id": dep2 }));
+    let fin = id(&b.ok("POST", &format!("{base}/invoices"), Some(fin)).await);
+    let done = b.ok("POST", &issue(&fin), None).await;
+    assert_eq!(done["lines"][1]["deposit_rate"], "3.67");
+    let t = trial(&mut b, &base).await;
+    // Revenue 400 × 3.67 + 600 × 3.70; VAT 20 × 3.67 on the advance, 30 × 3.70 on the rest.
+    assert_eq!((account(&t, "2400"), account(&t, "4000")), (Decimal::ZERO, "-3688".parse().unwrap()));
+    assert_eq!(account(&t, "2100"), "-184.40".parse().unwrap());
+}
+
+#[tokio::test]
+async fn deliveries_undo_bill_and_portal_follow_what_left() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { app, ceo: mut b, base, oasis, paper } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let day = |n: i64| (today() - Duration::days(n)).to_string();
+    let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+    let cancel = |n: &str| format!("{base}/delivery-notes/{n}/cancel");
+    let paper_line = |so: &str, qty: &str, item: Value| {
+        json!({ "description": "Paper A4", "item_type": "G", "hs_code": "480256", "quantity": qty, "unit_code": "H87",
+                "unit_price": "25", "tax_category": "S", "item_id": item, "order_line": { "id": so, "line": 0 } })
+    };
+    let mut bill = order_body(&oasis, &paper);
+    bill["kind"] = json!("invoice");
+    let confirmed = async |b: &mut Browser| {
+        let so = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(order_body(&oasis, &paper))).await);
+        b.ok("POST", &format!("{base}/sales-orders/{so}/status"), Some(json!({ "status": "confirmed" }))).await;
+        so
+    };
+
+    // --- One note delivers an order line as 5 + 5; 4 are invoiced: the note can no longer be undone -----------
+    let so = confirmed(&mut b).await;
+    let both = json!({ "lines": [{ "line": 0, "quantity": "5" }, { "line": 0, "quantity": "5" }], "date": day(3), "deliver": true });
+    let dn = id(&b.ok("POST", &format!("{base}/sales-orders/{so}/deliver"), Some(both)).await);
+    bill["lines"] = json!([paper_line(&so, "4", json!(paper))]);
+    let inv = id(&b.ok("POST", &format!("{base}/invoices"), Some(bill.clone())).await);
+    b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    // The line moves no stock itself: it bills the item that left, no other.
+    bill["lines"] = json!([paper_line(&so, "1", Value::Null)]);
+    let other = id(&b.ok("POST", &format!("{base}/invoices"), Some(bill.clone())).await);
+    let (status, err) = b.call("POST", &format!("{base}/invoices/{other}/issue"), None).await;
+    assert_eq!((status, err["fields"]["lines.0.item_id"].as_str()), (unprocessable, Some("invalid")));
+    let (status, err) = b.call("POST", &cancel(&dn), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoiced")));
+
+    // --- Invoices bill the earliest delivery first: that one stays, a later one can be undone -------------------
+    let so2 = confirmed(&mut b).await;
+    let o2 = format!("{base}/sales-orders/{so2}");
+    let five = |d: i64| json!({ "lines": [{ "line": 0, "quantity": "5" }], "date": day(d), "deliver": true });
+    let dn1 = id(&b.ok("POST", &format!("{o2}/deliver"), Some(five(5))).await);
+    let dn2 = id(&b.ok("POST", &format!("{o2}/deliver"), Some(five(2))).await);
+    bill["lines"] = json!([paper_line(&so2, "5", json!(paper))]);
+    let inv2 = id(&b.ok("POST", &format!("{base}/invoices"), Some(bill.clone())).await);
+    b.ok("POST", &format!("{base}/invoices/{inv2}/issue"), None).await;
+    let (status, err) = b.call("POST", &cancel(&dn1), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoiced")));
+    assert_eq!(b.ok("POST", &cancel(&dn2), None).await["status"], "cancelled");
+    // Delivered at once or not at all: a refused delivery leaves no draft note behind.
+    let count =
+        async |b: &mut Browser| b.ok("GET", &format!("{base}/delivery-notes"), None).await.as_array().unwrap().len();
+    let notes = count(&mut b).await;
+    let tomorrow = (today() + Duration::days(1)).to_string();
+    let (status, err) =
+        b.call("POST", &format!("{o2}/deliver"), Some(json!({ "date": tomorrow, "deliver": true }))).await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (unprocessable, Some("out_of_range")));
+    assert_eq!(count(&mut b).await, notes);
+
+    // --- Undoing a delivery brings its serials back: never one that came in again meanwhile -------------------
+    let item = async |b: &mut Browser, body: Value| id(&b.ok("POST", &format!("{base}/items"), Some(body)).await);
+    let laptop = item(
+        &mut b,
+        json!({ "name": "Laptop", "item_type": "G", "unit_code": "H87", "price": "3000",
+                                      "hs_code": "847130", "track_stock": true, "tracking": "serial" }),
+    )
+    .await;
+    let mv = format!("{base}/items/{laptop}/movements");
+    let receive = |d: i64| {
+        json!({ "kind": "receipt", "date": day(d), "quantity": "1", "unit_cost": "2000",
+                                   "lots": [{ "lot": "SN1", "quantity": "1" }] })
+    };
+    b.ok("POST", &mv, Some(receive(30))).await;
+    let note = json!({ "customer_id": oasis, "date": day(5),
+                       "lines": [{ "item_id": laptop, "quantity": "1", "lots": [{ "lot": "SN1", "quantity": "1" }] }] });
+    let sn = id(&b.ok("POST", &format!("{base}/delivery-notes"), Some(note)).await);
+    b.ok("POST", &format!("{base}/delivery-notes/{sn}/deliver"), Some(json!({}))).await;
+    b.ok("POST", &mv, Some(receive(1))).await;
+    let (status, err) = b.call("POST", &cancel(&sn), None).await;
+    assert_eq!((status, err["fields"]["lines.0.lots.0.lot"].as_str()), (unprocessable, Some("duplicate")), "{err}");
+
+    // --- An order moved to another customer leaves the first one's portal ----------------------------------------
+    let dune = id(&b
+        .ok("POST", &format!("{base}/customers"), Some(json!({ "kind": "business", "name": "Dune", "legal_name": "Dune LLC",
+                "trn": "100111222300003", "address": { "street": "Corniche", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })))
+        .await);
+    let so3 = confirmed(&mut b).await;
+    let link = open_portal(&mut b, &base, &oasis).await;
+    let listed = |page: Value| page["orders"].as_array().unwrap().iter().any(|x| x["id"] == so3.as_str());
+    assert!(listed(portal_page(&app, &link).await));
+    b.ok("PUT", &format!("{base}/sales-orders/{so3}"), Some(order_body(&dune, &paper))).await;
+    assert!(!listed(portal_page(&app, &link).await), "no longer Oasis's order");
+
+    // --- A standalone note's invoice: catalogue prices in AED only, reverse-charge goods ready to issue ---------
+    let gadget = item(
+        &mut b,
+        json!({ "name": "Gadget", "item_type": "G", "unit_code": "H87", "price": "10",
+                                      "currency": "USD", "hs_code": "847130" }),
+    )
+    .await;
+    let phone = item(
+        &mut b,
+        json!({ "name": "Phone", "item_type": "G", "unit_code": "H87", "price": "900",
+                                     "tax_category": "AE", "hs_code": "851713", "barcode": "6291234567890" }),
+    )
+    .await;
+    let note = json!({ "customer_id": oasis, "date": day(1),
+                       "lines": [{ "item_id": gadget, "quantity": "2" }, { "item_id": phone, "quantity": "1" }] });
+    let sn2 = id(&b.ok("POST", &format!("{base}/delivery-notes"), Some(note)).await);
+    b.ok("POST", &format!("{base}/delivery-notes/{sn2}/deliver"), Some(json!({}))).await;
+    let draft = id(&b.ok("POST", &format!("{base}/delivery-notes/{sn2}/invoice"), None).await);
+    let d = b.ok("GET", &format!("{base}/invoices/{draft}"), None).await;
+    assert_eq!(
+        (dec(&d["lines"][0]["unit_price"]), d["lines"][1]["rc_goods_type"].as_str(), d["lines"][1]["gtin"].as_str()),
+        (Decimal::ZERO, Some("DL8.48.8.2"), Some("6291234567890"))
+    );
 }

@@ -761,6 +761,7 @@ mod tests {
             purchase_price: purchase_price.map(d),
             order_line: None,
             deposit_id: None,
+            deposit_rate: None,
             lots: Vec::new(),
             components: Vec::new(),
             attributes: Vec::new(),

@@ -504,6 +504,8 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     // Accrual basis (IFRS 15.106): an advance invoiced before the supply is a contract liability (2400), not
     // revenue; the invoice that deducts it (negative `deposit_id` lines) takes it back out of 2400 and books the
     // supply's full revenue. On the cash basis an advance is revenue when received, so nothing changes there.
+    // In another currency the advance leaves 2400 at its deposit's rate (`Line::deposit_rate`): the revenue
+    // takes the difference.
     let advance: Decimal = -s
         .doc
         .input
@@ -511,7 +513,7 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
         .iter()
         .zip(&t.lines)
         .filter(|(l, _)| l.deposit_id.is_some())
-        .map(|(_, lt)| lt.net_aed)
+        .map(|(l, lt)| l.deposit_rate.map_or(lt.net_aed, |r| round2(lt.net * r)))
         .sum::<Decimal>();
     let accrual_revenue = if s.doc.input.deposit && !agent { acct::DEFERRED_REVENUE } else { revenue };
     let reference = s.number.clone().unwrap_or_default();
@@ -2379,6 +2381,7 @@ mod tests {
             purchase_price: None,
             order_line: None,
             deposit_id: None,
+            deposit_rate: None,
             lots: Vec::new(),
             components: Vec::new(),
             attributes: Vec::new(),

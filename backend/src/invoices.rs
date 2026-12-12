@@ -65,6 +65,10 @@ pub struct Line {
     /// deposit's tax category (Executive Regulation Art. 19: its tax was due when the advance was invoiced).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deposit_id: Option<Uuid>,
+    /// The exchange rate of that deposit, set on issue (`orders::check_invoice`): a foreign-currency advance
+    /// leaves 2400 at the rate it came in at (IAS 21.23, IFRIC 22), so nothing is stranded there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deposit_rate: Option<Decimal>,
     /// Batches, serials and bins of a stock item's units (docs/ITEMS.md "Batches, serials and bins"); filled in
     /// and frozen when the document is issued.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -663,6 +667,14 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     if input.customer_id.is_none() {
         e.add("customer_id", "required");
     }
+    // As `orders::request_deposit`: margin-scheme, agent and reverse-charge sales are not deposit-shaped.
+    if input.deposit
+        && (input.margin()
+            || input.agent()
+            || input.lines.iter().any(|l| !["S", "Z", "E", "O"].contains(&l.tax_category.as_str())))
+    {
+        e.add("deposit", "invalid");
+    }
     let issue = v::parse_date(&input.issue_date);
     if issue.is_none() {
         e.add("issue_date", if input.issue_date.is_empty() { "required" } else { "invalid_date" });
@@ -782,8 +794,14 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         } else {
             e.decimal(&f("quantity"), quantity, Decimal::ZERO, max, 4);
         }
-        if l.deposit_id.is_some() && (l.item_id.is_some() || l.order_line.is_some()) {
+        // An agent's or a margin-scheme sale books no revenue or VAT of its own to deduct an advance from.
+        if l.deposit_id.is_some() && (l.item_id.is_some() || l.order_line.is_some() || input.agent() || input.margin())
+        {
             e.add(f("deposit_id"), "invalid");
+        }
+        // A discount on a negative line would be a negative allowance in the e-invoice.
+        if l.deposit_id.is_some() && l.discount_percent.is_some_and(|d| !d.is_zero()) {
+            e.add(f("discount_percent"), "invalid");
         }
         e.decimal(&f("unit_price"), l.unit_price, Decimal::ZERO, max, 4);
         if let Some(d) = l.discount_percent {
@@ -1130,9 +1148,13 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
             ));
         }
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
-        // A credit note of a tax invoice for an advance gives the advance back (2400), whatever its draft said.
+        // A credit note of a tax invoice for an advance gives the advance back (2400), whatever its draft said,
+        // and like the advance moves no goods and deducts nothing (as `normalize` clears a deposit's lines).
         if credit {
             s.doc.input.deposit = o.doc.input.deposit;
+            for l in s.doc.input.lines.iter_mut().filter(|_| o.doc.input.deposit) {
+                (l.order_line, l.deposit_id, l.item_id) = (None, None, None);
+            }
         }
     }
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
