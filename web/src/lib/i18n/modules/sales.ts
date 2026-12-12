@@ -186,7 +186,8 @@ export const en = {
 	'paym.links': 'Invoices carry a Stripe Payment Link that takes one payment. Ask the server operator to set PLUGIN_KEY, then save this page again, for a lasting Fiscenvo pay link instead.',
 	'err.currency_unsupported': 'Online payment is not available in this currency.',
 	'err.currency_mismatch': 'The credit note and the invoice are in different currencies.',
-	'err.refund_exceeds': 'More than can still be refunded from this payment.'
+	'err.refund_exceeds': 'More than can still be refunded from this payment.',
+	'err.overpayment_refunded': 'This payment cannot be removed: part of what was paid on this invoice was refunded to the customer as an overpayment.'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -372,5 +373,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'paym.links': 'تحتوي الفواتير على رابط دفع Stripe الذي يقبل دفعة واحدة. اطلب من مشغل الخادم تعيين PLUGIN_KEY، ثم احفظ هذه الصفحة مرة أخرى، للحصول على رابط دفع Fiscenvo دائم بدلاً من ذلك.',
 	'err.currency_unsupported': 'الدفع عبر الإنترنت غير متاح بهذه العملة.',
 	'err.currency_mismatch': 'إشعار دائن والفاتورة بعملتين مختلفتين.',
-	'err.refund_exceeds': 'لا يزال من الممكن استرداد مبلغ أكبر من هذا المبلغ المدفوع.'
+	'err.refund_exceeds': 'لا يزال من الممكن استرداد مبلغ أكبر من هذا المبلغ المدفوع.',
+	'err.overpayment_refunded': 'لا يمكن حذف هذه الدفعة: فقد رُدّ جزء مما دُفع على هذه الفاتورة إلى العميل كمبلغ زائد.'
 };

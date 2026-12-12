@@ -479,7 +479,7 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | POST | `/api/companies/:cid/invoices/:id/debit-note` | – | `201 Invoice` (draft debit note from an issued invoice: its customer, currency, rate and lines, reason `DL8.61.1.C`; cut the lines down to the increase, then issue it). `409 conflict` unless the source is an issued invoice |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
 | POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today |
-| DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents) |
+| DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents). `409 overpayment_refunded` when what would be left paid beyond the invoice's total no longer covers its overpayment refunds (refunded or pending, [Online payments](#online-payments-stripe)): that money was given back, so the invoice would show paid while the customer owes it; the same refuses undoing or replacing a bank match's payment |
 | GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
 | POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP); `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`) |
@@ -1106,8 +1106,10 @@ under `PLUGIN_KEY` (`stripe_grants`). The invoice then carries Fiscenvo's lastin
 Sessions that may still be open (`POST /v1/checkout/sessions/:id/expire`), then records what was paid,
 and opens a fresh Checkout Session (`mode=payment`, the amount due computed on the server,
 `client_reference_id` and `metadata[invoice_id]` = the invoice, open for an hour, back to the pay page with
-`?result=success|cancel`). A declined card therefore never blocks the next attempt, and two paid sessions
-never coexist. A manual payment that changes the amount due expires the open session at once. Switching
+`?result=success|cancel`). Sessions take cards only (`payment_method_types[]=card`, which includes Apple Pay
+and Google Pay): a delayed method such as a bank debit completes a session before it is paid, and the next
+click could then let a second payment through. A declined card therefore never blocks the next attempt,
+and two paid sessions never coexist. A manual payment that changes the amount due expires the open session at once. Switching
 Stripe off (or the granting member leaving, or a replaced `PLUGIN_KEY`) deletes the grant (the company key
 rotates) and the pay links answer `404`; an owner or admin saving Stripe again makes a new grant.
 **Without `PLUGIN_KEY`** it falls back to a Stripe **Payment Link** limited to one completed session; there,
@@ -1160,8 +1162,9 @@ type OnlineRefund = { id: string /* refund_id */; credit_note_id: string | null 
 
 Creating the link of an on-demand plugin calls nothing at the provider: it needs the plugin's background
 grant (`409 background_required`). The public pay page is limited to 60 requests an hour per address and
-10 new sessions an hour per invoice; a click within 10 minutes of the last session, for the same amount,
-gets that session again. See [PLUGINS.md](PLUGINS.md#on-demand-payment-providers).
+10 new sessions an hour per invoice; a click within 10 minutes of a plugin's last session, for the same
+amount, gets that session again (Stripe's is expired and replaced on every click, as above). See
+[PLUGINS.md](PLUGINS.md#on-demand-payment-providers).
 
 **Refunds to the original payment.** The refund is stored `pending` before the provider is asked (Stripe:
 `POST /v1/refunds` with `metadata[fiscenvo_refund]` = the refund id and the `Idempotency-Key`

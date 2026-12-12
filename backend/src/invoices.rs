@@ -1157,6 +1157,9 @@ pub async fn record_payment_replacing(
         provider: None,
         applied_with: None,
     });
+    if replaced.is_some() {
+        crate::payments::ensure_refunds_covered(&s)?;
+    }
     let stale = crate::payments::retire_stale_link(&mut s);
     save(st, ctx, &mut s).await?;
     let action = if s.kind == "credit_note" { "invoice.refund_recorded" } else { "invoice.payment_recorded" };
@@ -1295,11 +1298,13 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
     }
     let removed = payment.applied_with;
     s.doc.payments.retain(|p| p.id != pid);
+    crate::payments::ensure_refunds_covered(&s)?;
     // Applied credit is one entry on two documents: remove it from both.
     match removed {
         Some(other) => {
             let mut o = load(st, ctx, other).await?;
             o.doc.payments.retain(|p| p.id != pid);
+            crate::payments::ensure_refunds_covered(&o)?;
             save_all(st, ctx, &mut [&mut s, &mut o]).await?;
         }
         None => save(st, ctx, &mut s).await?,
