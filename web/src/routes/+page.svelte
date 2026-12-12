@@ -14,8 +14,9 @@
 		}
 		try {
 			const me = await loadMe();
-			if (!me.user.mfa) return goto('/mfa', { replaceState: true });
+			// The server answers nothing else, not even enrolling a second factor, until the password is changed.
 			if (me.user.password_change_required) return goto('/password', { replaceState: true });
+			if (!me.user.mfa) return goto('/mfa', { replaceState: true });
 			if (sessionStorage.getItem('invite_token')) return goto('/invite', { replaceState: true });
 			const last = localStorage.getItem('last_company');
 			const target = me.companies.find((c) => c.id === last) ?? me.companies[0];

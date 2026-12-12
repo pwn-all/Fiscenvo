@@ -1263,6 +1263,22 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
     if approve {
         expenses::ensure_open(st, ctx, &e.data, e.imported).await?; // its payment and spread months post too
     }
+    // The corrected copy of a posted purchase (`expenses::reverse`): approving it reverses the purchase it corrects.
+    let original = match e.data.corrects.filter(|_| approve) {
+        Some(oid) => {
+            let gone = || AppError::conflict("already_reversed", "The purchase this corrects was reversed or deleted");
+            let o = expenses::load_one(st, ctx, oid).await.map_err(|_| gone())?;
+            match o.data.reversal.as_ref().map(|r| r.replaced_by) {
+                Some(by) if by == Some(id) => None, // reversed with it already
+                Some(_) => return Err(gone()),
+                None => {
+                    expenses::ensure_reversible(st, ctx, &o).await?;
+                    Some(o)
+                }
+            }
+        }
+        None => None,
+    };
     let decision = Decision {
         status: if approve { "approved" } else { "rejected" }.into(),
         by: ctx.auth.user_id,
@@ -1291,7 +1307,13 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
     let Some(updated) = decided else {
         return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
     };
+    if let Some(o) = &original {
+        expenses::reverse_tx(st, ctx, &mut tx, o, o.updated_at, Some(id)).await?;
+    }
     tx.commit().await?;
+    if let Some(o) = &original {
+        ctx.audit(&st.db, "expense.reversed", json!({ "expense_id": o.id, "replaced_by": id })).await;
+    }
     e.updated_at = updated;
     ctx.audit(&st.db, if approve { "expense.approved" } else { "expense.rejected" }, json!({ "expense_id": id })).await;
     if approve {

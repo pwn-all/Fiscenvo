@@ -290,11 +290,18 @@ data or keys.
   change their password, e.g. after a suspected compromise: **Team → Require password change**,
   `POST /api/companies/:cid/members/:uid/require-password-change` (`team::require_password_change`), in
   the company's audit log as `member.password_change_required`. It sets `users.password_change_required`
-  and ends every session of that user at once. A password is the account's, not the company's, so it
-  applies to all their companies. Until the user changes it, a session of theirs (after the password and
-  the second factor) reaches only `/api/me`, `/api/auth/logout` and `/api/auth/password`; anything else
-  answers `403 password_change_required` (`auth::authenticate`), and their API tokens, connectors and
-  messenger links answer the same (`integrations::open_token`). The change is the ordinary one: the
+  and ends every session of that user at once. Until the user changes it, every session of theirs reaches
+  only `/api/me`, `/api/auth/logout` and `/api/auth/password`; anything else answers
+  `403 password_change_required` (`auth::authenticate`). The gate comes before the second-factor one, so a
+  session without a factor cannot enrol a passkey or an authenticator meanwhile (it would outlive the
+  change). **Scope.** The password and the sessions are the account's, so the required change and the
+  sign-out reach all of the user's companies: a password one company suspects is the password of every
+  company. Tokens are per company: the user's API tokens, OAuth and MCP connectors, messenger links,
+  plugin grants and call tokens **lose this company for good** (their grants to it are deleted, and a token
+  left with no company is deleted, as when a member is revoked), so the change does not bring them back;
+  their grants to other companies keep working, since only those companies' owners and admins may judge
+  them (each can require the change there too). Repeating the request only signs the user out again, and
+  each time is in this company's audit log. The change is the ordinary one: the
   current password is proven, and the user's X25519 secret and TOTP secret are re-encrypted under the new
   KEK, so company keys sealed to the user stay readable; other sessions end, and the flag clears in the
   same `UPDATE`. A reset or a recovery clears it as well (the user chose a new password).

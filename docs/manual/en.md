@@ -332,9 +332,9 @@ To make a member change their password, for example after a suspected compromise
 
 They are signed out everywhere at once, and the member list shows **Password change pending**. At their
 next sign-in (password and second step as usual) they see only **Choose a new password** and **Sign out**
-until they change it; their API tokens and connectors stop working until then too. The new password keeps
-their access to every company. The password belongs to their account, so this applies in all their
-companies. The audit log records `member.password_change_required`. An owner can require it of anyone
+until they change it. Their API tokens and connectors lose access to this company for good (as when a member
+is removed); their access to other companies stays. The new password keeps their access to every company. The
+password belongs to their account, so the change and the sign-out apply in all their companies. The audit log records `member.password_change_required`. An owner can require it of anyone
 except themselves; an admin of accountants, viewers, cashiers and employees.
 
 ### API tokens
@@ -1250,7 +1250,9 @@ log. While it is on:
   entries in the books with a reversal dated as they were (so the VAT period stays right), and records the
   copy as a new purchase. Each links to the other (**Open the corrected copy**, **Open the reversed
   original**), and the original's History shows the reversal. **Reverse** alone removes a purchase that
-  should not be there. A reversed purchase stays as it is.
+  should not be there. A reversed purchase stays as it is, its file and supplier included.
+- With expense approvals on, a copy that needs approval waits for it like any purchase, and the original stays
+  in the books until an approver approves the copy; the approval reverses the original.
 - A purchase matched to a bank line: reset the line first, then reverse and re-enter, then match the copy.
 - A fixed asset keeps its acquisition and depreciation; you can record a disposal once and edit its notes.
   Correct a manual asset with **Reverse and re-enter**, a capitalised purchase by reversing the purchase.

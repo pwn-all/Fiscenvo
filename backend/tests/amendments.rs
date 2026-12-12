@@ -781,12 +781,19 @@ async fn password_change_at_next_sign_in() {
     ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
     let email = format!("omar-{run}@falcon.ae");
     let mut omar = member(&app, &inbox, &mut ceo, &base, &email, "accountant").await;
-    let token = omar
-        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "Sheets", "scope": "read", "expires_days": 30 })))
-        .await["token"]
+    // Omar also owns another company: a token reaching only this one, and one reaching both.
+    let other = omar.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
         .as_str()
         .unwrap()
         .to_string();
+    let other_base = format!("/api/companies/{other}");
+    omar.ok("PUT", &format!("{other_base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let mut new_token = async |companies: Value| {
+        let body = json!({ "name": "Sheets", "scope": "read", "expires_days": 30, "company_ids": companies });
+        omar.ok("POST", &format!("{base}/tokens"), Some(body)).await["token"].as_str().unwrap().to_string()
+    };
+    let token = new_token(json!([cid])).await;
+    let both = new_token(json!([cid, other])).await;
     let members = ceo.ok("GET", &format!("{base}/members"), None).await;
     let id_of = |m: &Value, name: &str| {
         m["members"].as_array().unwrap().iter().find(|x| x["name"] == name).unwrap()["user_id"]
@@ -819,17 +826,156 @@ async fn password_change_at_next_sign_in() {
     let want = (StatusCode::FORBIDDEN, "password_change_required".to_string());
     assert_eq!(blocked(omar.call("GET", &format!("{base}/expenses"), None).await), want);
     assert_eq!(blocked(omar.call("GET", "/api/auth/sessions", None).await), want);
-    assert_eq!(blocked(bearer(&app, &token, "GET", &format!("{base}/expenses"), Value::Null).await), want);
+    // Their tokens lost this company for good; the other company's access is that company's to judge.
+    let reach =
+        async |token: &str, base: &str| bearer(&app, token, "GET", &format!("{base}/expenses"), Value::Null).await.0;
+    assert_eq!(reach(&token, &base).await, StatusCode::UNAUTHORIZED, "a token of this company only is gone");
+    assert_eq!(reach(&both, &base).await, StatusCode::NOT_FOUND);
+    assert_eq!(reach(&both, &other_base).await, StatusCode::OK);
 
     // The change re-wraps their keys as any change does: company data opens, the flag is gone.
     let change = json!({ "current_password": PW, "new_password": "a fresh passphrase for omar" });
     assert_eq!(omar.call("POST", "/api/auth/password", Some(change)).await.0, StatusCode::NO_CONTENT);
     assert_eq!(omar.ok("GET", "/api/me", None).await["user"]["password_change_required"], false);
     omar.ok("GET", &format!("{base}/expenses"), None).await;
-    assert_eq!(bearer(&app, &token, "GET", &format!("{base}/expenses"), Value::Null).await.0, StatusCode::OK);
+    // The change does not bring the revoked token access back.
+    assert_eq!(reach(&token, &base).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(reach(&both, &base).await, StatusCode::NOT_FOUND);
+    assert_eq!(reach(&both, &other_base).await, StatusCode::OK);
     assert_eq!(flag(&ceo.ok("GET", &format!("{base}/members"), None).await), false);
     let mut again = Browser::new(&app);
     let (status, _) = again.login_mfa(&email, "a fresh passphrase for omar").await;
     assert_eq!(status, StatusCode::OK);
     again.ok("GET", &format!("{base}/expenses"), None).await;
+
+    // A session without a second factor cannot enrol one while the change is required: it would outlive the change.
+    let mut sara = Browser::new(&app);
+    let sara_email = format!("sara-{run}@falcon.ae");
+    sara.register_raw("Sara", &sara_email, PW).await;
+    sqlx::query("UPDATE users SET password_change_required = true WHERE lower(email) = lower($1)")
+        .bind(&sara_email)
+        .execute(&db)
+        .await
+        .unwrap();
+    for path in ["/api/auth/totp/setup", "/api/auth/passkeys/options"] {
+        assert_eq!(blocked(sara.call("POST", path, Some(json!({}))).await), want, "{path}");
+    }
+    assert_eq!(sara.ok("GET", "/api/me", None).await["user"]["password_change_required"], true);
+    let change = json!({ "current_password": PW, "new_password": "sara chose another passphrase" });
+    assert_eq!(sara.call("POST", "/api/auth/password", Some(change)).await.0, StatusCode::NO_CONTENT);
+    sara.ok("POST", "/api/auth/totp/setup", None).await;
+}
+
+/// Review fixes of reverse and re-enter: a correction that needs approval waits for it with the purchase still in the
+/// books; responses carry the setting; a reversed purchase keeps its file and supplier link; imports take no
+/// reversal links and do not count reversed purchases as recorded.
+#[tokio::test]
+async fn reverse_and_reenter_with_approvals_and_imports() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let ceo_email = format!("rr-{run}@falcon.ae");
+    ceo.register("Aisha Owner", &ceo_email, PW).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
+    let rules = json!({ "enabled": true, "threshold_aed": "10000" });
+    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(rules)).await;
+    let mut acc = member(&app, &inbox, &mut ceo, &base, &format!("acc-{run}@falcon.ae"), "accountant").await;
+    let e = format!("{base}/expenses");
+    let error = |(status, err): (StatusCode, Value)| (status, err["error"].as_str().unwrap_or_default().to_string());
+    let refused = |code: &str| (StatusCode::CONFLICT, code.to_string());
+    let purchase = |net: &str, vat: &str, number: &str| {
+        json!({ "date": "2026-11-10", "supplier_name": "DEWA", "supplier_trn": "100111222333003", "document_number": number,
+                "description": "Electricity", "category": "utilities", "currency": "AED", "net_amount": net,
+                "vat_amount": vat, "treatment": "standard" })
+    };
+    let box9 = async |ceo: &mut Browser| {
+        let vat = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+        vat["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "9").unwrap()["vat"].clone()
+    };
+
+    // The create response carries the setting.
+    let p = ceo.ok("POST", &e, Some(purchase("1000", "50", "INV-1"))).await;
+    assert_eq!(p["adjusting_only"], true);
+    let p_id = p["id"].as_str().unwrap().to_string();
+
+    // An accountant's correction waits for approval, and the purchase stays in the books until it is approved.
+    let mut fixed = p.clone();
+    (fixed["net_amount"], fixed["vat_amount"]) = (json!("800"), json!("40"));
+    let correction = |fixed: &Value, version: &Value| json!({ "updated_at": version, "replacement": fixed });
+    let r = acc.ok("POST", &format!("{e}/{p_id}/reverse"), Some(correction(&fixed, &p["updated_at"]))).await;
+    assert_eq!(
+        (r["reversed"]["reversal"].clone(), r["replacement"]["approval"].as_str()),
+        (Value::Null, Some("pending"))
+    );
+    assert_eq!(r["replacement"]["corrects"], p_id.as_str());
+    let copy = r["replacement"]["id"].as_str().unwrap().to_string();
+    // A second correction of it (the first one, pending, holds the document number: confirmed as another).
+    let mut again = correction(&fixed, &p["updated_at"]);
+    again["replacement"]["allow_duplicate"] = json!(true);
+    let r2 = acc.ok("POST", &format!("{e}/{p_id}/reverse"), Some(again)).await;
+    let rival = r2["replacement"]["id"].as_str().unwrap().to_string();
+    assert_eq!(box9(&mut ceo).await, "50.00", "the purchase, not yet its correction");
+    // Rejected, the purchase stays; approved, the purchase is reversed with it.
+    ceo.ok("POST", &format!("{e}/{copy}/reject"), Some(json!({ "comment": "Check the meter" }))).await;
+    assert_eq!(ceo.ok("GET", &format!("{e}/{p_id}"), None).await["reversal"], Value::Null);
+    ceo.ok("POST", &format!("{e}/{copy}/approve"), Some(json!({}))).await;
+    let p = ceo.ok("GET", &format!("{e}/{p_id}"), None).await;
+    assert_eq!(p["reversal"]["replaced_by"], copy.as_str());
+    assert_eq!(box9(&mut ceo).await, "40.00", "the correction only");
+    let got = error(ceo.call("POST", &format!("{e}/{rival}/approve"), Some(json!({}))).await);
+    assert_eq!(got, refused("already_reversed"), "one purchase is corrected once");
+
+    // A reversed purchase keeps its file and its supplier link.
+    let file = json!({ "file": format!("data:application/pdf;base64,{}", "JVBERi0xLjQK") });
+    let got = error(ceo.call("PUT", &format!("{e}/{p_id}/attachment"), Some(file)).await);
+    assert_eq!(got, refused("already_reversed"));
+    let relink = json!({ "supplier_id": uuid::Uuid::now_v7() });
+    assert_eq!(
+        error(ceo.call("PUT", &format!("{e}/{p_id}/supplier"), Some(relink)).await),
+        refused("already_reversed")
+    );
+
+    // An owner's correction is posted at once, and the response carries the setting.
+    let q = ceo.ok("POST", &e, Some(purchase("300", "15", "INV-2"))).await;
+    let q_id = q["id"].as_str().unwrap();
+    let r = ceo.ok("POST", &format!("{e}/{q_id}/reverse"), Some(correction(&q, &q["updated_at"]))).await;
+    assert_eq!(
+        (r["replacement"]["approval"].clone(), r["replacement"]["adjusting_only"].clone()),
+        (Value::Null, json!(true))
+    );
+
+    // Imports: a reversed row stays out, `corrects` is dropped, a reversed purchase's document is not a duplicate.
+    let gone = ceo.ok("POST", &e, Some(purchase("200", "10", "INV-3"))).await;
+    ceo.ok("POST", &format!("{e}/{}/reverse", gone["id"].as_str().unwrap()), Some(json!({}))).await;
+    let mut reversed = purchase("100", "5", "INV-4");
+    reversed["reversal"] = json!({ "at": "2026-11-11T00:00:00Z", "by": uuid::Uuid::now_v7(), "replaced_by": null });
+    let mut linked = purchase("70", "3.50", "INV-5");
+    linked["corrects"] = json!(p_id);
+    let rows = json!({ "rows": [purchase("200", "10", "INV-3"), reversed, linked] });
+    let report = ceo.ok("POST", &format!("{base}/import/expenses"), Some(rows)).await;
+    assert_eq!((report["created"]["expenses"].as_u64(), report["skipped"].as_u64()), (Some(2), Some(1)), "{report}");
+    assert_eq!(report["duplicates"], json!([]), "{report}");
+    let list = ceo.ok("GET", &e, None).await;
+    let imported =
+        |n: &str| list.as_array().unwrap().iter().filter(|x| x["document_number"] == n).cloned().collect::<Vec<_>>();
+    assert!(imported("INV-4").is_empty(), "the reversed row is not imported");
+    assert_eq!((imported("INV-5").len(), imported("INV-5")[0]["corrects"].clone()), (1, Value::Null));
+    assert_eq!(imported("INV-3").iter().filter(|x| x["reversal"].is_null()).count(), 1, "entered again");
 }

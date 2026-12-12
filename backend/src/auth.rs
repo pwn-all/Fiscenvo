@@ -327,16 +327,18 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
         return Err(AppError::unauthorized("bad_signature"));
     }
     let mfa: bool = row.get("mfa");
-    if !mfa && !MFA_SETUP_PATHS.contains(&parts.uri.path()) {
+    // An owner or admin asked for a new password (`team::require_password_change`): nothing else until then, not
+    // even enrolling a second factor, which would outlive the change.
+    if row.get::<bool, _>("password_change_required") {
+        if !PASSWORD_CHANGE_PATHS.contains(&parts.uri.path()) {
+            return Err(password_change_required());
+        }
+    } else if !mfa && !MFA_SETUP_PATHS.contains(&parts.uri.path()) {
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
             "mfa_setup_required",
             "Set up a passkey or an authenticator app first",
         ));
-    }
-    // An owner or admin asked for a new password (`team::require_password_change`): nothing else until then.
-    if mfa && row.get::<bool, _>("password_change_required") && !PASSWORD_CHANGE_PATHS.contains(&parts.uri.path()) {
-        return Err(password_change_required());
     }
 
     let secret = crypto::decrypt_key(&skey, &session_aad(&id_hash), row.get::<Vec<u8>, _>("secret_enc").as_slice())

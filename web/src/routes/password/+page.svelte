@@ -20,7 +20,7 @@
 	onMount(async () => {
 		try {
 			const me = await loadMe();
-			if (!me.user.mfa || !me.user.password_change_required) return afterAuth();
+			if (!me.user.password_change_required) return afterAuth();
 		} catch (e) {
 			if (e instanceof ApiError && e.status === 401) return goto('/login', { replaceState: true });
 			error = errorText(e);

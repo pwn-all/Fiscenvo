@@ -353,9 +353,11 @@ async fn revoke(
 }
 
 /// Makes a member change their password at their next sign-in, e.g. after a suspected compromise (FTA checklist
-/// 2.14): their sessions end now, and until they choose a new password their sessions reach only the password
-/// change and sign-out and their API tokens nothing (`auth::authenticate`, `integrations::open_token`). The
-/// change itself re-wraps their key material as any password change does.
+/// 2.14). The password is the account's: their sessions end now, and until they choose a new password their
+/// sessions reach only the password change and sign-out (`auth::authenticate`). Their API tokens, connectors,
+/// messenger links and plugin grants lose this company for good, as when a member is revoked; those of other
+/// companies are those companies' admins' to judge (docs/SECURITY-MODEL.md "Passwords"). The change itself
+/// re-wraps their key material as any password change does.
 async fn require_password_change(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -376,8 +378,19 @@ async fn require_password_change(
         return Err(AppError::forbidden());
     }
     let mut tx = st.db.begin().await?;
+    // Locked first, as `revoke` does: a token the member grants this company meanwhile commits first, or waits.
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
     sqlx::query("UPDATE users SET password_change_required = true WHERE id = $1").bind(uid).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM sessions WHERE user_id = $1").bind(uid).execute(&mut *tx).await?;
+    sqlx::query(
+        "DELETE FROM token_company_keys WHERE company_id = $1 \
+         AND token_id IN (SELECT id FROM api_tokens WHERE user_id = $2)",
+    )
+    .bind(ctx.id)
+    .bind(uid)
+    .execute(&mut *tx)
+    .await?;
+    crate::integrations::drop_orphans(&mut tx).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "member.password_change_required", json!({ "user_id": uid, "role": role.as_str() })).await;
     Ok(StatusCode::NO_CONTENT)

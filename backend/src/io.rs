@@ -761,7 +761,12 @@ async fn import_expenses(
     // Pending and rejected expenses count too: importing a file twice before approval adds nothing.
     // shortcut: checked against the purchases read here, not under manual entry's `expense_documents` lock, so the
     // same document saved by hand during an import can slip through; re-check in the insert transaction if it matters.
-    let existing = expenses::load_range_all(&st, &ctx, None, None).await?;
+    // A reversed purchase is out of the books: its document can be entered again.
+    let existing: Vec<_> = expenses::load_range_all(&st, &ctx, None, None)
+        .await?
+        .into_iter()
+        .filter(|e| e.data.reversal.is_none())
+        .collect();
     let mut documents = Documents::default();
     for e in &existing {
         documents.add(&e.data, json!({ "date": e.data.date }));
@@ -777,13 +782,20 @@ async fn import_expenses(
             }
             Err(e) => Err(e),
         };
-        let (d, date) = match parsed {
+        let (mut d, date) = match parsed {
             Err(e) => {
                 report.error("expenses", i, e);
                 continue;
             }
             Ok(p) => p,
         };
+        // `reversal` and `corrects` are set by the server only (`expenses::reverse`); a reversed row (as exported) is
+        // out of the books, so it is not imported.
+        if d.reversal.take().is_some() {
+            report.skipped += 1;
+            continue;
+        }
+        d.corrects = None;
         if d.document_number.as_deref().is_some_and(|n| !n.trim().is_empty()) {
             // As in manual entry: the same supplier document on any date waits for the user's confirmation.
             let earlier = documents.find(&d).cloned();

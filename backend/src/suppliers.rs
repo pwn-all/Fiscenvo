@@ -483,6 +483,9 @@ async fn relink(
     let lease = locked(&st, &ctx).await?;
     let done = async {
         let e = crate::expenses::load_one(&st, &ctx, id).await?;
+        if e.data.reversal.is_some() {
+            return Err(crate::ledger::already_reversed("purchase"));
+        }
         // Only a profile of the bill's supplier (`link_to`): another would pay this bill to someone else.
         let mut chosen = crate::expenses::ExpenseData { supplier_id: Some(req.supplier_id), ..e.data.clone() };
         link_to(&load_all(&st, &ctx).await?, &mut chosen)?;
