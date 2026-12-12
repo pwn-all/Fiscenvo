@@ -1447,6 +1447,109 @@ async fn a_host_template_grants_the_one_shop_named_at_install() {
     assert_eq!((r[0]["error"].as_str(), r[1]["ok"]["status"].as_u64()), (Some("permission_denied"), Some(200)), "{r}");
 }
 
+/// `net:*` (a WooCommerce store on the merchant's own domain): granted as the one exact public host named
+/// at install, within the residency allow-list.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_site_template_grants_the_one_site_named_at_install() {
+    let Some(mut w) = world(|cfg| {
+        let fake = cfg.plugins.test_hosts[0].1;
+        for host in ["shop.example.com", "other.example.com", "far.example.net"] {
+            cfg.plugins.test_hosts.push((host.into(), fake));
+        }
+        cfg.residency_ae = true;
+        cfg.residency_hosts = vec!["shop.example.com".into(), "other.example.com".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let base = w.base.clone();
+    let mut m = probe("1.0.0", &["net:*"]);
+    m["permissions"][1]["required"] = json!(true);
+    let pkg = package(&m, PROBE, &TRUSTED);
+    let seen = w.owner.ok("POST", &format!("{base}/plugins/inspect"), Some(json!({ "package": pkg }))).await;
+    assert_eq!(seen["hosts"], json!(["*"]));
+    assert_eq!(
+        (seen["permissions"][1]["group"].as_str(), seen["permissions"][1]["risk"].as_str()),
+        (Some("internet"), Some("high"))
+    );
+    // Asked alone: no other site next to it.
+    let mut other = m.clone();
+    other["permissions"].as_array_mut().unwrap().push(json!({ "id": "net:api.example.com", "reason": "x" }));
+    let (_, err) = w
+        .owner
+        .call("POST", &format!("{base}/plugins/inspect"), Some(json!({ "package": package(&other, PROBE, &TRUSTED) })))
+        .await;
+    assert_eq!(err["fields"]["manifest.permissions"], "invalid", "{err}");
+
+    // The grant names one exact public host: no wildcard, IP address, port or local name, one site only.
+    let plugins = format!("{base}/plugins");
+    for (granted, code) in [
+        (json!(["ui.extend"]), "required_missing"),
+        (json!(["ui.extend", "net:*"]), "invalid"),
+        (json!(["ui.extend", "net:*.example.com"]), "invalid"),
+        (json!(["ui.extend", "net:127.0.0.1"]), "invalid"),
+        (json!(["ui.extend", "net:169.254.169.254"]), "invalid"),
+        (json!(["ui.extend", "net:localhost"]), "invalid"),
+        (json!(["ui.extend", "net:shop.internal"]), "invalid"),
+        (json!(["ui.extend", "net:Shop.example.com"]), "invalid"),
+        (json!(["ui.extend", "net:shop.example.com:8443"]), "invalid"),
+        (json!(["ui.extend", "net:shop.example.com", "net:other.example.com"]), "invalid"),
+        // A public host outside the residency allow-list.
+        (json!(["ui.extend", "net:far.example.net"]), "residency_blocked"),
+    ] {
+        let (status, err) = w.owner.call("POST", &plugins, Some(json!({ "package": pkg, "granted": granted }))).await;
+        assert_eq!(
+            (status, err["fields"]["granted"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+            "{granted}"
+        );
+    }
+    let id = w.install(&m, PROBE, &TRUSTED, &["ui.extend", "net:shop.example.com"]).await;
+    let i = w.owner.ok("GET", &format!("{plugins}/{id}"), None).await;
+    assert_eq!((i["granted"].clone(), i["pending"].clone()), (json!(["ui.extend", "net:shop.example.com"]), json!([])));
+
+    // Only that host can be called.
+    let calls = json!([
+        { "fn": "http", "arg": { "url": "https://shop.example.com/api/time/current/zone" } },
+        { "fn": "http", "arg": { "url": "https://other.example.com/api/time/current/zone" } },
+        { "fn": "http", "arg": { "url": "https://www.shop.example.com/api/time/current/zone" } },
+        { "fn": "http", "arg": { "url": "https://example.com/api/time/current/zone" } },
+        { "fn": "http", "arg": { "url": "https://127.0.0.1/api/time/current/zone" } }
+    ]);
+    w.script(&id, calls).await;
+    let mut owner = w.owner.clone();
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!(r[0]["ok"]["status"], 200, "{r}");
+    for (n, denied) in r.as_array().unwrap().iter().enumerate().skip(1) {
+        assert_eq!(denied["error"], "permission_denied", "call {n}: {r}");
+    }
+
+    // Changing the site is a new grant under the same consent rules.
+    let mut admin = w.member("admin").await;
+    let moved = admin
+        .ok(
+            "PUT",
+            &format!("{plugins}/{id}/permissions"),
+            Some(json!({ "granted": ["ui.extend", "net:other.example.com"] })),
+        )
+        .await;
+    assert_eq!(moved["granted"], json!(["ui.extend", "net:other.example.com"]));
+    let (status, err) = admin
+        .call(
+            "PUT",
+            &format!("{plugins}/{id}/permissions"),
+            Some(json!({ "granted": ["ui.extend", "net:far.example.net"] })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["granted"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("residency_blocked"))
+    );
+    let (_, r) = w.results(&mut owner, &id, false).await;
+    assert_eq!((r[0]["error"].as_str(), r[1]["ok"]["status"].as_u64()), (Some("permission_denied"), Some(200)), "{r}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sales_write_makes_credit_note_drafts_but_never_issues_them() {
     let Some(mut w) = world(|_| {}).await else { return };

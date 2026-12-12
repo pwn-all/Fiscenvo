@@ -304,12 +304,13 @@ pub fn chart(s: &LedgerSettings) -> Vec<Account> {
     all
 }
 
-/// The chart with the company's own bank accounts (1011… from the bank module) in it.
+/// The chart with the company's own bank accounts (1011… from the bank module) and credit cards (2020…) in it.
 pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettings) -> AppResult<Vec<Account>> {
     let mut all = chart(s);
     for (code, name) in crate::bank::ledger_codes(st, ctx).await? {
         if !all.iter().any(|a| a.code == code) {
-            all.push(Account { code, name, kind: AccountType::Asset, custom: false });
+            // A credit card's code (2020–2049) is a liability.
+            all.push(Account { kind: kind_by_code(&code), code, name, custom: false });
         }
     }
     all.sort_by(|a, b| a.code.cmp(&b.code));

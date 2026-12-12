@@ -305,7 +305,84 @@ Configure in **Settings → E-invoicing** (owner/admin). Credentials are encrypt
 | -------- | --- |
 | `none` | Default. XML can still be downloaded and uploaded manually to any ASP portal. |
 | `sandbox` | Built-in simulator: marks documents as accepted without transmitting anything. For demos and training. |
+| `acube` | Native adapter for [A-Cube](#a-cube-acube) (accredited ASP). |
+| `flick` | Native adapter for [Flick Network](#flick-network-flick) (accredited ASP). |
 | `http` | Generic bridge protocol below. Implement it in a thin adapter in front of your ASP's API, or ask the ASP to support it. |
+
+The secret (API key or password) is write-only. It stays only with the provider, URL and account it was
+saved for: changing any of them needs the secret again. **Test connection** (owner/admin,
+`POST /api/companies/{cid}/einvoicing/test`) signs in with the saved credentials and reads the account;
+nothing is sent. Every adapter goes through the same outgoing-request guard as the bridge: public `https`
+hosts only (unless `ALLOW_INSECURE_ASP`), no redirects, a 30-second timeout, the data-residency allowlist,
+and secrets never in logs or error messages.
+
+Native adapters send the PINT AE XML Fiscenvo generates as is. A provider's answer becomes our state like
+this: a refusal by its XML schema or PINT AE Schematron check → *rejected* with its reasons (fix, then
+submit again); a final failure → *failed*; the buyer's ASP accepting it → *accepted*; anything still in
+progress → *submitted* (use **Refresh**). Errors that say nothing about the document (sign-in refused,
+provider down, an answer lost on the way) change nothing and show `424 asp_error`; submitting again is
+safe, as each adapter says below.
+
+### A-Cube (`acube`)
+
+[A-Cube](https://docs.acubeapi.com/documentation/gov-ae/) is on the MoF list as Platform ACube Technologies
+LLC (A-Cube). Its UAE API is public ([OpenAPI](https://docs.acubeapi.com/openapi/gov-ae-api.json)) and has a
+free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandbox).
+
+- **Settings**: environment (production `https://ae.api.acubeapi.com` or sandbox
+  `https://ae-sandbox.api.acubeapi.com`), the A-Cube account email and password. Onboard the company (its
+  TIN) in A-Cube first; a [sub-account](https://docs.acubeapi.com/documentation/gov-ae/legal-entities/sub-accounts)
+  that sees only this company limits what the password can reach.
+- **Sign-in**: `POST https://common.api.acubeapi.com/login` with the email, password and environment returns a
+  24-hour JWT ([authentication](https://docs.acubeapi.com/documentation/common/authentication)). Fiscenvo
+  signs in on each submit or refresh and keeps no token.
+- **Submit**: `POST /invoices` (or `/credit-notes` for a credit note) with the XML. A-Cube has no
+  idempotency key, so Fiscenvo first lists the issuer's latest 100 outgoing documents
+  (`GET /invoices?direction=outgoing&tin=…`) and takes the one with the same number instead of sending it
+  twice.
+- **Status**: `GET /invoices/{uuid}` (then `/credit-notes/{uuid}`). Per A-Cube's
+  [lifecycle](https://docs.acubeapi.com/documentation/gov-ae/documents/lifecycle), `accepted` and `rejected`
+  (the buyer's ASP's answer) are final; A-Cube retries `sending_failed` and `delivery_failed` itself, so they
+  stay *submitted*. `400`/`422` on submit → *rejected* with the violations.
+- **Terms**: A-Cube publishes no API terms that restrict client software; its
+  [partner programme](https://www.acubeapi.com/en/partners) and [privacy policy](https://www.iubenda.com/privacy-policy/43171605)
+  are public. Pricing for production is by agreement with A-Cube.
+
+### Flick Network (`flick`)
+
+[Flick](https://docs.flick.network/global-einvoicing/uae-einvoicing) is on the MoF list as Flick Network
+L.L.C. Its UAE API is public
+([reference](https://developer.flick.network/api-references/regional/uae/reference),
+[OpenAPI](https://developer.flick.network/openapi-files/regional/uae-api-references.yaml)).
+
+- **Settings**: the API URL Flick assigns to the account (the OpenAPI file says "the one shared with you";
+  the documented sandbox is `https://sb-ae-api.flick.network`), the company's participant id (a UUID) and an
+  API key (`flick_ae…`) that may act for it.
+- **Submit**: `POST /v1/participants/{participant}/documents/native?no_error=true` with the XML and the key in
+  `X-Flick-Auth-Key`. Flick refuses a number it already holds; with `no_error` it answers `200` with that
+  document instead, so a retry after a lost answer records the original and never files twice.
+- **Status**: `GET /v1/participants/{participant}/documents/{id}`. `completed` → *accepted*; `failed` →
+  *failed* once the FTA-reporting or delivery track has settled without success (until then Flick is
+  retrying, so it stays *submitted*); the first live errors are shown. `400` on submit → *rejected* with the
+  rule ids.
+- **Test**: `GET /v1/participants/{participant}`.
+- **Terms**: Flick's [terms and conditions](https://www.flick.network/en/terms-and-conditions) (updated
+  23 October 2024) say nothing about the API; they forbid reproducing or reverse engineering Flick's own
+  software, which a client of its published API does not do.
+
+### Providers without an adapter (checked 12 December 2026)
+
+| Provider | On the [MoF list](https://mof.gov.ae/en/about-us/initiatives/einvoicing/einvoicing-accredited-service-providers-asps/) | Why there is no native adapter |
+| -------- | --- | --- |
+| Avalara | Yes (Avalara Gulf Technologies LLC) | Docs are public ([E-Invoicing API](https://developer.avalara.com/products/e-invoicing/)), but the [Site Terms](https://legal.avalara.com/#siteterms) "Developer Tools" clause forbids using them "to build or provide a competitive product or service" (Fiscenvo itself generates PINT AE and prepares VAT returns) and puts conditions on open-source licensing; the sandbox needs a Technology Partner or Not-for-Resale agreement ([sandbox access](https://developer.avalara.com/products/e-invoicing/integration-guides/elr/tlh8792062576116/)); the UAE mandate id is not in the public docs. |
+| Pagero | Yes (Pagero Gulf FZ-LLC) | Docs are public ([REST APIs](https://pagero.github.io/partners/apis/)), but REST access is "only recommended for partners" with client credentials Pagero issues per partner ([guidelines](https://pagero.github.io/partners/partner-integration-guidelines/)); the HTTPS channel needs a setup ordered from Pagero ([HTTPS](https://pagero.github.io/communication/advanced/https/)). No public terms for third-party clients. |
+| EDICOM | Yes (EDICOM Middle East Services) | No public API documentation for the UAE service. |
+| Comarch | Yes (Comarch Middle East FZ LLC) | No public API documentation ([UAE page](https://www.comarch.com/trade-and-services/data-management/e-invoicing/e-invoicing-in-uae/)). |
+| TronStride (Aigentrix) | Yes (TronStride FZC) | Docs are public ([API](https://tronstride.com/api-docs/)), but the answer of the raw-XML endpoint is not documented (the sample is the invoice itself), it has no idempotency for raw XML, and no terms are published. |
+| Storecove | No | Not on the MoF list. |
+| Sovos | No | Not on the MoF list; UAE details are in gated docs ([UAE guide](https://docs.sovos.com/en/e-invoicing/compliance-network-implementation-guide/united-arab-emirates/about-compliance-in-united-arab-emirates)). |
+
+Every other ASP works through the `http` bridge.
 
 ### Bridge protocol (`http` provider)
 
@@ -335,8 +412,8 @@ Both return JSON:
   changes; the user sees the error (`424 asp_error`) and can retry. The `Idempotency-Key` makes retries safe.
   A document recorded as submitted without a reference (older versions) can be submitted again.
 
-Native adapters for specific ASPs are welcome as contributions: implement them in
-[`backend/src/asp.rs`](../backend/src/asp.rs).
+More native adapters are welcome as contributions, for ASPs whose API documentation is public and whose
+terms allow a published client: implement them in [`backend/src/asp.rs`](../backend/src/asp.rs).
 
 ## Field mapping (selection)
 

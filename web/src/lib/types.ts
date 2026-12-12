@@ -361,7 +361,7 @@ export type VatReport = {
 	};
 };
 
-export type EinvoicingSettings = { provider: 'none' | 'sandbox' | 'http'; endpoint_url?: string; has_api_key: boolean };
+export type EinvoicingSettings = { provider: 'none' | 'sandbox' | 'http' | 'acube' | 'flick'; endpoint_url?: string | null; account?: string | null; has_api_key: boolean };
 
 // Phase 2 ------------------------------------------------------------------------------
 

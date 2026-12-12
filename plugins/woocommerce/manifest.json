@@ -1,0 +1,40 @@
+{
+  "id": "ae.fiscenvo.woocommerce",
+  "name": "Fiscenvo Sync for WooCommerce",
+  "version": "1.0.0",
+  "publisher": { "name": "Fiscenvo", "key": "" },
+  "description": {
+    "en": "Books each paid WooCommerce order once as a draft invoice, with the 5% UAE VAT worked out from what the buyer paid. Refunds become draft credit notes. Can also issue the invoices.",
+    "ar": "تسجّل كل طلب مدفوع في WooCommerce مرة واحدة كمسودة فاتورة، مع احتساب ضريبة القيمة المضافة الإماراتية 5% مما دفعه المشتري. تتحول المبالغ المستردة إلى مسودات إشعارات دائنة. ويمكنها أيضًا إصدار الفواتير."
+  },
+  "permissions": [
+    { "id": "net:*", "required": true, "reason": "Your store's REST API (https://your-store.example/wp-json/wc/v3): the paid orders and their refunds. You name your store's site at install; only that site can be called" },
+    { "id": "customers.read", "required": true, "reason": "Finds the customer you chose to bill the store's sales to" },
+    { "id": "sales.write", "required": true, "reason": "Creates a draft invoice for each paid order and a draft credit note for each refund" },
+    { "id": "crm.write", "required": true, "reason": "Adds a task for orders to book by hand and for refunds it cannot credit itself" },
+    { "id": "secrets.store", "required": true, "reason": "Keeps the REST API consumer key and secret, and the webhook secret" },
+    { "id": "ui.extend", "required": true, "reason": "Adds the Sync WooCommerce orders button and a widget with the last run to the dashboard" },
+    { "id": "jobs.background", "required": false, "reason": "Syncs every 30 minutes while nobody is signed in" },
+    { "id": "webhooks.receive", "required": false, "reason": "Syncs as soon as WooCommerce reports a changed order (Order updated webhook)" },
+    { "id": "sales.issue", "required": false, "reason": "Issues the drafts (numbered, final) when you switch on Issue invoices" }
+  ],
+  "settings": [
+    { "key": "store_url", "type": "string", "label": { "en": "Store URL: the site allowed at install (https://your-store.example)", "ar": "عنوان المتجر: الموقع المسموح به عند التثبيت (https://your-store.example)" } },
+    { "key": "consumer_key", "type": "secret", "label": { "en": "REST API consumer key (ck_…, Read access)", "ar": "مفتاح المستهلك لواجهة REST API (ck_…، صلاحية القراءة)" } },
+    { "key": "consumer_secret", "type": "secret", "label": { "en": "REST API consumer secret (cs_…)", "ar": "سر المستهلك لواجهة REST API (cs_…)" } },
+    { "key": "webhook_secret", "type": "secret", "label": { "en": "Webhook secret (only for the optional webhook)", "ar": "سر الـ Webhook (للـ Webhook الاختياري فقط)" } },
+    { "key": "customer", "type": "string", "label": { "en": "Customer to bill (its exact name)", "ar": "العميل الذي تصدر له الفواتير (اسمه بالضبط)" } },
+    { "key": "start_date", "type": "string", "label": { "en": "Import orders from (YYYY-MM-DD)", "ar": "استيراد الطلبات اعتبارًا من (YYYY-MM-DD)" } },
+    { "key": "hs_code", "type": "string", "label": { "en": "Default HS code for goods", "ar": "رمز النظام المنسق (HS) الافتراضي للسلع" } },
+    { "key": "not_vat_registered", "type": "boolean", "label": { "en": "Not registered for VAT (no VAT on the invoices)", "ar": "غير مسجّل في ضريبة القيمة المضافة (فواتير بلا ضريبة)" } },
+    { "key": "issue", "type": "boolean", "label": { "en": "Issue invoices (numbered, final)", "ar": "إصدار الفواتير (مرقّمة ونهائية)" } }
+  ],
+  "actions": [
+    { "id": "sync", "context": "dashboard", "label": { "en": "Sync WooCommerce orders", "ar": "مزامنة طلبات WooCommerce" } }
+  ],
+  "schedules": [{ "id": "sync", "every_minutes": 30 }],
+  "webhooks": ["order_updated"],
+  "widgets": [
+    { "id": "status", "title": { "en": "WooCommerce orders", "ar": "طلبات WooCommerce" } }
+  ]
+}

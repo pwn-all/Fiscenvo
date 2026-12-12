@@ -1,0 +1,215 @@
+# Suppliers: profiles, supplier portal and supplier payments
+
+Purchases → **Suppliers** lists the suppliers of your purchase orders and purchases. Opening one makes its
+**profile**: name, TRN, email, country and its bank details (IBAN, BIC). Orders and purchases keep their own
+copy of the supplier, as before; a profile is found for them by TRN, else by name (the rule incoming
+e-invoices use, [INBOUND.md](INBOUND.md)). A supplier has one profile: creating it again returns the existing
+one.
+
+Bank details are where supplier payments go. **Replacing** an IBAN or BIC already on file needs an admin (an
+accountant may add them), because "our bank details changed" is the classic supplier-payment fraud; every
+change is audited (`supplier.updated` with `bank_details_changed`, ids only).
+
+## Supplier portal
+
+One private link per supplier, the customer portal's design ([PORTAL.md](PORTAL.md)): the supplier opens it
+without an account and sees, in English or Arabic, on a phone or a desktop:
+
+- the **purchase orders** you sent it (not drafts), with their lines and totals, to **acknowledge** or
+  **reject** once each, with an optional note (a delivery date, a reason);
+- its **bills** (approved purchases from it) with their payment state: unpaid (with the due date), payment in
+  progress (in a batch sent to the bank) or paid (with the date);
+- **remittance advice** of the payment batches that paid it: reference, requested date, amount and the
+  invoices each payment covers;
+- **Send invoice** on an open order (sent, partly or fully received, not billed): a PDF or a PINT AE XML
+  invoice, at most 5 MB (XML 2 MB).
+
+On the supplier's profile (owners, admins and accountants): create the link (30 or 90 days, 1 year or until
+revoked), email it (bilingual, to the profile's email), copy, update or revoke it.
+
+### Where the answers and invoices go
+
+- **An answer** is recorded at once (the page shows it) and written into the purchase order (decision, time
+  and note) by the next member request: opening the order or the orders list, or the automation run. The
+  order page shows "Acknowledged by the supplier" or "Rejected by the supplier" with the note.
+- **An invoice** lands in the **purchases inbox**, never in the books: an XML invoice among the incoming
+  e-invoices (Purchases → Incoming, marked "From the supplier portal"), checked like any other and offered to
+  bill the order the supplier named; a PDF in the document inbox (Purchases → Documents, "uploaded by" the
+  supplier), to read with AI or by hand. A member converts it into an expense through those existing paths,
+  and expense approvals apply as usual ([PURCHASING.md](PURCHASING.md)). Uploads move when a member next opens
+  the incoming e-invoices, deletes the supplier, or runs automation (every time the app is opened).
+
+### How it stays zero-knowledge
+
+- The page is encrypted with the link key exactly like the customer portal (snapshot AAD
+  `supplier-portal:{id}`, `X-Portal-Proof` header, only the proof's hash stored, `404` for an unknown id or a
+  wrong proof, `410 portal_gone` when revoked or expired, rate limits, `no-store`, `noindex`).
+- What the supplier **sends** cannot be encrypted with the link key by the server (it does not hold it). Each
+  link therefore has its own X25519 key pair: the server checks the file (a PDF by its signature, XML must parse
+  as a UBL invoice or credit note; anything else is refused and never stored) and seals it at once to the link's
+  public key (`crypto::seal`, AAD `supplier-upload:{company}:{id}`); a note is sealed the same way. The secret
+  key is sealed with the company key (`supplier_portals.upload_secret_enc`, re-encrypted by key rotation), so
+  only a member's request opens them, re-encrypts them with the company key in the inbox and drops the sealed
+  copy, in one transaction (`FOR UPDATE SKIP LOCKED`: each upload lands once).
+- **No enumeration.** A page is built only from orders, bills and payments of that supplier (TRN, else name).
+  A supplier answers only an order that was open for it at the last update, is still sent or being received and
+  is the version on its page (`409 order_changed` after any change: the page reloads), once
+  (`409 order_closed`). It sends invoices only against its own open orders (`409 order_closed`), at most 30 a
+  day per link.
+- **Audit** (ids only): `supplier_portal.created`, `.emailed`, `.revoked`, `.viewed` (hourly),
+  `.order_answered` and `.invoice_uploaded` with the visitor's IP, `.invoice_received` when it lands.
+
+The page is a snapshot, updated when an order is sent or marked sent, when a payment batch is sent or
+cancelled, with **Update**, and for every live link in `POST /automation/run`. Answers and invoices do not
+wait for an update.
+
+## Paying suppliers
+
+Purchases → **Supplier payments**. A **bill** is an approved purchase that is still owed:
+
+- entered as *paid later* with a payment date (its due date) today or later, or
+- an open bill brought over from another app ([MIGRATION.md](MIGRATION.md)).
+
+Purchases paid in cash, by card, by an employee or from a marketplace payout are paid already; supplier credit
+notes are not netted (pay the net by hand, or leave the credit for the next bill). A bill appears with its due
+date and the amount owed to the supplier (net plus VAT; reverse-charge VAT is owed to the FTA, not paid to the
+supplier).
+
+### A batch, step by step
+
+1. **Account**: the bank account to pay from (not a credit card; it needs its IBAN, and its BIC if the bank
+   wants one in the file), the payment date (today to one year ahead) and "bills due by".
+2. **Bills**: the owed bills in the account's currency due by that date. A bill can be picked when its
+   supplier's profile has an IBAN (otherwise "Add bank details" opens the supplier); bills already in a batch
+   show it and cannot be picked twice (one live batch per bill, enforced by the database).
+3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`).
+
+**Maker-checker.** The owner sets an amount (Payment rules, AED). A batch whose total in AED is above it waits
+for a **second approval** by an admin or the owner other than the member who made it (`409 own_batch`); no bank
+file is made before that. Without an amount, batches are approved when made. Only the owner sets or changes
+the amount; admins set the CSV layout.
+
+**Files** (approved, sent or paid batches; before the first send each bill is checked again and a changed or
+deleted bill refuses the file, `409 batch_changed`: cancel the batch and make a new one):
+
+- **ISO 20022 `pain.001.001.03`** (customer credit transfer initiation), the version UAE banks' file upload
+  and host-to-host channels commonly take: one payment information block with **batch booking** (one debit on
+  the statement for the batch), one transfer per supplier account (bills of one supplier are paid together),
+  the supplier's invoice numbers as unstructured remittance information (140 characters), `ChrgBr SHAR`, the
+  debtor agent's BIC or `NOTPROVIDED`, the creditor agent only where the supplier's BIC is known. Names and
+  references are cut to the schema's lengths and XML-escaped. The generator is tested against the official
+  ISO 20022 schema (`PAIN001_XSD=…/pain.001.001.03.xsd cargo test pain001`, with `xmllint`) and, without it,
+  by its structure.
+- **CSV** in the bank's own layout: Payment rules → CSV layout sets the separator, a header row and the
+  columns in order, each one of: supplier name, IBAN, BIC, country, TRN, amount (two decimals, a dot), currency,
+  payment date (YYYY-MM-DD), payment reference, invoice numbers (text or list), our name, IBAN or BIC, batch
+  number, supplier email, or a **fixed text** (for a purpose or product code the bank requires on every row).
+  Cells are quoted and spreadsheet formulas neutralised.
+
+**Sent.** Upload the file in your online banking, then **Mark sent**: the bills show *payment in progress*
+(also on the supplier's portal) until the bank line is reconciled. **Email remittance advice** sends each
+supplier with an email on its profile what the batch pays it, bill by bill (bilingual by default; needs SMTP).
+A batch the bank has not paid can be **cancelled**; its bills can be batched again.
+
+**Reconciliation** ([BANK.md](BANK.md#reconciliation)). When the statement shows the batch's debit, the bank
+line suggests the batch (exact total, near its date, its number in the text) and matching it pays **each bill
+from that account on the line's date**: the bill's payment date and bank account are set, so the ledger moves
+it out of 2000 Accounts payable on the day the money left, from the right bank account. A bank that lists each
+transfer separately: match each line to the bills it paid (each for what the batch pays it). When all its
+bills are matched the batch is **paid**; undoing a match restores each bill's planned payment date and the
+batch is sent again. A bill in a batch waiting for its approval cannot be matched (`422 links:
+in_payment_batch`), nor from another account (`wrong_account`), nor for another amount
+(`bill_amount_mismatch`). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).
+
+**Audit** (ids and counts only): `payment_batch.created`, `.approved`, `.exported` (with the format), `.sent`,
+`.remittance_emailed`, `.cancelled`, `.paid`, `.unpaid`, `.settings_changed`.
+
+**Assistant and MCP.** `list_bills_to_pay` and `list_payment_batches` (read), `create_payment_batch` (write:
+it pays nothing; approving, the file and sending stay with people in the app).
+
+### Judgement calls
+
+- The UAE has no single bank file standard; `pain.001.001.03` is the version the UAE's large banks publish for
+  corporate file uploads, and the CSV layout covers the rest. Banks may also require Latin characters only and
+  purpose-of-payment codes for UAEFTS transfers: keep supplier names in English on their profiles and add the
+  code as a fixed CSV column; the pain.001 file carries no purpose code.
+- Payment batches are records, not payments: the app never moves money and the books change only when the bank
+  line is matched.
+
+## Credit cards
+
+See [BANK.md](BANK.md#credit-cards).
+
+## API
+
+Supplier profiles (viewer reads, accountant writes; replacing bank details: admin):
+
+| Method | Path | Body | Returns |
+| ------ | ---- | ---- | ------- |
+| GET | `/api/companies/:cid/suppliers` | – | profiles and suppliers of orders and purchases without one (`id: null`), `{ id, name, trn, email, country, iban, bic, portal }[]` |
+| POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic? }` | `201` profile, or `200` the existing profile of that supplier |
+| GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (bills with `state`, `due_date`, `paid_at`, `batch`) |
+| PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204` |
+
+Supplier portal (owner, admin, accountant; tokens need `full` to email or revoke):
+
+| Method | Path | Body | Returns |
+| ------ | ---- | ---- | ------- |
+| GET | `/api/companies/:cid/suppliers/:id/portal` | – | `{ portal \| null, email_enabled }` |
+| POST | `/api/companies/:cid/suppliers/:id/portal` | `{ expires_days? }` | `Portal` (as the customer portal) |
+| DELETE | `/api/companies/:cid/suppliers/:id/portal` | – | `204` |
+| POST | `/api/companies/:cid/suppliers/:id/portal/email` | `{ to?, cc?, subject?, message?, language? }` | `{ ok, to, portal }` |
+
+Public (header `X-Portal-Proof`):
+
+| Method | Path | Returns |
+| ------ | ---- | ------- |
+| GET | `/api/supplier-portal/:id` | `{ nonce, data, expires_at, refreshed_at, answers: { po_id, decision, at }[], uploads: { id, po_id, kind, at, received }[] }` |
+| POST | `/api/supplier-portal/:id/orders/:po` | `{ decision: "accepted" \| "rejected", version, note? }` → `{ po_id, decision }`; `409 order_changed \| order_closed` |
+| POST | `/api/supplier-portal/:id/invoices` | `{ po_id, filename, file }` (a data URL) → `202 { id, status: "received" }`; `422 file: invalid \| invalid_type \| invalid_document \| too_large`, `409 order_closed` |
+
+The decrypted page: `{ v: 1, generated_at, logo, buyer: { name, legal_name_ar, trn, email, phone, website,
+brand_color }, supplier: { name }, orders: { id, number, status, issue_date, expected_date, currency, net, vat,
+total, notes, lines: { description, quantity, unit_code, unit_price, tax_category }[], answer, version }[],
+bills: { id, number, date, due_date, currency, amount, state: "unpaid" | "in_progress" | "paid", paid_at }[],
+remittances: { number, reference, execution_date, sent_at, currency, amount, status, bills: { number, date,
+amount }[] }[] }`.
+
+Payment batches (viewer reads; accountant makes, sends and cancels; admin approves and sets the CSV layout;
+owner sets the approval amount; the bank area must be visible; tokens need `full` to approve, email or change
+the rules):
+
+| Method | Path | Body | Returns |
+| ------ | ---- | ---- | ------- |
+| GET | `/api/companies/:cid/payment-batches` | – | `{ batches: Batch[], settings }` |
+| GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id`, `iban`, `ready`) |
+| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note? }` | `201 Batch` with `items`; `422 expense_ids.N: no_iban \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
+| GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
+| POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
+| GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban` |
+| POST | `/api/companies/:cid/payment-batches/:id/mark-sent` | – | `Batch` |
+| POST | `/api/companies/:cid/payment-batches/:id/email` | `{ language? }` | `{ sent, skipped, failed }` |
+| POST | `/api/companies/:cid/payment-batches/:id/cancel` | – | `Batch`; `409 batch_paid` |
+| GET / PUT | `/api/companies/:cid/payment-batches/settings` | `{ approval_threshold_aed?, csv: { delimiter, header, columns: { header, field, value? }[] } }` | settings |
+
+`Batch`: `{ id, number, status: "pending" | "approved" | "sent" | "paid" | "cancelled", account_id,
+account_name, currency, total, total_aed, bills, suppliers, execution_date, note, created_by_name,
+approved_by_name, approved_at, sent_at, remitted_at, created_at, can_approve }`. Bank lines match a batch with
+`{ links: [{ kind: "batch", id }] }`.
+
+`POST /automation/run` reports `supplier_portal: { answers, invoices, refreshed }`.
+
+## Storage and backup
+
+`suppliers`, `payment_batches` (+ `payment_batch_items`, plaintext ids for the one-live-batch rule) and
+`payment_batch_settings` are sealed with the company key and in the full backup. Portal links, answers and
+sealed uploads are not ([BACKUP.md](BACKUP.md)): applied answers are in the purchase orders and opened uploads
+in the inbox.
+
+## Limitations
+
+- Supplier credit notes are not netted in a batch, and a bill is paid in full (no part payments).
+- A PDF invoice from the portal is not linked to its order once in the document inbox; bill the order from the
+  order page (an XML invoice offers it).
+- The portal page is a snapshot (see above); a supplier's answer reaches the order on the next member request.
+- pain.001 carries no purpose-of-payment code; use the CSV layout's fixed column where the bank requires one.

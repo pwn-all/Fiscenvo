@@ -89,6 +89,10 @@ replaces the stored one.
 | `POST /v1/balances` | `{ provider, connection, account }` | `{ current, available?, currency, as_of, connection? }` |
 | `POST /v1/connections/revoke` | `{ provider, connection }` | `{ ok: true }` |
 
+`type` is free text shown when mapping; a bridge that reports a credit card account sends `type: "card"` and its
+lines signed like any account's (a purchase negative, a payment to the card positive), and the user maps it to
+a credit card account in the app ([BANK.md](BANK.md#credit-cards)). Nothing else changes in the protocol.
+
 For a redirect provider, Fiscenvo sends `redirect_uri` = `PUBLIC_URL/bank-feeds/callback` and a `state`;
 the bank's consent page must send the user back there with `state` and its own parameters, which are
 passed to `complete` as `callback`.

@@ -209,6 +209,18 @@ pub struct PoDoc {
     pub sent_at: Option<String>,
     pub sent_to: Vec<String>,
     pub created_by: Option<String>,
+    /// The supplier's answer in its portal (docs/SUPPLIERS.md), written in by the next member request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supplier_ack: Option<SupplierAck>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct SupplierAck {
+    /// "accepted" or "rejected".
+    pub decision: String,
+    pub at: String,
+    pub note: Option<String>,
 }
 
 impl PoInput {
@@ -366,6 +378,7 @@ impl Po {
             "supplier_name": self.doc.input.supplier.name, "supplier_trn": self.doc.input.supplier.trn,
             "issue_date": self.doc.input.issue_date, "expected_date": self.doc.input.expected_date,
             "currency": self.doc.input.currency, "total": t.total, "total_aed": t.total_aed,
+            "supplier_ack": self.doc.supplier_ack.as_ref().map(|a| &a.decision),
             "created_at": rfc3339(self.created_at),
         })
     }
@@ -417,7 +430,7 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Po> {
     decode(ctx, &r)
 }
 
-async fn save(st: &AppState, ctx: &CompanyCtx, po: &mut Po) -> AppResult<()> {
+pub(crate) async fn save(st: &AppState, ctx: &CompanyCtx, po: &mut Po) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     save_in(&mut tx, ctx, po).await?;
     tx.commit().await?;
@@ -494,6 +507,7 @@ pub async fn create_po(st: &AppState, ctx: &CompanyCtx, input: PoInput) -> AppRe
 // ---------------------------------------------------------------------------
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    crate::supplier_portal::apply_answers(&st, &ctx).await?; // suppliers' answers from their portal
     Ok(Json(load_all(&st, &ctx).await?.iter().map(Po::summary).collect()))
 }
 
@@ -507,6 +521,7 @@ async fn read(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
+    crate::supplier_portal::apply_answers(&st, &ctx).await?;
     Ok(Json(load(&st, &ctx, id).await?.to_json()))
 }
 
@@ -652,6 +667,7 @@ async fn mark_sent(
     po.doc.sent_at.get_or_insert_with(now);
     save(&st, &ctx, &mut po).await?;
     ctx.audit(&st.db, "purchase_order.marked_sent", json!({ "purchase_order_id": id })).await;
+    crate::supplier_portal::touch_supplier(&st, &ctx, &po.doc.input.supplier).await; // to acknowledge in its portal
     Ok(Json(po.to_json()))
 }
 
@@ -775,6 +791,7 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
     save(st, ctx, &mut po).await?;
     let data = json!({ "object": "purchase_order", "id": po.id, "number": po.number, "status": po.status });
     crate::webhooks::emit(st, ctx.id, "purchase_order.sent", data).await;
+    crate::supplier_portal::touch_supplier(st, ctx, &po.doc.input.supplier).await;
     Ok(po)
 }
 
@@ -1049,10 +1066,15 @@ pub async fn match_for(
     Ok(best.map(|(_, p)| json!({ "id": p.id, "number": p.number, "total": p.doc.totals().total, "status": p.status })))
 }
 
-/// Suppliers seen on orders and purchases, for the order form (no separate supplier list).
+/// Suppliers seen on orders and purchases, for the order form.
 async fn suppliers(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    Ok(Json(known_suppliers(&st, &ctx).await?.into_iter().take(500).map(|s| json!(s)).collect()))
+}
+
+/// Suppliers seen on orders and purchases, by name (supplier profiles add bank details: `suppliers.rs`).
+pub async fn known_suppliers(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Supplier>> {
     let mut by_key: BTreeMap<String, Supplier> = BTreeMap::new();
-    for e in expenses::load_range(&st, &ctx, None, None).await? {
+    for e in expenses::load_range(st, ctx, None, None).await? {
         let key = e.data.supplier_trn.clone().unwrap_or_else(|| e.data.supplier_name.to_lowercase());
         by_key.entry(key).or_insert_with(|| Supplier {
             name: e.data.supplier_name.clone(),
@@ -1062,13 +1084,13 @@ async fn suppliers(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
         });
     }
     // Orders are newer and carry emails: they win.
-    for p in load_all(&st, &ctx).await?.into_iter().rev() {
+    for p in load_all(st, ctx).await?.into_iter().rev() {
         let s = p.doc.input.supplier;
         by_key.insert(s.key(), s);
     }
     let mut list: Vec<Supplier> = by_key.into_values().collect();
     list.sort_by_key(|s| s.name.to_lowercase());
-    Ok(Json(list.into_iter().take(500).map(|s| json!(s)).collect()))
+    Ok(list)
 }
 
 // ---------------------------------------------------------------------------

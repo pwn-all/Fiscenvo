@@ -90,7 +90,7 @@ export const en = {
 	// Import
 	'bank.step_file': 'File',
 	'bank.step_check': 'Check',
-	'bank.file_hint': 'CSV export, MT940 (.sta, .940) or ISO 20022 CAMT.053 (.xml) from your online banking.',
+	'bank.file_hint': 'CSV export, MT940 (.sta, .940), ISO 20022 CAMT.053 (.xml), OFX (.ofx, .qfx) or QIF (.qif) from your online banking or card account.',
 	'bank.choose_file': 'Choose file',
 	'bank.drop': 'Drop the statement here',
 	'bank.format.csv': 'CSV',
@@ -264,7 +264,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'bank.ai.other': 'غير واضح',
 	'bank.step_file': 'الملف',
 	'bank.step_check': 'التحقق',
-	'bank.file_hint': 'ملف CSV أو MT940 ‏(.sta، .940) أو CAMT.053 ‏(.xml) من الخدمات المصرفية عبر الإنترنت.',
+	'bank.file_hint': 'ملف CSV أو MT940 ‏(.sta، .940) أو CAMT.053 ‏(.xml) أو OFX ‏(.ofx، .qfx) أو QIF ‏(.qif) من الخدمات المصرفية عبر الإنترنت أو من حساب البطاقة.',
 	'bank.choose_file': 'اختيار ملف',
 	'bank.drop': 'أفلت كشف الحساب هنا',
 	'bank.format.csv': 'CSV',

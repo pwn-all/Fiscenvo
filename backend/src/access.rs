@@ -203,6 +203,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["expenses" | "expense-approvals" | "documents" | "inbound" | "inbox" | "purchase-orders" | "claims", ..] => {
             one(Purchases)
         }
+        // Supplier profiles and portals; payment batches pay bills from a bank account (docs/SUPPLIERS.md).
+        ["suppliers", ..] => one(Purchases),
+        ["payment-batches", ..] => Some(Scope::In(Purchases, &[Bank])),
         ["stock", ..] => one(Inventory),
         ["pos", ..] => one(Pos),
         ["crm" | "contracts" | "outreach" | "calls" | "do-not-call", ..] => one(Crm),
@@ -245,6 +248,8 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "invoice_project" => Some(Scope::In(Sales, &[Projects, Purchases])),
         "list_projects" | "get_project" | "create_project" => Some(Scope::In(Projects, &[Sales, Purchases])),
         "list_expenses" | "create_expense" | "update_expense" | "delete_expense" => one(Purchases),
+        "list_bills_to_pay" => one(Purchases),
+        "list_payment_batches" | "create_payment_batch" => Some(Scope::In(Purchases, &[Bank])),
         "get_vat_return" | "get_tax_deadlines" | "request_tax_review" | "approve_tax_return" => one(Tax),
         "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
         "deliver_sales_order" => Some(Scope::In(Sales, &[Inventory])),

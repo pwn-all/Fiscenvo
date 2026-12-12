@@ -425,7 +425,8 @@ To connect your ASP (owner or admin):
 
 1. Open **Settings → E-invoicing**.
 2. Choose the provider: none (download the XML and upload it yourself), the built-in sandbox (for
-   training: nothing is sent), or the HTTP bridge to your ASP. Enter the address and key.
+   training: nothing is sent), A-Cube or Flick Network (accredited ASPs: enter their account details), or the
+   HTTP bridge to your ASP (enter the address and key). Choose **Test connection** after saving.
 
 To send an issued invoice:
 
@@ -536,6 +537,13 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
 - At the point of sale, **Use today's Central Bank rates** in the till settings fills in each currency's
   rate. Save them each day.
 
+### 4.9 Online store orders (Shopify, WooCommerce)
+
+Sales channel plugins turn paid orders into draft invoices once each and refunds into draft credit notes.
+WooCommerce: install the package, name your store's site in the permission dialog, then enter the store URL, a
+read-only REST API key and the customer to bill in the plugin's settings
+([woocommerce.md](../plugins/woocommerce.md)).
+
 ---
 
 ### 4.9 Sales orders, deliveries and deposits
@@ -566,8 +574,16 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
 
 ### 5.1 Suppliers
 
-Fiscenvo has no separate supplier list. The supplier's name, TRN and country are recorded on each
-expense and purchase order. Forms suggest suppliers you used before.
+The supplier's name, TRN and country are recorded on each expense and purchase order, and forms suggest
+suppliers you used before. **Purchases → Suppliers** lists them; open one to keep its email and **bank
+details** (IBAN, BIC) for paying it by bank file. Replacing bank details already on file needs an admin.
+
+On a supplier's page an owner, admin or accountant can create a **supplier portal** link (30 or 90 days, a
+year or until revoked) and email it. The supplier sees the purchase orders you sent it and acknowledges or
+rejects them, follows its invoices and their payment state, reads remittance advice, and can send you its
+invoice (PDF or PINT AE XML) against an order. The invoice lands in **Incoming e-invoices** (XML) or the
+**Document inbox** (PDF) for you to review and convert; the supplier never writes your books. Details:
+[SUPPLIERS.md](../SUPPLIERS.md).
 
 ### 5.2 Expenses
 
@@ -665,6 +681,30 @@ When goods under a suspension, or from a designated zone, enter the UAE, record 
 new imported-goods purchase dated on the release and tick **Released from a customs suspension or a designated
 zone**. Enter the value for VAT and the VAT: only the VAT is booked, because the goods were recorded when they
 arrived. The VAT return lists suspended imports under its data checks as a reminder.
+
+### 5.8 Paying suppliers
+
+1. Open **Purchases → Supplier payments** and choose **New payment batch**.
+2. Pick the bank account to pay from (it needs its IBAN), the payment date and "bills due by".
+3. Tick the bills to pay (a bill can be paid by file when its supplier has an IBAN on file) and create the
+   batch.
+4. If the owner set an amount under **Payment rules** and the batch is above it, another admin or the owner
+   approves it first.
+5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules), upload it in your
+   online banking and choose **Mark sent**. The bills show "payment in progress". **Email remittance advice**
+   tells each supplier what you paid.
+6. When the statement shows the payment, open **Bank**, and accept the **Payment batch** suggestion on that
+   line: each bill becomes paid on that date from that account.
+
+A batch the bank has not paid can be cancelled. Details: [SUPPLIERS.md](../SUPPLIERS.md#paying-suppliers).
+
+### 5.9 Credit cards
+
+Under **Bank**, add an account and choose **Credit card**. A card is a liability: what you buy on it is owed
+to the card company until you pay it. Import the card statement (CSV, OFX or QIF) and reconcile its lines like
+bank lines: create the expense from a purchase line, or match an expense already entered. When you pay the
+card from the bank, categorise the bank line to the card's account and the card's payment line to the bank
+account. Details: [BANK.md](../BANK.md#credit-cards).
 
 ---
 

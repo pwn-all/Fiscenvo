@@ -1,0 +1,602 @@
+//! Suppliers end to end: profiles with bank details, the supplier portal (isolation, order acknowledgement,
+//! invoices sent into the purchases inbox, revocation), supplier payment batches (maker-checker, ISO 20022
+//! pain.001 and CSV files, remittance advice, reconciliation with the bank line and its undo), and credit card
+//! accounts (OFX import, a liability ledger code, paying the card from the bank).
+//! `DATABASE_URL_TEST=postgres://… cargo test --test suppliers` (skipped when unset).
+
+mod common;
+
+use axum::http::StatusCode;
+use base64::Engine;
+use common::{Browser, fake_smtp, test_config, verify_email, wait_mail};
+use fiscenvo::{AppState, app, crypto};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime};
+
+fn today() -> time::Date {
+    OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date()
+}
+
+fn day(offset: i64) -> String {
+    (today() + Duration::days(offset)).to_string()
+}
+
+fn dec(v: &Value) -> Decimal {
+    v.as_str().unwrap_or("0").parse().unwrap()
+}
+
+fn amount(lines: &Value, code: &str) -> Decimal {
+    lines.as_array().unwrap().iter().find(|l| l["code"] == code).map(|l| dec(&l["amount"])).unwrap_or_default()
+}
+
+/// A supplier portal link as the supplier's browser holds it.
+struct Link {
+    id: String,
+    key: [u8; 32],
+    proof: String,
+}
+
+fn link(url: &str) -> Link {
+    let (path, key) = url.trim_start_matches("https://books.test").split_once('#').unwrap();
+    let key: [u8; 32] = crypto::b64u_decode(key).unwrap().try_into().unwrap();
+    let proof = crypto::b64u(&crypto::sha256(&[b"fiscenvo-portal:".as_slice(), &key].concat()));
+    Link { id: path.trim_start_matches("/sp/").to_string(), key, proof }
+}
+
+async fn public(
+    app: &axum::Router,
+    l: &Link,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    proof: &str,
+) -> (StatusCode, Value) {
+    let mut visitor = Browser::new(app);
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut req = visitor.request(method, &format!("/api/supplier-portal/{}{path}", l.id), &body, false);
+    req.headers_mut().insert("x-portal-proof", proof.parse().unwrap());
+    visitor.send(req).await
+}
+
+/// The page as the supplier sees it (`None` with the status when refused).
+async fn view(app: &axum::Router, l: &Link) -> (StatusCode, Option<Value>, Value) {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let (status, body) = public(app, l, "GET", "", None, &l.proof).await;
+    if status != StatusCode::OK {
+        return (status, None, body);
+    }
+    let nonce: [u8; 12] = crypto::b64u_decode(body["nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let mut data = crypto::b64u_decode(body["data"].as_str().unwrap()).unwrap();
+    let aad = format!("supplier-portal:{}", l.id);
+    let plain = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &l.key).unwrap())
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad.as_bytes()), &mut data)
+        .expect("the link key opens it")
+        .to_vec();
+    (status, Some(serde_json::from_slice(&plain).unwrap()), body)
+}
+
+fn numbers(list: &Value) -> Vec<String> {
+    let mut out: Vec<String> =
+        list.as_array().unwrap().iter().map(|d| d["number"].as_str().unwrap_or("").to_string()).collect();
+    out.sort();
+    out
+}
+
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[tokio::test]
+async fn suppliers_portal_and_payments() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    let ceo_email = format!("ceo-{run}@falcon.ae");
+    ceo.register("Aisha", &ceo_email, pw).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100765432100003", "email": "billing@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let adm_email = format!("adm-{run}@falcon.ae");
+    let invite =
+        ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": adm_email, "role": "admin" }))).await;
+    let mut adm = Browser::new(&app);
+    adm.register("Omar", &adm_email, pw).await;
+    verify_email(&mut adm, &inbox, &adm_email).await;
+    adm.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+
+    // --- Supplier profiles --------------------------------------------------------------------------
+    let sup = format!("{base}/suppliers");
+    let (status, err) =
+        ceo.call("POST", &sup, Some(json!({ "name": "Gulf Paper", "iban": "AE070331234567890123457" }))).await;
+    assert_eq!((status, err["fields"]["iban"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_iban")));
+    let gulf = json!({ "name": "Gulf Paper Trading LLC", "trn": "100123456700003", "email": format!("ap-{run}@gulfpaper.ae"),
+                       "iban": "AE58 0260 0010 1533 3439 201", "bic": "ebiLAEAD" });
+    let gulf = ceo.ok("POST", &sup, Some(gulf)).await;
+    let gulf_id = gulf["id"].as_str().unwrap().to_string();
+    assert_eq!((gulf["iban"].as_str(), gulf["bic"].as_str()), (Some("AE580260001015333439201"), Some("EBILAEAD")));
+    let again = ceo.ok("POST", &sup, Some(json!({ "name": "GULF PAPER", "trn": "100123456700003" }))).await;
+    assert_eq!(again["id"], gulf["id"], "one profile per supplier (same TRN)");
+    let ink = ceo
+        .ok("POST", &sup, Some(json!({ "name": "Desert Ink", "email": format!("ink-{run}@desertink.ae"), "iban": "AE070331234567890123456" })))
+        .await;
+    let ink_id = ink["id"].as_str().unwrap().to_string();
+    let nobank = ceo.ok("POST", &sup, Some(json!({ "name": "No Bank Co" }))).await;
+    // Replacing bank details already on file needs an admin; accountants could only add them.
+    let mut changed = gulf.clone();
+    changed["iban"] = json!("AE070331234567890123456");
+    assert_eq!(ceo.ok("PUT", &format!("{sup}/{gulf_id}"), Some(changed)).await["iban"], "AE070331234567890123456");
+    let mut back = gulf.clone();
+    back["iban"] = json!("AE580260001015333439201");
+    ceo.ok("PUT", &format!("{sup}/{gulf_id}"), Some(back)).await;
+
+    // --- Purchase orders -----------------------------------------------------------------------------
+    let po = |name: &str, trn: Option<&str>, price: &str| {
+        json!({ "supplier": { "name": name, "trn": trn, "country": "AE" }, "issue_date": day(0), "currency": "AED",
+                "lines": [{ "description": "A4 paper, box", "quantity": "100", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] })
+    };
+    let pos = format!("{base}/purchase-orders");
+    let po1 = ceo.ok("POST", &pos, Some(po("Gulf Paper Trading LLC", Some("100123456700003"), "10"))).await;
+    let po1_id = po1["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{pos}/{po1_id}/mark-sent"), None).await;
+    let po2 = ceo.ok("POST", &pos, Some(po("Gulf Paper Trading LLC", Some("100123456700003"), "12"))).await;
+    let po2_id = po2["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{pos}/{po2_id}/mark-sent"), None).await;
+    let draft = ceo.ok("POST", &pos, Some(po("Gulf Paper Trading LLC", Some("100123456700003"), "9"))).await;
+    let ink_po = ceo.ok("POST", &pos, Some(po("Desert Ink", None, "3"))).await;
+    let ink_po_id = ink_po["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{pos}/{ink_po_id}/mark-sent"), None).await;
+
+    // --- Portal links: each supplier sees its own orders only ----------------------------------------
+    let portal = format!("{sup}/{gulf_id}/portal");
+    assert_eq!(ceo.ok("GET", &portal, None).await["portal"], Value::Null);
+    let made = ceo.ok("POST", &portal, Some(json!({ "expires_days": 30 }))).await;
+    let url = made["url"].as_str().unwrap().to_string();
+    assert!(url.starts_with("https://books.test/sp/"), "{url}");
+    let g = link(&url);
+    let ink_link =
+        link(ceo.ok("POST", &format!("{sup}/{ink_id}/portal"), Some(json!({}))).await["url"].as_str().unwrap());
+    let (status, page, body) = view(&app, &g).await;
+    assert_eq!(status, StatusCode::OK);
+    let page = page.unwrap();
+    assert_eq!(numbers(&page["orders"]), vec![po1["number"].as_str().unwrap(), po2["number"].as_str().unwrap()]);
+    assert!(!page.to_string().contains(draft["number"].as_str().unwrap()), "drafts never reach a supplier");
+    assert!(!page.to_string().contains("Desert Ink"), "another supplier's orders never reach this page");
+    assert_eq!(page["buyer"]["name"], "Falcon Trading LLC");
+    assert_eq!(body["answers"], json!([]));
+    let (_, ink_page, _) = view(&app, &ink_link).await;
+    assert_eq!(numbers(&ink_page.unwrap()["orders"]), vec![ink_po["number"].as_str().unwrap()]);
+    // The id alone, or another link's proof, opens nothing (same answer as an unknown id).
+    assert_eq!(public(&app, &g, "GET", "", None, &ink_link.proof).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(public(&app, &g, "GET", "", None, "").await.0, StatusCode::NOT_FOUND);
+
+    // --- Order acknowledgement -----------------------------------------------------------------------
+    let version = |p: &Value, id: &str| {
+        p["orders"].as_array().unwrap().iter().find(|o| o["id"] == id).unwrap()["version"].as_str().unwrap().to_string()
+    };
+    let v1 = version(&page, &po1_id);
+    let answer = |d: &str, v: &str| json!({ "decision": d, "version": v, "note": "Delivery on Thursday" });
+    let (status, err) =
+        public(&app, &g, "POST", &format!("/orders/{po1_id}"), Some(answer("accepted", "old")), &g.proof).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("order_changed")));
+    let (status, _) =
+        public(&app, &g, "POST", &format!("/orders/{po1_id}"), Some(answer("maybe", &v1)), &g.proof).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) =
+        public(&app, &g, "POST", &format!("/orders/{po1_id}"), Some(answer("accepted", &v1)), &g.proof).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, err) =
+        public(&app, &g, "POST", &format!("/orders/{po1_id}"), Some(answer("rejected", &v1)), &g.proof).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("order_closed")), "answered once");
+    let (status, _) =
+        public(&app, &g, "POST", &format!("/orders/{ink_po_id}"), Some(answer("accepted", "x")), &g.proof).await;
+    assert_eq!(status, StatusCode::CONFLICT, "not this supplier's order");
+    let read = ceo.ok("GET", &format!("{pos}/{po1_id}"), None).await;
+    assert_eq!(
+        (read["supplier_ack"]["decision"].as_str(), read["supplier_ack"]["note"].as_str()),
+        (Some("accepted"), Some("Delivery on Thursday")),
+        "the answer and its note are written into the order"
+    );
+    let (_, page, body) = view(&app, &g).await;
+    assert_eq!(body["answers"][0]["decision"], "accepted");
+    let _ = page;
+
+    // --- Invoices sent against an order land in the purchases inbox ---------------------------------
+    let xml = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/supplier-invoice.xml")).unwrap();
+    let send = |po: &str, name: &str, file: String| json!({ "po_id": po, "filename": name, "file": file });
+    let (status, sent) = public(
+        &app,
+        &g,
+        "POST",
+        "/invoices",
+        Some(send(&po1_id, "GP-2026-0412.xml", data_url("text/xml", &xml))),
+        &g.proof,
+    )
+    .await;
+    assert_eq!((status, sent["status"].as_str()), (StatusCode::ACCEPTED, Some("received")));
+    let pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
+    let (status, _) = public(
+        &app,
+        &g,
+        "POST",
+        "/invoices",
+        Some(send(&po2_id, "C:\\scans\\invoice.pdf", data_url("application/pdf", pdf))),
+        &g.proof,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, err) = public(
+        &app,
+        &g,
+        "POST",
+        "/invoices",
+        Some(send(&po1_id, "x.png", data_url("image/png", b"\x89PNG\r\n\x1a\nxxxx"))),
+        &g.proof,
+    )
+    .await;
+    assert_eq!((status, err["fields"]["file"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_type")));
+    let (status, _) = public(
+        &app,
+        &g,
+        "POST",
+        "/invoices",
+        Some(send(&ink_po_id, "i.pdf", data_url("application/pdf", pdf))),
+        &g.proof,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "only its own open orders");
+    let sealed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM supplier_uploads WHERE company_id = $1::uuid AND sealed IS NOT NULL")
+            .bind(&cid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(sealed, 2, "sealed until a member's request opens them");
+    let inbound = ceo.ok("GET", &format!("{base}/inbound"), None).await;
+    let item =
+        inbound.as_array().unwrap().iter().find(|i| i["source"] == "supplier").expect("in the incoming e-invoices");
+    assert_eq!((item["number"].as_str(), item["status"].as_str()), (Some("GP-2026-0412"), Some("ready")));
+    let detail = ceo.ok("GET", &format!("{base}/inbound/{}", item["id"].as_str().unwrap()), None).await;
+    assert_eq!(detail["purchase_order"]["id"], po1_id.as_str(), "the order the supplier named is offered for billing");
+    let docs = ceo.ok("GET", &format!("{base}/documents"), None).await;
+    let doc = docs.as_array().unwrap().iter().find(|d| d["filename"] == "invoice.pdf").expect("in the document inbox");
+    assert_eq!(doc["uploaded_by"], "Gulf Paper Trading LLC (supplier portal)");
+    let (_, _, body) = view(&app, &g).await;
+    assert_eq!(body["uploads"].as_array().unwrap().iter().filter(|u| u["received"] == true).count(), 2);
+    // Converting it is the usual inbox path: the expense waits for approval rules like any other.
+    let converted = ceo
+        .ok(
+            "POST",
+            &format!("{base}/inbound/{}/convert", item["id"].as_str().unwrap()),
+            Some(json!({ "purchase_order_id": po1_id })),
+        )
+        .await;
+    assert_eq!(converted["expense"]["supplier_name"], "Gulf Paper Trading LLC");
+
+    // --- Bills ---------------------------------------------------------------------------------------
+    let exp = format!("{base}/expenses");
+    let bill = |supplier: &str, trn: Option<&str>, number: &str, net: &str, vat: &str, paid_at: Option<String>| {
+        json!({ "date": day(-3), "supplier_name": supplier, "supplier_trn": trn, "document_number": number, "description": "Supplies",
+                "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard",
+                "paid_at": paid_at, "payment_method": "bank_transfer" })
+    };
+    let b1 = ceo
+        .ok(
+            "POST",
+            &exp,
+            Some(bill("Gulf Paper Trading LLC", Some("100123456700003"), "GP-9", "1000", "50", Some(day(10)))),
+        )
+        .await;
+    let b2 = ceo.ok("POST", &exp, Some(bill("Desert Ink", None, "DI-7", "200", "10", Some(day(5))))).await;
+    let b3 = ceo.ok("POST", &exp, Some(bill("No Bank Co", None, "NB-1", "100", "5", Some(day(5))))).await;
+    let paid = ceo.ok("POST", &exp, Some(bill("Desert Ink", None, "DI-6", "50", "2.5", None))).await;
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let (b1, b2, b3) = (id(&b1), id(&b2), id(&b3));
+
+    // --- Settings: the owner sets the amount above which a second member approves --------------------
+    let settings = format!("{base}/payment-batches/settings");
+    let (status, _) = adm.call("PUT", &settings, Some(json!({ "approval_threshold_aed": "1000" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only the owner sets the approval amount");
+    let mut csv = ceo.ok("GET", &settings, None).await["csv"].clone();
+    csv["delimiter"] = json!(";");
+    csv["columns"].as_array_mut().unwrap().push(json!({ "header": "Purpose", "field": "fixed", "value": "SUP" }));
+    let (status, err) = adm.call("PUT", &settings, Some(json!({ "csv": { "delimiter": "x", "columns": [] } }))).await;
+    assert_eq!((status, err["fields"]["csv.delimiter"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    adm.ok("PUT", &settings, Some(json!({ "csv": csv }))).await;
+    let s = ceo.ok("PUT", &settings, Some(json!({ "approval_threshold_aed": "1000", "csv": csv }))).await;
+    assert_eq!(s["approval_threshold_aed"], "1000");
+
+    // --- Bank and card accounts ----------------------------------------------------------------------
+    let bank = format!("{base}/bank");
+    let main = ceo
+        .ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current", "iban": "AE950210000000693123456", "bic": "NBADAEAA", "opening_balance": "50000" })))
+        .await;
+    let main_id = id(&main);
+    assert_eq!((main["kind"].as_str(), main["ledger_code"].as_str()), (Some("bank"), Some("1010")));
+    let card =
+        ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Visa Business", "kind": "card" }))).await;
+    let card_id = id(&card);
+    assert_eq!((card["kind"].as_str(), card["ledger_code"].as_str()), (Some("card"), Some("2020")));
+    let (status, err) =
+        ceo.call("PUT", &format!("{bank}/accounts/{card_id}"), Some(json!({ "name": "Visa", "kind": "bank" }))).await;
+    assert_eq!((status, err["fields"]["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("locked")));
+
+    // --- Bills to pay, batches and maker-checker -----------------------------------------------------
+    let due =
+        ceo.ok("GET", &format!("{base}/payment-batches/bills?account_id={main_id}&due_by={}", day(30)), None).await;
+    let row =
+        |id: &str| due["bills"].as_array().unwrap().iter().find(|b| b["id"] == id).cloned().unwrap_or(Value::Null);
+    assert_eq!(
+        (row(&b1)["state"].as_str(), row(&b1)["ready"].as_bool(), row(&b1)["amount"].as_str()),
+        (Some("unpaid"), Some(true), Some("1050.00"))
+    );
+    assert_eq!(row(&b3)["ready"], false, "no bank details on file");
+    assert_eq!(row(&id(&paid)), Value::Null, "paid when bought");
+    let (status, _) = ceo.call("GET", &format!("{base}/payment-batches/bills?account_id={card_id}"), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a credit card pays no suppliers by file");
+    let batches = format!("{base}/payment-batches");
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &batches,
+            Some(json!({ "account_id": main_id, "expense_ids": [b1, b3], "execution_date": day(1) })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["expense_ids.1"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("no_iban")));
+    let batch = ceo
+        .ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [b1, b2], "execution_date": day(1) })))
+        .await;
+    let batch_id = id(&batch);
+    assert_eq!(
+        (batch["number"].as_str(), batch["status"].as_str(), batch["total"].as_str()),
+        (Some("PAY-00001"), Some("pending"), Some("1260.00"))
+    );
+    let (status, err) = ceo
+        .call("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [b2], "execution_date": day(1) })))
+        .await;
+    assert_eq!((status, err["fields"]["expense_ids.0"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("in_batch")));
+    let file = |format: &str| format!("{batches}/{batch_id}/file?format={format}");
+    assert_eq!(ceo.call("GET", &file("pain001"), None).await.0, StatusCode::CONFLICT, "no file before the approval");
+    let (status, err) = ceo.call("POST", &format!("{batches}/{batch_id}/approve"), None).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("own_batch")),
+        "the maker is not the checker"
+    );
+    let approved = adm.ok("POST", &format!("{batches}/{batch_id}/approve"), None).await;
+    assert_eq!((approved["status"].as_str(), approved["approved_by_name"].as_str()), (Some("approved"), Some("Omar")));
+    // At or below the owner's amount a batch needs no second member.
+    let mut nb = nobank.clone();
+    nb["iban"] = json!("AE070331234567890123456");
+    adm.ok("PUT", &format!("{sup}/{}", id(&nobank)), Some(nb)).await;
+    let small = adm.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [b3] }))).await;
+    assert_eq!((small["status"].as_str(), small["total_aed"].as_str()), (Some("approved"), Some("105.00")));
+
+    // --- Files ---------------------------------------------------------------------------------------
+    let (status, xml) = ceo.call("GET", &file("pain001"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let xml = xml.as_str().unwrap().to_string();
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let text =
+        |name: &str| doc.descendants().filter(|n| n.has_tag_name(name)).filter_map(|n| n.text()).collect::<Vec<_>>();
+    assert_eq!(doc.root_element().tag_name().namespace(), Some("urn:iso:std:iso:20022:tech:xsd:pain.001.001.03"));
+    assert_eq!(text("CtrlSum"), ["1260.00", "1260.00"]);
+    assert_eq!(text("IBAN"), ["AE950210000000693123456", "AE580260001015333439201", "AE070331234567890123456"]);
+    assert_eq!(text("BIC"), ["NBADAEAA", "EBILAEAD"]);
+    assert_eq!(text("Ustrd"), ["GP-9", "DI-7"]);
+    assert_eq!(text("EndToEndId"), ["PAY-00001-1", "PAY-00001-2"]);
+    let (status, csv) = ceo.call("GET", &file("csv"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let csv = csv.as_str().unwrap().to_string();
+    assert!(
+        csv.contains("\"Gulf Paper Trading LLC\";\"AE580260001015333439201\";\"EBILAEAD\";\"1050.00\";\"AED\""),
+        "{csv}"
+    );
+    assert!(csv.trim_end().ends_with("\"SUP\""), "{csv}");
+
+    // --- Sent: payment in progress, remittance advice, the supplier's page ---------------------------
+    ceo.ok("POST", &format!("{batches}/{batch_id}/mark-sent"), None).await;
+    let detail = ceo.ok("GET", &format!("{sup}/{gulf_id}"), None).await;
+    let state =
+        |d: &Value, id: &str| d["bills"].as_array().unwrap().iter().find(|b| b["id"] == id).unwrap()["state"].clone();
+    assert_eq!(state(&detail, &b1), "in_progress");
+    let r = ceo.ok("POST", &format!("{batches}/{batch_id}/email"), Some(json!({ "language": "en" }))).await;
+    assert_eq!((r["sent"].as_u64(), r["skipped"].as_u64()), (Some(2), Some(0)));
+    let mail = wait_mail(&inbox, "(reference PAY-00001-1)").await;
+    assert!(mail.contains("GP-9") && !mail.contains("DI-7"), "each supplier its own bills: {mail}");
+    let (_, page, _) = view(&app, &g).await;
+    let page = page.unwrap();
+    assert_eq!(page["remittances"][0]["amount"], "1050.00");
+    assert_eq!(page["remittances"].as_array().unwrap().len(), 1, "only its own transfer");
+    let gp9 = page["bills"].as_array().unwrap().iter().find(|b| b["number"] == "GP-9").unwrap();
+    assert_eq!(gp9["state"], "in_progress");
+
+    // --- The bank pays the batch as one debit: matching it pays each bill from that account ---------
+    let statement = format!("Date,Description,Amount\n{},BULK PAYMENT PAY-00001,-1260.00\n", day(1));
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{main_id}/import"),
+        Some(json!({ "content": statement, "filename": "s.csv" })),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await;
+    let line = lines["items"].as_array().unwrap().iter().find(|l| l["amount"] == "-1260.00").unwrap();
+    let line_id = id(line);
+    let sugg = ceo.ok("GET", &format!("{bank}/transactions/{line_id}/suggestions"), None).await;
+    assert_eq!(
+        (sugg[0]["kind"].as_str(), sugg[0]["id"].as_str(), sugg[0]["confidence"].as_str()),
+        (Some("batch"), Some(batch_id.as_str()), Some("high"))
+    );
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{bank}/transactions/{line_id}/match"),
+            Some(json!({ "links": [{ "kind": "expense", "id": b1 }] })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_amount_mismatch"))
+    );
+    let matched = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/transactions/{line_id}/match"),
+            Some(json!({ "links": [{ "kind": "batch", "id": batch_id }] })),
+        )
+        .await;
+    assert_eq!(matched["links"].as_array().unwrap().len(), 2);
+    let paid_batch = ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await;
+    assert_eq!(paid_batch["status"], "paid");
+    let e1 = ceo.ok("GET", &format!("{exp}/{b1}"), None).await;
+    assert_eq!((e1["paid_at"].as_str(), e1["paid_account"].as_str()), (Some(day(1).as_str()), Some("1010")));
+    let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of={}", day(2)), None).await;
+    assert_eq!(
+        amount(&bs["liabilities"], "2000"),
+        Decimal::new(10500, 2),
+        "only the unpaid No Bank Co bill (105) is owed"
+    );
+    assert_eq!(state(&ceo.ok("GET", &format!("{sup}/{gulf_id}"), None).await, &b1), "paid");
+    assert_eq!(ceo.call("POST", &format!("{batches}/{batch_id}/cancel"), None).await.0, StatusCode::CONFLICT);
+    // Undoing the match restores each bill's planned payment and the batch is sent again.
+    ceo.ok("POST", &format!("{bank}/transactions/{line_id}/reset"), None).await;
+    let e1 = ceo.ok("GET", &format!("{exp}/{b1}"), None).await;
+    assert_eq!((e1["paid_at"].as_str(), e1["paid_account"].as_str()), (Some(day(10).as_str()), None));
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await["status"], "sent");
+    ceo.ok(
+        "POST",
+        &format!("{bank}/transactions/{line_id}/match"),
+        Some(json!({ "links": [{ "kind": "batch", "id": batch_id }] })),
+    )
+    .await;
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await["status"], "paid");
+
+    // --- Credit card: OFX import, purchases on the card's liability code, paid from the bank -------
+    let ofx = format!(
+        "OFXHEADER:100\nDATA:OFXSGML\n\n<OFX><CREDITCARDMSGSRSV1><CCSTMTTRNRS><CCSTMTRS><CURDEF>AED<BANKTRANLIST>\
+         <STMTTRN><TRNTYPE>DEBIT<DTPOSTED>{d}<TRNAMT>-210.00<FITID>V1<NAME>ADNOC<MEMO>FUEL</STMTTRN>\
+         <STMTTRN><TRNTYPE>CREDIT<DTPOSTED>{d}<TRNAMT>210.00<FITID>V2<NAME>PAYMENT THANK YOU</STMTTRN>\
+         </BANKTRANLIST></CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>",
+        d = day(0).replace('-', "")
+    );
+    let r = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/accounts/{card_id}/import"),
+            Some(json!({ "content": ofx, "filename": "visa.ofx" })),
+        )
+        .await;
+    assert_eq!(r["imported"], 2);
+    let card_lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={card_id}"), None).await;
+    let card_line =
+        |amount: &str| id(card_lines["items"].as_array().unwrap().iter().find(|l| l["amount"] == amount).unwrap());
+    let fuel = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/transactions/{}/expense", card_line("-210.00")),
+            Some(json!({ "date": day(0), "supplier_name": "ADNOC", "description": "Fuel", "category": "vehicles", "currency": "AED",
+                         "net_amount": "200", "vat_amount": "10", "treatment": "standard" })),
+        )
+        .await;
+    assert_eq!(fuel["expense"]["paid_account"], "2020", "bought on the card");
+    // The card payment: money out of the bank to the card, money in on the card from the bank.
+    let pay = format!("Date,Description,Amount\n{},VISA CARD PAYMENT,-210.00\n", day(0));
+    ceo.ok("POST", &format!("{bank}/accounts/{main_id}/import"), Some(json!({ "content": pay, "filename": "s2.csv" })))
+        .await;
+    let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await;
+    let out_line = id(lines["items"].as_array().unwrap().iter().find(|l| l["amount"] == "-210.00").unwrap());
+    ceo.ok("POST", &format!("{bank}/transactions/{out_line}/categorise"), Some(json!({ "account": "2020" }))).await;
+    ceo.ok(
+        "POST",
+        &format!("{bank}/transactions/{}/categorise", card_line("210.00")),
+        Some(json!({ "account": "1010" })),
+    )
+    .await;
+    let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of={}", day(40)), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2020"), Decimal::ZERO, "the card is paid off");
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={}", day(40)), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"]);
+    let chart = ceo.ok("GET", &format!("{base}/ledger/accounts"), None).await;
+    let visa = chart["accounts"]
+        .as_array()
+        .or(chart.as_array())
+        .unwrap()
+        .iter()
+        .find(|a| a["code"] == "2020")
+        .cloned()
+        .unwrap();
+    assert_eq!(visa["type"], "liability", "{visa}");
+
+    // --- Access: a member without purchases reaches neither suppliers nor payment batches -----------
+    let list = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let omar = list["members"].as_array().unwrap().iter().find(|m| m["name"] == "Omar").unwrap()["user_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("PUT", &format!("{base}/members/{omar}/access"), Some(json!({ "access": { "purchases": "none" } }))).await;
+    for path in [sup.clone(), batches.clone(), format!("{sup}/{gulf_id}/portal")] {
+        let (status, err) = adm.call("GET", &path, None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")), "{path}");
+    }
+    ceo.ok("PUT", &format!("{base}/members/{omar}/access"), Some(json!({ "access": { "bank": "none" } }))).await;
+    assert_eq!(adm.call("GET", &batches, None).await.0, StatusCode::FORBIDDEN, "payment batches show bank accounts");
+    assert_eq!(adm.call("GET", &sup, None).await.0, StatusCode::OK);
+
+    // --- Revocation and expiry ---------------------------------------------------------------------
+    assert_eq!(ceo.call("DELETE", &portal, None).await.0, StatusCode::NO_CONTENT);
+    let (status, err) = public(&app, &g, "GET", "", None, &g.proof).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::GONE, Some("portal_gone")));
+    let (status, _) =
+        public(&app, &g, "POST", "/invoices", Some(send(&po2_id, "a.pdf", data_url("application/pdf", pdf))), &g.proof)
+            .await;
+    assert_eq!(status, StatusCode::GONE, "a revoked link takes nothing");
+    sqlx::query("UPDATE supplier_portals SET expires_at = now() - interval '1 minute' WHERE id = $1::uuid")
+        .bind(&ink_link.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(public(&app, &ink_link, "GET", "", None, &ink_link.proof).await.0, StatusCode::GONE);
+    let fresh = ceo.ok("POST", &format!("{sup}/{ink_id}/portal"), Some(json!({}))).await;
+    assert_ne!(link(fresh["url"].as_str().unwrap()).id, ink_link.id, "a new link has a new address");
+
+    // Audit entries name ids only.
+    let actions: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, details::text FROM audit_log WHERE company_id = $1::uuid AND (action LIKE 'supplier%' OR action LIKE 'payment_batch%')",
+    )
+    .bind(&cid)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    for needle in [
+        "supplier_portal.order_answered",
+        "supplier_portal.invoice_uploaded",
+        "payment_batch.approved",
+        "payment_batch.exported",
+        "payment_batch.paid",
+    ] {
+        assert!(actions.iter().any(|(a, _)| a == needle), "{needle}");
+    }
+    assert!(
+        actions.iter().all(|(_, d)| !d.contains("AE58") && !d.contains("1050") && !d.contains("Gulf")),
+        "{actions:?}"
+    );
+}

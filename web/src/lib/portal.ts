@@ -100,7 +100,8 @@ async function call(l: Link, path: string, init: RequestInit = {}): Promise<Resp
 	return res;
 }
 
-async function open(l: Link, aad: string, body: { nonce: string; data: string }): Promise<ArrayBuffer> {
+/** Decrypts a snapshot or file with the link key (AES-256-GCM, `aad` as the server sealed it). */
+export async function open(l: Link, aad: string, body: { nonce: string; data: string }): Promise<ArrayBuffer> {
 	const k = await crypto.subtle.importKey('raw', l.key, 'AES-GCM', false, ['decrypt']);
 	try {
 		return await crypto.subtle.decrypt(

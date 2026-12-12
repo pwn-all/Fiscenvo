@@ -68,11 +68,23 @@ export const RISK_TONE: Record<Risk, string> = { low: 'ok', medium: 'info', high
 
 export const isHost = (id: string) => id.startsWith('net:');
 
-/** `net:*.myshopify.com` → `myshopify.com`: a host template, granted as the one site the installer names. */
-export const hostSuffix = (id: string) => (id.startsWith('net:*.') ? id.slice(6) : null);
+/**
+ * `net:*.myshopify.com` → `myshopify.com`: a host template, granted as the one site the installer names; `''` for the
+ * site template `net:*` (any one public site, such as a WooCommerce store); `null` for anything else.
+ */
+export const hostSuffix = (id: string) => (id === 'net:*' ? '' : id.startsWith('net:*.') ? id.slice(6) : null);
 
 /** One DNS label, as the server checks it. */
 export const isLabel = (s: string) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s);
+
+const LOCAL_TLDS = ['localhost', 'local', 'internal', 'intranet', 'lan', 'home', 'corp', 'arpa'];
+
+/** An exact public host name, as the server checks it: labels and dots, no IP address, port or local name. */
+export function isPublicHost(h: string) {
+	const labels = h.split('.');
+	const tld = labels[labels.length - 1];
+	return h.length <= 253 && labels.length >= 2 && labels.every(isLabel) && !/^\d+$/.test(tld) && !LOCAL_TLDS.includes(tld);
+}
 
 /** The label typed for a template, from what a person may paste (`https://My-Store.myshopify.com/`). */
 export function labelOf(typed: string, suffix: string) {
@@ -80,10 +92,21 @@ export function labelOf(typed: string, suffix: string) {
 	return h.endsWith(`.${suffix}`) ? h.slice(0, -suffix.length - 1) : h;
 }
 
-/** The label of the site already granted for a host template, or ''. */
+/** The host a template is granted as, from what was typed; `null` while it is not a valid one. */
+export function namedHost(id: string, typed: string) {
+	const suffix = hostSuffix(id);
+	if (suffix === null) return null;
+	const name = labelOf(typed, suffix);
+	if (suffix === '') return isPublicHost(name) ? name : null;
+	return isLabel(name) ? `${name}.${suffix}` : null;
+}
+
+/** The label (the whole host for the site template) of the site already granted for a host template, or ''. */
 export function namedLabel(id: string, granted: string[]) {
 	const suffix = hostSuffix(id);
-	if (!suffix) return '';
+	if (suffix === null) return '';
+	// The site template is asked alone, so its one `net:` grant is the site.
+	if (suffix === '') return granted.find((g) => g.startsWith('net:') && isPublicHost(g.slice(4)))?.slice(4) ?? '';
 	const hit = granted.map((g) => (g.startsWith('net:') && g.endsWith(`.${suffix}`) ? g.slice(4, -suffix.length - 1) : '')).find(isLabel);
 	return hit ?? '';
 }
@@ -92,10 +115,13 @@ export function namedLabel(id: string, granted: string[]) {
 export function concreteGrant(granted: string[], typed: Record<string, string>): string[] | null {
 	const out: string[] = [];
 	for (const id of granted) {
-		const suffix = hostSuffix(id);
-		const label = suffix ? labelOf(typed[id] ?? '', suffix) : '';
-		if (suffix && !isLabel(label)) return null;
-		out.push(suffix ? `net:${label}.${suffix}` : id);
+		if (hostSuffix(id) === null) {
+			out.push(id);
+			continue;
+		}
+		const host = namedHost(id, typed[id] ?? '');
+		if (!host) return null;
+		out.push(`net:${host}`);
 	}
 	return out;
 }

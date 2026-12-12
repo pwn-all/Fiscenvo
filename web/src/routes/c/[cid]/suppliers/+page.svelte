@@ -1,0 +1,137 @@
+<script lang="ts">
+	// Suppliers (docs/SUPPLIERS.md): profiles with bank details and a portal link, plus the suppliers of orders and
+	// purchases that have no profile yet (opening one creates it).
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
+	import { get, post } from '#lib/api.ts';
+	import { canWrite, errorText, toastError } from '#lib/state.svelte.ts';
+	import { t } from '#lib/i18n/index.svelte.ts';
+	import type { Supplier } from '#lib/suppliers.ts';
+	import Icon from '#lib/components/Icon.svelte';
+
+	const cid = $derived(page.params.cid!);
+	let items = $state<Supplier[] | null>(null);
+	let error = $state('');
+	let q = $state('');
+	let busy = $state(false);
+
+	$effect(() => {
+		const path = `/api/companies/${cid}/suppliers`;
+		untrack(async () => {
+			items = null;
+			try {
+				items = await get<Supplier[]>(path);
+			} catch (e) {
+				error = errorText(e);
+			}
+		});
+	});
+
+	const shown = $derived((items ?? []).filter((s) => `${s.name} ${s.trn ?? ''}`.toLowerCase().includes(q.trim().toLowerCase())));
+
+	/** Opens a profile, creating it first for a supplier known only from orders and purchases. */
+	async function openSupplier(s: Supplier | null) {
+		if (s?.id) return goto(`/c/${cid}/suppliers/${s.id}`);
+		busy = true;
+		try {
+			const body = s ? { name: s.name, trn: s.trn, email: s.email, country: s.country } : { name: q.trim() || t('sup.new') };
+			const made = await post<Supplier>(`/api/companies/${cid}/suppliers`, body);
+			await goto(`/c/${cid}/suppliers/${made.id}`);
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<svelte:head><title>{t('sup.title')} · {t('app.name')}</title></svelte:head>
+
+{#snippet badges(s: Supplier)}
+	<span class="row badges">
+		<span class="badge {s.iban ? 'ok' : ''}">{s.iban ? t('sup.bank_ok') : t('sup.no_bank')}</span>
+		{#if s.portal}<span class="badge info">{t('sup.portal_on')}</span>{/if}
+	</span>
+{/snippet}
+
+<div class="page">
+	<div class="page-head">
+		<div class="stack tight">
+			<h1>{t('sup.title')}</h1>
+			<p class="muted small">{t('sup.intro')}</p>
+		</div>
+		{#if canWrite()}<button class="btn primary" onclick={() => openSupplier(null)} disabled={busy}><Icon name="plus" size={18} />{t('sup.new')}</button>{/if}
+	</div>
+
+	<div class="search">
+		<Icon name="search" size={18} />
+		<input type="search" placeholder={t('sup.search')} aria-label={t('sup.search')} bind:value={q} />
+	</div>
+
+	<section class="card flush" aria-live="polite">
+		{#if error}
+			<div class="alert danger" role="alert">{error}</div>
+		{:else if !items}
+			<div class="stack" style="padding: 16px">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 40px"></div>{/each}</div>
+		{:else if shown.length}
+			<ul class="list">
+				{#each shown as s (s.id ?? `${s.name}|${s.trn}`)}
+					<li>
+						<button class="list-item plain" onclick={() => openSupplier(s)} disabled={busy || (!s.id && !canWrite())}>
+							<Icon name="building" size={18} />
+							<span class="grow stack tight">
+								<span class="strong">{s.name}</span>
+								<span class="small muted">{[s.trn, s.email].filter(Boolean).join(' · ') || s.country}</span>
+							</span>
+							{@render badges(s)}
+							<Icon name="chevron" size={18} />
+						</button>
+					</li>
+				{/each}
+			</ul>
+		{:else}
+			<div class="empty">
+				<h3>{items.length ? t('inv.empty_filtered') : t('sup.empty')}</h3>
+				{#if !items.length}<p>{t('sup.empty_sub')}</p>{/if}
+			</div>
+		{/if}
+	</section>
+</div>
+
+<style>
+	.search {
+		position: relative;
+		display: flex;
+		align-items: center;
+		margin-block-end: var(--s2);
+	}
+	.search :global(svg) {
+		position: absolute;
+		inset-inline-start: 12px;
+		color: var(--faint);
+		pointer-events: none;
+	}
+	.search input {
+		padding-inline-start: 40px;
+	}
+	.plain {
+		width: 100%;
+		background: none;
+		border: 0;
+		color: inherit;
+		font: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.badges {
+		gap: 6px;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+	}
+	@media (max-width: 639px) {
+		.badges {
+			display: none;
+		}
+	}
+</style>

@@ -55,6 +55,8 @@ import * as vatrecovery from './modules/vatrecovery.ts';
 import * as local from './modules/local.ts';
 import * as fx from './modules/fx.ts';
 import * as orders from './modules/orders.ts';
+import * as asp from './modules/asp.ts';
+import * as suppliers from './modules/suppliers.ts';
 
 export const en = {
 	...coreEn,
@@ -110,6 +112,8 @@ export const en = {
 	...vatrecovery.en,
 	...fx.en,
 	...orders.en,
+	...asp.en,
+	...suppliers.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -170,4 +174,6 @@ export const ar: Record<Key, string> = {
 	...vatrecovery.ar,
 	...fx.ar,
 	...orders.ar,
+	...asp.ar,
+	...suppliers.ar,
 };

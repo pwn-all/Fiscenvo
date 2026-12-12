@@ -805,32 +805,39 @@ pub(crate) async fn ensure_open(
     filings::ensure_unlocked_all(&st.db, ctx.id, dates).await
 }
 
-/// Records (or with `None` clears) when an expense was paid and from which bank account (its ledger code), e.g.
-/// when a bank line is matched to an imported bill whose payment only posts once it has a paid date.
-pub(crate) async fn set_paid(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    id: Uuid,
-    paid: Option<(String, String, String)>,
-) -> AppResult<()> {
+/// An expense's payment fields: when it was paid, how, and from which bank account (its ledger code).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Paid {
+    pub at: Option<String>,
+    pub method: Option<String>,
+    pub account: Option<String>,
+}
+
+impl Paid {
+    pub fn of(d: &ExpenseData) -> Self {
+        Self { at: d.paid_at.clone(), method: d.payment_method.clone(), account: d.paid_account.clone() }
+    }
+}
+
+/// Records (or with an empty `Paid` clears) when an expense was paid and from which bank account, e.g. when a
+/// bank line is matched to an imported bill whose payment only posts once it has a paid date, or to a bill of a
+/// supplier payment batch.
+/// `undo` (a match undone) reaches a bill in the trash too, or restoring it would bring the payment back.
+pub(crate) async fn set_paid(st: &AppState, ctx: &CompanyCtx, id: Uuid, paid: Paid, undo: bool) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     // Read under the row lock: an edit saved meanwhile is kept, and an edit that read the bill before this
     // write fails its version check (`expense_changed`) instead of dropping the paid date.
-    // Clearing reaches a bill in the trash too, or restoring it would bring the payment back.
     let sealed: Vec<u8> = sqlx::query_scalar(
         "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 AND (deleted_at IS NULL OR $3) FOR UPDATE",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(paid.is_none())
+    .bind(undo)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(AppError::not_found)?;
     let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", id, &sealed)?;
-    (data.paid_at, data.payment_method, data.paid_account) = match paid {
-        Some((date, method, account)) => (Some(date), Some(method), Some(account)),
-        None => (None, None, None),
-    };
+    (data.paid_at, data.payment_method, data.paid_account) = (paid.at, paid.method, paid.account);
     crate::revisions::track(&mut tx, ctx, "expenses", id, &data).await?;
     sqlx::query(
         "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \

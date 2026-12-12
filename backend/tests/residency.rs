@@ -157,6 +157,12 @@ async fn residency_keeps_company_data_in_country() {
             "voice.input",
         ),
         ("einvoicing", json!({ "provider": "http", "endpoint_url": "https://asp.example.com" }), "endpoint_url"),
+        // A native adapter's fixed hosts are checked like any URL.
+        (
+            "einvoicing",
+            json!({ "provider": "acube", "endpoint_url": "https://ae.api.acubeapi.com", "account": "ops@falcon.ae", "api_key": "pw" }),
+            "endpoint_url",
+        ),
     ] {
         let (status, err) = ceo.call("PUT", &format!("{base}/{path}"), Some(body)).await;
         assert_eq!(

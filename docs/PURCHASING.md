@@ -11,8 +11,10 @@ the order is billed (turned into a purchase).
   - An order can be cancelled while nothing has been received.
   - Billed orders are final.
 - **Numbering:** `PO-00001`, per company. Numbers are never reused.
-- **Supplier:** name, TRN, email, country and address are kept on the order. There is no separate supplier
-  list: the form suggests suppliers from earlier orders and purchases.
+- **Supplier:** name, TRN, email, country and address are kept on the order. The form suggests suppliers
+  from earlier orders and purchases; a supplier's profile (bank details, portal link) lives under Purchases →
+  Suppliers ([SUPPLIERS.md](SUPPLIERS.md)). A supplier with a portal link sees the order once it is sent and
+  can acknowledge or reject it, or send its invoice against it.
 - **Lines:** optional catalogue item, description, quantity, unit, unit price excluding VAT, and the VAT
   category the supplier charges (S 5%, Z, E, O). Foreign currency needs an exchange rate to AED.
 - **Email:** the order goes to the supplier as a bilingual plain-text email with the order attached as a
@@ -61,6 +63,9 @@ the order is billed (turned into a purchase).
 `PoInput`: `{ supplier: { name, trn?, email?, country, address? }, issue_date, expected_date?, currency,
 exchange_rate?, lines: [{ item_id?, description, quantity, unit_code, unit_price, tax_category }], notes?,
 location_id? }`. Reorder suggestions create draft orders from low stock ([ITEMS.md](ITEMS.md#reorder-points)).
+
+An order the supplier answered in its portal carries `supplier_ack: { decision: "accepted" | "rejected", at,
+note }` (summaries: `supplier_ack: decision`), written in by the next member request.
 
 `POST /api/companies/:cid/inbound/:id/convert` accepts `purchase_order_id`. `GET /inbound/:id` returns a
 suggested `purchase_order` (`{ id, number, total, status }`) for invoices that are ready to convert.
@@ -114,3 +119,4 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
 | `create_purchase_order` | write | A draft |
 | `send_purchase_order` | critical | Email to the supplier (needs a human confirmation in the chat) |
 | `list_expense_approvals` | read | The queue; deciding is human-only |
+| `list_bills_to_pay`, `list_payment_batches`, `create_payment_batch` | read / write | Supplier payments ([SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)); approving and sending stay human |

@@ -33,7 +33,7 @@
 		if (!ins) return;
 		granted = initialGrant(ins, consentList(ins));
 		const before = ins.installed?.granted ?? [];
-		hosts = Object.fromEntries(ins.permissions.filter((p) => hostSuffix(p.id)).map((p) => [p.id, namedLabel(p.id, before)]));
+		hosts = Object.fromEntries(ins.permissions.filter((p) => hostSuffix(p.id) !== null).map((p) => [p.id, namedLabel(p.id, before)]));
 		accept = false;
 		error = '';
 	});

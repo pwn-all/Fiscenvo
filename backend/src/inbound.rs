@@ -367,13 +367,16 @@ struct InboundDoc {
     xml: String,
     parsed: Option<Parsed>,
     error: Option<String>,
+    /// The purchase order a supplier sent it against in its portal (docs/SUPPLIERS.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purchase_order_id: Option<Uuid>,
 }
 
 impl InboundDoc {
     fn new(xml: String, filename: Option<String>) -> Self {
         match parse_ubl(&xml) {
-            Ok(p) => Self { filename, xml, parsed: Some(p), error: None },
-            Err(e) => Self { filename, xml, parsed: None, error: Some(e) },
+            Ok(p) => Self { filename, xml, parsed: Some(p), error: None, purchase_order_id: None },
+            Err(e) => Self { filename, xml, parsed: None, error: Some(e), purchase_order_id: None },
         }
     }
 
@@ -516,6 +519,29 @@ async fn open_pending(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
     Ok(rows.len())
 }
 
+/// An invoice a supplier sent in its portal, against one of its orders: stored like a delivery to the inbox
+/// (`source` "supplier"), in the caller's transaction.
+pub(crate) async fn insert_from_supplier(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    xml: String,
+    filename: Option<String>,
+    po: Option<Uuid>,
+) -> AppResult<Uuid> {
+    let doc = InboundDoc { purchase_order_id: po, ..InboundDoc::new(xml, filename) };
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO inbound_invoices (id, company_id, source, status, data) VALUES ($1, $2, 'supplier', $3, $4)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(doc.status())
+    .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
+    .execute(db)
+    .await?;
+    Ok(id)
+}
+
 async fn store(st: &AppState, ctx: &CompanyCtx, xml: String, filename: Option<String>) -> AppResult<Stored> {
     let doc = InboundDoc::new(xml, filename);
     let id = Uuid::now_v7();
@@ -620,6 +646,7 @@ pub fn public_routes() -> Router<AppState> {
 }
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    crate::supplier_portal::open_uploads(&st, &ctx).await?; // invoices suppliers sent in their portal
     let (all, exp) = with_duplicates(&st, &ctx).await?;
     Ok(Json(all.iter().map(|s| s.summary(s.duplicate(&all, &exp))).collect()))
 }
@@ -632,7 +659,17 @@ async fn read(
     let (all, exp) = with_duplicates(&st, &ctx).await?;
     let s = all.iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
     let mut out = s.detail(s.duplicate(&all, &exp));
-    if let Some(p) = s.doc.parsed.as_ref().filter(|_| s.status == "ready") {
+    let named = match s.doc.purchase_order_id.filter(|_| s.status == "ready") {
+        Some(po) => {
+            crate::purchasing::load(&st, &ctx, po).await.ok().filter(|p| crate::purchasing::allowed(&p.status, "bill"))
+        }
+        None => None,
+    };
+    if let Some(p) = named {
+        // The order the supplier named in its portal (it was one of its own open orders then).
+        out["purchase_order"] =
+            json!({ "id": p.id, "number": p.number, "total": p.doc.totals().total, "status": p.status });
+    } else if let Some(p) = s.doc.parsed.as_ref().filter(|_| s.status == "ready") {
         out["purchase_order"] = json!(
             crate::purchasing::match_for(
                 &st,

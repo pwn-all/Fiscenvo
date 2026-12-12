@@ -1,5 +1,6 @@
-//! Bank statement parsers: CSV (any common bank layout, with a column mapping), SWIFT MT940 and
-//! ISO 20022 CAMT.053. Pure functions: text in, signed lines out (incoming money positive).
+//! Bank statement parsers: CSV (any common bank layout, with a column mapping), SWIFT MT940, ISO 20022
+//! CAMT.053, OFX (1.x SGML and 2.x XML: bank and credit card statements) and QIF. Pure functions: text in,
+//! signed lines out (incoming money positive; on a credit card a purchase is money out, a payment money in).
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::{Date, Month};
@@ -53,8 +54,13 @@ pub struct Parsed {
 }
 
 pub fn detect(text: &str) -> &'static str {
+    let start = text.trim_start_matches('\u{feff}').trim_start();
     if text.contains("BkToCstmrStmt") {
         "camt053"
+    } else if text.contains("<OFX>") || start.starts_with("OFXHEADER") {
+        "ofx"
+    } else if start.starts_with("!Type:") || start.starts_with("!Account") || start.starts_with("!Option") {
+        "qif"
     } else if text.contains(":61:") && (text.contains(":20:") || text.contains(":60F:")) {
         "mt940"
     } else {
@@ -67,6 +73,8 @@ pub fn parse(text: &str, format: &str, mapping: Option<CsvMapping>) -> Result<Pa
     match format {
         "camt053" => camt053(text),
         "mt940" => Ok(mt940(text)),
+        "ofx" => Ok(ofx(text)),
+        "qif" => Ok(qif(text)),
         _ => Ok(csv(text, mapping)),
     }
 }
@@ -532,10 +540,156 @@ fn camt053(text: &str) -> Result<Parsed, String> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// OFX and QIF
+// ---------------------------------------------------------------------------
+
+/// The value of `<TAG>` in an OFX block: SGML (OFX 1.x, elements without closing tags) or XML (2.x).
+fn ofx_field(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let rest = &block[block.find(&open)? + open.len()..];
+    let raw = rest[..rest.find(['<', '\n', '\r']).unwrap_or(rest.len())].trim();
+    let value = raw
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    (!value.is_empty()).then_some(value)
+}
+
+fn ofx(text: &str) -> Parsed {
+    let mut out = Parsed { format: "ofx", ..Default::default() };
+    out.account = ofx_field(text, "ACCTID");
+    out.currency = ofx_field(text, "CURDEF");
+    for (n, block) in text.split("<STMTTRN>").skip(1).enumerate() {
+        let block = block.split("</STMTTRN>").next().unwrap_or(block);
+        let value = ofx_field(block, "TRNAMT").and_then(|a| amount(&a, false));
+        // YYYYMMDD, then an optional time and zone.
+        let day = ofx_field(block, "DTPOSTED")
+            .and_then(|d| ymd(d.get(..4)?.parse().ok()?, d.get(4..6)?.parse().ok()?, d.get(6..8)?.parse().ok()?));
+        let (Some(value), Some(day)) = (value, day) else {
+            out.errors.push((n + 1, "transaction".into()));
+            continue;
+        };
+        let (name, memo) = (ofx_field(block, "NAME"), ofx_field(block, "MEMO"));
+        let description = [name.clone(), memo].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let reference =
+            ofx_field(block, "REFNUM").or_else(|| ofx_field(block, "CHECKNUM")).or_else(|| ofx_field(block, "FITID"));
+        out.lines.push(Line { date: day, amount: value, description, reference, counterparty: name, balance: None });
+    }
+    out
+}
+
+/// Quicken Interchange Format: records of `D` date, `T` amount, `P` payee, `M` memo, `N` number, ended by `^`.
+/// Dates are numeric (`12/01/2026`, `12/1'26`): day first unless the file proves otherwise, as for CSV.
+fn qif(text: &str) -> Parsed {
+    let mut out = Parsed { format: "qif", ..Default::default() };
+    let mut records: Vec<Vec<(char, String)>> = Vec::new();
+    let (mut current, mut skipping) = (Vec::new(), false);
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if let Some(header) = line.strip_prefix('!') {
+            skipping = header.starts_with("Account") || header.starts_with("Option"); // not transactions
+            continue;
+        }
+        let mut chars = line.chars();
+        match chars.next() {
+            Some('^') if skipping => skipping = false,
+            Some('^') => records.push(std::mem::take(&mut current)),
+            Some(code) if !skipping => current.push((code, chars.as_str().trim().to_string())),
+            _ => {}
+        }
+    }
+    let field = |r: &[(char, String)], c: char| {
+        r.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).filter(|v| !v.is_empty())
+    };
+    let dates: Vec<String> =
+        records.iter().filter_map(|r| field(r, 'D')).map(|d| d.replace('\'', "/").replace(' ', "")).collect();
+    let format = guess_date_format(dates.iter().map(String::as_str));
+    for (n, r) in records.iter().enumerate() {
+        let day = field(r, 'D').and_then(|d| date(&d.replace('\'', "/").replace(' ', ""), format));
+        let value = field(r, 'T').or_else(|| field(r, 'U')).and_then(|a| amount(&a, false));
+        let (Some(day), Some(value)) = (day, value) else {
+            out.errors.push((n + 1, "record".into()));
+            continue;
+        };
+        let payee = field(r, 'P');
+        let description = [payee.clone(), field(r, 'M')].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        out.lines.push(Line {
+            date: day,
+            amount: value,
+            description,
+            reference: field(r, 'N'),
+            counterparty: payee,
+            balance: None,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    #[test]
+    fn ofx_card_and_bank_statements() {
+        // OFX 1.x (SGML) credit card statement: purchases negative, the card payment positive.
+        let sgml = "OFXHEADER:100\r\nDATA:OFXSGML\r\nVERSION:102\r\n\r\n<OFX><CREDITCARDMSGSRSV1><CCSTMTTRNRS><CCSTMTRS>\r\n\
+            <CURDEF>AED<CCACCTFROM><ACCTID>4111XXXXXXXX1111</CCACCTFROM><BANKTRANLIST>\r\n\
+            <STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261203120000[+4:GST]<TRNAMT>-105.00<FITID>C1<NAME>ADNOC &amp; CO<MEMO>FUEL\r\n\
+            </STMTTRN><STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261210<TRNAMT>2,500.00<FITID>C2<NAME>PAYMENT THANK YOU</STMTTRN>\r\n\
+            <STMTTRN><TRNTYPE>DEBIT<DTPOSTED>bad<TRNAMT>-1</STMTTRN></BANKTRANLIST></CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>";
+        assert_eq!(detect(sgml), "ofx");
+        let p = parse(sgml, "ofx", None).unwrap();
+        assert_eq!((p.account.as_deref(), p.currency.as_deref()), (Some("4111XXXXXXXX1111"), Some("AED")));
+        assert_eq!(p.lines.len(), 2);
+        assert_eq!(p.errors, vec![(3, "transaction".to_string())]);
+        let l = &p.lines[0];
+        assert_eq!(
+            (l.date, l.amount, l.description.as_str()),
+            (ymd(2026, 12, 3).unwrap(), d("-105.00"), "ADNOC & CO FUEL")
+        );
+        assert_eq!((l.reference.as_deref(), l.counterparty.as_deref()), (Some("C1"), Some("ADNOC & CO")));
+        assert_eq!(p.lines[1].amount, d("2500.00"));
+        // OFX 2.x (XML) bank statement.
+        let xml = "<?xml version=\"1.0\"?><?OFX OFXHEADER=\"200\" VERSION=\"220\"?><OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>\
+            <CURDEF>USD</CURDEF><BANKACCTFROM><ACCTID>AE070331234567890123456</ACCTID></BANKACCTFROM><BANKTRANLIST>\
+            <STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20261205</DTPOSTED><TRNAMT>-40.5</TRNAMT><FITID>X9</FITID>\
+            <CHECKNUM>1001</CHECKNUM><NAME>Gulf Paper</NAME></STMTTRN></BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>";
+        assert_eq!(detect(xml), "ofx");
+        let p = parse(xml, "ofx", None).unwrap();
+        assert_eq!(p.lines.len(), 1);
+        assert_eq!((p.lines[0].amount, p.lines[0].reference.as_deref()), (d("-40.5"), Some("1001")));
+    }
+
+    #[test]
+    fn qif_records() {
+        let text = "!Account\nNVisa Business\nTCCard\n^\n!Type:CCard\nD03/12/2026\nT-1,050.00\nPDEWA\nMBill 99\nN77\n^\n\
+            D25/12'26\nU2500\nPPayment\n^\nDnot a date\nT1\n^\n";
+        assert_eq!(detect(text), "qif");
+        let p = parse(text, "qif", None).unwrap();
+        assert_eq!(p.lines.len(), 2, "the account block is not a transaction");
+        assert_eq!(p.errors, vec![(3, "record".to_string())]);
+        let l = &p.lines[0];
+        assert_eq!(
+            (l.date, l.amount, l.description.as_str()),
+            (ymd(2026, 12, 3).unwrap(), d("-1050.00"), "DEWA Bill 99")
+        );
+        assert_eq!((l.reference.as_deref(), l.counterparty.as_deref()), (Some("77"), Some("DEWA")));
+        assert_eq!(
+            (p.lines[1].date, p.lines[1].amount),
+            (ymd(2026, 12, 25).unwrap(), d("2500")),
+            "day first, 2-digit year"
+        );
+        let us = "!Type:Bank\nD12/25/2026\nT-5\n^\nD01/02/2026\nT-6\n^\n";
+        assert_eq!(
+            parse(us, "qif", None).unwrap().lines[1].date,
+            ymd(2026, 1, 2).unwrap(),
+            "month first when a date proves it"
+        );
+    }
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()

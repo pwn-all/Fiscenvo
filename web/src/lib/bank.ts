@@ -2,8 +2,11 @@
 export type BankAccount = {
 	id: string;
 	name: string;
+	/** `card`: a credit card, a liability (ledger 2020–2049; docs/BANK.md "Credit cards"). */
+	kind: 'bank' | 'card';
 	bank?: string | null;
 	iban?: string | null;
+	bic?: string | null;
 	currency: string;
 	ledger_code: string;
 	opening_balance: string;
@@ -39,8 +42,9 @@ export type BankTx = {
 	note?: string | null;
 };
 export type BankSuggestion = {
-	/** `payout`: a marketplace settlement's payout; accepting it categorises the line to 1160. */
-	kind: 'invoice' | 'expense' | 'claim' | 'payout';
+	/** `payout`: a marketplace settlement's payout; accepting it categorises the line to 1160. `batch`: a supplier
+	 * payment batch the bank paid as one debit; accepting it pays each of its bills. */
+	kind: 'invoice' | 'expense' | 'claim' | 'payout' | 'batch';
 	id: string;
 	label: string;
 	detail: string;

@@ -451,7 +451,7 @@ async fn ensure(st: &AppState, ctx: &CompanyCtx, customer: Uuid, days: Option<u3
 }
 
 /// What the page sends to prove it holds the link key (the same derivation in `web/src/lib/portal.ts`).
-fn proof(key: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn proof(key: &[u8; 32]) -> [u8; 32] {
     crypto::sha256(&[b"fiscenvo-portal:".as_slice(), key.as_slice()].concat())
 }
 
@@ -563,7 +563,7 @@ async fn email(
 // Public endpoints (the customer's browser)
 // ---------------------------------------------------------------------------
 
-fn private(body: Value) -> Response {
+pub(crate) fn private(body: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store"), (header::HeaderName::from_static("x-robots-tag"), "noindex")], Json(body))
         .into_response()
 }

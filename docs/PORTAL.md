@@ -17,6 +17,9 @@ One private link per customer. The customer opens it without an account and sees
 
 Drafts, other customers' documents and anything else in the books never enter a customer's page.
 
+Suppliers get the same kind of link to their purchase orders, bills and payments: see
+[SUPPLIERS.md](SUPPLIERS.md#supplier-portal).
+
 ## For the team
 
 Customer → **Portal** tab (owners, admins and accountants):

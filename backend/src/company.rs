@@ -15,6 +15,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::asp;
 use crate::auth::Auth;
 use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
@@ -580,17 +581,31 @@ fn parse_logo(data_url: &str, e: &mut Errors) -> Option<Vec<u8>> {
 // E-invoicing provider settings (stored encrypted; the API key is write-only)
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct AspSettings {
     pub provider: String,
     pub endpoint_url: Option<String>,
+    /// The secret: the bridge's bearer key, Flick's API key, A-Cube's password.
     pub api_key: Option<String>,
+    /// Who the secret belongs to: A-Cube's login email, Flick's participant id (asp.rs).
+    pub account: Option<String>,
 }
 
 impl Default for AspSettings {
     fn default() -> Self {
-        Self { provider: "none".into(), endpoint_url: None, api_key: None }
+        Self { provider: "none".into(), endpoint_url: None, api_key: None, account: None }
+    }
+}
+
+impl std::fmt::Debug for AspSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AspSettings")
+            .field("provider", &self.provider)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("account", &self.account)
+            .finish()
     }
 }
 
@@ -601,7 +616,7 @@ pub async fn load_asp(st: &AppState, ctx: &CompanyCtx) -> AppResult<AspSettings>
 }
 
 fn asp_out(s: &AspSettings) -> serde_json::Value {
-    json!({ "provider": s.provider, "endpoint_url": s.endpoint_url, "has_api_key": s.api_key.is_some() })
+    json!({ "provider": s.provider, "endpoint_url": s.endpoint_url, "account": s.account, "has_api_key": s.api_key.is_some() })
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +629,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}", get(get_company).put(update))
         .route("/api/companies/{cid}/logo", get(get_logo).put(put_logo))
         .route("/api/companies/{cid}/einvoicing", get(get_asp).put(put_asp))
+        .route("/api/companies/{cid}/einvoicing/test", post(test_asp))
         .route("/api/lookup/lei/{lei}", get(lookup_lei))
 }
 
@@ -808,25 +824,46 @@ async fn put_asp(
     ctx.require(Role::Admin)?;
     let mut current = load_asp(&st, &ctx).await?;
     let mut e = Errors::default();
-    if !["none", "sandbox", "http"].contains(&req.provider.as_str()) {
+    let p = req.provider.as_str();
+    if !["none", "sandbox", "http", "acube", "flick"].contains(&p) {
         e.add("provider", "invalid");
     }
-    if req.provider == "http" {
-        match &req.endpoint_url {
+    let insecure = |u: &str| st.cfg.allow_insecure_asp && u.starts_with("http://");
+    if ["http", "acube", "flick"].contains(&p) {
+        match req.endpoint_url.as_deref() {
             None => e.add("endpoint_url", "required"),
-            Some(u) if !(v::is_https_url(u) || (st.cfg.allow_insecure_asp && u.starts_with("http://"))) => {
-                e.add("endpoint_url", "invalid_url")
+            // A-Cube runs two fixed hosts (production, sandbox); anything else is a local test double.
+            Some(u) if p == "acube" && !asp::ACUBE_HOSTS.contains(&u) && !insecure(u) => {
+                e.add("endpoint_url", "invalid")
             }
-            Some(u) if !st.cfg.url_allowed(u) => e.add("endpoint_url", "residency_blocked"),
+            Some(u) if !(v::is_https_url(u) || insecure(u)) => e.add("endpoint_url", "invalid_url"),
+            Some(u) if !st.cfg.url_allowed(u) || (p == "acube" && !st.cfg.url_allowed(asp::acube_login(u))) => {
+                e.add("endpoint_url", "residency_blocked")
+            }
             _ => {}
         }
     }
-    e.opt_text("api_key", &req.api_key, 4096);
-    e.finish()?;
-    // The write-only key goes only to the URL it was given for (like the SMTP password with its host).
-    if req.api_key.is_some() || req.endpoint_url != current.endpoint_url {
-        current.api_key = req.api_key;
+    // Whose the secret is: A-Cube signs in with an email, Flick acts for a participant (asp.rs).
+    let account = req.account.as_deref().map(str::trim).filter(|a| !a.is_empty() && ["acube", "flick"].contains(&p));
+    match (p, account) {
+        ("acube" | "flick", None) => e.add("account", "required"),
+        ("acube", Some(a)) if !v::is_email(a) => e.add("account", "invalid_email"),
+        ("flick", Some(a)) if Uuid::parse_str(a).is_err() => e.add("account", "invalid"),
+        _ => {}
     }
+    e.opt_text("api_key", &req.api_key, 4096);
+    // The write-only secret stays only with the provider, URL and account it was given for (like the SMTP
+    // password with its host).
+    let account = account.map(str::to_string);
+    let same =
+        req.provider == current.provider && req.endpoint_url == current.endpoint_url && account == current.account;
+    let api_key = if req.api_key.is_some() || !same { req.api_key } else { current.api_key };
+    if ["acube", "flick"].contains(&p) && api_key.is_none() {
+        e.add("api_key", "required");
+    }
+    e.finish()?;
+    current.api_key = api_key;
+    current.account = account;
     current.provider = req.provider;
     current.endpoint_url = req.endpoint_url;
     let mut tx = ctx.begin(&st.db).await?;
@@ -838,6 +875,13 @@ async fn put_asp(
     tx.commit().await?;
     ctx.audit(&st.db, "einvoicing.settings_updated", json!({ "provider": current.provider })).await;
     Ok(Json(asp_out(&current)))
+}
+
+/// Settings → E-invoicing "Test": the saved credentials, tried against the provider; nothing is sent.
+async fn test_asp(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
+    ctx.require(Role::Admin)?;
+    asp::check(&st, &load_asp(&st, &ctx).await?).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Looks up an LEI in the public GLEIF register so the wizard can confirm the legal name.

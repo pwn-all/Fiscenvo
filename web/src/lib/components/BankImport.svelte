@@ -136,7 +136,7 @@
 			<input
 				type="file"
 				class="sr-only"
-				accept=".csv,.txt,.sta,.940,.mt940,.xml,text/csv,text/plain,application/xml,text/xml"
+				accept=".csv,.txt,.sta,.940,.mt940,.xml,.ofx,.qfx,.qif,text/csv,text/plain,application/xml,text/xml"
 				onchange={(e) => pick(e.currentTarget.files?.[0])}
 			/>
 		</label>

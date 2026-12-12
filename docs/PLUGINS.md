@@ -66,6 +66,7 @@ There is no Nomod plugin: Nomod documents no sandbox or test mode.
 Sales channels:
 
 - [Shopify](plugins/shopify.md): paid orders of a shop become draft invoices with the 5% VAT split from VAT-inclusive prices, once each; refunds become draft credit notes; optional issuing. One package for every shop: the shop is named at install.
+- [Fiscenvo Sync for WooCommerce](plugins/woocommerce.md) (`ae.fiscenvo.woocommerce`): paid orders of a WooCommerce store become draft invoices the same way, refunds draft credit notes, through the store's REST API with a read-only API key; optional issuing and signed webhook. The store is on its own domain: its site is named at install (the site template `net:*`).
 - [Amazon.ae](plugins/amazon.md): shipped Amazon.ae orders (SP-API, the seller's private app) become draft invoices the same way; cancellations become draft credit notes; optional issuing.
 
 There is no noon plugin: noon's public API cannot list a seller's orders. It only pushes the number of
@@ -112,7 +113,12 @@ anything is shown:
    per-merchant API, the first 8 characters of the client id). The dialog then asks for the exact site (one
    name in front of the suffix, `your-store.myshopify.com`), shows it, and the grant stores that host
    only (`net:your-store.myshopify.com`); one host per template. The plugin can call no other
-   subdomain. Changing the site is a new grant, under the same consent rules.
+   subdomain. Changing the site is a new grant, under the same consent rules. **Site template:** for a
+   service that lives on the customer's own domain (a WooCommerce store), a manifest may ask for `net:*`,
+   and then for no other site. The dialog asks for the exact site (`shop.example.com`) and says the plugin
+   can talk to the site you name; the grant stores that one host (`net:shop.example.com`), checked like any
+   exact host: lowercase public name, no wildcard, port, IP address or local name (`localhost`, `.local`,
+   `.internal`…), residency allow-list, private addresses refused when dialling.
 
 The unverified warning reads:
 
@@ -172,6 +178,7 @@ plugin's id; installs, updates and new permissions are emailed to owners and adm
 | `export.bulk` | Data | high | Read whole lists at once (exports) |
 | `net:<host>` | Internet | high | Send HTTPS requests to that exact site |
 | `net:*.<suffix>` | Internet | high | A host template: send HTTPS requests to the one site under `<suffix>` named at install |
+| `net:*` | Internet | high | The site template: send HTTPS requests to the one public site named at install (asked alone, with no other site) |
 | `ui.extend` | Interface | low | Add buttons, a settings page and dashboard widgets |
 | `secrets.store` | Secrets | medium | Keep its own API keys (encrypted, only it can read them) |
 
@@ -310,7 +317,8 @@ from [WEBHOOKS.md](WEBHOOKS.md)) `events.receive`, `schedules` (5 minutes to a w
 `ai_tools` (`{ name, description, input_schema }`, an object schema) `ai.tools`, `provides.payment.on_demand`
 `jobs.background`. A `net:` permission is an
 exact host or a host template `net:*.<suffix>` for a suffix on `HOST_TEMPLATES` (`myshopify.com`,
-`adyenpayments.com`, `api.checkout.com`, `api.sandbox.checkout.com`).
+`adyenpayments.com`, `api.checkout.com`, `api.sandbox.checkout.com`), or the site template `net:*` as its only
+`net:` permission.
 
 ### Exports
 
@@ -454,7 +462,7 @@ this JSON).
 | --- | --- | --- | --- |
 | GET | `/api/plugins/policy` | signed in | `{ policy: "off" \| "verified" \| "any", background: bool, catalog: [{ id, group, risk, critical }] }` |
 | POST | `/api/companies/:cid/plugins/inspect` | admin | `{ package }` (`409 other_publisher \| not_newer` as installing) → `{ manifest, verified, publisher, package_hash, permissions: [{ id, required, reason, group, risk, critical }], hosts: [string], combos: [{ code, permissions: [id] }], installed: null \| { id, version, granted }, added: [id], removed: [id] }`; nothing is stored |
-| POST | `/api/companies/:cid/plugins` | admin (owner for critical or unverified) | `{ package, granted: [id], accept_risks?: bool }` → `201 Install` (a host template is granted as `net:<name>.<suffix>`, one name; an update of the installed plugin of that id keeps the grants it still asks for, new ones go to `pending`, `granted` is ignored); `422 granted: required_missing \| invalid \| residency_blocked`, `422 accept_risks: required`, `403 owner_required`, `409 unverified_forbidden \| plugins_off \| revoked \| other_publisher \| not_newer` (an update that is not a newer version) `\| background_unavailable` (a background permission without `PLUGIN_KEY`) |
+| POST | `/api/companies/:cid/plugins` | admin (owner for critical or unverified) | `{ package, granted: [id], accept_risks?: bool }` → `201 Install` (a host template is granted as `net:<name>.<suffix>`, one name, the site template `net:*` as `net:<exact host>`; an update of the installed plugin of that id keeps the grants it still asks for, new ones go to `pending`, `granted` is ignored); `422 granted: required_missing \| invalid \| residency_blocked`, `422 accept_risks: required`, `403 owner_required`, `409 unverified_forbidden \| plugins_off \| revoked \| other_publisher \| not_newer` (an update that is not a newer version) `\| background_unavailable` (a background permission without `PLUGIN_KEY`) |
 | GET | `/api/companies/:cid/plugins` | admin | `[Install]` |
 | GET | `/api/companies/:cid/plugins/:id` | admin | `Install` |
 | PUT | `/api/companies/:cid/plugins/:id/permissions` | admin (owner for critical, or any new grant of an unverified plugin) | `{ granted: [id] }` → `Install`: pending ones in `granted` are accepted (the others stay pending), granted ones left out are revoked; the same `422`/`403` as installing |
