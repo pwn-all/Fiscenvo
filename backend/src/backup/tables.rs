@@ -147,6 +147,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "pos_session_seq",
     "stock_transfer_seq",
     "stock_count_seq",
+    "self_billing_seq",
     "vat_period_months",
     "vat_first_period_start",
     "ct_year_end_month",
@@ -154,6 +155,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "ct_first_period_end",
     "reminders",
     "ai_autonomy",
+    "books_closed_until",
 ];
 
 const CONSENT: &str = "A person's consent to switch AI, messengers or agents on: switch them on again";

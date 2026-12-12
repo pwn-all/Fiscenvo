@@ -162,7 +162,7 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ] => one(Settings),
         ["payment-settings" | "setup", ..] => one(Settings),
         // Whole-company copies: every area must be visible.
-        ["export" | "import" | "migrate" | "archive", ..] => Some(Scope::In(Settings, &Area::ALL)),
+        ["export" | "import" | "migrate" | "archive" | "backup", ..] => Some(Scope::In(Settings, &Area::ALL)),
         ["custom-reports" | "report-packs", ..] => Some(Scope::In(Reports, &Area::ALL)),
         ["dashboard"] => Some(Scope::In(Reports, &[Sales, Purchases])),
         ["faf", ..] => Some(Scope::In(Tax, &[Sales, Purchases, Accounting])),
