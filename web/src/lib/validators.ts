@@ -47,6 +47,17 @@ export function isHttpsUrl(v: string): boolean {
 	}
 }
 
+/** `v` for an href or a navigation when it is http(s), mailto, tel or a path on this site, else undefined:
+ * never `javascript:`, `data:` or `blob:`. The browser's own URL parser decides, so `java\tscript:` or
+ * leading control characters are seen exactly as the browser will see them. */
+export function safeUrl(v: string | null | undefined): string | undefined {
+	try {
+		return v && /^(https?|mailto|tel):$/.test(new URL(v, 'https://relative.invalid').protocol) ? v : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export function isDecimal(v: string, maxDp: number, allowNegative = false): boolean {
 	const re = new RegExp(`^${allowNegative ? '-?' : ''}\\d+(\\.\\d{1,${maxDp}})?$`);
 	return re.test(v.trim());

@@ -716,6 +716,58 @@ None of these gives the server a way to read company data on its own:
   other records; the plaintext links (project, member, billing invoice, timer start) reveal who logged
   time on which project, not what or how much. Viewers may write only their own time entries.
 
+## Security tests
+
+### Parser robustness (fuzz tests)
+
+Every parser of untrusted input has a deterministic fuzz test that runs in the normal `cargo test` and
+`npm test`: a seeded xorshift generator (no fuzzing dependency), structure-aware mutations of valid samples
+(bit flips, truncation, duplication, ~100 KB fields, deep nesting, invalid UTF-8, BOMs, mixed line endings,
+format tokens) and named corpora of hostile cases. A parser may refuse anything, but it must not panic, hang
+(each input has a time limit), allocate without bound or answer with more than its input warrants. Every
+test is named `fuzz_*`; `SECURITY_ITERATIONS=<n>` raises each target's iteration count to `n` (never below
+its default), and a failure prints the input and reproduces from the fixed seed.
+
+| Area | Tests (`backend/src/fuzz.rs` unless noted) | Default iterations |
+|---|---|---|
+| Bank statements: CSV (with random column mappings), MT940, CAMT.053, OFX, QIF | `fuzz_bank_csv`, `fuzz_bank_mt940`, `fuzz_bank_camt053`, `fuzz_bank_ofx`, `fuzz_bank_qif`, `fuzz_bank_extreme_amounts` | 3,000 each |
+| CSV edge cases: formula prefixes kept as text and neutralised on export (`=`, `+`, `-`, `@`, tab, CR), mixed delimiters, unterminated quotes, 1 MB lines, BOMs | `fuzz_csv_edge_cases` | corpus |
+| Inbound UBL / PINT AE, Tally XML | `fuzz_inbound_ubl`, `fuzz_tally_xml`, `fuzz_tally_extreme_amounts` | 3,000 each |
+| XML attacks on UBL, CAMT.053 and Tally: XXE (`file://`, `http://`), parameter entities, billion laughs, quadratic blowup, 200,000-deep nesting, 1 MB attributes, CDATA, namespace look-alikes | `fuzz_xml_attacks` | corpus |
+| GS1 barcodes; dates, times, IBAN, TRN, BIC, email, phone, amounts | `fuzz_gs1`, `fuzz_dates_and_identifiers` | 5,000 each |
+| PDF active content, file type sniffing, data URLs (receipts, CVs, logos, audio) | `fuzz_pdf_active`, `fuzz_file_sniff`, `fuzz_data_urls` | 3,000 / 2,000 / 3,000 |
+| Polyglots and type confusion: PDF/ZIP, PDF/HTML, PNG with a script after the image, JPEG with a payload in EXIF, GIFAR, SVG with script, HTML named `.pdf`, `.docm` and `.xlsx`/`.docx` with a VBA project, encrypted PDFs, `/Launch` and `/EmbeddedFile` behind `#` escapes or in compressed object streams | `fuzz_file_polyglots` | corpus |
+| Full backup: signed manifest, mutated parts on disk | `fuzz_backup_manifest`, `fuzz_backup_parts` | 2,000 / 300 |
+| Zip tricks: `../../x`, absolute, `C:\`, NUL and RTL names, symlinks, unlisted entries, a part given twice or from another backup, huge declared sizes, sizes that do not match, 65,535 claimed entries, nested zips, a 64 MiB zip bomb, encrypted entries | `fuzz_zip_attacks` | corpus |
+| CRM import bundle, marketplace settlement rows | `fuzz_crm_import_bundle`, `fuzz_marketplace_settlement` | 3,000 each |
+| Plugins: manifest, signed `.fpk` package (mutations re-signed so they reach validation), WebAssembly module | `fuzz_plugin_manifest`, `fuzz_plugin_package`, `fuzz_plugin_wasm` | 3,000 / 1,500 / 3,000 |
+| Webhooks (Telegram, WhatsApp), call keys, API tokens | `fuzz_webhook_payloads` | 3,000 |
+| Passkey authenticator data and COSE keys (CBOR) | `fuzz_passkey_auth_data` (`backend/src/passkeys.rs`) | 3,000 |
+| Files we write from stored text: ISO 20022 pain.001 (well-formed, every name round-trips, one transfer per account), bank CSV, XLSX | `fuzz_pain001`, `fuzz_xlsx_writer` | 1,500 / 500 |
+| Outreach replies (MIME) and the IMAP client against a hostile server | `fuzz_outreach_mail`, `fuzz_outreach_imap` | 2,000 / 1,500 |
+| Central bank exchange-rate pages (CBUAE, ECB) | `fuzz_fx_feeds` | 3,000 |
+| Import endpoints with hostile JSON (bank preview, payroll register, marketplace preview, CRM dry run, Tally upload, inbound upload): only `2xx`/`4xx` | `fuzz_api_imports` (`backend/tests/fuzz_api.rs`, needs `DATABASE_URL_TEST`) | 60 per endpoint |
+| Web: CSV, XLSX and zip reading (zip bombs capped at 64 MB, encrypted entries skipped), XML attacks, HTML-as-xls tables, CRM files, receipt OCR text, import value normalisers, `safeUrl` | `fuzz_csv_parser`, `fuzz_xlsx_reader`, `fuzz_zip_archive_tricks`, `fuzz_xml_attacks`, `fuzz_html_table_reader`, `fuzz_crm_read_file`, `fuzz_receipt_parser`, `fuzz_import_values`, `fuzz_safe_url` (`web/src/lib/selfcheck.test.ts`) | 300 to 5,000 |
+
+What the tests established and the code now enforces:
+
+- **No entity is ever expanded or fetched.** The XML parser (roxmltree) refuses any DTD, so XXE, parameter
+  entities and billion laughs end in a parse error; the tests prove it for each XML reader.
+- **Archive entry names are never paths.** A full backup is read into memory entry by entry and checked
+  against its signed manifest (size, SHA-256); nothing is extracted next to the parts. Office files are
+  opened only to check their main part, their content types and that they carry no VBA project.
+- **Amounts at the edge of `Decimal`.** Bank statements and Tally exports read amounts beyond 10^13 as
+  unreadable (as inbound e-invoices already did), so running balances and sums cannot overflow, and
+  divisions by a near-zero quantity are checked.
+- **XML we write** (PINT AE, pain.001, XLSX) drops the characters XML 1.0 forbids (controls, U+FFFE,
+  U+FFFF), and every value in a pain.001 file is escaped, validated or not.
+- **Debug builds** compile `rust_decimal` optimised: its parser recurses once per digit, and an amount
+  with 100,000 leading zeros overflowed the stack of a debug server (release builds were never affected).
+
+Not covered: image decoding inside PDF generation (a member's own logo), the API responses of connected
+apps (Zoho, QuickBooks, Xero, CRM APIs; authenticated providers) and browser-only code (OCR, the browser's
+own decompression).
+
 ## Operational guidance
 
 - Run behind a TLS-terminating reverse proxy and set `TRUST_PROXY=true` so the client IP is correct.

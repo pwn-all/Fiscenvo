@@ -917,7 +917,7 @@ fn basic_key(headers: &HeaderMap) -> Option<String> {
 }
 
 /// A call's key from its text: hex, or base64url in calls placed before Basic-auth callbacks.
-fn parse_key(k: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_key(k: &str) -> Option<[u8; 32]> {
     let bytes = match k.len() {
         64 => data_encoding::HEXLOWER_PERMISSIVE.decode(k.as_bytes()).ok()?,
         _ => crypto::b64u_decode(k)?,

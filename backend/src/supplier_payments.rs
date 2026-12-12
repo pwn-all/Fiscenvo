@@ -577,7 +577,7 @@ fn text(s: &str, max: usize) -> String {
 
 fn agent(bic: Option<&str>) -> String {
     match bic {
-        Some(b) => format!("<FinInstnId><BIC>{b}</BIC></FinInstnId>"),
+        Some(b) => format!("<FinInstnId><BIC>{}</BIC></FinInstnId>", crate::pint_ae::esc(b)),
         // pain.001.001.03 requires the debtor agent; without a BIC the usual marker is NOTPROVIDED.
         None => "<FinInstnId><Othr><Id>NOTPROVIDED</Id></Othr></FinInstnId>".into(),
     }
@@ -600,6 +600,8 @@ pub fn pain001(number: &str, created: OffsetDateTime, company: &str, d: &Debtor,
     );
     let ts = transfers(&b.items);
     let (count, sum) = (ts.len(), b.total());
+    // Validated when saved; escaped anyway, so no stored value can restructure the bank file.
+    let (esc, ccy) = (crate::pint_ae::esc, crate::pint_ae::esc(&b.currency));
     let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     x += "<Document xmlns=\"urn:iso:std:iso:20022:tech:xsd:pain.001.001.03\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">";
     x += "<CstmrCdtTrfInitn><GrpHdr>";
@@ -608,23 +610,23 @@ pub fn pain001(number: &str, created: OffsetDateTime, company: &str, d: &Debtor,
     x += &format!("<InitgPty><Nm>{}</Nm></InitgPty></GrpHdr>", text(company, 140));
     x += &format!("<PmtInf><PmtInfId>{}</PmtInfId><PmtMtd>TRF</PmtMtd><BtchBookg>true</BtchBookg>", text(number, 35));
     x += &format!("<NbOfTxs>{count}</NbOfTxs><CtrlSum>{sum:.2}</CtrlSum>");
-    x += &format!("<ReqdExctnDt>{}</ReqdExctnDt>", b.execution_date);
+    x += &format!("<ReqdExctnDt>{}</ReqdExctnDt>", esc(&b.execution_date));
     x += &format!("<Dbtr><Nm>{}</Nm><PstlAdr><Ctry>AE</Ctry></PstlAdr></Dbtr>", text(company, 140));
-    x += &format!("<DbtrAcct><Id><IBAN>{}</IBAN></Id><Ccy>{}</Ccy></DbtrAcct>", d.iban, b.currency);
+    x += &format!("<DbtrAcct><Id><IBAN>{}</IBAN></Id><Ccy>{ccy}</Ccy></DbtrAcct>", esc(&d.iban));
     x += &format!("<DbtrAgt>{}</DbtrAgt><ChrgBr>SHAR</ChrgBr>", agent(d.bic.as_deref()));
     for t in &ts {
         let i = t.first();
         x += &format!("<CdtTrfTxInf><PmtId><EndToEndId>{}</EndToEndId></PmtId>", text(&i.end_to_end, 35));
-        x += &format!("<Amt><InstdAmt Ccy=\"{}\">{:.2}</InstdAmt></Amt>", b.currency, t.amount);
+        x += &format!("<Amt><InstdAmt Ccy=\"{ccy}\">{:.2}</InstdAmt></Amt>", t.amount);
         if let Some(bic) = &i.bic {
             x += &format!("<CdtrAgt>{}</CdtrAgt>", agent(Some(bic)));
         }
         x += &format!(
             "<Cdtr><Nm>{}</Nm><PstlAdr><Ctry>{}</Ctry></PstlAdr></Cdtr>",
             text(&i.supplier_name, 140),
-            i.country
+            esc(&i.country)
         );
-        x += &format!("<CdtrAcct><Id><IBAN>{}</IBAN></Id></CdtrAcct>", i.iban);
+        x += &format!("<CdtrAcct><Id><IBAN>{}</IBAN></Id></CdtrAcct>", esc(&i.iban));
         x += &format!("<RmtInf><Ustrd>{}</Ustrd></RmtInf></CdtTrfTxInf>", text(&t.remittance(), 140));
     }
     x += "</PmtInf></CstmrCdtTrfInitn></Document>\n";

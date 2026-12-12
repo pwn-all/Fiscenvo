@@ -83,6 +83,11 @@ pub fn parse(text: &str, format: &str, mapping: Option<CsvMapping>) -> Result<Pa
 // Numbers and dates
 // ---------------------------------------------------------------------------
 
+/// Beyond 10^13 (no real statement) an amount is unreadable, so running balances cannot overflow.
+fn bounded(d: Decimal) -> Option<Decimal> {
+    (d.abs() <= Decimal::from(10_000_000_000_000_i64)).then_some(d)
+}
+
 /// Reads `1,234.56`, `-1,234.56`, `(1,234.56)`, `1234.56-`, `1,234.56 CR`/`DR`, `AED 1,234.56`.
 pub fn amount(raw: &str, decimal_comma: bool) -> Option<Decimal> {
     let mut s: String = raw.chars().filter(|c| !c.is_whitespace() && *c != '\u{a0}' && *c != '\'').collect();
@@ -109,7 +114,7 @@ pub fn amount(raw: &str, decimal_comma: bool) -> Option<Decimal> {
     if s.is_empty() || s.matches('.').count() > 1 {
         return None;
     }
-    let d: Decimal = s.parse().ok()?;
+    let d = bounded(s.parse().ok()?)?;
     Some(if negative { -d } else { d })
 }
 
@@ -293,7 +298,7 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
         return out;
     };
     out.headers = rows.get(m.header_row).cloned().unwrap_or_default();
-    let body = || rows.iter().enumerate().skip(m.header_row + 1);
+    let body = || rows.iter().enumerate().skip(m.header_row.saturating_add(1));
     let format = match m.date_format.as_str() {
         "dmy" => "dmy",
         "mdy" => "mdy",
@@ -484,11 +489,11 @@ fn camt053(text: &str) -> Result<Parsed, String> {
             if text_at(bal, &["Tp", "CdOrPrtry", "Cd"]).as_deref() == Some("OPBD") {
                 let sign =
                     if text_at(bal, &["CdtDbtInd"]).as_deref() == Some("DBIT") { -Decimal::ONE } else { Decimal::ONE };
-                balance = text_at(bal, &["Amt"]).and_then(|a| a.parse::<Decimal>().ok()).map(|a| a * sign);
+                balance = text_at(bal, &["Amt"]).and_then(|a| a.parse().ok()).and_then(bounded).map(|a| a * sign);
             }
         }
         for (n, entry) in stmt.children().filter(|n| n.tag_name().name() == "Ntry").enumerate() {
-            let value = text_at(entry, &["Amt"]).and_then(|a| a.parse::<Decimal>().ok());
+            let value = text_at(entry, &["Amt"]).and_then(|a| a.parse().ok()).and_then(bounded);
             // The booking's own direction, reversals included (ISO 20022: a returned payment is CRDT with
             // `RvslInd`), unlike MT940's RC/RD above.
             let credit = text_at(entry, &["CdtDbtInd"]).as_deref() == Some("CRDT");

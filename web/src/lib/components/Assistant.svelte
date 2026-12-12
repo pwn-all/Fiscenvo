@@ -7,6 +7,7 @@
 	import { i18n, intlLocale, t } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
 	import { formatMessage } from '#lib/chat.ts';
+	import { safeUrl } from '#lib/validators.ts';
 	import type { AiSettings, Chat, ChatSummary } from '#lib/types.ts';
 	import { browserRecognizer, loadPrefs, recognize, savePrefs, speak, startRecording, stopSpeaking, transcribe, type VoiceInfo } from '#lib/voice.ts';
 	import Icon from './Icon.svelte';
@@ -388,7 +389,7 @@
 						<div class="action {a.ok ? 'ok' : 'fail'}">
 							<span aria-label={a.ok ? t('chat.ok') : t('chat.failed')}>{a.ok ? '✓' : '✗'}</span>
 							<span class="grow">{a.summary}</span>
-							{#if a.link}<a class="btn sm" href={a.link} onclick={() => el.close()}>{t('chat.open_link')}</a>{/if}
+							{#if a.link}<a class="btn sm" href={safeUrl(a.link)} onclick={() => el.close()}>{t('chat.open_link')}</a>{/if}
 						</div>
 					{/each}
 					{#each m.pending ?? [] as p (p.id)}

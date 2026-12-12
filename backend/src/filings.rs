@@ -1848,8 +1848,9 @@ pub fn csv_cell(v: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    // Quote every cell and neutralise spreadsheet formulas.
-    let s = if s.starts_with(['=', '+', '-', '@']) && s.parse::<f64>().is_err() { format!("'{s}") } else { s };
+    // Quote every cell and neutralise spreadsheet formulas (OWASP: also a leading tab or carriage return).
+    let s =
+        if s.starts_with(['=', '+', '-', '@', '\t', '\r']) && s.parse::<f64>().is_err() { format!("'{s}") } else { s };
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 

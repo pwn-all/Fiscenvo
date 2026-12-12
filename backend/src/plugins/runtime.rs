@@ -241,7 +241,7 @@ async fn compiled(st: &AppState, hash: &str) -> AppResult<Arc<CompiledPlugin>> {
 /// Refuses a module that could run or allocate before the sandbox's limits apply: Extism links a module
 /// (instantiating it, with its start function and `_initialize`) before it attaches the memory limit, and
 /// it limits neither tables nor garbage-collected objects. A plugin built with the SDK passes.
-fn check_module(wasm: &[u8]) -> Result<(), String> {
+pub(crate) fn check_module(wasm: &[u8]) -> Result<(), String> {
     use wasmparser::{CompositeInnerType, Encoding, Parser, Payload};
     let (mut memories, mut table_elements) = (0, 0u64);
     for payload in Parser::new(0).parse_all(wasm) {

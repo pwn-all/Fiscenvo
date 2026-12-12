@@ -1510,9 +1510,10 @@ pub mod tally {
     }
 
     fn num(s: &str) -> Decimal {
-        // "1500.00", "-1500.00", "100.00/Nos", "2 Nos"
+        // "1500.00", "-1500.00", "100.00/Nos", "2 Nos"; beyond 10^13 (no real ledger) it reads as 0, so the sums
+        // below cannot overflow.
         let s: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
-        s.parse().unwrap_or_default()
+        s.parse().ok().filter(|d: &Decimal| d.abs() <= Decimal::from(10_000_000_000_000_i64)).unwrap_or_default()
     }
 
     fn child<'a>(n: roxmltree::Node<'a, 'a>, tag: &str) -> String {
@@ -1664,7 +1665,7 @@ pub mod tally {
             let total = party_entry.map(|e| num(&child(*e, "AMOUNT")).abs()).unwrap_or_default();
             let tax: Decimal = lines.iter().filter(|e| is_tax(e)).map(|e| num(&child(*e, "AMOUNT")).abs()).sum();
             let rate = if total > tax && !tax.is_zero() {
-                (tax * Decimal::from(100) / (total - tax)).round_dp(0)
+                (tax * Decimal::from(100)).checked_div(total - tax).unwrap_or_default().round_dp(0)
             } else {
                 Decimal::ZERO
             };
@@ -1707,7 +1708,7 @@ pub mod tally {
                     doc.lines.push(SrcLine {
                         description: child(s, "STOCKITEMNAME"),
                         quantity: qty,
-                        price: (amount / qty).round_dp(4),
+                        price: amount.checked_div(qty).unwrap_or_default().round_dp(4),
                         tax: label.clone(),
                         rate,
                     });

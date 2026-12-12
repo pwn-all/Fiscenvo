@@ -87,7 +87,7 @@ struct Profile {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
-struct Row {
+pub(crate) struct Row {
     date: String,
     order: Option<String>,
     kind: String,
@@ -200,7 +200,7 @@ fn default_supplier(marketplace: &str) -> Option<&'static str> {
 /// The report's sums. Customer money is netted per order and month: an order whose money in the report is
 /// negative was refunded, so a promotion inside an order lowers its sale instead of becoming a refund.
 #[derive(Debug, Default, PartialEq)]
-struct Sums {
+pub(crate) struct Sums {
     start: Option<Date>,
     end: Option<Date>,
     /// Per month (`YYYY-MM`): first and last day with customer money, sales and refunds (VAT included).
@@ -212,7 +212,7 @@ struct Sums {
     other: Decimal,
 }
 
-fn validate_rows(rows: &[Row]) -> AppResult<Vec<Date>> {
+pub(crate) fn validate_rows(rows: &[Row]) -> AppResult<Vec<Date>> {
     if rows.is_empty() {
         return Err(AppError::field("rows", "required"));
     }
@@ -239,7 +239,7 @@ fn validate_rows(rows: &[Row]) -> AppResult<Vec<Date>> {
         .collect()
 }
 
-fn sums(rows: &[Row], dates: &[Date]) -> Sums {
+pub(crate) fn sums(rows: &[Row], dates: &[Date]) -> Sums {
     let mut s = Sums::default();
     let mut nets: BTreeMap<(String, String), Decimal> = BTreeMap::new();
     for (r, d) in rows.iter().zip(dates) {
