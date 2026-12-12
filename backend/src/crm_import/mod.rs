@@ -556,9 +556,18 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
                 .ok_or_else(|| AppError::conflict("busy", "Another import is running for this company"))?,
         ),
     };
+    let result = import_locked(&st, &ctx, req).await;
+    // Released on every path: a refused import must not leave the next one waiting for a dropped lease.
+    if let Some(l) = lease {
+        l.release().await;
+    }
+    result
+}
+
+async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppResult<Json<Value>> {
     let (source, bundle, mut job) = match (req.job, req.bundle) {
         (Some(id), _) => {
-            let j = load_job(&st, &ctx, id).await?;
+            let j = load_job(st, ctx, id).await?;
             if j.status != "ready" {
                 return Err(AppError::conflict("import_not_ready", "The data is not ready to import"));
             }
@@ -573,7 +582,7 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
         }
         (None, None) => return Err(AppError::field("bundle", "required")),
     };
-    let p = plan(&st, &ctx, &source, &bundle, &req.stages, &req.owners).await?;
+    let p = plan(st, ctx, &source, &bundle, &req.stages, &req.owners).await?;
     if req.dry_run {
         return Ok(Json(json!({ "dry_run": true, "report": p.report })));
     }
@@ -583,10 +592,7 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
         j.data.bundle = None;
         j.data.result = Some(counts.clone());
     }
-    apply(&st, &ctx, &p, job.as_ref()).await?;
-    if let Some(l) = lease {
-        l.release().await;
-    }
+    apply(st, ctx, &p, job.as_ref()).await?;
     ctx.audit(&st.db, "crm.imported", json!({ "source": source, "counts": counts })).await;
     Ok(Json(json!({ "dry_run": false, "result": counts })))
 }
