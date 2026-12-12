@@ -609,7 +609,8 @@ export const es: Record<string, string> = {
   "team.emailed": "Invitación enviada por correo electrónico a {email}.",
   "err.ai_not_configured":
     "El asistente de IA no está configurado para esta empresa.",
-  "err.period_locked": "Esta fecha pertenece a un periodo de IVA ya declarado.",
+  "err.period_locked":
+    "Esta fecha se encuentra en un período cerrado: ya se ha presentado su declaración del IVA o se han cerrado los libros hasta dicha fecha.",
   "err.invoice_changed":
     "Esta factura se modificó entretanto. Recárguela e inténtelo de nuevo.",
   "err.exchange_rate_mismatch":
@@ -4011,7 +4012,7 @@ export const es: Record<string, string> = {
   "mp.period.last_quarter": "Último trimestre",
   "mp.period.year_to_date": "Acumulado del año",
   "mp.period_hint":
-    "El último mes completo o trimestre anterior a la fecha de envío, o el ejercicio fiscal hasta el día anterior. Los informes guardados también utilizan este periodo.",
+    "El último mes completo, trimestre o ejercicio fiscal anterior a la fecha de envío, o el ejercicio fiscal hasta el día anterior. Los informes guardados también utilizan este periodo.",
   "mp.every": "Enviar",
   "mp.every.week": "Cada semana",
   "mp.every.month": "Cada mes",
@@ -6155,4 +6156,463 @@ export const es: Record<string, string> = {
   "ntf.in_2h": "En 2 horas",
   "ntf.in_5h": "En 5 horas",
   "ntf.tomorrow_at": "Mañana {time}",
+  "lg.close.title": "Cerrar los libros",
+  "lg.close.intro":
+    "No se puede añadir, modificar ni eliminar nada con fecha igual o anterior a esta fecha en ningún módulo, al igual que en un período cuya declaración del IVA ya se haya presentado. Cierre un mes o un año de esta manera, incluso dentro de un trimestre del IVA abierto o sin registro a efectos del IVA.",
+  "lg.close.until": "Cuentas cerradas hasta",
+  "lg.close.none": "No cerrado",
+  "lg.close.closed": "Cerrado hasta {date}",
+  "lg.close.save": "Cerrar los libros",
+  "lg.close.saved": "Cuentas cerradas hasta {date}",
+  "lg.close.reopen": "Reabrir",
+  "lg.close.reopened": "Se han reabierto los libros",
+  "lg.close.reason": "Motivo de la reapertura",
+  "lg.close.reopen_hint":
+    "Retroceder la fecha o borrarla reabre los períodos cerrados: solo el propietario puede hacerlo, indicando un motivo. El motivo se conserva en el historial que aparece a continuación y el cambio se registra en el registro de auditoría.",
+  "lg.close.owner_only":
+    "Solo el propietario puede reabrir los libros cerrados.",
+  "lg.close.filed_note":
+    "Las declaraciones de IVA presentadas también bloquean sus períodos, sea cual sea esta fecha.",
+  "err.item_changed":
+    "Otra persona ha modificado este elemento después de que usted lo abriera. Ciérrelo y vuelva a abrirlo para ver los cambios realizados, y a continuación realice los suyos.",
+  "err.customer_changed":
+    "Otra persona ha modificado este cliente después de que usted lo abriera. Ciérrelo y vuelva a abrirlo para ver los cambios realizados, y a continuación realice los suyos.",
+  "exp.duplicate_title": "¿Ya se ha registrado?",
+  "exp.duplicate_body":
+    "Ya se ha registrado una compra de este proveedor con este número de documento. Regístrela de nuevo solo si se trata de un documento diferente, por ejemplo, cuando el proveedor haya reiniciado su numeración.",
+  "exp.duplicate_confirm": "Registre de todos modos",
+  "err.expense_changed":
+    "Otra persona ha modificado esta compra después de que usted la abriera. Ciérrela y vuelva a abrirla para ver los cambios realizados, y a continuación realice los suyos.",
+  "faf.warn.payroll_not_included":
+    "Se han omitido los datos de nóminas: el propietario o el administrador no le ha facilitado los totales de nóminas.",
+  "mp.period.last_year": "Último ejercicio fiscal",
+  "mp.every.quarter": "Cada trimestre",
+  "mp.every.year": "Cada año",
+  "mp.month": "En",
+  "mp.day_hint_quarter":
+    "Se envían en enero, abril, julio y octubre; del día 1 al 28.",
+  "mp.sched.quarter": "Trimestralmente el día {day}",
+  "mp.sched.year": "Anual en {day} {month}",
+  "mg.toggle": "Régimen de margen de beneficio",
+  "mg.intro":
+    "Para artículos de segunda mano, antigüedades y objetos de colección. El IVA solo se aplica a su margen (precio de venta menos lo que pagó por el artículo) y la factura no incluye el IVA. Introduzca lo que pagó por cada artículo.",
+  "mg.purchase_price": "Precio de compra por unidad",
+  "mg.purchase_hint":
+    "Lo que ha pagado, más los costes de compra cuyo IVA no ha podido recuperar.",
+  "mg.confirm":
+    "Confirmo para cada artículo: se trata de un bien de segunda mano, una antigüedad (de más de 50 años) o un objeto de colección que ya estuvo sujeto al IVA anteriormente; lo hemos comprado a alguien no registrado a efectos del IVA, a un vendedor que también utilizaba el régimen de margen, o sin recuperar su IVA; y no se emite ninguna factura en la que figure el IVA por esta venta (Reglamento Ejecutivo, art. 29).",
+  "mg.confirm_hint":
+    "La aplicación no puede comprobar cómo se adquirieron los productos. Si no se cumple alguna de las condiciones, aplique en su lugar un IVA del 5 % sobre el precio total.",
+  "mg.vat": "IVA sobre el margen (no se muestra al comprador)",
+  "ag.toggle": "Facturación como agente designado",
+  "ag.intro":
+    "Usted vende en nombre y por cuenta de un mandante, por ejemplo, un corredor de seguros que cobra una prima. La venta y su IVA pertenecen al mandante y no se incluyen en su declaración de IVA; lo que paga el comprador se debe al mandante. Facture su propia comisión al mandante por separado.",
+  "ag.principal": "Mandante",
+  "ag.choose": "Seleccione el principal (un cliente con un TRN)",
+  "sb.tab": "Autofacturación",
+  "sb.new": "Nueva factura autofacturada",
+  "sb.title": "Factura autofacturada",
+  "sb.intro":
+    "Usted es el comprador y emite la factura fiscal a su proveedor. Esto solo está permitido cuando el proveedor está registrado a efectos del IVA y ha aceptado por escrito que usted emita sus facturas fiscales y que él no las emita (Reglamento Ejecutivo, art. 59, apartado 9). Se contabiliza como una compra suya, con su IVA soportado, y no como una venta.",
+  "sb.supplier": "Proveedor",
+  "sb.choose_supplier": "Elija un proveedor con un acuerdo de autofacturación",
+  "sb.no_suppliers":
+    "Ningún proveedor tiene aún un acuerdo de autofacturación. Cree aquí el proveedor (o ábralo en «Clientes») e introduzca la fecha del acuerdo por escrito.",
+  "sb.new_supplier": "Nuevo proveedor",
+  "sb.booked": "Registrado como una compra",
+  "sb.booked_hint":
+    "Esta factura registra lo que ha comprado: figura en sus gastos junto con el IVA soportado. Registre allí su pago.",
+  "sb.open_expense": "Inicie la compra",
+  "sb.empty": "Aún no hay facturas autofacturadas",
+  "cust.sb": "Acuerdo de autofacturación",
+  "cust.sb_hint":
+    "Solo en el caso de un proveedor registrado a efectos del IVA que haya aceptado por escrito que usted emita las facturas fiscales correspondientes a lo que le suministra, y que él mismo no las emita (Reglamento de Ejecución, art. 59, apartado 9). Conserve el acuerdo firmado.",
+  "cust.sb_date": "Fecha del acuerdo escrito",
+  "treat.margin_goods": "Mercancías sujetas al régimen de margen (sin IVA)",
+  "v.not_taxable":
+    "Solo las facturas fiscales pueden autofacturarse: añada una línea sujeta a impuestos",
+  "v.requires_supplier_iban":
+    "Una transferencia bancaria requiere el IBAN del proveedor, que la aplicación no almacena: seleccione «pago a cuenta bancaria» u otra forma de pago.",
+  "v.not_for_self_billing": "No disponible en una factura autofacturada",
+  "fld.margin_confirmed": "Condiciones del régimen de margen",
+  "fld.principal_id": "Mandante",
+  "fld.principal.trn": "Número de registro fiscal (TRN) del titular",
+  "fld.customer.self_billing_agreed":
+    "Acuerdo de autofacturación del proveedor",
+  "vat.margin_scheme":
+    "Ha utilizado el régimen de margen de beneficio en este periodo: responda «Sí» a la pregunta sobre el régimen de margen de beneficio de la declaración.",
+  "local.title": "¿Quién puede abrir Fiscenvo?",
+  "local.choice": "¿Quién puede abrirlo?",
+  "local.now": "Fiscenvo se abre en {url}",
+  "local.safest": "El más seguro",
+  "local.opt.local": "Solo en este ordenador",
+  "local.opt.network": "Otros dispositivos de mi red",
+  "local.opt.internet": "Internet, en mi propio dominio",
+  "local.hint.local": "Nada en la red puede acceder a él",
+  "local.hint.network":
+    "Teléfonos y ordenadores conectados a su red Wi-Fi o a la red de la oficina, a través de https",
+  "local.hint.internet":
+    "A través de su propio túnel https o proxy inverso en este ordenador",
+  "local.warn_title": "Antes de abrirlo en otro ordenador que no sea este",
+  "local.warn":
+    "Cualquier persona que pueda acceder a la dirección puede intentar iniciar sesión. Cada cuenta requiere una contraseña y una autenticación de dos factores; no obstante, mantenga actualizados el sistema de este ordenador y Fiscenvo, y utilice contraseñas seguras. Las copias de seguridad son su responsabilidad: guarde las copias fuera de este ordenador.",
+  "local.passkeys":
+    "Las claves de acceso están vinculadas a una dirección: las creadas en la dirección anterior dejan de funcionar en la nueva. Asegúrese de que todas las cuentas tengan activada la aplicación de autenticación antes de realizar el cambio.",
+  "local.net_intro":
+    "Fiscenvo aloja https por sí mismo, con un certificado generado en este ordenador. Cada dispositivo lo considera de confianza una vez, y este ordenador también.",
+  "local.net_step1":
+    "1. En este ordenador: descargue el certificado y añádalo como de confianza.",
+  "local.net_download": "Descargue el certificado",
+  "local.net_os":
+    "Mac: abra el archivo, añádalo al llavero de inicio de sesión y, a continuación, en «Acceso al llavero», establezca la opción «Confiar» en «Confiar siempre». Windows: abra el archivo, seleccione «Instalar certificado», «Usuario actual» y «Entidades de certificación raíz de confianza». Firefox mantiene su propia lista: «Configuración», «Privacidad y seguridad», «Certificados», «Ver certificados», «Entidades» e «Importar».",
+  "local.net_step2":
+    "2. En cualquier otro dispositivo: escanee este código o abra {page}; a continuación, descargue el certificado que aparece allí y confíe en él.",
+  "local.net_qr": "Código que abre la página del certificado",
+  "local.net_fp":
+    "Huella digital del certificado (SHA-256). Debe ser la misma en todos los dispositivos:",
+  "local.net_step3":
+    "3. Seleccione la opción correspondiente a continuación. A continuación, se abrirá Fiscenvo en {url}.",
+  "local.net_ip":
+    "Los dispositivos que no puedan encontrar nombres .local pueden utilizar {ip}: las claves de acceso solo funcionan con el nombre, mientras que la aplicación de autenticación funciona con ambos.",
+  "local.net_firewall":
+    "Es posible que su sistema le pregunte si Fiscenvo puede aceptar conexiones: permítalo únicamente en redes privadas.",
+  "local.net_unavailable":
+    "El nombre de este ordenador no se puede utilizar en la red. Cambie el nombre del ordenador utilizando únicamente letras, dígitos y guiones, o utilice la opción de Internet con un túnel.",
+  "local.inet_intro":
+    "Fiscenvo solo está a la escucha en este ordenador. Ejecute aquí un túnel o un proxy inverso que sirva su dominio a través de HTTPS, redirija a {local} y transmita la dirección del visitante en el campo X-Forwarded-For: por ejemplo, Cloudflare Tunnel (cloudflared tunnel --url {local}) o Caddy con su dominio apuntando a este ordenador.",
+  "local.url": "Su dirección https",
+  "local.url_hint":
+    "La dirección que los usuarios abren, p. ej., https://books.example.ae",
+  "local.password": "Su contraseña, para confirmar",
+  "local.save": "Guardar y reiniciar",
+  "local.moved":
+    "Guardado. Fiscenvo se reinicia y se abre en {url}. Vuelva a iniciar sesión allí.",
+  "local.owner_only":
+    "Solo la cuenta que haya instalado Fiscenvo en este ordenador puede modificar esta configuración.",
+  "local.backup":
+    "Sus datos se encuentran en {dir}. Realice una copia de seguridad de esta carpeta mientras Fiscenvo esté detenido y descargue periódicamente una copia de seguridad de cada empresa (Configuración → Importar/Exportar).",
+  "local.welcome_title": "Bienvenido a Fiscenvo",
+  "local.welcome_sub":
+    "Fiscenvo se ejecuta en este ordenador y guarda su contabilidad aquí. ¿Quién debería poder abrirlo?",
+  "local.welcome_later":
+    "En primer lugar, cree su cuenta aquí, en este ordenador. A continuación, permita el acceso a otros dispositivos desde Ajustes → Preferencias → ¿Quién puede abrir Fiscenvo?: hasta que su cuenta exista, nadie más podrá reclamar esta instalación.",
+  "local.welcome_backup":
+    "Sus libros contables se almacenan en este ordenador. Realice copias de seguridad con regularidad.",
+  "local.welcome_continue": "Crear mi cuenta",
+  "err.totp_first":
+    "Active primero la aplicación de autenticación (Ajustes → Seguridad): las claves de acceso solo funcionan en la dirección para la que se crearon.",
+  "v.domain_required":
+    "Utilice un nombre de dominio, no una dirección IP ni «localhost»",
+  "v.no_network_name":
+    "El nombre de este ordenador no se puede utilizar en la red",
+  "acc.button": "Acceso",
+  "acc.custom": "Acceso personalizado",
+  "acc.title": "Acceso para {name}",
+  "acc.hint":
+    "Restrinja el acceso de esta persona área por área. El acceso nunca supera su rol ({role}), salvo en el caso de los totales de nóminas, y siguen aplicándose los límites propios del rol. Los cambios se aplican a partir de su siguiente solicitud, ya sea en la aplicación, a través de tokens de API, aplicaciones de IA conectadas o el asistente.",
+  "acc.totals_note":
+    "La opción de nóminas «Solo totales» añade los totales salariales mensuales a sus libros contables, extractos y al impuesto de sociedades; los datos de los empleados, los salarios individuales y los procesos de pago permanecen confidenciales. Con uno o dos empleados, los totales pueden revelar el salario de una persona.",
+  "acc.note":
+    "El modo de «solo lectura» también impide que el usuario realice sus propias entradas en esa área (tiempo, reclamaciones de gastos, tokens de API). Un miembro con acceso restringido no recibe paquetes de gestión, y para realizar exportaciones de toda la empresa, copias de seguridad e informes personalizados es necesario que todas las áreas estén abiertas.",
+  "acc.area": "Área",
+  "acc.role": "Rol",
+  "acc.level.full": "Completo",
+  "acc.level.view": "Solo lectura",
+  "acc.level.totals": "Solo totales",
+  "acc.level.none": "Sin acceso",
+  "acc.reset": "Volver al acceso del rol",
+  "acc.saved": "Acceso guardado",
+  "acc.no_access_title": "Sin acceso",
+  "acc.no_access_body":
+    "El propietario o el administrador no le ha concedido acceso a esta parte de la empresa. Pregúnteles si lo necesita.",
+  "acc.area.sales": "Ventas y clientes",
+  "acc.area.purchases": "Compras y gastos",
+  "acc.area.inventory": "Existencias",
+  "acc.area.pos": "Punto de venta",
+  "acc.area.crm": "CRM y contratos",
+  "acc.area.projects": "Proyectos y tiempo",
+  "acc.area.bank": "Banco",
+  "acc.area.accounting": "Contabilidad",
+  "acc.area.tax": "Declaraciones fiscales y presentación",
+  "acc.area.payroll": "Nómina",
+  "acc.area.reports": "Panel de control e informes",
+  "acc.area.settings": "Configuración e integraciones",
+  "acc.area.team": "Registro de equipo y de auditoría",
+  "err.area_restricted":
+    "Su acceso a esta parte de la empresa está restringido.",
+  "bk.export_title": "Copia de seguridad completa",
+  "bk.export_sub":
+    "Todo lo que contiene esta empresa: cada módulo, su configuración e historial, y los archivos (logotipo, recibos, archivos adjuntos, contratos, documentos de la bandeja de entrada). Se guardan como archivos ZIP cifrados que puede abrir con 7-Zip, WinZip o Keka.",
+  "bk.left_out":
+    "No se incluyen: las contraseñas y claves de los servicios conectados, los miembros, los enlaces públicos y el registro de auditoría. Deberá introducir las contraseñas de nuevo tras una restauración.",
+  "bk.part_size": "Tamaño de cada parte",
+  "bk.part_hint":
+    "Cada parte es un archivo ZIP completo: si se pierde una parte, solo se pierden sus propios archivos.",
+  "bk.mb": "{n} MB",
+  "bk.gb": "{n} GB",
+  "bk.password": "Contraseña de copia de seguridad",
+  "bk.password_hint":
+    "Debe tener al menos 12 caracteres. Sin ella, la copia de seguridad no se puede abrir ni restaurar: nadie podrá recuperarla.",
+  "bk.generate": "Nueva contraseña",
+  "bk.show": "Mostrar",
+  "bk.hide": "Ocultar",
+  "bk.start": "Crear copia de seguridad",
+  "bk.confirm_title": "¿Desea realizar una copia de seguridad completa?",
+  "bk.confirm_body":
+    "La copia de seguridad contiene una copia descifrada de todos los datos de la empresa, protegida únicamente por la contraseña de la copia de seguridad. Introduzca la contraseña de su cuenta para continuar.",
+  "bk.save_password":
+    "Guarde ahora esta contraseña de copia de seguridad. Solo se muestra una vez.",
+  "bk.saved": "Lo he guardado",
+  "bk.running":
+    "Preparando la copia de seguridad… {done} de {total} tablas, {rows} registros",
+  "bk.ready":
+    "Listo: partes {n}. Descargue todas las partes; cada una se elimina del servidor una vez descargada, y todas ellas al cabo de una hora.",
+  "bk.part": "Parte {n} de {total}",
+  "bk.downloaded": "Descargado",
+  "bk.part_gone": "Ya se ha descargado: el servidor lo ha eliminado.",
+  "bk.expires": "Disponible hasta {time}",
+  "bk.again": "Nueva copia de seguridad",
+  "bk.restore_title": "Restaurar una copia de seguridad completa",
+  "bk.restore_sub":
+    "Restaura todos los módulos y archivos en esta empresa con los mismos números de documento, de modo que los libros contables y las cifras del IVA coincidan con los originales.",
+  "bk.not_empty":
+    "Esta empresa ya cuenta con registros. Para restaurarlos, cree una nueva empresa, abra su menú «Configuración» → «Importar/Exportar» y restaure los datos desde allí.",
+  "bk.owner_only":
+    "Solo el propietario puede restaurar una copia de seguridad en una empresa.",
+  "bk.pick": "Elija las partes del archivo ZIP",
+  "bk.picked": "{n} archivos, {size}",
+  "bk.any_order": "Elija todos los componentes a la vez, en cualquier orden.",
+  "bk.restore_password": "Contraseña de copia de seguridad",
+  "bk.check": "Compruebe la copia de seguridad",
+  "bk.uploading": "Cargando… {pct} %",
+  "bk.checking": "Comprobando cada parte y cada archivo…",
+  "bk.summary_title": "Copia de seguridad de {company}",
+  "bk.summary_meta":
+    "Creado con {date} · {parts} componentes · {files} archivos",
+  "bk.module": "Módulo",
+  "bk.records": "Registros",
+  "bk.skipped_title":
+    "No se incluye en la copia de seguridad (se debe volver a configurar tras la restauración)",
+  "bk.plugins_skipped":
+    "{n} Los complementos no están instalados en este servidor y se omitirán.",
+  "bk.restore": "Restaurar en esta empresa",
+  "bk.restore_confirm_title":
+    "¿Desea restaurar la copia de seguridad en esta empresa?",
+  "bk.restore_confirm_body":
+    "Todos los registros y archivos de la copia de seguridad se añaden a esta empresa, que adopta el nombre y la configuración de la empresa de la que se ha realizado la copia de seguridad.",
+  "bk.restoring": "Restaurando… {pct} %",
+  "bk.restored": "Se han restaurado los registros {n} y los archivos {files}.",
+  "bk.start_over": "Empezar de nuevo",
+  "bk.open": "Abrir la empresa",
+  "bk.legacy_title":
+    "Archivo de copia de seguridad de una versión anterior (JSON)",
+  "bk.status.failed": "Fallido",
+  "bk.mod.company": "Perfil y configuración de la empresa",
+  "bk.mod.customers": "Clientes",
+  "bk.mod.sales": "Ventas",
+  "bk.mod.purchases": "Compras",
+  "bk.mod.documents": "Documentos",
+  "bk.mod.ledger": "Libro mayor",
+  "bk.mod.tax": "Declaraciones fiscales",
+  "bk.mod.bank": "Banco",
+  "bk.mod.items": "Artículos y existencias",
+  "bk.mod.payroll": "Nómina",
+  "bk.mod.claims": "Reembolsos de gastos",
+  "bk.mod.crm": "CRM",
+  "bk.mod.projects": "Proyectos",
+  "bk.mod.pos": "Punto de venta",
+  "bk.mod.excise": "Impuestos especiales",
+  "bk.mod.marketplaces": "Plataformas de comercio electrónico",
+  "bk.mod.reports": "Informes",
+  "bk.mod.plugins": "Complementos",
+  "bk.mod.history": "Historial",
+  "bk.group.secrets":
+    "Contraseñas y claves de los servicios conectados: facturación electrónica, IA, pagos, correo electrónico, feeds bancarios, teléfono, tokens de API, webhooks, bots de mensajería y la dirección de recepción de facturas electrónicas.",
+  "bk.group.members":
+    "Miembros (invítelos de nuevo) y sus chats con asistentes",
+  "bk.group.links": "Enlaces públicos a documentos y portales de clientes",
+  "bk.group.logs":
+    "El registro de auditoría (que permanece en el servidor original)",
+  "bk.group.transient":
+    "Trabajo en curso: eventos en cola, importaciones y traslados en ejecución",
+  "bk.group.consent":
+    "Autorizaciones para activar la IA, los servicios de mensajería y los agentes",
+  "bk.group.keys":
+    "Claves de empresa y la clave de recuperación (la nueva empresa conserva la suya propia)",
+  "bk.err.wrong_password": "Contraseña de copia de seguridad incorrecta.",
+  "bk.err.missing_part":
+    "Falta la parte {detail}. Selecciónela también y compruébelo de nuevo.",
+  "bk.err.entry_altered":
+    "Se ha modificado o dañado un archivo de la copia de seguridad ({detail}). No se puede restaurar.",
+  "bk.err.invalid_record":
+    "La copia de seguridad contiene un registro que la aplicación nunca almacenaría ({detail}). No se puede restaurar.",
+  "bk.err.manifest_altered":
+    "La lista de contenidos de la copia de seguridad se ha modificado o dañado. No es posible restaurarla.",
+  "bk.err.not_a_backup":
+    "Uno de los archivos no forma parte de una copia de seguridad completa de Fiscenvo.",
+  "bk.err.mixed_backups":
+    "Los archivos proceden de diferentes copias de seguridad. Elija las partes de una copia de seguridad.",
+  "bk.err.unknown_part":
+    "Uno de los archivos no coincide con la lista de componentes de la copia de seguridad.",
+  "bk.err.newer_version":
+    "La copia de seguridad se realizó con una versión más reciente de Fiscenvo. Actualice primero este servidor.",
+  "bk.err.company_not_empty":
+    "Esta empresa ya cuenta con registros. Restáurelos en una nueva empresa vacía.",
+  "bk.err.backup_running":
+    "Ya se está ejecutando una copia de seguridad o una restauración de esta empresa.",
+  "bk.err.interrupted":
+    "El servidor se ha reiniciado mientras trabajaba. Vuelva a iniciar.",
+  "bk.err.key_rotated":
+    "Mientras tanto, se ha cambiado la clave de la empresa. Vuelva a empezar.",
+  "bk.err.internal":
+    "Se ha producido un error en el servidor. Inténtelo de nuevo.",
+  "vr.attribution": "¿Para qué se utiliza esta compra?",
+  "vr.attr.taxable": "Únicamente suministros sujetos a impuestos",
+  "vr.attr.taxable_hint": "Ventas al 5 % o al 0 %: su IVA es recuperable.",
+  "vr.attr.exempt": "Únicamente suministros exentos",
+  "vr.attr.exempt_hint":
+    "Por ejemplo, las reparaciones en un edificio residencial que usted alquila: su IVA no es recuperable y forma parte del coste.",
+  "vr.attr.residual": "Ambos (costes compartidos)",
+  "vr.attr.residual_hint":
+    "Alquiler de oficinas, honorarios de auditoría y otros gastos generales: la declaración del IVA permite recuperar el porcentaje correspondiente al IVA de ese periodo.",
+  "vr.preview_residual":
+    "Se recupera en la declaración según el porcentaje del período del IVA.",
+  "vr.preview_exempt": "No recuperable: el IVA forma parte del coste.",
+  "vr.customs": "IVA de importación",
+  "vr.customs.reverse_charge":
+    "Declarado en la declaración del IVA (inversión del sujeto pasivo)",
+  "vr.customs.reverse_charge_hint":
+    "Está registrado a efectos del IVA y la declaración de aduana incluye su código aduanero: no se abona nada en aduana; el IVA se indica en la casilla 6 y se recupera en la casilla 10.",
+  "vr.customs.paid_at_customs": "Pagado en aduana",
+  "vr.customs.paid_at_customs_hint":
+    "El IVA se abonó antes de que la aduana despachara la mercancía, por ejemplo, porque aún no estaba registrado. Se recupera en la casilla 9 de los documentos aduaneros.",
+  "vr.customs.suspended": "Suspensión aduanera o zona designada",
+  "vr.customs.suspended_hint":
+    "Almacén aduanero, admisión temporal, tránsito, mercancías destinadas a la reexportación o mercancías introducidas en una zona franca designada: no se aplica el IVA hasta que entren en los EAU. Introduzca 0 como IVA.",
+  "vr.release": "Liberado de una suspensión aduanera o de una zona designada",
+  "vr.release_hint":
+    "Las mercancías se registraron en el momento de su llegada. Este asiento corresponde a su despacho de aduana en los EAU: introduzca el valor sujeto a IVA y el importe del IVA; solo se contabiliza el IVA. Al retirar existencias de una ubicación en una zona designada, en el inventario solo se contabilizan los impuestos especiales.",
+  "vr.title": "Recuperación del IVA soportado (exención parcial)",
+  "vr.status_off":
+    "Solo operaciones sujetas a impuestos: el IVA soportado es recuperable, salvo en el caso de los costes bloqueados.",
+  "vr.status_on":
+    "También se incluyen los suministros exentos: cada compra indica para qué se utiliza, y la declaración del IVA distribuye el IVA sobre los costes compartidos.",
+  "vr.status_special":
+    "Porcentaje aprobado por la FTA {percent} % de {from} ({reference}).",
+  "vr.step_supplies": "Sus suministros",
+  "vr.step_approval": "Aprobación de la FTA",
+  "vr.step_review": "Revisión",
+  "vr.q_exempt": "¿Realiza usted también suministros exentos?",
+  "vr.q_exempt_hint":
+    "Los suministros exentos son el alquiler de viviendas y la venta de edificios residenciales, terrenos sin edificar, el transporte local de pasajeros y algunos servicios financieros, como los intereses y los seguros de vida. El IVA correspondiente a los costes de estos conceptos no es recuperable.",
+  "vr.exempt_no": "No, solo suministros sujetos a impuestos (5 % o 0 %)",
+  "vr.exempt_yes": "Sí, también se incluyen los suministros exentos.",
+  "vr.how":
+    "En cada compra, usted elige para qué se utiliza. El IVA de las compras correspondientes a suministros sujetos a impuestos se recupera íntegramente; el IVA de las compras correspondientes a suministros exentos no se recupera; y el IVA de los costes compartidos se recupera según un porcentaje calculado para cada período impositivo: el IVA soportado por los suministros sujetos a impuestos dividido entre todo el IVA soportado utilizado para un tipo de suministro, redondeado a un número entero. Tras cada ejercicio fiscal, el porcentaje correspondiente a todo el año se aplica como corrección en la columna de ajustes de la casilla 9 de la primera declaración del año siguiente. Para los ejercicios fiscales que comiencen después del 1 de octubre de 2027, el porcentaje pasará a ser el resultado de dividir las prestaciones sujetas a IVA entre el total de prestaciones.",
+  "vr.q_special": "¿Le ha aprobado la FTA otro porcentaje?",
+  "vr.special_none": "No, utilice el método estándar",
+  "vr.special_specified":
+    "Un porcentaje fijo basado en el último ejercicio fiscal",
+  "vr.special_specified_hint":
+    "Se utiliza en cada período del IVA en lugar del porcentaje propio de dicho período. Tras el ejercicio fiscal, el cálculo estándar sigue corrigiendo el año (Reglamento Ejecutivo, art. 55, apartado 16).",
+  "vr.special_alternative": "Otro método aprobado por la FTA",
+  "vr.special_alternative_hint":
+    "Superficie útil, número de transacciones, volumen de ventas o método sectorial: introduzca el porcentaje que le concede su autorización. A continuación, Fiscenvo calcula que no hay corrección anual; si su autorización requiere una, introdúzcala en la columna de ajuste de la casilla 9 (art. 55, apartados 13 y 14).",
+  "vr.reference": "Referencia de aprobación de la FTA",
+  "vr.percent": "Porcentaje aprobado",
+  "vr.from": "Primer día de aplicación",
+  "vr.from_hint":
+    "El primer día del primer período del IVA tras la aprobación.",
+  "vr.until": "Último día de vigencia",
+  "vr.until_hint": "Déjelo en blanco mientras la autorización sea válida.",
+  "vr.saved": "Configuración de recuperación guardada",
+  "v.period_locked":
+    "Esto modificaría un período de IVA ya presentado o unos libros cerrados: elija una fecha posterior",
+  "vr.section": "Exención parcial",
+  "vr.method.standard": "Método estándar",
+  "vr.method.specified": "Porcentaje fijo aprobado por la FTA",
+  "vr.method.alternative": "Método aprobado por la FTA",
+  "vr.basis.input_tax":
+    "IVA soportado por operaciones sujetas a impuesto ÷ IVA soportado atribuido a un tipo de operación",
+  "vr.basis.supplies":
+    "Suministros sujetos a impuestos ÷ todos los suministros, sin incluir los activos fijos",
+  "vr.taxable_input":
+    "IVA soportado por operaciones sujetas a impuesto (recuperable en su totalidad)",
+  "vr.exempt_input": "IVA soportado por suministros exentos (no recuperable)",
+  "vr.residual_input": "IVA soportado en costes compartidos",
+  "vr.taxable_supplies": "Suministros sujetos a impuestos",
+  "vr.total_supplies": "Todos los suministros",
+  "vr.capital_assets": "Activos fijos vendidos (omitidos)",
+  "vr.percent_label": "Porcentaje de recuperación",
+  "vr.not_computed":
+    "No se puede calcular para este periodo: ahora no se recupera nada, y la corrección anual se pone al día.",
+  "vr.recovered":
+    "IVA de costes compartidos recuperado (en las casillas 9 y 10)",
+  "vr.annual": "Corrección anual para el ejercicio fiscal {from} – {to}",
+  "vr.annual_recovered": "Recuperado en las declaraciones de ese año",
+  "vr.annual_recoverable": "Recuperable al porcentaje anual ({percent} %)",
+  "vr.annual_adjustment": "Corrección en la casilla 9, columna de ajustes",
+  "vr.actual_use":
+    "Si un cálculo basado en el uso real de los costes presenta una diferencia superior a 250 000 AED para el año, añada también esa diferencia al ajuste de la casilla 9 (Reglamento Ejecutivo, art. 55, apartado 11).",
+  "vr.box9_includes": "Incluye la corrección anual de {amount}.",
+  "vr.box9_plus":
+    "Además, la corrección anual de {amount}, que se ha añadido para usted.",
+  "chk.expense_recovery_percent_unknown":
+    "Se aplica el IVA a los costes compartidos, pero no se atribuye el IVA soportado a un tipo concreto de suministro: no es posible calcular el porcentaje (0 % hasta la corrección anual).",
+  "chk.expense_import_suspended":
+    "Importaciones en régimen de suspensión aduanera o en una zona designada: registre su despacho cuando las mercancías entren en los EAU",
+  "fx.from": "{source}, {date}",
+  "fx.from_earlier": "{source}, {date} (la más reciente antes de {asked})",
+  "fx.use": "Usar {rate}",
+  "fx.fetching": "Recuperando el tipo de cambio…",
+  "fx.vat_note":
+    "El IVA requiere el tipo del Banco Central de los EAU correspondiente a la fecha de suministro (Decreto-Ley 8/2017, art. 69). Mantenga otro tipo solo si tiene un motivo justificado.",
+  "fx.typed": "Tasa introducida manualmente",
+  "fx.title": "Tipos de cambio",
+  "fx.intro":
+    "Los formularios rellenan automáticamente el tipo de cambio del día para los importes en otras divisas; no obstante, siempre puede introducir uno manualmente. Los documentos fiscales siempre utilizan el tipo de cambio del Banco Central de los EAU, tal y como exige la legislación sobre el IVA. Elija el proveedor para todo lo demás: cuentas bancarias, proyectos e informes.",
+  "fx.vat_fixed":
+    "Documentos fiscales: Banco Central de los EAU (exigido por la legislación sobre el IVA)",
+  "fx.provider": "Proveedor de otras conversiones",
+  "fx.api_key": "Clave de API",
+  "fx.api_key_hint": "Desde su cuenta {name}.",
+  "fx.server_key":
+    "Este servidor dispone de una clave para ello: déjelo en blanco para utilizarla.",
+  "fx.status": "{name}",
+  "fx.status_default": "{name} (por defecto)",
+  "fx.needs_key": "Introduzca una clave API",
+  "fx.test_ok": "{source}: 1 USD = {rate} AED ({date})",
+  "fx.saved": "Tipos de cambio guardados",
+  "fx.terms":
+    "Compruebe que su plan cubra el uso empresarial: los planes gratuitos de estos servicios suelen estar destinados únicamente al uso personal o a fines de prueba.",
+  "fx.p.cbuae":
+    "Los tipos oficiales se publican los días laborables de los EAU alrededor de las 18:00. Gratuito, sin clave.",
+  "fx.p.ecb":
+    "Los tipos de referencia del euro del Banco Central Europeo: unas 30 divisas, días laborables alrededor de las 16:00 CET, convertidos a AED a través de la paridad fija del dirham con el dólar. Gratuito, sin clave.",
+  "fx.p.openexchangerates":
+    "Aproximadamente 170 divisas. Requiere un ID de aplicación; el plan gratuito está destinado a un uso personal y a pequeña escala.",
+  "fx.p.exchangerate_api":
+    "Aproximadamente 160 divisas. Se requiere una clave; el plan gratuito solo incluye los tipos de cambio de hoy, mientras que para fechas anteriores se necesita un plan de pago.",
+  "fx.p.fixer":
+    "De apilayer. Requiere una clave de acceso; el plan gratuito es para pruebas, con el euro como moneda base.",
+  "fx.p.currencylayer":
+    "Desarrollado por apilayer. Requiere una clave de acceso; el plan gratuito es para pruebas, con el dólar como moneda base.",
+  "fx.used_at": "Convertido en {rate} ({source})",
+  "fx.no_rate":
+    "No hay tipo de cambio para {currency}: no se muestra el importe utilizado.",
+  "fx.pos_fill": "Utilice los tipos de cambio actuales del Banco Central",
+  "fx.pos_filled":
+    "Se han introducido los tipos de cambio del Banco Central de los EAU de {date}. Guárdelos para poder utilizarlos.",
+  "onb.fx.title": "Tipos de cambio",
+  "onb.fx.hint":
+    "Tipos de cambio diarios para importes en otras divisas: se utilizan por defecto los del Banco Central de los EAU.",
+  "err.fx_unavailable":
+    "El proveedor de tipos de cambio no ha respondido. Inténtelo de nuevo más tarde o introduzca el tipo de cambio.",
+  "err.fx_not_published":
+    "No se publicó ningún tipo de cambio en la semana anterior a esa fecha. Introduzca el tipo de cambio.",
+  "err.fx_currency_unsupported":
+    "El proveedor de tipos de cambio no publica ningún tipo para esta moneda. Introduzca el tipo de cambio.",
+  "err.fx_key_missing":
+    "El proveedor de tipos de cambio necesita una clave API: Configuración → Servicios → Tipos de cambio.",
+  "err.fx_key_rejected": "El proveedor de tarifas no ha aceptado la clave API.",
 };
