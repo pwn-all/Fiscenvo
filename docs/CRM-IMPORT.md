@@ -97,11 +97,13 @@ member importing. Employees and cashiers cannot own deals or tasks.
 
 Every record brought over is remembered by its source id in `migration_records` (source `crm:<app>`,
 kinds `account`, `contact`, `deal`, `note`, `task`); rows without an id (Dynamics without its hidden
-column, some Kommo exports) are remembered by a fingerprint of their content. A second run, a run after
-more records were added in the other app, or an interrupted import brings nothing twice: those records
-count as "already imported". A record that appears twice in one import (overlapping export files) comes
-over once, in the dry run and the import alike. A record deleted here is not brought back. Changes made in
-the other app to a record already imported are not carried over: the import adds, it does not synchronise.
+column, some Kommo exports) are remembered by a fingerprint of the whole row, every field included: two
+rows that differ only in a link or an owner (two deals with the same title for different people) are two
+records, an identical row is the same one. A second run, a run after more records were added in the other
+app, or an interrupted import brings nothing twice: those records count as "already imported". A record
+that appears twice in one import (overlapping export files) comes over once, in the dry run and the import
+alike. A record deleted here is not brought back. Changes made in the other app to a record already
+imported are not carried over: the import adds, it does not synchronise.
 
 Customers matched to ones you already had are not changed. The import writes everything in one database
 transaction, and one import runs per company at a time (`409 busy`).

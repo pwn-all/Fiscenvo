@@ -405,6 +405,25 @@ async fn file_imports_from_every_app() {
     assert_eq!(deals.as_array().unwrap().iter().filter(|d| d["title"] == "Gamma deal").count(), 1);
     let tasks = ceo.ok("GET", &format!("{base}/crm/tasks?scope=all&include_done=true"), None).await;
     assert_eq!(tasks.as_array().unwrap().len(), 1, "{tasks}");
+
+    // Id-less rows that differ only in a link or owner are different records; an exact repeat comes once.
+    let deal =
+        |who: &str| json!({ "title": "Delta deal", "contact_name": who, "amount": "500", "close_date": "2027-03-31" });
+    let task = |owner: &str| json!({ "subject": "Call back", "contact_name": "Omar Saleh", "owner": owner });
+    let alike = json!({
+        "contacts": [{ "name": "Omar Saleh" }, { "name": "Mona Saleh" }],
+        "deals": [deal("Omar Saleh"), deal("Mona Saleh"), deal("Omar Saleh")],
+        "tasks": [task("a@example.com"), task("b@example.com"), task("a@example.com")]
+    });
+    let done = ceo.ok("POST", &format!("{base}/crm/import"), Some(json!({ "source": "other", "bundle": alike }))).await
+        ["result"]
+        .clone();
+    assert_eq!(counts(&done), [2, 0, 2, 0, 2], "{done}");
+    let deals = ceo.ok("GET", &format!("{base}/crm/deals"), None).await;
+    let mut people: Vec<_> =
+        deals.as_array().unwrap().iter().filter(|d| d["title"] == "Delta deal").map(|d| &d["customer_name"]).collect();
+    people.sort_by_key(|p| p.to_string());
+    assert_eq!(people, [&json!("Mona Saleh"), &json!("Omar Saleh")]);
 }
 
 // ---------------------------------------------------------------------------
