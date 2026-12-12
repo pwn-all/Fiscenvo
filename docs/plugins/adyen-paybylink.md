@@ -96,7 +96,9 @@ are told only by webhook. So:
    a body with one bad signature is ignored whole, other merchant accounts are skipped.
 2. A successful *AUTHORISATION* names the link (`additionalData.paymentLinkId`). The link id is not part of
    Adyen's signature, so the plugin reads the link and keeps the payment's PSP reference only when the
-   link's amount and currency are the signed ones.
+   link's amount, currency and reference are the signed ones (`merchantReference`), and never replaces one
+   already kept for the link. Notifications are signed over the raw values joined with `:` (Adyen escapes
+   `\` and `:` only in the key-value HPP signature).
 3. *Refund* on a credit note posts `/v72/payments/{pspReference}/refunds`
    ([refund](https://docs.adyen.com/online-payments/refund)) with the amount in minor units, Fiscenvo's
    refund id as `reference` and as the `Idempotency-Key`. Adyen answers `received`: the refund is

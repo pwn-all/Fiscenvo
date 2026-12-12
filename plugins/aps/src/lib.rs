@@ -292,8 +292,9 @@ fn refund_answer(status: &str, refund_id: &str, a: &Value) -> Option<Value> {
 }
 
 /// What looking a refund up says: its answer, `None` when APS has no such refund (message 036, "Order not
-/// found": it was never made), `Err` when it cannot tell.
-fn looked_up(refund_id: &str, a: &Value) -> Result<Option<Value>, String> {
+/// found": it was never made), `Err` when it cannot tell. A refund APS already answered (`known`) is never
+/// taken for unmade: not finding it is APS lagging, and sending it again could refund twice.
+fn looked_up(refund_id: &str, known: bool, a: &Value) -> Result<Option<Value>, String> {
     let code = a["response_code"].as_str().unwrap_or_default();
     match a["status"].as_str() {
         Some("12") => a["transaction_status"]
@@ -301,7 +302,7 @@ fn looked_up(refund_id: &str, a: &Value) -> Result<Option<Value>, String> {
             .and_then(|t| refund_answer(t, refund_id, a))
             .map(Some)
             .ok_or_else(|| refusal(a)),
-        Some(_) if code.len() == 5 && code.ends_with("036") => Ok(None),
+        Some(_) if code.len() == 5 && code.ends_with("036") && !known => Ok(None),
         _ => Err(refusal(a)),
     }
 }
@@ -368,8 +369,9 @@ pub fn payment_refund(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     let api = Api::load()?;
     // Set before the refund is sent: once it may have reached APS, it is looked up before it is sent again.
     let mark = format!("refund_{id}");
-    if (input["refund_reference"].is_string() || !fiscenvo::storage_get(&mark)?.is_null())
-        && let Some(answer) = looked_up(&id, &api.call(refund_lookup(&id))?).map_err(Error::msg)?
+    let known = input["refund_reference"].is_string();
+    if (known || !fiscenvo::storage_get(&mark)?.is_null())
+        && let Some(answer) = looked_up(&id, known, &api.call(refund_lookup(&id))?).map_err(Error::msg)?
     {
         return finish(&mark, answer);
     }
@@ -657,17 +659,18 @@ mod tests {
         let found = json!({ "query_command": "CHECK_STATUS", "response_code": "12000", "response_message": "Success",
                             "status": "12", "transaction_code": "06000", "transaction_status": "06",
                             "transaction_message": "Success", "refunded_amount": "100" });
-        assert_eq!(looked_up("R", &found), Ok(Some(json!({ "status": "refunded", "refund_reference": "R" }))));
+        assert_eq!(looked_up("R", true, &found), Ok(Some(json!({ "status": "refunded", "refund_reference": "R" }))));
         let mut declined = found.clone();
         declined["transaction_status"] = json!("07");
-        assert_eq!(looked_up("R", &declined).unwrap().unwrap()["status"], "failed");
+        assert_eq!(looked_up("R", false, &declined).unwrap().unwrap()["status"], "failed");
         let missing = json!({ "response_code": "11036", "response_message": "Order not found.", "status": "11" });
-        assert_eq!(looked_up("R", &missing), Ok(None), "never made: send it");
+        assert_eq!(looked_up("R", false, &missing), Ok(None), "never made: send it");
+        assert!(looked_up("R", true, &missing).is_err(), "APS answered it before: never sent a second time");
         let unknown = json!({ "response_code": "00006", "response_message": "Technical problem.", "status": "00" });
-        assert!(looked_up("R", &unknown).is_err(), "cannot tell: never sent again");
+        assert!(looked_up("R", false, &unknown).is_err(), "cannot tell: never sent again");
         let mut purchase = found;
         purchase["transaction_status"] = json!("14");
-        assert!(looked_up("R", &purchase).is_err());
+        assert!(looked_up("R", false, &purchase).is_err());
     }
 
     #[test]

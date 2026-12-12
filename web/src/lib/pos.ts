@@ -263,7 +263,7 @@ export function tenderState(
 ): { left: string; change: string; error: 'invalid' | 'card_over' | null } {
 	const f = foreign?.amount.trim() ? cents(foreign.amount) === null ? null : cents(valueIn(foreign.amount, foreign.rate)) : 0n;
 	const [t, k, c0] = [cents(total) ?? 0n, cents(card), cents(cash)];
-	const c = c0 === null || f === null ? null : c0 + f;
+	const c = c0 === null || f === null || c0 < 0n || f < 0n ? null : c0 + f;
 	if (k === null || c === null || k < 0n || c < 0n) return { left: total, change: '0.00', error: 'invalid' };
 	if (k > t) return { left: '0.00', change: '0.00', error: 'card_over' };
 	const left = t - k - c;

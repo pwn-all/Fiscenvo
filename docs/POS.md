@@ -135,7 +135,8 @@ The limit applies to the **combined discount of each line**. Line and order disc
   the register name is free text. The location is fixed when the session opens (`inventory::location_for`:
   the register's, else the member's default, else the company's), and every sale of the session, offline
   ones included, takes stock from there. A refund puts the goods back where the sale took them from
-  (`invoices::note_input`), whichever register refunds it. Excise rules follow the location as for any
+  (`invoices::note_input`), whichever register refunds it; once that location is archived, at the refunding
+  register's. Excise rules follow the location as for any
   invoice: a register in a designated zone releases the goods it sells and needs their tax stamps
   ([EXCISE.md](EXCISE.md)).
 - **Cash in / out** moves cash between the drawer and places the books already count as 1000 Cash (the
@@ -218,7 +219,10 @@ recorded manually. A card terminal, a business buyer, refunds and closing need t
 - **Conflicts.** The receipt the customer holds is a legal document, so an offline sale is recorded at the
   price the till charged even if the catalogue price changed or the item was archived meanwhile; each
   difference is kept on the sale (`conflicts`), shown in the sync log and counted in the Z report for the
-  manager. Discount limits still apply. A sale the server refuses (the session was closed elsewhere, a VAT
+  manager. Discount limits still apply, to the price too: the offline flag is the till's word, so a cashier's
+  offline price must be within the discount limit of a price the item had since the session opened (the
+  till copies the catalogue when it opens the session; item revisions keep the earlier prices) and of an
+  item that was not archived before then (`422 lines.N.unit_price: discount_limit`). A sale the server refuses (the session was closed elsewhere, a VAT
   period was filed, …) stops the queue, since later numbers depend on it; it is shown in the sync log and an
   accountant, admin or owner may drop it (it stays in the log). Dropping first voids its number on the
   server (`POST /pos/sessions/:id/void`, the register's next number only, listed in the Z report), so the
@@ -231,7 +235,9 @@ recorded manually. A card terminal, a business buyer, refunds and closing need t
   number, its card approvals and its draft together; sent again under its `client_id` it is issued under that
   number. A refund carries a `client_id` the same way. The till keeps these ids (and a terminal operation's)
   after any answer that does not say the request was refused (a network error, a 5xx, a gateway's error), so
-  its retry replays the same sale or refund; only a 4xx with the server's error code starts a new one. A
+  its retry replays the same sale or refund; only a 4xx with the server's error code starts a new one, and so
+  does any change to the cart (items, quantities, discounts, customer, currency): another cart is another sale.
+  Card approvals taken for a cart that is cleared are listed as unused, to use or pay back. A
   refund whose recording got no sure answer is sent again exactly as it was (same `client_id`, same terminal
   approval) before anything else, also after the refund window is reopened: a new preview would count
   against the quantities the first one may already have taken. One never sent again is dropped at closing and its number is reused (the last one) or listed as
@@ -404,7 +410,7 @@ needs the `full` scope (it issues documents or moves the cash drawer), as does `
 | GET | `/pos/terminals` | cashier, accountant+ | – | `{ install, id, name, refunds, currencies }[]` from terminal plugins |
 | POST | `/pos/terminal/sale` | cashier, accountant+ (open session) | `{ operation, install, terminal, amount, currency? }` | `TerminalTx` (`operation`, `status: pending \| approved \| declined \| cancelled \| failed`, `transaction_id`, `amount?` (approved; a partial approval is less), `reference?`, `card?`, `message?`); `409 operation_mismatch` |
 | POST | `/pos/terminal/status`, `/pos/terminal/cancel` | cashier, accountant+ (its open session) | `{ operation }` | `TerminalTx`; `404` for an operation of another session |
-| POST | `/pos/terminal/refund` | who may refund (open session) | `{ operation, sale_id, amount }` | `TerminalTx` of the refund to the sale's card; `422 amount: out_of_range` (above what is left), `409 terminal_refund_open` |
+| POST | `/pos/terminal/refund` | who may refund (open session) | `{ operation, sale_id, amount }` | `TerminalTx` of the refund to the sale's (first) terminal card; `422 amount: out_of_range` (above what is left of that card's payment, or of the sale once every refund, cash and keyed-in card too, is taken off), `409 terminal_refund_open`, `409 not_refundable` (not an issued POS sale) |
 | POST | `/pos/terminal/refund` | cashier, accountant+ (open session) | `{ operation, approval }` | `TerminalTx`: an approval of this session no sale recorded, paid back in full; `409 not_refundable` |
 | POST | `/pos/sessions/:id/void` | accountant+ | `{ seq, reason }` | `{ number, next_receipt }`: the register's next number given up (a dropped offline sale); `409 number_taken \| out_of_order` |
 | POST | `/pos/sales/:id/refund` | cashier if allowed, accountant+ | `RefundIn` | `201 Receipt` of the credit note; `409 not_refundable` for anything but an issued POS sale |
@@ -461,7 +467,7 @@ type PosSettings = { prefix: string; cashier_max_discount: string; cashier_refun
 Sale errors besides the invoice's own (`422 lines.N.*`, `customer.*`):
 
 - `lines.N.item_id: invalid`: unknown or archived item, or one without a price in the sale's currency;
-- `lines.N.discount_percent: discount_limit`;
+- `lines.N.discount_percent: discount_limit`; `lines.N.unit_price: discount_limit` (a cashier's offline price, see Conflicts);
 - `payments: insufficient`: less than the total; `payments: out_of_range`: card above the total;
 - `payments.N.method: invalid`; `payments.N.currency: invalid` (not configured, not cash, or not an AED sale);
 - `currency: invalid`; `409 rate_outdated` (the rate is older than yesterday);

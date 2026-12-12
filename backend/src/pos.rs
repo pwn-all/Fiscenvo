@@ -1121,17 +1121,19 @@ async fn close(
     // A sale still being issued is dropped (it fails) rather than landing after the count: once the session
     // is locked no new one can start, and the documents read below include every one issued meanwhile. What
     // it held goes back (`release`): a number it took is reused or listed as void, never silently skipped.
+    // Only what the delete removed is released: a sale whose issue commits meanwhile is no longer a draft
+    // when the delete gets its row, so it keeps its number and approvals.
     let drafts = sqlx::query(
-        "SELECT p.invoice_id, p.data FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
-         WHERE p.session_id = $1 AND p.company_id = $2 AND i.status = 'draft'",
+        "DELETE FROM invoices i USING pos_sales p WHERE i.company_id = $1 AND i.status = 'draft' \
+         AND p.invoice_id = i.id AND p.session_id = $2 RETURNING i.id, p.data",
     )
-    .bind(id)
     .bind(ctx.id)
+    .bind(id)
     .fetch_all(&mut *tx)
     .await?;
     let mut held = Vec::new();
     for r in &drafts {
-        let draft: Uuid = r.get("invoice_id");
+        let draft: Uuid = r.get("id");
         held.push((
             draft,
             open_doc::<SaleData>(&ctx.dek, "pos_sales", draft, r.get::<Vec<u8>, _>("data").as_slice())?.seq,
@@ -1141,14 +1143,6 @@ async fn close(
     for (draft, seq) in held {
         release(&mut s.data, draft, seq);
     }
-    sqlx::query(
-        "DELETE FROM invoices WHERE company_id = $1 AND status = 'draft' \
-         AND id IN (SELECT invoice_id FROM pos_sales WHERE session_id = $2)",
-    )
-    .bind(ctx.id)
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
     // A card charged or paid back that no document records is used or paid back first; only an admin closes
     // anyway, with a reason (audited with the operations; the Z report lists them).
     let unrecorded: Vec<Uuid> = s.data.terminal_ops.iter().filter(|o| o.unrecorded()).map(|o| o.id).collect();
@@ -1676,6 +1670,33 @@ fn price_in(price: Decimal, item_currency: &str, currency: &str, rate: Option<De
     }
 }
 
+/// How items `ids` were before each change since `since` (their revisions): prices an offline till that copied
+/// the catalogue then may still charge.
+async fn earlier_items(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+    since: OffsetDateTime,
+) -> AppResult<HashMap<Uuid, Vec<items::ItemData>>> {
+    let rows = sqlx::query(
+        "SELECT id, record_id, data FROM revisions WHERE company_id = $1 AND kind = 'items' AND record_id = ANY($2) \
+         AND created_at >= $3",
+    )
+    .bind(ctx.id)
+    .bind(ids)
+    .bind(since)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out: HashMap<Uuid, Vec<items::ItemData>> = HashMap::new();
+    for r in &rows {
+        let doc: Value = open_doc(&ctx.dek, "revisions", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
+        if let Ok(before) = serde_json::from_value(doc["before"].clone()) {
+            out.entry(r.get("record_id")).or_default().push(before);
+        }
+    }
+    Ok(out)
+}
+
 /// Rings up a sale: catalogue prices, the member's discount limit, tenders; issues the receipt. An offline
 /// sale (`offline`) is the same sale made earlier without the network: it keeps its number, time and the
 /// prices the till charged; differences from today's catalogue are kept on it and reported, not refused.
@@ -1722,6 +1743,15 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     let catalogue: HashMap<Uuid, items::Item> =
         items::load_items(&st, &ctx).await?.into_iter().map(|i| (i.id, i)).collect();
     let limit = max_discount(&ctx, &settings);
+    // The offline flag is the till's word, not proof: a cashier's offline price must be one the item had since
+    // the session opened (the till's copy of the catalogue is from then), within the discount limit.
+    let checked = req.offline.is_some() && limit < Decimal::ONE_HUNDRED;
+    let earlier = if checked {
+        let ids: Vec<Uuid> = req.lines.iter().filter_map(|l| l.item_id).collect();
+        earlier_items(&st, &ctx, &ids, session.opened_at).await?
+    } else {
+        HashMap::new()
+    };
     let (mut lines, mut conflicts) = (Vec::with_capacity(req.lines.len()), Vec::new());
     for (i, l) in req.lines.iter().enumerate() {
         // Online the price is the catalogue's, never the request's. Offline, archived items still count (they
@@ -1749,6 +1779,17 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         let discount = l.discount_percent.filter(|d| !d.is_zero());
         if discount.is_some_and(|d| d > limit) {
             e.add(format!("lines.{i}.discount_percent"), "discount_limit");
+        }
+        if checked {
+            let net = charged * (Decimal::ONE_HUNDRED - discount.unwrap_or_default());
+            let mut had = std::iter::once(&item.data).chain(earlier.get(&item.id).into_iter().flatten());
+            if !had.any(|d| {
+                !d.archived
+                    && price_in(d.price, &d.currency, &currency, rate)
+                        .is_some_and(|c| net >= c * (Decimal::ONE_HUNDRED - limit))
+            }) {
+                e.add(format!("lines.{i}.unit_price"), "discount_limit");
+            }
         }
         let d = &item.data;
         lines.push(Line {
@@ -2087,6 +2128,7 @@ async fn refund(
     }
     e.opt_text("reason", &req.reason, 500);
     e.finish()?;
+    let locations = inventory::load_locations(&st, &ctx).await?;
     let mut tx = ctx.begin(&st.db).await?;
     // Locks the sale, so two refunds of it never both pass the quantity check below.
     let linked: Option<Uuid> = sqlx::query_scalar(
@@ -2161,6 +2203,10 @@ async fn refund(
     allocate_rounding(&mut lines, rest, complete);
     let mut input = invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.D".into()), req.reason);
     input.payment_means = means(&req.method).into();
+    // The goods go back where the sale took them from; once that location is archived, to this register's.
+    if input.location_id.is_some_and(|l| !locations.iter().any(|x| x.id == l && !x.data.archived)) {
+        input.location_id = session.data.location_id;
+    }
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
     let total = calc::compute(&input.lines, &[], Decimal::ONE).tax_inclusive;
@@ -2379,9 +2425,11 @@ async fn terminal_cancel(
     Ok(op_json(&keep_answer(&st, &ctx, session, op.id, answer).await?))
 }
 
-/// The terminal payment of a POS sale (its first card tender paid on a terminal) and what is left of it to
-/// pay back: the card refunds recorded against the sale are taken off.
-async fn paid_on_terminal(st: &AppState, ctx: &CompanyCtx, sale: Uuid) -> AppResult<(TerminalRef, Decimal)> {
+/// The terminal payment of a POS sale (its first card tender paid on a terminal), what is left of it to pay
+/// back (the terminal refunds recorded against the sale taken off) and what all its refunds paid back.
+// shortcut: a sale paid on two terminal cards pays back to the first only (the rest in cash or by hand);
+// name the tender in the request if split-card refunds become common.
+async fn paid_on_terminal(st: &AppState, ctx: &CompanyCtx, sale: Uuid) -> AppResult<(TerminalRef, Decimal, Decimal)> {
     let rows = sqlx::query(
         "SELECT invoice_id, refund_of, data FROM pos_sales WHERE company_id = $1 AND (invoice_id = $2 OR refund_of = $2)",
     )
@@ -2389,20 +2437,21 @@ async fn paid_on_terminal(st: &AppState, ctx: &CompanyCtx, sale: Uuid) -> AppRes
     .bind(sale)
     .fetch_all(&st.db)
     .await?;
-    let (mut paid, mut back) = (None, Decimal::ZERO);
+    let (mut paid, mut back, mut refunded) = (None, Decimal::ZERO, Decimal::ZERO);
     for r in &rows {
         let data: SaleData =
             open_doc(&ctx.dek, "pos_sales", r.get("invoice_id"), r.get::<Vec<u8>, _>("data").as_slice())?;
         let card = data.tenders.iter().filter(|t| t.terminal.is_some());
         if r.get::<Option<Uuid>, _>("refund_of").is_some() {
             back += card.map(|t| t.amount).sum::<Decimal>();
+            refunded += data.tenders.iter().map(|t| t.amount).sum::<Decimal>();
         } else {
             paid = card.map(|t| (t.terminal.clone().unwrap_or_default(), t.amount)).next();
         }
     }
     let (r, amount) =
         paid.ok_or_else(|| AppError::conflict("no_terminal_payment", "This sale was not paid on a terminal"))?;
-    Ok((r, amount - back))
+    Ok((r, amount - back, refunded))
 }
 
 /// Pays back in full, to its card, a terminal approval of this session that no sale recorded (the till was
@@ -2460,7 +2509,12 @@ async fn terminal_refund(
     amount_ok(req.amount)?;
     let sale = req.sale_id.ok_or_else(|| AppError::field("sale_id", "required"))?;
     let orig = invoices::load(&st, &ctx, sale).await?;
-    let (paid, left) = paid_on_terminal(&st, &ctx, sale).await?;
+    if !orig.issued() || orig.kind != "invoice" {
+        return Err(AppError::conflict("not_refundable", "Only an issued POS sale can be refunded"));
+    }
+    let (paid, card_left, refunded) = paid_on_terminal(&st, &ctx, sale).await?;
+    // Refunds in cash or by hand count too: the card never gets back more than the sale has left.
+    let left = card_left.min(orig.doc.totals().tax_inclusive - refunded);
     let want = TerminalOp {
         id,
         kind: "refund".into(),

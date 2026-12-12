@@ -369,6 +369,23 @@ async fn customer_portal() {
     let (_, after, _) = view(&app, &l).await;
     assert_eq!(version(&after.unwrap(), &q_move), "", "and from their page");
     assert_eq!(answer(&app, &lm, &q_move, "accepted").await, StatusCode::OK, "the new customer can answer it");
+    // A refresh from books read before the page's last refresh (a slow automation run) never overwrites it.
+    let (blob,): (Vec<u8>,) = sqlx::query_as(
+        "UPDATE portals SET refreshed_at = now() + interval '1 hour' WHERE id = $1::uuid RETURNING blob",
+    )
+    .bind(&l.id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let (kept,): (Vec<u8>,) =
+        sqlx::query_as("SELECT blob FROM portals WHERE id = $1::uuid").bind(&l.id).fetch_one(&db).await.unwrap();
+    assert_eq!(kept, blob, "the newer page stays");
+    sqlx::query("UPDATE portals SET refreshed_at = now() - interval '1 minute' WHERE id = $1::uuid")
+        .bind(&l.id)
+        .execute(&db)
+        .await
+        .unwrap();
 
     // A quote edited while the customer's page is open: answering the old version asks for a reload.
     let q_price = sent_quote(&mut ceo, &base, doc(&oasis, today(), month, "1")).await;

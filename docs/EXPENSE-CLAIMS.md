@@ -65,7 +65,8 @@ encrypted, with the receipt.
   switched AI on (`POST /claims/extract`).
 
 The values read are suggestions, highlighted for the claimant to check. A receipt that shows the
-seller's TRN and VAT is assumed to be a simplified tax invoice.
+seller's TRN and VAT is assumed to be a simplified tax invoice. A foreign receipt (reverse charge or import)
+is claimed at what was paid, without VAT: that VAT is self-assessed, never paid to the seller.
 
 ## Input VAT
 

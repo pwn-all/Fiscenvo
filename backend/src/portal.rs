@@ -20,7 +20,7 @@ use axum::{Json, Router, routing::get, routing::post};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -109,6 +109,8 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
 
 /// What every portal of the company is built from, loaded once per refresh round.
 struct Books {
+    /// The database's time before anything was read: a portal is never overwritten by older books.
+    at: OffsetDateTime,
     seller: CompanyProfile,
     logo: Option<String>,
     invoices: Vec<Stored>,
@@ -117,6 +119,7 @@ struct Books {
 
 async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
     Ok(Books {
+        at: sqlx::query_scalar("SELECT now()").fetch_one(&st.db).await?,
         seller: ctx.profile(&st.db).await?,
         logo: sales::company_logo(st, ctx).await?,
         invoices: invoices::load_all(st, ctx).await?,
@@ -173,12 +176,13 @@ fn seal(id: Uuid, key: &[u8; 32], plain: &[u8]) -> ([u8; 12], Vec<u8>) {
 }
 
 /// PDF copies, re-rendered only when a document's printable form changed. The fingerprint is an HMAC
-/// under the link key, so the stored value cannot confirm a guess at a document's content.
-async fn store_files(st: &AppState, id: Uuid, key: &[u8; 32], prints: Vec<(Uuid, pdf::Doc)>) -> AppResult<()> {
+/// under the link key, so the stored value cannot confirm a guess at a document's content. Written in the
+/// transaction that wrote the page, so the files always match it.
+async fn store_files(db: &mut PgConnection, id: Uuid, key: &[u8; 32], prints: Vec<(Uuid, pdf::Doc)>) -> AppResult<()> {
     let known: HashMap<Uuid, Vec<u8>> =
         sqlx::query_as::<_, (Uuid, Vec<u8>)>("SELECT doc_id, hash FROM portal_files WHERE portal_id = $1")
             .bind(id)
-            .fetch_all(&st.db)
+            .fetch_all(&mut *db)
             .await?
             .into_iter()
             .collect();
@@ -201,13 +205,13 @@ async fn store_files(st: &AppState, id: Uuid, key: &[u8; 32], prints: Vec<(Uuid,
         .bind(hash.as_ref())
         .bind(nonce.as_slice())
         .bind(blob)
-        .execute(&st.db)
+        .execute(&mut *db)
         .await?;
     }
     sqlx::query("DELETE FROM portal_files WHERE portal_id = $1 AND NOT (doc_id = ANY($2))")
         .bind(id)
         .bind(&ids)
-        .execute(&st.db)
+        .execute(&mut *db)
         .await?;
     Ok(())
 }
@@ -235,14 +239,24 @@ async fn refresh(
     };
     let snap = snapshot(st, ctx, b, &c).await?;
     let (nonce, blob) = seal(id, key, &snap.plain);
-    sqlx::query("UPDATE portals SET nonce = $2, blob = $3, open_quotes = $4, refreshed_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(nonce.as_slice())
-        .bind(blob)
-        .bind(&snap.open)
-        .execute(&st.db)
-        .await?;
-    store_files(st, id, key, snap.prints).await
+    let mut tx = st.db.begin().await?;
+    // A refresh from newer books got there first (one that started later but ran faster): it stays.
+    let written = sqlx::query(
+        "UPDATE portals SET nonce = $2, blob = $3, open_quotes = $4, refreshed_at = $5 WHERE id = $1 AND refreshed_at <= $5",
+    )
+    .bind(id)
+    .bind(nonce.as_slice())
+    .bind(blob)
+    .bind(&snap.open)
+    .bind(b.at)
+    .execute(&mut *tx)
+    .await?;
+    if written.rows_affected() == 0 {
+        return Ok(());
+    }
+    store_files(&mut tx, id, key, snap.prints).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The customer's live link (not revoked, not expired) and its key.
@@ -394,8 +408,8 @@ async fn ensure(st: &AppState, ctx: &CompanyCtx, customer: Uuid, days: Option<u3
             .execute(&mut *tx)
             .await?;
             let inserted = sqlx::query(
-                "INSERT INTO portals (id, company_id, customer_id, nonce, blob, key_enc, proof_hash, open_quotes, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                "INSERT INTO portals (id, company_id, customer_id, nonce, blob, key_enc, proof_hash, open_quotes, expires_at, \
+                 refreshed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(id)
             .bind(ctx.id)
@@ -406,6 +420,7 @@ async fn ensure(st: &AppState, ctx: &CompanyCtx, customer: Uuid, days: Option<u3
             .bind(crypto::sha256(&proof(&key)).as_slice())
             .bind(&snap.open)
             .bind(until(days.unwrap_or(DEFAULT_DAYS)))
+            .bind(b.at)
             .execute(&mut *tx)
             .await;
             match inserted {
@@ -414,9 +429,9 @@ async fn ensure(st: &AppState, ctx: &CompanyCtx, customer: Uuid, days: Option<u3
                 }
                 r => r?,
             };
+            store_files(&mut tx, id, &key, snap.prints).await?;
             tx.commit().await?;
             ctx.audit(&st.db, "portal.created", json!({ "portal_id": id, "customer_id": customer })).await;
-            store_files(st, id, &key, snap.prints).await?;
         }
     }
     Ok(live(st, ctx, customer).await?.ok_or_else(AppError::not_found)?.0)

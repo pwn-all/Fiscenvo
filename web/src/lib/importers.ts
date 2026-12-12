@@ -155,10 +155,11 @@ export function normDate(input: string, fmt: DateFormat): string | null {
 	return `${y}-${mo.padStart(2, '0')}-${d.padStart(2, '0')}`;
 }
 
-/** "1,234.56", "1.234,56", "AED 99", "(12.5)" → plain decimal with 2 places, rounded half away from zero. */
+/** "1,234.56", "1.234,56", "AED 99", "(12.5)", "AED -5", "5-" → plain decimal with 2 places, rounded half away from zero. */
 export function normDecimal(input: string): string | null {
 	let s = input.trim();
-	const negative = /^\(.*\)$/.test(s) || s.startsWith('-');
+	// A minus anywhere (before or after a currency, trailing, U+2212) or the amount in brackets.
+	const negative = /\(.*\d.*\)/.test(s) || /[-\u2212]/.test(s);
 	s = s.replace(/[^\d.,]/g, '');
 	if (!s) return null;
 	const dot = s.lastIndexOf('.');

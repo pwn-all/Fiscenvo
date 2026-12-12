@@ -130,6 +130,9 @@ test('header auto-mapping and value normalisation', () => {
 	assert.equal(normDecimal('0.125'), '0.13');
 	assert.equal(normDecimal('12,5'), '12.50');
 	assert.equal(normDecimal('(12.5)'), '-12.50');
+	for (const neg of ['AED -50.00', 'AED (50.00)', '\u221250.00', '50.00-', '-AED 50', '1.234,56-'])
+		assert.equal(normDecimal(neg)?.startsWith('-'), true, `${neg} stays negative`);
+	assert.equal(normDecimal('1.234,56-'), '-1234.56');
 	assert.equal(normDecimal('n/a'), null);
 	assert.equal(countryCode('United Arab Emirates'), 'AE');
 	assert.equal(countryCode('U.A.E.'), 'AE');
@@ -638,6 +641,8 @@ test('expense claim: a scanned receipt becomes the total paid and a guessed tax 
 	assert.equal(fromScan({ net_amount: '42.50', vat_amount: '0.00' }).vat_document, 'none', 'no VAT, no tax invoice');
 	assert.equal(fromScan({ supplier_name: 'Taxi', net_amount: '50' }).amount, '50.00');
 	assert.equal(fromScan({}).amount, undefined);
+	const abroad = fromScan({ supplier_name: 'SaaS Inc', net_amount: '100.00', vat_amount: '5.00', currency: 'USD', treatment: 'reverse_charge' });
+	assert.deepEqual([abroad.amount, abroad.vat_amount, abroad.vat_document], ['100.00', '0.00', 'none'], 'self-assessed VAT is not what was paid');
 });
 
 test('point of sale: compounded discounts, shelf prices and the cart as the invoice computes them', () => {
@@ -666,6 +671,8 @@ test('point of sale: tenders, change and banknotes', () => {
 	assert.deepEqual(tenderState('63.00', '40', '20'), { left: '3.00', change: '0.00', error: null });
 	assert.equal(tenderState('63.00', '70', '').error, 'card_over');
 	assert.equal(tenderState('63.00', '', '1.234').error, 'invalid');
+	assert.equal(tenderState('100.00', '', '200', { amount: '-10', rate: '3.6725' }).error, 'invalid', 'negative foreign cash');
+	assert.equal(tenderState('100.00', '', '-10', { amount: '50', rate: '3.6725' }).error, 'invalid', 'negative cash');
 	assert.deepEqual(tenders('40', '30'), [{ method: 'card', amount: '40' }, { method: 'cash', amount: '30' }]);
 	assert.deepEqual(tenders('', '0'), []);
 	assert.deepEqual(quickCash('110.80'), ['115.00', '120.00', '150.00', '200.00']);

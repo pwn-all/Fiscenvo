@@ -137,7 +137,8 @@ async fn quotes_sharing_email_recurring_and_reminders() {
             &format!("{base}/customers"),
             Some(json!({
                 "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003", "email": customer_email,
-                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" }
+                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" },
+                "notes": "Slow payer, call the CFO"
             })),
         )
         .await;
@@ -175,6 +176,8 @@ async fn quotes_sharing_email_recurring_and_reminders() {
     assert_eq!(status, StatusCode::OK);
     let snap = snap.unwrap();
     assert_eq!((snap["kind"].as_str(), snap["doc"]["number"].as_str()), (Some("quote"), Some("QUO-00001")));
+    assert_eq!(snap["doc"]["customer"]["name"], "Oasis");
+    assert!(!snap.to_string().contains("Slow payer"), "the contact's notes stay inside: {snap}");
     assert_eq!(ceo.ok("GET", &format!("{base}/quotes/{qid}"), None).await["status"], "sent");
     assert_eq!(
         ceo.ok("POST", &format!("{base}/quotes/{qid}/status"), Some(json!({ "status": "accepted" }))).await["status"],
@@ -187,6 +190,38 @@ async fn quotes_sharing_email_recurring_and_reminders() {
     assert_eq!(converted["quote"]["status"], "converted");
     let (status, _) = ceo.call("POST", &format!("{base}/quotes/{qid}/convert"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "a quote converts once");
+    // An edit read before a conversion committed never undoes it.
+    let raced = ceo.ok("POST", &format!("{base}/quotes"), Some(doc(today().to_string(), None))).await;
+    let raced = raced["id"].as_str().unwrap().to_string();
+    let mut converting = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM quotes WHERE id = $1::uuid FOR UPDATE")
+        .bind(&raced)
+        .execute(&mut *converting)
+        .await
+        .unwrap();
+    let (mut tab, path, body) = (ceo.clone(), format!("{base}/quotes/{raced}"), doc(today().to_string(), None));
+    let editing = tokio::spawn(async move { tab.call("PUT", &path, Some(body)).await });
+    for _ in 0..100 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE quotes SET%'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sqlx::query("UPDATE quotes SET status = 'converted', updated_at = clock_timestamp() WHERE id = $1::uuid")
+        .bind(&raced)
+        .execute(&mut *converting)
+        .await
+        .unwrap();
+    converting.commit().await.unwrap();
+    let (status, err) = editing.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("quote_changed")), "{err}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/quotes/{raced}"), None).await["status"], "converted");
     let draft = ceo.ok("GET", &format!("{base}/invoices/{inv_id}"), None).await;
     assert_eq!(
         (draft["status"].as_str(), draft["lines"][0]["description"].as_str()),
@@ -230,6 +265,8 @@ async fn quotes_sharing_email_recurring_and_reminders() {
     let (_, snap) = open_link(&app, &url).await;
     let snap = snap.unwrap();
     assert_eq!(snap["doc"]["number"], number.as_str());
+    assert!(!snap.to_string().contains("Slow payer"), "the contact's notes stay inside: {snap}");
+    assert_eq!(snap["doc"]["einvoice"].as_object().map(|e| e.len()), Some(1), "its status only: {snap}");
     assert_eq!(snap["seller"]["legal_name"], "Falcon Trading LLC");
     let share_id = url.split("/s/").nth(1).unwrap().split('#').next().unwrap().to_string();
     let key_b64 = url.split('#').nth(1).unwrap();
@@ -411,7 +448,7 @@ async fn quotes_sharing_email_recurring_and_reminders() {
 
     // --- Viewers read, never send; key rotation keeps everything readable -----------------------------
     let tools = ceo.ok("GET", &format!("{base}/quotes"), None).await;
-    assert_eq!(tools.as_array().unwrap().len(), 1);
+    assert_eq!(tools.as_array().unwrap().len(), 2);
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
     let card = ceo.ok("GET", &format!("{base}/invoices/{late_id}/sales"), None).await;
     let (status, snap) = open_link(&app, card["share"]["url"].as_str().unwrap()).await;

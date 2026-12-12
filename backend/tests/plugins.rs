@@ -2196,6 +2196,14 @@ async fn the_till_records_a_terminal_card_only_once_approved() {
         (StatusCode::CONFLICT, Some("terminal_used")),
         "one approval, one sale"
     );
+    // Refunded in full by hand (a card keyed in, or cash): nothing is left to pay back on the terminal.
+    let r_id = r["document"]["id"].as_str().unwrap().to_string();
+    let by_hand = json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "card" });
+    cashier.ok("POST", &format!("{pos}/sales/{r_id}/refund"), Some(by_hand)).await;
+    let again = json!({ "operation": "0192f000-0000-7000-8000-0000000000f1", "sale_id": r_id, "amount": "1.00" });
+    let before = calls(&w).len();
+    let (status, _) = cashier.call("POST", &format!("{pos}/terminal/refund"), Some(again)).await;
+    assert_eq!((status, calls(&w).len()), (StatusCode::UNPROCESSABLE_ENTITY, before), "never paid back twice");
 
     // --- One approval within a split tender; a sale that cannot be issued gives its approval back --------
     answer(json!({ "status": "approved", "transaction_id": "T-10", "amount": "52.50", "currency": "AED" }));
