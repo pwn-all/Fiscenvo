@@ -15,7 +15,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -146,7 +146,7 @@ fn party(n: Option<Node>) -> PartyInfo {
 /// Parses a UBL 2.1 invoice or credit note (PINT AE or any UBL profile) and checks its arithmetic.
 /// The XML parser refuses DTDs, so external entities can never be fetched.
 pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
-    let doc = Document::parse(xml).map_err(|e| format!("Not well-formed XML: {e}"))?;
+    let doc = v::xml(xml).map_err(|e| format!("Not well-formed XML: {e}"))?;
     let root = doc.root_element();
     let (kind, line_tag, qty_tag, type_tag) = match (root.tag_name().name(), root.tag_name().namespace()) {
         ("Invoice", Some("urn:oasis:names:specification:ubl:schema:xsd:Invoice-2")) => {
@@ -696,7 +696,7 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<U
     if req.xml.len() > XML_MAX {
         return Err(AppError::field("xml", "too_large"));
     }
-    let filename = req.filename.map(|f| f.chars().take(200).collect());
+    let filename = req.filename.as_deref().map(crate::files::base_name).filter(|f| !f.is_empty());
     let stored = store(&st, &ctx, req.xml, filename).await?;
     let (all, exp) = with_duplicates(&st, &ctx).await?;
     Ok((StatusCode::CREATED, Json(stored.detail(stored.duplicate(&all, &exp)))).into_response())

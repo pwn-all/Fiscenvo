@@ -46,14 +46,29 @@ struct PasswordIn {
 }
 
 pub(crate) fn download(content_type: &str, filename: String, body: impl IntoResponse) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, content_type.to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
-        ],
-        body,
-    )
+    ([(header::CONTENT_TYPE, content_type.to_string()), (header::CONTENT_DISPOSITION, attachment(&filename))], body)
         .into_response()
+}
+
+/// `Content-Disposition` for a download named after anything a user typed or imported (RFC 6266): a printable
+/// ASCII `filename` without quotes, backslashes or slashes, and the exact name in `filename*` (RFC 8187). A control
+/// character would fail the response; a raw non-ASCII byte is read as Latin-1.
+pub fn attachment(name: &str) -> String {
+    let name: String =
+        name.chars().filter(|c| !c.is_control()).map(|c| if matches!(c, '/' | '\\') { '_' } else { c }).collect();
+    let ascii: String =
+        name.chars().map(|c| if (c.is_ascii_graphic() && c != '"') || c == ' ' { c } else { '_' }).collect();
+    let utf8: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{utf8}")
 }
 
 async fn export_backup(
@@ -128,7 +143,8 @@ async fn export_backup(
 pub(crate) fn csv<S: AsRef<str>>(header: &[S], rows: impl Iterator<Item = Vec<Value>>) -> String {
     // The BOM makes Excel open UTF-8 (Arabic names) correctly.
     let mut out = String::from("\u{feff}");
-    out += &header.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(",");
+    // Headers carry custom field labels: quoted and neutralised like the cells.
+    out += &header.iter().map(|h| csv_cell(&json!(h.as_ref()))).collect::<Vec<_>>().join(",");
     out += "\n";
     for r in rows {
         out += &r.iter().map(csv_cell).collect::<Vec<_>>().join(",");
@@ -1009,7 +1025,6 @@ pub async fn table(
     header: Vec<String>,
     rows: Vec<Vec<String>>,
 ) -> AppResult<Response> {
-    let name = name.replace(['"', '\\', '/'], "");
     let (mime, body) = match format {
         "csv" => {
             let head: Vec<&str> = header.iter().map(String::as_str).collect();
@@ -1042,7 +1057,7 @@ pub async fn table(
     Ok((
         [
             (header::CONTENT_TYPE, mime.to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.{format}\"")),
+            (header::CONTENT_DISPOSITION, attachment(&format!("{name}.{format}"))),
         ],
         body,
     )

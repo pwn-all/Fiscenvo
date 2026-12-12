@@ -782,7 +782,7 @@ pub(crate) async fn render_pdf(doc: pdf::Doc) -> AppResult<Vec<u8>> {
 }
 
 pub(crate) async fn pdf_response(doc: pdf::Doc) -> AppResult<Response> {
-    let filename = format!("attachment; filename=\"{}\"", doc.filename());
+    let filename = crate::io::attachment(&doc.filename());
     let bytes = render_pdf(doc).await?;
     Ok(([(header::CONTENT_TYPE, "application/pdf".to_string()), (header::CONTENT_DISPOSITION, filename)], bytes)
         .into_response())

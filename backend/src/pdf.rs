@@ -813,6 +813,104 @@ pub struct Cover {
     pub enclosures: Vec<String>,
 }
 
+/// The most pixels an attached image may declare (40 MP, about 160 MB decoded): a few hundred bytes can claim more
+/// than the server's memory, and failing to allocate it stops the process.
+const IMAGE_PIXELS: u64 = 40_000_000;
+/// Width × height as a PNG, JPEG or WebP header declares it; `None` for anything else.
+pub fn declared_pixels(b: &[u8]) -> Option<u64> {
+    let be16 = |i: usize| Some(u64::from(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?)));
+    let le = |i: usize, n: usize| Some(b.get(i..i + n)?.iter().rev().fold(0u64, |a, x| (a << 8) | u64::from(*x)));
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") && b.get(12..16) == Some(b"IHDR") {
+        return Some(
+            u64::from(u32::from_be_bytes(b.get(16..20)?.try_into().ok()?))
+                * u64::from(u32::from_be_bytes(b.get(20..24)?.try_into().ok()?)),
+        );
+    }
+    if b.starts_with(&[0xFF, 0xD8]) {
+        let mut i = 2;
+        loop {
+            while b.get(i) == Some(&0xFF) && b.get(i + 1) == Some(&0xFF) {
+                i += 1; // fill bytes
+            }
+            let marker = *b.get(i + 1).filter(|_| b.get(i) == Some(&0xFF))?;
+            // Start of frame: every SOFn but DHT (C4), JPG (C8) and DAC (CC).
+            if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
+                return Some(be16(i + 5)? * be16(i + 7)?);
+            }
+            i += 2 + usize::try_from(be16(i + 2)?).ok()?;
+        }
+    }
+    if b.get(..4) == Some(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
+        return match b.get(12..16)? {
+            b"VP8 " => Some((le(26, 2)? & 0x3FFF) * (le(28, 2)? & 0x3FFF)),
+            b"VP8L" => le(21, 4).map(|x| ((x & 0x3FFF) + 1) * (((x >> 14) & 0x3FFF) + 1)),
+            b"VP8X" => Some((le(24, 3)? + 1) * (le(27, 3)? + 1)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// The deepest nesting of arrays and dictionaries, and how much Flate streams may inflate to, in an outside PDF.
+const PDF_DEPTH: usize = 64;
+const PDF_INFLATED: u64 = 64 << 20;
+
+/// Whether an outside PDF may go to the PDF reader, which recurses into nested arrays and dictionaries and inflates
+/// streams without a limit: a crafted file would overflow the stack or fill the memory and stop the server. Nesting
+/// is checked in the file and in its object streams; every Flate stream counts against the inflated size.
+// shortcut: streams with other filters (LZW, ASCII85, chains) are not inflated here; parse outside PDFs in a
+// sandboxed process if such object streams ever reach this.
+pub fn embeddable(pdf: &[u8]) -> bool {
+    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+    fn shallow(bytes: &[u8]) -> bool {
+        let (mut depth, mut i) = (0usize, 0);
+        while i < bytes.len() {
+            let pair = bytes.get(i..i + 2);
+            if bytes[i] == b'[' || pair == Some(b"<<") {
+                depth += 1;
+                if depth > PDF_DEPTH {
+                    return false;
+                }
+            } else if bytes[i] == b']' || pair == Some(b">>") {
+                depth = depth.saturating_sub(1);
+            }
+            i += if matches!(pair, Some(b"<<" | b">>")) { 2 } else { 1 };
+        }
+        true
+    }
+    let mut budget = PDF_INFLATED;
+    let mut inflate = |data: &[u8]| -> Option<Vec<u8>> {
+        use std::io::Read;
+        let data = data.strip_prefix(b"\r\n").or_else(|| data.strip_prefix(b"\n")).unwrap_or(data);
+        let mut out = Vec::new();
+        let _ = flate2::read::ZlibDecoder::new(data).take(budget + 1).read_to_end(&mut out);
+        if out.is_empty() {
+            let _ = flate2::read::DeflateDecoder::new(data).take(budget + 1).read_to_end(&mut out);
+        }
+        budget = budget.checked_sub(out.len() as u64)?;
+        Some(out)
+    };
+    let mut rest = pdf;
+    while let Some(s) = find(rest, b"stream") {
+        let (head, body) = (&rest[..s], &rest[s + 6..]);
+        let end = find(body, b"endstream").unwrap_or(body.len());
+        let dict = head.windows(3).rposition(|w| w == b"obj").map_or(head, |o| &head[o..]);
+        if !shallow(head) {
+            return false;
+        }
+        if find(dict, b"/FlateDecode").is_some() {
+            let Some(plain) = inflate(&body[..end]) else { return false };
+            if find(dict, b"/ObjStm").is_some() && !shallow(&plain) {
+                return false;
+            }
+        }
+        rest = body.get(end + 9..).unwrap_or_default();
+    }
+    shallow(rest)
+}
+
 /// One PDF: the cover letter, then each attachment's pages. An attachment that cannot be read gets a
 /// page saying so instead of failing the whole bundle.
 pub fn bundle(c: &Cover, attachments: &[Attachment]) -> Result<Vec<u8>, String> {
@@ -860,24 +958,26 @@ pub fn bundle(c: &Cover, attachments: &[Attachment]) -> Result<Vec<u8>, String> 
     let size = PageSettings::from_wh(W, H).expect("A4 is a valid size");
     for a in attachments {
         let failed = match a {
-            Attachment::Pdf { name, bytes } => match krilla::pdf::Pdf::new(bytes.clone()) {
-                Ok(pdf) => {
+            Attachment::Pdf { name, bytes } => match embeddable(bytes).then(|| krilla::pdf::Pdf::new(bytes.clone())) {
+                Some(Ok(pdf)) => {
                     let pages: Vec<usize> = (0..pdf.pages().len()).collect();
                     doc.embed_pdf_pages(&krilla::pdf::PdfDocument::new(std::sync::Arc::new(pdf)), &pages);
                     None
                 }
-                Err(_) => Some(name),
+                _ => Some(name),
             },
             Attachment::Image { name, mime, bytes } => {
                 let data: krilla::Data = bytes.clone().into();
+                // krilla decodes the whole image into memory as it is created: the header's size is checked first.
                 let image = match mime.as_str() {
+                    _ if declared_pixels(bytes).is_none_or(|n| n > IMAGE_PIXELS) => Err("too large".into()),
                     "image/png" => krilla::image::Image::from_png(data, true),
                     "image/jpeg" => krilla::image::Image::from_jpeg(data, true),
                     "image/webp" => krilla::image::Image::from_webp(data, true),
                     _ => Err("unsupported".into()),
                 };
-                match image {
-                    Ok(image) => {
+                match image.ok() {
+                    Some(image) => {
                         let (iw, ih) = image.size();
                         let scale = (content / iw as f32).min((H - 2.0 * M) / ih as f32).min(1.0);
                         let (w, h) = (iw as f32 * scale, ih as f32 * scale);
@@ -892,7 +992,7 @@ pub fn bundle(c: &Cover, attachments: &[Attachment]) -> Result<Vec<u8>, String> 
                         page.finish();
                         None
                     }
-                    Err(_) => Some(name),
+                    None => Some(name),
                 }
             }
         };

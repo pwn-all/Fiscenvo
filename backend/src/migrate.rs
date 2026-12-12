@@ -1530,7 +1530,7 @@ pub mod tally {
     /// The data a TallyPrime XML export holds; `None` when it is not one.
     pub fn parse(xml: &str, cutover: Date) -> Option<Bundle> {
         let xml = clean(xml);
-        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let doc = crate::validate::xml(&xml).ok()?;
         let mut b = Bundle { organisation: "Tally".into(), ..Default::default() };
         let all: Vec<roxmltree::Node> = doc.descendants().collect();
         // Groups: walk each group up to a primary one.

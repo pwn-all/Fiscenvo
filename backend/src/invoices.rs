@@ -1729,7 +1729,7 @@ async fn xml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(U
         return Err(not_einvoice());
     }
     let xml = pint_ae::to_xml(s.number.as_deref().unwrap_or_default(), &s.doc)?;
-    let filename = format!("attachment; filename=\"{}.xml\"", s.number.unwrap_or_default().replace(['"', '\\'], ""));
+    let filename = crate::io::attachment(&format!("{}.xml", s.number.unwrap_or_default()));
     Ok(([(header::CONTENT_TYPE, "application/xml".to_string()), (header::CONTENT_DISPOSITION, filename)], xml)
         .into_response())
 }

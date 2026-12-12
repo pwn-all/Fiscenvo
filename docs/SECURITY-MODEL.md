@@ -716,6 +716,38 @@ None of these gives the server a way to read company data on its own:
   other records; the plaintext links (project, member, billing invoice, timer start) reveal who logged
   time on which project, not what or how much. Viewers may write only their own time entries.
 
+## Security tests
+
+Two suites guard the controls above on every build; both run in the normal `cargo test` (CI job
+"Server") and again with more iterations in the CI job "Security tests" (`SECURITY_ITERATIONS=25`; the default
+is 1, so a local run stays within a few minutes).
+
+- **The security sweep** (`backend/tests/security_sweep.rs`, technique modules in `backend/tests/security/`) is
+  data-driven over every route. It reads the route list from the source (`.route(…)` calls, as
+  `access::route_scope`'s own test does) and classifies each as public, session, company or company + record.
+  It then checks, per route and method: no session → `401`; a cookie without the device signature → `401`
+  (CSRF); another company's id → `404`, and another company's record ids under one's own company → never that
+  company's data, never a server error, its rows bit-for-bit unchanged (IDOR); each role below owner against the
+  role ladder above (`403`/`404` where the role ends); one admin restricted per area → `403 area_restricted`;
+  API tokens of each scope against the scope table in [INTEGRATIONS.md](INTEGRATIONS.md); hostile query
+  parameters; and on every create body the injection matrix (SQL, script, template and format strings, CR/LF,
+  path traversal, 100 KB, NUL, RTL override, zero-width, emoji, Arabic, ANSI escapes, invalid UTF-8: stored
+  literally or refused with a `4xx`), forged fields (mass assignment), out-of-range numbers and dates, and
+  size limits. Public endpoints are probed with guessed ids, tokens and proofs (only the documented refusals,
+  the same answer and timing for a real id with a wrong proof), rate limits and single-use tokens; rendered
+  PDFs must be inert and email headers immune to CR/LF. The technique modules cover path traversal and download
+  names, upload and decompression bombs, CSV/XLSX formula injection, SSRF, open redirects, timing-safe
+  comparison, pathological inputs and log injection, each as its own named test.
+- **Parser fuzz tests** (`fuzz_*` unit tests) mutate valid samples of every parser of untrusted input.
+
+**Adding a route.** A new `.route(…)` fails `route_inventory` until it is covered: a public route needs an
+entry in `PUBLIC` and in `public::CASES` (what a stranger with guessed tokens gets); a path parameter needs a
+value in `KEYS`, seeded in `seed` (a real record of that kind, so cross-company checks hit a real row) or listed
+in `UNSEEDED` with the reason; a new record kind with a create body belongs in `seed`, which also feeds the
+injection, mass assignment and number sweeps. **Adding a parser** of outside input (a file format, a
+webhook, an import): add a `fuzz_*` test with valid samples and, where it is reachable over HTTP, a case in
+the matching technique module.
+
 ## Operational guidance
 
 - Run behind a TLS-terminating reverse proxy and set `TRUST_PROXY=true` so the client IP is correct.

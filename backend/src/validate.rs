@@ -109,6 +109,48 @@ pub fn is_hex_color(s: &str) -> bool {
     s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// An XML document from outside (e-invoices, bank statements, ledger exports), refused when it has more than 256
+/// attributes in one element or 64 namespace declarations: roxmltree compares each attribute with the element's
+/// earlier ones and copies the namespaces in scope into each element that declares one, so a hostile document
+/// within the body limit would keep a worker busy for minutes. Real documents stay far below both. DTDs (and
+/// so entities) are refused by the parser.
+pub fn xml(text: &str) -> Result<roxmltree::Document<'_>, String> {
+    let (mut in_tag, mut quote, mut attributes) = (false, 0u8, 0);
+    for b in text.bytes() {
+        match b {
+            b'"' | b'\'' if in_tag && quote == 0 => quote = b,
+            _ if quote != 0 => quote = if b == quote { 0 } else { quote },
+            b'<' => (in_tag, attributes) = (true, 0),
+            b'>' => in_tag = false,
+            b'=' if in_tag => {
+                attributes += 1;
+                if attributes > 256 {
+                    return Err("too many attributes in one element".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    if text.matches("xmlns").count() > 64 {
+        return Err("too many namespace declarations".into());
+    }
+    roxmltree::Document::parse(text).map_err(|e| e.to_string())
+}
+
+/// The form two entries of one name or document number share however they were typed: NFKC (composed and
+/// decomposed accents, full-width letters and no-break spaces alike), without invisible characters (zero-width,
+/// bidirectional controls, BOM, soft hyphen, variation selectors), spaces collapsed, lower-cased. For comparing
+/// only: the text is kept as typed.
+pub fn fold(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let invisible = |c: &char| {
+        matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+    };
+    let plain: String = s.nfkc().filter(|c| !invisible(c)).collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
 /// Strips spaces and upper-cases identifiers users like to type with separators.
 pub fn compact_upper(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace() && *c != '-').map(|c| c.to_ascii_uppercase()).collect()
@@ -192,7 +234,21 @@ async fn json_body<S: Send + Sync>(req: Request, state: &S) -> Result<Value, App
     let bytes = axum::body::Bytes::from_request(req, state)
         .await
         .map_err(|_| AppError::bad_request("Request body too large or unreadable"))?;
-    serde_json::from_slice(&bytes).map_err(|e| AppError::bad_request(format!("Invalid JSON: {e}")))
+    let value = serde_json::from_slice(&bytes).map_err(|e| AppError::bad_request(format!("Invalid JSON: {e}")))?;
+    // PostgreSQL text cannot hold U+0000: a plaintext column (a token's name, a user's email) would fail the query.
+    if has_nul(&value) {
+        return Err(AppError::bad_request("Text cannot contain NUL characters"));
+    }
+    Ok(value)
+}
+
+fn has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(has_nul),
+        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
 }
 
 fn typed<T: DeserializeOwned>(value: Value) -> Result<T, AppError> {
@@ -230,6 +286,15 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Patch<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fold_compares_unicode_forms_alike() {
+        let same = |a: &str, b: &str| fold(a) == fold(b);
+        assert!(same("Café Trading", "Cafe\u{301} Trading"), "NFC and NFD");
+        assert!(same("INV-7", "ＩＮＶ\u{200b}-7"), "full-width and zero-width");
+        assert!(same("Café Trading", " CAFÉ\u{feff}\u{a0} trading "), "BOM, no-break space, case, spaces");
+        assert!(!same("INV-7", "INV-8") && !same("Gulf Paper", "Gulf Papers"));
+    }
 
     #[test]
     fn identifiers() {

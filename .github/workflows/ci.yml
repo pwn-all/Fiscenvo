@@ -45,6 +45,43 @@ jobs:
         env:
           DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test
 
+  security:
+    name: Security tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: einv
+          POSTGRES_PASSWORD: einv
+          POSTGRES_DB: einv_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test
+      # More sampled payloads and fuzz iterations than the default `cargo test` run (docs/SECURITY-MODEL.md).
+      SECURITY_ITERATIONS: "25"
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843).
+      # shortcut: anonymous fetch works for a public repo only; add a token if it becomes private.
+      - name: Check out
+        working-directory: .
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Security sweep (every route)
+        run: cargo test --locked --test security_sweep -- --test-threads=2
+      - name: Parser fuzz tests
+        run: cargo test --locked --lib fuzz_
+
   pint-ae:
     name: PINT AE conformance (official XSD + Schematron)
     runs-on: ubuntu-latest

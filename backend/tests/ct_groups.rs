@@ -380,7 +380,7 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     // Members' own computations stay available.
     let own = ceo.ok("GET", &format!("/api/companies/{b}/filings/ct/2026-01-01"), None).await;
     assert_eq!(own["ct"]["income_before_losses"], "200000.00");
-    for (format, magic) in [("csv", "\u{feff}Member"), ("xlsx", "PK"), ("pdf", "%PDF")] {
+    for (format, magic) in [("csv", "\u{feff}\"Member\""), ("xlsx", "PK"), ("pdf", "%PDF")] {
         let (status, body) = ceo.call("GET", &format!("/api/groups/{gid}/corporate-tax?format={format}"), None).await;
         assert!(status.is_success() && body.as_str().unwrap().starts_with(magic), "{format}");
     }

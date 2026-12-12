@@ -1842,6 +1842,13 @@ struct ExportQuery {
     format: Option<String>,
 }
 
+/// A text a spreadsheet would read as a formula (OWASP CSV injection: `=`, `+`, `-`, `@`, tab, CR first) gets a
+/// leading `'`; numbers, negative ones included, stay numbers.
+pub fn formula_safe(s: String) -> String {
+    let number = s.parse::<f64>().is_ok_and(f64::is_finite);
+    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) && !number { format!("'{s}") } else { s }
+}
+
 pub fn csv_cell(v: &Value) -> String {
     let s = match v {
         Value::Null => String::new(),
@@ -1849,8 +1856,7 @@ pub fn csv_cell(v: &Value) -> String {
         other => other.to_string(),
     };
     // Quote every cell and neutralise spreadsheet formulas.
-    let s = if s.starts_with(['=', '+', '-', '@']) && s.parse::<f64>().is_err() { format!("'{s}") } else { s };
-    format!("\"{}\"", s.replace('"', "\"\""))
+    format!("\"{}\"", formula_safe(s).replace('"', "\"\""))
 }
 
 async fn export(

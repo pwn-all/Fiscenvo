@@ -225,7 +225,10 @@ async fn custom_reports_save_run_export_and_roles() {
     let (status, kind, csv) = download(&app, &acct, &format!("{reports}/{id}/export?format=csv")).await;
     let csv = String::from_utf8(csv).unwrap();
     assert_eq!((status, kind.as_str()), (StatusCode::OK, "text/csv; charset=utf-8"));
-    assert!(csv.contains("Customer,Count,Sum of Net (AED)") && csv.contains("\"Oasis\",\"1\",\"1000.00\""), "{csv}");
+    assert!(
+        csv.contains("\"Customer\",\"Count\",\"Sum of Net (AED)\"") && csv.contains("\"Oasis\",\"1\",\"1000.00\""),
+        "{csv}"
+    );
     assert!(csv.contains("\"Total\",\"2\",\"1367.25\""), "{csv}");
     let (status, kind, xlsx) = download(&app, &acct, &format!("{reports}/{id}/export?format=xlsx")).await;
     assert_eq!((status, kind.as_str()), (StatusCode::OK, fiscenvo::io::XLSX_TYPE));

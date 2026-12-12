@@ -313,16 +313,7 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
     // shortcut: files are capped at 5 MB like receipts (one request body); raise with the body limit if needed.
     let (bytes, mime) =
         expenses::parse_file(req.file.take().as_deref().ok_or_else(|| AppError::field("file", "required"))?)?;
-    let filename: String = req
-        .filename
-        .take()
-        .unwrap_or_default()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(200)
-        .collect();
+    let filename = crate::files::base_name(&req.filename.take().unwrap_or_default());
     let mut d = ContractData { filename: filename.clone(), uploaded_by: ctx.auth.name.clone(), ..Default::default() };
     if req.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
         req.title = Some(if filename.is_empty() { "Contract".into() } else { filename });
@@ -897,7 +888,7 @@ fn letters(f: &Facts, req: &JustifyIn) -> (String, String) {
 }
 
 fn download(mime: &str, name: &str, bytes: Vec<u8>) -> Response {
-    let disposition = format!("attachment; filename=\"{name}\"");
+    let disposition = crate::io::attachment(name);
     (
         [
             (header::CONTENT_TYPE, mime.to_string()),
@@ -980,6 +971,12 @@ pub(crate) fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     }
     let (mut out, mut central) = (Vec::new(), Vec::new());
     for (name, data) in files {
+        // Entry names come from invoice numbers and uploads: a path in one (`../x`, `/etc/x`, `C:\\x`) would be
+        // unpacked outside the folder (zip slip).
+        let name = match crate::files::base_name(&name.replace(['/', '\\'], "_")) {
+            n if n.is_empty() => "file".to_string(),
+            n => n,
+        };
         let (offset, crc, size, name_len) = (out.len() as u32, crc32(data), data.len() as u32, name.len() as u16);
         // Local header: version 2.0, UTF-8 names (flag 0x0800), stored, no time.
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());

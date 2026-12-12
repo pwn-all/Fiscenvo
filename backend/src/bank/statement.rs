@@ -109,7 +109,8 @@ pub fn amount(raw: &str, decimal_comma: bool) -> Option<Decimal> {
     if s.is_empty() || s.matches('.').count() > 1 {
         return None;
     }
-    let d: Decimal = s.parse().ok()?;
+    // Beyond 10^13 (no real statement) unreadable, as in inbound.rs: running balances and sums cannot overflow.
+    let d: Decimal = s.parse().ok().filter(|d: &Decimal| d.abs() <= Decimal::from(10_000_000_000_000_i64))?;
     Some(if negative { -d } else { d })
 }
 
@@ -380,7 +381,9 @@ fn mt940(text: &str) -> Parsed {
                 None => out.errors.push((n, format!(":61: {}", value.lines().next().unwrap_or("")))),
             },
             "86" => {
-                if let Some(last) = out.lines.last_mut() {
+                // Each :86: goes in front of the line's description: past what an import keeps (1000 characters)
+                // more only costs time, quadratic in a file of many :86: fields.
+                if let Some(last) = out.lines.last_mut().filter(|l| l.description.len() < 4000) {
                     // Structured :86: uses ?NN subfield markers; keep the words.
                     let mut text = String::new();
                     let mut chars = value.chars().peekable();
@@ -474,7 +477,7 @@ fn text_at(n: Node<'_, '_>, names: &[&str]) -> Option<String> {
 }
 
 fn camt053(text: &str) -> Result<Parsed, String> {
-    let doc = roxmltree::Document::parse(text).map_err(|e| format!("XML: {e}"))?;
+    let doc = crate::validate::xml(text).map_err(|e| format!("XML: {e}"))?;
     let mut out = Parsed { format: "camt053", ..Default::default() };
     let mut balance: Option<Decimal> = None;
     for stmt in doc.descendants().filter(|n| n.tag_name().name() == "Stmt") {

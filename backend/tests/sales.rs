@@ -259,7 +259,10 @@ async fn quotes_sharing_email_recurring_and_reminders() {
             .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()["content-type"], "application/pdf");
-    assert_eq!(res.headers()["content-disposition"], format!("attachment; filename=\"{number}.pdf\"").as_str());
+    assert_eq!(
+        res.headers()["content-disposition"],
+        format!("attachment; filename=\"{number}.pdf\"; filename*=UTF-8''{number}.pdf").as_str()
+    );
     assert!(!text.contains("أرسلت"), "language en only");
     let url = link_in(&text);
     let (_, snap) = open_link(&app, &url).await;
