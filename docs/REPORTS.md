@@ -31,6 +31,10 @@ against that list on the server (`reports::check`); anything else is a `422` fie
 | `time` | time entry | hours, billable value (project currency), cost (AED), status `unbilled`, `billed`, `non_billable`, `running` |
 | `payroll` | pay run line | **owners and admins only**, like the payroll pages (the payroll totals grant does not open it: the lines are per employee) |
 
+The `invoices`, `expenses` and `customers` sources also offer the company's custom fields of sales
+documents, purchases and customers as `cf.<key>` (links excepted; [CUSTOMIZATION.md](CUSTOMIZATION.md#lists-exports-imports-reports)).
+A saved report that uses a custom field deleted since answers `422 columns.N: invalid` until it is edited.
+
 Field kinds: `money` (AED or ledger amounts), `amount` (in the record's own currency), `number`, `date`,
 `text`, and `id` (filters only). Amounts in a record's own currency are added up only where every record
 has the same currency; elsewhere the total stays empty instead of adding dirhams to dollars.

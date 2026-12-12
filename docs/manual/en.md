@@ -599,8 +599,6 @@ WooCommerce: install the package, name your store's site in the permission dialo
 read-only REST API key and the customer to bill in the plugin's settings
 ([woocommerce.md](../plugins/woocommerce.md)).
 
----
-
 ### 4.10 Sales orders, deliveries and deposits
 
 1. Open **Sales → Sales orders** and create an order like an invoice (or convert a quote). Orders are
@@ -624,6 +622,34 @@ a consumer's simplified tax invoice). Orders, delivery notes, the notification b
 their own (**Sales → Deliveries → New**) and invoiced from there. The reports under **Sales orders → Reports**
 list open orders, the backlog and deliveries not invoiced, and download as CSV, Excel or PDF. Details:
 [SALES-ORDERS.md](../SALES-ORDERS.md).
+
+### 4.11 Custom fields and automation rules
+
+Owners and admins tailor records and routine follow-ups in **Settings → Customize** (details:
+[CUSTOMIZATION.md](../CUSTOMIZATION.md)).
+
+- **Custom fields** add your own fields to customers, items, invoices/quotes/credit notes,
+  expenses/purchase orders, projects, CRM deals and employees: text, number, date, yes/no, a choice list,
+  multiple choice, a link to another record or a team member, an email or a web address. Each has an
+  English and an Arabic label, may be required, may have a default and a help text, and may show as a
+  column (and filter) in the list. The fields appear in the forms and on each record's page, in the CSV
+  exports and imports (columns `cf_<key>`), in the report builder and to the API and the assistant. Their
+  values are encrypted with the rest of the record and come back with a full backup.
+- A sales field marked **Print on the document** appears with the document facts on the PDF; an item field
+  so marked appears under the line of issued invoices and travels in the e-invoice as an item attribute.
+  What an issued invoice printed is frozen; its other fields can still be changed on its page.
+- **Automation rules** follow "when … and … then …": pick the record and the event (created, changed, a
+  field changed, issued, paid, overdue by some days, quote accepted, expense submitted or approved, deal
+  stage changed, below reorder point, every day or week), optional conditions on its fields, and up to ten
+  actions: email the customer or team members, notify members in the bell, create a task, set a field,
+  add a tag, assign an owner, call a webhook. **Try it on a record** shows what the rule would do without
+  doing it, and the run log lists every run with its result.
+- Rules run each time a member opens the company (or a scheduler calls the automation endpoint), with the
+  access of the person who last saved them: if that person leaves or loses access, the rule stops. A rule
+  never runs on a change it made itself, and a company runs at most 100 rules an hour. There is no
+  scripting language.
+
+---
 
 ## 5. Purchases
 

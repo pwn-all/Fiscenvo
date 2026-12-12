@@ -130,6 +130,9 @@ pub struct ExpenseData {
     /// hand or AED.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fx_source: Option<crate::fx::Source>,
+    /// Custom fields (docs/CUSTOMIZATION.md).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 impl Default for ExpenseData {
@@ -168,6 +171,7 @@ impl Default for ExpenseData {
             customs_release: false,
             project_id: None,
             fx_source: None,
+            custom_fields: Default::default(),
         }
     }
 }
@@ -699,6 +703,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     data.paid_account = None;
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     let date = data.validate()?;
+    crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
     let e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
     Ok((StatusCode::CREATED, Json(out(&e, false))).into_response())
 }
@@ -714,6 +719,7 @@ pub async fn update(
     data.normalize();
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     let date = data.validate()?;
+    let fields_changed = crate::custom_fields::check(&st, &ctx, "expense", Some(id), &mut data.custom_fields).await?;
     let mut e = load_one(&st, &ctx, id).await?;
     // Without the client's version, at least nothing written since this request read the expense is lost.
     // Checked by the UPDATE itself, so a locked period is reported as such first.
@@ -758,6 +764,7 @@ pub async fn update(
     .ok_or_else(changed)?;
     tx.commit().await?;
     ctx.audit(&st.db, "expense.updated", json!({ "expense_id": id, "approval": approval })).await;
+    crate::rules::emit(&st, ctx.id, "expense", id, "updated", &fields_changed, &[]).await;
     let was_pending = e.approval.as_deref() == Some("pending");
     e.data = data;
     e.updated_at = updated;
@@ -766,6 +773,7 @@ pub async fn update(
         e.submitted_by = Some(ctx.auth.user_id);
         if !was_pending {
             purchasing::notify_submitted(&st, &ctx, &e).await;
+            crate::rules::emit(&st, ctx.id, "expense", id, "submitted", &[], &[]).await;
         }
     }
     Ok(Json(out(&e, false)))

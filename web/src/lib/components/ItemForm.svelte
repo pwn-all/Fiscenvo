@@ -13,6 +13,7 @@
 	import Picker from './Picker.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import CustomFields from './CustomFields.svelte';
 
 	const TRACKING: Tracking[] = ['none', 'batch', 'serial'];
 
@@ -50,7 +51,8 @@
 			barcode: s.barcode,
 			tracking: s.tracking ?? 'none',
 			components: s.components ?? [],
-			weight: s.weight ?? ''
+			weight: s.weight ?? '',
+			custom_fields: { ...s.custom_fields }
 		};
 	};
 	let d = $state<ItemData>(initial());
@@ -322,6 +324,8 @@
 			</fieldset>
 		{/if}
 	{/if}
+
+	<CustomFields {cid} record="item" bind:values={d.custom_fields} {errors} fresh={!item} idp="it-cf" />
 
 	<div class="row between">
 		{#if item}

@@ -14,14 +14,15 @@
 	import FxRate from './FxRate.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
+	import CustomFields from './CustomFields.svelte';
 
 	let { cid, order = null, onsaved }: { cid: string; order?: PurchaseOrder | null; onsaved: (po: PurchaseOrder) => void } = $props();
 
 	const blankLine = (): PoLine => ({ item_id: '', description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S' });
 	// svelte-ignore state_referenced_locally
 	const start: PoInput = order
-		? $state.snapshot({ supplier: order.supplier, issue_date: order.issue_date, expected_date: order.expected_date ?? '', currency: order.currency, exchange_rate: order.exchange_rate ?? '', lines: order.lines.map((l) => ({ ...l, item_id: l.item_id ?? '' })), notes: order.notes ?? '', location_id: order.location_id ?? '' })
-		: { supplier: { name: '', country: 'AE' }, issue_date: today(), expected_date: '', currency: 'AED', exchange_rate: '', lines: [blankLine()], notes: '', location_id: '' };
+		? $state.snapshot({ supplier: order.supplier, issue_date: order.issue_date, expected_date: order.expected_date ?? '', currency: order.currency, exchange_rate: order.exchange_rate ?? '', lines: order.lines.map((l) => ({ ...l, item_id: l.item_id ?? '' })), notes: order.notes ?? '', location_id: order.location_id ?? '', custom_fields: { ...order.custom_fields } })
+		: { supplier: { name: '', country: 'AE' }, issue_date: today(), expected_date: '', currency: 'AED', exchange_rate: '', lines: [blankLine()], notes: '', location_id: '', custom_fields: {} };
 	let f = $state<PoInput>(start);
 	let errs = $state<Record<string, string>>({});
 	let busy = $state(false);
@@ -181,6 +182,8 @@
 			<dt class="strong">{t('po.grand_total')}</dt><dd class="num strong">{money(totals.tax_inclusive, f.currency || 'AED')}</dd>
 		</dl>
 	</section>
+
+	<section class="card"><CustomFields {cid} record="purchase" bind:values={f.custom_fields} errors={errs} fresh={!order} idp="po-cf" /></section>
 
 	<section class="card stack">
 		<Field id="po-notes" label={t('po.notes')} hint={t('po.notes_hint')} type="textarea" rows={3} bind:value={f.notes} error={errs.notes} optional dir="auto" />

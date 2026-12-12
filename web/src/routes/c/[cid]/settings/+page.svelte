@@ -43,9 +43,11 @@
 	import EinvoicingSetup from '#lib/components/EinvoicingSetup.svelte';
 	import PaymentsSetup from '#lib/components/PaymentsSetup.svelte';
 	import LocalAccess from '#lib/components/LocalAccess.svelte';
+	import CustomFieldsSettings from '#lib/components/CustomFieldsSettings.svelte';
+	import AutomationRules from '#lib/components/AutomationRules.svelte';
 
 	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
-	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'integrations' | 'services' | 'plugins' | 'data' | 'security' | 'preferences';
+	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'customize' | 'integrations' | 'services' | 'plugins' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
 	// Company settings need the settings area (docs/SECURITY-MODEL.md "Access per area"); the tax tab, the tax area.
 	const manage = $derived(isAdmin() && level('settings') === 'full');
@@ -257,6 +259,7 @@
 		{ id: 'tax', label: t('set.tab_tax') },
 		{ id: 'ai', label: t('set.tab_ai') },
 		...(managePacks ? [{ id: 'packs' as const, label: t('mp.tab') }] : []),
+		...(manage ? [{ id: 'customize' as const, label: t('cz.tab') }] : []),
 		{ id: 'integrations', label: t('intg.tab') },
 		...(manage ? [{ id: 'services' as const, label: t('svc.tab') }] : []),
 		...(manage ? [{ id: 'plugins' as const, label: t('plg.tab') }] : []),
@@ -399,6 +402,19 @@
 		{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}
 	{:else if tab === 'packs'}
 		{#if managePacks}<ReportPacks {cid} />{:else}<div class="alert">{t('mp.admin_only')}</div>{/if}
+	{:else if tab === 'customize'}
+		<div class="stack loose">
+			<section class="stack" aria-labelledby="cz-fields">
+				<h2 id="cz-fields">{t('cf.title')}</h2>
+				<p class="muted">{t('cf.intro')}</p>
+				<CustomFieldsSettings {cid} />
+			</section>
+			<section class="stack" aria-labelledby="cz-rules">
+				<h2 id="cz-rules">{t('rl.title')}</h2>
+				<p class="muted">{t('rl.intro')}</p>
+				<AutomationRules {cid} />
+			</section>
+		</div>
 	{:else if tab === 'integrations'}
 		<div class="stack loose">
 			<Integrations {cid} />

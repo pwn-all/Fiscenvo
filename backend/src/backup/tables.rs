@@ -91,6 +91,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("custom_reports", "reports"),
     ("report_packs", "reports"),
     ("report_pack_deliveries", "reports"),
+    ("custom_fields", "customization"),
+    ("automation_rules", "customization"),
     ("plugin_installs", "plugins"),
     ("migration_records", "history"),
     ("revisions", "history"),
@@ -139,6 +141,9 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
     ("crm_imports", "transient", "CRM imports in progress, with their sign-in tokens"),
     ("outreach_mailbox_state", "transient", "The read position in the company mailbox"),
     ("backup_jobs", "transient", "Backups being made or restored"),
+    ("automation_events", "transient", "Changes waiting for automation rules"),
+    ("automation_runs", "logs", "The run log of automation rules stays on the server that wrote it"),
+    ("automation_notices", "members", "Bell notices from automation rules belong to the members they reached"),
 ];
 
 /// Tables that are not one company's data (accounts, sessions, server state) or belong to an excluded

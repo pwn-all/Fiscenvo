@@ -38,6 +38,7 @@ To get the details, the receiver calls the [HTTP API](API.md) with an [API token
 | `expense.created` | `object: "expense"`, `id`, `status` (`recorded`, or `pending` when it waits for approval) |
 | `expense.approved` | `object: "expense"`, `id`, `status: "approved"` |
 | `customer.created` | `object: "customer"`, `id` |
+| `automation.rule` | sent by an automation rule's "call a webhook" action to the endpoint it names, whatever the endpoint subscribes to: `object`, `id`, `number`, `status`, `rule_id` ([CUSTOMIZATION.md](CUSTOMIZATION.md)) |
 | `purchase_order.sent` | `object: "purchase_order"`, `id`, `number`, `status` |
 | `filing.approved`, `filing.filed` | `object: "filing"`, `kind` (`vat`, `ct`), `period_start`, `status` |
 | `bank.lines_imported` | `object: "bank_import"`, `id`, `account_id`, `count` |

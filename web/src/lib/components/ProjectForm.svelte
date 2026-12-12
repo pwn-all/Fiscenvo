@@ -9,6 +9,7 @@
 	import { BILLING, PROJECT_STATUSES, emptyProject, type Member, type ProjectData, type ProjectDetail } from '#lib/projects.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import CustomFields from './CustomFields.svelte';
 
 	let {
 		cid,
@@ -37,6 +38,7 @@
 			notes: s.notes,
 			tax_category: s.tax_category,
 			exemption_code: s.exemption_code,
+			custom_fields: { ...s.custom_fields },
 			members: s.members
 		};
 	};
@@ -157,6 +159,8 @@
 	{/if}
 
 	<Field id="pj-notes" label={t('pj.notes')} type="textarea" rows={2} bind:value={d.notes} optional />
+
+	<CustomFields {cid} record="project" bind:values={d.custom_fields} {errors} fresh={!project} idp="pj-cf" />
 
 	<div class="row end">
 		{#if oncancel}<button type="button" class="btn ghost" onclick={oncancel}>{t('common.cancel')}</button>{/if}

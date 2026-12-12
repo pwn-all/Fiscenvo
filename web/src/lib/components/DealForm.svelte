@@ -12,6 +12,7 @@
 	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
 	import LinkedFiles from './LinkedFiles.svelte';
+	import CustomFields from './CustomFields.svelte';
 
 	let {
 		cid,
@@ -44,7 +45,8 @@
 			probability: s?.probability_override?.toString() ?? '',
 			expected_close: s?.expected_close ?? '',
 			owner_id: s?.owner_id ?? app.me?.user.id ?? '',
-			notes: s?.notes ?? ''
+			notes: s?.notes ?? '',
+			custom_fields: { ...(s?.custom_fields ?? {}) } as Record<string, unknown>
 		};
 	};
 	let d = $state(initial());
@@ -188,6 +190,7 @@
 	{/if}
 
 	{#if !readonly}
+		<CustomFields {cid} record="deal" bind:values={d.custom_fields} {errors} fresh={!deal} idp="dl-cf" />
 		<div class="row between">
 			{#if deal}<button type="button" class="btn ghost danger" onclick={remove}><Icon name="trash" size={16} />{t('trash.move')}</button>{:else}<span></span>{/if}
 			<button class="btn primary" type="submit" disabled={busy}>{t('common.save')}</button>

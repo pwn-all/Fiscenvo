@@ -57,6 +57,9 @@ pub struct EmployeeData {
     pub transport: Decimal,
     pub other_allowances: Decimal,
     pub notes: Option<String>,
+    /// Custom fields (docs/CUSTOMIZATION.md).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 fn digits(s: &str, min: usize, max: usize) -> bool {
@@ -958,6 +961,7 @@ async fn create_employee(
     ctx.require(Role::Admin)?;
     data.normalize();
     data.validate()?;
+    crate::custom_fields::check(&st, &ctx, "employee", None, &mut data.custom_fields).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO employees (id, company_id, data) VALUES ($1, $2, $3)")
@@ -968,6 +972,7 @@ async fn create_employee(
         .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.employee_created", json!({ "employee_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "employee", id, "created", &[], &[]).await;
     Ok((StatusCode::CREATED, Json(Employee { id, data }.to_json())).into_response())
 }
 
@@ -981,6 +986,7 @@ async fn update_employee(
     data.normalize();
     data.validate()?;
     load_employee(&st, &ctx, id).await?;
+    let changed = crate::custom_fields::check(&st, &ctx, "employee", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE employees SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
@@ -990,6 +996,7 @@ async fn update_employee(
         .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.employee_updated", json!({ "employee_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "employee", id, "updated", &changed, &[]).await;
     Ok(Json(Employee { id, data }.to_json()))
 }
 

@@ -430,6 +430,7 @@ mod tests {
             deposit_id: None,
             lots: Vec::new(),
             components: Vec::new(),
+            attributes: Vec::new(),
         };
         let doc = InvoiceDoc {
             input: InvoiceInput {

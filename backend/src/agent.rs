@@ -811,13 +811,15 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 data.address.emirate = s(&input, "emirate").or_else(|| emirate_of_city(&data.address.city).map(str::to_string));
                 data.address.region = s(&input, "region");
                 data.address.country = s(&input, "country").unwrap_or_else(|| "AE".into());
+                crate::custom_fields::check(st, ctx, "customer", None, &mut data.custom_fields).await?;
                 let c = customers::insert(st, ctx, data).await?;
                 Ok((json!({ "created": { "id": c.id, "name": c.data.name } }), action(true, format!("Customer {}", c.data.name), Some(format!("{base}/customers")))))
             }
             "create_invoice_draft" => {
                 stringify_numbers(&mut input);
                 let vat = ctx.profile(&st.db).await?.vat_registered;
-                let invoice = invoice_draft(&input, vat, &today);
+                let mut invoice = invoice_draft(&input, vat, &today);
+                invoices::sales_fields(st, ctx, None, &mut invoice).await?;
                 let self_billed = invoice.kind == "self_billed";
                 let (inv, customer) = invoices::insert_draft(st, ctx, invoice).await?;
                 let t = inv.doc.totals();
@@ -843,6 +845,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 }
                 data.normalize();
                 let date = data.validate()?;
+                crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
                 // Boxed, like the other large writes below: this match is polled deep inside assistant turns.
                 // Never a duplicate: a repeated call records nothing twice.
                 let e = Box::pin(expenses::insert(st, ctx, data, date, None, false)).await?;

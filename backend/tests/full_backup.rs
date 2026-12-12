@@ -583,6 +583,28 @@ async fn full_backup_round_trip() {
         Some(json!({ "name": "By customer", "source": "invoices", "group_by": "customer", "aggregates": [{ "func": "sum", "field": "net_aed" }] })),
     )
     .await;
+    // Custom fields (a sealed setting, values in the record) and an automation rule.
+    ceo.ok(
+        "PUT",
+        &put("custom-fields"),
+        Some(json!({ "fields": [{ "key": "tier", "record": "customer", "label": "Tier", "label_ar": "الفئة",
+                                  "type": "choice", "options": ["Gold", "Silver"] }] })),
+    )
+    .await;
+    ceo.ok(
+        "PUT",
+        &put(&format!("custom-fields/values/customer/{}", oasis.as_str().unwrap())),
+        Some(json!({ "values": { "tier": "Gold" } })),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &put("automation-rules"),
+        Some(json!({ "name": "Gold customers", "object": "customer", "event": "created",
+                     "conditions": [{ "field": "cf.tier", "op": "eq", "value": "Gold" }],
+                     "actions": [{ "kind": "notify", "members": [me], "text": "New Gold customer {name}" }] })),
+    )
+    .await;
     ceo.ok(
         "POST",
         &put("report-packs"),

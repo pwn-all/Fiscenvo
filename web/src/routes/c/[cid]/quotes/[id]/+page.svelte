@@ -11,6 +11,7 @@
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
 	import SendShare from '#lib/components/SendShare.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import CustomValues from '#lib/components/CustomValues.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -143,6 +144,7 @@
 		<div class="layout">
 			<InvoiceDocument invoice={quote as unknown as Invoice} seller={app.company.profile} {logo} />
 			<aside class="stack no-print">
+				{#key quote.id}<CustomValues {cid} object="quote" id={quote.id} values={quote.custom_fields} editable={canWrite()} />{/key}
 				<SendShare {cid} kind="quote" id={quote.id} number={quote.number ?? ''} customerEmail={quote.customer?.email ?? null} onsent={load} />
 			</aside>
 		</div>

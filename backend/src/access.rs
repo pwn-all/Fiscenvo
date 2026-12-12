@@ -181,8 +181,16 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["fx"] => Some(Scope::Shell),
         // A member's own clock, leave and timesheet (attendance.rs finds their employee record; others' never).
         ["attendance", "me", ..] => Some(Scope::Shell),
-        // Mixed records, filtered by area in their handlers (crm.rs `notifications`, trash.rs).
-        ["notifications"] | ["trash", ..] => Some(Scope::Shell),
+        // Mixed records, filtered by area in their handlers (crm.rs `notifications`, rules.rs notices, trash.rs).
+        ["notifications", ..] | ["trash", ..] => Some(Scope::Shell),
+        // Custom fields: the forms of every area read the definitions; defining them is the settings area,
+        // values set on one record need that record's area (docs/CUSTOMIZATION.md).
+        ["custom-fields"] if !write => Some(Scope::Shell),
+        ["custom-fields", "values", object, ..] => {
+            one(crate::custom_fields::object_of(object).map_or(Settings, |o| o.area))
+        }
+        // Automation rules: each rule is checked against its saver's access when saved and when it runs.
+        ["custom-fields", ..] | ["automation-rules", ..] => one(Settings),
         // A plugin's buttons and widgets on any page run with this member's access (`tool_allowed` and the
         // runtime's own reads); installing and configuring plugins is the settings area.
         ["plugins", "actions" | "widgets" | "providers"] if !write => Some(Scope::Shell),
@@ -266,6 +274,8 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "list_trash" | "restore_from_trash" => Some(Scope::Shell),
         // Public exchange rates (as `GET fx`).
         "get_exchange_rate" => Some(Scope::Shell),
+        // Definitions are read by every area; setting values checks the record's area (custom_fields.rs).
+        "get_custom_fields" | "set_custom_fields" => Some(Scope::Shell),
         "get_dashboard" => Some(Scope::In(Reports, &[Sales, Purchases])),
         "list_customer_timeline" => Some(Scope::In(Crm, &[Sales])),
         "prepare_payment_justification" => Some(Scope::In(Bank, &[Sales, Crm])),

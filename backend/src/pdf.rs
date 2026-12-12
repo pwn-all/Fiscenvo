@@ -58,6 +58,8 @@ pub struct Doc {
     pub simplified: bool,
     /// Billed as a disclosed agent: the principal we sell for.
     pub principal: Option<Box<crate::customers::CustomerData>>,
+    /// Custom fields marked "print", listed with the document facts (docs/CUSTOMIZATION.md).
+    pub fields: Vec<crate::invoices::Attribute>,
 }
 
 impl Doc {
@@ -396,6 +398,9 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         let rate = i.exchange_rate.map(|r| r.normalize().to_string()).unwrap_or_default();
         facts.push((bi("Exchange rate", "سعر الصرف"), format!("1 {} = {rate} AED", i.currency)));
     }
+    for f in &d.fields {
+        facts.push((f.name_ar.as_deref().map_or_else(|| f.name.clone(), |ar| bi(&f.name, ar)), f.value.clone()));
+    }
     let mut fy = y;
     for (label, value) in &facts {
         l.text(fx, fy, 8.0, false, MUTED, label);
@@ -442,8 +447,13 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     y = header(&mut l, y);
     for (n, line) in i.lines.iter().enumerate() {
         let mut desc = l.sh.wrap(&line.description, 8.5, false, desc_w - 8.0);
+        // Below the description, smaller: the HS code and the item's printed custom fields.
+        let plain = desc.len();
         if let Some(hs) = line.hs_code.as_deref() {
             desc.push(format!("HS {hs}"));
+        }
+        for a in &line.attributes {
+            desc.extend(l.sh.wrap(&format!("{}: {}", a.name, a.value), 7.5, false, desc_w - 8.0));
         }
         let h = desc.len().max(1) as f32 * 12.0 + 8.0;
         if y + h > BOTTOM {
@@ -453,7 +463,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         let base = y + 13.0;
         l.text(xs[0] + 4.0, base, 8.5, false, MUTED, &(n + 1).to_string());
         for (k, text) in desc.iter().enumerate() {
-            let muted = line.hs_code.is_some() && k == desc.len() - 1;
+            let muted = k >= plain;
             l.text(
                 xs[1] + 4.0,
                 base + k as f32 * 12.0,
@@ -1055,6 +1065,11 @@ mod tests {
             uuid: Some(Uuid::nil()),
             simplified: false,
             principal: None,
+            fields: vec![crate::invoices::Attribute {
+                name: "Project".into(),
+                name_ar: Some("المشروع".into()),
+                value: "Villa 12".into(),
+            }],
         };
         assert_eq!(title(&doc).0, "Tax Invoice");
         assert_eq!(title(&Doc { simplified: true, ..doc.clone() }).0, "Simplified Tax Invoice");

@@ -3,17 +3,23 @@
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
 	import { canWrite, errorText, toast } from '#lib/state.svelte.ts';
-	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import type { Customer } from '#lib/types.ts';
 	import CustomerForm from '#lib/components/CustomerForm.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import CustomFilters from '#lib/components/CustomFilters.svelte';
+	import { display, labelOf, linkNames, listFields, loadFields, passes, type FieldDef } from '#lib/custom.ts';
 
 	const cid = $derived(page.params.cid!);
 	let items = $state<Customer[] | null>(null);
 	let error = $state('');
 	let q = $state('');
 	let open = $state(false);
+	// Custom fields marked "show in the list" (docs/CUSTOMIZATION.md), and their filters.
+	let listed = $state<FieldDef[]>([]);
+	let filter = $state<Record<string, string>>({});
+	let names = $state<Record<string, string>>({});
 
 	$effect(() => {
 		const id = cid;
@@ -21,6 +27,8 @@
 			items = null;
 			try {
 				items = await get<Customer[]>(`/api/companies/${id}/customers`);
+				listed = listFields(await loadFields(id).catch(() => []), 'customer');
+				names = await linkNames(id, listed);
 				if (page.url.searchParams.has('new') && canWrite()) open = true; // dashboard quick action
 			} catch (e) {
 				error = errorText(e);
@@ -31,6 +39,7 @@
 	const shown = $derived(
 		(items ?? [])
 			.filter((c) => `${c.name} ${c.legal_name ?? ''} ${c.trn ?? ''} ${c.email ?? ''}`.toLowerCase().includes(q.trim().toLowerCase()))
+			.filter((c) => passes(c.custom_fields, filter))
 			.sort((a, b) => a.name.localeCompare(b.name))
 	);
 
@@ -52,8 +61,9 @@
 	</div>
 
 	{#if items?.length}
-		<div class="search" style="margin-bottom: 16px">
-			<input type="search" placeholder={t('cust.search')} aria-label={t('cust.search')} bind:value={q} />
+		<div class="row filters" style="margin-bottom: 16px">
+			<div class="search grow"><input type="search" placeholder={t('cust.search')} aria-label={t('cust.search')} bind:value={q} /></div>
+			<CustomFilters fields={listed} bind:filter />
 		</div>
 	{/if}
 
@@ -79,6 +89,13 @@
 								<span class="small muted">
 									{tc('kind', c.kind)}{#if c.trn} · TRN <span class="mono">{c.trn}</span>{/if}{#if c.address.city} · {c.address.city}{/if}
 								</span>
+								{#if listed.some((f) => c.custom_fields?.[f.key] !== undefined)}
+									<span class="row cf-cells">
+										{#each listed.filter((f) => c.custom_fields?.[f.key] !== undefined) as f (f.key)}
+											<span class="badge" dir="auto">{labelOf(f, i18n.locale)}: {display(f, c.custom_fields?.[f.key], (b) => t(b ? 'cf.yes' : 'cf.no'), names)}</span>
+										{/each}
+									</span>
+								{/if}
 							</span>
 							<Icon name="chevron" size={18} />
 						</a>
@@ -117,6 +134,9 @@
 		color: var(--accent);
 		font-weight: 650;
 		flex: none;
+	}
+	.cf-cells {
+		gap: 6px;
 	}
 	.item :global(svg) {
 		color: var(--faint);

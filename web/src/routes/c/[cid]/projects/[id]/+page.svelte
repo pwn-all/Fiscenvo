@@ -15,6 +15,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import CustomValues from '#lib/components/CustomValues.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -164,6 +165,8 @@
 			{/if}
 			{#if p.fixed_fee}<p class="small">{t('pj.fee_remaining', { amount: money(p.figures.fee_remaining, p.currency) })}</p>{/if}
 		</section>
+
+		{#key p.updated_at}<CustomValues {cid} object="project" id={p.id} values={p.custom_fields} />{/key}
 
 		<section class="card flush">
 			<div class="card-title pad"><h2>{t('pj.entries')}</h2><span class="muted small">{t('pj.h', { n: num(p.figures.hours, 2) })}</span></div>

@@ -1,6 +1,9 @@
 <script lang="ts">
 	// Bilingual (EN + AR) tax invoice / credit note, styled for A4 print.
+	import { untrack } from 'svelte';
+	import { page } from '$app/state';
 	import { bi, tc, type Key } from '#lib/i18n/index.svelte.ts';
+	import { display, fieldsOf, linkNames, loadFields, type FieldDef } from '#lib/custom.ts';
 	import type { Address, CompanyProfile, Invoice } from '#lib/types.ts';
 	import { en } from '#lib/i18n/en.ts';
 	import { ar } from '#lib/i18n/ar.ts';
@@ -12,6 +15,28 @@
 	const amt = (v?: string | null) => n2.format(Number(v ?? 0));
 	const day = (v?: string | null) => (v ? v.split('-').reverse().join('/') : '');
 	const emirateBoth = (code?: string) => (code ? `${en[`emirate.${code}` as keyof typeof en] ?? code} / ${ar[`emirate.${code}` as keyof typeof en] ?? code}` : '');
+
+	// Custom fields marked "print" (docs/CUSTOMIZATION.md): an issued document shows what was frozen on
+	// issue, a draft or a quote its fields as they are now (as its PDF does).
+	let live = $state<FieldDef[]>([]);
+	let names = $state<Record<string, string>>({});
+	// A share link (no company in the address) carries what its PDF prints.
+	const frozen = $derived(invoice.status === 'issued' || invoice.kind === 'self_billed' || !page.params.cid);
+	$effect(() => {
+		const c = page.params.cid;
+		if (!c || frozen || !Object.keys(invoice.custom_fields ?? {}).length) return;
+		untrack(async () => {
+			live = fieldsOf(await loadFields(c).catch(() => []), 'sales').filter((f) => f.print);
+			names = await linkNames(c, live);
+		});
+	});
+	const printed = $derived(
+		frozen
+			? (invoice.printed ?? [])
+			: live
+					.map((f) => ({ name: f.label, name_ar: f.label_ar ?? undefined, value: display(f, invoice.custom_fields?.[f.key], (b) => (b ? 'Yes / نعم' : 'No / لا'), names) }))
+					.filter((x) => x.value)
+	);
 
 	// Quotes and sales orders reuse this view with their own title and date ("valid until", "deliver by");
 	// neither is a tax document.
@@ -113,6 +138,10 @@
 				<!-- The Central Bank's publication the rate is (Decree-Law Art. 69), when it is one (docs/FX-RATES.md). -->
 				<dd class="mono">1 {invoice.currency} = {invoice.exchange_rate} AED{#if invoice.fx_source} · CBUAE {day(invoice.fx_source.date)}{/if}</dd>
 			{/if}
+			{#each printed as f, i (i)}
+				<dt><span class="bi"><span>{f.name}</span>{#if f.name_ar}<span lang="ar" dir="rtl">{f.name_ar}</span>{/if}</span></dt>
+				<dd dir="auto">{f.value}</dd>
+			{/each}
 		</dl>
 	</section>
 
@@ -135,6 +164,7 @@
 					<td class="desc">
 						{l.description}
 						{#if l.hs_code}<div class="muted small">HS {l.hs_code}</div>{/if}
+						{#each l.attributes ?? [] as a, k (k)}<div class="muted small" dir="auto">{a.name}: {a.value}</div>{/each}
 					</td>
 					<td class="n">{nq.format(Number(l.quantity))} {en[`unit.${l.unit_code}` as keyof typeof en] ?? l.unit_code}</td>
 					<td class="n">{amt(l.unit_price)}</td>

@@ -33,6 +33,8 @@ export type PoInput = {
 	notes?: string | null;
 	/** Stock location the goods are received into. */
 	location_id?: string | null;
+	/** Custom fields (docs/CUSTOMIZATION.md). */
+	custom_fields?: Record<string, unknown>;
 };
 export type PoReceipt = { date: string; lines: { line: number; quantity: string }[]; movements: string[]; by: string; at: string };
 export type PurchaseOrder = PoInput & {

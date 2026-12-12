@@ -433,6 +433,10 @@ terms allow a published client: implement them in [`backend/src/asp.rs`](../back
 | HS code | IBT-158 | `ItemClassificationCode[@listID='HS']` |
 | Reverse-charge goods type | BTAE-09 | `CommodityClassification/NatureCode` |
 | Principal's TRN (agent billing) | BTAE-14 | `SellerSupplierParty/Party/PartyIdentification/ID` |
+| Item custom fields marked "print" (frozen on issue) | IBG-32: IBT-160 name, IBT-161 value | `Item/AdditionalItemProperty/Name`, `Value` |
+
+Other custom fields never reach the XML: PINT AE has no element for user-defined document data (the
+decision and the spec references: [CUSTOMIZATION.md](CUSTOMIZATION.md#documents-and-pint-ae)).
 
 ## Records
 

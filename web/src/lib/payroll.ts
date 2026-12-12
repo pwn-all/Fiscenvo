@@ -16,6 +16,8 @@ export type EmployeeInput = {
 	transport: string;
 	other_allowances: string;
 	notes?: string;
+	/** Custom fields (docs/CUSTOMIZATION.md). */
+	custom_fields?: Record<string, unknown>;
 };
 export type Employee = EmployeeInput & { id: string; fixed_monthly: string; /** False for someone People (HR) added whose pay and bank details are still missing. */ payroll_ready?: boolean };
 

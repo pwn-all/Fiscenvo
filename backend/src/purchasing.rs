@@ -164,6 +164,9 @@ pub struct PoInput {
     pub notes: Option<String>,
     /// Stock location the goods are received into (default: the receiver's default location).
     pub location_id: Option<Uuid>,
+    /// Custom fields of purchases (docs/CUSTOMIZATION.md), carried to the purchase the order is billed as.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 impl Default for PoInput {
@@ -177,6 +180,7 @@ impl Default for PoInput {
             lines: Vec::new(),
             notes: None,
             location_id: None,
+            custom_fields: Default::default(),
         }
     }
 }
@@ -494,6 +498,7 @@ pub async fn create_po(st: &AppState, ctx: &CompanyCtx, input: PoInput) -> AppRe
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "purchase_order.created", json!({ "purchase_order_id": id, "number": number })).await;
+    crate::rules::emit(st, ctx.id, "purchase_order", id, "created", &[], &[]).await;
     Ok(Po {
         id,
         number,
@@ -514,7 +519,8 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
     Ok(Json(load_all(&st, &ctx).await?.iter().map(Po::summary).collect()))
 }
 
-async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(input): Input<PoInput>) -> AppResult<Response> {
+async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut input): Input<PoInput>) -> AppResult<Response> {
+    crate::custom_fields::check(&st, &ctx, "purchase_order", None, &mut input.custom_fields).await?;
     let po = create_po(&st, &ctx, input).await?;
     Ok((StatusCode::CREATED, Json(po.to_json())).into_response())
 }
@@ -591,6 +597,7 @@ fn pdf_doc(po: &Po, us: crate::company::CompanyProfile) -> crate::pdf::Doc {
         uuid: None,
         simplified: false,
         principal: None,
+        fields: Vec::new(),
     }
 }
 
@@ -606,8 +613,11 @@ async fn update(
         return Err(not_allowed(&po.status));
     }
     po.doc.input = checked(&st, &ctx, input).await?;
+    let changed =
+        crate::custom_fields::check(&st, &ctx, "purchase_order", Some(id), &mut po.doc.input.custom_fields).await?;
     save(&st, &ctx, &mut po).await?;
     ctx.audit(&st.db, "purchase_order.updated", json!({ "purchase_order_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "purchase_order", id, "updated", &changed, &[]).await;
     Ok(Json(po.to_json()))
 }
 
@@ -671,6 +681,7 @@ async fn mark_sent(
     save(&st, &ctx, &mut po).await?;
     ctx.audit(&st.db, "purchase_order.marked_sent", json!({ "purchase_order_id": id })).await;
     crate::supplier_portal::touch_supplier(&st, &ctx, &po.doc.input.supplier).await; // to acknowledge in its portal
+    crate::rules::emit(&st, ctx.id, "purchase_order", id, "sent", &[], &[]).await;
     Ok(Json(po.to_json()))
 }
 
@@ -969,6 +980,7 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String) -> ExpenseData {
         vat_amount,
         treatment: treatment.into(),
         notes: Some(format!("From purchase order {}", po.number)),
+        custom_fields: d.custom_fields.clone(),
         ..Default::default()
     }
 }
@@ -1524,8 +1536,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 if fields["issue_date"].as_str().is_none_or(str::is_empty) {
                     fields["issue_date"] = json!(invoices::today().to_string());
                 }
-                let po_in: PoInput = serde_json::from_value(fields)
+                let mut po_in: PoInput = serde_json::from_value(fields)
                     .map_err(|e| AppError::bad_request(format!("Invalid purchase order: {e}")))?;
+                crate::custom_fields::check(st, ctx, "purchase_order", None, &mut po_in.custom_fields).await?;
                 let po = create_po(st, ctx, po_in).await?;
                 let t = po.doc.totals();
                 let summary = format!(

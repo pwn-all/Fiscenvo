@@ -1909,6 +1909,9 @@ fn order_print(o: &Order, seller: CompanyProfile, buyer: Option<Customer>) -> pd
         uuid: None,
         simplified: false,
         principal: None,
+        // shortcut: sales orders and delivery notes print no custom fields yet; pass
+        // `custom_fields::printed(.., "sales", ..)` once orders check and keep them like quotes.
+        fields: Vec::new(),
     }
 }
 
@@ -1957,6 +1960,9 @@ fn note_print(n: &Note, b: &Book, seller: CompanyProfile, location: Option<Strin
         uuid: None,
         simplified: false,
         principal: None,
+        // shortcut: sales orders and delivery notes print no custom fields yet; pass
+        // `custom_fields::printed(.., "sales", ..)` once orders check and keep them like quotes.
+        fields: Vec::new(),
     }
 }
 

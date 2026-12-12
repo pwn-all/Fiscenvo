@@ -6,6 +6,8 @@
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { InvoiceKind, InvoiceSummary } from '#lib/types.ts';
 	import InvoiceList from '#lib/components/InvoiceList.svelte';
+	import CustomFilters from '#lib/components/CustomFilters.svelte';
+	import { linkNames, listFields, loadFields, passes, type FieldDef } from '#lib/custom.ts';
 	import Icon from '#lib/components/Icon.svelte';
 
 	const cid = $derived(page.params.cid!);
@@ -15,10 +17,16 @@
 	let error = $state('');
 	let q = $state('');
 	let filter = $state<'all' | 'draft' | 'unpaid' | 'overdue' | 'paid'>('all');
+	// Custom fields shown as columns, with filters for choices and yes/no (docs/CUSTOMIZATION.md).
+	let listed = $state<FieldDef[]>([]);
+	let custom = $state<Record<string, string>>({});
+	let names = $state<Record<string, string>>({});
 
 	async function load(id: string, k: string) {
 		try {
 			items = await get<InvoiceSummary[]>(`/api/companies/${id}/invoices?kind=${k}`);
+			listed = k === 'self_billed' ? [] : listFields(await loadFields(id).catch(() => []), 'sales');
+			names = await linkNames(id, listed);
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -54,6 +62,7 @@
 		(items ?? []).filter((i) => {
 			const text = q.trim().toLowerCase();
 			if (text && !`${i.number ?? ''} ${i.customer_name}`.toLowerCase().includes(text)) return false;
+			if (!passes(i.custom_fields, custom)) return false;
 			switch (filter) {
 				case 'draft':
 					return i.status === 'draft';
@@ -110,6 +119,7 @@
 		<select aria-label={t('inv.status_filter')} bind:value={filter} class="status">
 			{#each filters as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
 		</select>
+		<CustomFilters fields={listed} bind:filter={custom} />
 	</div>
 
 	<section class="card flush" aria-live="polite">
@@ -118,7 +128,7 @@
 		{:else if !items}
 			<div class="stack" style="padding: 16px">{#each [1, 2, 3, 4, 5] as i (i)}<div class="skeleton" style="height: 40px"></div>{/each}</div>
 		{:else if shown.length}
-			<InvoiceList items={shown} {cid} />
+			<InvoiceList items={shown} {cid} fields={listed} {names} />
 		{:else}
 			<div class="empty">
 				<h3>{items.length ? t('inv.empty_filtered') : kind === 'self_billed' ? t('sb.empty') : t('inv.empty')}</h3>

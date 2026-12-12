@@ -763,6 +763,7 @@ mod tests {
             deposit_id: None,
             lots: Vec::new(),
             components: Vec::new(),
+            attributes: Vec::new(),
         };
         Stored {
             id: uuid::Uuid::now_v7(),

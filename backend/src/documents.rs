@@ -304,6 +304,12 @@ async fn convert(
         }
         other => other,
     })?;
+    crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await.map_err(|e| match e {
+        AppError::Validation(fields) => {
+            AppError::Validation(fields.into_iter().map(|(f, c)| (format!("expense.{f}"), c)).collect())
+        }
+        other => other,
+    })?;
     let bytes = load_file(&st, &ctx, id).await?;
     // One commit for the expense and the converted mark: a retry or a second tab gets a 409 and its
     // expense is rolled back. Duplicates are checked as for an expense entered by hand.

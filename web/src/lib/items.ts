@@ -35,6 +35,8 @@ export type ItemData = {
 	components?: Component[];
 	/** Kilograms per unit (landed costs by weight). */
 	weight?: string | null;
+	/** Custom fields (docs/CUSTOMIZATION.md). */
+	custom_fields?: Record<string, unknown>;
 };
 export type Tracking = 'none' | 'batch' | 'serial';
 /** Where units are: a batch or serial number, a bin of the location, a quantity (always positive), an inbound batch's expiry. */
@@ -87,6 +89,7 @@ export const emptyItem = (vatRegistered: boolean): ItemData => ({
 	currency: 'AED',
 	tax_category: vatRegistered ? 'S' : 'O',
 	track_stock: false,
+	custom_fields: {},
 	archived: false
 });
 

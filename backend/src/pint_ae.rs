@@ -502,6 +502,14 @@ fn line(x: &mut Xml, credit: bool, i: usize, l: &Line, t: &calc::LineTotals, cur
     // IBT-185, "why no VAT is being charged": on a reverse-charge line, the Art. 59(1)(l) statement.
     let reason = (l.tax_category == "AE").then(|| reverse_charge_statement(l.rc_goods_type.as_deref()).0);
     tax_category(x, "cac:ClassifiedTaxCategory", &l.tax_category, l.exemption_code.as_deref(), reason);
+    // IBG-32 item attributes (0..n): the item's custom fields marked "print", frozen on issue
+    // (docs/CUSTOMIZATION.md). Document-level custom fields have no PINT AE element and never appear.
+    for a in &l.attributes {
+        x.open("cac:AdditionalItemProperty");
+        x.leaf("cbc:Name", &a.name);
+        x.leaf("cbc:Value", &a.value);
+        x.close("cac:AdditionalItemProperty");
+    }
     x.close("cac:Item");
     x.open("cac:Price");
     x.amount("cbc:PriceAmount", cur, l.unit_price.normalize());
@@ -839,6 +847,12 @@ pub mod tests {
             ],
         );
         standard.type_code = Some(type_code("invoice", &standard.input.lines).into());
+        // An item's custom fields marked "print" travel as item attributes (IBG-32, docs/CUSTOMIZATION.md).
+        standard.input.lines[0].attributes = vec![crate::invoices::Attribute {
+            name: "Colour".into(),
+            name_ar: Some("اللون".into()),
+            value: "Space grey & <silver>".into(),
+        }];
 
         let mut usd = base("invoice", "USD", vec![l("Consulting", "S", None, "10", "150", None, "S")]);
         usd.type_code = Some("380".into());

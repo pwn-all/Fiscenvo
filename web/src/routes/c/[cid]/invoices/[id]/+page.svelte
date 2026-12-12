@@ -17,6 +17,7 @@
 	import SendShare from '#lib/components/SendShare.svelte';
 	import History from '#lib/components/History.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import CustomValues from '#lib/components/CustomValues.svelte';
 	import Picker from '#lib/components/Picker.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import type { Provider } from '#lib/plugins.ts';
@@ -420,6 +421,7 @@
 			<InvoiceDocument invoice={inv} seller={app.company.profile} {logo} />
 
 			<aside class="stack no-print">
+				{#key inv.id}<CustomValues {cid} object="invoice" id={inv.id} values={inv.custom_fields} editable={canWrite() && inv.kind !== 'self_billed'} />{/key}
 				{#if inv.status === 'issued'}
 					<section class="card stack tight">
 						<div class="row between">

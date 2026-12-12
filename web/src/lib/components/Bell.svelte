@@ -6,16 +6,20 @@
 	// the app is closed.
 	import { onMount, untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { get, put } from '#lib/api.ts';
+	import { del, get, put } from '#lib/api.ts';
 	import { app, canWrite, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clock, date, dateTime, today } from '#lib/format.ts';
 	import type { Task } from '#lib/crm.ts';
 	import { dismissedNotices, dismissNotice, expiringNotice, licenceNotice, lowStockNotice, noticeId, toInvoiceNotice, type Notice } from '#lib/notices.ts';
 	import { becameDue, bellItems, bellMark, type BellItem, type Severity } from '#lib/notify.ts';
+	import { recordHref } from '#lib/custom.ts';
 	import Icon from './Icon.svelte';
 
 	let { cid }: { cid: string } = $props();
+	/** Notices automation rules sent this member (docs/CUSTOMIZATION.md). */
+	type RuleAlert = { id: string; object: string; record_id: string | null; text: string; at: string };
+	let ruleAlerts = $state<RuleAlert[]>([]);
 
 	type BellTask = Task & { customer_name?: string | null; deal_title?: string | null };
 	let tasks = $state<BellTask[]>([]);
@@ -31,10 +35,11 @@
 
 	async function refresh(notices: boolean) {
 		try {
-			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number; expiring?: number; to_invoice?: ToInvoice | null; hr_documents?: { expiring: number; pending: number } | null }>(
+			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number; expiring?: number; to_invoice?: ToInvoice | null; hr_documents?: { expiring: number; pending: number } | null; alerts?: RuleAlert[] }>(
 				`/api/companies/${cid}/notifications${notices ? '?notices=true' : ''}`
 			);
 			tasks = r.tasks;
+			ruleAlerts = r.alerts ?? [];
 			// Document requests and signatures (files/links.rs) open their page with a plain "Open".
 			if (r.notices)
 				server = {
@@ -85,7 +90,10 @@
 		].filter((n): n is Notice => n !== null && !hidden.includes(noticeId(n)))
 	);
 	const items = $derived(bellItems(tasks, notices, now, today()));
-	const mark = $derived(bellMark(items));
+	const mark = $derived.by(() => {
+		const m = bellMark(items);
+		return ruleAlerts.length ? { count: (m?.count ?? 0) + ruleAlerts.length, severity: m?.severity ?? ('info' as Severity) } : m;
+	});
 	const tone: Record<Severity, string> = { critical: 'danger', warning: 'warn', info: 'info' };
 
 	function taskLabel(it: BellItem<BellTask> & { task: BellTask }): string {
@@ -112,6 +120,10 @@
 	}
 	function dismiss(n: Notice) {
 		hidden = dismissNotice(cid, n);
+	}
+	async function dismissAlert(a: RuleAlert) {
+		ruleAlerts = ruleAlerts.filter((x) => x.id !== a.id);
+		await del(`/api/companies/${cid}/notifications/${a.id}`).catch(toastError);
 	}
 
 	async function toggleAlerts() {
@@ -146,13 +158,29 @@
 			<span id="bell-alerts-hint" class="sr-only">{t('ntf.browser_hint')}</span>
 		{/if}
 	</div>
-	{#if !items.length}
+	{#if ruleAlerts.length}
+		<p class="small muted rules">{t('rl.bell')}</p>
+		<ul class="items">
+			{#each ruleAlerts as a (a.id)}
+				{@const href = recordHref(cid, a.object, a.record_id)}
+				<li class="item info">
+					<div class="row between">
+						<span class="badge info"><Icon name="repeat" size={14} />{tc('rl.obj', a.object)}</span>
+						<span class="small muted">{dateTime(a.at)}</span>
+					</div>
+					{#if href}<a class="title" {href} dir="auto">{a.text}</a>{:else}<p dir="auto">{a.text}</p>{/if}
+					<div class="row"><button type="button" class="btn sm ghost" onclick={() => dismissAlert(a)}><Icon name="x" size={14} />{t('rl.dismiss')}</button></div>
+				</li>
+			{/each}
+		</ul>
+	{/if}
+	{#if !items.length && !ruleAlerts.length}
 		<div class="empty">
 			<span class="ok"><Icon name="check" /></span>
 			<strong>{t('ntf.empty')}</strong>
 			<p class="small muted">{t('ntf.empty_sub')}</p>
 		</div>
-	{:else}
+	{:else if items.length}
 		<ul class="items">
 			{#each items as it (it.key)}
 				<li class="item {tone[it.severity]}">
@@ -186,6 +214,9 @@
 </div>
 
 <style>
+	.rules {
+		padding: 4px 10px 0;
+	}
 	.bell {
 		position: relative;
 		display: grid;

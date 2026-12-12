@@ -2005,6 +2005,10 @@ async fn expense_for_line(
     data.normalize();
     data.paid_account = Some(load_account(st, ctx, t.account_id).await?.ledger_code); // paid from this line's account
     let date = data.validate()?;
+    if by.is_none() {
+        // Entered by a person (a bank rule's expense carries no custom fields).
+        crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
+    }
     let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None, true).await?;
     t.data.links = vec![Link {
         kind: "expense".into(),

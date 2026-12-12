@@ -9,6 +9,7 @@
 	import AddressFields from './AddressFields.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
+	import CustomFields from './CustomFields.svelte';
 
 	let {
 		cid,
@@ -19,9 +20,9 @@
 	}: { cid: string; customer?: Customer | null; onsaved: (c: Customer) => void; oncancel?: () => void; ondelete?: () => void } = $props();
 
 	const initial = (): CustomerInput => {
-		if (!customer) return { kind: 'business', name: '', address: emptyAddress() };
+		if (!customer) return { kind: 'business', name: '', address: emptyAddress(), custom_fields: {} };
 		const { id: _id, created_at: _c, updated_at: _u, ...rest } = customer;
-		return $state.snapshot({ ...rest, address: { ...emptyAddress(), ...rest.address } });
+		return $state.snapshot({ ...rest, address: { ...emptyAddress(), ...rest.address }, custom_fields: { ...rest.custom_fields } });
 	};
 	let c = $state<CustomerInput>(initial());
 	let errors = $state<Record<string, string>>({});
@@ -71,7 +72,8 @@
 			phone: c.phone?.trim() ? normalizePhone(c.phone) : undefined,
 			address: normalizeAddress(c.address),
 			notes: opt(c.notes),
-			self_billing_agreed: opt(c.self_billing_agreed)
+			self_billing_agreed: opt(c.self_billing_agreed),
+			custom_fields: c.custom_fields
 		};
 		busy = true;
 		error = '';
@@ -136,6 +138,8 @@
 			<Field id="cu-sb" label={t('cust.sb_date')} type="date" bind:value={c.self_billing_agreed} optional error={errors.self_billing_agreed} />
 		</div>
 	</fieldset>
+
+	<CustomFields {cid} record="customer" bind:values={c.custom_fields} {errors} fresh={!customer} idp="cu-cf" />
 
 	<div class="row between">
 		{#if ondelete}<button type="button" class="btn danger" onclick={ondelete}><Icon name="trash" size={18} />{t('common.delete')}</button>{:else}<span></span>{/if}

@@ -7,6 +7,7 @@
 	import { today } from '#lib/format.ts';
 	import { autoMap, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
 	import type { ImportResult } from '#lib/types.ts';
+	import { customColumns, loadFields, type FieldDef } from '#lib/custom.ts';
 	import Field from './Field.svelte';
 	import FullBackup from './FullBackup.svelte';
 	import Icon from './Icon.svelte';
@@ -115,9 +116,20 @@
 	});
 
 	const fields = $derived(Object.keys(SYNONYMS[kind]));
+	// Columns named cf_<key> or after a custom field's label fill that field (docs/CUSTOMIZATION.md).
+	let defs = $state<FieldDef[]>([]);
+	$effect(() => {
+		const c = cid;
+		untrack(() => loadFields(c).then((d) => (defs = d), () => {}));
+	});
+	const custom = $derived(csv ? customColumns(csv.headers, defs, kind === 'customers' ? 'customer' : 'purchase') : []);
+	const withCustom = <T,>(row: T, cells: string[]) => {
+		const values = Object.fromEntries(custom.filter((c) => cells[c.index]?.trim()).map((c) => [c.key, cells[c.index]!.trim()]));
+		return Object.keys(values).length ? { ...row, custom_fields: values } : row;
+	};
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(csv?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
 	const rows = $derived(
-		csv ? csv.rows.map((r) => (kind === 'customers' ? mapCustomer(r.cells, mapping) : mapExpense(r.cells, mapping, dateFmt))) : []
+		csv ? csv.rows.map((r) => withCustom(kind === 'customers' ? mapCustomer(r.cells, mapping) : mapExpense(r.cells, mapping, dateFmt), r.cells)) : []
 	);
 	const preview = $derived(rows.slice(0, 10) as Record<string, any>[]);
 	const lineOf = (row: number) => csv?.rows[row]?.line ?? row + 2;

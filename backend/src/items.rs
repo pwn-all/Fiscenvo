@@ -83,6 +83,9 @@ pub struct ItemData {
     pub components: Vec<Component>,
     /// Kilograms per unit: landed costs can be shared by weight.
     pub weight: Option<Decimal>,
+    /// Custom fields (docs/CUSTOMIZATION.md).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 /// One stock item in a kit or a bill of materials, per unit of the parent.
@@ -198,6 +201,7 @@ impl Default for ItemData {
             tracking: "none".into(),
             components: Vec::new(),
             weight: None,
+            custom_fields: Default::default(),
         }
     }
 }
@@ -380,9 +384,17 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
     let mut errors = Vec::new();
     let mut list = list;
     let prefix = list.len() > 1;
+    let fields = crate::custom_fields::load(st, ctx).await?;
     for (i, d) in list.iter_mut().enumerate() {
         d.normalize();
-        for (field, code) in d.errors() {
+        let mut found = d.errors();
+        let mode = crate::custom_fields::Mode::Create;
+        match crate::custom_fields::check_values(st, ctx, &fields, "item", &mut d.custom_fields, mode).await {
+            Err(AppError::Validation(v)) => found.extend(v),
+            Err(e) => return Err(e),
+            Ok(()) => {}
+        }
+        for (field, code) in found {
             errors.push((if prefix { format!("items.{i}.{field}") } else { field }, code));
         }
     }
@@ -406,6 +418,9 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
     }
     tx.commit().await?;
     ctx.audit(&st.db, "item.created", json!({ "item_ids": out.iter().map(|i| i.id).collect::<Vec<_>>() })).await;
+    for i in &out {
+        crate::rules::emit(st, ctx.id, "item", i.id, "created", &[], &[]).await;
+    }
     Ok(out)
 }
 
@@ -1646,6 +1661,7 @@ async fn update(
     let mut data = body.data;
     data.normalize();
     data.validate()?;
+    let changed = crate::custom_fields::check(&st, &ctx, "item", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
     crate::assembly::check_components(&st, &ctx, std::slice::from_ref(&data), &[Some(id)]).await?;
@@ -1669,6 +1685,7 @@ async fn update(
     })?;
     tx.commit().await?;
     ctx.audit(&st.db, "item.updated", json!({ "item_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "item", id, "updated", &changed, &[]).await;
     Ok(Json(detail(&st, &ctx, id).await?))
 }
 

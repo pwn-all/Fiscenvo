@@ -232,7 +232,7 @@ All paths are under `/api/companies/:cid`.
 | GET | `/crm/tasks` | `?scope=mine\|all&include_done&customer_id&deal_id` | `Task[]` |
 | POST | `/crm/tasks` | `{title, notes?, due_date?, due_at?, assignee_id?, customer_id?, deal_id?}` | `201 Task` |
 | PUT, DELETE | `/crm/tasks/:id` | as POST plus `done` | `Task`, `204` |
-| GET | `/notifications` | `?notices=true` | `{tasks, notices?, low_stock?, expiring?, to_invoice?, hr_documents?}` |
+| GET | `/notifications` | `?notices=true` | `{tasks, notices?, low_stock?, expiring?, to_invoice?, hr_documents?, alerts}` (`alerts`: notices from automation rules, [CUSTOMIZATION.md](CUSTOMIZATION.md#api)) |
 | GET | `/customers/:id/timeline` | – | events, newest first |
 | GET | `/contracts` | `?customer_id&invoice_id` | `Contract[]` |
 | POST | `/contracts` | terms + `{file, filename}` | `201 Contract` |
