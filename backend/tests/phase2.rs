@@ -615,6 +615,19 @@ async fn stale_filing_writes_never_unlock_a_filed_period() {
     let keys = SUBMIT_KEYS.lock().unwrap().clone();
     let (old, new) = (&keys[keys.len() - 2], &keys[keys.len() - 1]);
     assert!(old.contains(":vat:2026-03-01:") && old != new, "{keys:?}");
+
+    // Reopening a return the integrator holds keeps its submission in the audit trail: the FTA may still file it.
+    assert_eq!(ceo.ok("GET", &mar, None).await["status"], "submitted");
+    ceo.ok("POST", &format!("{mar}/reopen"), None).await;
+    let kept: Option<String> = sqlx::query_scalar(
+        "SELECT details->'submission'->>'reference' FROM audit_log WHERE company_id = $1 AND action = 'filing.reopened' \
+         AND details->>'period_start' = '2026-03-01' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(kept.as_deref(), Some("INT-1"));
 }
 
 /// A 1×1 PNG.

@@ -172,6 +172,10 @@ pub struct Payment {
     /// (same id) sits on both documents and no money moves. On a credit note, entries without it are
     /// refunds paid back to the customer.
     pub applied_with: Option<Uuid>,
+    /// The ledger code of the bank account whose statement line this payment is (recorded by a bank
+    /// reconciliation); else the method decides the account (`ledger::payment_account`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -968,11 +972,12 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         }
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
     }
-    // Documents cannot be issued into a VAT period that is already filed.
-    let tax_date = s.doc.input.supply_date.as_deref().unwrap_or(&s.doc.input.issue_date);
-    if let Some(d) = v::parse_date(tax_date) {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
-    }
+    // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
+    // their revenue is recognised on (a service period reaching back into it).
+    let mut dates: Vec<Date> =
+        crate::ledger::invoice_postings(&s, crate::ledger::Basis::Accrual).iter().map(|p| p.date).collect();
+    dates.extend(crate::filings::tax_date(&s));
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
     s.doc.type_code = Some(pint_ae::type_code(&s.kind, &s.doc.input.lines).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
     s.doc.seller = Some(Box::new(seller));
@@ -1024,11 +1029,13 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         _ => None,
     };
     s.doc.expense_id = booked.as_ref().map(|e| e.id);
-    // Only the draft as loaded is issued: an edit (or issue) committed meanwhile is never overwritten.
+    // Only the draft as loaded is issued: an edit (or issue) committed meanwhile is never overwritten, and a
+    // draft moved to the trash meanwhile (which keeps `updated_at`) is not issued out of sight of every list.
     let updated: Result<Option<OffsetDateTime>, _> = sqlx::query_scalar(
         "UPDATE invoices SET status = 'issued', number = $3, data = $4, \
          updated_at = greatest(now(), updated_at + interval '1 microsecond') \
-         WHERE id = $1 AND company_id = $2 AND status = 'draft' AND updated_at = $5 RETURNING updated_at",
+         WHERE id = $1 AND company_id = $2 AND status = 'draft' AND updated_at = $5 AND deleted_at IS NULL \
+         RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
@@ -1210,6 +1217,10 @@ pub fn note_input(
         reason,
     };
     let (credit_note, debit_note) = if debit { (None, Some(reference)) } else { (Some(reference), None) };
+    // The change of price is revenue of the note's own date (IFRS 15.88), not of the invoice's service period,
+    // which may be filed: the period is kept only where a summary invoice must state it (ibr-138-ae).
+    let summary = o.transaction_flags.as_bytes().get(3) == Some(&b'1');
+    let period = |p: &Option<String>| p.clone().filter(|_| summary);
     InvoiceInput {
         kind: if debit { "invoice" } else { "credit_note" }.into(),
         customer_id: o.customer_id,
@@ -1217,8 +1228,8 @@ pub fn note_input(
         currency: o.currency.clone(),
         exchange_rate: o.exchange_rate,
         transaction_flags: o.transaction_flags.clone(),
-        period_start: o.period_start.clone(),
-        period_end: o.period_end.clone(),
+        period_start: period(&o.period_start),
+        period_end: period(&o.period_end),
         payment_means: o.payment_means.clone(),
         location_id: o.location_id, // returned goods go back where they left from
         // A note for a margin-scheme or agent-billed sale is one too: same scheme, same principal.
@@ -1238,6 +1249,9 @@ pub struct PaymentIn {
     pub amount: Decimal,
     pub method: String,
     pub reference: Option<String>,
+    /// Set by a bank reconciliation only ([`Payment::account`]).
+    #[serde(skip)]
+    pub account: Option<String>,
 }
 
 async fn add_payment(
@@ -1308,6 +1322,7 @@ pub async fn record_payment_replacing(
         online: false,
         provider: None,
         applied_with: None,
+        account: req.account,
     });
     if replaced.is_some() {
         crate::payments::ensure_refunds_covered(&s)?;
@@ -1389,8 +1404,12 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
     let amount = round2(req.amount.unwrap_or(open));
     let date = req.date.unwrap_or_else(|| today().to_string());
     let mut e = Errors::default();
-    if v::parse_date(&date).is_none() {
-        e.add("date", "invalid_date");
+    match v::parse_date(&date) {
+        None => e.add("date", "invalid_date"),
+        // As for a payment: a document brought over at a cut-over is settled after it (its opening balance
+        // holds what came before), and neither side's opening settlement could be undone later.
+        Some(d) if [&inv, &cn].iter().any(|s| s.imported.is_some_and(|c| d <= c)) => e.add("date", "before_cutover"),
+        Some(_) => {}
     }
     if amount <= Decimal::ZERO || amount > open {
         e.add("amount", "out_of_range");
@@ -1409,6 +1428,7 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         online: false,
         provider: None,
         applied_with: Some(with.id),
+        account: None,
     };
     let (for_inv, for_cn) = (entry(&cn), entry(&inv));
     inv.doc.payments.push(for_inv);
@@ -1438,14 +1458,28 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
     ctx.require(Role::Accountant)?;
     let mut s = load(st, ctx, id).await?;
     let payment = s.doc.payments.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?;
-    // What was settled before a cut-over is part of the opening balance, not a payment to undo.
-    if s.imported.is_some_and(|c| v::parse_date(&payment.date).is_some_and(|d| d <= c)) {
+    // Money a payment provider took or gave back really moved: removed here, the next sync would record the
+    // payment again under a new id, free of the refunds already made from it (docs/API.md "Online payments").
+    if payment.online {
         return Err(AppError::conflict(
-            "opening_settlement",
-            "This was settled before the move; it is part of the opening balance",
+            "online_payment",
+            "This was recorded from the payment provider; refund it through the provider instead",
         ));
     }
-    if let Some(d) = v::parse_date(&payment.date) {
+    let date = v::parse_date(&payment.date);
+    // What was settled before a cut-over (on either document of applied credit) is part of the opening
+    // balance, not a payment to undo.
+    let opening = |doc: &Stored| {
+        if doc.imported.is_some_and(|c| date.is_some_and(|d| d <= c)) {
+            return Err(AppError::conflict(
+                "opening_settlement",
+                "This was settled before the move; it is part of the opening balance",
+            ));
+        }
+        Ok(())
+    };
+    opening(&s)?;
+    if let Some(d) = date {
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // a filed period keeps its payments
     }
     let removed = payment.applied_with;
@@ -1455,6 +1489,7 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
     match removed {
         Some(other) => {
             let mut o = load(st, ctx, other).await?;
+            opening(&o)?;
             o.doc.payments.retain(|p| p.id != pid);
             crate::payments::ensure_refunds_covered(&o)?;
             save_all(st, ctx, &mut [&mut s, &mut o]).await?;
@@ -1662,9 +1697,9 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
     let categories = calc::CATEGORIES.into_iter().chain([calc::MARGIN]);
     let mut rows: Vec<(String, Option<Decimal>, Decimal, Decimal, u32)> =
         categories.map(|c| (c.to_string(), calc::display_rate(c), zero, zero, 0)).collect();
-    // A disclosed agent's invoices are the principal's supplies, in the principal's return (Decree-Law Art. 9(1)).
-    for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued() && !s.doc.input.agent()) {
-        let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
+    // The documents of the VAT return (VAT 201), by their tax point: the date of supply when given.
+    for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued() && crate::filings::in_returns(s)) {
+        let Some(date) = crate::filings::tax_date(s) else { continue };
         if date < from || date > to {
             continue;
         }

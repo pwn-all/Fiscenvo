@@ -155,6 +155,16 @@ pub async fn books_closed_until(db: &PgPool, company: Uuid) -> AppResult<Option<
         .flatten())
 }
 
+/// The first day from `d` on outside the closed `ranges` ([`filed_vat_periods`]): where money that moved on a
+/// closed day but is only learnt of now (a provider's charge or refund) is booked.
+pub fn first_open_day(ranges: &[(Date, Date)], mut d: Date) -> Date {
+    while let Some((_, end)) = ranges.iter().find(|(s, e)| *s <= d && d <= *e) {
+        let Some(next) = end.next_day() else { break };
+        d = next;
+    }
+    d
+}
+
 pub async fn locked_until(db: &PgPool, company: Uuid) -> AppResult<Option<Date>> {
     Ok(filed_vat_periods(db, company).await?.into_iter().map(|(_, e)| e).max())
 }
@@ -247,6 +257,13 @@ pub(crate) fn tax_date(s: &Stored) -> Option<Date> {
     v::parse_date(s.doc.input.supply_date.as_deref().unwrap_or(&s.doc.input.issue_date))
 }
 
+/// Whether a document belongs in this company's VAT returns (the return and the VAT summary select alike): not
+/// one brought over at a cut-over, reported in the previous app's returns (docs/MIGRATION.md), nor one billed as
+/// a disclosed agent, the principal's supply in the principal's return (Decree-Law Art. 9(1)).
+pub(crate) fn in_returns(s: &Stored) -> bool {
+    s.imported.is_none() && !s.doc.input.agent()
+}
+
 fn sign(s: &Stored) -> Decimal {
     if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE }
 }
@@ -269,11 +286,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
     let (mut invoices, mut drafts, mut others) = (Vec::new(), Vec::new(), Vec::new());
     for s in all {
-        if s.imported.is_some() {
-            continue; // reported in the previous app's returns (docs/MIGRATION.md)
-        }
-        // Billed as a disclosed agent: the principal's supply, in the principal's return (Decree-Law Art. 9(1)).
-        if s.doc.input.agent() {
+        if !in_returns(&s) {
             continue;
         }
         if s.status == "issued" && in_period(&s) {
@@ -1575,11 +1588,15 @@ async fn reopen(
             "A filed return cannot be reopened; correct it in a later period or by voluntary disclosure",
         ));
     }
+    // A return still with an integrator may be reopened (an HTTP integrator reports no later rejection), but its
+    // submission is kept in the audit trail: the FTA may still file it, and a new approval is a new submission.
+    let submitted = f.data.filing.take().filter(|_| f.status == "submitted");
     f.status = "open".into();
     f.data.approved = None;
-    f.data.filing = None;
     save(&st, &ctx, &f).await?;
-    ctx.audit(&st.db, "filing.reopened", json!({ "kind": kind, "period_start": start })).await;
+    let submission = submitted.map(|r| json!({ "via": r.via, "reference": r.reference }));
+    ctx.audit(&st.db, "filing.reopened", json!({ "kind": kind, "period_start": start, "submission": submission }))
+        .await;
     Ok(Json(render(&st, &ctx, &f).await?))
 }
 

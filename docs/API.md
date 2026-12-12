@@ -179,7 +179,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
 | 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
-| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed`, `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `period_locked` (the date is in a filed VAT period or in closed books), `exchange_rate_mismatch` |
+| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed`, `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `period_locked` (the date is in a filed VAT period or in closed books), `exchange_rate_mismatch`, `online_payment` (a payment or refund recorded from the payment provider cannot be removed), `opening_settlement` (settled before a migration cut-over: part of the opening balance) |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
 | 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `payment_not_found`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason); `payment_not_found`: Stripe does not know the invoice's payment link (another Stripe account or mode since). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
@@ -520,11 +520,11 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | PUT | `/api/companies/:cid/invoices/:id` | `InvoiceInput` | `Invoice` (drafts only) |
 | DELETE | `/api/companies/:cid/invoices/:id` | – | `204` (drafts only) |
 | POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice, which must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`; ignored on an invoice). A debit note's `original_invoice_id` must be an issued invoice of the same customer too (`422 debit_note.original_invoice_id: invalid`); nothing is applied |
-| POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice; the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason) |
+| POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice, without its service period unless it is a summary invoice, which must state one: the note's revenue is of its own date, [LEDGER.md](LEDGER.md#revenue-and-expense-schedules); the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason; `…/debit-note` the same) |
 | POST | `/api/companies/:cid/invoices/:id/debit-note` | – | `201 Invoice` (draft debit note from an issued invoice: its customer, currency, rate and lines, reason `DL8.61.1.C`; cut the lines down to the increase, then issue it). `409 conflict` unless the source is an issued invoice |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
-| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today |
-| DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents). `409 overpayment_refunded` when what would be left paid beyond the invoice's total no longer covers its overpayment refunds (refunded or pending, [Online payments](#online-payments-stripe)): that money was given back, so the invoice would show paid while the customer owes it; the same refuses undoing (as a whole: nothing of the match is undone) or replacing a bank match's payment |
+| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today. `422 date: before_cutover` when either document was brought over at a migration cut-over on or after `date` |
+| DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents). `409 online_payment` for a payment or refund the payment provider reported (`online: true`): that money moved, and a sync would record it again; refund it instead. `409 opening_settlement` when it is dated on or before the cut-over of either document. `409 overpayment_refunded` when what would be left paid beyond the invoice's total no longer covers its overpayment refunds (refunded or pending, [Online payments](#online-payments-stripe)): that money was given back, so the invoice would show paid while the customer owes it; the same refuses undoing (as a whole: nothing of the match is undone) or replacing a bank match's payment |
 | GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
 | POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP); `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`) |
@@ -731,7 +731,9 @@ Revenue and expenses are net of VAT. The `aging` buckets add up to `receivable`.
            out_of_scope: string; reverse_charge: string } }
 ```
 
-Issued invoices minus issued credit notes, by issue date.
+Issued invoices minus issued credit notes, selected as the VAT return selects them (docs/TAX-FILING.md): by tax
+point (`supply_date` when given, else `issue_date`), without documents brought over at a migration cut-over
+or billed as a disclosed agent.
 
 ## Misc
 
@@ -822,6 +824,8 @@ type Expense = ExpenseInput & {
   locked: boolean;              // inside a filed VAT period: read-only
   ever_booked: boolean;         // ever in the books: deleting it voids it and the trash keeps it (Trash, record retention)
   imported_cutover: string | null; // brought over from another app (MIGRATION.md): no input VAT, posts only payments after it
+  paid_account?: string;        // ledger code of the bank account a bank line paid it from (set by the reconciliation only;
+                                // ignored on create, kept by an edit that leaves paid_at as it was)
 };
 ```
 
@@ -853,8 +857,10 @@ used.
 
 Writes whose date falls inside a **closed** period, that is a filed VAT period or on or before the date
 the books are closed up to ([LEDGER.md → Closing the books](LEDGER.md#closing-the-books)), are refused
-with `409 period_locked`. This applies to expenses, to issuing invoices whose tax date (`supply_date` or
-`issue_date`) is in such a period, to recording or removing an invoice payment or applied credit dated in
+with `409 period_locked`. This applies to expenses (their date, payment date `paid_at` and the months a
+service period spreads their cost over, before and after an edit), to issuing invoices whose tax date
+(`supply_date` or `issue_date`), issue date or any month their service period recognises revenue in is in
+such a period, to recording or removing an invoice payment or applied credit dated in
 it, to journals, to stock movements (manual and purchase-order receipts), to a digital tax stamp range with
 a cost, to reconciling a bank line dated in it (match, categorise, create an expense, reset; ignoring stays
 allowed), to closing a POS session while today is in it (cash over and short posts on the closing day), to
@@ -984,7 +990,7 @@ Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, 
 | POST | `…/:kind/:start/confirm` | `{item, note?, confirmed: boolean}` | accountant+ | ticks or unticks a checklist item |
 | POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` (not on a `filed` return: `409 conflict`) |
 | POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed → freezes a snapshot, status `approved` |
-| POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`) |
+| POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`); a `submitted` return's integrator reference is kept in the audit entry `filing.reopened` (`submission`) |
 | POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http`) → `submitted`/`filed`; `manual` → `409` |
 | POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock") |
 | GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download); VAT also `xlsx` (the VAT 201 boxes in EmaraTax order under the taxpayer's name and TRN, the period, due date, status and the software name and version); excise also `xlsx` and `pdf`: the EX200 boxes and every declaration line |
@@ -1299,7 +1305,9 @@ type OnlineRefund = { id: string /* refund_id */; credit_note_id: string | null 
   reference: string | null /* the provider's */; message: string | null; created_at: string;
   recorded: string | null /* the refund entry on the credit note */;
   note?: string | null /* closed by an owner or admin: their note */ };
-// Payment gains: online?: boolean   (method "54" = card; reference = Stripe payment intent id)
+// Payment gains: online?: boolean   (method "54" = card; reference = Stripe payment intent id; dated when it was
+//                                   paid, or on the first open day after a closed period it was paid in)
+//               account?: string   (the ledger code of the bank account a bank reconciliation recorded it from)
 //               provider?: string  ("stripe" | `plugin:${string}`: who reported it; null on manual payments
 //                                   and on online ones recorded before it was kept)
 ```

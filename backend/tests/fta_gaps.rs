@@ -312,3 +312,159 @@ async fn stale_edits_are_refused() {
         .await;
     check(&mut b, format!("{base}/items/{}", id(&i)), i, "name", "item_changed").await;
 }
+
+/// Closed books hold every date a document posts on, not only its own: an invoice's service period, a credit
+/// note (its revenue is of its own date, not of the invoice's period), a purchase's payment and service period.
+#[tokio::test]
+async fn every_posting_date_respects_closed_books() {
+    let Some((_, mut owner, base, _)) = setup(true).await else { return };
+    let customer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let invoice = |date: &str, period: (&str, &str)| {
+        json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000", "period_start": period.0, "period_end": period.1,
+                "lines": [{ "description": "Support", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "9000",
+                            "tax_category": "S" }] })
+    };
+    let quarter = id(&owner
+        .ok("POST", &format!("{base}/invoices"), Some(invoice("2026-01-10", ("2026-01-01", "2026-03-31"))))
+        .await);
+    owner.ok("POST", &format!("{base}/invoices/{quarter}/issue"), None).await;
+    let mut paid_feb = expense("2026-03-10", "Office Mart", None, None);
+    paid_feb["paid_at"] = json!("2026-02-20");
+    let paid_feb = id(&owner.ok("POST", &format!("{base}/expenses"), Some(paid_feb)).await);
+    let march =
+        owner.ok("POST", &format!("{base}/expenses"), Some(expense("2026-03-11", "Office Mart", None, None))).await;
+    owner.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-02-28" }))).await;
+    let tb = format!("{base}/ledger/reports/trial-balance?as_of=2026-02-28");
+    let closed = owner.ok("GET", &tb, None).await;
+
+    let want = (StatusCode::CONFLICT, Some("period_locked".to_string()));
+    // Sales: a March invoice whose service period reaches into February.
+    let reaching = id(&owner
+        .ok("POST", &format!("{base}/invoices"), Some(invoice("2026-03-05", ("2026-02-01", "2026-03-31"))))
+        .await);
+    assert_eq!(code(owner.call("POST", &format!("{base}/invoices/{reaching}/issue"), None).await), want);
+    // A credit note for the January–March invoice: its own date, nothing back into January or February.
+    let note = owner.ok("POST", &format!("{base}/invoices/{quarter}/credit-note"), None).await;
+    assert_eq!((&note["period_start"], &note["period_end"]), (&Value::Null, &Value::Null), "{note}");
+    owner.ok("POST", &format!("{base}/invoices/{}/issue", id(&note)), None).await;
+    assert_eq!(owner.ok("GET", &tb, None).await, closed, "the closed months are as they were closed");
+    // Purchases: paid in the closed month, its cost spread into it, an edit or a deletion that would change it.
+    let mut paid = expense("2026-03-12", "Office Mart", None, None);
+    paid["paid_at"] = json!("2026-02-20");
+    assert_eq!(code(owner.call("POST", &format!("{base}/expenses"), Some(paid.clone())).await), want);
+    let mut spread = expense("2026-03-12", "Landlord", None, None);
+    (spread["service_start"], spread["service_end"]) = (json!("2026-02-01"), json!("2026-03-31"));
+    assert_eq!(code(owner.call("POST", &format!("{base}/expenses"), Some(spread)).await), want);
+    let mut backdated = march.clone();
+    backdated["paid_at"] = json!("2026-02-25");
+    assert_eq!(code(owner.call("PUT", &format!("{base}/expenses/{}", id(&march)), Some(backdated)).await), want);
+    assert_eq!(code(owner.call("DELETE", &format!("{base}/expenses/{paid_feb}"), None).await), want);
+    paid["paid_at"] = json!("2026-03-13");
+    owner.ok("POST", &format!("{base}/expenses"), Some(paid)).await;
+}
+
+/// The VAT summary selects what the VAT return does (tax point, no documents of a cut-over); credit is applied
+/// after a cut-over only; a draft moved to the trash while it is being issued stays a draft.
+#[tokio::test]
+async fn vat_summary_cutover_credit_and_trashed_drafts() {
+    let Some((_, mut owner, base, _)) = setup(true).await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let cid: uuid::Uuid = base.trim_start_matches("/api/companies/").parse().unwrap();
+    let customer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let invoice = |date: &str| {
+        json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1",
+                "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] })
+    };
+    let issue = async |b: &mut Browser, body: Value| {
+        let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(body)).await);
+        b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await
+    };
+    // Supplied 30 March, invoiced 2 April: in the first quarter, in the return and the summary alike.
+    let mut late = invoice("2026-04-02");
+    late["supply_date"] = json!("2026-03-30");
+    issue(&mut owner, late).await;
+    // An invoice brought over at a cut-over was reported by the previous app.
+    let opening = issue(&mut owner, invoice("2026-05-01")).await;
+    sqlx::query("UPDATE invoices SET imported_cutover = '2026-06-30' WHERE id = $1::uuid")
+        .bind(id(&opening))
+        .execute(&db)
+        .await
+        .unwrap();
+    let summary = |from: &str, to: &str| format!("{base}/reports/vat?from={from}&to={to}");
+    let q1 = owner.ok("GET", &summary("2026-01-01", "2026-03-31"), None).await;
+    assert_eq!(q1["totals"]["tax_aed"], "50.00", "{q1}");
+    let q2 = owner.ok("GET", &summary("2026-04-01", "2026-06-30"), None).await;
+    assert_eq!(q2["totals"]["tax_aed"], "0.00", "{q2}");
+    let ret = owner.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    let box1 = ret["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "1b").unwrap().clone();
+    assert_eq!(box1["vat"], q1["totals"]["tax_aed"], "{box1}");
+    // A period at the end of the calendar is no period at all, not a crash.
+    assert_eq!(owner.call("GET", &format!("{base}/filings/vat/9999-12-01"), None).await.0, StatusCode::NOT_FOUND);
+
+    // Credit for the imported invoice: never dated on or before its cut-over.
+    let paid = issue(&mut owner, invoice("2026-07-01")).await;
+    let pay = json!({ "date": "2026-07-02", "amount": "1050", "method": "30" });
+    owner.ok("POST", &format!("{base}/invoices/{}/payments", id(&paid)), Some(pay)).await;
+    let note = id(&owner.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&paid)), None).await);
+    owner.ok("POST", &format!("{base}/invoices/{note}/issue"), None).await;
+    let apply = |date: &str| json!({ "invoice_id": opening["id"], "amount": "100", "date": date });
+    let (status, err) =
+        owner.call("POST", &format!("{base}/invoices/{note}/apply-credit"), Some(apply("2026-06-29"))).await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("before_cutover")));
+    let applied = owner.ok("POST", &format!("{base}/invoices/{note}/apply-credit"), Some(apply("2026-07-03"))).await;
+    // Once the cut-over moves past it (an older version let it through), neither side removes it.
+    sqlx::query("UPDATE invoices SET imported_cutover = '2026-07-05' WHERE id = $1::uuid")
+        .bind(id(&opening))
+        .execute(&db)
+        .await
+        .unwrap();
+    let entry = applied["payments"][0]["id"].as_str().unwrap();
+    let removed = owner.call("DELETE", &format!("{base}/invoices/{note}/payments/{entry}"), None).await;
+    assert_eq!(code(removed), (StatusCode::CONFLICT, Some("opening_settlement".to_string())));
+
+    // A draft trashed while it is being issued (held at its number): not issued out of sight.
+    let draft = id(&owner.ok("POST", &format!("{base}/invoices"), Some(invoice("2026-07-10"))).await);
+    let mut counter = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(cid)
+        .execute(&mut *counter)
+        .await
+        .unwrap();
+    let (mut tab, path) = (owner.clone(), format!("{base}/invoices/{draft}/issue"));
+    let issuing = tokio::spawn(async move { tab.call("POST", &path, None).await });
+    let waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' AND query LIKE '%invoice_seq%')";
+    let until_waiting = async {
+        while !sqlx::query_scalar::<_, bool>(waiting).fetch_one(&db).await.unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), until_waiting)
+        .await
+        .expect("the issue waits on its number");
+    assert_eq!(owner.call("DELETE", &format!("{base}/invoices/{draft}"), None).await.0, StatusCode::NO_CONTENT);
+    counter.commit().await.unwrap();
+    assert_eq!(code(issuing.await.unwrap()), (StatusCode::CONFLICT, Some("invoice_changed".to_string())));
+    let status: String = sqlx::query_scalar("SELECT status FROM invoices WHERE id = $1::uuid")
+        .bind(&draft)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(status, "draft");
+}

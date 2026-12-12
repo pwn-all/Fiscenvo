@@ -360,7 +360,7 @@ pub const ROTATED: &[Rotated] = &[
 // Ledger accounts
 // ---------------------------------------------------------------------------
 
-fn bank_code_ok(code: &str) -> bool {
+pub(crate) fn bank_code_ok(code: &str) -> bool {
     code.len() == 4 && code.bytes().all(|b| b.is_ascii_digit()) && ("1010".."1100").contains(&code)
 }
 
@@ -1159,7 +1159,7 @@ fn books_on_bank(e: &expenses::StoredExpense) -> bool {
         && ledger::expense_postings(e, ledger::Basis::Cash)
             .iter()
             .flat_map(|p| &p.lines)
-            .any(|l| l.account == acct::BANK)
+            .any(|l| bank_code_ok(&l.account))
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -1570,14 +1570,19 @@ async fn record_links(
             continue;
         }
         // A leftover payment with another amount is replaced in the same invoice write, never deleted first.
-        let payment =
-            PaymentIn { date: date.clone(), amount: l.amount, method: "30".into(), reference: Some(reference.clone()) };
+        let payment = PaymentIn {
+            date: date.clone(),
+            amount: l.amount,
+            method: "30".into(),
+            reference: Some(reference.clone()),
+            account: Some(ledger_code.into()),
+        };
         let (saved, link) = invoices::record_payment_replacing(st, ctx, l.id, payment, *old).await?;
         retired.extend(link);
         l.payment_id = saved.doc.payments.last().map(|p| p.id);
     }
     for l in t.data.links.iter().filter(|l| l.settled) {
-        expenses::set_paid(st, ctx, l.id, Some((date.clone(), "bank_transfer".into()))).await?;
+        expenses::set_paid(st, ctx, l.id, Some((date.clone(), "bank_transfer".into(), ledger_code.into()))).await?;
     }
     let claims: Vec<Uuid> = t.data.links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
     if !claims.is_empty() {
@@ -1817,6 +1822,7 @@ async fn expense_for_line(
         return Err(AppError::conflict("not_money_out", "Only money paid out becomes an expense"));
     }
     data.normalize();
+    data.paid_account = Some(load_account(st, ctx, t.account_id).await?.ledger_code); // paid from this line's account
     let date = data.validate()?;
     let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None).await?;
     t.data.links = vec![Link {

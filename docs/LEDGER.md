@@ -51,11 +51,24 @@ Example (tested): AED 120,000 rent for 1 Jan–31 Dec 2027, paid on 20 Dec 2026.
 Accrual: rent in 2026 = 0 and 1400 Prepaid = 120,000 at 31 Dec 2026; rent in 2027 = 120,000.
 Cash: rent in 2026 = 120,000.
 
+Every month a document's period reaches is one of its posting dates: an invoice is not issued, and an
+expense not created, edited or deleted, while any of them lies in a closed period (`409 period_locked`,
+[Amendments](#amendments)). A credit or debit note drafted from an invoice does not copy its service period
+(only a summary invoice's, which PINT AE requires it to state, ibr-138-ae): a change of price is revenue of
+the period it is made in (IFRS 15.88), so the note posts on its own date and never reaches back into the
+invoice's months, which may be filed.
+
 ### Expense payments
 
 An expense paid on its date credits the bank (or cash when `payment_method` is `cash`). With a later
 `paid_at` the accrual books go through **2000 Payables**; the cash basis uses `paid_at` only: the
-day a transfer left, a cheque cleared, or a credit card bill was settled.
+day a transfer left, a cheque cleared, or a credit card bill was settled. `paid_at` is a posting date like
+the expense date: neither may lie in a closed period.
+
+**Which bank account.** Payments the bank reconciliation records post to the ledger account of the
+statement's bank account (1010, 1011…): an invoice payment from a matched line (`Payment.account`), the
+payment of an imported bill a line settles and an expense made from a line (`paid_account`). Other payments
+use 1010 (or cash, 1160, 2210 by their method).
 
 An expense paid by an employee (`payment_method: "employee"`, the receipts of an approved expense claim)
 credits **2210 Employee reimbursements payable** on its date. The reimbursement (a matched bank line or a
@@ -98,7 +111,8 @@ closed period is fine as long as the disposal and the depreciation it stops fall
 ## Credit notes, refunds and supplier credit notes
 
 - **Accrual:** a credit note reverses its invoice's entry on its date (debit sales and output VAT,
-  credit receivables). A refund recorded on it debits receivables and credits the bank or cash.
+  credit receivables), not over the invoice's service period ([Service periods](#service-periods-advance-payments)).
+  A refund recorded on it debits receivables and credits the bank or cash.
 - **Cash:** a credit note counts when the money goes back: each refund debits sales and output VAT
   in proportion and credits the bank.
 - An **overpayment refunded** (money paid beyond an invoice's total, given back to the original payment
@@ -156,7 +170,7 @@ line at **posting**:
 | Invoice, credit note | Draft: editable | Issued: immutable | Credit note (or a new invoice) |
 | Journal | – | On save: immutable | Reverse, then a new journal, both dated in an open period |
 | Expense, supplier credit note | Editable until its VAT period is filed or the books are closed over it (an edit that needs approval goes back to the approvers) | Locked (`409 period_locked`, also for trash and restore) | Supplier credit note, a new expense or a journal dated in an open period |
-| Anything else dated in a closed period | – | Locked: invoice payments and applied credit (added or removed), bank reconciliation (match, categorise, reset), stock movements, stamp range costs, POS session close (today), fixed asset entries (acquisition, depreciation, disposal), payroll runs (create, import, approve: the month end; paid: the payment date) | As above |
+| Anything else dated in a closed period | – | Locked: invoice payments and applied credit (added or removed; a card payment or refund a provider reports for a closed day is booked on the first open day after it), bank reconciliation (match, categorise, reset), stock movements, stamp range costs, POS session close (today), fixed asset entries (acquisition, depreciation, disposal), payroll runs (create, import, approve: the month end; paid: the payment date) | As above |
 
 A period is **closed** when its VAT return is filed, or when it lies on or before the "close the books"
 date ([below](#closing-the-books)); every module checks both through one function
@@ -269,5 +283,8 @@ bank import that have revisions are voided and kept with them ([BANK.md](BANK.md
   same reason credit is applied only between documents with the same exchange rate
   (`409 exchange_rate_mismatch`); otherwise record a refund on the credit note and a payment on the invoice.
 - Other modules may post to account codes outside the chart; they appear under their code.
+- An expense recorded as paid before a bank line is matched to it keeps the account of its payment method
+  (1010 for a bank transfer), whichever bank account the line is on; only payments the reconciliation
+  records itself go to the line's account.
 - Residual input VAT that is not recovered goes to one account (7260), not to the cost of each purchase, so a
   capital asset bought partly for exempt supplies does not carry that VAT in its depreciated cost.
